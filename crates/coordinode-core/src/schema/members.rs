@@ -251,6 +251,98 @@ fn same_fields<S: AsRef<str>>(
     left.iter().zip(&right).all(|(l, r)| pair(l, r))
 }
 
+/// `value` made ready to be compared many times under `sets`: every
+/// declared list holds its members in the one order all equal lists share,
+/// each member in its canonical form; everything else stands as it was. A
+/// comparison against it ([`same_prepared`]) then orders only the other
+/// side.
+pub fn prepare<S: AsRef<str>>(value: &Value, sets: &[&[S]]) -> Value {
+    if sets.is_empty() {
+        return value.clone();
+    }
+    match value {
+        Value::Map(fields) => Value::Map(
+            fields
+                .iter()
+                .map(|(key, value)| (key.clone(), prepare(value, &through(sets, key))))
+                .collect(),
+        ),
+        Value::Array(items) => {
+            let inner = below(sets);
+            if ends_here(sets) {
+                let mut items: Vec<Value> = items.iter().map(|i| canonical(i, &inner)).collect();
+                items.sort_by(order);
+                Value::Array(items)
+            } else {
+                Value::Array(items.iter().map(|i| prepare(i, &inner)).collect())
+            }
+        }
+        other => other.clone(),
+    }
+}
+
+/// [`same_document`] of `a` and `b`, with `prepared` being `b` as
+/// [`prepare`] made it under the same `sets`: where a declared list of `a`
+/// stands in another order than `b`'s, only `a`'s members are ordered.
+pub fn same_prepared<S: AsRef<str>>(a: &Value, b: &Value, prepared: &Value, sets: &[&[S]]) -> bool {
+    if sets.is_empty() {
+        return same(a, b, sets);
+    }
+    match (a, b, prepared) {
+        (Value::Map(left), Value::Map(right), Value::Map(ready)) => {
+            if left.len() != right.len() || right.len() != ready.len() {
+                return false;
+            }
+            // `prepare` keeps the fields of a map where they stood.
+            let pair = |(lk, lv): &(Value, Value), at: usize| {
+                order(lk, &right[at].0).is_eq()
+                    && same_prepared(lv, &right[at].1, &ready[at].1, &through(sets, lk))
+            };
+            let aligned = left
+                .iter()
+                .zip(right)
+                .take_while(|((lk, _), (rk, _))| order(lk, rk).is_eq())
+                .count();
+            if !left
+                .iter()
+                .take(aligned)
+                .enumerate()
+                .all(|(at, l)| pair(l, at))
+            {
+                return false;
+            }
+            if aligned == left.len() {
+                return true;
+            }
+            let mut theirs: Vec<usize> = (aligned..right.len()).collect();
+            theirs.sort_by(|x, y| order(&right[*x].0, &right[*y].0));
+            by_name(&left[aligned..])
+                .into_iter()
+                .zip(theirs)
+                .all(|(l, at)| pair(l, at))
+        }
+        (Value::Array(left), Value::Array(right), Value::Array(ready)) => {
+            if left.len() != right.len() || right.len() != ready.len() {
+                return false;
+            }
+            let inner = below(sets);
+            if !ends_here(sets) {
+                return left
+                    .iter()
+                    .zip(right)
+                    .zip(ready)
+                    .all(|((l, r), p)| same_prepared(l, r, p, &inner));
+            }
+            left.iter().zip(right).all(|(l, r)| same(l, r, &inner)) || {
+                let mut ours: Vec<Value> = left.iter().map(|i| canonical(i, &inner)).collect();
+                ours.sort_by(order);
+                ours.iter().zip(ready).all(|(l, r)| order(l, r).is_eq())
+            }
+        }
+        _ => same(a, b, sets),
+    }
+}
+
 /// The fields of a map, in the order of their names.
 fn by_name(fields: &[(Value, Value)]) -> Vec<&(Value, Value)> {
     let mut fields: Vec<&(Value, Value)> = fields.iter().collect();

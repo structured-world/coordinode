@@ -446,15 +446,25 @@ fn a_write_below_the_property_is_judged_by_what_it_leaves() {
         "MATCH (n:Fact) SET doc_push(n.body.ops, $v), doc_push(n.body.ops, $v)",
         Some(pair(4, None)),
     ));
-    // A path cannot reach inside a member: a write through the list would
-    // put a map where the list stands, which the declaration refuses, and a
-    // removal through it finds nothing to remove.
-    let through = run(&mut db, "MATCH (n:Fact) SET n.body.ops.`2`.node = 3", None);
-    assert!(
-        matches!(through, Err(DatabaseError::SchemaViolation(_))),
-        "{through:?}"
+    // A part of one member, judged with the other members: a change that
+    // makes it another's equal is refused, one that keeps it its own lands.
+    repeats_a_member(run(
+        &mut db,
+        "MATCH (n:Fact) SET n.body.ops.`2`.node = 3",
+        None,
+    ));
+    repeats_a_member(run(&mut db, "MATCH (n:Fact) REMOVE n.body.ops.`0`.x", None));
+    run(&mut db, "MATCH (n:Fact) SET n.body.ops.`2`.node = 9", None).expect("a member of its own");
+    // A write through a scalar names nothing there and is refused.
+    let through = run(
+        &mut db,
+        "MATCH (n:Fact) SET n.body.ops.`0`.node.deep = 1",
+        None,
     );
-    run(&mut db, "MATCH (n:Fact) REMOVE n.body.ops.`0`.x", None).expect("nothing to remove");
+    match through {
+        Err(refused) => assert!(refused.to_string().contains("cannot write at"), "{refused}"),
+        Ok(rows) => panic!("a write through a scalar was admitted: {rows:?}"),
+    }
     // The list replaced whole, and the document above it.
     repeats_a_member(run(
         &mut db,
@@ -468,7 +478,7 @@ fn a_write_below_the_property_is_judged_by_what_it_leaves() {
             Doc::Array(vec![
                 pair(1, Some(1)),
                 pair(1, None),
-                pair(2, None),
+                pair(9, None),
                 pair(3, None),
             ]),
         ),
@@ -705,4 +715,180 @@ fn a_number_in_a_member_is_its_value() {
         of(vec![Doc::from(exact + 1), Doc::F64(exact as f64)]),
     )
     .expect("two numbers");
+}
+
+/// A path reaches an element of an ordinary list by its position, and the
+/// result is what is stored: read back after a reopen, the list holds the
+/// element changed, the one removed gone, and is still a list.
+#[test]
+fn a_path_reaches_the_elements_of_an_ordinary_list() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let item = |a: i64| map(vec![("a", Doc::from(a))]);
+    {
+        let mut db = Database::open(dir.path()).expect("open");
+        db.execute_cypher("CREATE NODE TYPE Plain WITH (body: DOCUMENT)")
+            .expect("declare");
+        db.execute_cypher_with_params(
+            "CREATE (:Plain {body: $body})",
+            params(vec![(
+                "body",
+                Value::Document(map(vec![(
+                    "list",
+                    Doc::Array(vec![item(1), item(2), item(3)]),
+                )])),
+            )]),
+        )
+        .expect("create");
+        db.execute_cypher("MATCH (n:Plain) SET n.body.list.`1`.a = 5")
+            .expect("set inside an element");
+        db.execute_cypher("MATCH (n:Plain) REMOVE n.body.list.`0`")
+            .expect("remove an element");
+        // A position past the list names nothing: the list stays a list.
+        db.execute_cypher("MATCH (n:Plain) SET n.body.list.`9`.a = 1")
+            .expect("a write that changes nothing");
+    }
+    let mut db = Database::open(dir.path()).expect("reopen");
+    let rows = db
+        .execute_cypher_with_params(
+            "MATCH (n:Plain) RETURN n.body = $expected AS same, n.body AS body",
+            params(vec![(
+                "expected",
+                Value::Document(map(vec![("list", Doc::Array(vec![item(5), item(3)]))])),
+            )]),
+        )
+        .expect("read");
+    assert_eq!(
+        rows[0].get("same"),
+        Some(&Value::Bool(true)),
+        "{:?}",
+        rows[0].get("body")
+    );
+}
+
+/// A numeric field of a path is a position where it stands in a list and a
+/// name where it stands in a map: a declaration through a map field named
+/// by a number is met by a write that reaches it through a list position.
+#[test]
+fn a_numeric_map_field_after_a_list_position_is_still_declared() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut db = Database::open(dir.path()).expect("open");
+    let mut schema = LabelSchema::new_node_id("Grouped");
+    schema.add_property(
+        PropertyDef::new("body", PropertyType::Document)
+            .with_unordered_members(["groups", "7", "ops"]),
+    );
+    assert!(publish(&db, schema, Intent::Ensure).all_ready());
+    let body = map(vec![(
+        "groups",
+        Doc::Array(vec![map(vec![(
+            "7",
+            map(vec![("ops", Doc::Array(vec![Doc::from(1)]))]),
+        )])]),
+    )]);
+    db.execute_cypher_with_params(
+        "CREATE (:Grouped {body: $body})",
+        params(vec![("body", Value::Document(body.clone()))]),
+    )
+    .expect("create");
+    let push = |db: &mut Database, value: i64| {
+        db.execute_cypher_with_params(
+            "MATCH (n:Grouped) SET doc_push(n.body.groups.`0`.`7`.ops, $v)",
+            params(vec![("v", Value::Int(value))]),
+        )
+    };
+    match push(&mut db, 1) {
+        Err(DatabaseError::DuplicateMember { property, path }) => {
+            assert_eq!((property.as_str(), path.as_str()), ("body", "groups.7.ops"));
+        }
+        other => panic!("expected a duplicate member refusal, got {other:?}"),
+    }
+    let unchanged = db
+        .execute_cypher_with_params(
+            "MATCH (n:Grouped) RETURN n.body = $body AS same",
+            params(vec![("body", Value::Document(body))]),
+        )
+        .expect("read");
+    assert_eq!(unchanged[0].get("same"), Some(&Value::Bool(true)));
+    push(&mut db, 2).expect("a new member");
+}
+
+/// A value taken out of its node compares as the property it was taken
+/// from: `WITH n.body AS b WHERE b = $c` selects the rows `n.body = $c`
+/// selects, over rows of a type that declares the list and one that does
+/// not, renamed again or read below, and the rows answered carry values
+/// only.
+#[test]
+fn a_projected_value_compares_as_its_property() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut db = open_declared(dir.path());
+    let mut plain = LabelSchema::new_node_id("Loose");
+    plain.add_property(PropertyDef::new("key", PropertyType::String));
+    plain.add_property(PropertyDef::new("body", PropertyType::Document));
+    assert!(publish(&db, plain, Intent::Ensure).all_ready());
+    create(&mut db, "fact", body(members())).expect("declared");
+    db.execute_cypher_with_params(
+        "CREATE (:Loose {key: 'loose', body: $body})",
+        params(vec![("body", Value::Document(body(members())))]),
+    )
+    .expect("undeclared");
+
+    let mut permuted = members();
+    permuted.reverse();
+    let candidate = body(permuted.clone());
+    let keys = |db: &mut Database, statement: &str, value: Doc| -> Vec<String> {
+        let mut keys: Vec<String> = db
+            .execute_cypher_with_params(statement, params(vec![("c", Value::Document(value))]))
+            .unwrap_or_else(|e| panic!("{statement}: {e}"))
+            .into_iter()
+            .map(|row| {
+                assert!(
+                    row.keys().all(|column| !column.starts_with('\u{0}')),
+                    "{statement}: {:?}",
+                    row.keys().collect::<Vec<_>>()
+                );
+                format!("{:?}", row.get("key"))
+            })
+            .collect();
+        keys.sort();
+        keys
+    };
+    let direct = keys(
+        &mut db,
+        "MATCH (n) WHERE n.body = $c RETURN n.key AS key",
+        candidate.clone(),
+    );
+    assert_eq!(direct.len(), 1, "{direct:?}");
+    for statement in [
+        "MATCH (n) WITH n.key AS key, n.body AS b WHERE b = $c RETURN key, b",
+        "MATCH (n) WITH n.key AS key, n.body AS b WITH key, b AS again WHERE again = $c RETURN key",
+        "MATCH (n) WITH n.key AS key, n.body AS b WHERE NOT (b <> $c) RETURN key",
+    ] {
+        assert_eq!(
+            keys(&mut db, statement, candidate.clone()),
+            direct,
+            "{statement}"
+        );
+    }
+    // The list read out of the projected value keeps its declaration too.
+    assert_eq!(
+        keys(
+            &mut db,
+            "MATCH (n) WITH n.key AS key, n.body AS b WHERE b.ops = $c RETURN key",
+            Doc::Array(permuted.clone()),
+        ),
+        direct
+    );
+    assert_eq!(
+        keys(
+            &mut db,
+            "MATCH (n) WITH n.key AS key, n.body.ops AS ops WHERE ops = $c RETURN key",
+            Doc::Array(permuted),
+        ),
+        direct
+    );
+    // Values merged by DISTINCT are one row whatever they were taken from.
+    let distinct = db
+        .execute_cypher("MATCH (n) WITH DISTINCT n.body AS b RETURN b")
+        .expect("distinct");
+    assert_eq!(distinct.len(), 1, "{distinct:?}");
 }

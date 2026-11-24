@@ -504,23 +504,24 @@ impl Value {
     /// path of fields below it, hold unordered members: such a list is the
     /// same as another holding the same members in any order.
     pub fn same_value_under<S: AsRef<str>>(&self, other: &Self, sets: &[&[S]]) -> bool {
-        use std::borrow::Cow;
         let document = |v: &Self| matches!(v, Self::Document(_));
         if !(document(self) || document(other) || !sets.is_empty()) {
             return self == other;
         }
-        // What a document compares with by content: another, or the map or
-        // list a document is made from.
-        fn content(v: &Value) -> Option<Cow<'_, rmpv::Value>> {
-            match v {
-                Value::Document(inner) => Some(Cow::Borrowed(inner)),
-                Value::Map(_) | Value::Array(_) => Some(Cow::Owned(v.to_rmpv())),
-                _ => None,
-            }
-        }
-        match (content(self), content(other)) {
+        match (self.document_content(), other.document_content()) {
             (Some(a), Some(b)) => crate::schema::members::same_document(&a, &b, sets),
             _ => self == other,
+        }
+    }
+
+    /// What a document compares with by content: the document itself, or
+    /// the one a map or a list is stored as. `None` for any other value.
+    pub fn document_content(&self) -> Option<std::borrow::Cow<'_, rmpv::Value>> {
+        use std::borrow::Cow;
+        match self {
+            Self::Document(inner) => Some(Cow::Borrowed(inner)),
+            Self::Map(_) | Self::Array(_) => Some(Cow::Owned(self.to_rmpv())),
+            _ => None,
         }
     }
 

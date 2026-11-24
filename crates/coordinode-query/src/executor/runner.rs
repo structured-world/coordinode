@@ -1559,6 +1559,11 @@ pub struct ExecutionContext<'a> {
     /// schema the statement changes. Shared, so a write can hold its type's
     /// schema while it stages through the context, without reading it again.
     pub label_schema_cache: HashMap<String, Option<Arc<LabelSchema>>>,
+
+    /// What the statement keeps between the rows it compares documents in:
+    /// each constant operand prepared once for each declaration it is
+    /// compared under.
+    pub member_cache: super::members::MemberCache,
     /// Per-statement cache: index and generation → the key scopes its label
     /// is read from at the statement's view, read once from the index's
     /// record there, so a correlated probe reads no catalog per row.
@@ -2223,7 +2228,7 @@ impl<'a> ExecutionContext<'a> {
     /// The definitions this statement has read, for comparisons of document
     /// properties to follow, charged to its budget.
     fn declared(&self) -> super::members::Declared<'_> {
-        super::members::Declared::new(&self.label_schema_cache, &self.budget)
+        super::members::Declared::new(&self.label_schema_cache, &self.budget, &self.member_cache)
     }
 
     /// Read the definition of the type of every node `row` binds under one
@@ -5940,7 +5945,11 @@ pub fn execute_no_commit(
     if let Some(stop) = ctx.txn.budget_refusal() {
         return Err(ExecutionError::Budget(stop));
     }
-    result
+    // The rows a statement answers with carry values only.
+    result.map(|mut rows| {
+        rows.iter_mut().for_each(super::members::drop_origins);
+        rows
+    })
 }
 
 /// The rows a write operator returns, charged: one unit of work per input
@@ -6592,6 +6601,15 @@ fn execute_op(op: &LogicalOp, ctx: &mut ExecutionContext<'_>) -> Result<Vec<Row>
                             .alias
                             .clone()
                             .unwrap_or_else(|| expr_display_name_neutral(&item.expr));
+                        // A document taken out of a property that declares
+                        // unordered members keeps where it came from, so a
+                        // later comparison of it means what comparing the
+                        // property meant.
+                        if matches!(val, Value::Document(_) | Value::Array(_))
+                            && let Some(origin) = ctx.declared().origin_of(&item.expr, &row)
+                        {
+                            out.insert(format!("{}{key}", super::members::ORIGIN_PREFIX), origin);
+                        }
                         out.insert(key.clone(), val);
 
                         // Variable passthrough: when a projection item is
@@ -6618,6 +6636,9 @@ fn execute_op(op: &LogicalOp, ctx: &mut ExecutionContext<'_>) -> Result<Vec<Row>
             }
 
             if *distinct {
+                // Rows equal in their values are one row, wherever each
+                // value came from.
+                result.iter_mut().for_each(super::members::drop_origins);
                 // Full dedup, not just consecutive, in first-seen order: a row
                 // is compared only with the kept rows sharing its hash. Kept
                 // rows are compacted to the front of the projected list itself,
@@ -9252,7 +9273,8 @@ fn judge_filter(
     use crate::executor::row::row_held_bytes;
     let actual = super::row::property(row, variable, prop_name).unwrap_or(&Value::Null);
     if let Some(expected) = named_value(filter_expr, row, outer) {
-        return Ok(declared.holds(row, variable, prop_name, actual, expected)?);
+        let constant = matches!(filter_expr, crate::plan::expr::Expr::Literal(_));
+        return Ok(declared.holds(row, variable, prop_name, actual, expected, constant)?);
     }
     let eval_row = match outer {
         None => row,
@@ -9269,7 +9291,7 @@ fn judge_filter(
         }
     };
     let expected = eval_neutral_in(filter_expr, eval_row, declared)?;
-    Ok(declared.holds(row, variable, prop_name, actual, &expected)?)
+    Ok(declared.holds(row, variable, prop_name, actual, &expected, false)?)
 }
 
 /// The value a filter expression names without being evaluated, resolved in
@@ -21207,22 +21229,26 @@ fn members_touched<'s>(
     path: &[String],
 ) -> Option<&'s coordinode_core::schema::definition::PropertyDef> {
     let def = schema?.get_property(path.first()?)?;
-    let below = &path[1..];
-    // The path as a declaration reads it when its numeric fields index
-    // lists: a list on the way stands for its elements.
-    let through_lists: Vec<&String> = below
-        .iter()
-        .filter(|field| field.parse::<u64>().is_err())
-        .collect();
-    let overlaps = |declared: &[String], written: &mut dyn Iterator<Item = &String>| {
-        declared.iter().zip(written).all(|(a, b)| a == b)
-    };
+    if def.unordered.is_empty() {
+        return None;
+    }
+    // Whether a write at `written` and the list declared at `declared`
+    // overlap: one names the other or something inside it. A numeric field
+    // written may be a position in a list, which a declared path passes
+    // through without naming, or a field of a map; each is tried at its
+    // own place, so a position before a numeric map key is told from it.
+    fn overlap(declared: &[String], written: &[String]) -> bool {
+        let (Some((d, declared_rest)), Some((w, written_rest))) =
+            (declared.split_first(), written.split_first())
+        else {
+            return true;
+        };
+        (d == w && overlap(declared_rest, written_rest))
+            || (w.parse::<u64>().is_ok() && overlap(declared, written_rest))
+    }
     def.unordered
         .iter()
-        .any(|declared| {
-            overlaps(declared, &mut below.iter())
-                || overlaps(declared, &mut through_lists.iter().copied())
-        })
+        .any(|declared| overlap(declared, &path[1..]))
         .then_some(def)
 }
 
@@ -21260,17 +21286,39 @@ fn check_delta_keeps_members(
     path: &[String],
     delta: &coordinode_core::graph::doc_delta::DocDelta,
 ) -> Result<(), ExecutionError> {
-    if members_touched(schema, path).is_none() {
-        return Ok(());
-    }
-    let Some(mut after) = ctx.mvcc_node_post_state(ctx.shard_id, node_id)? else {
+    let Some(def) = members_touched(schema, path) else {
         return Ok(());
     };
-    coordinode_storage::engine::merge::apply_doc_deltas_to_record(
-        &mut after,
-        core::slice::from_ref(delta),
+    let Some(after) = ctx.mvcc_node_post_state(ctx.shard_id, node_id)? else {
+        return Ok(());
+    };
+    // The property's document as the transaction leaves it, with the delta
+    // applied as the merge will apply it.
+    let mut document = match crate::index::registry::record_lookup(&after, ctx.interner)(&path[0]) {
+        Some(Value::Document(document)) => document,
+        Some(Value::Null) | None => rmpv::Value::Nil,
+        Some(other) => other.to_rmpv(),
+    };
+    use coordinode_core::graph::doc_delta::{DocDelta, crosses_scalar};
+    let writes = matches!(
+        delta,
+        DocDelta::SetPath { .. }
+            | DocDelta::ArrayPush { .. }
+            | DocDelta::ArrayAddToSet { .. }
+            | DocDelta::Increment { .. }
     );
-    check_members_kept(schema, path, &after, ctx.interner)
+    // A write through a scalar would replace it with a map, and one that
+    // names nothing in a list would change nothing: neither is what the
+    // statement asked, and here the document is in hand to say so.
+    let through_scalar = writes && crosses_scalar(&document, &path[1..]);
+    let applied = !through_scalar && delta.apply_at(&mut document, &path[1..]);
+    if through_scalar || (!applied && !matches!(delta, DocDelta::ArrayAddToSet { .. }) && writes) {
+        return Err(ExecutionError::Unsupported(format!(
+            "cannot write at `{}`: the path leads through a value that holds no such field",
+            path.join(".")
+        )));
+    }
+    validate_members(&path[0], &Value::Document(document), def).map_err(schema_refusal)
 }
 
 /// The merge target and in-target path of property path `path` of a node

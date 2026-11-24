@@ -1,6 +1,6 @@
 use rmpv::Value;
 
-use super::{MemberError, check_members, same_document};
+use super::{MemberError, check_members, prepare, same_document, same_prepared};
 
 fn s(text: &str) -> Value {
     Value::from(text)
@@ -322,4 +322,68 @@ fn what_stands_at_a_declared_path_is_a_list_or_absent() {
             path: "ops".to_string()
         })
     );
+}
+
+/// A value prepared once compares as the value itself does, against every
+/// arrangement of the other side: same order, another order of members and
+/// of fields, a member changed, a list that is not declared reordered.
+#[test]
+fn a_prepared_value_compares_as_the_value_does() {
+    let sets: &[&[&str]] = &[&["ops"], &["ops", "reads"]];
+    let op = |id: i64, reads: Vec<i64>| {
+        map(vec![
+            ("id", Value::from(id)),
+            ("reads", list(reads.into_iter().map(Value::from).collect())),
+        ])
+    };
+    let doc = |ops: Vec<Value>, tags: Vec<&str>| {
+        map(vec![
+            ("ops", list(ops)),
+            ("tags", list(tags.into_iter().map(s).collect())),
+        ])
+    };
+    let candidate = doc(vec![op(1, vec![1, 2]), op(2, vec![3, 4])], vec!["a", "b"]);
+    let ready = prepare(&candidate, sets);
+    let reversed_fields = map(vec![
+        ("tags", list(vec![s("a"), s("b")])),
+        ("ops", list(vec![op(2, vec![4, 3]), op(1, vec![2, 1])])),
+    ]);
+    for (stored, why) in [
+        (candidate.clone(), "the value itself"),
+        (
+            doc(vec![op(2, vec![3, 4]), op(1, vec![1, 2])], vec!["a", "b"]),
+            "members swapped",
+        ),
+        (
+            doc(vec![op(1, vec![2, 1]), op(2, vec![4, 3])], vec!["a", "b"]),
+            "inner lists swapped",
+        ),
+        (reversed_fields, "fields and members swapped"),
+        (
+            doc(vec![op(1, vec![1, 2]), op(2, vec![3, 5])], vec!["a", "b"]),
+            "a member changed",
+        ),
+        (
+            doc(vec![op(1, vec![1, 2]), op(2, vec![3, 4])], vec!["b", "a"]),
+            "an ordinary list swapped",
+        ),
+        (
+            doc(vec![op(1, vec![1, 2])], vec!["a", "b"]),
+            "a member fewer",
+        ),
+        (s("no document"), "another kind of value"),
+    ] {
+        assert_eq!(
+            same_prepared(&stored, &candidate, &ready, sets),
+            same_document(&stored, &candidate, sets),
+            "{why}"
+        );
+    }
+    assert!(same_prepared(&candidate, &candidate, &ready, sets));
+    assert!(!same_prepared(
+        &doc(vec![op(1, vec![1, 2]), op(2, vec![3, 5])], vec!["a", "b"]),
+        &candidate,
+        &ready,
+        sets
+    ));
 }

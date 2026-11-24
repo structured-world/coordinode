@@ -487,7 +487,19 @@ SET d.config.network.ssid = 'home'
 -- Remove nested key
 MATCH (d:Device {name: 'Router-A'})
 REMOVE d.config.security.key_rotation
+
+-- A number in a path is a position where the path stands in a list
+-- (and a field's name where it stands in a map)
+MATCH (d:Device {name: 'Router-A'})
+SET d.config.ports.`0`.speed = 1000
 ```
+
+A field that names nothing in a list (a position past its end, a name) leads
+nowhere, and the write changes nothing: a list on the way stays a list. A
+missing field of a map is created on the way, and a scalar standing in the way
+becomes a map, as in `SET n.count.unit = 'kg'`. `REMOVE` of a position removes that element, the ones after
+it moving down. `doc_pull` and `doc_add_to_set` find a value by what it is: a
+number by its value (`1` is `1.0`), a map by its fields in any order.
 
 ### Document Equality ✅
 
@@ -514,8 +526,11 @@ is made with the label's definition (see
 [Declaring the Schema](../guide/embedded#unordered-members-of-a-document)).
 A comparison follows it where the statement reads the property of a node,
 under whatever name the node is bound (`n.body = $x`, `n.body.ops = $x`,
-`(n {body: $x})`, `WITH n AS m ... m.body = $x`); a value taken out of its
-node (`WITH n.body AS b`) compares as any document.
+`(n {body: $x})`, `WITH n AS m ... m.body = $x`), and where it compares a value
+taken out of such a property (`WITH n.body AS b WHERE b = $x`, `b.ops = $x`).
+A list computed anew (a comprehension, a function's result, a value merged
+by `DISTINCT` or an aggregation) has no declaration and compares as any
+document.
 
 ### Array Mutation Functions ✅ 🔷
 
