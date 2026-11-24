@@ -406,3 +406,126 @@ fn a_reserved_key_is_written_as_it_was() {
     );
     assert_eq!(stored, b"coverage");
 }
+
+/// A whole-property delta 0.10.1 left over a record is written under this
+/// build's mark, and keeps the commit the journal proves for it although
+/// the journal's copy was carried first; the record under it, whatever
+/// 0.10.1 folded into it, is written byte for byte.
+#[test]
+fn a_whole_property_delta_is_carried_with_its_commit() {
+    use coordinode_core::graph::doc_delta::{
+        DocDelta, PREFIX_DOC_DELTA, PREFIX_DOC_DELTA_0_10, PathTarget,
+    };
+    use coordinode_core::txn::proposal::{Mutation, PartitionId};
+    use lsm_tree::AbstractTree as _;
+    let delta = DocDelta::SetProperty {
+        target: PathTarget::PropField(1),
+        key: None,
+        value: coordinode_core::graph::types::Value::Int(3),
+    };
+    let now = delta.encode().expect("encode");
+    let mut old = now.clone();
+    old[0] = PREFIX_DOC_DELTA_0_10;
+    // A record 0.10.1 folded a nested write into: a map where a list stood.
+    let folded = b"\x00a record holding a map where a list stood";
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = dir.path();
+    let tree = open_tree(store);
+    tree.insert("node:1", folded, 5);
+    tree.merge("node:1", &old, 7);
+    {
+        let lock = tree.get_flush_lock();
+        tree.rotate_memtable();
+        tree.flush(&lock, 0).expect("flush");
+    }
+    drop(tree);
+    // The journal as the migration of units left it: the operand carried.
+    let unit = coordinode_core::txn::frame::encode_unit(
+        &coordinode_core::txn::proposal::in_namespace(
+            crate::test_support::NAMESPACE,
+            [Mutation::Merge {
+                partition: PartitionId::Node,
+                key: b"node:1".to_vec(),
+                operand: now.clone(),
+            }],
+        ),
+        coordinode_core::txn::timestamp::Timestamp::from_raw(7),
+    )
+    .expect("encode");
+    crate::test_support::write_segment(
+        &store.join("oplog/0/oplog-00000000000000000001.bin"),
+        &[crate::test_support::journal_record(1, unit)],
+        true,
+    );
+
+    let known = journal_writes(store).expect("read the journal");
+    stamp_tree(
+        store,
+        &config(store),
+        Partition::Node,
+        &known,
+        &Backup::new(store, "run1"),
+    )
+    .expect("stamp");
+
+    let mut held = Vec::new();
+    coordinode_storage::engine::rebuild::scan_tree_versions(
+        &config(store),
+        Partition::Node,
+        Path::new("node"),
+        &mut |version| {
+            held.push((version.value.to_vec(), version.seqno, version.operand));
+            Ok(())
+        },
+    )
+    .expect("scan");
+    held.sort_by_key(|(_, seqno, _)| *seqno);
+    assert_eq!(held.len(), 2, "{held:?}");
+    let (record, record_seqno, record_is_operand) = &held[0];
+    assert_eq!((*record_seqno, *record_is_operand), (5, false));
+    assert_eq!(split(record), (&folded[..], UNKNOWN));
+    let (operand, operand_seqno, is_operand) = &held[1];
+    assert_eq!((*operand_seqno, *is_operand), (7, true));
+    assert_eq!(operand[0], PREFIX_DOC_DELTA);
+    assert_eq!(split(operand), (&now[..], 7), "carried, its commit proved");
+}
+
+/// A nested write 0.10.1 left over a record stops the rewrite of its tree:
+/// the store was to be refused before, and is not written half-way here.
+#[test]
+fn a_nested_delta_stops_the_rewrite_of_its_tree() {
+    use coordinode_core::graph::doc_delta::{DocDelta, PREFIX_DOC_DELTA_0_10, PathTarget};
+    use lsm_tree::AbstractTree as _;
+    let mut old = DocDelta::SetPath {
+        target: PathTarget::PropField(1),
+        path: vec!["ops".into(), "2".into()],
+        value: rmpv::Value::from(1),
+    }
+    .encode()
+    .expect("encode");
+    old[0] = PREFIX_DOC_DELTA_0_10;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = dir.path();
+    let tree = open_tree(store);
+    tree.insert("node:1", "record", 5);
+    tree.merge("node:1", &old, 7);
+    {
+        let lock = tree.get_flush_lock();
+        tree.rotate_memtable();
+        tree.flush(&lock, 0).expect("flush");
+    }
+    drop(tree);
+    let refused = stamp_tree(
+        store,
+        &config(store),
+        Partition::Node,
+        &Writes::new(),
+        &Backup::new(store, "run1"),
+    );
+    assert!(refused.is_err(), "{refused:?}");
+    assert!(
+        store.join("node").is_dir(),
+        "the old tree is still in place"
+    );
+}

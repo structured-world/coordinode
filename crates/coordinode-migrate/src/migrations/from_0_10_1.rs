@@ -8,9 +8,13 @@
 //! a Deployment tree where 0.10.1 kept them in the Schema tree. A 0.10.1
 //! store holds one namespace's data: its trees move into that namespace's
 //! set, each unit of its journal names the namespace first, and the
-//! deployment's records move to the Deployment tree.
+//! deployment's records move to the Deployment tree. 0.10.1 also walked the
+//! path of a nested write by other rules: a store holding one it has not
+//! folded into its record is refused, and its whole-property deltas are
+//! carried under this build's mark.
 
 mod deployment_records;
+mod document_deltas;
 mod layout;
 mod revision_stamps;
 mod unit_namespace;
@@ -19,13 +23,15 @@ use coordinode_storage::engine::scope::NamespaceId;
 
 use super::ReleaseStep;
 
-/// In order: the journal first, read by this build's decoder from then on;
+/// In order: a store this build cannot carry is refused before anything of
+/// it changes; then the journal, read by this build's decoder from then on;
 /// the trees, written with revisions while still at the top of the store,
 /// which this build refuses to open; only then the move into the sets that
 /// makes the store open, and the records moved by an open.
 pub(super) const STEP: ReleaseStep = ReleaseStep {
     from: "0.10.1",
     migrations: &[
+        document_deltas::MIGRATION,
         unit_namespace::MIGRATION,
         revision_stamps::MIGRATION,
         layout::MIGRATION,

@@ -983,7 +983,7 @@ impl NodeRecord {
         if !data.is_empty() && data[0] == crate::graph::doc_delta::PREFIX_NODE_RECORD {
             // Prefix-encoded format (after DocumentMerge): strip 0x00 prefix.
             rmp_serde::from_slice(&data[1..])
-        } else if !data.is_empty() && data[0] == crate::graph::doc_delta::PREFIX_DOC_DELTA {
+        } else if crate::graph::doc_delta::is_delta_operand(data) {
             // This is a raw merge operand, not a full record — cannot decode.
             Err(rmp_serde::decode::Error::Syntax(
                 "cannot decode DocDelta merge operand as NodeRecord".to_string(),
@@ -1007,7 +1007,10 @@ impl NodeRecord {
         use serde::Deserialize as _;
         let body = match data.first() {
             Some(&crate::graph::doc_delta::PREFIX_NODE_RECORD) => &data[1..],
-            Some(&crate::graph::doc_delta::PREFIX_DOC_DELTA) => {
+            Some(
+                &crate::graph::doc_delta::PREFIX_DOC_DELTA
+                | &crate::graph::doc_delta::PREFIX_DOC_DELTA_0_10,
+            ) => {
                 return Err(rmp_serde::decode::Error::Syntax(
                     "cannot read labels from a DocDelta merge operand".to_string(),
                 ));
@@ -1039,7 +1042,10 @@ impl NodeRecord {
         };
         let body = match data.first() {
             Some(&crate::graph::doc_delta::PREFIX_NODE_RECORD) => &data[1..],
-            Some(&crate::graph::doc_delta::PREFIX_DOC_DELTA) => {
+            Some(
+                &crate::graph::doc_delta::PREFIX_DOC_DELTA
+                | &crate::graph::doc_delta::PREFIX_DOC_DELTA_0_10,
+            ) => {
                 return Err(rmp_serde::decode::Error::Syntax(
                     "cannot decode DocDelta merge operand as NodeRecord".to_string(),
                 ));
@@ -1123,7 +1129,10 @@ impl NodeRecord {
         };
         let mut rest = match data.first() {
             Some(&crate::graph::doc_delta::PREFIX_NODE_RECORD) => &data[1..],
-            Some(&crate::graph::doc_delta::PREFIX_DOC_DELTA) => {
+            Some(
+                &crate::graph::doc_delta::PREFIX_DOC_DELTA
+                | &crate::graph::doc_delta::PREFIX_DOC_DELTA_0_10,
+            ) => {
                 return Err(rmp_serde::decode::Error::Syntax(
                     "cannot read labels from a DocDelta merge operand".to_string(),
                 ));
@@ -1174,7 +1183,10 @@ impl NodeRecord {
         };
         let body = match data.first() {
             Some(&crate::graph::doc_delta::PREFIX_NODE_RECORD) => &data[1..],
-            Some(&crate::graph::doc_delta::PREFIX_DOC_DELTA) => {
+            Some(
+                &crate::graph::doc_delta::PREFIX_DOC_DELTA
+                | &crate::graph::doc_delta::PREFIX_DOC_DELTA_0_10,
+            ) => {
                 return Err(rmp_serde::decode::Error::Syntax(
                     "cannot decode DocDelta merge operand as NodeRecord".to_string(),
                 ));

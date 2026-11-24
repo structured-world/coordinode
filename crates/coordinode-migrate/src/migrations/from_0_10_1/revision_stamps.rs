@@ -310,7 +310,27 @@ fn stamp_tree(
                 .context("a tree of the store")?
                 .to_path_buf())
         };
-        let mut rewrite = |version: StoredVersion<'_>| Ok(stamped(part, version, known));
+        let mut rewrite = |version: StoredVersion<'_>| {
+            // A whole-property delta of 0.10.1 is carried under this
+            // build's mark, as the journal's copy of it already is, and
+            // stamped as that.
+            let carried = match (part, version.operand) {
+                (Partition::Node, true) => {
+                    super::document_deltas::carried(version.value).map_err(|e| {
+                        coordinode_storage::error::StorageError::InvalidConfig(format!(
+                            "node key {:02x?}: {e}",
+                            version.key
+                        ))
+                    })?
+                }
+                _ => None,
+            };
+            let version = StoredVersion {
+                value: carried.as_deref().unwrap_or(version.value),
+                ..version
+            };
+            Ok(stamped(part, version, known))
+        };
         rewrite_tree_values(
             config,
             part,

@@ -75,6 +75,20 @@ cargo run --release -p coordinode-migrate -- --data /var/lib/coordinode --apply 
 Only the step from the release just before this one ships: a directory of an
 older release goes through each release in turn. From 0.10.1 the step:
 
+- refuses, first and before anything is changed, a store that holds a nested
+  write 0.10.1 has not folded into its record. A nested write
+  (`SET n.doc.a.b = ...`, `doc_push` and the other document functions,
+  `REMOVE n.doc.a.b`) is stored as a change the engine applies on read and
+  compaction, and this release walks its path by other rules: a list by the
+  position of an element, replacing nothing in its way, where 0.10.1 walked
+  maps only. The report names the store or the journal segment and how many
+  such writes it holds. Let 0.10.1 fold them into their records and let go
+  of the journal holding them (compact the node tree past the retention
+  window and take a snapshot that purges the log, with no nested write
+  after), then run the migration again. A change that sets or removes a
+  whole property means the same in both releases and is carried over, in the
+  trees and in the journal; a record 0.10.1 already folded is carried as it
+  stands;
 - puts the namespace marker in front of every unit of the journal and of the
   group's Raft log;
 - writes every tree anew with each record's version: the commit that wrote

@@ -99,10 +99,16 @@ fn a_store_0_10_1_wrote_opens_whole() {
     );
 
     let found = coordinode_migrate::apply(&data, "run1").expect("migrate");
-    assert!(
-        found.iter().all(|(_, f)| !f.is_empty()),
-        "every step applies"
-    );
+    // The step that refuses a store finds nothing to refuse in this one;
+    // every step that rewrites applies.
+    for (migration, findings) in &found {
+        assert_eq!(
+            findings.is_empty(),
+            migration.name == "document-deltas",
+            "{}: {findings:?}",
+            migration.name
+        );
+    }
 
     let mut db = Database::open(&data).expect("open the migrated store");
     assert_eq!(

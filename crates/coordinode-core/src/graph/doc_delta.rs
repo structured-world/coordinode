@@ -1,19 +1,39 @@
 //! Document merge operand types for path-targeted partial updates.
 //!
-//! `DocDelta` operands are written via `storage.merge()` on the `node:` partition,
-//! enabling O(1) writes without reading the existing document. The LSM merge
-//! function applies deltas during reads and compaction.
+//! `DocDelta` operands are written via `storage.merge()` on the `node:` partition:
+//! a nested write stores its change alone. The LSM merge function applies
+//! deltas during reads and compaction.
 //!
-//! Wire format: `[0x01, msgpack(DocDelta)]` — prefix byte 0x01 distinguishes
-//! merge operands from full NodeRecords (prefix 0x00).
+//! Wire format: `[PREFIX_DOC_DELTA, msgpack(DocDelta)]`. The prefix byte tells a
+//! merge operand from a full NodeRecord (prefix 0x00), and names the rules its
+//! path is walked by: an operand written under other rules carries another
+//! prefix and is never applied by these.
 
 use serde::{Deserialize, Serialize};
 
 /// Prefix byte for a full NodeRecord (PUT value).
 pub const PREFIX_NODE_RECORD: u8 = 0x00;
 
-/// Prefix byte for a DocDelta merge operand.
-pub const PREFIX_DOC_DELTA: u8 = 0x01;
+/// Prefix byte for a DocDelta merge operand, applied by this build's rules: a
+/// path walks maps by key and lists by position, and replaces nothing in its
+/// way.
+pub const PREFIX_DOC_DELTA: u8 = 0x02;
+
+/// Prefix byte of the merge operands release 0.10 wrote. Its paths walked
+/// maps only and made a map of whatever else stood in their way, so the same
+/// operand over the same record means another document here. This build
+/// never applies one: a store holding any is brought forward by the offline
+/// migration, or refused.
+pub const PREFIX_DOC_DELTA_0_10: u8 = 0x01;
+
+/// Whether `data`, a stored value or merge operand of a node, is a merge
+/// operand of either prefix: no record starts with these bytes.
+pub fn is_delta_operand(data: &[u8]) -> bool {
+    matches!(
+        data.first(),
+        Some(&PREFIX_DOC_DELTA | &PREFIX_DOC_DELTA_0_10)
+    )
+}
 
 /// Where a DocDelta path is rooted within a `NodeRecord`.
 ///

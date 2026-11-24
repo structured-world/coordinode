@@ -14,7 +14,7 @@
 //!   Used for node degree cache, analytics counters. Conflict-free by construction.
 
 use coordinode_core::graph::doc_delta::{
-    DocDelta, PREFIX_DOC_DELTA, PREFIX_NODE_RECORD, PathTarget,
+    DocDelta, PREFIX_DOC_DELTA, PREFIX_DOC_DELTA_0_10, PREFIX_NODE_RECORD, PathTarget,
 };
 use coordinode_core::graph::edge::PostingList;
 use coordinode_core::graph::node::NodeRecord;
@@ -254,6 +254,10 @@ impl DocumentMerge {
 
                     apply_delta_to_record_batched(rec, &delta, &mut extra_doc);
                 }
+                // An operand of release 0.10, whose paths were walked by
+                // other rules: never applied here. A store holding one was
+                // not brought forward by the offline migration.
+                PREFIX_DOC_DELTA_0_10 => return Err(LsmError::MergeOperator),
                 _ => {
                     // Unknown prefix — flush and treat as legacy NodeRecord.
                     if let (Some(doc), Some(rec)) = (extra_doc.take(), &mut record) {

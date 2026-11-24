@@ -42,7 +42,7 @@ fn survey(data: &Path) -> anyhow::Result<Vec<Finding>> {
         if named > 0 {
             findings.push(Finding {
                 path,
-                detail: format!("{named} units naming no namespace"),
+                detail: format!("{named} units as 0.10.1 wrote them"),
             });
         }
     }
@@ -59,8 +59,9 @@ fn apply(finding: &Finding, backup: &Backup) -> anyhow::Result<()> {
     oplog::replace(&finding.path, &segment, backup)
 }
 
-/// The segment with every unit that names no namespace given the marker,
-/// and how many were. A frame that neither reads now nor reads once named
+/// The segment with every unit that names no namespace given the marker
+/// and every whole-property delta of 0.10.1 carried under this build's mark,
+/// and how many units changed. A frame that neither reads now nor reads once named
 /// stops the migration: rewriting around it would hide what it is.
 fn name_segment(path: &Path, mut segment: Segment) -> anyhow::Result<(usize, Segment)> {
     let mut named = 0;
@@ -69,12 +70,19 @@ fn name_segment(path: &Path, mut segment: Segment) -> anyhow::Result<(usize, Seg
             let OplogOp::Unit { frame } = op else {
                 continue;
             };
-            if let Some(new) = name_unit(frame)
-                .with_context(|| format!("log entry {} in {}", entry.index, path.display()))?
-            {
+            let at = || format!("log entry {} in {}", entry.index, path.display());
+            let mut changed = false;
+            if let Some(new) = name_unit(frame).with_context(at)? {
                 *frame = new;
-                named += 1;
+                changed = true;
             }
+            // A whole-property delta of 0.10.1 is carried under this
+            // build's mark in the same pass.
+            if let Some(new) = super::document_deltas::carry_unit(frame).with_context(at)? {
+                *frame = new;
+                changed = true;
+            }
+            named += usize::from(changed);
         }
     }
     Ok((named, segment))

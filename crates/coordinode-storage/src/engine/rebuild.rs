@@ -270,6 +270,57 @@ pub fn tree_keys_under(
         .collect()
 }
 
+/// Hand `visit` every version and merge operand the tree of partition
+/// `part` at the directory `from` under the endpoints of `config` holds,
+/// each at its own sequence number, oldest first, and change nothing: what
+/// a caller reads of a tree before deciding whether it can be rewritten.
+/// The tree is closed to everything else.
+///
+/// # Errors
+///
+/// The tree cannot be opened or read, or `visit` refuses a version.
+pub fn scan_tree_versions(
+    config: &crate::engine::config::StorageConfig,
+    part: crate::engine::partition::Partition,
+    from: &Path,
+    visit: &mut dyn FnMut(StoredVersion<'_>) -> StorageResult<()>,
+) -> StorageResult<()> {
+    let tree = config
+        .tree_config_at(
+            part,
+            from,
+            lsm_tree::SharedSequenceNumberGenerator::from(
+                lsm_tree::SequenceNumberCounter::default(),
+            ),
+            None,
+        )
+        .open()?;
+    for event in tree_history(&tree)? {
+        match event {
+            ScanSinceEvent::Insert { key, value, seqno } => visit(StoredVersion {
+                key: &key,
+                value: &value,
+                seqno,
+                operand: false,
+            })?,
+            ScanSinceEvent::MergeOperand {
+                key,
+                operand,
+                seqno,
+            } => visit(StoredVersion {
+                key: &key,
+                value: &operand,
+                seqno,
+                operand: true,
+            })?,
+            ScanSinceEvent::PointTombstone { .. }
+            | ScanSinceEvent::WeakTombstone { .. }
+            | ScanSinceEvent::RangeTombstone { .. } => {}
+        }
+    }
+    Ok(())
+}
+
 /// The memtable size past which [`rewrite_tree_values`] writes what it
 /// holds to a table, so a large tree is not held in memory whole.
 const REWRITE_FLUSH_BYTES: u64 = 64 * 1024 * 1024;

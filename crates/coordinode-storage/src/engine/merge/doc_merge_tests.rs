@@ -982,3 +982,29 @@ fn doc_merge_base_reset_flushes_extra_doc() {
         "score from base1 should be gone after reset"
     );
 }
+
+/// An operand under the mark of release 0.10 is never applied: its path was
+/// written for other rules, so the merge refuses it whatever it holds, over
+/// a record and without one, and a record cannot be read from it.
+#[test]
+fn an_operand_of_release_0_10_is_refused_not_applied() {
+    let op = DocumentMerge;
+    let delta = DocDelta::SetPath {
+        target: PathTarget::Extra,
+        path: vec!["config".into(), "ssid".into()],
+        value: rmpv::Value::String("home".into()),
+    };
+    let now = delta.encode().expect("encode delta");
+    assert_eq!(now[0], PREFIX_DOC_DELTA);
+    let mut old = now.clone();
+    old[0] = PREFIX_DOC_DELTA_0_10;
+
+    assert!(op.fold(None, &[&old]).is_err());
+    let base = encode_rec(&make_record_with_doc("config", make_rmpv_map(vec![])));
+    assert!(op.fold(Some(&base), &[&old]).is_err());
+    assert!(op.fold(Some(&base), &[&now, &old]).is_err());
+    assert!(NodeRecord::from_msgpack(&old).is_err());
+    assert!(NodeRecord::labels_from_msgpack(&old).is_err());
+    // The same bytes under this build's mark are applied.
+    op.fold(Some(&base), &[&now]).expect("merge");
+}
