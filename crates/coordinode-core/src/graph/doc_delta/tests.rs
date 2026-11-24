@@ -392,3 +392,188 @@ fn encode_decode_roundtrip() {
         assert_eq!(&decoded, delta, "roundtrip failed for {delta:?}");
     }
 }
+
+// --- A path through a list ---
+
+fn path(fields: &[&str]) -> Vec<String> {
+    fields.iter().map(|f| (*f).to_string()).collect()
+}
+
+fn set(fields: &[&str], value: rmpv::Value) -> DocDelta {
+    DocDelta::SetPath {
+        target: PathTarget::Extra,
+        path: path(fields),
+        value,
+    }
+}
+
+fn list_of_records() -> rmpv::Value {
+    make_map(vec![(
+        "ops",
+        rmpv::Value::Array(vec![
+            make_map(vec![
+                ("node", rmpv::Value::from(1)),
+                ("x", rmpv::Value::from(1)),
+            ]),
+            make_map(vec![("node", rmpv::Value::from(2))]),
+        ]),
+    )])
+}
+
+/// A number names the position of an element where the path stands in a
+/// list: the write changes that element and nothing else of the list.
+#[test]
+fn a_number_in_a_list_is_a_position() {
+    let mut doc = list_of_records();
+    assert!(set(&["ops", "1", "node"], rmpv::Value::from(9)).apply(&mut doc));
+    assert_eq!(
+        doc,
+        make_map(vec![(
+            "ops",
+            rmpv::Value::Array(vec![
+                make_map(vec![
+                    ("node", rmpv::Value::from(1)),
+                    ("x", rmpv::Value::from(1))
+                ]),
+                make_map(vec![("node", rmpv::Value::from(9))]),
+            ]),
+        )])
+    );
+    // The element itself is replaced by a write naming its position.
+    assert!(set(&["ops", "0"], rmpv::Value::from(7)).apply(&mut doc));
+    assert_eq!(
+        doc,
+        make_map(vec![(
+            "ops",
+            rmpv::Value::Array(vec![
+                rmpv::Value::from(7),
+                make_map(vec![("node", rmpv::Value::from(9))]),
+            ]),
+        )])
+    );
+}
+
+/// The same number is a field's name where the path stands in a map.
+#[test]
+fn a_number_in_a_map_is_a_field() {
+    let mut doc = make_map(vec![(
+        "groups",
+        rmpv::Value::Array(vec![make_map(vec![(
+            "7",
+            make_map(vec![("ops", rmpv::Value::Array(vec![]))]),
+        )])]),
+    )]);
+    let push = DocDelta::ArrayPush {
+        target: PathTarget::Extra,
+        path: path(&["groups", "0", "7", "ops"]),
+        value: rmpv::Value::from(1),
+    };
+    assert!(push.apply(&mut doc));
+    assert_eq!(
+        doc,
+        make_map(vec![(
+            "groups",
+            rmpv::Value::Array(vec![make_map(vec![(
+                "7",
+                make_map(vec![(
+                    "ops",
+                    rmpv::Value::Array(vec![rmpv::Value::from(1)])
+                )]),
+            )])]),
+        )])
+    );
+}
+
+/// A delete through a list removes the field of the element it names, and
+/// a delete naming a position removes that element.
+#[test]
+fn a_delete_reaches_into_and_removes_elements() {
+    let mut doc = list_of_records();
+    let remove = |fields: &[&str]| DocDelta::DeletePath {
+        target: PathTarget::Extra,
+        path: path(fields),
+    };
+    assert!(remove(&["ops", "0", "x"]).apply(&mut doc));
+    assert!(remove(&["ops", "1"]).apply(&mut doc));
+    assert_eq!(
+        doc,
+        make_map(vec![(
+            "ops",
+            rmpv::Value::Array(vec![make_map(vec![("node", rmpv::Value::from(1))])]),
+        )])
+    );
+}
+
+/// A field that names nothing in a list leaves the document as it was: a
+/// position past the list, a name, a number written another way. The list
+/// stays a list.
+#[test]
+fn a_field_that_names_nothing_in_a_list_changes_nothing() {
+    let before = list_of_records();
+    for fields in [
+        &["ops", "2", "node"][..],
+        &["ops", "first", "node"],
+        &["ops", "01", "node"],
+        &["ops", "5"],
+    ] {
+        let mut doc = before.clone();
+        assert!(
+            !set(fields, rmpv::Value::from(1)).apply(&mut doc),
+            "{fields:?}"
+        );
+        assert_eq!(doc, before, "{fields:?}");
+    }
+    // A missing field of a map is still made on the way.
+    let mut doc = before.clone();
+    assert!(set(&["ops", "0", "meta", "by"], rmpv::Value::from(1)).apply(&mut doc));
+    // A write through a scalar makes a map of it; a caller holding the
+    // document sees that it would, before applying.
+    assert!(crosses_scalar(
+        &before,
+        &path(&["ops", "0", "node", "deep"])
+    ));
+    assert!(!crosses_scalar(&before, &path(&["ops", "0", "node"])));
+    assert!(!crosses_scalar(&before, &path(&["ops", "0", "meta", "by"])));
+    assert!(!crosses_scalar(&before, &path(&["ops", "9", "node"])));
+}
+
+/// What a list holds is found by value: a number whatever holds it, a map
+/// whatever the order of its fields.
+#[test]
+fn add_to_set_and_pull_find_a_value_by_what_it_is() {
+    let record = |first: &str, second: &str| {
+        make_map(vec![
+            (first, rmpv::Value::from(1)),
+            (second, rmpv::Value::from(1)),
+        ])
+    };
+    let mut doc = make_map(vec![(
+        "tags",
+        rmpv::Value::Array(vec![rmpv::Value::from(1), record("a", "b")]),
+    )]);
+    let add = |value: rmpv::Value| DocDelta::ArrayAddToSet {
+        target: PathTarget::Extra,
+        path: path(&["tags"]),
+        value,
+    };
+    assert!(
+        !add(rmpv::Value::F64(1.0)).apply(&mut doc),
+        "1.0 is the 1 held"
+    );
+    assert!(!add(record("b", "a")).apply(&mut doc), "the same fields");
+    assert!(add(rmpv::Value::F64(1.5)).apply(&mut doc));
+    let pull = |value: rmpv::Value| DocDelta::ArrayPull {
+        target: PathTarget::Extra,
+        path: path(&["tags"]),
+        value,
+    };
+    assert!(pull(record("b", "a")).apply(&mut doc));
+    assert!(pull(rmpv::Value::F64(1.0)).apply(&mut doc));
+    assert_eq!(
+        doc,
+        make_map(vec![(
+            "tags",
+            rmpv::Value::Array(vec![rmpv::Value::F64(1.5)])
+        )])
+    );
+}

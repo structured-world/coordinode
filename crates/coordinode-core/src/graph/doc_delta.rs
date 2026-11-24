@@ -157,14 +157,28 @@ impl DocDelta {
     /// Returns `true` if the document was modified.
     pub fn apply(&self, doc: &mut rmpv::Value) -> bool {
         match self {
-            DocDelta::SetPath { path, value, .. } => set_at_path(doc, path, value.clone()),
-            DocDelta::DeletePath { path, .. } => delete_at_path(doc, path),
-            DocDelta::ArrayPush { path, value, .. } => array_push(doc, path, value.clone()),
-            DocDelta::ArrayPull { path, value, .. } => array_pull(doc, path, value),
-            DocDelta::ArrayAddToSet { path, value, .. } => {
-                array_add_to_set(doc, path, value.clone())
-            }
-            DocDelta::Increment { path, amount, .. } => increment(doc, path, *amount),
+            DocDelta::SetPath { path, .. }
+            | DocDelta::DeletePath { path, .. }
+            | DocDelta::ArrayPush { path, .. }
+            | DocDelta::ArrayPull { path, .. }
+            | DocDelta::ArrayAddToSet { path, .. }
+            | DocDelta::Increment { path, .. } => self.apply_at(doc, path),
+            DocDelta::RemoveProperty { .. } | DocDelta::SetProperty { .. } => false,
+        }
+    }
+
+    /// Apply this delta to `doc` at `path` instead of its own path: what a
+    /// caller holding one property's document does with a delta addressed
+    /// from above it. Returns `true` if the document was modified; `false`
+    /// also for a path that leads nowhere in `doc`, which is left as it was.
+    pub fn apply_at(&self, doc: &mut rmpv::Value, path: &[String]) -> bool {
+        match self {
+            DocDelta::SetPath { value, .. } => set_at_path(doc, path, value.clone()),
+            DocDelta::DeletePath { .. } => delete_at_path(doc, path),
+            DocDelta::ArrayPush { value, .. } => array_push(doc, path, value.clone()),
+            DocDelta::ArrayPull { value, .. } => array_pull(doc, path, value),
+            DocDelta::ArrayAddToSet { value, .. } => array_add_to_set(doc, path, value.clone()),
+            DocDelta::Increment { amount, .. } => increment(doc, path, *amount),
             // Whole-property deltas are handled at the merge function level
             // (NodeRecord), not on the rmpv::Value document. No-op here.
             DocDelta::RemoveProperty { .. } | DocDelta::SetProperty { .. } => false,
@@ -173,107 +187,218 @@ impl DocDelta {
 }
 
 // --- Path manipulation helpers ---
+//
+// A path names its way through a document one field at a time, and the
+// container it stands in decides what a field is: in a map, a key; in a
+// list, the position of an element, when the field is a number within the
+// list. A field that names nothing in a list (a position past it, a name)
+// leads nowhere: the delta then changes nothing, and the list stays a list.
+// A write through anything else that is no map, a scalar included, makes a
+// map of it, as it makes one of a missing value.
 
-/// Set a value at a dotted path, creating intermediate maps if needed.
+/// Whether two values of a document are the same value: maps by their
+/// fields, lists by position, numbers by the value they represent. What
+/// `doc_pull` removes and `doc_add_to_set` finds present.
+fn same(a: &rmpv::Value, b: &rmpv::Value) -> bool {
+    crate::schema::members::same_document::<&str>(a, b, &[])
+}
+
+/// The position `field` names in a list of `len` elements.
+fn position(field: &str, len: usize) -> Option<usize> {
+    // Only the plain decimal form: "+1" and "01" are names, not positions.
+    let plain =
+        field == "0" || (!field.starts_with('0') && field.bytes().all(|b| b.is_ascii_digit()));
+    field.parse::<usize>().ok().filter(|at| plain && *at < len)
+}
+
+/// The value field `field` of `container` names, if it names one.
+fn child<'a>(container: &'a mut rmpv::Value, field: &str) -> Option<&'a mut rmpv::Value> {
+    match container {
+        rmpv::Value::Map(entries) => entries
+            .iter_mut()
+            .find(|(key, _)| key.as_str() == Some(field))
+            .map(|(_, value)| value),
+        rmpv::Value::Array(items) => {
+            let at = position(field, items.len())?;
+            items.get_mut(at)
+        }
+        _ => None,
+    }
+}
+
+/// Navigate to the value at `path`. `None` when the path leads nowhere.
+fn navigate_to<'a>(doc: &'a mut rmpv::Value, path: &[String]) -> Option<&'a mut rmpv::Value> {
+    let mut current = doc;
+    for field in path {
+        current = child(current, field)?;
+    }
+    Some(current)
+}
+
+/// Navigate to the value at `path`, making the maps a write needs on its
+/// way: a value there that is neither a map nor a list becomes a map.
+/// `None` when the path leads through a list it names nothing in.
+fn ensure_path<'a>(doc: &'a mut rmpv::Value, path: &[String]) -> Option<&'a mut rmpv::Value> {
+    let mut current = doc;
+    for field in path {
+        current = field_for_write(current, field)?;
+    }
+    Some(current)
+}
+
+/// The value field `field` of `container` names for a write: made, absent,
+/// when `container` is a map, which anything but a list becomes. `None` in
+/// a list the field names no element of.
+fn field_for_write<'a>(container: &'a mut rmpv::Value, field: &str) -> Option<&'a mut rmpv::Value> {
+    if !matches!(container, rmpv::Value::Map(_) | rmpv::Value::Array(_)) {
+        *container = rmpv::Value::Map(Vec::new());
+    }
+    match container {
+        rmpv::Value::Map(entries) => {
+            let at = match entries
+                .iter()
+                .position(|(key, _)| key.as_str() == Some(field))
+            {
+                Some(at) => at,
+                None => {
+                    entries.push((rmpv::Value::String(field.into()), rmpv::Value::Nil));
+                    entries.len() - 1
+                }
+            };
+            Some(&mut entries[at].1)
+        }
+        other => child(other, field),
+    }
+}
+
+/// Set a value at a path, creating intermediate maps where a field of a
+/// map is missing.
 ///
 /// Empty path = replace the entire document at the root. Combined with
 /// `PathTarget::PropField(fid)`, this lets callers replace `props[fid]`
 /// wholesale with a new value (used by e.g. ATTACH DOCUMENT when promoting
 /// a graph node back into a single-segment nested property).
 fn set_at_path(doc: &mut rmpv::Value, path: &[String], value: rmpv::Value) -> bool {
-    if path.is_empty() {
-        *doc = value;
-        return true;
+    match path.is_empty() {
+        true => {
+            *doc = value;
+            true
+        }
+        false => match ensure_path(doc, path) {
+            Some(held) => {
+                *held = value;
+                true
+            }
+            None => false,
+        },
     }
-
-    if path.len() == 1 {
-        return set_map_key(doc, &path[0], value);
-    }
-
-    // Navigate to the parent, creating intermediate maps as needed.
-    let parent = ensure_path(doc, &path[..path.len() - 1]);
-    set_map_key(parent, &path[path.len() - 1], value)
 }
 
-/// Delete a value at a dotted path. Returns true if something was removed.
+/// Delete the value at a path: a field of a map, or an element of a list,
+/// those after it moving down. Returns true if something was removed.
 fn delete_at_path(doc: &mut rmpv::Value, path: &[String]) -> bool {
-    if path.is_empty() {
+    let Some((last, above)) = path.split_last() else {
         return false;
-    }
-
-    if path.len() == 1 {
-        return remove_map_key(doc, &path[0]);
-    }
-
-    // Navigate to the parent (don't create intermediates for delete).
-    let parent = match navigate_to(doc, &path[..path.len() - 1]) {
-        Some(v) => v,
-        None => return false, // Path doesn't exist — idempotent no-op.
     };
-    remove_map_key(parent, &path[path.len() - 1])
+    // No intermediate is made for a delete: a path that leads nowhere has
+    // nothing to remove.
+    match navigate_to(doc, above) {
+        Some(rmpv::Value::Map(entries)) => {
+            let before = entries.len();
+            entries.retain(|(key, _)| key.as_str() != Some(last));
+            entries.len() < before
+        }
+        Some(rmpv::Value::Array(items)) => match position(last, items.len()) {
+            Some(at) => {
+                items.remove(at);
+                true
+            }
+            None => false,
+        },
+        _ => false,
+    }
 }
 
-/// Push a value onto an array at path, creating the array if needed.
-fn array_push(doc: &mut rmpv::Value, path: &[String], value: rmpv::Value) -> bool {
-    let target = ensure_path(doc, path);
+/// The list at `path` for a write that adds to it: whatever stands there
+/// that is no list becomes an empty one. `None` when the path leads
+/// nowhere.
+fn list_at<'a>(doc: &'a mut rmpv::Value, path: &[String]) -> Option<&'a mut Vec<rmpv::Value>> {
+    let target = ensure_path(doc, path)?;
+    if !target.is_array() {
+        *target = rmpv::Value::Array(Vec::new());
+    }
     match target {
-        rmpv::Value::Array(arr) => {
-            arr.push(value);
-            true
-        }
-        rmpv::Value::Nil => {
-            // Create array with the single value.
-            *target = rmpv::Value::Array(vec![value]);
-            true
-        }
-        _ => {
-            // Target exists but is not an array — replace with array.
-            *target = rmpv::Value::Array(vec![value]);
-            true
-        }
+        rmpv::Value::Array(items) => Some(items),
+        _ => None,
     }
 }
 
-/// Remove first occurrence of a value from an array at path.
+/// Whether a write at `path` would pass through, and so replace, a value
+/// of `doc` that is neither a map, a list nor absent. A caller holding the
+/// document refuses such a write instead of applying it.
+pub fn crosses_scalar(doc: &rmpv::Value, path: &[String]) -> bool {
+    let mut current = doc;
+    for field in path {
+        current = match current {
+            rmpv::Value::Nil => return false,
+            rmpv::Value::Map(entries) => {
+                match entries
+                    .iter()
+                    .find(|(key, _)| key.as_str() == Some(field.as_str()))
+                {
+                    Some((_, value)) => value,
+                    None => return false,
+                }
+            }
+            rmpv::Value::Array(items) => match position(field, items.len()) {
+                Some(at) => &items[at],
+                None => return false,
+            },
+            _ => return true,
+        };
+    }
+    false
+}
+
+/// Push a value onto the list at path, creating the list if it is absent.
+fn array_push(doc: &mut rmpv::Value, path: &[String], value: rmpv::Value) -> bool {
+    match list_at(doc, path) {
+        Some(items) => {
+            items.push(value);
+            true
+        }
+        None => false,
+    }
+}
+
+/// Remove the first occurrence of a value from the list at path.
 fn array_pull(doc: &mut rmpv::Value, path: &[String], value: &rmpv::Value) -> bool {
-    let target = match navigate_to(doc, path) {
-        Some(v) => v,
-        None => return false,
-    };
-    if let rmpv::Value::Array(arr) = target
-        && let Some(pos) = arr.iter().position(|v| v == value)
+    if let Some(rmpv::Value::Array(items)) = navigate_to(doc, path)
+        && let Some(at) = items.iter().position(|held| same(held, value))
     {
-        arr.remove(pos);
+        items.remove(at);
         return true;
     }
     false
 }
 
-/// Add value to array only if not already present.
+/// Add a value to the list at path only if it does not hold it already.
 fn array_add_to_set(doc: &mut rmpv::Value, path: &[String], value: rmpv::Value) -> bool {
-    let target = ensure_path(doc, path);
-    match target {
-        rmpv::Value::Array(arr) => {
-            if arr.contains(&value) {
-                return false; // Already present — no-op.
-            }
-            arr.push(value);
+    match list_at(doc, path) {
+        Some(items) if items.iter().any(|held| same(held, &value)) => false,
+        Some(items) => {
+            items.push(value);
             true
         }
-        rmpv::Value::Nil => {
-            *target = rmpv::Value::Array(vec![value]);
-            true
-        }
-        _ => {
-            *target = rmpv::Value::Array(vec![value]);
-            true
-        }
+        None => false,
     }
 }
 
 /// Atomic increment of a numeric value at path.
 fn increment(doc: &mut rmpv::Value, path: &[String], amount: f64) -> bool {
-    let target = ensure_path(doc, path);
+    let Some(target) = ensure_path(doc, path) else {
+        return false;
+    };
     match target {
         rmpv::Value::Integer(n) => {
             let current = n.as_f64().unwrap_or(0.0);
@@ -303,94 +428,8 @@ fn increment(doc: &mut rmpv::Value, path: &[String], amount: f64) -> bool {
             }
             true
         }
-        _ => false, // Non-numeric — can't increment.
+        _ => false, // Non-numeric: can't increment.
     }
-}
-
-/// Navigate to a value at path, returning a mutable reference.
-/// Does NOT create intermediate maps — returns None if path doesn't exist.
-fn navigate_to<'a>(doc: &'a mut rmpv::Value, path: &[String]) -> Option<&'a mut rmpv::Value> {
-    let mut current = doc;
-    for segment in path {
-        current = match current {
-            rmpv::Value::Map(entries) => {
-                let key = rmpv::Value::String(segment.as_str().into());
-                entries
-                    .iter_mut()
-                    .find(|(k, _)| *k == key)
-                    .map(|(_, v)| v)?
-            }
-            _ => return None,
-        };
-    }
-    Some(current)
-}
-
-/// Navigate to a value at path, creating empty maps for missing segments.
-fn ensure_path<'a>(doc: &'a mut rmpv::Value, path: &[String]) -> &'a mut rmpv::Value {
-    let mut current = doc;
-    for segment in path {
-        // Ensure current is a map.
-        if !matches!(current, rmpv::Value::Map(_)) {
-            *current = rmpv::Value::Map(Vec::new());
-        }
-
-        let key = rmpv::Value::String(segment.as_str().into());
-
-        // Find or insert the key.
-        let entries = match current {
-            rmpv::Value::Map(entries) => entries,
-            _ => unreachable!("just ensured it's a Map"),
-        };
-
-        let idx = entries.iter().position(|(k, _)| *k == key);
-        let idx = match idx {
-            Some(i) => i,
-            None => {
-                entries.push((key, rmpv::Value::Nil));
-                entries.len() - 1
-            }
-        };
-
-        current = &mut entries[idx].1;
-    }
-    current
-}
-
-/// Set a key in a map value. Creates the map if the value isn't one.
-fn set_map_key(doc: &mut rmpv::Value, key: &str, value: rmpv::Value) -> bool {
-    if !matches!(doc, rmpv::Value::Map(_)) {
-        *doc = rmpv::Value::Map(Vec::new());
-    }
-
-    let rmpv_key = rmpv::Value::String(key.into());
-    let entries = match doc {
-        rmpv::Value::Map(entries) => entries,
-        _ => unreachable!(),
-    };
-
-    // Update existing or insert new.
-    for (k, v) in entries.iter_mut() {
-        if *k == rmpv_key {
-            *v = value;
-            return true;
-        }
-    }
-    entries.push((rmpv_key, value));
-    true
-}
-
-/// Remove a key from a map. Returns true if key was found and removed.
-fn remove_map_key(doc: &mut rmpv::Value, key: &str) -> bool {
-    let entries = match doc {
-        rmpv::Value::Map(entries) => entries,
-        _ => return false,
-    };
-
-    let rmpv_key = rmpv::Value::String(key.into());
-    let len_before = entries.len();
-    entries.retain(|(k, _)| *k != rmpv_key);
-    entries.len() < len_before
 }
 
 #[cfg(test)]
