@@ -21269,20 +21269,21 @@ fn declared_below<'d>(declared: &'d [String], written: &[String]) -> Option<&'d 
 }
 
 /// What is left of the list declared at `declared` below a write at
-/// `written` of `document`, both from the property down, as the document
-/// stands: `None` when the two part ways. Where the write meets a list its
+/// `written` of `document` (`None` for a property without a value), both
+/// from the property down, as the document stands: `None` when the two
+/// part ways. Where the write meets a list its
 /// field is the position of an element, which a declared path passes
 /// through without naming; where it meets a map, or nothing, its field is a
 /// key, and the declaration names the same key or the two part. So a number
 /// written into a list never stands for a key the declaration names.
 fn declared_inside<'d>(
-    document: &rmpv::Value,
+    document: Option<&rmpv::Value>,
     declared: &'d [String],
     written: &[String],
 ) -> Option<&'d [String]> {
     use coordinode_core::graph::doc_delta::DocDelta;
     let mut at = 0;
-    let mut current = (!document.is_nil()).then_some(document);
+    let mut current = document;
     for field in written {
         let in_list = matches!(current, Some(rmpv::Value::Array(_)));
         if !in_list {
@@ -21348,32 +21349,20 @@ fn judge_path_write(
 ) -> Result<PathWrite, ExecutionError> {
     use coordinode_core::graph::doc_delta::{DocDelta, Unfit};
     use coordinode_core::schema::members::same_document;
-    let mut document = match crate::index::registry::record_lookup(record, interner)(&path[0]) {
-        Some(Value::Document(document)) => document,
-        Some(Value::Null) | None => rmpv::Value::Nil,
-        Some(other) => other.to_rmpv(),
-    };
+    // What the property holds, read where it lies: `None` for a property
+    // without a value, which no value of a document stands for. A null it
+    // holds is a value. The merge meets the same: a declared property by
+    // its field, one stored by its name as a field of the overflow map.
+    let held = interner
+        .lookup(&path[0])
+        .and_then(|field| record.get(field))
+        .or_else(|| record.get_extra(&path[0]))
+        .map(|value| match value {
+            Value::Document(document) => std::borrow::Cow::Borrowed(document),
+            other => std::borrow::Cow::Owned(other.to_rmpv()),
+        });
     let below = &path[1..];
-    // Judged on the document the merge will apply the delta to: a property
-    // stored by its name is a field of the overflow map, where a stored
-    // null stands as a value.
-    let fits = if stored_by_name(schema, &path[0]) {
-        let held = crate::index::registry::record_lookup(record, interner)(&path[0]);
-        let overflow = rmpv::Value::Map(
-            held.map(|value| {
-                let value = match value {
-                    Value::Document(document) => document,
-                    other => other.to_rmpv(),
-                };
-                (rmpv::Value::String(path[0].as_str().into()), value)
-            })
-            .into_iter()
-            .collect(),
-        );
-        delta.fits_at(&overflow, path)
-    } else {
-        delta.fits_at(&document, below)
-    };
+    let fits = delta.fits_at(held.as_deref(), below);
     fits.map_err(|unfit| {
         let path = path.join(".");
         match unfit {
@@ -21384,20 +21373,25 @@ fn judge_path_write(
     let Some(def) = members_touched(schema, path) else {
         return Ok(PathWrite::AsWritten);
     };
+    // The write can change a declared list: it is judged on a copy.
+    let mut document = held.map(std::borrow::Cow::into_owned);
     // The declared lists inside each member of the list written to, as the
     // document stands: what a field of the path is, a key or a position,
     // is read off the container it meets there.
     let inner: Vec<&[String]> = def
         .unordered
         .iter()
-        .filter_map(|declared| declared_inside(&document, declared, below))
+        .filter_map(|declared| declared_inside(document.as_ref(), declared, below))
         .filter(|rest| !rest.is_empty())
         .collect();
     let mut staged = PathWrite::AsWritten;
     if let (DocDelta::ArrayAddToSet { value, .. } | DocDelta::ArrayPull { value, .. }, false) =
         (delta, inner.is_empty())
     {
-        let held = match DocDelta::value_at(&document, below) {
+        let list = document
+            .as_ref()
+            .and_then(|document| DocDelta::value_at(document, below));
+        let held = match list {
             Some(rmpv::Value::Array(items)) => {
                 items.iter().find(|item| same_document(item, value, &inner))
             }
@@ -21420,10 +21414,11 @@ fn judge_path_write(
     }
     match &staged {
         PathWrite::Nothing => return Ok(staged),
-        PathWrite::Instead(instead) => instead.apply_at(&mut document, below),
-        PathWrite::AsWritten => delta.apply_at(&mut document, below),
+        PathWrite::Instead(instead) => instead.apply_held(&mut document, below),
+        PathWrite::AsWritten => delta.apply_held(&mut document, below),
     };
-    validate_members(&path[0], &Value::Document(document), def).map_err(schema_refusal)?;
+    let after = Value::Document(document.unwrap_or(rmpv::Value::Nil));
+    validate_members(&path[0], &after, def).map_err(schema_refusal)?;
     Ok(staged)
 }
 

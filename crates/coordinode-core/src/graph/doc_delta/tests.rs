@@ -520,7 +520,7 @@ fn a_path_that_leads_nowhere_changes_nothing() {
     ] {
         let write = set(fields, rmpv::Value::from(1));
         assert_eq!(
-            write.fits_at(&before, &path(fields)),
+            write.fits_at(Some(&before), &path(fields)),
             Err(Unfit::NotTraversable),
             "{fields:?}"
         );
@@ -535,7 +535,7 @@ fn a_path_that_leads_nowhere_changes_nothing() {
     };
     for fields in [&["ops", "0", "node"][..], &["ops", "0"]] {
         assert_eq!(
-            push(fields).fits_at(&before, &path(fields)),
+            push(fields).fits_at(Some(&before), &path(fields)),
             Err(Unfit::TypeMismatch),
             "{fields:?}"
         );
@@ -547,11 +547,21 @@ fn a_path_that_leads_nowhere_changes_nothing() {
     // stands.
     for fields in [&["ops", "0", "meta", "by"][..], &["ops", "1", "node"]] {
         let write = set(fields, rmpv::Value::from(1));
-        assert_eq!(write.fits_at(&before, &path(fields)), Ok(()), "{fields:?}");
+        assert_eq!(
+            write.fits_at(Some(&before), &path(fields)),
+            Ok(()),
+            "{fields:?}"
+        );
         assert!(write.apply(&mut before.clone()), "{fields:?}");
     }
-    assert_eq!(push(&["ops"]).fits_at(&before, &path(&["ops"])), Ok(()));
-    assert_eq!(push(&["tags"]).fits_at(&before, &path(&["tags"])), Ok(()));
+    assert_eq!(
+        push(&["ops"]).fits_at(Some(&before), &path(&["ops"])),
+        Ok(())
+    );
+    assert_eq!(
+        push(&["tags"]).fits_at(Some(&before), &path(&["tags"])),
+        Ok(())
+    );
     assert!(push(&["tags"]).apply(&mut before.clone()));
 }
 
@@ -629,7 +639,11 @@ fn absent_null_wrong_kind_and_scalar_on_the_way_are_told_apart() {
         amount: 1.0,
     };
     let refused = |delta: &DocDelta, fields: &[&str], why: Unfit| {
-        assert_eq!(delta.fits_at(&doc, &at(fields)), Err(why), "{delta:?}");
+        assert_eq!(
+            delta.fits_at(Some(&doc), &at(fields)),
+            Err(why),
+            "{delta:?}"
+        );
         let mut after = doc.clone();
         assert!(!delta.apply(&mut after), "{delta:?}");
         assert_eq!(after, doc, "{delta:?}");
@@ -656,12 +670,12 @@ fn absent_null_wrong_kind_and_scalar_on_the_way_are_told_apart() {
     }
     // Nothing standing there: a removal removes nothing, a write makes it.
     for fields in [&["absent"][..], &["meta", "absent"], &["absent", "deep"]] {
-        assert_eq!(pull(fields).fits_at(&doc, &at(fields)), Ok(()));
+        assert_eq!(pull(fields).fits_at(Some(&doc), &at(fields)), Ok(()));
         let mut after = doc.clone();
         assert!(!pull(fields).apply(&mut after));
         assert_eq!(after, doc);
         for delta in [push(fields), add(fields), inc(fields)] {
-            assert_eq!(delta.fits_at(&doc, &at(fields)), Ok(()), "{delta:?}");
+            assert_eq!(delta.fits_at(Some(&doc), &at(fields)), Ok(()), "{delta:?}");
             assert!(delta.apply(&mut doc.clone()), "{delta:?}");
         }
     }
@@ -673,18 +687,47 @@ fn absent_null_wrong_kind_and_scalar_on_the_way_are_told_apart() {
     );
     // A set replaces what stands where its path ends, a null included.
     assert_eq!(
-        set(&["counter"], rmpv::Value::from(1)).fits_at(&doc, &at(&["counter"])),
+        set(&["counter"], rmpv::Value::from(1)).fits_at(Some(&doc), &at(&["counter"])),
         Ok(())
     );
-    // A property without a value has no document: the write makes it.
-    let mut none = rmpv::Value::Nil;
-    assert_eq!(inc(&[]).fits_at(&none, &[]), Ok(()));
-    assert!(push(&["tags"]).apply(&mut none));
+    // A property without a value has no document: the write makes it, a
+    // removal leaves it without.
+    let mut none = None;
+    assert_eq!(inc(&[]).fits_at(None, &[]), Ok(()));
+    assert!(!pull(&["tags"]).apply_to_held(&mut none));
+    assert_eq!(none, None);
+    assert!(push(&["tags"]).apply_to_held(&mut none));
     assert_eq!(
         none,
-        make_map(vec![(
+        Some(make_map(vec![(
             "tags",
             rmpv::Value::Array(vec![rmpv::Value::from(3)])
-        )])
+        )]))
     );
+    // A null the property itself holds is a value, not that absence:
+    // nothing is written below it, and only a set of the property's own
+    // value replaces it.
+    let null = Some(rmpv::Value::Nil);
+    for (delta, fields) in [
+        (set(&["x"], rmpv::Value::from(1)), at(&["x"])),
+        (push(&["tags"]), at(&["tags"])),
+        (inc(&["n"]), at(&["n"])),
+        (pull(&["tags"]), at(&["tags"])),
+    ] {
+        assert_eq!(
+            delta.fits_at(null.as_ref(), &fields),
+            Err(Unfit::NotTraversable),
+            "{delta:?}"
+        );
+        let mut held = null.clone();
+        assert!(!delta.apply_to_held(&mut held), "{delta:?}");
+        assert_eq!(held, null, "{delta:?}");
+    }
+    assert_eq!(
+        inc(&[]).fits_at(null.as_ref(), &[]),
+        Err(Unfit::TypeMismatch)
+    );
+    let mut held = null.clone();
+    assert!(set(&[], rmpv::Value::from(1)).apply_to_held(&mut held));
+    assert_eq!(held, Some(rmpv::Value::from(1)));
 }

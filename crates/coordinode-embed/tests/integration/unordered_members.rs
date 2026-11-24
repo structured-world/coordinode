@@ -1173,3 +1173,87 @@ fn a_removal_and_an_increment_meet_what_stands_there() {
         assert!(outcome.is_ok(), "{label}: {outcome:?}");
     }
 }
+
+/// A document property that holds a null is not a property without a
+/// value: a write below it is refused and the null stays, after a reopen
+/// too, for a property the label declares and for one it stores
+/// undeclared. Below a property that has no value the same write makes the
+/// document. Setting the property itself replaces the null as before.
+#[test]
+fn a_null_a_property_holds_is_not_its_absence() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let labels = ["Declared", "Open"];
+    {
+        let mut db = Database::open(dir.path()).expect("open");
+        let mut declared = LabelSchema::new_node_id("Declared");
+        declared.add_property(PropertyDef::new("key", PropertyType::String));
+        declared.add_property(PropertyDef::new("body", PropertyType::Document));
+        assert!(publish(&db, declared, Intent::Ensure).all_ready());
+        let mut open = LabelSchema::new_node_id("Open");
+        open.set_mode(SchemaMode::Validated);
+        open.add_property(PropertyDef::new("key", PropertyType::String));
+        assert!(publish(&db, open, Intent::Ensure).all_ready());
+        for label in labels {
+            db.execute_cypher_with_params(
+                &format!("CREATE (:{label} {{key: 'null', body: $d}})"),
+                params(vec![("d", Value::Document(Doc::Nil))]),
+            )
+            .expect("create with a null");
+            db.execute_cypher(&format!("CREATE (:{label} {{key: 'none'}})"))
+                .expect("create without");
+        }
+        db.persist().expect("persist");
+    }
+    let mut db = Database::open(dir.path()).expect("reopen");
+    for label in labels {
+        let body = |db: &mut Database, key: &str| {
+            db.execute_cypher(&format!(
+                "MATCH (n:{label}) WHERE n.key = '{key}' RETURN n.body AS body"
+            ))
+            .expect("read")
+            .pop()
+            .and_then(|mut row| row.remove("body"))
+        };
+        assert_eq!(body(&mut db, "null"), Some(Value::Document(Doc::Nil)));
+        for write in [
+            "n.body.x = 1",
+            "doc_push(n.body.tags, 1)",
+            "doc_inc(n.body.count, 1)",
+            "doc_pull(n.body.tags, 1)",
+        ] {
+            let refused = db.execute_cypher(&format!(
+                "MATCH (n:{label}) WHERE n.key = 'null' SET {write}"
+            ));
+            assert!(
+                matches!(&refused, Err(DatabaseError::PathNotTraversable { path }) if path.starts_with("body.")),
+                "{label} {write}: {refused:?}"
+            );
+            assert_eq!(
+                body(&mut db, "null"),
+                Some(Value::Document(Doc::Nil)),
+                "{label} {write}"
+            );
+        }
+        // No value at all: the write makes the document.
+        db.execute_cypher(&format!(
+            "MATCH (n:{label}) WHERE n.key = 'none' SET n.body.x = 1"
+        ))
+        .expect("a write below a property without a value");
+        assert_eq!(
+            body(&mut db, "none"),
+            Some(Value::Document(map(vec![("x", Doc::from(1))]))),
+            "{label}"
+        );
+        // The property itself is set whatever it held.
+        db.execute_cypher_with_params(
+            &format!("MATCH (n:{label}) WHERE n.key = 'null' SET n.body = $d"),
+            params(vec![("d", Value::Document(map(vec![("y", Doc::from(2))])))]),
+        )
+        .expect("set the property");
+        assert_eq!(
+            body(&mut db, "null"),
+            Some(Value::Document(map(vec![("y", Doc::from(2))]))),
+            "{label}"
+        );
+    }
+}

@@ -216,11 +216,12 @@ impl DocDelta {
         Some(current)
     }
 
-    /// Whether this delta can be applied to `doc` at `path`, told apart by
-    /// what stands there. Nothing standing at a field (a map without it, a
-    /// property without a value) is no obstacle: a write makes what it
-    /// needs, a removal finds nothing to remove. A null that is stored is a
-    /// value, not an absence.
+    /// Whether this delta can be applied at `path` of `doc`, the document
+    /// its property holds or `None` for a property without a value, told
+    /// apart by what stands there. Nothing standing at a field (a map
+    /// without it, a property without a value) is no obstacle: a write
+    /// makes what it needs, a removal finds nothing to remove. A null that
+    /// is stored is a value, not an absence, the property's own included.
     ///
     /// # Errors
     ///
@@ -229,7 +230,7 @@ impl DocDelta {
     /// [`Unfit::TypeMismatch`]: the value where the path ends is of another
     /// kind than the delta works on (a list to add to or remove from, a
     /// number to increment).
-    pub fn fits_at(&self, doc: &rmpv::Value, path: &[String]) -> Result<(), Unfit> {
+    pub fn fits_at(&self, doc: Option<&rmpv::Value>, path: &[String]) -> Result<(), Unfit> {
         // Deleting what is not there deletes nothing, wherever the path
         // stops; a whole property is set or removed whatever it held.
         if matches!(
@@ -241,7 +242,7 @@ impl DocDelta {
             return Ok(());
         }
         // `None`: nothing stands here.
-        let mut current = (!doc.is_nil()).then_some(doc);
+        let mut current = doc;
         for field in path {
             current = match current {
                 None => None,
@@ -277,13 +278,54 @@ impl DocDelta {
     /// from above it. Returns `true` if the document was modified; `false`
     /// also for a path that leads nowhere in `doc`, which is left as it was.
     pub fn apply_at(&self, doc: &mut rmpv::Value, path: &[String]) -> bool {
+        self.apply_in(doc, path, Root::Held)
+    }
+
+    /// Apply this delta at `path` of what a property holds: `None` for a
+    /// property without a value, which a write gives one and a removal
+    /// leaves without. A null the property holds is a value: nothing is
+    /// written below it. Returns `true` if `held` was modified.
+    pub fn apply_held(&self, held: &mut Option<rmpv::Value>, path: &[String]) -> bool {
+        match held {
+            Some(doc) => self.apply_in(doc, path, Root::Held),
+            None => {
+                let mut made = rmpv::Value::Nil;
+                let changed = self.apply_in(&mut made, path, Root::Absent);
+                if changed {
+                    *held = Some(made);
+                }
+                changed
+            }
+        }
+    }
+
+    /// [`Self::apply_held`] at this delta's own path.
+    pub fn apply_to_held(&self, held: &mut Option<rmpv::Value>) -> bool {
         match self {
-            DocDelta::SetPath { value, .. } => set_at_path(doc, path, value.clone()),
+            DocDelta::SetPath { path, .. }
+            | DocDelta::DeletePath { path, .. }
+            | DocDelta::ArrayPush { path, .. }
+            | DocDelta::ArrayPull { path, .. }
+            | DocDelta::ArrayAddToSet { path, .. }
+            | DocDelta::Increment { path, .. } => self.apply_held(held, path),
+            DocDelta::RemoveProperty { .. } | DocDelta::SetProperty { .. } => false,
+        }
+    }
+
+    fn apply_in(&self, doc: &mut rmpv::Value, path: &[String], root: Root) -> bool {
+        match self {
+            DocDelta::SetPath { value, .. } => set_at_path(doc, path, root, value.clone()),
+            // Nothing is removed from what is not there.
+            DocDelta::DeletePath { .. } | DocDelta::ArrayPull { .. } if root == Root::Absent => {
+                false
+            }
             DocDelta::DeletePath { .. } => delete_at_path(doc, path),
-            DocDelta::ArrayPush { value, .. } => array_push(doc, path, value.clone()),
+            DocDelta::ArrayPush { value, .. } => array_push(doc, path, root, value.clone()),
             DocDelta::ArrayPull { value, .. } => array_pull(doc, path, value),
-            DocDelta::ArrayAddToSet { value, .. } => array_add_to_set(doc, path, value.clone()),
-            DocDelta::Increment { amount, .. } => increment(doc, path, *amount),
+            DocDelta::ArrayAddToSet { value, .. } => {
+                array_add_to_set(doc, path, root, value.clone())
+            }
+            DocDelta::Increment { amount, .. } => increment(doc, path, root, *amount),
             // Whole-property deltas are handled at the merge function level
             // (NodeRecord), not on the rmpv::Value document. No-op here.
             DocDelta::RemoveProperty { .. } | DocDelta::SetProperty { .. } => false,
@@ -297,7 +339,8 @@ impl DocDelta {
 // container it stands in decides what a field is: in a map, a key; in a
 // list, the position of an element, when the field is a number within the
 // list. Where nothing stands (a map without the field, a property without a
-// value) a write makes the maps down to what it writes, and nothing else: a
+// value, which its caller says and no value of the document stands for) a
+// write makes the maps down to what it writes, and nothing else: a
 // field that names nothing where it stands (a position past a list, a name
 // in a list, anything below a scalar or a stored null) leads nowhere. The
 // delta then changes nothing, and what stood in its way stays as it was. A
@@ -352,11 +395,23 @@ enum Slot<'a> {
     Absent(&'a mut rmpv::Value, &'a [String]),
 }
 
+/// Whether the document a delta is applied to is one its property holds.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Root {
+    /// The property holds it, a null included.
+    Held,
+    /// The property has no value: the document is a place to make one in.
+    Absent,
+}
+
 /// Where a write at `path` of `doc` lands. `None` when the path leads
 /// through a scalar or a stored null, or names nothing in a list.
-fn slot_for_write<'a>(doc: &'a mut rmpv::Value, path: &'a [String]) -> Option<Slot<'a>> {
-    // A property without a value has no document yet.
-    if doc.is_nil() {
+fn slot_for_write<'a>(
+    doc: &'a mut rmpv::Value,
+    path: &'a [String],
+    root: Root,
+) -> Option<Slot<'a>> {
+    if root == Root::Absent {
         return Some(Slot::Absent(doc, path));
     }
     let mut current = doc;
@@ -399,8 +454,8 @@ fn fill(place: &mut rmpv::Value, fields: &[String], value: rmpv::Value) {
 /// `PathTarget::PropField(fid)`, this lets callers replace `props[fid]`
 /// wholesale with a new value (used by e.g. ATTACH DOCUMENT when promoting
 /// a graph node back into a single-segment nested property).
-fn set_at_path(doc: &mut rmpv::Value, path: &[String], value: rmpv::Value) -> bool {
-    match slot_for_write(doc, path) {
+fn set_at_path(doc: &mut rmpv::Value, path: &[String], root: Root, value: rmpv::Value) -> bool {
+    match slot_for_write(doc, path, root) {
         Some(Slot::Held(held)) => *held = value,
         Some(Slot::Absent(place, fields)) => fill(place, fields, value),
         None => return false,
@@ -434,8 +489,8 @@ fn delete_at_path(doc: &mut rmpv::Value, path: &[String]) -> bool {
 }
 
 /// Push a value onto the list at path, making the list where nothing stands.
-fn array_push(doc: &mut rmpv::Value, path: &[String], value: rmpv::Value) -> bool {
-    match slot_for_write(doc, path) {
+fn array_push(doc: &mut rmpv::Value, path: &[String], root: Root, value: rmpv::Value) -> bool {
+    match slot_for_write(doc, path, root) {
         Some(Slot::Held(rmpv::Value::Array(items))) => items.push(value),
         Some(Slot::Absent(place, fields)) => fill(place, fields, rmpv::Value::Array(vec![value])),
         // No list stands there, or nothing the path reaches.
@@ -456,8 +511,13 @@ fn array_pull(doc: &mut rmpv::Value, path: &[String], value: &rmpv::Value) -> bo
 }
 
 /// Add a value to the list at path only if it does not hold it already.
-fn array_add_to_set(doc: &mut rmpv::Value, path: &[String], value: rmpv::Value) -> bool {
-    match slot_for_write(doc, path) {
+fn array_add_to_set(
+    doc: &mut rmpv::Value,
+    path: &[String],
+    root: Root,
+    value: rmpv::Value,
+) -> bool {
+    match slot_for_write(doc, path, root) {
         Some(Slot::Held(rmpv::Value::Array(items))) => {
             if items.iter().any(|held| same(held, &value)) {
                 return false;
@@ -472,8 +532,8 @@ fn array_add_to_set(doc: &mut rmpv::Value, path: &[String], value: rmpv::Value) 
 
 /// Atomic increment of a numeric value at path; where nothing stands, the
 /// amount is the value. A stored null is no number.
-fn increment(doc: &mut rmpv::Value, path: &[String], amount: f64) -> bool {
-    let target = match slot_for_write(doc, path) {
+fn increment(doc: &mut rmpv::Value, path: &[String], root: Root, amount: f64) -> bool {
+    let target = match slot_for_write(doc, path, root) {
         Some(Slot::Held(target)) => target,
         Some(Slot::Absent(place, fields)) => {
             let initial = if amount.fract() == 0.0 {

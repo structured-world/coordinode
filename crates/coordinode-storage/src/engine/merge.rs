@@ -404,12 +404,13 @@ fn apply_delta_to_record_batched(
             // A property without a value has no document: the delta makes
             // what it writes, and one that changes nothing leaves the
             // property without a value.
-            let mut doc = match rec.props.get(field_id) {
-                Some(v) => value_to_rmpv(v),
-                None => rmpv::Value::Nil,
-            };
-            if delta.apply(&mut doc) {
-                rec.set(*field_id, rmpv_to_value(&doc));
+            // A null the property holds is a value the delta meets, not
+            // an absence.
+            let mut held = rec.props.get(field_id).map(value_to_rmpv);
+            if delta.apply_to_held(&mut held)
+                && let Some(doc) = &held
+            {
+                rec.set(*field_id, rmpv_to_value(doc));
             }
         }
     }
