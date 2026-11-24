@@ -90,6 +90,7 @@ fn variant_name(err: &DatabaseError) -> &'static str {
         E::CascadeFanoutOverflow { .. } => "CascadeFanoutOverflow",
         E::SchemaViolation(_) => "SchemaViolation",
         E::DuplicateMember { .. } => "DuplicateMember",
+        E::PathNotTraversable { .. } => "PathNotTraversable",
         E::DuplicateKey { .. } => "DuplicateKey",
         E::UniqueViolation { .. } => "UniqueViolation",
         E::UniquenessUnresolved { .. } => "UniquenessUnresolved",
@@ -532,6 +533,7 @@ fn to_wire(err: DatabaseError) -> wire::RoutedError {
         E::DuplicateMember { property, path } => {
             Kind::DuplicateMember(wire::DuplicateMember { property, path })
         }
+        E::PathNotTraversable { path } => Kind::PathNotTraversable(text(path)),
         E::DuplicateKey {
             table,
             key,
@@ -988,6 +990,7 @@ fn from_wire(kind: Kind) -> Result<DatabaseError, String> {
             property: d.property,
             path: d.path,
         },
+        Kind::PathNotTraversable(t) => E::PathNotTraversable { path: t.message },
         Kind::DuplicateKey(d) => E::DuplicateKey {
             table: d.table,
             key: d.key,

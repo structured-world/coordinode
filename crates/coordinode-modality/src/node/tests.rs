@@ -109,7 +109,7 @@ fn read_record_at_snapshot_keeps_visibility_and_decode_errors() {
 }
 
 /// The post-state of a node is its stored record with the transaction's
-/// pending deltas applied: a nested set turns its root into a document, a
+/// pending deltas applied: a nested set makes a document where none stood, a
 /// property removal removes it, an overflow-targeted delta reaches the
 /// overflow map. Asking stages nothing.
 #[test]
@@ -119,7 +119,6 @@ fn post_state_applies_pending_deltas_without_staging() {
     let db = open();
     let id = NodeId::from_raw(9);
     let mut record = rec("Item");
-    record.set(1, Value::Int(3));
     record.set(2, Value::String("drop me".into()));
     db.write(|s, t| s.put(t, 0, id, &record).expect("put"));
 

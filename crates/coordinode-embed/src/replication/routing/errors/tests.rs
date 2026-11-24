@@ -158,6 +158,9 @@ fn every_variant() -> Vec<DatabaseError> {
             property: "body".into(),
             path: "ops".into(),
         },
+        E::PathNotTraversable {
+            path: "body.ops.0.node.deep".into(),
+        },
         E::DuplicateKey {
             table: "Account".into(),
             key: "7".into(),

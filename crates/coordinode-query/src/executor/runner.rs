@@ -301,6 +301,16 @@ pub enum ExecutionError {
         path: String,
     },
 
+    /// A write below a property names a place it cannot reach: the path
+    /// leads through a scalar or names nothing in a list, or ends at a value
+    /// of another kind than the write needs. Nothing was written, and what
+    /// stands there is kept.
+    #[error("cannot write at `{path}`: the path leads through a value that holds no such field")]
+    PathNotTraversable {
+        /// The path written, the property first, joined by a dot.
+        path: String,
+    },
+
     /// An insert named a key that a row of the table already holds. Nothing
     /// was written; the existing row is unchanged.
     #[error(
@@ -1564,6 +1574,11 @@ pub struct ExecutionContext<'a> {
     /// each constant operand prepared once for each declaration it is
     /// compared under.
     pub member_cache: super::members::MemberCache,
+
+    /// Where in the plan the projection the statement answers with stands,
+    /// zero when it answers with none: that projection keeps no origin
+    /// beside its values.
+    pub final_projection: usize,
     /// Per-statement cache: index and generation → the key scopes its label
     /// is read from at the statement's view, read once from the index's
     /// record there, so a correlated probe reads no catalog per row.
@@ -5092,9 +5107,9 @@ impl<'a> ExecutionContext<'a> {
     /// nested-path executors (e.g. `SET n.config.host = "x"`,
     /// `REMOVE n.tags[0]`).
     ///
-    /// A document delta makes its root property a document whatever it held
-    /// before, so a node of a constrained label is recorded for the check of
-    /// the state the transaction leaves it in, as a whole write is.
+    /// A document delta can make a document of a property that held none,
+    /// so a node of a constrained label is recorded for the check of the
+    /// state the transaction leaves it in, as a whole write is.
     pub fn mvcc_merge_node_delta(
         &mut self,
         shard_id: u16,
@@ -5939,17 +5954,38 @@ pub fn execute_no_commit(
     ctx.txn
         .charge_writes_to(Some(std::sync::Arc::clone(&ctx.budget)));
 
+    ctx.final_projection = final_projection(&plan.root);
     let result = execute_op(&plan.root, ctx);
     // A write cut short by the budget stopped staging and left nothing
     // after it: the statement fails whatever its operators returned.
     if let Some(stop) = ctx.txn.budget_refusal() {
         return Err(ExecutionError::Budget(stop));
     }
-    // The rows a statement answers with carry values only.
+    // The rows a statement answers with carry values only. Origins are
+    // made by an intermediate projection of a property declaring unordered
+    // members alone, so most statements have none to drop.
     result.map(|mut rows| {
-        rows.iter_mut().for_each(super::members::drop_origins);
+        if ctx.member_cache.made_origins() {
+            rows.iter_mut().for_each(super::members::drop_origins);
+        }
         rows
     })
+}
+
+/// Where the projection a statement answers with stands in its plan: the
+/// root, or the projection under the operators that order, cut and
+/// deduplicate what it made. Zero when the plan answers with none.
+fn final_projection(root: &LogicalOp) -> usize {
+    let mut at = root;
+    loop {
+        match at {
+            LogicalOp::Project { .. } => return core::ptr::from_ref(at) as usize,
+            LogicalOp::Sort { input, .. }
+            | LogicalOp::Limit { input, .. }
+            | LogicalOp::Skip { input, .. } => at = input,
+            _ => return 0,
+        }
+    }
 }
 
 /// The rows a write operator returns, charged: one unit of work per input
@@ -6567,6 +6603,9 @@ fn execute_op(op: &LogicalOp, ctx: &mut ExecutionContext<'_>) -> Result<Vec<Row>
                 .iter()
                 .flat_map(|item| super::members::compared_variables(&item.expr))
                 .collect();
+            // The projection a statement answers with keeps values only: an
+            // origin is for a comparison further on.
+            let keeps_origins = ctx.final_projection != core::ptr::from_ref(op) as usize;
             for row in rows {
                 ctx.budget.work(1)?;
                 ctx.load_compared_definitions(&compared, &row)?;
@@ -6605,10 +6644,11 @@ fn execute_op(op: &LogicalOp, ctx: &mut ExecutionContext<'_>) -> Result<Vec<Row>
                         // unordered members keeps where it came from, so a
                         // later comparison of it means what comparing the
                         // property meant.
-                        if matches!(val, Value::Document(_) | Value::Array(_))
+                        if keeps_origins
+                            && matches!(val, Value::Document(_) | Value::Array(_))
                             && let Some(origin) = ctx.declared().origin_of(&item.expr, &row)
                         {
-                            out.insert(format!("{}{key}", super::members::ORIGIN_PREFIX), origin);
+                            out.insert(super::members::origin_column(&key), origin);
                         }
                         out.insert(key.clone(), val);
 
@@ -6638,7 +6678,9 @@ fn execute_op(op: &LogicalOp, ctx: &mut ExecutionContext<'_>) -> Result<Vec<Row>
             if *distinct {
                 // Rows equal in their values are one row, wherever each
                 // value came from.
-                result.iter_mut().for_each(super::members::drop_origins);
+                if ctx.member_cache.made_origins() {
+                    result.iter_mut().for_each(super::members::drop_origins);
+                }
                 // Full dedup, not just consecutive, in first-seen order: a row
                 // is compared only with the kept rows sharing its hash. Kept
                 // rows are compacted to the front of the projected list itself,
@@ -9273,8 +9315,14 @@ fn judge_filter(
     use crate::executor::row::row_held_bytes;
     let actual = super::row::property(row, variable, prop_name).unwrap_or(&Value::Null);
     if let Some(expected) = named_value(filter_expr, row, outer) {
-        let constant = matches!(filter_expr, crate::plan::expr::Expr::Literal(_));
-        return Ok(declared.holds(row, variable, prop_name, actual, expected, constant)?);
+        // A constant is known by its place in the plan.
+        let slot = match filter_expr {
+            crate::plan::expr::Expr::Literal(constant) => {
+                Some(core::ptr::from_ref(constant) as usize)
+            }
+            _ => None,
+        };
+        return Ok(declared.holds(row, variable, prop_name, actual, expected, slot)?);
     }
     let eval_row = match outer {
         None => row,
@@ -9291,7 +9339,7 @@ fn judge_filter(
         }
     };
     let expected = eval_neutral_in(filter_expr, eval_row, declared)?;
-    Ok(declared.holds(row, variable, prop_name, actual, &expected, false)?)
+    Ok(declared.holds(row, variable, prop_name, actual, &expected, None)?)
 }
 
 /// The value a filter expression names without being evaluated, resolved in
@@ -15554,6 +15602,11 @@ fn eval_neutral_with_storage(
             Ok(eval_unary_op(*op, &v))
         }
         PExpr::Binary { left, op, right } => {
+            if let Some(value) =
+                super::eval_neutral::constant_comparison(left, *op, right, row, &ctx.declared())?
+            {
+                return Ok(value);
+            }
             let lv = eval_neutral_with_storage(left, row, ctx)?;
             // Short-circuit AND/OR before evaluating the right side, only on
             // an operand that decides it: a NULL left side leaves the answer
@@ -17033,15 +17086,12 @@ fn execute_update(
                                 path: sub_path,
                                 value: val.to_rmpv(),
                             };
-                            coordinode_storage::engine::merge::apply_doc_deltas_to_record(
-                                &mut new_record,
-                                &[delta],
-                            );
-                            check_members_kept(
+                            apply_judged(
                                 label_schema.as_ref(),
                                 path,
-                                &new_record,
+                                &mut new_record,
                                 ctx.interner,
+                                delta,
                             )?;
                             ctx.write_stats.properties_set += 1;
                             // Surface the leaf path in out_row for RETURN.
@@ -17113,15 +17163,12 @@ fn execute_update(
                                     )));
                                 }
                             };
-                            coordinode_storage::engine::merge::apply_doc_deltas_to_record(
-                                &mut new_record,
-                                &[delta],
-                            );
-                            check_members_kept(
+                            apply_judged(
                                 label_schema.as_ref(),
                                 full_path,
-                                &new_record,
+                                &mut new_record,
                                 ctx.interner,
+                                delta,
                             )?;
                             ctx.write_stats.properties_set += 1;
                         }
@@ -17541,11 +17588,7 @@ fn execute_update(
                         path: sub_path,
                         value: val.to_rmpv(),
                     };
-                    check_delta_keeps_members(ctx, node_id, label_schema.as_ref(), path, &delta)?;
-                    let operand = delta.encode().map_err(|e| {
-                        ExecutionError::Serialization(format!("DocDelta encode: {e}"))
-                    })?;
-                    ctx.mvcc_merge_node_delta(ctx.shard_id, node_id, operand)?;
+                    stage_judged(ctx, node_id, label_schema.as_ref(), path, delta)?;
                     ctx.write_stats.properties_set += 1;
 
                     let path_str = path.join(".");
@@ -17639,17 +17682,7 @@ fn execute_update(
                         }
                     };
 
-                    check_delta_keeps_members(
-                        ctx,
-                        node_id,
-                        label_schema.as_ref(),
-                        full_path,
-                        &delta,
-                    )?;
-                    let operand = delta.encode().map_err(|e| {
-                        ExecutionError::Serialization(format!("DocDelta encode: {e}"))
-                    })?;
-                    ctx.mvcc_merge_node_delta(ctx.shard_id, node_id, operand)?;
+                    stage_judged(ctx, node_id, label_schema.as_ref(), full_path, delta)?;
                     ctx.write_stats.properties_set += 1;
                 }
                 crate::plan::SetItem::ReplaceProperties { variable, expr } => {
@@ -18180,15 +18213,12 @@ fn execute_remove(
                                         target,
                                         path: sub_path,
                                     };
-                                coordinode_storage::engine::merge::apply_doc_deltas_to_record(
-                                    &mut new_record,
-                                    &[delta],
-                                );
-                                check_members_kept(
+                                apply_judged(
                                     remove_label_schema.as_ref(),
                                     path,
-                                    &new_record,
+                                    &mut new_record,
                                     ctx.interner,
+                                    delta,
                                 )?;
                             }
                             ctx.write_stats.properties_removed += 1;
@@ -18306,19 +18336,7 @@ fn execute_remove(
                             target,
                             path: sub_path,
                         };
-                        if path.len() > 1 {
-                            check_delta_keeps_members(
-                                ctx,
-                                node_id,
-                                label_schema.as_ref(),
-                                path,
-                                &delta,
-                            )?;
-                        }
-                        let operand = delta.encode().map_err(|e| {
-                            ExecutionError::Serialization(format!("DocDelta encode: {e}"))
-                        })?;
-                        ctx.mvcc_merge_node_delta(ctx.shard_id, node_id, operand)?;
+                        stage_judged(ctx, node_id, label_schema.as_ref(), path, delta)?;
                     }
                     ctx.write_stats.properties_removed += 1;
 
@@ -20237,15 +20255,16 @@ fn execute_detach_document(
                 && let Some((target, sub_path)) =
                     removal_target(schema.as_ref(), property_path, ctx.interner)
             {
-                let mut after = record.clone();
-                coordinode_storage::engine::merge::apply_doc_deltas_to_record(
-                    &mut after,
-                    &[coordinode_core::graph::doc_delta::DocDelta::DeletePath {
+                judge_path_write(
+                    schema.as_ref(),
+                    property_path,
+                    &record,
+                    ctx.interner,
+                    &coordinode_core::graph::doc_delta::DocDelta::DeletePath {
                         target,
                         path: sub_path,
-                    }],
-                );
-                check_members_kept(schema.as_ref(), property_path, &after, ctx.interner)?;
+                    },
+                )?;
             }
         }
 
@@ -20882,23 +20901,26 @@ fn execute_attach_document(
 
         // --- 3. Package source properties as a DOCUMENT ---
         let doc = source_record_to_document(&source_record, ctx.interner);
-        // The lists the target property declares as unordered members are
-        // judged as the attached document leaves them.
-        if let Some(Value::String(primary)) = input_row.get(&format!("{target_variable}.__label__"))
-            && let Some(schema) = ctx.load_current_label_schema(primary)?
-            && members_touched(Some(&schema), target_property_path).is_some()
+        // The document is written where the path can take it, and the lists
+        // the target property declares as unordered members are judged as
+        // it leaves them.
         {
-            let (target, sub_path) = document_target(Some(&schema), target_property_path, ctx)?;
-            let mut after = target_record.clone();
-            coordinode_storage::engine::merge::apply_doc_deltas_to_record(
-                &mut after,
-                &[coordinode_core::graph::doc_delta::DocDelta::SetPath {
+            let schema = match input_row.get(&format!("{target_variable}.__label__")) {
+                Some(Value::String(primary)) => ctx.load_current_label_schema(primary)?,
+                _ => None,
+            };
+            let (target, sub_path) = document_target(schema.as_ref(), target_property_path, ctx)?;
+            judge_path_write(
+                schema.as_ref(),
+                target_property_path,
+                &target_record,
+                ctx.interner,
+                &coordinode_core::graph::doc_delta::DocDelta::SetPath {
                     target,
                     path: sub_path,
                     value: doc.clone(),
-                }],
-            );
-            check_members_kept(Some(&schema), target_property_path, &after, ctx.interner)?;
+                },
+            )?;
         }
 
         // Write the document at `target_property_path` on the target.
@@ -21215,110 +21237,196 @@ fn remove_node_property(
     record.remove_extra(name).or(by_id)
 }
 
+/// What is left of the list declared at `declared` below a write at
+/// `written`, both from the property down: `None` when the two part ways.
+/// An empty rest is a write that names the list itself or something inside
+/// it. A number written that the declaration does not name is taken for a
+/// position in a list, which a declared path passes through without naming;
+/// one it does name is taken for that field. This estimates what a write
+/// may touch: what a field is where it stands is decided when the write is
+/// applied.
+fn declared_below<'d>(declared: &'d [String], written: &[String]) -> Option<&'d [String]> {
+    let mut at = 0;
+    for field in written {
+        match declared.get(at) {
+            // The write goes on inside the declared list.
+            None => return Some(&[]),
+            Some(named) if named == field => at += 1,
+            Some(_) if field.parse::<u64>().is_ok() => {}
+            Some(_) => return None,
+        }
+    }
+    Some(&declared[at..])
+}
+
 /// The definition of property `path[0]` under `schema` when a write at
 /// `path` can change a list the property declares as unordered members:
 /// the write names the list, something inside one of its members, or
 /// something the list lies inside. `None` for a write proved to leave every
-/// declared list as it is, which is then applied without reading the
-/// document.
-///
-/// A numeric field of the path may index a list or name a field of a map;
-/// the write is taken as touching a declared list under either reading.
+/// declared list as it is.
 fn members_touched<'s>(
     schema: Option<&'s LabelSchema>,
     path: &[String],
 ) -> Option<&'s coordinode_core::schema::definition::PropertyDef> {
     let def = schema?.get_property(path.first()?)?;
-    if def.unordered.is_empty() {
-        return None;
-    }
-    // Whether a write at `written` and the list declared at `declared`
-    // overlap: one names the other or something inside it. A numeric field
-    // written may be a position in a list, which a declared path passes
-    // through without naming, or a field of a map; each is tried at its
-    // own place, so a position before a numeric map key is told from it.
-    fn overlap(declared: &[String], written: &[String]) -> bool {
-        let (Some((d, declared_rest)), Some((w, written_rest))) =
-            (declared.split_first(), written.split_first())
-        else {
-            return true;
-        };
-        (d == w && overlap(declared_rest, written_rest))
-            || (w.parse::<u64>().is_ok() && overlap(declared, written_rest))
-    }
     def.unordered
         .iter()
-        .any(|declared| overlap(declared, &path[1..]))
+        .any(|declared| declared_below(declared, &path[1..]).is_some())
         .then_some(def)
 }
 
-/// Refuse `record`, the state a write at `path` leaves its node in, when
-/// the write can change a list its property declares as unordered members
-/// and the list now holds one member twice. The other members of the list
-/// are judged with the one written.
-fn check_members_kept(
+/// What a write below a property stages once it is judged.
+enum PathWrite {
+    /// The delta as the statement wrote it.
+    AsWritten,
+    /// Nothing: the write changes nothing of the document it meets.
+    Nothing,
+    /// This delta in its place, with the same effect on that document.
+    Instead(coordinode_core::graph::doc_delta::DocDelta),
+}
+
+/// Judge `delta`, a write at `path` of the node `record` is as its
+/// transaction leaves it, before it is applied or staged. The one place a
+/// path write's preconditions are decided:
+///
+/// - a write that would pass through a scalar, names nothing in a list, or
+///   ends at a value of another kind than it needs is refused, and what
+///   stands there is kept;
+/// - a write that can change a list the property declares as unordered
+///   members is applied to a copy as the merge will apply it, and refused
+///   when a list then holds one member twice: the member written is judged
+///   with the others;
+/// - an add or a removal of a member of a list whose members hold declared
+///   lists of their own finds the member by those declarations, and is
+///   staged as what it then does to this document.
+fn judge_path_write(
     schema: Option<&LabelSchema>,
     path: &[String],
     record: &NodeRecord,
     interner: &FieldInterner,
-) -> Result<(), ExecutionError> {
-    let Some(def) = members_touched(schema, path) else {
-        return Ok(());
+    delta: &coordinode_core::graph::doc_delta::DocDelta,
+) -> Result<PathWrite, ExecutionError> {
+    use coordinode_core::graph::doc_delta::DocDelta;
+    use coordinode_core::schema::members::same_document;
+    let mut document = match crate::index::registry::record_lookup(record, interner)(&path[0]) {
+        Some(Value::Document(document)) => document,
+        Some(Value::Null) | None => rmpv::Value::Nil,
+        Some(other) => other.to_rmpv(),
     };
-    match crate::index::registry::record_lookup(record, interner)(&path[0]) {
-        Some(value) => validate_members(&path[0], &value, def).map_err(schema_refusal),
-        None => Ok(()),
+    let below = &path[1..];
+    if !delta.writable_at(&document, below) {
+        return Err(ExecutionError::PathNotTraversable {
+            path: path.join("."),
+        });
     }
+    let Some(def) = members_touched(schema, path) else {
+        return Ok(PathWrite::AsWritten);
+    };
+    // The declared lists inside each member of the list written to.
+    let inner: Vec<&[String]> = def
+        .unordered
+        .iter()
+        .filter_map(|declared| declared_below(declared, below))
+        .filter(|rest| !rest.is_empty())
+        .collect();
+    let mut staged = PathWrite::AsWritten;
+    if let (DocDelta::ArrayAddToSet { value, .. } | DocDelta::ArrayPull { value, .. }, false) =
+        (delta, inner.is_empty())
+    {
+        let held = match DocDelta::value_at(&document, below) {
+            Some(rmpv::Value::Array(items)) => {
+                items.iter().find(|item| same_document(item, value, &inner))
+            }
+            _ => None,
+        };
+        staged = match (delta, held) {
+            // Held already, in whatever order its own lists stand.
+            (DocDelta::ArrayAddToSet { .. }, Some(_)) => PathWrite::Nothing,
+            (DocDelta::ArrayAddToSet { .. }, None) => PathWrite::AsWritten,
+            // Removed as it is stored, which the merge then finds.
+            (DocDelta::ArrayPull { target, path, .. }, Some(member)) => {
+                PathWrite::Instead(DocDelta::ArrayPull {
+                    target: target.clone(),
+                    path: path.clone(),
+                    value: member.clone(),
+                })
+            }
+            _ => PathWrite::Nothing,
+        };
+    }
+    match &staged {
+        PathWrite::Nothing => return Ok(staged),
+        PathWrite::Instead(instead) => instead.apply_at(&mut document, below),
+        PathWrite::AsWritten => delta.apply_at(&mut document, below),
+    };
+    validate_members(&path[0], &Value::Document(document), def).map_err(schema_refusal)?;
+    Ok(staged)
 }
 
-/// Refuse `delta`, a write at `path` of node `node_id` about to be staged
-/// without reading the document, when it can change a list the property
-/// declares as unordered members and would leave one holding a member
-/// twice. Such a write is judged against the node as this transaction
-/// leaves it, its own earlier changes included, read through the
-/// transaction: a concurrent change of the node then refuses the commit, so
-/// two writes each valid alone cannot land a repeated member together. A
-/// write that touches no declared list reads nothing.
-fn check_delta_keeps_members(
+/// Judge `delta` against `record` ([`judge_path_write`]) and apply to it
+/// what the judgement stages.
+fn apply_judged(
+    schema: Option<&LabelSchema>,
+    path: &[String],
+    record: &mut NodeRecord,
+    interner: &FieldInterner,
+    delta: coordinode_core::graph::doc_delta::DocDelta,
+) -> Result<(), ExecutionError> {
+    let staged = match judge_path_write(schema, path, record, interner, &delta)? {
+        PathWrite::Nothing => return Ok(()),
+        PathWrite::AsWritten => delta,
+        PathWrite::Instead(instead) => instead,
+    };
+    coordinode_storage::engine::merge::apply_doc_deltas_to_record(record, &[staged]);
+    Ok(())
+}
+
+/// Judge `delta` against node `node_id` as the transaction leaves it
+/// ([`judge_staged_path_write`]) and stage what the judgement stages.
+fn stage_judged(
+    ctx: &mut ExecutionContext<'_>,
+    node_id: NodeId,
+    schema: Option<&LabelSchema>,
+    path: &[String],
+    delta: coordinode_core::graph::doc_delta::DocDelta,
+) -> Result<(), ExecutionError> {
+    let staged = match judge_staged_path_write(ctx, node_id, schema, path, &delta)? {
+        PathWrite::Nothing => return Ok(()),
+        PathWrite::AsWritten => delta,
+        PathWrite::Instead(instead) => instead,
+    };
+    let operand = staged
+        .encode()
+        .map_err(|e| ExecutionError::Serialization(format!("DocDelta encode: {e}")))?;
+    ctx.mvcc_merge_node_delta(ctx.shard_id, node_id, operand)
+}
+
+/// [`judge_path_write`] for a delta about to be staged on node `node_id`
+/// without its record in hand. The node is read as this transaction leaves
+/// it, its own earlier changes included, through the transaction: a
+/// concurrent change of the node then refuses the commit, so the judgement
+/// holds at the commit, and two writes each valid alone cannot land a
+/// repeated member together. A removal that touches no declared list has
+/// no precondition and reads nothing.
+fn judge_staged_path_write(
     ctx: &mut ExecutionContext<'_>,
     node_id: NodeId,
     schema: Option<&LabelSchema>,
     path: &[String],
     delta: &coordinode_core::graph::doc_delta::DocDelta,
-) -> Result<(), ExecutionError> {
-    let Some(def) = members_touched(schema, path) else {
-        return Ok(());
-    };
-    let Some(after) = ctx.mvcc_node_post_state(ctx.shard_id, node_id)? else {
-        return Ok(());
-    };
-    // The property's document as the transaction leaves it, with the delta
-    // applied as the merge will apply it.
-    let mut document = match crate::index::registry::record_lookup(&after, ctx.interner)(&path[0]) {
-        Some(Value::Document(document)) => document,
-        Some(Value::Null) | None => rmpv::Value::Nil,
-        Some(other) => other.to_rmpv(),
-    };
-    use coordinode_core::graph::doc_delta::{DocDelta, crosses_scalar};
-    let writes = matches!(
+) -> Result<PathWrite, ExecutionError> {
+    use coordinode_core::graph::doc_delta::DocDelta;
+    let removal = matches!(
         delta,
-        DocDelta::SetPath { .. }
-            | DocDelta::ArrayPush { .. }
-            | DocDelta::ArrayAddToSet { .. }
-            | DocDelta::Increment { .. }
+        DocDelta::DeletePath { .. } | DocDelta::ArrayPull { .. }
     );
-    // A write through a scalar would replace it with a map, and one that
-    // names nothing in a list would change nothing: neither is what the
-    // statement asked, and here the document is in hand to say so.
-    let through_scalar = writes && crosses_scalar(&document, &path[1..]);
-    let applied = !through_scalar && delta.apply_at(&mut document, &path[1..]);
-    if through_scalar || (!applied && !matches!(delta, DocDelta::ArrayAddToSet { .. }) && writes) {
-        return Err(ExecutionError::Unsupported(format!(
-            "cannot write at `{}`: the path leads through a value that holds no such field",
-            path.join(".")
-        )));
+    if removal && members_touched(schema, path).is_none() {
+        return Ok(PathWrite::AsWritten);
     }
-    validate_members(&path[0], &Value::Document(document), def).map_err(schema_refusal)
+    match ctx.mvcc_node_post_state(ctx.shard_id, node_id)? {
+        Some(after) => judge_path_write(schema, path, &after, ctx.interner, delta),
+        None => Ok(PathWrite::AsWritten),
+    }
 }
 
 /// The merge target and in-target path of property path `path` of a node
@@ -23285,6 +23393,9 @@ fn execute_trigger_body_inline(
     let outer = ctx.unaccounted_operator;
     ctx.unaccounted_operator = first_unaccounted_operator(&plan.root).or(outer);
     let ran = execute_op(&plan.root, ctx);
+    // The body's plan ends here, and with it the places its constants were
+    // known by.
+    ctx.member_cache.forget();
     ctx.unaccounted_operator = outer;
     ran?;
     Ok(())

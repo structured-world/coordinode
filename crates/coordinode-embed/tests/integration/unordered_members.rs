@@ -461,10 +461,10 @@ fn a_write_below_the_property_is_judged_by_what_it_leaves() {
         "MATCH (n:Fact) SET n.body.ops.`0`.node.deep = 1",
         None,
     );
-    match through {
-        Err(refused) => assert!(refused.to_string().contains("cannot write at"), "{refused}"),
-        Ok(rows) => panic!("a write through a scalar was admitted: {rows:?}"),
-    }
+    assert!(
+        matches!(&through, Err(DatabaseError::PathNotTraversable { path }) if path == "body.ops.0.node.deep"),
+        "{through:?}"
+    );
     // The list replaced whole, and the document above it.
     repeats_a_member(run(
         &mut db,
@@ -743,9 +743,13 @@ fn a_path_reaches_the_elements_of_an_ordinary_list() {
             .expect("set inside an element");
         db.execute_cypher("MATCH (n:Plain) REMOVE n.body.list.`0`")
             .expect("remove an element");
-        // A position past the list names nothing: the list stays a list.
-        db.execute_cypher("MATCH (n:Plain) SET n.body.list.`9`.a = 1")
-            .expect("a write that changes nothing");
+        // A position past the list names nothing: the write is refused
+        // and the list stays a list.
+        let past = db.execute_cypher("MATCH (n:Plain) SET n.body.list.`9`.a = 1");
+        assert!(
+            matches!(&past, Err(DatabaseError::PathNotTraversable { path }) if path == "body.list.9.a"),
+            "{past:?}"
+        );
     }
     let mut db = Database::open(dir.path()).expect("reopen");
     let rows = db
@@ -891,4 +895,116 @@ fn a_projected_value_compares_as_its_property() {
         .execute_cypher("MATCH (n) WITH DISTINCT n.body AS b RETURN b")
         .expect("distinct");
     assert_eq!(distinct.len(), 1, "{distinct:?}");
+}
+
+/// Adding and removing a member of a list whose members hold declared lists
+/// of their own finds the member by those declarations: the same member with
+/// its inner list in another order is the member held, so adding it changes
+/// nothing and removing it removes the one stored. A member whose ordinary
+/// inner list is in another order is another member.
+#[test]
+fn add_and_pull_find_a_member_by_its_own_declared_lists() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut db = Database::open(dir.path()).expect("open");
+    let mut schema = LabelSchema::new_node_id("Batch");
+    schema.add_property(
+        PropertyDef::new("body", PropertyType::Document).with_unordered_members(["ops", "reads"]),
+    );
+    assert!(publish(&db, schema, Intent::Ensure).all_ready());
+    let op = |id: i64, reads: Vec<i64>, steps: Vec<i64>| {
+        map(vec![
+            ("id", Doc::from(id)),
+            (
+                "reads",
+                Doc::Array(reads.into_iter().map(Doc::from).collect()),
+            ),
+            (
+                "steps",
+                Doc::Array(steps.into_iter().map(Doc::from).collect()),
+            ),
+        ])
+    };
+    let of = |ops: Vec<Doc>| map(vec![("ops", Doc::Array(ops))]);
+    db.execute_cypher_with_params(
+        "CREATE (:Batch {body: $body})",
+        params(vec![(
+            "body",
+            Value::Document(of(vec![op(1, vec![1, 2], vec![1, 2])])),
+        )]),
+    )
+    .expect("create");
+    let holds = |db: &mut Database, expected: Doc| {
+        let rows = db
+            .execute_cypher_with_params(
+                "MATCH (n:Batch) RETURN n.body = $c AS same, n.body AS body",
+                params(vec![("c", Value::Document(expected))]),
+            )
+            .expect("read");
+        assert_eq!(
+            rows[0].get("same"),
+            Some(&Value::Bool(true)),
+            "{:?}",
+            rows[0].get("body")
+        );
+    };
+    let run = |db: &mut Database, function: &str, value: Doc| {
+        db.execute_cypher_with_params(
+            &format!("MATCH (n:Batch) SET {function}(n.body.ops, $v)"),
+            params(vec![("v", Value::Document(value))]),
+        )
+        .unwrap_or_else(|e| panic!("{function}: {e}"));
+    };
+    // Held already: its declared inner list stands in another order.
+    run(&mut db, "doc_add_to_set", op(1, vec![2, 1], vec![1, 2]));
+    holds(&mut db, of(vec![op(1, vec![1, 2], vec![1, 2])]));
+    // Another member: its ordinary inner list differs by order.
+    run(&mut db, "doc_add_to_set", op(1, vec![1, 2], vec![2, 1]));
+    holds(
+        &mut db,
+        of(vec![
+            op(1, vec![1, 2], vec![1, 2]),
+            op(1, vec![1, 2], vec![2, 1]),
+        ]),
+    );
+    // Removed by the same finding, the other member staying.
+    run(&mut db, "doc_pull", op(1, vec![2, 1], vec![1, 2]));
+    holds(&mut db, of(vec![op(1, vec![1, 2], vec![2, 1])]));
+    run(&mut db, "doc_pull", op(1, vec![2, 1], vec![1, 2]));
+    holds(&mut db, of(vec![op(1, vec![1, 2], vec![2, 1])]));
+}
+
+/// A name a statement gives a column is its own, whatever it is made of:
+/// what a projection keeps beside a value shares no name with it, and the
+/// final projection keeps nothing beside its values.
+#[test]
+fn a_statement_s_own_names_are_untouched() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut db = open_declared(dir.path());
+    create(&mut db, "fact", body(members())).expect("write");
+    let mut permuted = members();
+    permuted.reverse();
+    let odd = "\u{0}origin\u{0}b";
+    let rows = db
+        .execute_cypher_with_params(
+            &format!(
+                "MATCH (n:Fact) WITH n.body AS b, n.key AS `{odd}`, n.key AS `b.x` \
+                 WHERE b = $c RETURN b, `{odd}`, `b.x` ORDER BY `b.x`"
+            ),
+            params(vec![("c", Value::Document(body(permuted)))]),
+        )
+        .expect("named columns");
+    assert_eq!(rows.len(), 1);
+    let columns: Vec<&str> = rows[0].keys().map(String::as_str).collect();
+    assert_eq!(columns, vec![odd, "b", "b.x"], "{columns:?}");
+    assert_eq!(rows[0].get(odd), Some(&Value::String("fact".into())));
+    // The answer of a plain read of the property holds the value alone.
+    let plain = db
+        .execute_cypher("MATCH (n:Fact) RETURN n.body")
+        .expect("plain");
+    assert_eq!(
+        plain[0].len(),
+        1,
+        "{:?}",
+        plain[0].keys().collect::<Vec<_>>()
+    );
 }

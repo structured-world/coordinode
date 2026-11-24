@@ -1079,23 +1079,57 @@ fn a_refused_drop_keeps_the_constraint_in_force() {
         .expect("lifted");
 }
 
-/// A node set to a document under a nested path breaks a type constraint on
-/// that property as the transaction leaves it, while a later plain SET in
-/// the same statement that restores the type is accepted.
+/// A node given a document under a nested path, where the property held
+/// nothing, breaks a type constraint on that property as the transaction
+/// leaves it, while a later plain SET in the same statement that sets the
+/// type is accepted: the node is judged as it lands, not mid-way.
 #[test]
 fn a_nested_write_is_judged_by_the_state_it_leaves() {
     let (mut db, _dir) = open_db();
     db.execute_cypher("CREATE CONSTRAINT item_qty FOR (i:Item) REQUIRE i.qty IS :: INTEGER")
         .expect("create");
-    db.execute_cypher("CREATE (:Item {name: 'a', qty: 1})")
+    db.execute_cypher("CREATE (:Item {name: 'a'})")
         .expect("seed");
     expect_violation(db.execute_cypher("MATCH (i:Item) SET i.qty.unit = 'kg'"));
     db.execute_cypher("MATCH (i:Item) SET i.qty.unit = 'kg', i.qty = 2")
-        .expect("restored before the commit");
+        .expect("an integer before the commit");
     assert_eq!(
         count(
             &mut db,
             "MATCH (i:Item) WHERE i.qty = 2 RETURN count(i) AS c"
+        ),
+        1
+    );
+}
+
+/// A write below a property that holds a scalar names nothing there: it is
+/// refused before anything is staged and the scalar stays, and a later
+/// write in the same statement does not make it valid.
+#[test]
+fn a_nested_write_through_a_scalar_is_refused_and_the_scalar_stays() {
+    let (mut db, _dir) = open_db();
+    db.execute_cypher("CREATE (:Item {name: 'a', qty: 1})")
+        .expect("seed");
+    for statement in [
+        "MATCH (i:Item) SET i.qty.unit = 'kg'",
+        "MATCH (i:Item) SET i.qty.unit = 'kg', i.qty = 2",
+        "MATCH (i:Item) SET doc_push(i.qty.units, 'kg')",
+        "MATCH (i:Item) SET doc_push(i.name, 'kg')",
+    ] {
+        match db.execute_cypher(statement) {
+            Err(DatabaseError::PathNotTraversable { path }) => {
+                assert!(
+                    path.starts_with("qty") || path == "name",
+                    "{statement}: {path}"
+                );
+            }
+            other => panic!("{statement}: expected a refused path, got {other:?}"),
+        }
+    }
+    assert_eq!(
+        count(
+            &mut db,
+            "MATCH (i:Item) WHERE i.qty = 1 AND i.name = 'a' RETURN count(i) AS c"
         ),
         1
     );
@@ -1535,4 +1569,36 @@ fn a_partial_index_with_an_unsupported_predicate_is_refused() {
     }
     assert!(db.constraints().expect("constraints").is_empty());
     assert!(super::helpers::index_named(db.engine(), "adult_email").is_none());
+}
+
+/// A version of a temporal node refuses a write through a scalar as a node
+/// of any other type does, before a new version is made: the node keeps the
+/// one version it had, the scalar in it.
+#[test]
+fn a_temporal_nested_write_through_a_scalar_is_refused_the_same() {
+    let (mut db, _dir) = open_db();
+    db.execute_cypher(
+        "CREATE NODE TYPE Reading TEMPORAL WITH (name: STRING, qty: INT, valid_from: INT, valid_to: INT)",
+    )
+    .expect("declare");
+    db.execute_cypher("CREATE (:Reading {name: 'a', qty: 1, valid_from: 0})")
+        .expect("seed");
+    for statement in [
+        "MATCH (r:Reading) SET r.qty.unit = 'kg'",
+        "MATCH (r:Reading) SET doc_push(r.name, 'x')",
+    ] {
+        let refused = db.execute_cypher(statement);
+        assert!(
+            matches!(&refused, Err(DatabaseError::PathNotTraversable { .. })),
+            "{statement}: {refused:?}"
+        );
+    }
+    assert_eq!(
+        count(
+            &mut db,
+            "MATCH (r:Reading) WHERE r.qty = 1 AND r.name = 'a' RETURN count(r) AS c"
+        ),
+        1,
+        "one version, as it was"
+    );
 }

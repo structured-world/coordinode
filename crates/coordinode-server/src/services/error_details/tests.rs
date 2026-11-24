@@ -97,6 +97,7 @@ fn every_reason_has_a_distinct_wire_string() {
         Reason::CapacityExhausted,
         Reason::SchemaViolation,
         Reason::DuplicateMember,
+        Reason::PathNotTraversable,
         Reason::WriteBackpressure,
         Reason::NotLeader,
         Reason::OutsideRetention,

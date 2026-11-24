@@ -169,6 +169,16 @@ pub enum DatabaseError {
         path: String,
     },
 
+    /// A write below a property names a place it cannot reach: the path
+    /// leads through a scalar or names nothing in a list, or ends at a value
+    /// of another kind than the write needs. Nothing was written, and what
+    /// stands there is kept.
+    #[error("cannot write at `{path}`: the path leads through a value that holds no such field")]
+    PathNotTraversable {
+        /// The path written, the property first, joined by a dot.
+        path: String,
+    },
+
     /// An insert named a key a row of the table already holds. Nothing was
     /// written.
     #[error(
@@ -1001,6 +1011,7 @@ impl From<ExecutionError> for DatabaseError {
             },
             E::SchemaViolation(detail) => Self::SchemaViolation(detail),
             E::DuplicateMember { property, path } => Self::DuplicateMember { property, path },
+            E::PathNotTraversable { path } => Self::PathNotTraversable { path },
             E::DuplicateKey {
                 table,
                 key,

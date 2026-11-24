@@ -504,37 +504,50 @@ fn a_delete_reaches_into_and_removes_elements() {
     );
 }
 
-/// A field that names nothing in a list leaves the document as it was: a
-/// position past the list, a name, a number written another way. The list
-/// stays a list.
+/// A path that names nothing where it stands leaves the document as it
+/// was, and a writer holding the document is told so before it writes: a
+/// position past the list, a name in a list, anything below a scalar, a
+/// push onto what is no list. Nothing standing in the way is replaced.
 #[test]
-fn a_field_that_names_nothing_in_a_list_changes_nothing() {
+fn a_path_that_leads_nowhere_changes_nothing() {
     let before = list_of_records();
     for fields in [
         &["ops", "2", "node"][..],
         &["ops", "first", "node"],
         &["ops", "01", "node"],
+        &["ops", "0", "node", "deep"],
         &["ops", "5"],
     ] {
+        let write = set(fields, rmpv::Value::from(1));
+        assert!(!write.writable_at(&before, &path(fields)), "{fields:?}");
         let mut doc = before.clone();
-        assert!(
-            !set(fields, rmpv::Value::from(1)).apply(&mut doc),
-            "{fields:?}"
-        );
+        assert!(!write.apply(&mut doc), "{fields:?}");
         assert_eq!(doc, before, "{fields:?}");
     }
-    // A missing field of a map is still made on the way.
-    let mut doc = before.clone();
-    assert!(set(&["ops", "0", "meta", "by"], rmpv::Value::from(1)).apply(&mut doc));
-    // A write through a scalar makes a map of it; a caller holding the
-    // document sees that it would, before applying.
-    assert!(crosses_scalar(
-        &before,
-        &path(&["ops", "0", "node", "deep"])
-    ));
-    assert!(!crosses_scalar(&before, &path(&["ops", "0", "node"])));
-    assert!(!crosses_scalar(&before, &path(&["ops", "0", "meta", "by"])));
-    assert!(!crosses_scalar(&before, &path(&["ops", "9", "node"])));
+    let push = |fields: &[&str]| DocDelta::ArrayPush {
+        target: PathTarget::Extra,
+        path: path(fields),
+        value: rmpv::Value::from(1),
+    };
+    for fields in [&["ops", "0", "node"][..], &["ops", "0"]] {
+        assert!(
+            !push(fields).writable_at(&before, &path(fields)),
+            "{fields:?}"
+        );
+        let mut doc = before.clone();
+        assert!(!push(fields).apply(&mut doc), "{fields:?}");
+        assert_eq!(doc, before, "{fields:?}");
+    }
+    // A missing field of a map is made on the way, and a list where none
+    // stands.
+    for fields in [&["ops", "0", "meta", "by"][..], &["ops", "1", "node"]] {
+        let write = set(fields, rmpv::Value::from(1));
+        assert!(write.writable_at(&before, &path(fields)), "{fields:?}");
+        assert!(write.apply(&mut before.clone()), "{fields:?}");
+    }
+    assert!(push(&["ops"]).writable_at(&before, &path(&["ops"])));
+    assert!(push(&["tags"]).writable_at(&before, &path(&["tags"])));
+    assert!(push(&["tags"]).apply(&mut before.clone()));
 }
 
 /// What a list holds is found by value: a number whatever holds it, a map

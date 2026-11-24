@@ -462,7 +462,7 @@ The server stores and compares HMAC tokens — it never sees the plaintext value
 
 ## Document Operations
 
-Nested document properties use MessagePack encoding with merge-operator-based mutations — no read-modify-write cycle, no OCC conflicts.
+Nested document properties use MessagePack encoding with merge-operator-based mutations: a nested write stores its change alone, never the document rewritten.
 
 ### Nested Document Properties ✅
 
@@ -480,7 +480,7 @@ CREATE (device:Device {
 MATCH (d:Device {name: 'Router-A'})
 RETURN d.config.network.ssid, d.config.security.protocol
 
--- Partial update via dot-notation (O(1) merge operator — no full property read)
+-- Partial update via dot-notation: only the change is written, not the document
 MATCH (d:Device {name: 'Router-A'})
 SET d.config.network.ssid = 'home'
 
@@ -494,10 +494,14 @@ MATCH (d:Device {name: 'Router-A'})
 SET d.config.ports.`0`.speed = 1000
 ```
 
-A field that names nothing in a list (a position past its end, a name) leads
-nowhere, and the write changes nothing: a list on the way stays a list. A
-missing field of a map is created on the way, and a scalar standing in the way
-becomes a map, as in `SET n.count.unit = 'kg'`. `REMOVE` of a position removes that element, the ones after
+A write makes the maps a missing value on its way needs, and nothing else. One
+whose path leads through a scalar (`SET n.count.unit = 'kg'` where `count` is
+a number), names nothing in a list (a position past its end, a name), or ends
+at a value of another kind than the write needs (`doc_push` onto a number) is
+refused with `PATH_NOT_TRAVERSABLE` before anything is written: what stands
+there stays as it was, and a later `SET` in the same statement does not make
+the write valid. The node is read through the transaction to judge this, so a
+concurrent change of it refuses the commit. `REMOVE` of a position removes that element, the ones after
 it moving down. `doc_pull` and `doc_add_to_set` find a value by what it is: a
 number by its value (`1` is `1.0`), a map by its fields in any order.
 

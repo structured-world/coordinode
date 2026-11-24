@@ -167,6 +167,72 @@ impl DocDelta {
         }
     }
 
+    /// The value `doc` holds at `path`, as a write walks it: a field of a
+    /// map by its name, an element of a list by its position. `None` when
+    /// the path names nothing.
+    pub fn value_at<'a>(doc: &'a rmpv::Value, path: &[String]) -> Option<&'a rmpv::Value> {
+        let mut current = doc;
+        for field in path {
+            current = match current {
+                rmpv::Value::Map(entries) => entries
+                    .iter()
+                    .find(|(key, _)| key.as_str() == Some(field.as_str()))
+                    .map(|(_, value)| value)?,
+                rmpv::Value::Array(items) => &items[position(field, items.len())?],
+                _ => return None,
+            };
+        }
+        Some(current)
+    }
+
+    /// Whether this delta, a write, can be applied to `doc` at `path`: the
+    /// path leads, through maps, list positions and values still absent,
+    /// to a place the write can take. `false` when it would have to pass
+    /// through a scalar, names nothing in a list, or ends at a value of
+    /// another kind than the write needs (a list to add to, a number to
+    /// increment). A removal is always applicable: one that finds nothing
+    /// removes nothing.
+    pub fn writable_at(&self, doc: &rmpv::Value, path: &[String]) -> bool {
+        // What the write needs to find where the path ends, when anything
+        // stands there.
+        let fits = |held: &rmpv::Value| match self {
+            DocDelta::ArrayPush { .. } | DocDelta::ArrayAddToSet { .. } => held.is_array(),
+            DocDelta::Increment { .. } => held.is_number(),
+            _ => true,
+        };
+        if matches!(
+            self,
+            DocDelta::DeletePath { .. }
+                | DocDelta::ArrayPull { .. }
+                | DocDelta::RemoveProperty { .. }
+                | DocDelta::SetProperty { .. }
+        ) {
+            return true;
+        }
+        let mut current = doc;
+        for field in path {
+            current = match current {
+                // Everything below an absent value is made by the write.
+                rmpv::Value::Nil => return true,
+                rmpv::Value::Map(entries) => {
+                    match entries
+                        .iter()
+                        .find(|(key, _)| key.as_str() == Some(field.as_str()))
+                    {
+                        Some((_, value)) => value,
+                        None => return true,
+                    }
+                }
+                rmpv::Value::Array(items) => match position(field, items.len()) {
+                    Some(at) => &items[at],
+                    None => return false,
+                },
+                _ => return false,
+            };
+        }
+        current.is_nil() || fits(current)
+    }
+
     /// Apply this delta to `doc` at `path` instead of its own path: what a
     /// caller holding one property's document does with a delta addressed
     /// from above it. Returns `true` if the document was modified; `false`
@@ -191,10 +257,12 @@ impl DocDelta {
 // A path names its way through a document one field at a time, and the
 // container it stands in decides what a field is: in a map, a key; in a
 // list, the position of an element, when the field is a number within the
-// list. A field that names nothing in a list (a position past it, a name)
-// leads nowhere: the delta then changes nothing, and the list stays a list.
-// A write through anything else that is no map, a scalar included, makes a
-// map of it, as it makes one of a missing value.
+// list. A write makes the maps a missing value on its way needs, and
+// nothing else: a field that names nothing where it stands (a position
+// past a list, a name in a list, anything below a scalar) leads nowhere.
+// The delta then changes nothing, and what stood in its way stays as it
+// was. A writer that holds the document refuses such a write before it
+// stages it ([`DocDelta::writable_at`]).
 
 /// Whether two values of a document are the same value: maps by their
 /// fields, lists by position, numbers by the value they represent. What
@@ -235,9 +303,9 @@ fn navigate_to<'a>(doc: &'a mut rmpv::Value, path: &[String]) -> Option<&'a mut 
     Some(current)
 }
 
-/// Navigate to the value at `path`, making the maps a write needs on its
-/// way: a value there that is neither a map nor a list becomes a map.
-/// `None` when the path leads through a list it names nothing in.
+/// Navigate to the value at `path`, making the maps a missing value on the
+/// way needs: an absent value there becomes a map. `None` when the path
+/// leads through a list or a scalar it names nothing in.
 fn ensure_path<'a>(doc: &'a mut rmpv::Value, path: &[String]) -> Option<&'a mut rmpv::Value> {
     let mut current = doc;
     for field in path {
@@ -247,10 +315,10 @@ fn ensure_path<'a>(doc: &'a mut rmpv::Value, path: &[String]) -> Option<&'a mut 
 }
 
 /// The value field `field` of `container` names for a write: made, absent,
-/// when `container` is a map, which anything but a list becomes. `None` in
-/// a list the field names no element of.
+/// when `container` is a map, which an absent value becomes. `None` in a
+/// list the field names no element of, and in a scalar.
 fn field_for_write<'a>(container: &'a mut rmpv::Value, field: &str) -> Option<&'a mut rmpv::Value> {
-    if !matches!(container, rmpv::Value::Map(_) | rmpv::Value::Array(_)) {
+    if container.is_nil() {
         *container = rmpv::Value::Map(Vec::new());
     }
     match container {
@@ -319,45 +387,18 @@ fn delete_at_path(doc: &mut rmpv::Value, path: &[String]) -> bool {
     }
 }
 
-/// The list at `path` for a write that adds to it: whatever stands there
-/// that is no list becomes an empty one. `None` when the path leads
-/// nowhere.
+/// The list at `path` for a write that adds to it: an absent value there
+/// becomes an empty list. `None` when the path leads nowhere, or to
+/// something that is no list.
 fn list_at<'a>(doc: &'a mut rmpv::Value, path: &[String]) -> Option<&'a mut Vec<rmpv::Value>> {
     let target = ensure_path(doc, path)?;
-    if !target.is_array() {
+    if target.is_nil() {
         *target = rmpv::Value::Array(Vec::new());
     }
     match target {
         rmpv::Value::Array(items) => Some(items),
         _ => None,
     }
-}
-
-/// Whether a write at `path` would pass through, and so replace, a value
-/// of `doc` that is neither a map, a list nor absent. A caller holding the
-/// document refuses such a write instead of applying it.
-pub fn crosses_scalar(doc: &rmpv::Value, path: &[String]) -> bool {
-    let mut current = doc;
-    for field in path {
-        current = match current {
-            rmpv::Value::Nil => return false,
-            rmpv::Value::Map(entries) => {
-                match entries
-                    .iter()
-                    .find(|(key, _)| key.as_str() == Some(field.as_str()))
-                {
-                    Some((_, value)) => value,
-                    None => return false,
-                }
-            }
-            rmpv::Value::Array(items) => match position(field, items.len()) {
-                Some(at) => &items[at],
-                None => return false,
-            },
-            _ => return true,
-        };
-    }
-    false
 }
 
 /// Push a value onto the list at path, creating the list if it is absent.

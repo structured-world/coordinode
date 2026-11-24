@@ -248,6 +248,7 @@ fn attempt(
         schema_label_cache: HashMap::new(),
         label_schema_cache: HashMap::new(),
         member_cache: Default::default(),
+        final_projection: 0,
         index_scopes: Default::default(),
         labels: Default::default(),
         index_deferred: Default::default(),

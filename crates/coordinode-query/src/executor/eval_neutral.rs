@@ -43,6 +43,47 @@ pub(crate) fn equality_under_declaration(
         .map(|same| Value::Bool(same != negated)))
 }
 
+/// `read = constant` or `read <> constant`, either way round, where the
+/// constant is a document written in the statement and the other side reads
+/// a variable or its property: the constant is compared where it stands,
+/// without a copy of it for the row, and when the read is of a property
+/// declaring unordered members it is prepared once for the statement.
+/// `None` for any other comparison, which the ordinary evaluation answers.
+pub(crate) fn constant_comparison(
+    left: &Expr,
+    op: BinOp,
+    right: &Expr,
+    row: &Row,
+    env: &Declared<'_>,
+) -> Result<Option<Value>, EvalError> {
+    let negated = match op {
+        BinOp::Eq => false,
+        BinOp::Neq => true,
+        _ => return Ok(None),
+    };
+    if !env.follows_definitions() {
+        return Ok(None);
+    }
+    let (read, constant, constant_first) = match (left, right) {
+        (Expr::Literal(constant), read) => (read, constant, true),
+        (read, Expr::Literal(constant)) => (read, constant, false),
+        _ => return Ok(None),
+    };
+    if !super::members::structured(constant) || super::members::read_of(read).is_none() {
+        return Ok(None);
+    }
+    let value = eval_neutral_in(read, row, env)?;
+    // The constant's place in the plan names it for the statement.
+    let slot = core::ptr::from_ref(constant) as usize;
+    Ok(Some(
+        match env.equals_constant(read, &value, slot, constant, row)? {
+            Some(same) => Value::Bool(same != negated),
+            None if constant_first => eval_binary_op(constant, op, &value)?,
+            None => eval_binary_op(&value, op, constant)?,
+        },
+    ))
+}
+
 /// Evaluate a neutral expression against a row (pure, no storage access).
 ///
 /// Wired into the evaluation path incrementally; the cypher evaluator currently
@@ -62,6 +103,9 @@ pub fn eval_neutral_in(expr: &Expr, row: &Row, env: &Declared<'_>) -> Result<Val
         Expr::Variable(name) => row.get(name).cloned().unwrap_or(Value::Null),
         Expr::Property { base, key } => eval_property(base, key, row, env)?,
         Expr::Binary { left, op, right } => {
+            if let Some(value) = constant_comparison(left, *op, right, row, env)? {
+                return Ok(value);
+            }
             let lv = eval_neutral_in(left, row, env)?;
             let rv = eval_neutral_in(right, row, env)?;
             match equality_under_declaration(left, *op, right, &lv, &rv, row, env)? {

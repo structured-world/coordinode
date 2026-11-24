@@ -358,6 +358,14 @@ pub(crate) fn db_error_to_status(err: DatabaseError) -> Status {
                 [("property", property.clone()), ("path", path.clone())],
             );
         }
+        DatabaseError::PathNotTraversable { path } => {
+            return status_with_reason(
+                Code::FailedPrecondition,
+                rendered,
+                Reason::PathNotTraversable,
+                [("path", path.clone())],
+            );
+        }
         DatabaseError::DuplicateKey {
             table,
             key,
