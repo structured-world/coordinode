@@ -104,7 +104,9 @@ older release goes through each release in turn. From 0.10.1 the step:
   machine's position, membership and snapshot) from the Schema tree to the
   Deployment tree.
 
-A report changes nothing. Every journal segment and tree file `--apply`
+A report changes nothing: every file of the directory keeps its name and its
+bytes, the trees' manifests included. A report that finds a refused store
+says so and exits with a failure. Every journal segment and tree file `--apply`
 rewrites is kept as a hard link under `<dir>/migrate-backup/<run>/`; a moved
 tree is moved back by renaming its directory. A second run finds nothing to
 do.

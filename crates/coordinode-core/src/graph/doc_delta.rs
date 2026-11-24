@@ -141,6 +141,17 @@ pub enum DocDelta {
     },
 }
 
+/// Why a delta cannot be applied where its path leads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unfit {
+    /// The path would pass through a scalar or a null, or names nothing in
+    /// a list.
+    NotTraversable,
+    /// The value where the path ends is of another kind than the delta
+    /// works on.
+    TypeMismatch,
+}
+
 impl DocDelta {
     /// Encode as a merge operand: `[PREFIX_DOC_DELTA, msgpack(self)]`.
     pub fn encode(&self) -> Result<Vec<u8>, rmp_serde::encode::Error> {
@@ -205,52 +216,60 @@ impl DocDelta {
         Some(current)
     }
 
-    /// Whether this delta, a write, can be applied to `doc` at `path`: the
-    /// path leads, through maps, list positions and values still absent,
-    /// to a place the write can take. `false` when it would have to pass
-    /// through a scalar, names nothing in a list, or ends at a value of
-    /// another kind than the write needs (a list to add to, a number to
-    /// increment). A removal is always applicable: one that finds nothing
-    /// removes nothing.
-    pub fn writable_at(&self, doc: &rmpv::Value, path: &[String]) -> bool {
-        // What the write needs to find where the path ends, when anything
-        // stands there.
-        let fits = |held: &rmpv::Value| match self {
-            DocDelta::ArrayPush { .. } | DocDelta::ArrayAddToSet { .. } => held.is_array(),
-            DocDelta::Increment { .. } => held.is_number(),
-            _ => true,
-        };
+    /// Whether this delta can be applied to `doc` at `path`, told apart by
+    /// what stands there. Nothing standing at a field (a map without it, a
+    /// property without a value) is no obstacle: a write makes what it
+    /// needs, a removal finds nothing to remove. A null that is stored is a
+    /// value, not an absence.
+    ///
+    /// # Errors
+    ///
+    /// [`Unfit::NotTraversable`]: the path would have to pass through a
+    /// scalar or a null, or a write names nothing in a list.
+    /// [`Unfit::TypeMismatch`]: the value where the path ends is of another
+    /// kind than the delta works on (a list to add to or remove from, a
+    /// number to increment).
+    pub fn fits_at(&self, doc: &rmpv::Value, path: &[String]) -> Result<(), Unfit> {
+        // Deleting what is not there deletes nothing, wherever the path
+        // stops; a whole property is set or removed whatever it held.
         if matches!(
             self,
             DocDelta::DeletePath { .. }
-                | DocDelta::ArrayPull { .. }
                 | DocDelta::RemoveProperty { .. }
                 | DocDelta::SetProperty { .. }
         ) {
-            return true;
+            return Ok(());
         }
-        let mut current = doc;
+        // `None`: nothing stands here.
+        let mut current = (!doc.is_nil()).then_some(doc);
         for field in path {
             current = match current {
-                // Everything below an absent value is made by the write.
-                rmpv::Value::Nil => return true,
-                rmpv::Value::Map(entries) => {
-                    match entries
-                        .iter()
-                        .find(|(key, _)| key.as_str() == Some(field.as_str()))
-                    {
-                        Some((_, value)) => value,
-                        None => return true,
-                    }
-                }
-                rmpv::Value::Array(items) => match position(field, items.len()) {
-                    Some(at) => &items[at],
-                    None => return false,
+                None => None,
+                Some(rmpv::Value::Map(entries)) => entries
+                    .iter()
+                    .find(|(key, _)| key.as_str() == Some(field.as_str()))
+                    .map(|(_, value)| value),
+                Some(rmpv::Value::Array(items)) => match position(field, items.len()) {
+                    Some(at) => Some(&items[at]),
+                    // A removal finds nothing there; a write has nowhere
+                    // to put what it brings.
+                    None if matches!(self, DocDelta::ArrayPull { .. }) => None,
+                    None => return Err(Unfit::NotTraversable),
                 },
-                _ => return false,
+                Some(_) => return Err(Unfit::NotTraversable),
             };
         }
-        current.is_nil() || fits(current)
+        match (self, current) {
+            (_, None) | (DocDelta::SetPath { .. }, _) => Ok(()),
+            (
+                DocDelta::ArrayPush { .. }
+                | DocDelta::ArrayPull { .. }
+                | DocDelta::ArrayAddToSet { .. },
+                Some(held),
+            ) if held.is_array() => Ok(()),
+            (DocDelta::Increment { .. }, Some(held)) if held.is_number() => Ok(()),
+            _ => Err(Unfit::TypeMismatch),
+        }
     }
 
     /// Apply this delta to `doc` at `path` instead of its own path: what a
@@ -277,12 +296,13 @@ impl DocDelta {
 // A path names its way through a document one field at a time, and the
 // container it stands in decides what a field is: in a map, a key; in a
 // list, the position of an element, when the field is a number within the
-// list. A write makes the maps a missing value on its way needs, and
-// nothing else: a field that names nothing where it stands (a position
-// past a list, a name in a list, anything below a scalar) leads nowhere.
-// The delta then changes nothing, and what stood in its way stays as it
-// was. A writer that holds the document refuses such a write before it
-// stages it ([`DocDelta::writable_at`]).
+// list. Where nothing stands (a map without the field, a property without a
+// value) a write makes the maps down to what it writes, and nothing else: a
+// field that names nothing where it stands (a position past a list, a name
+// in a list, anything below a scalar or a stored null) leads nowhere. The
+// delta then changes nothing, and what stood in its way stays as it was. A
+// writer that holds the document refuses such a write before it stages it
+// ([`DocDelta::fits_at`]).
 
 /// Whether two values of a document are the same value: maps by their
 /// fields, lists by position, numbers by the value they represent. What
@@ -323,63 +343,69 @@ fn navigate_to<'a>(doc: &'a mut rmpv::Value, path: &[String]) -> Option<&'a mut 
     Some(current)
 }
 
-/// Navigate to the value at `path`, making the maps a missing value on the
-/// way needs: an absent value there becomes a map. `None` when the path
-/// leads through a list or a scalar it names nothing in.
-fn ensure_path<'a>(doc: &'a mut rmpv::Value, path: &[String]) -> Option<&'a mut rmpv::Value> {
+/// Where a write at a path lands.
+enum Slot<'a> {
+    /// At this value, which the document holds; a stored null is one.
+    Held(&'a mut rmpv::Value),
+    /// Nothing stands there: the write puts what it brings into this place,
+    /// under the maps these fields name.
+    Absent(&'a mut rmpv::Value, &'a [String]),
+}
+
+/// Where a write at `path` of `doc` lands. `None` when the path leads
+/// through a scalar or a stored null, or names nothing in a list.
+fn slot_for_write<'a>(doc: &'a mut rmpv::Value, path: &'a [String]) -> Option<Slot<'a>> {
+    // A property without a value has no document yet.
+    if doc.is_nil() {
+        return Some(Slot::Absent(doc, path));
+    }
     let mut current = doc;
-    for field in path {
-        current = field_for_write(current, field)?;
-    }
-    Some(current)
-}
-
-/// The value field `field` of `container` names for a write: made, absent,
-/// when `container` is a map, which an absent value becomes. `None` in a
-/// list the field names no element of, and in a scalar.
-fn field_for_write<'a>(container: &'a mut rmpv::Value, field: &str) -> Option<&'a mut rmpv::Value> {
-    if container.is_nil() {
-        *container = rmpv::Value::Map(Vec::new());
-    }
-    match container {
-        rmpv::Value::Map(entries) => {
-            let at = match entries
-                .iter()
-                .position(|(key, _)| key.as_str() == Some(field))
-            {
-                Some(at) => at,
-                None => {
-                    entries.push((rmpv::Value::String(field.into()), rmpv::Value::Nil));
-                    entries.len() - 1
+    for (at, field) in path.iter().enumerate() {
+        current = match current {
+            rmpv::Value::Map(entries) => {
+                match entries
+                    .iter()
+                    .position(|(key, _)| key.as_str() == Some(field.as_str()))
+                {
+                    Some(held) => &mut entries[held].1,
+                    None => {
+                        entries
+                            .push((rmpv::Value::String(field.as_str().into()), rmpv::Value::Nil));
+                        let made = entries.len() - 1;
+                        return Some(Slot::Absent(&mut entries[made].1, &path[at + 1..]));
+                    }
                 }
-            };
-            Some(&mut entries[at].1)
-        }
-        other => child(other, field),
+            }
+            rmpv::Value::Array(items) => {
+                let held = position(field, items.len())?;
+                &mut items[held]
+            }
+            _ => return None,
+        };
     }
+    Some(Slot::Held(current))
 }
 
-/// Set a value at a path, creating intermediate maps where a field of a
-/// map is missing.
+/// Put `value` into `place` under the maps `fields` name.
+fn fill(place: &mut rmpv::Value, fields: &[String], value: rmpv::Value) {
+    *place = fields.iter().rev().fold(value, |below, field| {
+        rmpv::Value::Map(vec![(rmpv::Value::String(field.as_str().into()), below)])
+    });
+}
+
+/// Set a value at a path, making the maps down to it where nothing stands.
 ///
 /// Empty path = replace the entire document at the root. Combined with
 /// `PathTarget::PropField(fid)`, this lets callers replace `props[fid]`
 /// wholesale with a new value (used by e.g. ATTACH DOCUMENT when promoting
 /// a graph node back into a single-segment nested property).
 fn set_at_path(doc: &mut rmpv::Value, path: &[String], value: rmpv::Value) -> bool {
-    match path.is_empty() {
-        true => {
-            *doc = value;
-            true
-        }
-        false => match ensure_path(doc, path) {
-            Some(held) => {
-                *held = value;
-                true
-            }
-            None => false,
-        },
+    match slot_for_write(doc, path) {
+        Some(Slot::Held(held)) => *held = value,
+        Some(Slot::Absent(place, fields)) => fill(place, fields, value),
+        None => return false,
     }
+    true
 }
 
 /// Delete the value at a path: a field of a map, or an element of a list,
@@ -407,29 +433,15 @@ fn delete_at_path(doc: &mut rmpv::Value, path: &[String]) -> bool {
     }
 }
 
-/// The list at `path` for a write that adds to it: an absent value there
-/// becomes an empty list. `None` when the path leads nowhere, or to
-/// something that is no list.
-fn list_at<'a>(doc: &'a mut rmpv::Value, path: &[String]) -> Option<&'a mut Vec<rmpv::Value>> {
-    let target = ensure_path(doc, path)?;
-    if target.is_nil() {
-        *target = rmpv::Value::Array(Vec::new());
-    }
-    match target {
-        rmpv::Value::Array(items) => Some(items),
-        _ => None,
-    }
-}
-
-/// Push a value onto the list at path, creating the list if it is absent.
+/// Push a value onto the list at path, making the list where nothing stands.
 fn array_push(doc: &mut rmpv::Value, path: &[String], value: rmpv::Value) -> bool {
-    match list_at(doc, path) {
-        Some(items) => {
-            items.push(value);
-            true
-        }
-        None => false,
+    match slot_for_write(doc, path) {
+        Some(Slot::Held(rmpv::Value::Array(items))) => items.push(value),
+        Some(Slot::Absent(place, fields)) => fill(place, fields, rmpv::Value::Array(vec![value])),
+        // No list stands there, or nothing the path reaches.
+        Some(Slot::Held(_)) | None => return false,
     }
+    true
 }
 
 /// Remove the first occurrence of a value from the list at path.
@@ -445,20 +457,34 @@ fn array_pull(doc: &mut rmpv::Value, path: &[String], value: &rmpv::Value) -> bo
 
 /// Add a value to the list at path only if it does not hold it already.
 fn array_add_to_set(doc: &mut rmpv::Value, path: &[String], value: rmpv::Value) -> bool {
-    match list_at(doc, path) {
-        Some(items) if items.iter().any(|held| same(held, &value)) => false,
-        Some(items) => {
+    match slot_for_write(doc, path) {
+        Some(Slot::Held(rmpv::Value::Array(items))) => {
+            if items.iter().any(|held| same(held, &value)) {
+                return false;
+            }
             items.push(value);
-            true
         }
-        None => false,
+        Some(Slot::Absent(place, fields)) => fill(place, fields, rmpv::Value::Array(vec![value])),
+        Some(Slot::Held(_)) | None => return false,
     }
+    true
 }
 
-/// Atomic increment of a numeric value at path.
+/// Atomic increment of a numeric value at path; where nothing stands, the
+/// amount is the value. A stored null is no number.
 fn increment(doc: &mut rmpv::Value, path: &[String], amount: f64) -> bool {
-    let Some(target) = ensure_path(doc, path) else {
-        return false;
+    let target = match slot_for_write(doc, path) {
+        Some(Slot::Held(target)) => target,
+        Some(Slot::Absent(place, fields)) => {
+            let initial = if amount.fract() == 0.0 {
+                rmpv::Value::Integer((amount as i64).into())
+            } else {
+                rmpv::Value::F64(amount)
+            };
+            fill(place, fields, initial);
+            return true;
+        }
+        None => return false,
     };
     match target {
         rmpv::Value::Integer(n) => {
@@ -478,15 +504,6 @@ fn increment(doc: &mut rmpv::Value, path: &[String], amount: f64) -> bool {
         }
         rmpv::Value::F32(f) => {
             *target = rmpv::Value::F64(f64::from(*f) + amount);
-            true
-        }
-        rmpv::Value::Nil => {
-            // Initialize from zero.
-            if amount.fract() == 0.0 {
-                *target = rmpv::Value::Integer((amount as i64).into());
-            } else {
-                *target = rmpv::Value::F64(amount);
-            }
             true
         }
         _ => false, // Non-numeric: can't increment.

@@ -519,7 +519,11 @@ fn a_path_that_leads_nowhere_changes_nothing() {
         &["ops", "5"],
     ] {
         let write = set(fields, rmpv::Value::from(1));
-        assert!(!write.writable_at(&before, &path(fields)), "{fields:?}");
+        assert_eq!(
+            write.fits_at(&before, &path(fields)),
+            Err(Unfit::NotTraversable),
+            "{fields:?}"
+        );
         let mut doc = before.clone();
         assert!(!write.apply(&mut doc), "{fields:?}");
         assert_eq!(doc, before, "{fields:?}");
@@ -530,8 +534,9 @@ fn a_path_that_leads_nowhere_changes_nothing() {
         value: rmpv::Value::from(1),
     };
     for fields in [&["ops", "0", "node"][..], &["ops", "0"]] {
-        assert!(
-            !push(fields).writable_at(&before, &path(fields)),
+        assert_eq!(
+            push(fields).fits_at(&before, &path(fields)),
+            Err(Unfit::TypeMismatch),
             "{fields:?}"
         );
         let mut doc = before.clone();
@@ -542,11 +547,11 @@ fn a_path_that_leads_nowhere_changes_nothing() {
     // stands.
     for fields in [&["ops", "0", "meta", "by"][..], &["ops", "1", "node"]] {
         let write = set(fields, rmpv::Value::from(1));
-        assert!(write.writable_at(&before, &path(fields)), "{fields:?}");
+        assert_eq!(write.fits_at(&before, &path(fields)), Ok(()), "{fields:?}");
         assert!(write.apply(&mut before.clone()), "{fields:?}");
     }
-    assert!(push(&["ops"]).writable_at(&before, &path(&["ops"])));
-    assert!(push(&["tags"]).writable_at(&before, &path(&["tags"])));
+    assert_eq!(push(&["ops"]).fits_at(&before, &path(&["ops"])), Ok(()));
+    assert_eq!(push(&["tags"]).fits_at(&before, &path(&["tags"])), Ok(()));
     assert!(push(&["tags"]).apply(&mut before.clone()));
 }
 
@@ -587,6 +592,99 @@ fn add_to_set_and_pull_find_a_value_by_what_it_is() {
         make_map(vec![(
             "tags",
             rmpv::Value::Array(vec![rmpv::Value::F64(1.5)])
+        )])
+    );
+}
+
+/// Nothing standing at a field, a stored null, a value of another kind and
+/// a scalar on the way are four different things to a delta, and it leaves
+/// the document as it was wherever it is refused.
+#[test]
+fn absent_null_wrong_kind_and_scalar_on_the_way_are_told_apart() {
+    let doc = make_map(vec![
+        ("qty", rmpv::Value::from(3)),
+        ("counter", rmpv::Value::Nil),
+        ("tags", rmpv::Value::Array(vec![rmpv::Value::from(3)])),
+        ("meta", make_map(vec![])),
+    ]);
+    let at = |fields: &[&str]| path(fields);
+    let pull = |fields: &[&str]| DocDelta::ArrayPull {
+        target: PathTarget::Extra,
+        path: at(fields),
+        value: rmpv::Value::from(3),
+    };
+    let push = |fields: &[&str]| DocDelta::ArrayPush {
+        target: PathTarget::Extra,
+        path: at(fields),
+        value: rmpv::Value::from(3),
+    };
+    let add = |fields: &[&str]| DocDelta::ArrayAddToSet {
+        target: PathTarget::Extra,
+        path: at(fields),
+        value: rmpv::Value::from(3),
+    };
+    let inc = |fields: &[&str]| DocDelta::Increment {
+        target: PathTarget::Extra,
+        path: at(fields),
+        amount: 1.0,
+    };
+    let refused = |delta: &DocDelta, fields: &[&str], why: Unfit| {
+        assert_eq!(delta.fits_at(&doc, &at(fields)), Err(why), "{delta:?}");
+        let mut after = doc.clone();
+        assert!(!delta.apply(&mut after), "{delta:?}");
+        assert_eq!(after, doc, "{delta:?}");
+    };
+    // A value of another kind where the path ends; a stored null is one.
+    for fields in [&["qty"][..], &["counter"], &["meta"]] {
+        refused(&pull(fields), fields, Unfit::TypeMismatch);
+        refused(&push(fields), fields, Unfit::TypeMismatch);
+        refused(&add(fields), fields, Unfit::TypeMismatch);
+    }
+    for fields in [&["counter"][..], &["tags"], &["meta"]] {
+        refused(&inc(fields), fields, Unfit::TypeMismatch);
+    }
+    // A scalar or a stored null on the way.
+    for fields in [&["qty", "unit"][..], &["counter", "by"]] {
+        refused(&pull(fields), fields, Unfit::NotTraversable);
+        refused(&push(fields), fields, Unfit::NotTraversable);
+        refused(&inc(fields), fields, Unfit::NotTraversable);
+        refused(
+            &set(fields, rmpv::Value::from(1)),
+            fields,
+            Unfit::NotTraversable,
+        );
+    }
+    // Nothing standing there: a removal removes nothing, a write makes it.
+    for fields in [&["absent"][..], &["meta", "absent"], &["absent", "deep"]] {
+        assert_eq!(pull(fields).fits_at(&doc, &at(fields)), Ok(()));
+        let mut after = doc.clone();
+        assert!(!pull(fields).apply(&mut after));
+        assert_eq!(after, doc);
+        for delta in [push(fields), add(fields), inc(fields)] {
+            assert_eq!(delta.fits_at(&doc, &at(fields)), Ok(()), "{delta:?}");
+            assert!(delta.apply(&mut doc.clone()), "{delta:?}");
+        }
+    }
+    let mut made = doc.clone();
+    assert!(inc(&["absent", "deep"]).apply(&mut made));
+    assert_eq!(
+        DocDelta::value_at(&made, &at(&["absent", "deep"])),
+        Some(&rmpv::Value::from(1))
+    );
+    // A set replaces what stands where its path ends, a null included.
+    assert_eq!(
+        set(&["counter"], rmpv::Value::from(1)).fits_at(&doc, &at(&["counter"])),
+        Ok(())
+    );
+    // A property without a value has no document: the write makes it.
+    let mut none = rmpv::Value::Nil;
+    assert_eq!(inc(&[]).fits_at(&none, &[]), Ok(()));
+    assert!(push(&["tags"]).apply(&mut none));
+    assert_eq!(
+        none,
+        make_map(vec![(
+            "tags",
+            rmpv::Value::Array(vec![rmpv::Value::from(3)])
         )])
     );
 }

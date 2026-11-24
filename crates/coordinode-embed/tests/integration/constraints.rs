@@ -1102,9 +1102,10 @@ fn a_nested_write_is_judged_by_the_state_it_leaves() {
     );
 }
 
-/// A write below a property that holds a scalar names nothing there: it is
-/// refused before anything is staged and the scalar stays, and a later
-/// write in the same statement does not make it valid.
+/// A write below a property that holds a scalar names nothing there, and a
+/// push onto a scalar meets no list: each is refused as what it is before
+/// anything is staged and the scalar stays, and a later write in the same
+/// statement does not make it valid.
 #[test]
 fn a_nested_write_through_a_scalar_is_refused_and_the_scalar_stays() {
     let (mut db, _dir) = open_db();
@@ -1114,18 +1115,19 @@ fn a_nested_write_through_a_scalar_is_refused_and_the_scalar_stays() {
         "MATCH (i:Item) SET i.qty.unit = 'kg'",
         "MATCH (i:Item) SET i.qty.unit = 'kg', i.qty = 2",
         "MATCH (i:Item) SET doc_push(i.qty.units, 'kg')",
-        "MATCH (i:Item) SET doc_push(i.name, 'kg')",
     ] {
         match db.execute_cypher(statement) {
             Err(DatabaseError::PathNotTraversable { path }) => {
-                assert!(
-                    path.starts_with("qty") || path == "name",
-                    "{statement}: {path}"
-                );
+                assert!(path.starts_with("qty."), "{statement}: {path}");
             }
             other => panic!("{statement}: expected a refused path, got {other:?}"),
         }
     }
+    let onto_a_scalar = db.execute_cypher("MATCH (i:Item) SET doc_push(i.name, 'kg')");
+    assert!(
+        matches!(&onto_a_scalar, Err(DatabaseError::PathTypeMismatch { path }) if path == "name"),
+        "{onto_a_scalar:?}"
+    );
     assert_eq!(
         count(
             &mut db,
@@ -1583,16 +1585,16 @@ fn a_temporal_nested_write_through_a_scalar_is_refused_the_same() {
     .expect("declare");
     db.execute_cypher("CREATE (:Reading {name: 'a', qty: 1, valid_from: 0})")
         .expect("seed");
-    for statement in [
-        "MATCH (r:Reading) SET r.qty.unit = 'kg'",
-        "MATCH (r:Reading) SET doc_push(r.name, 'x')",
-    ] {
-        let refused = db.execute_cypher(statement);
-        assert!(
-            matches!(&refused, Err(DatabaseError::PathNotTraversable { .. })),
-            "{statement}: {refused:?}"
-        );
-    }
+    let through = db.execute_cypher("MATCH (r:Reading) SET r.qty.unit = 'kg'");
+    assert!(
+        matches!(&through, Err(DatabaseError::PathNotTraversable { .. })),
+        "{through:?}"
+    );
+    let onto = db.execute_cypher("MATCH (r:Reading) SET doc_push(r.name, 'x')");
+    assert!(
+        matches!(&onto, Err(DatabaseError::PathTypeMismatch { .. })),
+        "{onto:?}"
+    );
     assert_eq!(
         count(
             &mut db,

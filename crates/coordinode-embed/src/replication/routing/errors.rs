@@ -91,6 +91,7 @@ fn variant_name(err: &DatabaseError) -> &'static str {
         E::SchemaViolation(_) => "SchemaViolation",
         E::DuplicateMember { .. } => "DuplicateMember",
         E::PathNotTraversable { .. } => "PathNotTraversable",
+        E::PathTypeMismatch { .. } => "PathTypeMismatch",
         E::DuplicateKey { .. } => "DuplicateKey",
         E::UniqueViolation { .. } => "UniqueViolation",
         E::UniquenessUnresolved { .. } => "UniquenessUnresolved",
@@ -534,6 +535,7 @@ fn to_wire(err: DatabaseError) -> wire::RoutedError {
             Kind::DuplicateMember(wire::DuplicateMember { property, path })
         }
         E::PathNotTraversable { path } => Kind::PathNotTraversable(text(path)),
+        E::PathTypeMismatch { path } => Kind::PathTypeMismatch(text(path)),
         E::DuplicateKey {
             table,
             key,
@@ -991,6 +993,7 @@ fn from_wire(kind: Kind) -> Result<DatabaseError, String> {
             path: d.path,
         },
         Kind::PathNotTraversable(t) => E::PathNotTraversable { path: t.message },
+        Kind::PathTypeMismatch(t) => E::PathTypeMismatch { path: t.message },
         Kind::DuplicateKey(d) => E::DuplicateKey {
             table: d.table,
             key: d.key,

@@ -302,11 +302,20 @@ pub enum ExecutionError {
     },
 
     /// A write below a property names a place it cannot reach: the path
-    /// leads through a scalar or names nothing in a list, or ends at a value
-    /// of another kind than the write needs. Nothing was written, and what
-    /// stands there is kept.
+    /// leads through a scalar or a stored null, or names nothing in a list.
+    /// Nothing was written, and what stands there is kept.
     #[error("cannot write at `{path}`: the path leads through a value that holds no such field")]
     PathNotTraversable {
+        /// The path written, the property first, joined by a dot.
+        path: String,
+    },
+
+    /// A write below a property ends at a value of another kind than it works
+    /// on: a list to add to or remove from, a number to increment. A stored
+    /// null is such a value, not an absence. Nothing was written, and what
+    /// stands there is kept.
+    #[error("cannot write at `{path}`: the value there is of another kind than the write works on")]
+    PathTypeMismatch {
         /// The path written, the property first, joined by a dot.
         path: String,
     },
@@ -21259,6 +21268,36 @@ fn declared_below<'d>(declared: &'d [String], written: &[String]) -> Option<&'d 
     Some(&declared[at..])
 }
 
+/// What is left of the list declared at `declared` below a write at
+/// `written` of `document`, both from the property down, as the document
+/// stands: `None` when the two part ways. Where the write meets a list its
+/// field is the position of an element, which a declared path passes
+/// through without naming; where it meets a map, or nothing, its field is a
+/// key, and the declaration names the same key or the two part. So a number
+/// written into a list never stands for a key the declaration names.
+fn declared_inside<'d>(
+    document: &rmpv::Value,
+    declared: &'d [String],
+    written: &[String],
+) -> Option<&'d [String]> {
+    use coordinode_core::graph::doc_delta::DocDelta;
+    let mut at = 0;
+    let mut current = (!document.is_nil()).then_some(document);
+    for field in written {
+        let in_list = matches!(current, Some(rmpv::Value::Array(_)));
+        if !in_list {
+            match declared.get(at) {
+                // The write goes on inside the declared list.
+                None => return Some(&[]),
+                Some(named) if named == field => at += 1,
+                Some(_) => return None,
+            }
+        }
+        current = current.and_then(|held| DocDelta::value_at(held, std::slice::from_ref(field)));
+    }
+    Some(&declared[at..])
+}
+
 /// The definition of property `path[0]` under `schema` when a write at
 /// `path` can change a list the property declares as unordered members:
 /// the write names the list, something inside one of its members, or
@@ -21289,9 +21328,10 @@ enum PathWrite {
 /// transaction leaves it, before it is applied or staged. The one place a
 /// path write's preconditions are decided:
 ///
-/// - a write that would pass through a scalar, names nothing in a list, or
-///   ends at a value of another kind than it needs is refused, and what
-///   stands there is kept;
+/// - a write or a removal from a list that would pass through a scalar or a
+///   stored null, a write that names nothing in a list, and one that ends
+///   at a value of another kind than it works on are refused, each as what
+///   it is, and what stands there is kept;
 /// - a write that can change a list the property declares as unordered
 ///   members is applied to a copy as the merge will apply it, and refused
 ///   when a list then holds one member twice: the member written is judged
@@ -21306,7 +21346,7 @@ fn judge_path_write(
     interner: &FieldInterner,
     delta: &coordinode_core::graph::doc_delta::DocDelta,
 ) -> Result<PathWrite, ExecutionError> {
-    use coordinode_core::graph::doc_delta::DocDelta;
+    use coordinode_core::graph::doc_delta::{DocDelta, Unfit};
     use coordinode_core::schema::members::same_document;
     let mut document = match crate::index::registry::record_lookup(record, interner)(&path[0]) {
         Some(Value::Document(document)) => document,
@@ -21314,19 +21354,43 @@ fn judge_path_write(
         Some(other) => other.to_rmpv(),
     };
     let below = &path[1..];
-    if !delta.writable_at(&document, below) {
-        return Err(ExecutionError::PathNotTraversable {
-            path: path.join("."),
-        });
-    }
+    // Judged on the document the merge will apply the delta to: a property
+    // stored by its name is a field of the overflow map, where a stored
+    // null stands as a value.
+    let fits = if stored_by_name(schema, &path[0]) {
+        let held = crate::index::registry::record_lookup(record, interner)(&path[0]);
+        let overflow = rmpv::Value::Map(
+            held.map(|value| {
+                let value = match value {
+                    Value::Document(document) => document,
+                    other => other.to_rmpv(),
+                };
+                (rmpv::Value::String(path[0].as_str().into()), value)
+            })
+            .into_iter()
+            .collect(),
+        );
+        delta.fits_at(&overflow, path)
+    } else {
+        delta.fits_at(&document, below)
+    };
+    fits.map_err(|unfit| {
+        let path = path.join(".");
+        match unfit {
+            Unfit::NotTraversable => ExecutionError::PathNotTraversable { path },
+            Unfit::TypeMismatch => ExecutionError::PathTypeMismatch { path },
+        }
+    })?;
     let Some(def) = members_touched(schema, path) else {
         return Ok(PathWrite::AsWritten);
     };
-    // The declared lists inside each member of the list written to.
+    // The declared lists inside each member of the list written to, as the
+    // document stands: what a field of the path is, a key or a position,
+    // is read off the container it meets there.
     let inner: Vec<&[String]> = def
         .unordered
         .iter()
-        .filter_map(|declared| declared_below(declared, below))
+        .filter_map(|declared| declared_inside(&document, declared, below))
         .filter(|rest| !rest.is_empty())
         .collect();
     let mut staged = PathWrite::AsWritten;
@@ -21406,8 +21470,8 @@ fn stage_judged(
 /// it, its own earlier changes included, through the transaction: a
 /// concurrent change of the node then refuses the commit, so the judgement
 /// holds at the commit, and two writes each valid alone cannot land a
-/// repeated member together. A removal that touches no declared list has
-/// no precondition and reads nothing.
+/// repeated member together. Deleting a path that touches no declared list
+/// has no precondition and reads nothing.
 fn judge_staged_path_write(
     ctx: &mut ExecutionContext<'_>,
     node_id: NodeId,
@@ -21416,11 +21480,7 @@ fn judge_staged_path_write(
     delta: &coordinode_core::graph::doc_delta::DocDelta,
 ) -> Result<PathWrite, ExecutionError> {
     use coordinode_core::graph::doc_delta::DocDelta;
-    let removal = matches!(
-        delta,
-        DocDelta::DeletePath { .. } | DocDelta::ArrayPull { .. }
-    );
-    if removal && members_touched(schema, path).is_none() {
+    if matches!(delta, DocDelta::DeletePath { .. }) && members_touched(schema, path).is_none() {
         return Ok(PathWrite::AsWritten);
     }
     match ctx.mvcc_node_post_state(ctx.shard_id, node_id)? {

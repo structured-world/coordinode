@@ -20,6 +20,7 @@ use crate::{Backup, Finding, Migration, stores};
 pub(super) const MIGRATION: Migration = Migration {
     name: "tree-sets",
     summary: "trees at the top of a store move into the system set and the namespace's set",
+    effect: crate::Effect::Rewrites,
     survey,
     apply,
 };

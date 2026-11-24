@@ -34,6 +34,7 @@ use crate::{Backup, Finding, Migration, oplog, stores};
 pub(super) const MIGRATION: Migration = Migration {
     name: "document-deltas",
     summary: "a store holding nested writes 0.10.1 has not folded into their records is refused",
+    effect: crate::Effect::Refuses,
     survey,
     apply,
 };
@@ -130,7 +131,8 @@ fn store_config(store: &Path) -> StorageConfig {
 
 /// How many deltas of 0.10.1 that walk a path the node tree at the top of
 /// `store` holds, and the key of the first: none for a store that keeps no
-/// tree there.
+/// tree there. The tree is read as it stands: its directory keeps every
+/// file, name and byte.
 fn refused_in_tree(store: &Path) -> anyhow::Result<(usize, Option<Vec<u8>>)> {
     let name = Partition::Node.name();
     if !store.join(name).is_dir() {
@@ -190,6 +192,17 @@ fn refused_in_segment(path: &Path) -> anyhow::Result<usize> {
 
 fn survey(data: &Path) -> anyhow::Result<Vec<Finding>> {
     let mut findings = Vec::new();
+    // The journal first: it is read as a file, and what it holds is the
+    // same refusal as an operand still in the tree.
+    for path in oplog::segment_files(data)? {
+        let refused = refused_in_segment(&path)?;
+        if refused > 0 {
+            findings.push(Finding {
+                path,
+                detail: format!("{refused} units with a nested write 0.10.1 has not folded"),
+            });
+        }
+    }
     for store in stores(data)? {
         let (refused, first) = refused_in_tree(&store)?;
         if refused > 0 {
@@ -200,15 +213,6 @@ fn survey(data: &Path) -> anyhow::Result<Vec<Finding>> {
                      first of node key {:02x?}",
                     first.unwrap_or_default()
                 ),
-            });
-        }
-    }
-    for path in oplog::segment_files(data)? {
-        let refused = refused_in_segment(&path)?;
-        if refused > 0 {
-            findings.push(Finding {
-                path,
-                detail: format!("{refused} units with a nested write 0.10.1 has not folded"),
             });
         }
     }

@@ -240,10 +240,21 @@ pub struct StoredVersion<'a> {
     pub operand: bool,
 }
 
+/// `config` with its trees opened through a view of the files as they
+/// stand: what opening a tree writes (its manifest rolled over, its lock)
+/// stays in memory, and the directory keeps its files, names and bytes.
+fn inspecting(
+    config: &crate::engine::config::StorageConfig,
+) -> crate::engine::config::StorageConfig {
+    config
+        .clone()
+        .with_fs(std::sync::Arc::new(crate::engine::view_fs::ViewFs::new()))
+}
+
 /// The keys the tree of partition `part` at the directory `from` under the
 /// endpoints of `config` holds under `prefix`, as it stands: what a caller
-/// rewriting the tree reads of it first. The tree is closed to everything
-/// else.
+/// rewriting the tree reads of it first. Nothing of the tree is changed, on
+/// disk or otherwise. The tree is closed to everything else.
 ///
 /// # Errors
 ///
@@ -255,7 +266,7 @@ pub fn tree_keys_under(
     prefix: &[u8],
 ) -> StorageResult<Vec<Vec<u8>>> {
     use lsm_tree::{AbstractTree as _, Guard as _};
-    let tree = config
+    let tree = inspecting(config)
         .tree_config_at(
             part,
             from,
@@ -274,7 +285,8 @@ pub fn tree_keys_under(
 /// `part` at the directory `from` under the endpoints of `config` holds,
 /// each at its own sequence number, oldest first, and change nothing: what
 /// a caller reads of a tree before deciding whether it can be rewritten.
-/// The tree is closed to everything else.
+/// The directory keeps every file, name and byte it held. The tree is
+/// closed to everything else.
 ///
 /// # Errors
 ///
@@ -285,7 +297,7 @@ pub fn scan_tree_versions(
     from: &Path,
     visit: &mut dyn FnMut(StoredVersion<'_>) -> StorageResult<()>,
 ) -> StorageResult<()> {
-    let tree = config
+    let tree = inspecting(config)
         .tree_config_at(
             part,
             from,

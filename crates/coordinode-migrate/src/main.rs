@@ -88,6 +88,14 @@ fn migrate(data: &Path, apply: bool) -> anyhow::Result<bool> {
         }
         total += findings.len();
     }
+    let refused = coordinode_migrate::refusals(&found).count();
+    if refused > 0 {
+        println!(
+            "{refused} places this build does not bring forward: the directory is refused, \
+             nothing was changed"
+        );
+        return Ok(false);
+    }
     match (total, apply) {
         (0, _) => println!("nothing a migration knows is left to rewrite"),
         (n, false) => println!("{n} places to rewrite; run again with --apply"),

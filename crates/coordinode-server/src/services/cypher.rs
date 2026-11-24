@@ -366,6 +366,14 @@ pub(crate) fn db_error_to_status(err: DatabaseError) -> Status {
                 [("path", path.clone())],
             );
         }
+        DatabaseError::PathTypeMismatch { path } => {
+            return status_with_reason(
+                Code::FailedPrecondition,
+                rendered,
+                Reason::PathTypeMismatch,
+                [("path", path.clone())],
+            );
+        }
         DatabaseError::DuplicateKey {
             table,
             key,

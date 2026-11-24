@@ -31,6 +31,7 @@ use crate::{Backup, Finding, Migration, stores};
 pub(super) const MIGRATION: Migration = Migration {
     name: "deployment-records",
     summary: "the deployment's records move from the Schema tree to the Deployment tree",
+    effect: crate::Effect::Rewrites,
     survey,
     apply,
 };

@@ -401,12 +401,16 @@ fn apply_delta_to_record_batched(
         PathTarget::PropField(field_id) => {
             // PropField deltas operate on rec.props and don't interact with
             // rec.extra or extra_doc — no flush needed.
+            // A property without a value has no document: the delta makes
+            // what it writes, and one that changes nothing leaves the
+            // property without a value.
             let mut doc = match rec.props.get(field_id) {
                 Some(v) => value_to_rmpv(v),
-                None => rmpv::Value::Map(Vec::new()),
+                None => rmpv::Value::Nil,
             };
-            delta.apply(&mut doc);
-            rec.set(*field_id, rmpv_to_value(&doc));
+            if delta.apply(&mut doc) {
+                rec.set(*field_id, rmpv_to_value(&doc));
+            }
         }
     }
 }

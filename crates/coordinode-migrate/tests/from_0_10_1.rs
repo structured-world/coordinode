@@ -272,3 +272,100 @@ fn a_settled_version_is_unknown() {
     ));
     unique_holds(&mut db, "bob@example.com", "carol@example.com");
 }
+
+/// Every directory and file under `dir`, each file with its bytes.
+fn listing(dir: &Path) -> Vec<(PathBuf, Option<Vec<u8>>)> {
+    let mut out = Vec::new();
+    let mut dirs = vec![dir.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(&dir).expect("list") {
+            let path = entry.expect("entry").path();
+            if path.is_dir() {
+                out.push((path.clone(), None));
+                dirs.push(path);
+            } else {
+                out.push((path.clone(), Some(std::fs::read(&path).expect("read"))));
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// The fixture `embedded-0.10.1-nested-write` is a store released 0.10.1
+/// wrote: a node with a list of two maps, persisted, then
+/// `SET n.body.ops.`1`.v = 9`, persisted. Its node tree holds that write as
+/// an operand 0.10.1 has not folded, and its journal holds the unit.
+///
+/// A report names the store as refused and a run refuses it, and neither
+/// changes, makes or renames a single file of it: the directory holds the
+/// paths and bytes it held, so the release that wrote it still opens it.
+#[test]
+fn a_store_with_a_nested_write_0_10_1_left_pending_is_refused_untouched() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let data = dir.path().join("data");
+    copy_dir(&fixture("embedded-0.10.1-nested-write"), &data);
+    let before = listing(&data);
+
+    let found = coordinode_migrate::survey(&data).expect("the report reads the store");
+    let refusals: Vec<_> = coordinode_migrate::refusals(&found).collect();
+    assert_eq!(found.len(), 1, "nothing is asked past the refusal");
+    assert_eq!(found[0].0.name, "document-deltas");
+    assert!(
+        refusals
+            .iter()
+            .any(|f| f.path.starts_with(data.join("oplog"))),
+        "the journal's unit: {refusals:?}"
+    );
+    assert!(
+        refusals.iter().any(|f| f.path == data),
+        "the operand in the node tree: {refusals:?}"
+    );
+    assert_eq!(listing(&data), before, "a report changes nothing");
+
+    let refused = coordinode_migrate::apply(&data, "run1")
+        .map(|applied| applied.len())
+        .expect_err("refused");
+    let why = format!("{refused:#}");
+    assert!(why.contains("is not brought forward"), "{why}");
+    assert_eq!(listing(&data), before, "a refused run changes nothing");
+}
+
+/// The same store with its journal gone is refused by the operand its node
+/// tree holds, read where it lies: reading the tree leaves its manifest, its
+/// tables and their names as they were.
+#[test]
+fn a_pending_nested_write_is_found_in_the_tree_without_changing_it() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let data = dir.path().join("data");
+    copy_dir(&fixture("embedded-0.10.1-nested-write"), &data);
+    std::fs::remove_dir_all(data.join("oplog")).expect("drop the journal");
+    let before = listing(&data);
+
+    let found = coordinode_migrate::survey(&data).expect("survey");
+    let refusals: Vec<_> = coordinode_migrate::refusals(&found).collect();
+    assert_eq!(refusals.len(), 1, "{refusals:?}");
+    assert_eq!(refusals[0].path, data);
+    assert!(
+        refusals[0].detail.contains("1 nested writes"),
+        "{refusals:?}"
+    );
+    assert_eq!(listing(&data), before);
+
+    assert!(coordinode_migrate::apply(&data, "run1").is_err());
+    assert_eq!(listing(&data), before);
+}
+
+/// A store that is brought forward is read whole by the report first, and
+/// the report leaves it as it was too.
+#[test]
+fn a_report_changes_nothing_of_a_store_it_would_rewrite() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let data = dir.path().join("data");
+    copy_dir(&fixture("embedded-0.10.1"), &data);
+    let before = listing(&data);
+    let found = coordinode_migrate::survey(&data).expect("survey");
+    assert_eq!(coordinode_migrate::refusals(&found).count(), 0);
+    assert!(found.iter().any(|(_, findings)| !findings.is_empty()));
+    assert_eq!(listing(&data), before);
+}

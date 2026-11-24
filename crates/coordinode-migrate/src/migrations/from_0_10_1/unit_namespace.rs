@@ -26,6 +26,7 @@ use crate::{Backup, Finding, Migration};
 pub(super) const MIGRATION: Migration = Migration {
     name: "unit-namespace",
     summary: "journal units name the namespace their data is written in",
+    effect: crate::Effect::Rewrites,
     survey,
     apply,
 };

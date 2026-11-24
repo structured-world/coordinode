@@ -31,13 +31,25 @@ pub struct Migration {
     pub name: &'static str,
     /// What the migration changes, one line.
     pub summary: &'static str,
+    /// What it does with what it finds.
+    pub effect: Effect,
     /// Find what in the data directory needs this migration.
     pub survey: fn(&Path) -> anyhow::Result<Vec<Finding>>,
     /// Rewrite one finding, keeping what it replaces under `backup`.
     pub apply: fn(&Finding, &Backup) -> anyhow::Result<()>,
 }
 
-/// One file a migration would rewrite.
+/// What a migration does with its findings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Effect {
+    /// It rewrites each.
+    Rewrites,
+    /// It refuses the data directory for each: this build does not bring
+    /// such a directory forward, and nothing of it is changed.
+    Refuses,
+}
+
+/// One file a migration would rewrite, or refuses the directory for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Finding {
     /// The file.
@@ -146,13 +158,35 @@ pub fn open_store(dir: &Path) -> anyhow::Result<coordinode_storage::engine::core
         .with_context(|| format!("open the store {}", dir.display()))
 }
 
-/// Everything every migration finds in `data`, in migration order.
+/// Everything every migration finds in `data`, in migration order, up to
+/// and including the first that refuses the directory: what the ones after
+/// it would rewrite is then beside the point, and they are not asked.
+/// Nothing in `data` is changed, created or renamed.
 ///
 /// # Errors
 ///
-/// A migration cannot read what it surveys; nothing is changed.
+/// A migration cannot read what it surveys.
 pub fn survey(data: &Path) -> anyhow::Result<Vec<(&'static Migration, Vec<Finding>)>> {
-    migrations().map(|m| Ok((m, (m.survey)(data)?))).collect()
+    let mut found = Vec::new();
+    for migration in migrations() {
+        let findings = (migration.survey)(data)?;
+        let refused = migration.effect == Effect::Refuses && !findings.is_empty();
+        found.push((migration, findings));
+        if refused {
+            break;
+        }
+    }
+    Ok(found)
+}
+
+/// The findings in `found` that refuse the directory.
+pub fn refusals<'f>(
+    found: &'f [(&'static Migration, Vec<Finding>)],
+) -> impl Iterator<Item = &'f Finding> {
+    found
+        .iter()
+        .filter(|(migration, _)| migration.effect == Effect::Refuses)
+        .flat_map(|(_, findings)| findings)
 }
 
 /// Survey `data` and rewrite every finding, keeping what is replaced under
@@ -160,8 +194,9 @@ pub fn survey(data: &Path) -> anyhow::Result<Vec<(&'static Migration, Vec<Findin
 ///
 /// # Errors
 ///
-/// The first finding that cannot be rewritten; the ones before it are done
-/// and kept in the backup, the ones after it are untouched.
+/// A finding refuses the directory: nothing was changed. Otherwise the first
+/// finding that cannot be rewritten; the ones before it are done and kept in
+/// the backup, the ones after it are untouched.
 pub fn apply(data: &Path, run: &str) -> anyhow::Result<Vec<(&'static Migration, Vec<Finding>)>> {
     let backup = Backup::new(data, run);
     let found = survey(data)?;

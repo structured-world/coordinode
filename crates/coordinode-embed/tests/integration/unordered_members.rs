@@ -1008,3 +1008,168 @@ fn a_statement_s_own_names_are_untouched() {
         plain[0].keys().collect::<Vec<_>>()
     );
 }
+
+/// What a number in a path is, a position or a key, is read off the
+/// container it meets, when members are compared too. The declaration
+/// names a list under the key `1`; in one document the same number is a
+/// position in a list in one place and that key in another. Reached by
+/// position the members hold no declared list and compare in order: a
+/// member with its tags the other way round is another member, added beside
+/// the first and removed alone. Reached by the key they compare by the
+/// declaration: the same member is found, not added, and removed.
+#[test]
+fn a_number_met_in_a_list_is_never_the_key_a_declaration_names() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut db = Database::open(dir.path()).expect("open");
+    let mut schema = LabelSchema::new_node_id("Grouped");
+    schema.add_property(
+        PropertyDef::new("body", PropertyType::Document)
+            .with_unordered_members(["groups", "1", "ops", "tags"]),
+    );
+    assert!(publish(&db, schema, Intent::Ensure).all_ready());
+    let tagged = |tags: [i64; 2]| {
+        map(vec![(
+            "tags",
+            Doc::Array(tags.into_iter().map(Doc::from).collect()),
+        )])
+    };
+    // `by_key`: what the list under the key `1` holds; `by_position`: what
+    // the list of the element at position 1 holds.
+    let body = |by_key: Vec<Doc>, by_position: Vec<Doc>| {
+        map(vec![(
+            "groups",
+            Doc::Array(vec![
+                map(vec![("1", map(vec![("ops", Doc::Array(by_key))]))]),
+                map(vec![("ops", Doc::Array(by_position))]),
+            ]),
+        )])
+    };
+    db.execute_cypher_with_params(
+        "CREATE (:Grouped {body: $body})",
+        params(vec![(
+            "body",
+            Value::Document(body(vec![tagged([1, 2])], vec![tagged([1, 2])])),
+        )]),
+    )
+    .expect("create");
+    let mut write = |statement: &str, leaves: Doc| {
+        db.execute_cypher_with_params(
+            statement,
+            params(vec![("m", Value::Document(tagged([2, 1])))]),
+        )
+        .unwrap_or_else(|e| panic!("{statement}: {e:?}"));
+        let read = db
+            .execute_cypher("MATCH (n:Grouped) RETURN n.body AS body")
+            .expect("read")
+            .pop()
+            .and_then(|mut row| row.remove("body"));
+        assert_eq!(read, Some(Value::Document(leaves)), "{statement}");
+    };
+    // By position: an ordinary list of ordinary members.
+    write(
+        "MATCH (n:Grouped) SET doc_add_to_set(n.body.groups.`1`.ops, $m)",
+        body(vec![tagged([1, 2])], vec![tagged([1, 2]), tagged([2, 1])]),
+    );
+    write(
+        "MATCH (n:Grouped) SET doc_pull(n.body.groups.`1`.ops, $m)",
+        body(vec![tagged([1, 2])], vec![tagged([1, 2])]),
+    );
+    // By the key the declaration names: the member is the same one.
+    write(
+        "MATCH (n:Grouped) SET doc_add_to_set(n.body.groups.`0`.`1`.ops, $m)",
+        body(vec![tagged([1, 2])], vec![tagged([1, 2])]),
+    );
+    write(
+        "MATCH (n:Grouped) SET doc_pull(n.body.groups.`0`.`1`.ops, $m)",
+        body(vec![], vec![tagged([1, 2])]),
+    );
+}
+
+/// A removal from a list and an increment are refused by what stands where
+/// their path leads, each as what it is: a scalar where a list is removed
+/// from and a stored null where a number is incremented are values of
+/// another kind, a scalar or a null on the way cannot be passed, and only a
+/// field nothing stands at is absent. A refused write changes nothing. The
+/// same for a property the label declares and for one it stores undeclared.
+#[test]
+fn a_removal_and_an_increment_meet_what_stands_there() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut db = Database::open(dir.path()).expect("open");
+    let mut declared = LabelSchema::new_node_id("Declared");
+    declared.add_property(PropertyDef::new("body", PropertyType::Document));
+    assert!(publish(&db, declared, Intent::Ensure).all_ready());
+    let mut open = LabelSchema::new_node_id("Open");
+    open.set_mode(SchemaMode::Validated);
+    open.add_property(PropertyDef::new("key", PropertyType::String));
+    assert!(publish(&db, open, Intent::Ensure).all_ready());
+
+    let body = |more: Vec<(&str, Doc)>| {
+        let mut fields = vec![
+            ("qty", Doc::from(3)),
+            ("counter", Doc::Nil),
+            ("tags", Doc::Array(vec![Doc::from(3)])),
+        ];
+        fields.extend(more);
+        map(fields)
+    };
+    for label in ["Declared", "Open"] {
+        db.execute_cypher_with_params(
+            &format!("CREATE (:{label} {{body: $body}})"),
+            params(vec![("body", Value::Document(body(vec![])))]),
+        )
+        .expect("create");
+        let mut run = |write: &str| {
+            let outcome = db
+                .execute_cypher(&format!("MATCH (n:{label}) SET {write}"))
+                .map(drop);
+            let read = db
+                .execute_cypher(&format!("MATCH (n:{label}) RETURN n.body AS body"))
+                .expect("read")
+                .pop()
+                .and_then(|mut row| row.remove("body"));
+            (outcome, read)
+        };
+        let unchanged = Some(Value::Document(body(vec![])));
+        for (write, at) in [
+            ("doc_pull(n.body.qty, 3)", "body.qty"),
+            ("doc_pull(n.body.counter, 3)", "body.counter"),
+            ("doc_inc(n.body.counter, 1)", "body.counter"),
+            ("doc_inc(n.body.tags, 1)", "body.tags"),
+            ("doc_push(n.body.counter, 1)", "body.counter"),
+            ("doc_add_to_set(n.body.qty, 1)", "body.qty"),
+        ] {
+            let (outcome, read) = run(write);
+            assert!(
+                matches!(&outcome, Err(DatabaseError::PathTypeMismatch { path }) if path == at),
+                "{label} {write}: {outcome:?}"
+            );
+            assert_eq!(read, unchanged, "{label} {write}");
+        }
+        for (write, at) in [
+            ("doc_pull(n.body.qty.unit, 3)", "body.qty.unit"),
+            ("doc_inc(n.body.counter.step, 1)", "body.counter.step"),
+            ("n.body.counter.step = 1", "body.counter.step"),
+        ] {
+            let (outcome, read) = run(write);
+            assert!(
+                matches!(&outcome, Err(DatabaseError::PathNotTraversable { path }) if path == at),
+                "{label} {write}: {outcome:?}"
+            );
+            assert_eq!(read, unchanged, "{label} {write}");
+        }
+        // Nothing stands there: nothing to remove, and a number is made.
+        let (outcome, read) = run("doc_pull(n.body.absent, 3)");
+        assert!(outcome.is_ok(), "{label}: {outcome:?}");
+        assert_eq!(read, unchanged, "{label}");
+        let (outcome, read) = run("doc_inc(n.body.fresh, 2)");
+        assert!(outcome.is_ok(), "{label}: {outcome:?}");
+        assert_eq!(
+            read,
+            Some(Value::Document(body(vec![("fresh", Doc::from(2))]))),
+            "{label}"
+        );
+        // A set replaces a stored null.
+        let (outcome, _) = run("n.body.counter = 5");
+        assert!(outcome.is_ok(), "{label}: {outcome:?}");
+    }
+}

@@ -149,10 +149,15 @@ pub enum Reason {
     /// list joined by a dot. Terminal: the same write is refused again.
     DuplicateMember,
     /// A write below a property named a place it cannot reach: its path
-    /// leads through a scalar or names nothing in a list, or ends at a value
-    /// of another kind than the write needs. Nothing was written. Metadata
-    /// carries `path`. Terminal: the same write is refused again.
+    /// leads through a scalar or a stored null, or names nothing in a list.
+    /// Nothing was written. Metadata carries `path`. Terminal: the same
+    /// write is refused again.
     PathNotTraversable,
+    /// A write below a property ended at a value of another kind than it
+    /// works on: a list to add to or remove from, a number to increment; a
+    /// stored null is such a value. Nothing was written. Metadata carries
+    /// `path`. Terminal: the same write is refused again.
+    PathTypeMismatch,
     /// Storage is over its compaction-debt stop threshold and is shedding
     /// new writes until compaction catches up. Nothing was applied; retry
     /// after the advised delay.
@@ -383,6 +388,7 @@ impl Reason {
             Reason::SchemaViolation => "SCHEMA_VIOLATION",
             Reason::DuplicateMember => "DUPLICATE_MEMBER",
             Reason::PathNotTraversable => "PATH_NOT_TRAVERSABLE",
+            Reason::PathTypeMismatch => "PATH_TYPE_MISMATCH",
             Reason::WriteBackpressure => "WRITE_BACKPRESSURE",
             Reason::MemberBusy => "MEMBER_BUSY",
             Reason::NamespaceRequired => "NAMESPACE_REQUIRED",

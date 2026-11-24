@@ -34,6 +34,7 @@ use crate::{Backup, Finding, Migration, oplog, stores};
 pub(super) const MIGRATION: Migration = Migration {
     name: "revision-stamps",
     summary: "every stored version carries the commit that wrote it, or the unknown revision",
+    effect: crate::Effect::Rewrites,
     survey,
     apply,
 };

@@ -494,14 +494,22 @@ MATCH (d:Device {name: 'Router-A'})
 SET d.config.ports.`0`.speed = 1000
 ```
 
-A write makes the maps a missing value on its way needs, and nothing else. One
-whose path leads through a scalar (`SET n.count.unit = 'kg'` where `count` is
-a number), names nothing in a list (a position past its end, a name), or ends
-at a value of another kind than the write needs (`doc_push` onto a number) is
-refused with `PATH_NOT_TRAVERSABLE` before anything is written: what stands
-there stays as it was, and a later `SET` in the same statement does not make
-the write valid. The node is read through the transaction to judge this, so a
-concurrent change of it refuses the commit. `REMOVE` of a position removes that element, the ones after
+A write makes the maps down to what it writes where nothing stands, and
+nothing else. What stands in its way decides the rest, and a stored `null` is
+a value there, not an absence:
+
+| Where the path leads | `SET n.a.b = v` | `doc_push`, `doc_add_to_set` | `doc_pull` | `doc_inc` |
+|---|---|---|---|---|
+| nothing stands at the field | makes it | makes a list of the value | changes nothing | makes the number |
+| a scalar or `null` on the way (`n.count.unit` where `count` is `3`) | `PATH_NOT_TRAVERSABLE` | `PATH_NOT_TRAVERSABLE` | `PATH_NOT_TRAVERSABLE` | `PATH_NOT_TRAVERSABLE` |
+| nothing named in a list (a position past its end, a name) | `PATH_NOT_TRAVERSABLE` | `PATH_NOT_TRAVERSABLE` | changes nothing | `PATH_NOT_TRAVERSABLE` |
+| a value of another kind where it ends (`null` included) | replaces it | `PATH_TYPE_MISMATCH` unless a list | `PATH_TYPE_MISMATCH` unless a list | `PATH_TYPE_MISMATCH` unless a number |
+
+A refused write is refused before anything is written: what stands there stays
+as it was, and a later `SET` in the same statement does not make the write
+valid. The node is read through the transaction to judge this, so a
+concurrent change of it refuses the commit. `REMOVE` of a path that leads
+nowhere removes nothing; `REMOVE` of a position removes that element, the ones after
 it moving down. `doc_pull` and `doc_add_to_set` find a value by what it is: a
 number by its value (`1` is `1.0`), a map by its fields in any order.
 
@@ -558,7 +566,7 @@ MATCH (n:Stats) SET doc_inc(n.data.score, -0.5)
 | Function | Syntax | Behavior |
 |----------|--------|---------|
 | `doc_push` | `SET doc_push(n.path, value)` | Append value to array |
-| `doc_pull` | `SET doc_pull(n.path, value)` | Remove all occurrences of value |
+| `doc_pull` | `SET doc_pull(n.path, value)` | Remove the first occurrence of value |
 | `doc_add_to_set` | `SET doc_add_to_set(n.path, value)` | Append if not present |
 | `doc_inc` | `SET doc_inc(n.path, delta)` | Add delta to numeric value |
 
