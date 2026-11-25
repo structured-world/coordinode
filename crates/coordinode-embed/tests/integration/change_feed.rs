@@ -64,11 +64,26 @@ fn read_all(db: &Database, cursor: &mut ChangeCursor) -> Vec<UnitChanges> {
         let alone = db
             .read_changes(cursor, 8, &budget, None)
             .expect("read alone");
-        assert_eq!(
-            page.batch(),
-            alone.batch(),
-            "a follower's page is the page read alone"
-        );
+        // The read made alone comes second: an entry applied in the
+        // background between the two is in it only, past the page's end.
+        if alone.batch().cursor.position() == page.batch().cursor.position() {
+            assert_eq!(
+                page.batch(),
+                alone.batch(),
+                "a follower's page is the page read alone"
+            );
+        } else {
+            assert!(
+                alone.batch().cursor.position() > page.batch().cursor.position(),
+                "the later read ends before the earlier one"
+            );
+            assert!(
+                alone.batch().units.starts_with(&page.batch().units),
+                "a follower's page is the start of the page read alone: {:?} / {:?}",
+                page.batch(),
+                alone.batch()
+            );
+        }
         units.extend(page.batch().units.iter().cloned());
         *cursor = page.batch().cursor.clone();
     }

@@ -1618,24 +1618,52 @@ fn open_counts_all_endpoint_files_not_only_partition_tables() {
     let dir = TempDir::new().expect("tempdir");
     let config = StorageConfig::with_endpoints(vec![capped("ep", dir.path(), 10_000_000)]);
     drop(StorageEngine::open(&config).expect("lay the store out"));
-    let before = allocated_under(dir.path());
     // Files of every kind, planted before the store opens again.
-    let oplog_dir = dir.path().join("oplog").join("0");
-    std::fs::create_dir_all(&oplog_dir).expect("mkdir oplog");
-    std::fs::write(oplog_dir.join("leftover.bin"), vec![0u8; 50_000]).expect("write oplog file");
-    let text_dir = dir.path().join("text_indexes").join("text_idx_x_body");
-    std::fs::create_dir_all(&text_dir).expect("mkdir text idx");
-    std::fs::write(text_dir.join("meta.json"), vec![0u8; 30_000]).expect("write tantivy meta");
-    std::fs::write(text_dir.join("segment.idx"), vec![0u8; 200_000])
-        .expect("write tantivy segment");
-    std::fs::write(dir.path().join("operator.log"), vec![0u8; 100_000]).expect("write misc");
+    let planted = [
+        (
+            dir.path().join("oplog").join("0").join("leftover.bin"),
+            50_000usize,
+        ),
+        (
+            dir.path()
+                .join("text_indexes")
+                .join("text_idx_x_body")
+                .join("meta.json"),
+            30_000,
+        ),
+        (
+            dir.path()
+                .join("text_indexes")
+                .join("text_idx_x_body")
+                .join("segment.idx"),
+            200_000,
+        ),
+        (dir.path().join("operator.log"), 100_000),
+    ];
+    for (path, bytes) in &planted {
+        std::fs::create_dir_all(path.parent().expect("a parent")).expect("mkdir");
+        std::fs::write(path, vec![0u8; *bytes]).expect("plant a file");
+    }
 
     let engine = StorageEngine::open(&config).expect("open");
+    // Each planted file is charged for at least its length. The store's own
+    // files are no measure to add them to: an open may drop some of what the
+    // earlier run left, so the store does not only grow across it.
+    let footprint = engine.footprints().get("ep").expect("capped");
+    let mut charged = 0;
+    for (path, bytes) in &planted {
+        let charge = footprint.file(path).bytes();
+        assert!(
+            charge >= *bytes as u64,
+            "{} holds {bytes} bytes and is charged {charge}",
+            path.display()
+        );
+        charged += charge;
+    }
     let observed = engine.capacity().get("ep").expect("tracked").used();
-    let planted = 100_000 + 50_000 + 30_000 + 200_000;
     assert!(
-        observed >= before + planted,
-        "the footprint must cover the store ({before}) and the planted {planted} bytes, \
+        observed > charged,
+        "the footprint must cover the planted files ({charged} bytes) and the store's own, \
          got {observed}",
     );
 }
