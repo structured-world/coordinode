@@ -1006,3 +1006,54 @@ fn an_event_without_its_payload_reads_as_none() {
     let read: ChangeEvent = serde_json::from_value(written).expect("decode without them");
     assert_eq!(read, event);
 }
+
+/// A room that grants its first `grants` requests and refuses the rest.
+struct Granting {
+    grants: u32,
+}
+
+impl Room for Granting {
+    fn take(&mut self, _: u64) -> bool {
+        if self.grants == 0 {
+            return false;
+        }
+        self.grants -= 1;
+        true
+    }
+
+    fn give(&mut self, _: u64) {}
+}
+
+/// The selection an interest makes of a unit for all its readers holds every
+/// event the interest takes, or is not made: a room that refuses a request
+/// anywhere in the unit's projection, the working lists of an event the
+/// projection builds included, leaves no selection, and each reader then
+/// projects the unit within its own budget. Made short of such an event, the
+/// selection was kept and every reader of the interest lost the event.
+#[test]
+fn a_selection_cut_short_by_its_room_is_not_made() {
+    let units = entry_units(3);
+    let interest = Interest::new(Some(vec![label(3)]), None);
+    let whole = select_unit(&units[0], &interest, &mut Unbounded)
+        .expect("select")
+        .expect("an unbounded room refuses nothing");
+    assert_eq!(whole.events.len(), 3);
+
+    let (mut refused, mut made) = (0, 0);
+    for grants in 0..64 {
+        match select_unit(&units[0], &interest, &mut Granting { grants }).expect("select") {
+            None => refused += 1,
+            Some(selection) => {
+                made += 1;
+                assert_eq!(
+                    selection.events.len(),
+                    whole.events.len(),
+                    "a selection short of events after {grants} grants"
+                );
+                assert_eq!(selection.projected, whole.projected);
+            }
+        }
+    }
+    assert!(refused > 1, "no room refused the selection");
+    assert!(made > 0, "no room was enough for the selection");
+}

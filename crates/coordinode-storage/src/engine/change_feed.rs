@@ -2393,19 +2393,23 @@ pub(crate) fn select_unit(
         }));
     }
     let mut events: Vec<ChangeEvent> = Vec::new();
-    let mut refused = false;
+    // One past the last event handed over: the projection stops handing
+    // them, and only counts the rest, when the room refuses what an event
+    // needs while it is built, without a word to its consumer.
+    let mut through = 0;
     let projected = unit.project_with(0, room, |event, room| {
         if let Some(delivery) = interest.delivery(&event) {
             if !grow_within(&mut events, room) || !room.take(event_heap_bytes(&event)) {
-                refused = true;
                 return Take::Enough;
             }
             events.push(owned_event(unit.position, &event, delivery));
         }
+        through = event.ordinal + 1;
         Take::More
     });
     match projected {
-        Ok(projected) if !refused => Ok(Some(UnitSelection {
+        // Every event of the unit was examined: the selection is whole.
+        Ok(projected) if through == projected => Ok(Some(UnitSelection {
             follows: true,
             projected,
             events,
