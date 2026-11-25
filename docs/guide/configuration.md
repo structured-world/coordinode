@@ -811,7 +811,9 @@ loses it; a `CACHE` entry is handed to the operating system first, so only
 a power loss does. A failed sync leaves the journal refusing every later
 write until the store is reopened: after a failed `fsync` the operating
 system may have dropped the unwritten pages, and a later sync could report
-success without them.
+success without them. A tree is held to the same rule: once a sync of one of
+its files failed, a persist that would name that file is refused until the
+store is reopened, which recovers from what is durable.
 
 On a cluster member the Raft log syncs every batch as it arrives (see the
 oplog above); there `MEMORY` and `CACHE` only answer the writer at the
