@@ -1105,20 +1105,29 @@ fn open_repairs_partition_with_lost_manifest() {
         let repairs = engine.open_repairs();
         assert_eq!(repairs.len(), 1, "exactly one partition was repaired");
         assert_eq!(repairs[0].tree, engine.tree_id(Partition::Node));
-        // Nothing was lost (every SST intact), so no replay is owed.
+        // Every table found is intact, but with no manifest nothing says
+        // which tables the tree held: one that is gone leaves no trace, so
+        // the whole retained history is owed a reconciliation.
         assert!(matches!(
             repairs[0].replay_scope,
-            lsm_tree::WalReplayScope::TailOnly
+            lsm_tree::WalReplayScope::FullHistory
         ));
+        assert!(repairs[0].is_lossy());
     }
 
-    // The tree keeps a report until it is acknowledged; the open settled
-    // this one, so the next open reports nothing.
+    // The tree keeps a report until it is acknowledged, which only the
+    // rebuild it owes does: the next open hands it out again.
     let engine = StorageEngine::open(&config).expect("reopen");
-    assert!(
-        engine.open_repairs().is_empty(),
-        "a lossless repair is not reported again: {:?}",
-        engine.open_repairs()
+    let repairs = engine.open_repairs();
+    assert_eq!(repairs.len(), 1, "the repair is owed until a rebuild");
+    assert_eq!(repairs[0].tree, engine.tree_id(Partition::Node));
+    assert!(repairs[0].is_lossy());
+    assert_eq!(
+        engine
+            .get(Partition::Node, b"node:manifest-loss")
+            .expect("get")
+            .as_deref(),
+        Some(&b"survives"[..])
     );
 }
 
@@ -1176,11 +1185,9 @@ fn open_repairs_partition_with_more_than_255_tables() {
         engine.persist().expect("flush after repair");
     }
 
+    // What the reopened tree reports again is the reconciliation a lost
+    // manifest owes until a rebuild, not a failure to open its level.
     let engine = StorageEngine::open(&config).expect("reopen after repair");
-    assert!(
-        engine.open_repairs().is_empty(),
-        "the repaired tree opens without another repair",
-    );
     for i in 0..TABLES {
         let key = format!("k{i:05}");
         assert_eq!(
@@ -1789,9 +1796,11 @@ fn a_fresh_store_holds_no_user_data() {
 }
 
 /// `persist_partition` promises that every write to the partition before the
-/// call is durable when it returns. A sync failing inside one call fails it;
-/// the next call on a healthy disk writes what the failed one did not, and a
-/// power cut after it keeps the write. Swept over every sync a persist makes,
+/// call is durable when it returns. A failure inside one call fails it; a
+/// later call that answers success on a healthy disk wrote what the failed
+/// one did not, and a power cut after it keeps the write. A failed sync is
+/// never made good by a retry: the store reopens from what is durable.
+/// Swept over every operation a persist makes,
 /// for the node-local partition the Raft vote uses and for the schema
 /// partition.
 #[test]
@@ -1851,17 +1860,43 @@ fn a_persist_after_a_failed_one_keeps_the_write_across_a_power_cut() {
             "{partition:?} {case}: the write the persist acknowledged was lost"
         );
     };
-    // After a failed persist: the retry on a healthy disk succeeds, and the
-    // write it acknowledges survives a power cut.
+    // After a failed persist: a retry on a healthy disk that answers success
+    // acknowledges a write that survives a power cut. Only a failed sync may
+    // refuse the retry: a second sync of a file whose sync failed proves
+    // nothing, so no persist names that file again. The store then opens
+    // from what is durable, and a write persisted there is kept.
     let retry_keeps = |partition: Partition,
                        case: &str,
+                       sync_failed: bool,
                        config: &StorageConfig,
                        engine: StorageEngine,
                        crash: &CrashFs,
                        faults: &FaultInjector| {
         faults.clear();
         let retry = engine.persist_partition(partition);
-        assert!(retry.is_ok(), "{partition:?} {case}: retry: {retry:?}");
+        if retry.is_ok() {
+            return power_cut_keeps(partition, case, config, engine, crash, faults);
+        }
+        assert!(sync_failed, "{partition:?} {case}: retry: {retry:?}");
+        for op in [
+            FaultOp::Open,
+            FaultOp::Write,
+            FaultOp::SyncAll,
+            FaultOp::SyncData,
+            FaultOp::Rename,
+        ] {
+            faults.arm(FaultRule::new(op, refuse));
+        }
+        drop(engine);
+        faults.clear();
+        crash.crash();
+        let engine = StorageEngine::open(config).expect("reopen after a refused retry");
+        engine.put(partition, KEY, b"v").expect("put after reopen");
+        let persisted = engine.persist_partition(partition);
+        assert!(
+            persisted.is_ok(),
+            "{partition:?} {case}: persist after reopen: {persisted:?}"
+        );
         power_cut_keeps(partition, case, config, engine, crash, faults);
     };
 
@@ -1900,6 +1935,7 @@ fn a_persist_after_a_failed_one_keeps_the_write_across_a_power_cut() {
             retry_keeps(
                 partition,
                 &format!("{failed:?} {k}"),
+                matches!(failed, FaultOp::SyncAll | FaultOp::SyncData),
                 &config,
                 engine,
                 &crash,
@@ -1958,6 +1994,7 @@ fn a_persist_after_a_failed_one_keeps_the_write_across_a_power_cut() {
             retry_keeps(
                 partition,
                 "unknown installation",
+                true,
                 &config,
                 engine,
                 &crash,

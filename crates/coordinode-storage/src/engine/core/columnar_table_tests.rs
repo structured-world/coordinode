@@ -651,8 +651,9 @@ fn a_reopen_gives_every_table_back_to_the_schedulers() {
 }
 
 /// A table whose manifest is lost is repaired from its tables at open, as a
-/// partition is, instead of failing the engine: its rows read, the repair
-/// lost nothing so nothing is owed, and the next open repairs nothing.
+/// partition is, instead of failing the engine: its rows read. With no
+/// manifest nothing says which tables it held, so the table is owed a
+/// rebuild until one runs, across opens.
 #[test]
 fn a_table_with_a_lost_manifest_is_salvaged_at_open() {
     let dir = tempfile::tempdir().unwrap();
@@ -666,13 +667,14 @@ fn a_table_with_a_lost_manifest_is_salvaged_at_open() {
 
     let engine = StorageEngine::open(&persistent_config(dir.path())).unwrap();
     assert_eq!(engine.columnar_scan("trades", u64::MAX).unwrap().len(), 6);
-    assert!(
-        engine.lossy_table_repairs().is_empty(),
-        "a repair with every table intact owes nothing"
+    assert_eq!(
+        engine.lossy_table_repairs().len(),
+        1,
+        "a repair that read no manifest cannot prove the table whole"
     );
     drop(engine);
     let engine = StorageEngine::open(&persistent_config(dir.path())).unwrap();
-    assert!(engine.lossy_table_repairs().is_empty());
+    assert_eq!(engine.lossy_table_repairs().len(), 1);
     assert_eq!(engine.columnar_scan("trades", u64::MAX).unwrap().len(), 6);
 }
 
