@@ -1056,22 +1056,6 @@ impl LocalMultiModalCoordinator {
     pub(crate) fn seqno_generator(&self) -> &lsm_tree::SharedSequenceNumberGenerator {
         &self.seqno
     }
-
-    /// Write `key` of `set`'s `part` at a caller-chosen `seqno` instead of
-    /// the next one.
-    pub(crate) fn put_at(
-        &self,
-        set: &SetTrees,
-        part: Partition,
-        key: &[u8],
-        value: &[u8],
-        seqno: lsm_tree::SeqNo,
-    ) -> StorageResult<()> {
-        let tree = self.tree_in(set, part)?;
-        let (added, memtable) = tree.insert(key, value, seqno);
-        self.flush_trigger.wrote(part, added, memtable);
-        Ok(())
-    }
 }
 
 /// A [`LocalMultiModalCoordinator`] reading and writing one namespace's set:

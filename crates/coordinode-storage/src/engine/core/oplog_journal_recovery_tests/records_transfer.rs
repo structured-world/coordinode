@@ -1,9 +1,10 @@
 //! A member's deployment records replaced by a copy from a peer, cut short
-//! by a power loss after their clear and before the copy's closure ledger is
-//! installed: the next open keeps the transfer owed, with the member's own
-//! records, and answers no closure ledger, neither the one the member held
-//! before (another apply cut) nor the copy's (not installed). A transfer run
-//! again from the start installs the copy's.
+//! by a power loss after the copy took their place and before its closure
+//! ledger is installed: the next open keeps the transfer owed, with the
+//! member's own records, and answers no closure ledger, neither the one the
+//! member held before (another apply cut) nor the copy's, which the tree
+//! holds and the transfer has not installed. A transfer run again from the
+//! start installs the copy's.
 
 use super::*;
 
@@ -59,7 +60,7 @@ fn a_records_transfer_cut_short_after_its_clear_stays_owed() {
         let repair = target
             .begin_partition_rebuild(Partition::Deployment, &copy.rows)
             .expect("begin the transfer");
-        // Lost with the power: nothing after the clear reached the disk.
+        // Cut with the copy in place and the transfer unfinished.
         drop(repair);
         rig.cut(target);
         routes

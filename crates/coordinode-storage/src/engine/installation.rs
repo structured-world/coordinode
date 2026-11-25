@@ -893,26 +893,46 @@ impl Installations {
         let mut current = self.current.write();
         let mut bindings = Bindings::clone(&current);
         bindings.staging.clear();
-        let mut batch = lsm_tree::WriteBatch::with_capacity(bindings.owner.len() + 1);
-        batch.insert(NEXT_KEY.as_slice(), alloc.next.to_be_bytes().as_slice());
-        for (&generation, &installation) in &bindings.installed {
-            batch.insert(
-                binding_key(generation).as_slice(),
-                encode_binding(installation, bindings.history_from(installation)).as_slice(),
-            );
-        }
-        for (&installation, &generation) in &bindings.owner {
-            if bindings.installed.get(&generation) != Some(&installation) {
-                batch.insert(
-                    record_key(RETIRED_PREFIX, installation).as_slice(),
-                    generation.to_be_bytes().as_slice(),
-                );
-            }
+        let records = Self::records(alloc.next, &bindings);
+        let mut batch = lsm_tree::WriteBatch::with_capacity(records.len());
+        for (key, value) in &records {
+            batch.insert(key.as_slice(), value.as_slice());
         }
         tree.apply_batch(batch, at)?;
         alloc.written_at = at;
         *current = Arc::new(bindings);
         Ok(())
+    }
+
+    /// The allocator and every binding as the catalog stores them, for a
+    /// tree whose content is replaced whole to carry from its first read:
+    /// the replacement then never stands without the installations already
+    /// handed out, across a crash too.
+    pub(crate) fn stored(&self) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let alloc = self.alloc.lock();
+        Self::records(alloc.next, &self.current.read())
+    }
+
+    /// The catalog's records for an allocator at `next` and `bindings`; a
+    /// replacement in preparation has none.
+    fn records(next: u64, bindings: &Bindings) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let mut records = Vec::with_capacity(bindings.owner.len() + 1);
+        records.push((NEXT_KEY.to_vec(), next.to_be_bytes().to_vec()));
+        for (&generation, &installation) in &bindings.installed {
+            records.push((
+                binding_key(generation).to_vec(),
+                encode_binding(installation, bindings.history_from(installation)).to_vec(),
+            ));
+        }
+        for (&installation, &generation) in &bindings.owner {
+            if bindings.installed.get(&generation) != Some(&installation) {
+                records.push((
+                    record_key(RETIRED_PREFIX, installation).to_vec(),
+                    generation.to_be_bytes().to_vec(),
+                ));
+            }
+        }
+        records
     }
 
     /// The bindings now, to resolve an access or batch with.

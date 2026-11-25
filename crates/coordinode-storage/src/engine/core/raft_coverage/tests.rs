@@ -302,3 +302,51 @@ fn records_the_group_applies_travel_with_its_state() {
     ));
     assert!(is_node_local(Partition::Deployment, b"raft:sm:applied"));
 }
+
+/// A whole copy installed over a partition replaces its content in one step:
+/// a key the partition held before and the copy holds too reads present all
+/// the way through. Cleared first and filled row by row, the partition read
+/// empty meanwhile, and a member took a record it held for gone.
+#[test]
+fn a_reader_never_finds_a_replaced_partition_empty() {
+    let dir = TempDir::new().expect("tempdir");
+    let (engine, _) = open(&dir);
+    let key = |i: u32| format!("node:00:{i:08}").into_bytes();
+    const ROWS: u32 = 20_000;
+    for i in 0..ROWS {
+        engine.put(Partition::Node, &key(i), &[7; 64]).expect("put");
+    }
+    let copy = PartitionCopy {
+        rows: engine.replicated_rows(Partition::Node).expect("rows"),
+        position: None,
+    };
+    assert_eq!(copy.rows.len(), ROWS as usize);
+
+    let done = std::sync::atomic::AtomicBool::new(false);
+    // The last row a row-by-row fill writes: absent for the whole fill.
+    let last = key(ROWS - 1);
+    let absent = std::thread::scope(|scope| {
+        let reader = scope.spawn(|| {
+            let mut absent = 0u64;
+            while !done.load(std::sync::atomic::Ordering::Acquire) {
+                if engine.get(Partition::Node, &last).expect("get").is_none() {
+                    absent += 1;
+                }
+            }
+            absent
+        });
+        for _ in 0..3 {
+            engine
+                .install_partition(Partition::Node, &copy, true)
+                .expect("install");
+        }
+        done.store(true, std::sync::atomic::Ordering::Release);
+        reader.join().expect("reader")
+    });
+    assert_eq!(absent, 0, "reads that found the partition without the key");
+    assert_eq!(
+        engine.replicated_rows(Partition::Node).expect("rows"),
+        copy.rows,
+        "the installed partition holds the copy"
+    );
+}

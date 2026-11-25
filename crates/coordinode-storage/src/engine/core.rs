@@ -4736,7 +4736,7 @@ impl StorageEngine {
         if partition == Partition::Deployment {
             // The rebuilt tree's ledger, whichever way it was rebuilt, is the
             // one answered from here on.
-            self.reload_closure_frontier()?;
+            self.install_stored_closure_ledger()?;
         }
         remove_rebuild_intent(&self.data_dir, RebuildTarget::Tree(id), &self.footprints)?;
         if partition == Partition::Deployment {
@@ -9486,6 +9486,16 @@ impl StorageEngine {
         tree: &lsm_tree::AnyTree,
     ) -> StorageResult<()> {
         tree.clear()?;
+        self.partition_tree_replaced(part, tree)
+    }
+
+    /// What a rebuild holding the partition's repair owes once its tree's
+    /// whole content is gone or replaced.
+    pub(crate) fn partition_tree_replaced(
+        &self,
+        part: Partition,
+        tree: &lsm_tree::AnyTree,
+    ) -> StorageResult<()> {
         // The installations of the index tree outlive its entries: one handed
         // out before the clear is never handed out again.
         if let Some(installations) = self.installations_of(part) {
@@ -10664,11 +10674,32 @@ impl Deployment {
     /// replaced it. A store whose applied entries carried no commit and no
     /// bound has none.
     ///
+    /// A deployment tree owed a rebuild answers none: it holds the records
+    /// it had before a transfer or the copy a transfer cut short brought,
+    /// and neither is the ledger the finished rebuild installs.
+    ///
     /// # Errors
     ///
     /// The record cannot be read or is malformed.
     pub fn reload_closure_frontier(&self) -> StorageResult<()> {
+        if self.ledger_owed.load(std::sync::atomic::Ordering::Acquire) {
+            self.answer_closure_ledger(crate::engine::closure_ledger::ClosureLedger::default());
+            return Ok(());
+        }
+        self.install_stored_closure_ledger()
+    }
+
+    /// Answer from the ledger the deployment tree holds, whatever is owed:
+    /// what a rebuild does as it finishes, before its intent goes.
+    fn install_stored_closure_ledger(&self) -> StorageResult<()> {
         let ledger = self.stored_closure_ledger()?;
+        self.answer_closure_ledger(ledger);
+        Ok(())
+    }
+
+    /// Make `ledger` the one the closed bound and the commit ceilings are
+    /// answered from.
+    fn answer_closure_ledger(&self, ledger: crate::engine::closure_ledger::ClosureLedger) {
         self.closure_frontier
             .store(ledger.below(), std::sync::atomic::Ordering::Release);
         self.coordinator.hold_closed_bound(ledger.below());
@@ -10685,7 +10716,6 @@ impl Deployment {
             installation,
             ..ClosureState::default()
         };
-        Ok(())
     }
 
     /// The ledger the deployment tree holds: its head with the newest

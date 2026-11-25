@@ -23,11 +23,6 @@ use crate::engine::partition::Partition;
 use crate::engine::scope::{NamespaceId, TreeId};
 use crate::error::{StorageError, StorageResult};
 
-/// The seqno a replaced partition's rows are written at: below every commit
-/// timestamp, so each entry applied after the replacement wins over the row
-/// it changes. The cleared tree holds no other version for the row to hide.
-pub const INSTALLED_ROW_SEQNO: lsm_tree::SeqNo = 0;
-
 /// Directory under the data dir where partitions are captured for a copy to
 /// another node. Nothing under it outlives the copy; the engine clears what
 /// a crash left behind when it opens.
@@ -566,10 +561,13 @@ impl StorageEngine {
     /// applied in between (with [`Deployment::apply_raft_proposal`]) record their
     /// markers. Call with the applies paused.
     ///
-    /// The rows land at seqno `INSTALLED_ROW_SEQNO` (0), below every commit
-    /// timestamp: the entries replayed or applied after the install write at
-    /// their own commit timestamp, which can sit below this node's next seqno,
-    /// and an installed row above them would hide them.
+    /// The tree's content is replaced in one step: a reader finds what it
+    /// held before or the rows installed, never an empty or half-filled
+    /// tree, and a failure before the step leaves the tree as it was. The
+    /// rows land at seqno 0, below every commit timestamp: the entries
+    /// replayed or applied after the install write at their own commit
+    /// timestamp, which can sit below this node's next seqno, and an
+    /// installed row above them would hide them.
     ///
     /// # Errors
     ///
@@ -611,30 +609,53 @@ impl StorageEngine {
         if partition == Partition::Idx {
             self.begin_index_transfer()?;
         }
-        self.clear_partition_tree(partition, self.tree(partition)?)?;
-        for (key, value) in &keep {
-            self.put_stored(partition, key, value)?;
-        }
-        // The rows are addressed as the application addresses them; in the
-        // index tree each generation's rows go to this member's installation.
+        // The copy, this member's own rows and its installations replace the
+        // tree's content in one step: a reader finds the content before or
+        // the content after, never a tree cleared and half filled, and a
+        // failure or a crash before the step leaves the tree as it was.
         let tree = self.tree(partition)?;
-        let mut addressing = crate::engine::installation::Addressing::new(
-            self.installations_of(partition),
-            tree,
-            self.next_seqno(),
-        );
-        // A deployment partition's rows land in the system set's tree whatever
-        // set is named; a member's engine bound to no namespace names that.
-        let set = self.batch_set();
-        for (key, value) in rows {
-            self.coordinator.put_at(
-                &set,
-                partition,
-                addressing.point(key)?,
-                value,
-                INSTALLED_ROW_SEQNO,
-            )?;
+        let installations = self.installations_of(partition);
+        let mut content: Vec<(std::borrow::Cow<'_, [u8]>, &[u8])> =
+            Vec::with_capacity(rows.len() + keep.len());
+        {
+            // The rows are addressed as the application addresses them; in
+            // the index tree each generation's rows go to this member's
+            // installation, bound here when it has none.
+            let mut addressing = crate::engine::installation::Addressing::new(
+                installations,
+                tree,
+                self.next_seqno(),
+            );
+            for (key, value) in rows.iter().chain(&keep) {
+                let stored = match installations {
+                    Some(_) => std::borrow::Cow::Owned(addressing.point(key)?.to_vec()),
+                    None => std::borrow::Cow::Borrowed(key.as_slice()),
+                };
+                content.push((stored, value.as_slice()));
+            }
         }
+        // Read after every binding the rows needed: the tree carries them.
+        let catalog = installations.map_or_else(Vec::new, |i| i.stored());
+        content.extend(
+            catalog
+                .iter()
+                .map(|(key, value)| (std::borrow::Cow::Borrowed(key.as_slice()), value.as_slice())),
+        );
+        // In key order, as an ingestion takes them. Of two rows at one key
+        // the later of the list stands: a member's own over the copy's.
+        content.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut ingestion = tree
+            .replacing_ingestion()?
+            .expected_entries(content.len() as u64);
+        let mut rows_in = content.iter().peekable();
+        while let Some((key, value)) = rows_in.next() {
+            if rows_in.peek().is_some_and(|(next, _)| next == key) {
+                continue;
+            }
+            ingestion.write(key.as_ref(), *value)?;
+        }
+        ingestion.finish()?;
+        self.partition_tree_replaced(partition, tree)?;
         Ok(repair)
     }
 
