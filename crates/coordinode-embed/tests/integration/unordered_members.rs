@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use coordinode_core::graph::types::Value;
 use coordinode_core::schema::definition::{LabelSchema, PropertyDef, PropertyType, SchemaMode};
+use coordinode_embed::changes::{ChangeCursor, ChangeEvent, ChangeInterest};
 use coordinode_embed::{
     Database, DatabaseError, Intent, LabelDeclaration, Readiness, SchemaPackage,
 };
@@ -645,6 +646,101 @@ fn a_merge_in_another_order_finds_the_same_node() {
         .len();
     assert_eq!(nodes, 1);
     assert_eq!(stored(&mut db, "k"), Value::Document(body(members())));
+}
+
+/// The end of the database's log of committed changes, and the events
+/// committed after `from` up to it. A write lands in the log as a unit with
+/// its events even when it stores a value equal to the one there, so this
+/// sees a rewrite a read of the value cannot.
+fn log_since(db: &Database, from: &ChangeCursor) -> (u64, Vec<ChangeEvent>) {
+    let end = db
+        .change_cursor(&ChangeInterest::default())
+        .expect("log end");
+    let budget = coordinode_core::budget::QueryBudget::new(1 << 24);
+    let mut cursor = from.clone();
+    let mut events = Vec::new();
+    while cursor.position() < end.position() {
+        let page = db.read_changes(&cursor, 64, &budget, None).expect("read");
+        for unit in &page.batch().units {
+            events.extend(unit.events.iter().cloned());
+        }
+        assert!(
+            page.batch().cursor.position() > cursor.position(),
+            "the read moved on"
+        );
+        cursor = page.batch().cursor.clone();
+    }
+    (end.position(), events)
+}
+
+/// A retry of an immutable revision after a reopen, with the same key and the
+/// same typed value supplied with its fields reversed at every depth and the
+/// members of its declared set in another order, finds the stored revision
+/// and writes nothing: the log of committed changes does not move and carries
+/// no event, and the value stays as first written. The same log does move,
+/// with the node's event, when the same value is stored over it again, so it
+/// is a measure that sees a rewrite of an equal value.
+#[test]
+fn a_permuted_retry_of_an_immutable_revision_writes_nothing() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let first = body(members());
+    {
+        let mut db = open_declared(dir.path());
+        db.execute_cypher_with_params(
+            "MERGE (n:Fact {key: $key, body: $body}) RETURN n",
+            params(vec![
+                ("key", Value::String("rev-1".into())),
+                ("body", Value::Document(first.clone())),
+            ]),
+        )
+        .expect("first submission");
+    }
+    let mut db = Database::open(dir.path()).expect("reopen");
+    let mut permuted = members();
+    permuted.reverse();
+    permuted.swap(0, 1);
+    let retry = reversed(&body(permuted));
+    assert_ne!(retry, first, "the retry is supplied in another order");
+
+    let before = db
+        .change_cursor(&ChangeInterest::default())
+        .expect("log end before");
+    let rows = db
+        .execute_cypher_with_params(
+            "MERGE (n:Fact {key: $key, body: $body}) RETURN n",
+            params(vec![
+                ("key", Value::String("rev-1".into())),
+                ("body", Value::Document(retry.clone())),
+            ]),
+        )
+        .expect("retry");
+    assert_eq!(rows.len(), 1, "the retry answers with the stored revision");
+    let (after, events) = log_since(&db, &before);
+    assert_eq!(after, before.position(), "the retry appended to the log");
+    assert!(events.is_empty(), "the retry committed events: {events:?}");
+    let nodes = db
+        .execute_cypher("MATCH (n:Fact) RETURN n")
+        .expect("scan")
+        .len();
+    assert_eq!(nodes, 1, "the retry made a second revision");
+    assert_eq!(stored(&mut db, "rev-1"), Value::Document(first.clone()));
+
+    // The measure sees a write of an equal value: storing the same value
+    // over the revision moves the log and carries the node's event.
+    let control = db
+        .change_cursor(&ChangeInterest::default())
+        .expect("log end before the control");
+    db.execute_cypher_with_params(
+        "MATCH (n:Fact {key: $key}) SET n.body = $body",
+        params(vec![
+            ("key", Value::String("rev-1".into())),
+            ("body", Value::Document(first.clone())),
+        ]),
+    )
+    .expect("rewrite");
+    let (moved, events) = log_since(&db, &control);
+    assert!(moved > control.position(), "an equal rewrite left the log");
+    assert!(!events.is_empty(), "an equal rewrite carried no event");
 }
 
 /// One parameter compares with each property under that property's own
