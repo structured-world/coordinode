@@ -9163,7 +9163,7 @@ impl Deployment {
             return Ok(());
         };
         let trees = self.coordinator.partition_trees(&set);
-        let compact_due = {
+        let compaction = {
             // The record stays on this member: nothing reaches the log for a
             // closing entry to cover once it is written.
             let (seqno, _held) = self.pending_commits.obligate_local(|| self.next_seqno());
@@ -9180,7 +9180,17 @@ impl Deployment {
         };
         // Written past the coordinator, so the flush monitor is told.
         self.coordinator.flush_trigger().wrote_unmeasured();
-        if compact_due {
+        // A compaction flushes trees and syncs: a deferred record's writer
+        // must not wait on that (the consensus log's writer thread records
+        // every commit point this way, and every append of the member waits
+        // behind it), so a due compaction is left to the next record written
+        // before use, whose writer waits on a sync already.
+        use crate::engine::local_journal::Compaction;
+        let compact = match (compaction, sync) {
+            (Compaction::Overdue, _) | (Compaction::Due, LocalSync::BeforeUse) => true,
+            (Compaction::Due, LocalSync::Deferred) | (Compaction::NotDue, _) => false,
+        };
+        if compact {
             local.compact(&trees, self.next_seqno(), |tree| self.flush_memtables(tree))?;
         }
         Ok(())

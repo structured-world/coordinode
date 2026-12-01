@@ -39,6 +39,24 @@ fn counted(part: Partition) -> crate::engine::scope::TreeId {
     }
 }
 
+/// How many compaction intervals of entries a journal holds before a deferred
+/// record compacts it itself: far enough that a member writing synced records
+/// (a log purge after each snapshot, a vote) never gets there.
+const OVERDUE_INTERVALS: u64 = 16;
+
+/// Whether the journal is due a compaction after an append.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Compaction {
+    /// Fewer entries than a compaction interval since the last one.
+    NotDue,
+    /// An interval of entries has gathered: the next writer that waits on a
+    /// sync anyway compacts.
+    Due,
+    /// [`OVERDUE_INTERVALS`] intervals have gathered: any writer compacts, so
+    /// the journal stays bounded.
+    Overdue,
+}
+
 /// See the module docs.
 pub(crate) struct LocalJournal {
     log: Arc<Mutex<EmbeddedOplog>>,
@@ -48,9 +66,10 @@ pub(crate) struct LocalJournal {
     since_compaction: AtomicU64,
     /// Local entries between compactions: a compaction folds the base of
     /// every tree holding local records, flushes those trees and drops the
-    /// covered segments. Local records are few (an election, an index first
-    /// used), so the default bounds the journal without its flushes becoming
-    /// a cost of their own.
+    /// covered segments. Most local records are few (an election, an index
+    /// first used); the commit point is the frequent one, recorded once per
+    /// synced group of the consensus log, and the default bounds the journal
+    /// it grows without the flushes becoming a cost of their own.
     compact_every: u64,
 }
 
@@ -161,7 +180,7 @@ impl LocalJournal {
     /// Journal `writes` and apply them to `into`'s trees at `seqno`, durable
     /// before returning under [`LocalSync::BeforeUse`]; `fold_seqno` hands
     /// out a seqno above every one applied so far, for a fold. Returns
-    /// whether a compaction is due.
+    /// whether a compaction is due, and how urgently.
     ///
     /// # Errors
     ///
@@ -173,7 +192,7 @@ impl LocalJournal {
         sync: LocalSync,
         seqno: u64,
         fold_seqno: impl Fn() -> u64,
-    ) -> StorageResult<bool> {
+    ) -> StorageResult<Compaction> {
         let Targets {
             trees,
             installations,
@@ -213,7 +232,16 @@ impl LocalJournal {
             self.fold(trees, &mut folded, fold_seqno());
         }
         // Counts entries, far below u64::MAX.
-        Ok(self.since_compaction.fetch_add(1, Ordering::Relaxed) + 1 >= self.compact_every)
+        let since = self.since_compaction.fetch_add(1, Ordering::Relaxed) + 1;
+        // An interval so large that the multiple overflows is never overdue.
+        let overdue = self.compact_every.checked_mul(OVERDUE_INTERVALS);
+        Ok(if overdue.is_some_and(|overdue| since >= overdue) {
+            Compaction::Overdue
+        } else if since >= self.compact_every {
+            Compaction::Due
+        } else {
+            Compaction::NotDue
+        })
     }
 
     /// Fold the applied prefix into the base of every tree that holds local

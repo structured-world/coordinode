@@ -775,11 +775,16 @@ log (the data directory unless endpoints are configured): the records that
 belong to this member and are not replicated, such as its vote, its log
 bounds and the guards of the indexes it serves. It uses the same
 `sync_method` and segment limits, syncs only where a record is about to be
-relied on, and is replayed at the next start. Every
-`local_journal_compact_entries` records (under `storage.oplog`, default
-`4096`, zero refused, restart to change) it is compacted: the tables holding
-its records are flushed and the segments they cover are dropped, so a lower
-value keeps the journal shorter at the cost of more table flushes. It is part of the node's
+relied on, and is replayed at the next start. Once
+`local_journal_compact_entries` records have gathered (under `storage.oplog`,
+default `4096`, zero refused, restart to change) it is due a compaction: the
+tables holding its records are flushed and the segments they cover are
+dropped, so a lower value keeps the journal shorter at the cost of more table
+flushes. The compaction is done by the next record that is synced before use
+(a log purge after a Raft snapshot, a vote), never by the commit point the
+Raft log's writer records with every synced group, so a write never waits on
+it; only a journal sixteen times past due is compacted by whichever record
+comes next. It is part of the node's
 state: back it up and restore it together with the rest of the data
 directory, never on its own. When the directory is later opened as an
 embedded database, its records move into the database's journal and the

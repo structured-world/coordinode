@@ -1455,6 +1455,8 @@ fn a_compaction_shortens_the_member_local_journal_and_keeps_every_record() {
     let rig = PowerRig::new();
     let mut config = rig.config();
     config.oplog_segment_max_entries = 256;
+    // Deferred records alone compact at sixteen intervals: 4096 entries.
+    config.local_journal_compact_entries = 256;
     let engine = rig.open_group(&config).expect("open");
     let tables = |engine: &StorageEngine| -> Vec<usize> {
         Partition::all()
@@ -1499,6 +1501,73 @@ fn a_compaction_shortens_the_member_local_journal_and_keeps_every_record() {
             "{key} lost"
         );
     }
+    rig.cut(engine);
+}
+
+/// A deferred record never pays for the compaction: its writer is one that
+/// must not wait (the consensus log's writer records every commit this way,
+/// and a tree flush there holds up every append of the member). The
+/// compaction that fell due is done by the next record written before use,
+/// whose writer waits on a sync anyway.
+#[test]
+fn a_deferred_record_leaves_the_compaction_to_the_next_synced_one() {
+    let rig = PowerRig::new();
+    let mut config = rig.config();
+    config.local_journal_compact_entries = 8;
+    let engine = rig.open_group(&config).expect("open");
+    let flushes = engine.memtable_flushes();
+    for i in 0..40 {
+        let key = format!("r{i}");
+        engine
+            .commit_local(vec![member_put(key.as_bytes(), b"x")], LocalSync::Deferred)
+            .expect("commit");
+    }
+    assert_eq!(
+        engine.memtable_flushes(),
+        flushes,
+        "a deferred record flushed a tree to compact the journal"
+    );
+    engine
+        .commit_local(vec![member_put(b"synced", b"y")], LocalSync::BeforeUse)
+        .expect("commit");
+    assert!(
+        engine.memtable_flushes() > flushes,
+        "the synced record left the due compaction undone"
+    );
+    rig.cut(engine);
+    let engine = rig.open_group(&config).expect("reopen");
+    for key in ["r0", "r39", "synced"] {
+        assert!(
+            engine
+                .get(Partition::Raft, key.as_bytes())
+                .expect("get")
+                .is_some(),
+            "{key} lost"
+        );
+    }
+    rig.cut(engine);
+}
+
+/// Deferred records alone still compact the journal once it is far past due,
+/// so it never grows without bound on a member that writes nothing synced.
+#[test]
+fn deferred_records_alone_compact_a_journal_far_past_due() {
+    let rig = PowerRig::new();
+    let mut config = rig.config();
+    config.local_journal_compact_entries = 8;
+    let engine = rig.open_group(&config).expect("open");
+    let flushes = engine.memtable_flushes();
+    // Sixteen times the interval is where a deferred record compacts itself.
+    for i in 0..(8 * 16 + 1) {
+        let key = format!("r{i}");
+        engine
+            .commit_local(vec![member_put(key.as_bytes(), b"x")], LocalSync::Deferred)
+            .expect("commit");
+    }
+    assert!(
+        engine.memtable_flushes() > flushes,
+        "the journal was never compacted"
+    );
     rig.cut(engine);
 }
 
