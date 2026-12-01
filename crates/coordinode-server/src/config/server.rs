@@ -525,6 +525,18 @@ pub struct ServerConfig {
     /// Interleaving depth past which a compaction of the vector truth tier
     /// rewrites its blob files in key order (`None` or 0 = never).
     pub vector_locality_depth: Option<u64>,
+    /// Bytes a scan reads ahead of itself in one request at most (`None` =
+    /// 256 KiB, 0 = nothing ahead).
+    pub scan_read_ahead_bytes: Option<u32>,
+    /// Size below which separated values share a compressed block in a blob
+    /// file (`None` = 8 KiB, 0 = each value on its own).
+    pub blob_block_bytes: Option<u32>,
+    /// Size above which a separated value is stored in chunks of this many
+    /// bytes (`None` = 256 KiB).
+    pub blob_chunk_bytes: Option<std::num::NonZeroU32>,
+    /// Bytes of the dictionary a zstd blob file builds from its own values
+    /// (`None` = 64 KiB, 0 = none).
+    pub blob_file_dictionary_bytes: Option<u32>,
     /// First LSM level whose columnar pages are encoded per page (`None` = 3).
     pub columnar_encoded_from_level: Option<u8>,
     /// The shard whose node rows this engine holds (`None` = 0). The invariant
@@ -775,6 +787,10 @@ impl Default for ServerConfig {
             compaction_strategy: None,
             write_slowdown_mb_per_sec: None,
             vector_locality_depth: None,
+            scan_read_ahead_bytes: None,
+            blob_block_bytes: None,
+            blob_chunk_bytes: None,
+            blob_file_dictionary_bytes: None,
             columnar_encoded_from_level: None,
             node_shard: None,
             registry_heartbeat_ms: None,
@@ -1234,6 +1250,18 @@ impl ServerConfig {
         }
         if let Some(depth) = self.vector_locality_depth {
             cfg.vector_locality_depth = depth;
+        }
+        if let Some(bytes) = self.scan_read_ahead_bytes {
+            cfg.scan_read_ahead_bytes = bytes;
+        }
+        if let Some(bytes) = self.blob_block_bytes {
+            cfg.blob_block_bytes = bytes;
+        }
+        if let Some(bytes) = self.blob_chunk_bytes {
+            cfg.blob_chunk_bytes = bytes;
+        }
+        if let Some(bytes) = self.blob_file_dictionary_bytes {
+            cfg.blob_file_dictionary_bytes = bytes;
         }
         if let Some(level) = self.columnar_encoded_from_level {
             cfg.columnar_encoded_from_level = level;

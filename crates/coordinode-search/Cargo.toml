@@ -41,7 +41,7 @@ rand = { workspace = true }
 lindera = { workspace = true, optional = true }
 jieba-rs = { workspace = true, optional = true }
 # Decompresses the embedded jieba dictionary.
-structured-zstd = { version = "0.2", optional = true }
+structured-zstd = { version = "0.4", optional = true }
 coordinode-workspace-hack = { version = "0.1", path = "../coordinode-workspace-hack" }
 
 [dev-dependencies]

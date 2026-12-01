@@ -193,7 +193,7 @@ stable_deref_trait = { version = "1" }
 stats_alloc = { version = "0.1" }
 streamvbyte64 = { version = "0.2", default-features = false }
 structured-stemmers = { version = "1", default-features = false }
-structured-zstd = { version = "0.2" }
+structured-zstd = { version = "0.4" }
 tantivy = { version = "0.27", default-features = false, features = ["lz4-compression", "mmap", "stemmer", "stopwords"] }
 tantivy-bitpacker = { version = "0.27", default-features = false }
 tantivy-columnar = { version = "0.27", default-features = false }
@@ -431,7 +431,7 @@ stats_alloc = { version = "0.1" }
 streamvbyte64 = { version = "0.2", default-features = false }
 strsim = { version = "0.11", default-features = false }
 structured-stemmers = { version = "1", default-features = false }
-structured-zstd = { version = "0.2" }
+structured-zstd = { version = "0.4" }
 syn-7b89eefb6aaa9bf3 = { package = "syn", version = "3", features = ["extra-traits", "full", "visit", "visit-mut"] }
 syn-f595c2ba2a3f28df = { package = "syn", version = "2", features = ["extra-traits", "full", "visit-mut"] }
 tantivy = { version = "0.27", default-features = false, features = ["lz4-compression", "mmap", "stemmer", "stopwords"] }

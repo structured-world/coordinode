@@ -31,6 +31,9 @@ pub(crate) struct TreeOpener {
     pub(crate) write_buffer: Arc<lsm_tree::WriteBufferBudget>,
     pub(crate) maintenance: Arc<lsm_tree::rate_limiter::RateLimiter>,
     pub(crate) capacity: Arc<lsm_tree::CapacityPool>,
+    /// What every tree takes from the devices under it and from the live
+    /// scan settings.
+    pub(crate) tuning: Arc<TreeTuning>,
     pub(crate) repair_policy: lsm_tree::RepairPolicy,
     /// The per-level routing of each data partition that has one; a
     /// namespace's Schema tree stays single-tier. The node partition's also
@@ -39,6 +42,50 @@ pub(crate) struct TreeOpener {
     /// Every columnar table's write-pressure series, of every namespace.
     #[cfg(feature = "columnar")]
     pub(crate) table_metrics: Arc<crate::engine::owned_metrics::TableMetrics>,
+}
+
+/// The settings every tree of a store opens with that can change while the
+/// store runs: a tree opened later starts from what they are then.
+pub(crate) struct TreeTuning {
+    /// The I/O schedulers of the devices the trees lie on, asked once per
+    /// volume for all of them, so one refresh switches every tree on it.
+    io_policy: Arc<lsm_tree::IoPolicy>,
+    /// The most a scan reads ahead in one request, in bytes.
+    scan_read_ahead: std::sync::atomic::AtomicU32,
+}
+
+impl TreeTuning {
+    /// The settings of a store that opens with `scan_read_ahead` bytes.
+    pub(crate) fn new(scan_read_ahead: u32) -> Self {
+        Self {
+            io_policy: Arc::new(lsm_tree::IoPolicy::new()),
+            scan_read_ahead: std::sync::atomic::AtomicU32::new(scan_read_ahead),
+        }
+    }
+
+    /// `config` with the settings as they are now.
+    pub(crate) fn apply(&self, config: lsm_tree::Config) -> lsm_tree::Config {
+        config
+            .use_io_policy(Arc::clone(&self.io_policy))
+            .scan_read_ahead(self.scan_read_ahead())
+    }
+
+    /// The scan read-ahead limit trees open with now.
+    pub(crate) fn scan_read_ahead(&self) -> u32 {
+        self.scan_read_ahead
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Sets the limit trees opened from now on start with.
+    pub(crate) fn set_scan_read_ahead(&self, bytes: u32) {
+        self.scan_read_ahead
+            .store(bytes, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The record of the devices' schedulers the trees share.
+    pub(crate) fn io_policy(&self) -> &lsm_tree::IoPolicy {
+        &self.io_policy
+    }
 }
 
 impl TreeOpener {
@@ -66,12 +113,12 @@ impl TreeOpener {
         let thresholds = self.config.backpressure.to_thresholds();
         for part in Scope::Namespace(namespace).partitions() {
             let tree_config = self
-                .config
-                .to_tree_config_with_routing(
+                .tuning
+                .apply(self.config.to_tree_config_with_routing(
                     TreeId::namespace(namespace, part),
                     Arc::clone(&self.seqno),
                     self.routing.get(&part),
-                )
+                ))
                 .data_block_compression_policy(
                     self.config.namespace_compression_policy(part, &storage)?,
                 )
@@ -150,13 +197,14 @@ impl TreeOpener {
             let config = self.config.clone();
             let seqno = Arc::clone(&self.seqno);
             let routing = self.routing.get(&Partition::Node).cloned();
+            let tuning = Arc::clone(&self.tuning);
             move |table_id: &str| {
-                let tree = config.to_table_tree_config(
+                let tree = tuning.apply(config.to_table_tree_config(
                     namespace,
                     table_id,
                     Arc::clone(&seqno),
                     routing.as_ref(),
-                );
+                ));
                 // A table holds node rows: it takes the node partition's codecs
                 // of the namespace. A codec the build cannot write was refused
                 // for the namespace's partitions already; the table keeps the

@@ -1289,6 +1289,42 @@ fn the_compaction_and_write_pacing_keys_reach_the_storage_config() {
     assert_eq!(unset.columnar_encoded_from_level, 3);
 }
 
+/// The scan read-ahead and the blob file frame sizes parse from the file and
+/// reach the engine, a zero included where zero turns the mechanism off; a
+/// zero chunk size is refused when the file is read. Left unset, each keeps
+/// the engine's default.
+#[test]
+fn the_read_ahead_and_blob_frame_keys_reach_the_storage_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("c.yaml");
+    std::fs::write(
+        &path,
+        "scan_read_ahead_bytes: 0\nblob_block_bytes: 32768\n\
+         blob_chunk_bytes: 1048576\nblob_file_dictionary_bytes: 0\n",
+    )
+    .unwrap();
+    let c = ServerConfig::load(Some(path.to_str().unwrap())).unwrap();
+    let sc = c.resolve_storage_config().expect("valid topology");
+    assert_eq!(sc.scan_read_ahead_bytes, 0);
+    assert_eq!(sc.blob_block_bytes, 32 * 1024);
+    assert_eq!(sc.blob_chunk_bytes.get(), 1 << 20);
+    assert_eq!(sc.blob_file_dictionary_bytes, 0);
+
+    std::fs::write(&path, "blob_chunk_bytes: 0\n").unwrap();
+    assert!(
+        ServerConfig::load(Some(path.to_str().unwrap())).is_err(),
+        "a value has no chunks of zero bytes"
+    );
+
+    let unset = ServerConfig::default()
+        .resolve_storage_config()
+        .expect("valid topology");
+    assert_eq!(unset.scan_read_ahead_bytes, 256 * 1024);
+    assert_eq!(unset.blob_block_bytes, 8 * 1024);
+    assert_eq!(unset.blob_chunk_bytes.get(), 256 * 1024);
+    assert_eq!(unset.blob_file_dictionary_bytes, 64 * 1024);
+}
+
 #[test]
 fn backpressure_thresholds_parse_and_reach_the_storage_config() {
     // Partial override: only the set keys change, the rest keep defaults,

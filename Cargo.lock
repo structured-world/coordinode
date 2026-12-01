@@ -883,9 +883,9 @@ dependencies = [
 
 [[package]]
 name = "coordinode-lsm-tree"
-version = "7.6.0"
+version = "8.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e0901a90de0d84a288456f96240cca6bb2e8a620f0130449f6c16b30ed5d2d99"
+checksum = "3bf5c08833728696b0c7cbba7c8b305fafff0026e343a01dc9c35b7ff4e02d6d"
 dependencies = [
  "aes-gcm",
  "arc-swap",
@@ -905,11 +905,11 @@ dependencies = [
  "reed-solomon-simd",
  "rustc-hash",
  "self_cell",
+ "smallvec",
  "spin 0.12.3",
  "structured-zstd",
  "tempfile",
  "varint-rs",
- "xxhash-rust",
 ]
 
 [[package]]
@@ -5351,11 +5351,11 @@ dependencies = [
 
 [[package]]
 name = "structured-zstd"
-version = "0.2.6"
+version = "0.4.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "973e3e10c087c398d42e55fdf011d2139cb443dfad415f6dc4e415dbe5c695c6"
+checksum = "5541de742174ab5d5309a27acc720e231c4194ebb4a83e3671aaeb8736caad06"
 dependencies = [
- "fastrand",
+ "libc",
  "twox-hash",
 ]
 

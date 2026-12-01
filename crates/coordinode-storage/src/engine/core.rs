@@ -1264,10 +1264,15 @@ impl Deployment {
         // tree: they share the endpoints' volumes, so each reserves against
         // what the others still have to write rather than the same free bytes.
         let capacity_pool = Arc::new(lsm_tree::CapacityPool::default());
+        // One record of the devices' I/O schedulers and one scan read-ahead
+        // limit for every tree, also those opened later.
+        let tuning = Arc::new(namespace_open::TreeTuning::new(
+            config.scan_read_ahead_bytes,
+        ));
 
         // Pass 1: the deployment's records (single-tier, no routing).
-        let deployment_config = config
-            .to_tree_config(TreeId::system(Partition::Deployment), Arc::clone(&seqno))
+        let deployment_config = tuning
+            .apply(config.to_tree_config(TreeId::system(Partition::Deployment), Arc::clone(&seqno)))
             .use_cache(Arc::clone(&cache))
             .write_buffer_budget(Arc::clone(&write_buffer))
             .compaction_rate_limiter(Arc::clone(&maintenance))
@@ -1384,12 +1389,12 @@ impl Deployment {
                 }
                 continue;
             }
-            let tree_config = config
-                .to_tree_config_with_routing(
+            let tree_config = tuning
+                .apply(config.to_tree_config_with_routing(
                     TreeId::system(part),
                     Arc::clone(&seqno),
                     routing.as_ref(),
-                )
+                ))
                 .use_cache(Arc::clone(&cache))
                 .write_buffer_budget(Arc::clone(&write_buffer))
                 .compaction_rate_limiter(Arc::clone(&maintenance))
@@ -1421,6 +1426,7 @@ impl Deployment {
             write_buffer: Arc::clone(&write_buffer),
             maintenance: Arc::clone(&maintenance),
             capacity: Arc::clone(&capacity_pool),
+            tuning,
             repair_policy,
             routing: data_routing,
             #[cfg(feature = "columnar")]
@@ -3191,6 +3197,87 @@ impl Deployment {
     /// slowdown threshold (`0`: full speed until the stop threshold).
     pub fn set_write_slowdown_rate(&self, bytes_per_sec: u64) {
         self.write_slowdown.set_rate(bytes_per_sec);
+    }
+
+    /// Resize the block cache every tree shares to `bytes`, for a process
+    /// that moves memory between the cache and its other consumers while it
+    /// runs. Shrinking evicts down to the new size before it returns, in the
+    /// cache's own order, so blocks read often and metadata outlive cold
+    /// data; growing loads nothing, the cache fills as reads come.
+    pub fn set_block_cache_bytes(&self, bytes: u64) {
+        self.opener.cache.set_capacity(bytes);
+    }
+
+    /// The block cache's size limit and the bytes it holds now.
+    #[must_use]
+    pub fn block_cache_bytes(&self) -> (u64, u64) {
+        (self.opener.cache.capacity(), self.opener.cache.size())
+    }
+
+    /// The most a scan opened now reads ahead in one request, in bytes.
+    #[must_use]
+    pub fn scan_read_ahead(&self) -> u32 {
+        self.opener.tuning.scan_read_ahead()
+    }
+
+    /// Have every scan opened from now on read at most `bytes` ahead of
+    /// itself in one request (`0`: nothing ahead), in every open tree and in
+    /// those opened later. A scan already open keeps the limit it started
+    /// with.
+    ///
+    /// # Errors
+    ///
+    /// A tree refuses the change; the trees before it keep the new limit.
+    pub fn set_scan_read_ahead(&self, bytes: u32) -> StorageResult<()> {
+        // Held so no namespace opens its trees between the new limit and the
+        // pass below: one that opens after takes the limit as it opens.
+        let _opening = self.namespace_opening.lock();
+        self.opener.tuning.set_scan_read_ahead(bytes);
+        let retune = |tree: &lsm_tree::AnyTree| -> StorageResult<()> {
+            let inner = match tree {
+                lsm_tree::AnyTree::Standard(t) => t,
+                lsm_tree::AnyTree::Blob(bt) => &bt.index,
+            };
+            inner.update_runtime_config(|cfg| cfg.scan_read_ahead = bytes)?;
+            Ok(())
+        };
+        for (_, tree) in self.coordinator.sets().list() {
+            retune(&tree)?;
+        }
+        #[cfg(feature = "columnar")]
+        for set in self.coordinator.sets().namespace_sets() {
+            let Some(registry) = set.columnar() else {
+                continue;
+            };
+            for table_id in registry.table_ids() {
+                // A table dropped since the listing has no scans to retune.
+                registry
+                    .with_live(&table_id, |tree| retune(tree))
+                    .transpose()?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Ask the device under each endpoint which I/O scheduler it runs now and
+    /// have every tree on it flush the way that scheduler rewards: call it
+    /// after a device's scheduler was changed while the store runs. Trees
+    /// take the answer at open; until this they keep that one.
+    ///
+    /// Returns, per endpoint, whether its scheduler idles between queues
+    /// (BFQ), which is what the trees' flushes follow.
+    pub fn refresh_io_schedulers(&self) -> Vec<(String, bool)> {
+        let std_fs = lsm_tree::fs::StdFs;
+        let fs: &dyn lsm_tree::fs::Fs = self.opener.config.fs.as_deref().unwrap_or(&std_fs);
+        self.endpoints
+            .iter()
+            .map(|endpoint| {
+                (
+                    endpoint.id.to_string(),
+                    self.opener.tuning.io_policy().refresh(fs, &endpoint.path),
+                )
+            })
+            .collect()
     }
 
     /// How long a commit of `bytes` waits under slowdown: its turn at the
@@ -12961,6 +13048,10 @@ mod cache_tests;
 #[cfg(test)]
 #[allow(clippy::expect_used)]
 mod maintenance_tests;
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tuning_tests;
 
 #[cfg(all(test, feature = "columnar"))]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]

@@ -17,7 +17,7 @@ xxhash-rust = { version = "0.8", features = ["xxh3"] }
 lz4_flex = "0.14"
 # 0.2 is the floor: its streaming decoder is built infallibly, as the code
 # here calls it.
-structured-zstd = "0.2"
+structured-zstd = "0.4"
 
 [lints]
 workspace = true

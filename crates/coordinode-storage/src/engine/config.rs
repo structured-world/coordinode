@@ -927,6 +927,32 @@ pub struct StorageConfig {
     /// alternating between files. `0` never relocates for locality. Default: 0.
     pub vector_locality_depth: u64,
 
+    /// The most a scan of a tree reads ahead of itself in one request, in
+    /// bytes. A scan that misses the block cache reads block by block until
+    /// it has read two in a row, then in windows that double from 8 KiB up to
+    /// this size; a seek that reads a block or two reads as it would without.
+    /// `0` reads nothing ahead. Default: 256 KiB. Retunable at runtime through
+    /// `StorageEngine::set_scan_read_ahead`.
+    pub scan_read_ahead_bytes: u32,
+
+    /// Size below which the separated values of a blob file share a block,
+    /// compressed together: a larger block packs more and makes each point
+    /// read of a value in it decode more. `0` compresses every value on its
+    /// own. Only blob files written from then on take it. Default: 8 KiB.
+    pub blob_block_bytes: u32,
+
+    /// Size above which a separated value is stored in chunks of this many
+    /// bytes, each compressed on its own, so a read of part of it decodes
+    /// only the chunks the part covers. Held between 4 KiB and 256 MiB. Only
+    /// blob files written from then on take it. Default: 256 KiB.
+    pub blob_chunk_bytes: std::num::NonZeroU32,
+
+    /// Bytes of the dictionary each zstd blob file builds from its own first
+    /// small values: every value then has a frame of its own compressed with
+    /// it, so a point read decodes that value alone. `0` builds none, and
+    /// small values share blocks instead. Default: 64 KiB.
+    pub blob_file_dictionary_bytes: u32,
+
     /// The first LSM level whose `STORAGE COLUMNAR` column pages are encoded
     /// with a light codec chosen per page; the levels above it keep plain
     /// pages, which a read serves as views of themselves. Default: 3.
@@ -1083,6 +1109,9 @@ impl StorageConfig {
     }
 
     fn build(endpoints: Vec<EndpointConfig>) -> Self {
+        // The blob frame sizes start from the tree's own defaults, which it
+        // measured; this config only lets an operator move them.
+        let blob_frames = lsm_tree::KvSeparationOptions::default();
         Self {
             endpoints,
             fs: None,
@@ -1122,6 +1151,10 @@ impl StorageConfig {
             compaction_strategy: crate::engine::CompactionStrategyKind::Leveled,
             write_slowdown_bytes_per_sec: 0,
             vector_locality_depth: 0,
+            scan_read_ahead_bytes: lsm_tree::runtime_config::RuntimeConfig::DEFAULT_SCAN_READ_AHEAD,
+            blob_block_bytes: blob_frames.block_size,
+            blob_chunk_bytes: blob_frames.chunk_size,
+            blob_file_dictionary_bytes: blob_frames.file_dictionary,
             columnar_encoded_from_level: 3,
         }
     }
@@ -1425,7 +1458,10 @@ impl StorageConfig {
         // for (segregates large values into a separate file, keeps the
         // main LSM bloom-able and seek-efficient).
         if separates_values(part) {
-            let mut separation = lsm_tree::KvSeparationOptions::default();
+            let mut separation = lsm_tree::KvSeparationOptions::default()
+                .block_size(self.blob_block_bytes)
+                .chunk_size(self.blob_chunk_bytes)
+                .file_dictionary(self.blob_file_dictionary_bytes);
             // A scan over the vectors (an index build, a calibration) reads
             // them in key order; inserts spread over time interleave them
             // across blob files, which a compaction can rewrite as runs.

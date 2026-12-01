@@ -15,7 +15,7 @@ prost = { workspace = true }
 bytes = { workspace = true }
 # Pure-Rust zstd (no C FFI) for transport compression. 0.2 is the floor: its
 # streaming decoder is built infallibly, as the code here calls it.
-structured-zstd = "0.2"
+structured-zstd = "0.4"
 # Shared pure-Rust TLS provider.
 rustls = { version = "0.23", default-features = false }
 sid-crypto = { version = "0.1", default-features = false, features = ["std", "tls-rustcrypto", "tls12"] }

@@ -72,6 +72,52 @@ fn a_table_tree_lands_its_levels_where_the_node_partition_does() {
     assert!(table.prefix_extractor.is_some());
 }
 
+/// The trees that separate their values write blob files with the frame
+/// sizes the configuration names, the engine's own unless it names them; a
+/// tree that separates nothing takes none.
+#[test]
+fn the_blob_frame_sizes_reach_the_trees_that_separate_values() {
+    let seqno: lsm_tree::SharedSequenceNumberGenerator =
+        Arc::new(lsm_tree::SequenceNumberCounter::default());
+    let frames = |config: &StorageConfig, part: Partition| {
+        config
+            .to_tree_config(
+                crate::engine::scope::TreeId::system(part),
+                Arc::clone(&seqno),
+            )
+            .kv_separation_opts
+            .map(|opts| (opts.block_size, opts.chunk_size.get(), opts.file_dictionary))
+    };
+    let mut config = StorageConfig::with_endpoints(vec![EndpointConfig::new(
+        "e",
+        "/x",
+        Media::Hdd,
+        Durability::Durable,
+        Tier::Warm,
+    )]);
+    let engine_default = lsm_tree::KvSeparationOptions::default();
+    assert_eq!(
+        frames(&config, Partition::Blob),
+        Some((
+            engine_default.block_size,
+            engine_default.chunk_size.get(),
+            engine_default.file_dictionary
+        ))
+    );
+
+    config.blob_block_bytes = 32 * 1024;
+    config.blob_chunk_bytes = std::num::NonZeroU32::new(1 << 20).expect("non-zero");
+    config.blob_file_dictionary_bytes = 0;
+    for part in [Partition::Blob, Partition::VectorF32] {
+        assert_eq!(
+            frames(&config, part),
+            Some((32 * 1024, 1 << 20, 0)),
+            "{part:?}"
+        );
+    }
+    assert_eq!(frames(&config, Partition::Node), None);
+}
+
 #[test]
 fn compression_codec_default_is_lz4() {
     assert_eq!(CompressionCodec::default(), CompressionCodec::Lz4);
