@@ -282,13 +282,14 @@ fn open_datasync_opens_the_segment_with_o_dsync() {
 #[test]
 fn a_segment_on_btrfs_is_created_without_copy_on_write() {
     use rustix::fs::IFlags;
-    const BTRFS_SUPER_MAGIC: i64 = 0x9123_683E;
+    // statfs(2): the file system's magic, in the width the target gives it.
+    const BTRFS_SUPER_MAGIC: rustix::fs::FsWord = 0x9123_683E;
     let base = std::env::var_os("COORDINODE_TEST_COW_DIR")
         .map_or_else(std::env::temp_dir, std::path::PathBuf::from);
     std::fs::create_dir_all(&base).expect("base dir");
     let dir = tempfile::tempdir_in(&base).expect("tempdir");
     let on_btrfs = rustix::fs::statfs(dir.path())
-        .map(|s| i64::from(s.f_type) == BTRFS_SUPER_MAGIC)
+        .map(|s| s.f_type == BTRFS_SUPER_MAGIC)
         .expect("statfs");
     for sync in [
         SyncMethod::OpenDatasync,
