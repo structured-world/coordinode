@@ -1851,16 +1851,24 @@ impl Deployment {
                 let journal = Arc::new(Mutex::new(journal));
                 let flusher = crate::engine::oplog_journal::JournalFlusher::start(
                     &journal,
-                    std::time::Duration::from_millis(config.volatile_flush_interval_ms),
+                    Some(std::time::Duration::from_millis(
+                        config.volatile_flush_interval_ms,
+                    )),
                 )?;
                 (Some(journal), Some(flusher), Some(coverage))
             }
             None => (None, None, None),
         };
+        // A member's own deferred records (the commit point with every synced
+        // group of the consensus log, index marks) were promised durable to
+        // nobody: recovery repairs their loss, and every record that guards a
+        // use is synced by its writer. So they are synced for their size
+        // only, never for their age: a timed sync of this journal would run
+        // beside every sync of the consensus log on the same device.
         let local_flusher = match &local_journal {
             Some(local) => Some(crate::engine::oplog_journal::JournalFlusher::start(
                 local.log(),
-                std::time::Duration::from_millis(config.volatile_flush_interval_ms),
+                None,
             )?),
             None => None,
         };

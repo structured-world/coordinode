@@ -978,6 +978,34 @@ impl OplogManager {
     ///
     /// Returns the number of segments removed.
     pub fn purge_before(&mut self, below: u64) -> StorageResult<usize> {
+        let purgeable = self.purgeable_before(below)?;
+
+        if purgeable > 0 {
+            self.floor.purging();
+        }
+        for removed in 0..purgeable {
+            let path = &self.sealed[removed].1;
+            if let Err(e) = self.remove_segment(path) {
+                let message = format!("remove purged segment {:?}: {e}", path);
+                // Forget only what is gone, so the list still matches the disk.
+                self.sealed.drain(..removed);
+                self.publish_floor();
+                return Err(StorageError::Io(message));
+            }
+        }
+        self.sealed.drain(..purgeable);
+        self.publish_floor();
+        Ok(purgeable)
+    }
+
+    /// How many sealed segments [`Self::purge_before`] would remove at
+    /// `below`: those holding only entries under it. A caller that must
+    /// record something durably before a segment goes asks this first.
+    ///
+    /// # Errors
+    ///
+    /// The newest sealed segment's footer cannot be read.
+    pub fn purgeable_before(&self, below: u64) -> StorageResult<usize> {
         // Segments hold ascending indexes, so the purgeable ones are a prefix.
         let mut purgeable = 0usize;
         for (i, (first_idx, path)) in self.sealed.iter().enumerate() {
@@ -1001,22 +1029,6 @@ impl OplogManager {
             }
             purgeable += 1;
         }
-
-        if purgeable > 0 {
-            self.floor.purging();
-        }
-        for removed in 0..purgeable {
-            let path = &self.sealed[removed].1;
-            if let Err(e) = self.remove_segment(path) {
-                let message = format!("remove purged segment {:?}: {e}", path);
-                // Forget only what is gone, so the list still matches the disk.
-                self.sealed.drain(..removed);
-                self.publish_floor();
-                return Err(StorageError::Io(message));
-            }
-        }
-        self.sealed.drain(..purgeable);
-        self.publish_floor();
         Ok(purgeable)
     }
 

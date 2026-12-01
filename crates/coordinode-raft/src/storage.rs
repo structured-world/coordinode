@@ -1857,6 +1857,18 @@ impl LogStore {
         // never a record that promises entries already deleted. A synced
         // append to the member-local journal makes it durable, in place of a
         // flush of the whole Raft tree.
+        //
+        // A purge that removes no segment deletes nothing, so its point
+        // guards nothing yet: lost in a crash, it only shows entries the log
+        // still holds. It then waits for the next sync of the journal, and
+        // the purge that does remove a segment pays for both.
+        let removes_a_segment = self
+            .oplog
+            .lock()
+            .map_err(|_| io::Error::other("oplog mutex poisoned"))?
+            .purgeable_before(below)
+            .map_err(|e| io::Error::other(e.to_string()))?
+            > 0;
         let bytes = rmp_serde::to_vec(&purged_to).map_err(|e| io::Error::other(e.to_string()))?;
         self.engine
             .commit_local(
@@ -1865,22 +1877,34 @@ impl LogStore {
                     key: KEY_PURGED.to_vec(),
                     value: bytes,
                 }],
-                LocalSync::BeforeUse,
+                if removes_a_segment {
+                    LocalSync::BeforeUse
+                } else {
+                    LocalSync::Deferred
+                },
             )
             .map_err(|e| io::Error::other(format!("persist the purge point: {e}")))?;
-        // The second copy holds it before any segment goes, as the tree does.
-        refresh_promises(&self.engine, &self.incarnation)?;
+        if removes_a_segment {
+            // The second copy holds it before any segment goes, as the tree
+            // does.
+            refresh_promises(&self.engine, &self.incarnation)?;
+        }
         *self
             .last_purged
             .lock()
             .map_err(|_| io::Error::other("last_purged mutex poisoned"))? = Some(purged_to);
 
-        let purged_segments = self
-            .oplog
-            .lock()
-            .map_err(|_| io::Error::other("oplog mutex poisoned"))?
-            .purge_before(below)
-            .map_err(|e| io::Error::other(e.to_string()))?;
+        // Only what was counted above, under a durable point: a segment
+        // sealed since stays for the next purge.
+        let purged_segments = if removes_a_segment {
+            self.oplog
+                .lock()
+                .map_err(|_| io::Error::other("oplog mutex poisoned"))?
+                .purge_before(below)
+                .map_err(|e| io::Error::other(e.to_string()))?
+        } else {
+            0
+        };
 
         tracing::debug!(
             requested = log_id.index,

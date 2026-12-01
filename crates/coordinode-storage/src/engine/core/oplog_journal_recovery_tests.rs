@@ -1504,6 +1504,75 @@ fn a_compaction_shortens_the_member_local_journal_and_keeps_every_record() {
     rig.cut(engine);
 }
 
+/// A deferred member record is synced by no timer: nothing was promised on
+/// it, and recovery repairs its loss. The consensus log's writer records a
+/// commit point this way with every synced group, and a sync of this journal
+/// at an interval would run beside every sync of the log for nothing. The
+/// next record written before use covers it with its own sync.
+#[test]
+fn a_deferred_member_record_is_synced_by_no_timer() {
+    let rig = PowerRig::new();
+    let mut config = rig.config();
+    config.volatile_flush_interval_ms = 20;
+    let engine = rig.open_group(&config).expect("open");
+    let syncs = engine.journal_syncs().expect("a member-local journal");
+    engine
+        .commit_local(vec![member_put(b"deferred", b"d")], LocalSync::Deferred)
+        .expect("commit");
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert_eq!(
+        engine.journal_syncs(),
+        Some(syncs),
+        "the deferred record was synced at the interval"
+    );
+    engine
+        .commit_local(vec![member_put(b"synced", b"s")], LocalSync::BeforeUse)
+        .expect("commit");
+    assert_eq!(
+        engine.journal_syncs(),
+        Some(syncs + 1),
+        "one sync covers both records"
+    );
+    rig.cut(engine);
+    let engine = rig.open_group(&config).expect("reopen");
+    for key in [b"deferred".as_slice(), b"synced"] {
+        assert!(
+            engine.get(Partition::Raft, key).expect("get").is_some(),
+            "a record the sync covered was lost"
+        );
+    }
+    rig.cut(engine);
+}
+
+/// Deferred member records alone are still synced once enough of them are
+/// unsynced, so the tail a crash can take stays bounded in bytes.
+#[test]
+fn a_long_unsynced_tail_of_deferred_member_records_is_synced() {
+    let rig = PowerRig::new();
+    let mut config = rig.config();
+    config.volatile_flush_bytes = 256;
+    let engine = rig.open_group(&config).expect("open");
+    let syncs = engine.journal_syncs().expect("a member-local journal");
+    for i in 0..64 {
+        let key = format!("r{i}");
+        engine
+            .commit_local(
+                vec![member_put(key.as_bytes(), &[0u8; 64])],
+                LocalSync::Deferred,
+            )
+            .expect("commit");
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while engine.journal_syncs() == Some(syncs) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "a tail far past the flush size was never synced"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    rig.cut(engine);
+}
+
 /// A deferred record never pays for the compaction: its writer is one that
 /// must not wait (the consensus log's writer records every commit this way,
 /// and a tree flush there holds up every append of the member). The

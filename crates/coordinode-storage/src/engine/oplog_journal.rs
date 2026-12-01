@@ -610,9 +610,10 @@ pub(crate) fn sync_journal(oplog: &Mutex<EmbeddedOplog>) -> StorageResult<()> {
     lock()?.note_sync(through, synced)
 }
 
-/// Syncs the journal's deferred tail within the flush interval of its first
-/// unsynced entry. Asleep while every entry is durable; a deferred append
-/// wakes it. Dropping it syncs what is left.
+/// Syncs the journal's deferred tail: within the flush interval of its first
+/// unsynced entry when it has one, and in any case once the tail is past the
+/// flush size. Asleep while every entry is durable; a deferred append wakes
+/// it. Dropping it syncs what is left.
 pub(crate) struct JournalFlusher {
     shared: Arc<FlusherShared>,
     thread: Option<std::thread::JoinHandle<()>>,
@@ -621,19 +622,24 @@ pub(crate) struct JournalFlusher {
 struct FlusherShared {
     oplog: Arc<Mutex<EmbeddedOplog>>,
     deferred: Arc<DeferredState>,
-    interval: Duration,
+    /// `None`: no entry is synced for its age, only a tail past the flush
+    /// size.
+    interval: Option<Duration>,
     stop: AtomicBool,
 }
 
 impl JournalFlusher {
-    /// Start the flusher of `oplog`, syncing within `interval`.
+    /// Start the flusher of `oplog`, syncing within `interval` of the first
+    /// unsynced entry. With no interval it syncs only a tail past the flush
+    /// size: the journal of records nobody was promised durable by a time,
+    /// where a timed sync would only run beside the syncs that matter.
     ///
     /// # Errors
     ///
     /// The thread cannot be spawned.
     pub(crate) fn start(
         oplog: &Arc<Mutex<EmbeddedOplog>>,
-        interval: Duration,
+        interval: Option<Duration>,
     ) -> StorageResult<Self> {
         let deferred = oplog
             .lock()
@@ -680,15 +686,21 @@ impl FlusherShared {
             // The window opens at the first deferred append; later ones join
             // the same sync. A stop, or a tail past the flush size, cuts it
             // short.
-            let deadline = Instant::now() + self.interval;
+            let deadline = self.interval.map(|interval| Instant::now() + interval);
             while !self.stop.load(Ordering::Acquire)
                 && !self.deferred.urgent.swap(false, Ordering::AcqRel)
             {
-                let now = Instant::now();
-                if now >= deadline {
-                    break;
+                match deadline {
+                    Some(deadline) => {
+                        let now = Instant::now();
+                        if now >= deadline {
+                            break;
+                        }
+                        wake.wait(Some(deadline - now));
+                    }
+                    // Until the tail is past the flush size, or a stop.
+                    None => wake.wait(None),
                 }
-                wake.wait(Some(deadline - now));
             }
             // A failure leaves the journal refusing writes, so no later round
             // has anything to retry.
