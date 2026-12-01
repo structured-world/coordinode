@@ -272,6 +272,42 @@ fn open_datasync_opens_the_segment_with_o_dsync() {
     }
 }
 
+/// A new segment on a copy-on-write file system (btrfs) is created with
+/// copy-on-write off, under every sync method, before its header lands:
+/// otherwise each group sync also rewrites the touched blocks' extent and
+/// checksum metadata. Elsewhere the segment is created as before. The
+/// directory comes from `COORDINODE_TEST_COW_DIR` when set, so a host can
+/// point the test at its btrfs mount.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[test]
+fn a_segment_on_btrfs_is_created_without_copy_on_write() {
+    use rustix::fs::IFlags;
+    const BTRFS_SUPER_MAGIC: i64 = 0x9123_683E;
+    let base = std::env::var_os("COORDINODE_TEST_COW_DIR")
+        .map_or_else(std::env::temp_dir, std::path::PathBuf::from);
+    std::fs::create_dir_all(&base).expect("base dir");
+    let dir = tempfile::tempdir_in(&base).expect("tempdir");
+    let on_btrfs = rustix::fs::statfs(dir.path())
+        .map(|s| i64::from(s.f_type) == BTRFS_SUPER_MAGIC)
+        .expect("statfs");
+    for sync in [
+        SyncMethod::OpenDatasync,
+        SyncMethod::Full,
+        SyncMethod::Fsync,
+    ] {
+        let path = dir.path().join(format!("{sync:?}.bin"));
+        let writer = SegmentWriter::create(&path, 0, 0, sync).expect("create");
+        let flags = rustix::fs::ioctl_getflags(writer.file.get_ref());
+        if on_btrfs {
+            assert!(
+                flags.expect("getflags").contains(IFlags::NOCOW),
+                "{sync:?}: the segment kept copy-on-write"
+            );
+        }
+    }
+    eprintln!("copy-on-write checked on btrfs: {on_btrfs}");
+}
+
 /// An existing segment is still refused under `open_datasync`: the flag
 /// path keeps the create-new semantics the others have.
 #[test]

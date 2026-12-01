@@ -711,6 +711,40 @@ pub struct SegmentWriter {
 
 /// Create `path`, which must not exist, for writing under `sync`.
 fn create_file(path: &Path, sync: SyncMethod) -> std::io::Result<std::fs::File> {
+    let file = open_new(path, sync)?;
+    clear_copy_on_write(&file);
+    Ok(file)
+}
+
+/// Turn copy-on-write off for a new, still empty segment where the file
+/// system has it (btrfs). A log is appended and synced group by group; under
+/// copy-on-write every sync also rewrites the extent and checksum metadata of
+/// the blocks it touched, about a quarter more device writes per sync. The
+/// segment carries a checksum on every frame, so the file system's own data
+/// checksums, which copy-on-write keeps, guard nothing it lacks. The flag
+/// takes effect only on a file without data, hence right at creation. A file
+/// system without the flag refuses it, and the segment stays as it is: this
+/// is a cost, never a condition of correctness.
+fn clear_copy_on_write(file: &std::fs::File) {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        use rustix::fs::{IFlags, ioctl_getflags, ioctl_setflags};
+        if let Ok(flags) = ioctl_getflags(file)
+            && !flags.contains(IFlags::NOCOW)
+        {
+            // Refused where copy-on-write cannot be turned off (ext4, xfs,
+            // tmpfs): nothing to clear there.
+            if let Err(e) = ioctl_setflags(file, flags | IFlags::NOCOW) {
+                tracing::debug!(error = %e, "segment keeps copy-on-write");
+            }
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let _ = file;
+}
+
+/// [`create_file`] without the copy-on-write switch.
+fn open_new(path: &Path, sync: SyncMethod) -> std::io::Result<std::fs::File> {
     if sync != SyncMethod::OpenDatasync {
         return std::fs::OpenOptions::new()
             .write(true)
