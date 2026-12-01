@@ -157,9 +157,7 @@ pub fn run(pattern: Pattern, shape: Shape, window_rounds: u64, dir: &Path) -> Ru
         let round_ts = base + (round + 1) * ROUND_US;
         // Each batch is a unit of the store's namespace: the marker first.
         let mut batch = Vec::with_capacity(BATCH as usize + 1);
-        batch.push(Mutation::Namespace(
-            coordinode_storage::engine::scope::STORE_NAMESPACE,
-        ));
+        batch.push(Mutation::Namespace(engine.namespace()));
         for i in 0..shape.keys {
             let record = match pattern {
                 Pattern::Overwrite => i,
