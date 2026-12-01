@@ -555,6 +555,8 @@ impl RaftProposalPipeline {
                     metrics::histogram!("coordinode_raft_proposal_duration_seconds")
                         .record(elapsed);
                     let committed_index = response.log_id.index;
+                    #[cfg(feature = "stage-timing")]
+                    coordinode_storage::stage_timing::trace::finish(committed_index, start);
                     tracing::debug!(
                         proposal_id = %proposal.id,
                         mutations = response.data.mutations_applied,

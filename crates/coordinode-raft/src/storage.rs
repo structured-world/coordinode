@@ -1771,6 +1771,15 @@ impl LogStore {
         // thread writes and syncs them, and only then is openraft told (the
         // crash-safety boundary) and the writers answered. The Raft core does
         // no file I/O here and keeps replicating while the disk flushes.
+        #[cfg(feature = "stage-timing")]
+        if let Some(first) = entries.first() {
+            coordinode_storage::stage_timing::trace::range(
+                first.log_id.index,
+                last.index,
+                "submitted",
+                0,
+            );
+        }
         self.tail.lock().push(&entries);
         *self
             .last_log_id
@@ -2773,6 +2782,8 @@ impl RaftStateMachine<TypeConfig> for CoordinodeStateMachine {
         let mut gate = gate.state.lock().await;
         while let Some(item) = stream.next().await {
             let (entry, responder) = item?;
+            #[cfg(feature = "stage-timing")]
+            coordinode_storage::stage_timing::trace::mark(entry.log_id.index, "committed", 0);
             if let Some(written) = &mut self.log_written {
                 let index = entry.log_id.index;
                 // A closed sender means the log is gone; nothing waits then.
@@ -2781,6 +2792,8 @@ impl RaftStateMachine<TypeConfig> for CoordinodeStateMachine {
             // Apply time of one entry: the last stage between a commit and
             // its writer's answer.
             let applying = std::time::Instant::now();
+            #[cfg(feature = "stage-timing")]
+            coordinode_storage::stage_timing::trace::mark(entry.log_id.index, "apply", 0);
 
             // Membership changes are applied before normal entries (pure metadata,
             // no tree mutations, no crash-consistency concern with ordering).
@@ -2910,6 +2923,8 @@ impl RaftStateMachine<TypeConfig> for CoordinodeStateMachine {
             metrics::histogram!("coordinode_raft_apply_entry_seconds")
                 .record(applying.elapsed().as_secs_f64());
 
+            #[cfg(feature = "stage-timing")]
+            coordinode_storage::stage_timing::trace::mark(entry.log_id.index, "applied", 0);
             // Send response back to the caller
             if let Some(tx) = responder {
                 openraft::storage::ApplyResponder::send(tx, response);

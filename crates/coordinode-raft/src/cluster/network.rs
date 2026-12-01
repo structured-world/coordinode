@@ -488,6 +488,15 @@ impl NetStreamAppend<C> for GrpcNetwork {
                     futures_util::future::ready(!super::nemesis::is_blocked(local, target))
                 })
                 .map(move |req| {
+                    #[cfg(feature = "stage-timing")]
+                    if let (Some(first), Some(last)) = (req.entries.first(), req.entries.last()) {
+                        coordinode_storage::stage_timing::trace::range(
+                            first.log_id.index,
+                            last.log_id.index,
+                            "sent",
+                            target,
+                        );
+                    }
                     let data = rmp_serde::to_vec(&req).unwrap_or_default();
                     RaftPayload { data, group }
                 });
@@ -515,6 +524,13 @@ impl NetStreamAppend<C> for GrpcNetwork {
                 }
                 let payload = result.map_err(tonic_to_rpc_error)?;
                 let reply: AppendReply = deserialize(&payload.data)?;
+                #[cfg(feature = "stage-timing")]
+                if let AppendReply::Accepted(Some(accepted)) = &reply {
+                    coordinode_storage::stage_timing::trace::answered_through(
+                        accepted.index,
+                        target,
+                    );
+                }
                 Ok(AppendResult::from(reply))
             });
 

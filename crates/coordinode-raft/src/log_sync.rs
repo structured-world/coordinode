@@ -354,6 +354,20 @@ impl Shared {
             // The write to the segments, with a rotation and its seal sync.
             #[cfg(feature = "stage-timing")]
             let writing = std::time::Instant::now();
+            // The group's entries, for the marks of a slow write's way.
+            #[cfg(feature = "stage-timing")]
+            let span = {
+                let indexes = || {
+                    appends
+                        .iter()
+                        .flat_map(|a| a.entries.iter().map(|e| e.log_id.index))
+                };
+                indexes().min().zip(indexes().max())
+            };
+            #[cfg(feature = "stage-timing")]
+            if let Some((first, last)) = span {
+                coordinode_storage::stage_timing::trace::range(first, last, "taken", 0);
+            }
             let written = match failed {
                 Some(failed) => Err(failed),
                 None => self.write(&appends),
@@ -374,10 +388,18 @@ impl Shared {
                 }
             }
             let started = std::time::Instant::now();
+            #[cfg(feature = "stage-timing")]
+            if let Some((first, last)) = span {
+                coordinode_storage::stage_timing::trace::range(first, last, "written", 0);
+            }
             let synced = written.and_then(|(handle, _)| match handle {
                 Some(handle) => handle.sync().map_err(|e| e.to_string()),
                 None => Ok(()),
             });
+            #[cfg(feature = "stage-timing")]
+            if let Some((first, last)) = span {
+                coordinode_storage::stage_timing::trace::range(first, last, "synced", 0);
+            }
             metrics::histogram!("coordinode_raft_log_sync_seconds")
                 .record(started.elapsed().as_secs_f64());
             #[cfg(feature = "stage-timing")]
