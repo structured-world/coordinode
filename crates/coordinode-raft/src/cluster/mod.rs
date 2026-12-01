@@ -1247,6 +1247,32 @@ impl RaftNode {
                 )?;
 
         let raft = Arc::new(raft);
+        // Diagnostic builds: when the core declares each entry committed, so a
+        // slow write's trace tells a late commit from a late apply.
+        #[cfg(feature = "stage-timing")]
+        {
+            use openraft::async_runtime::watch::WatchReceiver;
+            let mut metrics = raft.metrics();
+            tokio::spawn(async move {
+                let mut seen: Option<u64> = None;
+                while metrics.changed().await.is_ok() {
+                    let committed = metrics.borrow_watched().local_committed.map(|id| id.index);
+                    if let (Some(from), Some(to)) = (seen, committed)
+                        && to > from
+                    {
+                        coordinode_storage::stage_timing::trace::range(
+                            from + 1,
+                            to,
+                            "core_commit",
+                            0,
+                        );
+                    }
+                    if committed.is_some() {
+                        seen = committed;
+                    }
+                }
+            });
+        }
         let commands = Commands::new(Arc::clone(&raft), Arc::clone(&engine), engine.oracle());
 
         let advertise_addr = match &founding {
