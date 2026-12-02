@@ -902,7 +902,7 @@ Each endpoint has these keys:
 |-----|----------|--------|---------|
 | `id` | yes | unique string | Endpoint name, used in metrics, logs, and placement rules. |
 | `path` | yes | directory | Exclusive mount-point directory. Two endpoints must not share a path. |
-| `media` | yes | `hdd` `ssd` `nvme` `ram` | Physical media kind (metadata; does not set durability). |
+| `media` | yes | `hdd` `ssd` `nvme` `ram` | Physical media kind (does not set durability). The media of the endpoint a partition's level 0 lands on decides how its flushes write a table: on `ssd`, `nvme` and `ram` the kernel is asked to start writing it out every megabyte, ahead of the table's sync; on `hdd`, where a disk waits on each such request, the table is written out by its sync alone. |
 | `durability` | yes | `durable` `degraded` `volatile` | `durable` = hardware-redundant (RAID); `degraded` = single drive; `volatile` = lost on restart. Drives the per-block ECC `auto` rule and cluster redundancy invariants. |
 | `tier` | yes | `memory` `hot_cache` `hot` `warm` `cold` | Placement preference (fastest first). Hot LSM levels prefer hotter tiers. |
 | `capacity_bytes` | no | integer | Physical capacity. `0` or omitted = untracked. |

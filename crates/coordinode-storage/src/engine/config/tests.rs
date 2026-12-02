@@ -118,6 +118,42 @@ fn the_blob_frame_sizes_reach_the_trees_that_separate_values() {
     assert_eq!(frames(&config, Partition::Node), None);
 }
 
+/// Early writeback follows the medium a tree's flushes land on, the
+/// endpoint of level 0: on by solid-state media, off by a spinning disk,
+/// whatever the endpoints of the deeper levels are.
+#[test]
+fn early_writeback_follows_the_medium_of_level_zero() {
+    let endpoint = |id: &str, media: Media, tier: Tier| {
+        EndpointConfig::new(id, format!("/{id}"), media, Durability::Durable, tier)
+    };
+    for (media, expected) in [
+        (Media::Nvme, true),
+        (Media::Ssd, true),
+        (Media::Ram, true),
+        (Media::Hdd, false),
+    ] {
+        let alone = StorageConfig::with_endpoints(vec![endpoint("a", media, Tier::Warm)]);
+        assert_eq!(alone.writes_back_early(None), expected, "{media:?} alone");
+    }
+    // Hot NVMe over a cold HDD: flushes land on the NVMe.
+    let tiered = StorageConfig::with_endpoints(vec![
+        endpoint("cold", Media::Hdd, Tier::Cold),
+        endpoint("hot", Media::Nvme, Tier::Hot),
+    ]);
+    let routing =
+        crate::engine::routing::PartitionRouting::default_for_endpoints(&tiered.endpoints);
+    assert_eq!(routing.levels.get(&0).map(String::as_str), Some("hot"));
+    assert!(tiered.writes_back_early(Some(&routing)));
+    // Hot HDD over a cold SSD: flushes land on the HDD.
+    let inverted = StorageConfig::with_endpoints(vec![
+        endpoint("hot", Media::Hdd, Tier::Hot),
+        endpoint("cold", Media::Ssd, Tier::Cold),
+    ]);
+    let routing =
+        crate::engine::routing::PartitionRouting::default_for_endpoints(&inverted.endpoints);
+    assert!(!inverted.writes_back_early(Some(&routing)));
+}
+
 #[test]
 fn compression_codec_default_is_lz4() {
     assert_eq!(CompressionCodec::default(), CompressionCodec::Lz4);

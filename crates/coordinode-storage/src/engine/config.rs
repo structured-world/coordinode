@@ -1567,6 +1567,26 @@ impl StorageConfig {
         .to_compression_policy())
     }
 
+    /// Whether a tree routed by `routing` starts writing a table out while
+    /// writing it (a request every megabyte), decided by the medium its
+    /// flushes land on, the endpoint of level 0: a solid-state device takes
+    /// the spread-out writes ahead of the table's sync and finishes a flush
+    /// sooner; a spinning one waits on each request, and finishes it sooner
+    /// with the single sync alone.
+    pub(crate) fn writes_back_early(
+        &self,
+        routing: Option<&crate::engine::routing::PartitionRouting>,
+    ) -> bool {
+        let flush_endpoint = routing
+            .and_then(|routing| routing.levels.get(&0))
+            .or_else(|| self.endpoints.first().map(|endpoint| &endpoint.id));
+        !self
+            .endpoints
+            .iter()
+            .find(|endpoint| Some(&endpoint.id) == flush_endpoint)
+            .is_some_and(|endpoint| endpoint.media == Media::Hdd)
+    }
+
     /// What a tree config under `dir` (relative to each endpoint) shares
     /// across trees: `part`'s compression (its override, else the global
     /// policy), sync mode, filesystem, per-level `routing` and page ECC.
@@ -1606,11 +1626,6 @@ impl StorageConfig {
         .data_block_compression_policy(compression_policy)
         .sync_mode(self.oplog_sync_method.tree_sync_mode())
         .flush_durability(self.tree_flush_durability())
-        // No early writeback of a table being written: it asks the device
-        // for a write per megabyte where the table's one sync would do, on
-        // the device the journal syncs on, and pushes out tables a later
-        // compaction removes before any sync needed them.
-        .writeback_bytes(0)
         // A power cut mid-append tears the manifest edit log's last record,
         // which was never acknowledged: roll it back and open at the durable
         // prefix, rather than rebuild the manifest from the tables (which
@@ -1626,6 +1641,10 @@ impl StorageConfig {
         } else {
             Arc::new(lsm_tree::fs::StdFs)
         };
+
+        if !self.writes_back_early(routing) {
+            config = config.writeback_bytes(0);
+        }
 
         // Wire per-LSM-level endpoint routing into lsm-tree config.
         if let Some(routing) = routing {
