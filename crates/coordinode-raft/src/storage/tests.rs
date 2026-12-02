@@ -560,72 +560,6 @@ async fn a_purge_below_what_is_already_purged_is_a_no_op() {
     assert_eq!(state.last_purged_log_id, Some(log_id(1, 3)));
 }
 
-/// A purge that removes no segment costs no sync: the purge point is made
-/// durable before a segment goes, so that no record ever promises entries
-/// already deleted, and while every entry is still in its segment a point
-/// lost in a crash only shows entries the log still holds. A purge that does
-/// remove a segment records its point durably first.
-#[tokio::test]
-async fn a_purge_syncs_its_point_only_when_a_segment_goes() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let mut config = StorageConfig::with_endpoints(vec![EndpointConfig::new(
-        "default",
-        dir.path(),
-        Media::Hdd,
-        Durability::Durable,
-        Tier::Warm,
-    )]);
-    config.oplog_segment_max_entries = 4;
-    let engine = Arc::new(StorageEngine::open(&config).expect("open"));
-    let mut store = LogStore::open(Arc::clone(&engine)).unwrap();
-    append_durable(
-        &mut store,
-        vec![
-            make_entry(1, 1, "a"),
-            make_entry(2, 1, "b"),
-            make_entry(3, 1, "c"),
-        ],
-    )
-    .await;
-    engine.reset_raft_coverage(20, &[]).unwrap();
-
-    // Entries 1 and 2 are in the segment still being written.
-    let syncs = engine.journal_syncs().expect("a member-local journal");
-    store.purge(log_id(1, 2)).await.unwrap();
-    assert_eq!(
-        engine.journal_syncs(),
-        Some(syncs),
-        "a purge that removed no segment synced its point"
-    );
-    assert_eq!(
-        store.get_log_state().await.unwrap().last_purged_log_id,
-        Some(log_id(1, 2))
-    );
-    let remaining = store.try_get_log_entries(0..=10).await.unwrap();
-    assert_eq!(
-        remaining.iter().map(|e| e.log_id.index).collect::<Vec<_>>(),
-        vec![3],
-        "the purged entries are not read back"
-    );
-
-    // Two more segments fill; the purge below drops the first.
-    append_durable(
-        &mut store,
-        (4..=10).map(|i| make_entry(i, 1, "x")).collect(),
-    )
-    .await;
-    let syncs = engine.journal_syncs().expect("a member-local journal");
-    store.purge(log_id(1, 6)).await.unwrap();
-    assert!(
-        engine.journal_syncs() > Some(syncs),
-        "a segment went with no durable record of the purge point"
-    );
-    assert_eq!(
-        store.get_log_state().await.unwrap().last_purged_log_id,
-        Some(log_id(1, 6))
-    );
-}
-
 /// Checkpoint `engine` into `path` off the async runtime: the checkpoint
 /// blocks, and on a store a state machine runs over it waits for the applies
 /// to pause.
@@ -2155,10 +2089,7 @@ fn lose_the_tree_and_its_journal(dir: &std::path::Path) {
 #[tokio::test]
 async fn the_purge_point_survives_the_loss_of_the_raft_tree() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let mut config = compacting_config(dir.path());
-    // One entry per segment: the purge drops segments, so its point is one
-    // both copies must hold.
-    config.oplog_segment_max_entries = 1;
+    let config = compacting_config(dir.path());
     {
         let engine = Arc::new(StorageEngine::open(&config).expect("open"));
         let mut store = LogStore::open(Arc::clone(&engine)).expect("open log");
@@ -2567,11 +2498,8 @@ async fn the_log_reopens_at_its_durable_end_after_a_crash() {
 #[tokio::test]
 async fn a_purge_survives_a_crash() {
     let rig = coordinode_test_fixtures::PowerRig::new();
-    // One entry per segment, so the purge drops segments.
-    let mut config = rig.config();
-    config.oplog_segment_max_entries = 1;
     {
-        let engine = Arc::new(StorageEngine::open(&config).expect("open engine"));
+        let (engine, _) = open_rig_engine(&rig);
         let mut log = LogStore::open(Arc::clone(&engine)).expect("open log");
         append_durable(&mut log, (1..=5).map(|i| make_entry(i, 1, "x")).collect()).await;
         engine.reset_raft_coverage(5, &[]).expect("coverage");
@@ -2579,7 +2507,7 @@ async fn a_purge_survives_a_crash() {
         drop(log);
         rig.cut(engine);
     }
-    let engine = Arc::new(StorageEngine::open(&config).expect("reopen engine"));
+    let (engine, _) = open_rig_engine(&rig);
     let mut log = LogStore::open(Arc::clone(&engine)).expect("reopen log");
     let state = log.get_log_state().await.expect("log state");
     assert_eq!(

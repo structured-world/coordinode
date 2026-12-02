@@ -998,14 +998,13 @@ impl OplogManager {
         Ok(purgeable)
     }
 
-    /// How many sealed segments [`Self::purge_before`] would remove at
-    /// `below`: those holding only entries under it. A caller that must
-    /// record something durably before a segment goes asks this first.
+    /// How many sealed segments [`Self::purge_before`] removes at `below`:
+    /// those holding only entries under it.
     ///
     /// # Errors
     ///
     /// The newest sealed segment's footer cannot be read.
-    pub fn purgeable_before(&self, below: u64) -> StorageResult<usize> {
+    fn purgeable_before(&self, below: u64) -> StorageResult<usize> {
         // Segments hold ascending indexes, so the purgeable ones are a prefix.
         let mut purgeable = 0usize;
         for (i, (first_idx, path)) in self.sealed.iter().enumerate() {

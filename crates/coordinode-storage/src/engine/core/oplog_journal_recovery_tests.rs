@@ -2172,8 +2172,11 @@ fn member_records_use_the_upper_half_of_the_space_reserve() {
     let engine = rig.open_group(&config).expect("open");
     let space = engine.space();
     let free = space.available_bytes();
-    // Free space just under the reserve: client writes stop, records go on.
-    space.set_reserve(free + (64 << 20), u64::MAX);
+    // Free space at two thirds of the reserve, under it and above its half:
+    // client writes stop, records go on. The margin on either side is a
+    // sixth of the free space, so other writers on the disk running the test
+    // do not move free space across a threshold meanwhile.
+    space.set_reserve(free + free / 2, u64::MAX);
     assert!(space.admit().is_err(), "client writes are admitted");
     engine
         .commit_local(vec![member_put(b"vote", b"v")], LocalSync::BeforeUse)
