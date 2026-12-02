@@ -5651,6 +5651,26 @@ async fn cluster_graceful_shutdown_transfers_leadership() {
         // term's first entry before the running one did, and then holds the
         // longer log until the running one acknowledges it, a heartbeat
         // later on a loaded host.
+        // The running member first holds the leader's whole log: until it
+        // does, the stopped one may hold the longer log and is rightly the
+        // better target, and on a loaded host the catch-up can take longer
+        // than the window. Once the logs are equal the fresher acknowledgement
+        // decides; a stopped member gone stale meanwhile is no target either.
+        leader
+            .raft()
+            .wait(Some(Duration::from_secs(30)))
+            .metrics(
+                |m| {
+                    let last = m.last_log_index;
+                    m.replication.as_ref().is_some_and(|r| {
+                        r.get(&other)
+                            .is_some_and(|matched| matched.map(|id| id.index) >= last)
+                    })
+                },
+                "the running member holds the leader's log",
+            )
+            .await
+            .expect("the running member catches up");
         let window = Duration::from_millis(leader.raft().config().election_timeout_min) / 2;
         let asked = std::time::Instant::now();
         let mut target = leader.find_transfer_target();
