@@ -818,37 +818,65 @@ pub static SYNC_STALL_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::Atom
 #[cfg(any(test, feature = "test-faults"))]
 pub static SYNC_STALL_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Write `bytes` incompressible bytes to this process's scratch file and
-/// sync them, so the caller waits on the disk.
+/// Write `bytes` (rounded up to whole MiB) of incompressible bytes to this
+/// process's scratch file and sync them, so the caller waits on the disk.
+///
+/// The writes bypass the page cache where the file system allows it: a
+/// buffered write is mostly a copy into memory on a fast disk, which keeps
+/// the caller on a CPU rather than waiting on the device, and the stall it
+/// makes then reads as work inside the process instead of a slow disk.
 #[cfg(any(test, feature = "test-faults"))]
 fn stall_on_disk(bytes: u64) -> std::io::Result<()> {
     const CHUNK: usize = 1 << 20;
+    // Direct I/O needs the buffer, length and offset aligned to the
+    // device's logical block; 4 KiB covers every common one.
+    const ALIGN: usize = 4096;
     // One file per call: syncs of several segments may stall at once.
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let path =
         std::env::temp_dir().join(format!("coordinode-sync-stall-{}-{n}", std::process::id()));
-    let mut scratch = std::fs::File::create(&path)?;
+    let mut scratch = open_scratch(&path)?;
     // Incompressible, so a compressing file system writes all of it.
     let mut state = 0x9E37_79B9_7F4A_7C15_u64 ^ u64::from(std::process::id());
-    let chunk: Vec<u8> = (0..CHUNK / 8)
-        .flat_map(|_| {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            state.to_le_bytes()
-        })
-        .collect();
-    let mut left = bytes;
-    while left > 0 {
-        let n = left.min(CHUNK as u64);
-        // Bounded by CHUNK.
-        scratch.write_all(&chunk[..n as usize])?;
-        left -= n;
+    let mut buffer = vec![0_u8; CHUNK + ALIGN];
+    let start = buffer.as_ptr().align_offset(ALIGN);
+    let chunk = &mut buffer[start..start + CHUNK];
+    for word in chunk.as_chunks_mut::<8>().0 {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        *word = state.to_le_bytes();
+    }
+    for _ in 0..bytes.div_ceil(CHUNK as u64) {
+        scratch.write_all(chunk)?;
     }
     scratch.sync_data()?;
     drop(scratch);
     std::fs::remove_file(&path)
+}
+
+/// The scratch file of [`stall_on_disk`], opened for direct I/O where the
+/// file system supports it.
+#[cfg(any(test, feature = "test-faults"))]
+fn open_scratch(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let direct = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .custom_flags(rustix::fs::OFlags::DIRECT.bits() as i32)
+            .open(path);
+        match direct {
+            // A file system without direct I/O (EINVAL) has no device under
+            // it to stall; it is written through the cache instead.
+            Err(e) if e.raw_os_error() == Some(rustix::io::Errno::INVAL.raw_os_error()) => {}
+            opened => return opened,
+        }
+    }
+    std::fs::File::create(path)
 }
 
 /// Make everything written to `file` durable under `sync`.
