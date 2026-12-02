@@ -443,7 +443,7 @@ fn assert_rows(engine: &StorageEngine, namespace: &str, rows: std::ops::Range<u3
 }
 
 /// One installed table of a node tree, as it lies on disk.
-#[derive(Debug, PartialEq)]
+#[derive(Debug)]
 struct InstalledTable {
     id: lsm_tree::TableId,
     level: usize,
@@ -451,6 +451,15 @@ struct InstalledTable {
     /// not repeated per block, a block's header only says it is compressed.
     codec: lsm_tree::CompressionType,
     bytes: Vec<u8>,
+}
+
+/// The very table: the same id, codec and bytes. Its level is left out, since
+/// the engine's compaction may move a table to a deeper level without
+/// rewriting it.
+impl PartialEq for InstalledTable {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id && self.codec == other.codec && self.bytes == other.bytes
+    }
 }
 
 /// The installed tables of `engine`'s node tree, in id order.
