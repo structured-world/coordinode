@@ -178,8 +178,9 @@ pub fn expand_units(ops: &[OplogOp]) -> StorageResult<Cow<'_, [OplogOp]>> {
 }
 
 /// [`expand_units`] for the entry at log `index`, leaving out every unit
-/// `decisions` says its binding refused. Without `decisions`, a bound unit
-/// is an error rather than a guess.
+/// `decisions` says took no effect: refused by its binding or grants, or a
+/// repeat of a proposal applied before. Without `decisions`, a bound unit is
+/// an error rather than a guess, and a repeat cannot be told apart.
 ///
 /// # Errors
 ///
@@ -205,17 +206,21 @@ pub fn expand_units_decided<'o>(
             StorageError::Serialization(format!("entry {index} carries over 2^32 units"))
         })?;
         let mutations = decode_unit(frame)?;
-        if coordinode_core::txn::proposal::decided_at_apply(&mutations) {
-            let Some(decisions) = decisions else {
+        match decisions {
+            // Any unit may be a repeat its apply skipped.
+            Some(decisions) => {
+                if decisions(at)? {
+                    continue;
+                }
+            }
+            None if coordinode_core::txn::proposal::decided_at_apply(&mutations) => {
                 return Err(StorageError::InvalidConfig(format!(
                     "unit {index}/{} is bound to a client operation or acts for a principal, \
                      and no decision source says whether it took effect",
                     at.sub
                 )));
-            };
-            if decisions(at)? {
-                continue;
             }
+            None => {}
         }
         for mutation in mutations {
             if !matches!(

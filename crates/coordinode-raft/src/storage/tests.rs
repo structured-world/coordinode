@@ -1201,6 +1201,74 @@ async fn a_schema_rebuilt_from_a_checkpoint_keeps_the_replayed_ceilings() {
     }
 }
 
+/// A proposal handed over again after its first attempt got no answer in
+/// time sits in the log twice. Its apply skips the repeat and marks that unit
+/// as one that took no effect, so a reader of the raw log delivers the
+/// proposal once: a change stream follows the history applied, not the
+/// protocol's repeats. The mark was missing, and the tailer delivered both.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_repeated_proposal_is_marked_and_read_once() {
+    use coordinode_storage::oplog::tailer::{CdcFilters, OplogTailer, ResumeToken};
+    use openraft::entry::RaftEntry;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let engine = open_dir(dir.path());
+    let mut log = LogStore::open(Arc::clone(&engine)).unwrap();
+    let mut sm = CoordinodeStateMachine::new(Arc::clone(&engine)).expect("open");
+    let membership = openraft::Membership::new(
+        vec![std::collections::BTreeSet::from([1])],
+        std::collections::BTreeMap::from([(1, MemberNode::new("http://node-1".into(), None))]),
+    )
+    .expect("a uniform configuration");
+    let first = two_tree_merge_entry(1, 1_000);
+    let openraft::entry::EntryPayload::Normal(request) = &first.payload else {
+        unreachable!("a normal entry");
+    };
+    let repeat = Entry::new_normal(log_id(1, 2), request.clone());
+    let entries = vec![
+        Entry::new_membership(log_id(1, 0), membership),
+        first,
+        repeat,
+    ];
+    append_durable(&mut log, entries.clone()).await;
+    apply_entries(&mut sm, entries).await;
+
+    let degree = engine
+        .get(Partition::Counter, b"counter:degree:1")
+        .expect("read")
+        .expect("applied");
+    assert_eq!(degree.as_ref(), 1i64.to_le_bytes(), "applied once");
+    let at = |index| coordinode_core::txn::operation::LogPosition { index, sub: 0 };
+    assert!(
+        !coordinode_storage::engine::operations::unit_skipped(&engine, at(1)).expect("mark"),
+        "the first hand-over took effect"
+    );
+    assert!(
+        coordinode_storage::engine::operations::unit_skipped(&engine, at(2)).expect("mark"),
+        "the repeat is marked as taking no effect"
+    );
+
+    let dirs = raft_oplog_dirs(&engine, 0).expect("oplog dirs");
+    let mut tailer = OplogTailer::new(&dirs.all, ResumeToken::from_start(0))
+        .expect("tailer")
+        .with_unit_decisions(coordinode_storage::engine::operations::unit_decisions(
+            Arc::clone(engine.deployment()),
+        ));
+    let read = tailer
+        .read_next(100, &CdcFilters::default(), 3)
+        .expect("read the log");
+    let carrying: Vec<u64> = read
+        .iter()
+        .filter(|(entry, _)| {
+            entry
+                .ops
+                .iter()
+                .any(|op| !matches!(op, OplogOp::RaftEntry { .. }))
+        })
+        .map(|(entry, _)| entry.index)
+        .collect();
+    assert_eq!(carrying, [1], "the proposal is read once: {read:?}");
+}
+
 /// A proposal bound to a client operation: a counter increment bound to
 /// operation 1 of incarnation 1 with intent `intent`, or (intent 0) that
 /// incarnation's enrollment.

@@ -61,6 +61,21 @@ fn make_entry(index: u64, ts: u64, is_migration: bool) -> OplogEntry {
     }
 }
 
+/// A tailer of `engine`'s Raft log from `token`, told by the member which
+/// units took no effect: a repeat of a proposal its apply skipped is not
+/// delivered again.
+fn raft_tailer(
+    engine: &StorageEngine,
+    dirs: &[std::path::PathBuf],
+    token: ResumeToken,
+) -> OplogTailer {
+    OplogTailer::new(dirs, token)
+        .expect("tailer")
+        .with_unit_decisions(coordinode_storage::engine::operations::unit_decisions(
+            Arc::clone(engine.deployment()),
+        ))
+}
+
 fn open_manager(dir: &std::path::Path) -> OplogManager {
     OplogManager::open(dir, 0, 64 * 1024 * 1024, 50_000, 7 * 24 * 3600).expect("open manager")
 }
@@ -283,7 +298,7 @@ async fn cdc_tailer_delivers_raft_proposals() {
     );
 
     // Tail the oplog from the start.
-    let mut tailer = OplogTailer::new(&dirs.all, ResumeToken::from_start(0)).expect("tailer");
+    let mut tailer = raft_tailer(&engine, &dirs.all, ResumeToken::from_start(0));
     let batch = tailer
         .read_next(1000, &CdcFilters::default(), applied)
         .expect("read oplog entries");
@@ -315,13 +330,21 @@ async fn cdc_tailer_delivers_raft_proposals() {
         "expected ≥{n_proposals} RaftEntry ops in oplog, got {raft_entry_count}"
     );
 
-    // Each proposal's entry carries its commit timestamp and a real term.
-    // The log also holds the entry the leader records the group's version
-    // pair with, stamped from the clock rather than in this test's range.
+    // Each proposal is delivered once, by the entry whose unit took effect,
+    // carrying its commit timestamp and a real term. A proposal handed over
+    // again after a slow first attempt sits in the log twice; the repeat's
+    // entry carries no operation. The log also holds the entry the leader
+    // records the group's version pair with, stamped from the clock rather
+    // than in this test's range.
     let written = 2001..=2000 + n_proposals;
     let proposal_ts: Vec<u64> = batch
         .iter()
-        .filter(|(e, _)| written.contains(&e.ts))
+        .filter(|(e, _)| {
+            written.contains(&e.ts)
+                && e.ops
+                    .iter()
+                    .any(|op| !matches!(op, OplogOp::RaftEntry { .. }))
+        })
         .map(|(e, _)| {
             assert!(e.term >= 1, "entry {} has term {}", e.index, e.term);
             e.ts
@@ -373,7 +396,7 @@ async fn cdc_tailer_resume_after_partial_read() {
     let dirs = raft_oplog_dirs(&engine, 0).expect("oplog dirs").all;
 
     // First read: get all entries and find a midpoint.
-    let mut tailer = OplogTailer::new(&dirs, ResumeToken::from_start(0)).expect("tailer");
+    let mut tailer = raft_tailer(&engine, &dirs, ResumeToken::from_start(0));
     let all = tailer
         .read_next(1000, &CdcFilters::default(), applied)
         .expect("full read");
@@ -383,7 +406,7 @@ async fn cdc_tailer_resume_after_partial_read() {
     let resume_token = all[mid - 1].1.clone();
 
     // Second read from resume: must get exactly the second half.
-    let mut tailer2 = OplogTailer::new(&dirs, resume_token).expect("tailer");
+    let mut tailer2 = raft_tailer(&engine, &dirs, resume_token);
     let second_half = tailer2
         .read_next(1000, &CdcFilters::default(), applied)
         .expect("resume read");
@@ -475,7 +498,7 @@ async fn cdc_filter_edge_type_through_raft() {
     let dirs = raft_oplog_dirs(&engine, 0).expect("oplog dirs").all;
 
     // Filter: only FOLLOWS edges
-    let mut tailer = OplogTailer::new(&dirs, ResumeToken::from_start(0)).expect("tailer");
+    let mut tailer = raft_tailer(&engine, &dirs, ResumeToken::from_start(0));
     let follows_only = tailer
         .read_next(
             1000,

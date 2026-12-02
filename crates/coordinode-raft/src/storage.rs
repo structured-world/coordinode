@@ -650,7 +650,18 @@ pub fn rebuild_partition_from_checkpoint(
                         let size = proposal.size_estimate();
                         seen.insert(proposal.id.as_raw(), size) == Some(size)
                     };
+                    let rebuilt = engine.tree_id(partition);
                     if repeated {
+                        // Its mark, as its apply left it, lands in the rebuilt
+                        // tree only when that tree holds the marks.
+                        if !held.holds(index, sub) {
+                            engine.apply_raft_repeat(
+                                proposal.commit_ts.as_raw(),
+                                index,
+                                sub,
+                                |tree| tree != rebuilt,
+                            )?;
+                        }
                         continue;
                     }
                     // A proposal the checkpoint holds still counts toward the
@@ -661,7 +672,6 @@ pub fn rebuild_partition_from_checkpoint(
                     }
                     // Only the rebuilt tree takes the entry; every other
                     // tree, of this namespace or another, already holds it.
-                    let rebuilt = engine.tree_id(partition);
                     engine.apply_raft_proposal(
                         &proposal.mutations,
                         proposal.commit_ts.as_raw(),
@@ -2513,26 +2523,45 @@ impl CoordinodeStateMachine {
         let proposal_size = proposal.size_estimate();
         let bound = decided_by_binding(proposal);
 
+        // Inside the replay window a tree that already holds the proposal is
+        // skipped, so a re-delivered merge is never applied twice.
+        let replay = self
+            .replay_skip
+            .as_ref()
+            .filter(|_| index < self.skip_until);
+        let held =
+            |tree| applies.skips(tree, index) || replay.is_some_and(|c| c.holds(tree, index, sub));
+
         // Dedup check: same key + same size = already applied
         if !bound {
-            let mut dedup = self
-                .dedup
-                .lock()
-                .map_err(|e| io::Error::other(format!("dedup mutex poisoned: {e}")))?;
-
-            // An exact duplicate is skipped; a different size is a different
-            // retry payload and is applied again.
-            if let Some(entry) = dedup.get_mut(&proposal_key)
-                && entry.size == proposal_size
-            {
-                entry.seen = Instant::now();
+            let repeat = {
+                let mut dedup = self
+                    .dedup
+                    .lock()
+                    .map_err(|e| io::Error::other(format!("dedup mutex poisoned: {e}")))?;
+                // An exact duplicate is skipped; a different size is a
+                // different retry payload and is applied again.
+                dedup
+                    .get_mut(&proposal_key)
+                    .filter(|entry| entry.size == proposal_size)
+                    .map(|entry| {
+                        entry.seen = Instant::now();
+                        entry.refused.clone()
+                    })
+            };
+            if let Some(refused) = repeat {
                 tracing::debug!(
                     proposal_id = proposal_key,
                     "duplicate proposal detected, skipping apply"
                 );
+                // Marked for readers of the raw log, which would otherwise
+                // deliver the proposal again from this entry.
+                self.engine
+                    .apply_raft_repeat(proposal.commit_ts.as_raw(), index, sub, held)
+                    .map_err(|e| io::Error::other(e.to_string()))?;
                 return Ok(Response {
                     mutations_applied: 0,
-                    refused: entry.refused.iter().map(|r| (sub, r.clone())).collect(),
+                    refused: refused.into_iter().map(|r| (sub, r)).collect(),
                 });
             }
         }
@@ -2545,13 +2574,7 @@ impl CoordinodeStateMachine {
         // leader never allocates a timestamp at or below what it applied.
         //
         // Each touched tree records `(index, sub)` in the same batch as the
-        // proposal's effects. Inside the replay window a tree that already
-        // holds the proposal is skipped, so a re-delivered merge is never
-        // applied twice.
-        let replay = self
-            .replay_skip
-            .as_ref()
-            .filter(|_| index < self.skip_until);
+        // proposal's effects.
         let count = self
             .engine
             .apply_raft_proposal(
@@ -2559,9 +2582,7 @@ impl CoordinodeStateMachine {
                 proposal.commit_ts.as_raw(),
                 index,
                 sub,
-                |tree| {
-                    applies.skips(tree, index) || replay.is_some_and(|c| c.holds(tree, index, sub))
-                },
+                held,
             )
             .map_err(|e| io::Error::other(e.to_string()))?;
         if let Some(ref oracle) = self.oracle

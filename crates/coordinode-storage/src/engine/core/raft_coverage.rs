@@ -295,6 +295,33 @@ impl Deployment {
         Ok(RaftCoverage { trees })
     }
 
+    /// Apply proposal `sub` of log entry `index` as a repeat of a proposal
+    /// already applied: none of its operations, only the mark that tells raw
+    /// readers of the log the unit took no effect, with its coverage marker,
+    /// unless `skip` says the tree holding marks already has it.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Self::apply_raft_proposal`].
+    pub fn apply_raft_repeat(
+        &self,
+        commit_ts: u64,
+        index: u64,
+        sub: u32,
+        skip: impl Fn(TreeId) -> bool,
+    ) -> StorageResult<()> {
+        let at = coordinode_core::txn::operation::LogPosition { index, sub };
+        // Empty, as an operation binding's refusal: no principal's grants
+        // refused it.
+        let mark = [Mutation::Put {
+            partition: coordinode_core::txn::proposal::PartitionId::Deployment,
+            key: crate::engine::operations::skipped_unit_key(at),
+            value: Vec::new(),
+        }];
+        self.apply_raft_proposal(&mark, commit_ts, index, sub, skip)
+            .map(|_| ())
+    }
+
     /// Apply proposal `sub` of log entry `index` at `commit_ts`, with its
     /// coverage marker, into every tree the proposal touches except those
     /// `skip` says already hold it. Returns how many mutations landed.

@@ -6019,9 +6019,10 @@ impl Deployment {
             if !pool.retain(held) {
                 return Err(EntryOutcome::NoRoom);
             }
-            let refused = coordinode_core::txn::proposal::decided_at_apply(&unit.mutations)
-                && crate::engine::operations::unit_skipped(self, position)
-                    .map_err(EntryOutcome::Failed)?;
+            // Any unit may have taken no effect: a bound one refused, or a
+            // repeat of a proposal applied before.
+            let refused = crate::engine::operations::unit_skipped(self, position)
+                .map_err(EntryOutcome::Failed)?;
             // The unit's namespace, by its marker. A unit naming several
             // would mix their keys in one projection, which names no
             // namespace per event.
@@ -6670,9 +6671,10 @@ impl Deployment {
                 return Err(EntryOutcome::NoRoom);
             }
             let commit_ts = unit.commit_ts.as_raw();
-            let refused = coordinode_core::txn::proposal::decided_at_apply(&unit.mutations)
-                && crate::engine::operations::unit_skipped(self, position)
-                    .map_err(EntryOutcome::Failed)?;
+            // Any unit may have taken no effect: a bound one refused, or a
+            // repeat of a proposal applied before.
+            let refused = crate::engine::operations::unit_skipped(self, position)
+                .map_err(EntryOutcome::Failed)?;
             let mut mutations = unit.mutations;
             if refused {
                 mutations.clear();

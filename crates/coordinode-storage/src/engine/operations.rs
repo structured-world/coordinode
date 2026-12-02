@@ -500,7 +500,9 @@ pub fn fence_restored(
     Ok(())
 }
 
-/// Prefix of the marks of log units whose binding refused them. Node-local
+/// Prefix of the marks of log units that took no effect: refused by their
+/// binding or a principal's grants, or a repeat of a proposal applied
+/// before. Node-local
 /// (`raft:`): each member decides the same, and the marks describe this
 /// member's own log, read by what reads that log raw.
 const SKIPPED_UNIT_PREFIX: &[u8] = b"raft:skip:";
@@ -515,8 +517,9 @@ pub(crate) fn skipped_unit_key(at: LogPosition) -> Vec<u8> {
     key
 }
 
-/// Whether the log unit at `at` was refused by its binding: none of its
-/// operations took effect, whatever its frame carries.
+/// Whether the log unit at `at` took no effect, whatever its frame carries:
+/// refused by its binding or a principal's grants, or a repeat of a
+/// proposal applied before.
 ///
 /// # Errors
 ///
