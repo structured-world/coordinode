@@ -447,12 +447,13 @@ pub enum StorageError {
         name: String,
     },
 
-    /// A store opened as a store of one namespace holds none, and is not a
-    /// fresh one: its namespaces were dropped, and its own namespace is not
-    /// created again behind the catalog's back.
+    /// A store holds no live namespace and none is created for it: its
+    /// namespaces were dropped, and its own is not created again behind the
+    /// catalog's back, or it is a member whose group's catalog has not
+    /// reached it yet.
     #[error(
-        "the store at {path} holds no live namespace; its namespaces were dropped, so none is \
-         created for it again"
+        "the store at {path} holds no live namespace: its namespaces were dropped, or, on a \
+         member, its group's catalog has not reached it yet; none is created for it here"
     )]
     NoNamespace {
         /// The store's data directory.

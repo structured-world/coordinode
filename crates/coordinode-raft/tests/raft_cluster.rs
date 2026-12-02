@@ -858,16 +858,22 @@ async fn cluster_merge_chain_folds_identically_on_every_member() {
         for (label, node) in [("n1", &n1), ("n2", &n2), ("n3", &n3)] {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
             loop {
-                let got = node
-                    .engine
-                    .get(Partition::Adj, &key)
-                    .expect("read the posting list")
-                    .map(|bytes| {
-                        coordinode_core::graph::edge::PostingList::from_bytes(&bytes)
-                            .expect("decode")
-                            .as_slice()
-                            .to_vec()
-                    });
+                // A member's engine binds to its namespace once the group's
+                // catalog has reached it; until then it holds nothing yet.
+                let bound = node.engine.try_bind().expect("read the catalog");
+                let got = if bound {
+                    node.engine
+                        .get(Partition::Adj, &key)
+                        .expect("read the posting list")
+                        .map(|bytes| {
+                            coordinode_core::graph::edge::PostingList::from_bytes(&bytes)
+                                .expect("decode")
+                                .as_slice()
+                                .to_vec()
+                        })
+                } else {
+                    None
+                };
                 if got.as_deref() == Some(expected.as_slice()) {
                     break;
                 }
@@ -8058,6 +8064,11 @@ async fn kept_cardinality_counts_are_the_same_on_every_member() {
         edges.commit(&ctx).expect("edges");
 
         let read = |engine: &StorageEngine, d: &CardinalityDescriptor| -> Option<i64> {
+            // A member's engine binds to its namespace once the group's
+            // catalog has reached it; until then it holds nothing yet.
+            if !engine.try_bind().expect("read the catalog") {
+                return None;
+            }
             engine
                 .get(Partition::Counter, &d.counter_key(NodeId::from_raw(1)))
                 .expect("read count")
@@ -8072,11 +8083,12 @@ async fn kept_cardinality_counts_are_the_same_on_every_member() {
                     read(&node.engine, &instances),
                     read(&node.engine, &neighbours),
                 );
-                let covered = node
-                    .engine
-                    .get(Partition::Schema, &instances.coverage_key())
-                    .expect("read coverage")
-                    .is_some()
+                let covered = node.engine.try_bind().expect("read the catalog")
+                    && node
+                        .engine
+                        .get(Partition::Schema, &instances.coverage_key())
+                        .expect("read coverage")
+                        .is_some()
                     && node
                         .engine
                         .get(Partition::Schema, &neighbours.coverage_key())
