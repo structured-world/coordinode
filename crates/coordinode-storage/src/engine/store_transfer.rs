@@ -788,7 +788,8 @@ impl Deployment {
         };
         // A checkpoint is a base other code reads file by file: no empty
         // table file created ahead lies beside its tables.
-        let config = config.table_file_pool(0);
+        // No early writeback either: the rebuilt tables are synced once each.
+        let config = config.table_file_pool(0).writeback_bytes(0);
         // The engine error as it is, so a rebuild refused for room stays a
         // refusal for room.
         let below = |seqno: u64| bound.is_none_or(|bound| seqno < bound);
@@ -1058,7 +1059,9 @@ fn restore_tree(root: &Path, tree: ReceivedTree) -> StorageResult<()> {
             lsm_tree::Config::new_with_generators(tree.name.dir(root), seqno.clone(), seqno)
         }
     };
+    // No early writeback: each restored table is synced once.
     config
+        .writeback_bytes(0)
         .restore_pinned(&tree.layout, tree.entries, tree.tombstones)
         .map_err(|e| StorageError::Io(format!("rebuild {}: {e}", tree.name.encode())))?;
     Ok(())

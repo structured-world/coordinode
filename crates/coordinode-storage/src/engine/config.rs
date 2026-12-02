@@ -1606,6 +1606,11 @@ impl StorageConfig {
         .data_block_compression_policy(compression_policy)
         .sync_mode(self.oplog_sync_method.tree_sync_mode())
         .flush_durability(self.tree_flush_durability())
+        // No early writeback of a table being written: it asks the device
+        // for a write per megabyte where the table's one sync would do, on
+        // the device the journal syncs on, and pushes out tables a later
+        // compaction removes before any sync needed them.
+        .writeback_bytes(0)
         // A power cut mid-append tears the manifest edit log's last record,
         // which was never acknowledged: roll it back and open at the durable
         // prefix, rather than rebuild the manifest from the tables (which
