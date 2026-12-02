@@ -386,7 +386,7 @@ impl Admitter {
             // A causal bound a read allows a wait for is waited for here,
             // holding no thread; the store then finds it met.
             if let (Some(after_ts), Some(waited)) = (checked.read_concern.after_ts, waited) {
-                self.await_standalone_bound(after_ts, waited, checked.cancel.as_ref())
+                self.await_in_flight_bound(after_ts, waited, checked.cancel.as_ref())
                     .await?;
             }
             return Ok(Admission::Run(Box::new(self.admit_standalone(checked))));
@@ -427,6 +427,7 @@ impl Admitter {
             Err(e) => return fence_refusal(e, node.current_leader(), already_forwarded),
         }
         let mut read_concern = checked.read_concern;
+        let linearizable = read_concern.level == ReadConcernLevel::Linearizable;
         if read_concern.is_causal() {
             // A position becomes the commit timestamp bound its prefix needs,
             // which the database's view must reach; the position itself is
@@ -470,6 +471,25 @@ impl Admitter {
             )
             .await?
             .map_err(fence_error)?;
+        }
+        // A commit of the bound's prefix is applied through the log before
+        // its writer withdraws its registration: the read waits out that
+        // moment here, holding no thread, and the store then finds the bound
+        // met. A linearizable read waits for the bound it was given without
+        // asking, within the fence's own time; a causal one as it allows.
+        if let Some(bound) = read_concern.after_ts {
+            let waited = if linearizable {
+                WaitEnd::of(
+                    Some(coordinode_raft::read_fence::READ_FENCE_TIMEOUT),
+                    checked.deadline,
+                )?
+            } else {
+                waited
+            };
+            if let Some(waited) = waited {
+                self.await_in_flight_bound(bound, waited, checked.cancel.as_ref())
+                    .await?;
+            }
         }
         let applied_index = fence.applied_index();
         let history = fence.history();
@@ -540,7 +560,7 @@ impl Admitter {
             // Standalone, a start that allows a wait waits for its bound
             // here, as a read does.
             return match waited {
-                Some(waited) => self.await_standalone_bound(after_ts, waited, cancel).await,
+                Some(waited) => self.await_in_flight_bound(after_ts, waited, cancel).await,
                 None => Ok(()),
             };
         };
@@ -552,11 +572,11 @@ impl Admitter {
         .map(|_| ())
     }
 
-    /// Wait on a standalone store, holding no thread, until no commit at or
-    /// below `after_ts` is in flight: until `waited` ends, and given up once
-    /// `cancel` is thrown, each ending with its own outcome (a wait the
-    /// operation's deadline cut ends as the deadline does).
-    async fn await_standalone_bound(
+    /// Wait, holding no thread, until no commit at or below `after_ts` is in
+    /// flight here: until `waited` ends, and given up once `cancel` is
+    /// thrown, each ending with its own outcome (a wait the operation's
+    /// deadline cut ends as the deadline does).
+    async fn await_in_flight_bound(
         &self,
         after_ts: u64,
         waited: WaitEnd,

@@ -2735,6 +2735,50 @@ fn an_ordinary_read_does_not_wait_for_a_commit_in_flight() {
         .expect("met once the commit is no longer in flight");
 }
 
+/// On a replicated member a read bounded at a commit still registered in
+/// flight waits for it within the read's wait, as on a standalone store: the
+/// commit is applied through the log, and only its writer has not withdrawn
+/// its registration yet. Refusing at once turned that moment into a
+/// not-ready answer naming the timestamp just below the commit, for a
+/// linearizable read too, whose bound the member chooses itself.
+#[test]
+fn a_replicated_read_bounded_at_a_commit_in_flight_waits_for_it() {
+    use coordinode_core::txn::read_concern::{ReadConcern, ReadConcernLevel};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = Database::open(dir.path()).expect("open");
+    db.execute_cypher_shared("CREATE (:Seen {k: 1})", None, None, None, None)
+        .expect("seed");
+    db.engine().register_raft_fence(Arc::new(LogApplied));
+    let pending = Arc::clone(db.engine().pending_commits());
+    let (in_flight, admission) = pending
+        .admit_allocated(|| db.oracle.next().as_raw(), Vec::new(), Vec::new(), None)
+        .expect("admit a commit");
+    let bounded = ReadConcern {
+        level: ReadConcernLevel::Majority,
+        after_ts: Some(in_flight),
+        wait: Some(Duration::from_secs(5)),
+        ..ReadConcern::default()
+    };
+
+    let held = Duration::from_millis(100);
+    let started = Instant::now();
+    let rows = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            std::thread::sleep(held);
+            drop(admission);
+        });
+        db.execute_cypher_shared("MATCH (n:Seen) RETURN n", None, None, Some(&bounded), None)
+    })
+    .expect("met once the commit is no longer in flight");
+    assert_eq!(rows.rows.len(), 1);
+    assert!(
+        started.elapsed() >= held,
+        "answered after {:?}, before the commit landed",
+        started.elapsed()
+    );
+}
+
 /// A Raft fence that never pauses anything: marks the store as one whose
 /// commits arrive through a consensus log, as a replicated member's is.
 struct LogApplied;

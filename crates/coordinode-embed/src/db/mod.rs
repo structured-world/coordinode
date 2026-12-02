@@ -2200,8 +2200,11 @@ impl Database {
     /// A replicated member's read fence has already established both bounds
     /// against the applied log and the closed bound, waiting only when the
     /// read allowed it. A standalone store has no log, so a position cannot
-    /// name its history; its timestamp bound is met once no commit at or
-    /// below it is in flight, which a read that allows a wait waits for here.
+    /// name its history. On either, the timestamp bound is met once no commit
+    /// at or below it is in flight, which a read that allows a wait waits for
+    /// here: a commit is applied through the log before its writer withdraws
+    /// its registration, so a member that applied the bound's prefix can still
+    /// hold one of its commits in flight for that moment.
     /// The clock is not advanced to the bound: a bound this store's clock has
     /// not reached was not issued here, and moving the clock would not apply
     /// what was committed under another. The wait ends with the statement's
@@ -2233,7 +2236,7 @@ impl Database {
         let Some(bound) = causal.after_ts else {
             return Ok(None);
         };
-        if !replicated && let Some(wait) = causal.wait {
+        if let Some(wait) = causal.wait {
             // Waited in slices: a commit finishing wakes the wait, and between
             // slices the budget says whether the statement's deadline passed
             // or it was cancelled, which nothing else would wake. The

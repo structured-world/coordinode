@@ -3629,6 +3629,82 @@ async fn a_write_on_a_follower_is_sent_to_the_leader_before_it_runs() {
     assert!(result.is_ok(), "TIMED OUT");
 }
 
+/// A linearizable read on the leader is answered once a commit of its
+/// barrier's prefix, applied but still registered by its writer, lands; it is
+/// never refused as not ready for the bound the member chose for it, with no
+/// wait asked by the client. The registration stands for the moment between
+/// a commit's apply and its writer's withdrawal.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_linearizable_read_waits_out_a_commit_of_its_prefix_in_flight() {
+    use coordinode_core::txn::read_concern::ReadConcernLevel;
+    use coordinode_embed::replication::admission::Admission;
+
+    let result = tokio::time::timeout(TEST_TIMEOUT, async {
+        let dirs: Vec<_> = (0..1).map(|_| tempfile::tempdir().unwrap()).collect();
+        let (members, _ports) = group(&dirs, None).await;
+        let leader = &members[0];
+        leader
+            .database()
+            .write()
+            .execute_cypher("CREATE (:Fenced {k: 1})")
+            .unwrap();
+        let pending = Arc::clone(leader.database().read().engine().pending_commits());
+        let held = Duration::from_millis(100);
+        let (registered, is_registered) = std::sync::mpsc::channel();
+        let release = std::thread::spawn(move || {
+            // At the bottom of the clock, so within every bound a barrier
+            // gives.
+            let (_, admission) = pending
+                .admit_allocated(|| 1, Vec::new(), Vec::new(), None)
+                .expect("register a commit in flight");
+            registered.send(()).unwrap();
+            std::thread::sleep(held);
+            drop(admission);
+        });
+        is_registered.recv().unwrap();
+        let linearizable = Requested {
+            read_concern: Some(ReadConcernLevel::Linearizable),
+            read_preference: Some(ReadPreference::Primary),
+            ..Requested::default()
+        };
+        let started = Instant::now();
+        let admitted = match leader
+            .ingress()
+            .admitter()
+            .admit("MATCH (n:Fenced) RETURN n.k", &linearizable, false)
+            .await
+            .expect("admitted")
+        {
+            Admission::Run(admitted) => admitted,
+            other => panic!("the leader sent its own read away: {other:?}"),
+        };
+        let rows = leader
+            .database()
+            .read()
+            .execute_cypher_shared(
+                "MATCH (n:Fenced) RETURN n.k",
+                None,
+                None,
+                Some(&admitted.read_concern),
+                admitted.write_concern.as_ref(),
+            )
+            .expect("answered at the bound once its commit landed");
+        assert_eq!(rows.rows.len(), 1);
+        assert!(
+            started.elapsed() >= held,
+            "admitted after {:?}, before the commit landed",
+            started.elapsed()
+        );
+        release.join().unwrap();
+
+        for m in members.into_iter().rev() {
+            m.shutdown().await.unwrap();
+        }
+    })
+    .await;
+    assert!(result.is_ok(), "TIMED OUT");
+}
+
 /// A transaction opened through a follower opens with its first statement:
 /// the statement carries the start, and the leader opens the transaction and
 /// runs the statement in it in one call, with no begin before it. A second
