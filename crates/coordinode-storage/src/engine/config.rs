@@ -1642,9 +1642,11 @@ impl StorageConfig {
             Arc::new(lsm_tree::fs::StdFs)
         };
 
-        if !self.writes_back_early(routing) {
-            config = config.writeback_bytes(0);
-        }
+        config = config.writeback_bytes(if self.writes_back_early(routing) {
+            EARLY_WRITEBACK_BYTES
+        } else {
+            0
+        });
 
         // Wire per-LSM-level endpoint routing into lsm-tree config.
         if let Some(routing) = routing {
@@ -1685,6 +1687,12 @@ impl StorageConfig {
         config
     }
 }
+
+/// How much of a table a flush onto solid-state media writes before asking
+/// the kernel to start writing it out. Measured on NVMe with 64 MiB flushes
+/// of large values: a mebibyte finished a flush in 0.83 of RocksDB's time,
+/// none in 0.91-0.97.
+const EARLY_WRITEBACK_BYTES: u64 = 1 << 20;
 
 /// What relocating vector blob files for locality may cost a compaction, as a
 /// share of the bytes it writes anyway: half again at most.
