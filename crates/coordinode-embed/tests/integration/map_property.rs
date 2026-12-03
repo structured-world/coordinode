@@ -60,6 +60,58 @@ fn a_map_property_takes_a_map_parameter_and_equals_it() {
     assert!(refused.is_err(), "an INT in a MAP property: {refused:?}");
 }
 
+/// A MAP property written from a literal whose fields come in another order
+/// reads back with its fields, and equals the parameter map after a reopen:
+/// `=` matches it, `<>` does not, and a map differing in one field is told
+/// apart either way.
+#[test]
+fn a_map_written_in_another_field_order_reads_back_and_equals_the_parameter() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    {
+        let mut db = Database::open(dir.path()).expect("open");
+        db.execute_cypher("CREATE NODE TYPE Holder WITH (meta: MAP)")
+            .expect("declare");
+        db.execute_cypher("CREATE (:Holder {meta: {b: 'x', a: 1}})")
+            .expect("a MAP property takes a map literal");
+    }
+    let mut db = Database::open(dir.path()).expect("reopen");
+    let rows = db
+        .execute_cypher("MATCH (n:Holder) RETURN n.meta AS meta")
+        .expect("read back");
+    assert_eq!(rows.len(), 1);
+    let stored = rows[0].get("meta").expect("meta column");
+    assert!(
+        stored.same_value(&fields()),
+        "the stored map holds a = 1 and b = 'x': {stored:?}"
+    );
+    assert_eq!(holding(&mut db, "Holder", "meta", fields()), 1, "=");
+    let unequal = db
+        .execute_cypher_with_params(
+            "MATCH (n:Holder) WHERE n.meta <> $m RETURN n",
+            params(fields()),
+        )
+        .expect("match")
+        .len();
+    assert_eq!(unequal, 0, "<> of an equal map");
+    let changed = Value::Map(BTreeMap::from([
+        ("a".to_string(), Value::Int(1)),
+        ("b".to_string(), Value::String("y".to_string())),
+    ]));
+    assert_eq!(
+        holding(&mut db, "Holder", "meta", changed.clone()),
+        0,
+        "one field differs"
+    );
+    let differing = db
+        .execute_cypher_with_params(
+            "MATCH (n:Holder) WHERE n.meta <> $m RETURN n",
+            params(changed),
+        )
+        .expect("match")
+        .len();
+    assert_eq!(differing, 1, "<> of a map differing in one field");
+}
+
 /// A DOCUMENT property takes the same map and equals it as a parameter.
 #[test]
 fn a_document_property_equals_the_map_it_was_written_from() {
