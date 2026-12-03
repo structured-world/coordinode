@@ -177,6 +177,10 @@ name = "correlated_probe"
 harness = false
 
 [[bench]]
+name = "planner_regret"
+harness = false
+
+[[bench]]
 name = "borrowed_point"
 harness = false
 
