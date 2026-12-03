@@ -2,6 +2,16 @@
 
 All notable changes to this crate are documented in this file.
 
+## v0.11.0 - 2026-12-03
+
+### Added
+
+- *(storage)* adopt lsm-tree 8.0 and expose its new settings
+
+### Documentation
+
+- *(readme)* point the commercial licence contact at coordinode.com
+
 ## v0.10.0 - 2026-11-19
 
 ### Added
