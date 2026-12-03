@@ -243,9 +243,14 @@ impl ClosureLedger {
         let closed = if index < last_index || below <= self.below {
             self.below
         } else {
-            last_index = index;
             below
         };
+        // Every applied entry is accounted for, one with no commit and no
+        // higher bound too: its writes (its coverage in every tree) land with
+        // it, so the ledger stands as far as the trees, which is what a store
+        // reopened without running applies is cut by. Such an entry holds no
+        // commit, so every commit below the bound stays in an entry up to it.
+        let last_index = last_index.max(index);
         // Retire the oldest breakpoints no served view needs, in order. The
         // store holds every breakpoint, the cache only the newest.
         let threshold = closed.min(retained);

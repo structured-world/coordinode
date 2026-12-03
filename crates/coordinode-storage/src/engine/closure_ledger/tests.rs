@@ -282,6 +282,24 @@ fn empty_entries_late_stamps_and_replays_change_nothing() {
     assert_eq!(log.ledger, ledger);
 }
 
+/// Every applied entry is accounted for, one with no commit and no higher
+/// bound too: the trees hold it once it applies, so a store reopened without
+/// running applies finds the ledger as far as its trees and cuts it. An
+/// earlier entry applied again does not move the ledger back.
+#[test]
+fn an_entry_with_nothing_to_close_is_accounted_for() {
+    let mut log = Log::default();
+    log.entry(5, &[50], 60, 0);
+    log.entry(6, &[], 60, 0);
+    log.entry(7, &[], 0, 0);
+    assert_eq!(log.ledger.last_index(), 7, "every applied entry counts");
+    assert_eq!(log.ledger.below(), 60, "the bound stays where it was");
+    assert_eq!(log.ceiling(7), 50);
+    assert_eq!(log.reopened().last_index(), 7, "through a reopen");
+    log.entry(6, &[], 0, 0);
+    assert_eq!(log.ledger.last_index(), 7, "a replay does not move it back");
+}
+
 /// The head record reads back, and a record of another form is refused
 /// rather than read as a ledger.
 #[test]
