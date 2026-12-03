@@ -1,5 +1,4 @@
-//! Journal records and segments as this build and as 0.10.1 wrote them, for
-//! tests.
+//! Journal records and segments as this build writes them, for tests.
 
 use std::path::Path;
 
@@ -40,44 +39,6 @@ pub(crate) fn named_frame(id: u64, commit_ts: u64) -> Vec<u8> {
         Timestamp::from_raw(commit_ts),
     )
     .expect("encode")
-}
-
-/// `frame` as 0.10.1 wrote it: the same operations without the namespace
-/// marker in front of them.
-pub(crate) fn unnamed(frame: &[u8]) -> Vec<u8> {
-    let body = &frame[..frame.len() - 4];
-    let mut at = 1;
-    let varint = |at: &mut usize| {
-        let mut value = 0u64;
-        let mut shift = 0;
-        loop {
-            let byte = body[*at];
-            *at += 1;
-            value |= u64::from(byte & 0x7f) << shift;
-            if byte & 0x80 == 0 {
-                return value;
-            }
-            shift += 7;
-        }
-    };
-    for _ in 0..3 {
-        varint(&mut at);
-    }
-    at += 1;
-    let count_at = at;
-    let count = varint(&mut at);
-    // The marker: its tag and the namespace's one-byte number.
-    assert_eq!(&body[at..at + 2], &[4 | (1 << 3), 1], "a named frame");
-    let mut old = body[..count_at].to_vec();
-    assert!(
-        count - 1 < 0x80,
-        "a test unit counts its operations in one byte"
-    );
-    old.push(u8::try_from(count - 1).expect("one byte"));
-    old.extend_from_slice(&body[at + 2..]);
-    let crc = crc32c::crc32c(&old);
-    old.extend_from_slice(&crc.to_le_bytes());
-    old
 }
 
 /// A Normal entry at `index` carrying `request`.

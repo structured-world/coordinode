@@ -3,9 +3,9 @@
 //! release after it. A run applies the modules in order, so a directory
 //! several releases behind goes through every step between, and each step
 //! is a unit of its own for a rollout that moves a cluster one release at a
-//! time. A build ships the step from the release before it only.
-
-mod from_0_10_1;
+//! time. A build ships the step from the release before it only. Only
+//! stores in the on-disk format of lsm-tree 8.0 and later (release 0.11
+//! onward) are carried forward; the first step leads from 0.11.
 
 use crate::Migration;
 
@@ -18,7 +18,7 @@ pub struct ReleaseStep {
 }
 
 /// The release steps, oldest first.
-pub static RELEASE_STEPS: &[ReleaseStep] = &[from_0_10_1::STEP];
+pub static RELEASE_STEPS: &[ReleaseStep] = &[];
 
 /// Every migration of every step, in the order a run applies them.
 pub fn migrations() -> impl Iterator<Item = &'static Migration> {

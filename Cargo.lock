@@ -918,13 +918,10 @@ version = "0.11.0"
 dependencies = [
  "anyhow",
  "coordinode-core",
- "coordinode-embed",
- "coordinode-lsm-tree",
  "coordinode-modality",
  "coordinode-raft",
  "coordinode-storage",
  "coordinode-workspace-hack",
- "crc32c",
  "openraft",
  "rmp-serde",
  "rmpv",
