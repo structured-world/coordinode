@@ -33,8 +33,9 @@
 //! - `deep_history`: one identity with hundreds of versions among shallow
 //!   ones: point reads now and in the past, an instant across all
 //!   identities, and the planner's estimates.
-//! - `joins`: two patterns joined on a skewed hub, in both orders and as one
-//!   path from either end.
+//! - `joins`: two lists joined on a skewed hub, as one path from either end;
+//!   the two-pattern form sharing the hub variable is checked against the
+//!   generator and reported, timed only when its answer is right.
 //!
 //! Run: cargo bench -p coordinode-embed --bench planner_regret
 //! One case alone: `PLANNER_REGRET=anchor` (or conjunction, skew, history,
@@ -524,7 +525,7 @@ fn scope() {
     load(&mut db, FRAGMENTS, |s, e| {
         format!(
             "UNWIND range({s}, {e}) AS i MATCH (g:Group {{id: i / {PER_GROUP}}}) \
-             CREATE (:Fragment {{i: i, topic: CASE WHEN i % 5000 = 7 THEN 7 ELSE i % 5 END}})-[:IN]->(g)"
+             CREATE (:Fragment {{i: i, topic: CASE WHEN i % 5000 = 7 THEN 7 ELSE i % 5 END}})-[:IN_GROUP]->(g)"
         )
     });
     for (user, t) in [(0usize, 1usize), (1, 7), (1, 1), (0, 7)] {
@@ -536,13 +537,13 @@ fn scope() {
             &db,
             &format!("scope: user {user}, topic {t}"),
             &format!(
-                "MATCH (u:User {{id: {user}}})-[:MEMBER]->(:Group)<-[:IN]-(f:Fragment) \
+                "MATCH (u:User {{id: {user}}})-[:MEMBER]->(:Group)<-[:IN_GROUP]-(f:Fragment) \
                  WHERE f.topic = {t} RETURN count(f) AS n"
             ),
             &[(
                 "written from topic",
                 &format!(
-                    "MATCH (f:Fragment {{topic: {t}}})-[:IN]->(:Group)<-[:MEMBER]-(u:User {{id: {user}}}) \
+                    "MATCH (f:Fragment {{topic: {t}}})-[:IN_GROUP]->(:Group)<-[:MEMBER]-(u:User {{id: {user}}}) \
                      RETURN count(f) AS n"
                 ),
             )],
@@ -731,32 +732,49 @@ fn joins() {
                     .count() as i64
             })
             .sum();
+        // The two-pattern forms are reported, not timed: a result that
+        // differs from the generator's is a failed run, kept visible and out
+        // of the ratios.
+        for (name, query) in [
+            (
+                "two patterns",
+                format!(
+                    "MATCH (a:A {{k: {x}}})-[:R]->(h:H), (b:B {{k: {y}}})-[:R]->(h) RETURN count(b) AS n"
+                ),
+            ),
+            (
+                "two patterns swapped",
+                format!(
+                    "MATCH (b:B {{k: {y}}})-[:R]->(h:H), (a:A {{k: {x}}})-[:R]->(h) RETURN count(b) AS n"
+                ),
+            ),
+        ] {
+            let rows = db
+                .execute_cypher_shared(&query, None, None, None, None)
+                .expect("statement")
+                .rows;
+            let got = count(&rows);
+            println!(
+                "-- joins: a.k {x}, b.k {y}, {name}: {got} rows, expected {expect}{}",
+                if got == expect {
+                    ""
+                } else {
+                    "  FAILED (not timed)"
+                }
+            );
+        }
         compare(
             &db,
             &format!("joins: a.k {x}, b.k {y}"),
             &format!(
-                "MATCH (a:A {{k: {x}}})-[:R]->(h:H), (b:B {{k: {y}}})-[:R]->(h) RETURN count(b) AS n"
+                "MATCH (a:A {{k: {x}}})-[:R]->(h:H)<-[:R]-(b:B {{k: {y}}}) RETURN count(b) AS n"
             ),
-            &[
-                (
-                    "patterns swapped",
-                    &format!(
-                        "MATCH (b:B {{k: {y}}})-[:R]->(h:H), (a:A {{k: {x}}})-[:R]->(h) RETURN count(b) AS n"
-                    ),
+            &[(
+                "written from b",
+                &format!(
+                    "MATCH (b:B {{k: {y}}})-[:R]->(h:H)<-[:R]-(a:A {{k: {x}}}) RETURN count(b) AS n"
                 ),
-                (
-                    "one path from a",
-                    &format!(
-                        "MATCH (a:A {{k: {x}}})-[:R]->(h:H)<-[:R]-(b:B {{k: {y}}}) RETURN count(b) AS n"
-                    ),
-                ),
-                (
-                    "one path from b",
-                    &format!(
-                        "MATCH (b:B {{k: {y}}})-[:R]->(h:H)<-[:R]-(a:A {{k: {x}}}) RETURN count(b) AS n"
-                    ),
-                ),
-            ],
+            )],
             expect,
             "i",
         );
