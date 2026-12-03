@@ -833,6 +833,9 @@ fn state(db: &Database, ids: &HashMap<i64, u64>, label: &str) {
         snap,
         shard: shard_of(engine, snap),
     };
+    // `PLANNER_PATHS_POLICIES=1`: check the forced paths but time only the
+    // policies, each as one choose-and-execute call.
+    let policies_only = std::env::var_os("PLANNER_PATHS_POLICIES").is_some();
     let interner = db.interner().expect("interner");
     let label_rows = *db.label_counts().expect("counts").get("L").expect("L") as f64;
     let pairs: Vec<Pair> = (0..CASES.len())
@@ -899,6 +902,9 @@ fn state(db: &Database, ids: &HashMap<i64, u64>, label: &str) {
                         path.name()
                     );
                 }
+                if policies_only {
+                    continue;
+                }
                 let took = time(|| run(&reader, pair, path, limit));
                 measured.push((path, took));
                 println!(
@@ -910,9 +916,41 @@ fn state(db: &Database, ids: &HashMap<i64, u64>, label: &str) {
                     work.docs
                 );
             }
+            let lim = limit as f64;
+            if policies_only {
+                // Each policy timed whole, choice and execution under one
+                // timer, in nanoseconds; the forced paths were only checked.
+                let whole_cheap = time(|| {
+                    let c = cheap(engine, snap, pair, label_rows, costs, lim);
+                    run(&reader, pair, c.path, limit).0.len()
+                });
+                let whole_probe = time(|| {
+                    let c = probe(engine, &reader, pair, label_rows, costs, lim, false);
+                    run(&reader, pair, c.path, limit).0.len()
+                });
+                let whole_reuse = time(|| {
+                    let c = probe(engine, &reader, pair, label_rows, costs, lim, true);
+                    run_reusing(&reader, pair, &c, limit).0.len()
+                });
+                println!(
+                    "   whole {page_name:<10} cheap {} ns -> {} | probe {} ns -> {} | reuse {} ns -> {}",
+                    whole_cheap.as_nanos(),
+                    cheap(engine, snap, pair, label_rows, costs, lim)
+                        .path
+                        .name(),
+                    whole_probe.as_nanos(),
+                    probe(engine, &reader, pair, label_rows, costs, lim, false)
+                        .path
+                        .name(),
+                    whole_reuse.as_nanos(),
+                    probe(engine, &reader, pair, label_rows, costs, lim, true)
+                        .path
+                        .name(),
+                );
+                continue;
+            }
             let best = measured.iter().map(|m| m.1).min().expect("paths");
             let exec_of = |p: PathKind| measured.iter().find(|m| m.0 == p).expect("measured").1;
-            let lim = limit as f64;
             let cheap_choice = cheap(engine, snap, pair, label_rows, costs, lim);
             let cheap_select = time(|| cheap(engine, snap, pair, label_rows, costs, lim).path);
             let probe_choice = probe(engine, &reader, pair, label_rows, costs, lim, false);
