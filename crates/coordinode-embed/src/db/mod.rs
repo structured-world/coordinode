@@ -51,6 +51,18 @@ impl CypherResult {
     }
 }
 
+/// The snapshot a statement read, kept readable while this is held: a read
+/// at the statement's [`WriteStats::read_ts`] (such as
+/// [`Database::node_version_at`]) is not refused for retention until it is
+/// dropped. Returned by [`Database::execute_cypher_shared_held`]; holding it
+/// holds back history collection, so a caller drops it as soon as it has
+/// read what it needs.
+#[must_use = "dropping it at once releases the statement's snapshot"]
+#[derive(Default)]
+pub struct ReadHold {
+    pin: Option<coordinode_storage::engine::coordinator::SnapshotPin>,
+}
+
 /// One page of a keyset-resumable server-side cursor.
 ///
 /// A cursor pins `read_ts` once and feeds it back into every subsequent
@@ -2795,6 +2807,38 @@ impl Database {
         source: Option<&SourceContext>,
         options: &StatementOptions,
     ) -> Result<CypherResult, DatabaseError> {
+        self.shared_statement(query, params, source, options, None)
+    }
+
+    /// [`Self::execute_cypher_shared_with`], also returning the snapshot the
+    /// statement read, kept readable while the [`ReadHold`] is held: for a
+    /// caller that reads more at the statement's timestamp afterwards, such
+    /// as the versions of the records it returned
+    /// ([`Self::node_version_at`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::execute_cypher_shared_with`].
+    pub fn execute_cypher_shared_held(
+        &self,
+        query: &str,
+        params: Option<std::collections::HashMap<String, coordinode_core::graph::types::Value>>,
+        source: Option<&SourceContext>,
+        options: &StatementOptions,
+    ) -> Result<(CypherResult, ReadHold), DatabaseError> {
+        let mut hold = ReadHold::default();
+        let result = self.shared_statement(query, params, source, options, Some(&mut hold))?;
+        Ok((result, hold))
+    }
+
+    fn shared_statement(
+        &self,
+        query: &str,
+        params: Option<std::collections::HashMap<String, coordinode_core::graph::types::Value>>,
+        source: Option<&SourceContext>,
+        options: &StatementOptions,
+        read_hold: Option<&mut ReadHold>,
+    ) -> Result<CypherResult, DatabaseError> {
         if Self::parse_session_set(query).is_some() {
             return Err(DatabaseError::Semantic(
                 "session SET commands require exclusive Database access; \
@@ -2830,13 +2874,14 @@ impl Database {
             self.admit_operation(session.actor.as_ref(), descriptor, &intent)?;
             session.operation = Some((descriptor.op, intent));
         }
-        self.execute_cypher_impl(
+        self.execute_cypher_held(
             query,
             Advice::Record(source),
             params,
             &session,
             TxnMode::AutoCommit,
             &mut None,
+            read_hold,
         )
         .map(|(rows, write_stats, _)| CypherResult { rows, write_stats })
     }
@@ -3117,6 +3162,29 @@ impl Database {
         ),
         DatabaseError,
     > {
+        self.execute_cypher_held(query, advice, params, session, txn_mode, scan_paging, None)
+    }
+
+    /// [`Self::execute_cypher_impl`], handing the pin on the snapshot the
+    /// statement read to `read_hold` when one is given.
+    #[allow(clippy::too_many_arguments)]
+    fn execute_cypher_held(
+        &self,
+        query: &str,
+        advice: Advice<'_>,
+        params: Option<std::collections::HashMap<String, coordinode_core::graph::types::Value>>,
+        session: &QuerySession,
+        txn_mode: TxnMode,
+        scan_paging: &mut Option<ScanPaging>,
+        read_hold: Option<&mut ReadHold>,
+    ) -> Result<
+        (
+            Vec<Row>,
+            WriteStats,
+            Option<coordinode_storage::engine::transaction::TransactionState>,
+        ),
+        DatabaseError,
+    > {
         // SET-style session commands are handled by the public entry
         // points before reaching here (so this impl can stay on
         // &self). Regular Cypher only past this point.
@@ -3144,12 +3212,18 @@ impl Database {
             session,
             txn_mode,
             scan_paging,
+            read_hold,
         )
     }
 
     /// Run a lowered plan as one statement: index selection, parameter
     /// binding, snapshot, execution, commit and the advisor record. Every
     /// statement goes through here, whatever produced its plan.
+    ///
+    /// `read_hold`, when given, receives the pin on the snapshot the
+    /// statement read, so its history stays readable after the statement
+    /// returns, for as long as the caller keeps it.
+    #[allow(clippy::too_many_arguments)]
     fn run_plan(
         &self,
         statement: Statement<'_>,
@@ -3158,6 +3232,7 @@ impl Database {
         session: &QuerySession,
         txn_mode: TxnMode,
         scan_paging: &mut Option<ScanPaging>,
+        mut read_hold: Option<&mut ReadHold>,
     ) -> Result<
         (
             Vec<Row>,
@@ -3358,7 +3433,15 @@ impl Database {
                     });
                 }
             }
-            let _retention_pin = retention_pin.take();
+            // Held to the end of the statement, or by the caller that asked
+            // for it, which keeps it at least that long.
+            let _retention_pin = match read_hold.as_deref_mut() {
+                Some(hold) => {
+                    hold.pin = retention_pin.take();
+                    None
+                }
+                None => retention_pin.take(),
+            };
             // Build the transaction up front: a fresh one for auto-commit, or
             // the resumed parked state for an interactive statement. `interactive`
             // drives the no-commit execution + state extraction below.

@@ -51,14 +51,30 @@ pub(crate) fn versions_at(
     Ok(versions)
 }
 
-/// A snapshot pin taken before a read and held until [`versions_at`] has
-/// resolved its versions. The read releases its own snapshot when it returns;
-/// without this hold the GC watermark may pass the read's timestamp before
-/// the version lookup runs (at once under a zero retention window), and the
-/// call would fail on history it had just read. The read's timestamp is at
-/// or above the pinned one, so the watermark stays below it while held.
-pub(crate) fn hold_reads(db: &Database) -> coordinode_storage::engine::coordinator::SnapshotPin {
-    db.engine().pin_snapshot().1
+/// Run a read whose versions [`versions_at`] resolves afterwards, keeping the
+/// snapshot the read chose readable until the returned hold is dropped.
+/// Without it the GC watermark may pass the read's timestamp before the
+/// version lookup runs (at once under a zero retention window), and the call
+/// would fail on history it had just read. A pin taken around the read would
+/// not do: a durable read chooses a snapshot below the present, under any
+/// pin taken at the present.
+pub(crate) fn read_held(
+    db: &Database,
+    query: &str,
+    params: std::collections::HashMap<String, Value>,
+) -> Result<
+    (
+        coordinode_embed::db::CypherResult,
+        coordinode_embed::db::ReadHold,
+    ),
+    coordinode_embed::DatabaseError,
+> {
+    db.execute_cypher_shared_held(
+        query,
+        Some(params),
+        None,
+        &coordinode_embed::db::StatementOptions::default(),
+    )
 }
 
 /// The node a row of `RETURN *` over a node variable `n` holds.
@@ -317,15 +333,7 @@ impl graph::graph_service_server::GraphService for GraphServiceImpl {
         // read saw, read at its timestamp under the same lock.
         let (rows, versions) = super::blocking(|| {
             let db = database.read();
-            let _hold = hold_reads(&db);
-            let result = db
-                .execute_cypher_shared(
-                    "MATCH (n) WHERE n = $id RETURN *",
-                    Some(params),
-                    None,
-                    None,
-                    None,
-                )
+            let (result, _hold) = read_held(&db, "MATCH (n) WHERE n = $id RETURN *", params)
                 .map_err(|e| db_err_to_status("get_node", e))?;
             let versions = versions_at(
                 &db,
@@ -508,10 +516,8 @@ impl graph::graph_service_server::GraphService for GraphServiceImpl {
         // reports the version the traversal saw, read at its timestamp.
         let nodes = super::blocking(|| {
             let db = database.read();
-            let _hold = hold_reads(&db);
-            let result = db
-                .execute_cypher_shared(&cypher, Some(params), None, None, None)
-                .map_err(|e| db_err_to_status("traverse", e))?;
+            let (result, _hold) =
+                read_held(&db, &cypher, params).map_err(|e| db_err_to_status("traverse", e))?;
             let versions = versions_at(
                 &db,
                 result.write_stats.read_ts,

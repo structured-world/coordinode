@@ -214,12 +214,10 @@ impl query::vector_service_server::VectorService for VectorServiceImpl {
         // keys on the raw (unescaped) label/property.
         let (rows, versions, index_health) = super::blocking(|| {
             let db = database.read();
-            let _hold = super::graph::hold_reads(&db);
             // A statement's failure: a query vector the metric cannot
             // evaluate is the caller's, answered INVALID_ARGUMENT.
-            let result = db
-                .execute_cypher_shared(&cypher, Some(params), None, None, None)
-                .map_err(db_error_to_status)?;
+            let (result, _hold) =
+                super::graph::read_held(&db, &cypher, params).map_err(db_error_to_status)?;
             // Each node's version as the search saw it.
             let versions = super::graph::versions_at(
                 &db,
@@ -296,10 +294,8 @@ impl query::vector_service_server::VectorService for VectorServiceImpl {
         // the one the search saw.
         let (rows, versions) = super::blocking(|| {
             let db = database.read();
-            let _hold = super::graph::hold_reads(&db);
-            let result = db
-                .execute_cypher_shared(&cypher, Some(params), None, None, None)
-                .map_err(db_error_to_status)?;
+            let (result, _hold) =
+                super::graph::read_held(&db, &cypher, params).map_err(db_error_to_status)?;
             let versions = super::graph::versions_at(
                 &db,
                 result.write_stats.read_ts,

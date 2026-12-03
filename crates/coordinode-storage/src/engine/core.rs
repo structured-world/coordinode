@@ -389,6 +389,10 @@ pub struct Deployment {
     /// set of trees back, before it copies anything.
     #[cfg(any(test, feature = "test-faults"))]
     pub(crate) on_trees_pinned: parking_lot::Mutex<Option<Box<dyn FnMut() + Send>>>,
+    /// Test hook: run once [`Self::pin_new_snapshot`] has pinned its choice
+    /// and released the watermark hold, before it returns.
+    #[cfg(any(test, feature = "test-faults"))]
+    on_snapshot_pinned: parking_lot::Mutex<Option<Box<dyn FnMut() + Send>>>,
     /// Test hook: run with an entry's index once it is journalled, before
     /// it is applied. Called outside its lock, so a hook holding one entry
     /// back leaves other commits free to journal and apply.
@@ -2266,6 +2270,8 @@ impl Deployment {
             on_table_created: parking_lot::Mutex::new(None),
             #[cfg(any(test, feature = "test-faults"))]
             on_trees_pinned: parking_lot::Mutex::new(None),
+            #[cfg(any(test, feature = "test-faults"))]
+            on_snapshot_pinned: parking_lot::Mutex::new(None),
             #[cfg(test)]
             on_journalled: parking_lot::Mutex::new(None),
             #[cfg(test)]
@@ -7455,6 +7461,13 @@ impl Deployment {
             "a snapshot chosen under a watermark hold was refused its pin"
         );
         drop(hold);
+        #[cfg(any(test, feature = "test-faults"))]
+        {
+            let hook = self.on_snapshot_pinned.lock().take();
+            if let Some(mut hook) = hook {
+                hook();
+            }
+        }
         (snapshot, pin)
     }
 
@@ -9949,6 +9962,14 @@ impl Deployment {
         let tree = self.tree_of(tree)?;
         coverage::write_fold(&tree, Domain::Raft, 0, next, &[], self.next_seqno());
         self.flush_memtables(&tree)
+    }
+
+    /// Run `hook` once, in the next [`Self::pin_new_snapshot`], after its
+    /// choice is pinned: what happens between a read choosing its snapshot
+    /// and reading there. `None` removes it. For tests of a read's retention.
+    #[cfg(any(test, feature = "test-faults"))]
+    pub fn set_snapshot_pinned_hook(&self, hook: Option<Box<dyn FnMut() + Send>>) {
+        *self.on_snapshot_pinned.lock() = hook;
     }
 
     /// Run `hook` in the next fixed cuts of this store's own journal once the

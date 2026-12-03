@@ -352,6 +352,91 @@ async fn get_node_reports_the_commit_version_through_compaction() {
     );
 }
 
+/// A durable read on a journaled store reads below an unsynced commit, so
+/// its snapshot is under the present; when the journal syncs while the read
+/// runs, nothing but the read's own pin keeps the watermark from passing
+/// that snapshot once the read returns, under a zero retention window. The
+/// version is read there all the same: get_node answers with the version of
+/// the state it returned, never a retention refusal for history it had just
+/// read.
+#[tokio::test(flavor = "multi_thread")]
+async fn get_node_reads_its_version_where_a_durable_read_chose_its_snapshot() {
+    use coordinode_core::txn::read_concern::ReadConcernLevel;
+    use coordinode_core::txn::write_concern::WriteConcern;
+    use coordinode_storage::engine::config::{
+        Durability, EndpointConfig, Media, StorageConfig, Tier,
+    };
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut config = StorageConfig::with_endpoints(vec![EndpointConfig::new(
+        "default",
+        dir.path().join("data"),
+        Media::Hdd,
+        Durability::Durable,
+        Tier::Warm,
+    )]);
+    // The journal syncs only when something asks it to.
+    config.volatile_flush_interval_ms = 600_000;
+    let database = Arc::new(RwLock::new(
+        Database::open_with_config(config).expect("open database"),
+    ));
+    {
+        let mut db = database.write();
+        db.set_retention_window(std::time::Duration::ZERO);
+        db.set_read_concern(ReadConcernLevel::Majority);
+    }
+    let svc = GraphServiceImpl::new(Arc::clone(&database));
+
+    let created = svc
+        .create_node(Request::new(graph::CreateNodeRequest {
+            labels: vec!["Probe".to_string()],
+            properties: std::collections::HashMap::new(),
+            operation: None,
+        }))
+        .await
+        .expect("create")
+        .into_inner();
+
+    // An unsynced commit after it: a durable read now chooses a snapshot
+    // below the present.
+    let unsynced = {
+        let mut db = database.write();
+        db.set_write_concern(WriteConcern::memory());
+        db.execute_cypher_full("CREATE (:Traffic)", None, None, None, None)
+            .expect("unsynced write")
+            .commit_ts()
+            .expect("committed")
+    };
+    let engine = database.read().engine_shared();
+    assert!(
+        engine.pending_commits().durable_ceiling() <= unsynced,
+        "the traffic commit is still unsynced"
+    );
+
+    // The journal syncs once the read has pinned its snapshot.
+    let synced = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let hook_synced = Arc::clone(&synced);
+    let hook_engine = Arc::clone(&engine);
+    engine.set_snapshot_pinned_hook(Some(Box::new(move || {
+        hook_engine.sync_applied().expect("sync the journal");
+        hook_synced.store(true, std::sync::atomic::Ordering::SeqCst);
+    })));
+
+    let fetched = svc
+        .get_node(Request::new(graph::GetNodeRequest {
+            node_id: created.node_id,
+        }))
+        .await
+        .expect("the version of the state the read returned")
+        .into_inner();
+    assert!(
+        synced.load(std::sync::atomic::Ordering::SeqCst),
+        "the journal synced inside the read"
+    );
+    assert_eq!(fetched.node_id, created.node_id);
+    assert_eq!(fetched.version, created.version, "the creating commit");
+}
+
 /// get_node returns labels and properties for the created node.
 ///
 /// Regression: `RETURN n, n.__label__` strips `n.*` in Project; `RETURN *` is required.

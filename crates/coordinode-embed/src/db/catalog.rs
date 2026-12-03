@@ -373,6 +373,7 @@ impl Database {
             &session,
             TxnMode::AutoCommit,
             &mut None,
+            None,
         )
         .map(|(rows, _, _)| rows)
     }
