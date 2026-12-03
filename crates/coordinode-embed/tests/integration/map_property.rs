@@ -112,6 +112,77 @@ fn a_map_written_in_another_field_order_reads_back_and_equals_the_parameter() {
     assert_eq!(differing, 1, "<> of a map differing in one field");
 }
 
+/// `{a: 1, list: [{x: 1, y: 2}, {z: 3}]}` as a parameter map.
+fn nested(x: i64, inner: &[(&str, i64)], swapped: bool) -> Value {
+    let first = Value::Map(
+        inner
+            .iter()
+            .map(|(key, value)| (key.to_string(), Value::Int(*value)))
+            .chain(std::iter::once(("x".to_string(), Value::Int(x))))
+            .collect(),
+    );
+    let second = Value::Map(BTreeMap::from([("z".to_string(), Value::Int(3))]));
+    let list = if swapped {
+        vec![second, first]
+    } else {
+        vec![first, second]
+    };
+    Value::Map(BTreeMap::from([
+        ("a".to_string(), Value::Int(1)),
+        ("list".to_string(), Value::Array(list)),
+    ]))
+}
+
+/// How many `Holder` nodes `meta <> $m` selects.
+fn differing(db: &mut Database, value: Value) -> usize {
+    db.execute_cypher_with_params(
+        "MATCH (n:Holder) WHERE n.meta <> $m RETURN n",
+        params(value),
+    )
+    .expect("match")
+    .len()
+}
+
+/// Two maps are equal when they hold the same keys with values equal in turn,
+/// whatever order the keys come in, at the top and inside a map that is an
+/// element of a list; a list keeps its length and order. After a reopen, the
+/// map written with its keys permuted at both levels equals the parameter
+/// under `=` and not under `<>`, and changing one nested value, adding or
+/// removing a nested key, or swapping the two different list elements makes
+/// it unequal under both.
+#[test]
+fn map_equality_ignores_key_order_inside_listed_maps_and_keeps_list_order() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    {
+        let mut db = Database::open(dir.path()).expect("open");
+        db.execute_cypher("CREATE NODE TYPE Holder WITH (meta: MAP)")
+            .expect("declare");
+        db.execute_cypher("CREATE (:Holder {meta: {list: [{y: 2, x: 1}, {z: 3}], a: 1}})")
+            .expect("a MAP property takes a nested map literal");
+    }
+    let mut db = Database::open(dir.path()).expect("reopen");
+    let same = nested(1, &[("y", 2)], false);
+    assert_eq!(holding(&mut db, "Holder", "meta", same.clone()), 1, "=");
+    assert_eq!(differing(&mut db, same), 0, "<>");
+
+    for (why, value) in [
+        ("a nested value changed", nested(1, &[("y", 3)], false)),
+        (
+            "a nested key added",
+            nested(1, &[("y", 2), ("w", 0)], false),
+        ),
+        ("a nested key removed", nested(1, &[], false)),
+        ("the list elements swapped", nested(1, &[("y", 2)], true)),
+    ] {
+        assert_eq!(
+            holding(&mut db, "Holder", "meta", value.clone()),
+            0,
+            "= with {why}"
+        );
+        assert_eq!(differing(&mut db, value), 1, "<> with {why}");
+    }
+}
+
 /// A DOCUMENT property takes the same map and equals it as a parameter.
 #[test]
 fn a_document_property_equals_the_map_it_was_written_from() {
