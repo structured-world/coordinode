@@ -35,9 +35,12 @@ pub(crate) fn versions_at(
         let read_ts = read_ts.ok_or_else(|| {
             Status::internal("a read returned a node but named no timestamp it read at")
         })?;
+        // The read's own error mapping: a record with no known version is
+        // FAILED_PRECONDITION / REVISION_UNAVAILABLE, as the read promises,
+        // not an internal failure.
         let version = db
             .node_version_at(NodeId::from_raw(node_id), read_ts)
-            .map_err(|e| db_err_to_status("node version", e))?
+            .map_err(crate::services::cypher::db_error_to_status)?
             .ok_or_else(|| {
                 Status::internal(format!(
                     "node {node_id} returned by a read is absent at the read's timestamp"
@@ -46,6 +49,16 @@ pub(crate) fn versions_at(
         versions.insert(node_id, version);
     }
     Ok(versions)
+}
+
+/// A snapshot pin taken before a read and held until [`versions_at`] has
+/// resolved its versions. The read releases its own snapshot when it returns;
+/// without this hold the GC watermark may pass the read's timestamp before
+/// the version lookup runs (at once under a zero retention window), and the
+/// call would fail on history it had just read. The read's timestamp is at
+/// or above the pinned one, so the watermark stays below it while held.
+pub(crate) fn hold_reads(db: &Database) -> coordinode_storage::engine::coordinator::SnapshotPin {
+    db.engine().pin_snapshot().1
 }
 
 /// The node a row of `RETURN *` over a node variable `n` holds.
@@ -304,6 +317,7 @@ impl graph::graph_service_server::GraphService for GraphServiceImpl {
         // read saw, read at its timestamp under the same lock.
         let (rows, versions) = super::blocking(|| {
             let db = database.read();
+            let _hold = hold_reads(&db);
             let result = db
                 .execute_cypher_shared(
                     "MATCH (n) WHERE n = $id RETURN *",
@@ -494,6 +508,7 @@ impl graph::graph_service_server::GraphService for GraphServiceImpl {
         // reports the version the traversal saw, read at its timestamp.
         let nodes = super::blocking(|| {
             let db = database.read();
+            let _hold = hold_reads(&db);
             let result = db
                 .execute_cypher_shared(&cypher, Some(params), None, None, None)
                 .map_err(|e| db_err_to_status("traverse", e))?;

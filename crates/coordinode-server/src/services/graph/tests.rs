@@ -252,6 +252,106 @@ async fn get_node_returns_created_node() {
     assert_eq!(fetched.node_id, created.node_id);
 }
 
+/// A node's version over gRPC is the commit that wrote it: create reports
+/// the creating commit, a read after a later write and a compaction past the
+/// retention horizon reports that write's commit (never zero, never the
+/// physical position the compaction settled), and a node whose commit is not
+/// known fails the read with FAILED_PRECONDITION / REVISION_UNAVAILABLE
+/// rather than report a version.
+#[tokio::test(flavor = "multi_thread")]
+async fn get_node_reports_the_commit_version_through_compaction() {
+    use coordinode_core::graph::node::encode_node_key;
+    use coordinode_storage::engine::partition::Partition;
+    use tonic_types::StatusExt;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let database = Arc::new(RwLock::new(
+        Database::open(dir.path()).expect("open database"),
+    ));
+    database
+        .write()
+        .set_retention_window(std::time::Duration::ZERO);
+    let svc = GraphServiceImpl::new(Arc::clone(&database));
+
+    let created = svc
+        .create_node(Request::new(graph::CreateNodeRequest {
+            labels: vec!["Probe".to_string()],
+            properties: std::collections::HashMap::new(),
+            operation: None,
+        }))
+        .await
+        .expect("create")
+        .into_inner();
+    let node = NodeId::from_raw(created.node_id);
+    assert!(created.version > 0, "a version is never zero");
+    assert_eq!(
+        database.write().node_version(node).expect("version"),
+        Some(created.version),
+        "create reports the creating commit"
+    );
+
+    let rewritten = {
+        let mut db = database.write();
+        let written = db
+            .execute_cypher_full("MATCH (n:Probe) SET n.v = 2", None, None, None, None)
+            .expect("rewrite")
+            .commit_ts()
+            .expect("committed");
+        db.engine()
+            .persist_partition(Partition::Node)
+            .expect("flush");
+        db.execute_cypher("CREATE (:Traffic)").expect("traffic");
+        db.engine()
+            .persist_partition(Partition::Node)
+            .expect("flush");
+        db.engine()
+            .force_compaction(Partition::Node)
+            .expect("compact");
+        written
+    };
+    assert_ne!(rewritten, created.version);
+    let fetched = svc
+        .get_node(Request::new(graph::GetNodeRequest {
+            node_id: created.node_id,
+        }))
+        .await
+        .expect("get_node")
+        .into_inner();
+    assert_eq!(
+        fetched.version, rewritten,
+        "the rewrite's commit, after compaction"
+    );
+
+    assert!(
+        database
+            .write()
+            .engine()
+            // A store of its own is shard 1.
+            .forget_revision(Partition::Node, &encode_node_key(1, node))
+            .expect("forget"),
+        "the node's record"
+    );
+    let refused = svc
+        .get_node(Request::new(graph::GetNodeRequest {
+            node_id: created.node_id,
+        }))
+        .await
+        .expect_err("a node whose commit is not known has no version to report");
+    assert_eq!(
+        refused.code(),
+        tonic::Code::FailedPrecondition,
+        "{refused:?}"
+    );
+    assert_eq!(
+        refused
+            .get_details_error_info()
+            .map(|info| info.reason)
+            .as_deref(),
+        Some("REVISION_UNAVAILABLE"),
+        "{refused:?}"
+    );
+}
+
 /// get_node returns labels and properties for the created node.
 ///
 /// Regression: `RETURN n, n.__label__` strips `n.*` in Project; `RETURN *` is required.

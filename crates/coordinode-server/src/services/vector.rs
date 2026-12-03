@@ -214,6 +214,7 @@ impl query::vector_service_server::VectorService for VectorServiceImpl {
         // keys on the raw (unescaped) label/property.
         let (rows, versions, index_health) = super::blocking(|| {
             let db = database.read();
+            let _hold = super::graph::hold_reads(&db);
             // A statement's failure: a query vector the metric cannot
             // evaluate is the caller's, answered INVALID_ARGUMENT.
             let result = db
@@ -295,6 +296,7 @@ impl query::vector_service_server::VectorService for VectorServiceImpl {
         // the one the search saw.
         let (rows, versions) = super::blocking(|| {
             let db = database.read();
+            let _hold = super::graph::hold_reads(&db);
             let result = db
                 .execute_cypher_shared(&cypher, Some(params), None, None, None)
                 .map_err(db_error_to_status)?;
