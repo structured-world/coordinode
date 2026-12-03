@@ -2100,16 +2100,20 @@ async fn no_read_is_answered_from_a_hole_below_an_applied_commit() {
         tonic::Code::Unavailable,
         "{by_position:?}"
     );
-    let linearizable = || {
+    // Selecting linearizable alone allows no wait: a read whose read point
+    // the log has not applied yet is refused as not ready unless it allows
+    // a bounded wait.
+    let linearizable = |wait_ms: u32| {
         let mut request = cypher_request(aligned);
         request.get_mut().read_concern = Some(crate::proto::replication::ReadConcern {
             level: 3, // LINEARIZABLE
+            wait_ms,
             ..Default::default()
         });
         request
     };
     let refused = svc
-        .execute_cypher(linearizable())
+        .execute_cypher(linearizable(0))
         .await
         .expect_err("a linearizable read holds the acknowledged H, so not below L");
     assert_eq!(refused.code(), tonic::Code::Unavailable, "{refused:?}");
@@ -2141,8 +2145,10 @@ async fn no_read_is_answered_from_a_hole_below_an_applied_commit() {
         .expect("at_timestamp H once every commit at or below it is applied")
         .into_inner();
     assert_eq!(at_high.rows.len(), 1, "at_timestamp H holds H");
+    // L's commit may still be applying when the barrier names its index: the
+    // read allows a wait for that, as the causal read above does.
     let after = svc
-        .execute_cypher(linearizable())
+        .execute_cypher(linearizable(10_000))
         .await
         .expect("a linearizable read once every commit below H is applied")
         .into_inner();
