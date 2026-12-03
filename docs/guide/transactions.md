@@ -170,7 +170,7 @@ Posting-list operations (adding/removing edges on a node) use **merge operators*
 
 A record's **version** is the timestamp of the commit that last wrote it. It comes back three ways, all the same number:
 
-- with the node you read (`Node.version` over gRPC, `Database::node_version` embedded), so a read gives you the value and the version together. Over gRPC every node a read returns (`GetNode`, `Traverse`, vector and hybrid search) carries the version of the very state returned, read at the read's own timestamp; embedded, `Database::node_version_at` gives a node's version at a statement's `read_ts`;
+- with the node you read (`Node.version` over gRPC, `Database::node_version` embedded), so a read gives you the value and the version together. Over gRPC every node a read returns (`GetNode`, `Traverse`, vector and hybrid search) carries the version of the very state returned, read on the snapshot the read chose; embedded, `Database::execute_cypher_shared_held` returns a statement's result with a `ReadHold` that keeps its snapshot readable, and `Database::node_version_held` gives a node's version on that snapshot;
 - from the write that produced it (`QueryStats.commit_ts` on a statement that commits on its own, `CypherResult::commit_ts()` embedded), so after writing you already hold the version to condition your next write on, with no read in between;
 - from the commit of an interactive transaction (`Committed.commit_ts` on the session), which is the timestamp every statement in it landed at. A statement *inside* such a transaction reports no timestamp of its own, because it has not committed yet; a read reports none either, having committed nothing.
 

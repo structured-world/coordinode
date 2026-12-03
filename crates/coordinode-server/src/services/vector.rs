@@ -216,12 +216,12 @@ impl query::vector_service_server::VectorService for VectorServiceImpl {
             let db = database.read();
             // A statement's failure: a query vector the metric cannot
             // evaluate is the caller's, answered INVALID_ARGUMENT.
-            let (result, _hold) =
+            let (result, hold) =
                 super::graph::read_held(&db, &cypher, params).map_err(db_error_to_status)?;
             // Each node's version as the search saw it.
-            let versions = super::graph::versions_at(
+            let versions = super::graph::versions_held(
                 &db,
-                result.write_stats.read_ts,
+                &hold,
                 result.rows.iter().filter_map(super::graph::node_of),
             )?;
             let health = db
@@ -294,11 +294,11 @@ impl query::vector_service_server::VectorService for VectorServiceImpl {
         // the one the search saw.
         let (rows, versions) = super::blocking(|| {
             let db = database.read();
-            let (result, _hold) =
+            let (result, hold) =
                 super::graph::read_held(&db, &cypher, params).map_err(db_error_to_status)?;
-            let versions = super::graph::versions_at(
+            let versions = super::graph::versions_held(
                 &db,
-                result.write_stats.read_ts,
+                &hold,
                 result.rows.iter().filter_map(super::graph::node_of),
             )?;
             Ok::<_, Status>((result.rows, versions))

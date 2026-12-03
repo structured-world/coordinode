@@ -437,6 +437,88 @@ async fn get_node_reads_its_version_where_a_durable_read_chose_its_snapshot() {
     assert_eq!(fetched.version, created.version, "the creating commit");
 }
 
+/// A Raft fence that never pauses anything: marks the store as one whose
+/// commits arrive through a consensus log, as a replicated member's is.
+struct LogApplied;
+
+impl coordinode_storage::engine::core::RaftApplyFence for LogApplied {
+    fn with_applies_paused(
+        &self,
+        _work: &mut dyn FnMut(
+            &mut coordinode_storage::engine::core::RaftApplyState,
+            &[u8],
+        ) -> coordinode_storage::error::StorageResult<()>,
+    ) -> coordinode_storage::error::StorageResult<()> {
+        Ok(())
+    }
+}
+
+/// On a replicated member a read's receipt stops at what the closed bound
+/// and the applied commits cover, which can be well below the snapshot the
+/// read chose; the history under the receipt may be collected while the
+/// read's own snapshot is held. get_node reads the version on that
+/// snapshot: the commit of the state it returned, not a refusal at the
+/// receipt, and not a later write landing after the snapshot.
+#[tokio::test(flavor = "multi_thread")]
+async fn get_node_reads_its_version_on_its_snapshot_not_at_its_receipt() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let database = Arc::new(RwLock::new(
+        Database::open(dir.path()).expect("open database"),
+    ));
+    database
+        .write()
+        .set_retention_window(std::time::Duration::ZERO);
+    let svc = GraphServiceImpl::new(Arc::clone(&database));
+
+    let created = svc
+        .create_node(Request::new(graph::CreateNodeRequest {
+            labels: vec!["Probe".to_string()],
+            properties: std::collections::HashMap::new(),
+            operation: None,
+        }))
+        .await
+        .expect("create")
+        .into_inner();
+
+    // Once the read has pinned its snapshot: a write to the node lands after
+    // it, and the store becomes one whose commits arrive through a log with
+    // no closed bound yet, so the read's receipt names a point far below
+    // its snapshot, already under the watermark.
+    let later = Arc::new(std::sync::Mutex::new(None));
+    let hook_later = Arc::clone(&later);
+    let hook_database = Arc::clone(&database);
+    let engine = database.read().engine_shared();
+    let hook_engine = Arc::clone(&engine);
+    engine.set_snapshot_pinned_hook(Some(Box::new(move || {
+        // The read's own shared lock is held; no writer waits behind it.
+        let written = hook_database
+            .read()
+            .execute_cypher_shared("MATCH (n:Probe) SET n.v = 2", None, None, None, None)
+            .expect("a write after the read's snapshot")
+            .commit_ts();
+        *hook_later.lock().expect("later") = written;
+        hook_engine.register_raft_fence(Arc::new(LogApplied));
+    })));
+
+    let fetched = svc
+        .get_node(Request::new(graph::GetNodeRequest {
+            node_id: created.node_id,
+        }))
+        .await
+        .expect("the version of the state the read returned")
+        .into_inner();
+    let later = later
+        .lock()
+        .expect("later")
+        .expect("the later write committed");
+    assert!(
+        !fetched.properties.contains_key("v"),
+        "the read's snapshot is before the later write"
+    );
+    assert_ne!(fetched.version, later, "not the version of the later write");
+    assert_eq!(fetched.version, created.version, "the creating commit");
+}
+
 /// get_node returns labels and properties for the created node.
 ///
 /// Regression: `RETURN n, n.__label__` strips `n.*` in Project; `RETURN *` is required.

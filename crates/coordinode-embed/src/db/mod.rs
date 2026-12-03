@@ -52,15 +52,22 @@ impl CypherResult {
 }
 
 /// The snapshot a statement read, kept readable while this is held: a read
-/// at the statement's [`WriteStats::read_ts`] (such as
-/// [`Database::node_version_at`]) is not refused for retention until it is
-/// dropped. Returned by [`Database::execute_cypher_shared_held`]; holding it
+/// there ([`Database::node_version_held`]) is not refused for retention until
+/// it is dropped. Returned by [`Database::execute_cypher_shared_held`]; holding it
 /// holds back history collection, so a caller drops it as soon as it has
 /// read what it needs.
 #[must_use = "dropping it at once releases the statement's snapshot"]
 #[derive(Default)]
 pub struct ReadHold {
     pin: Option<coordinode_storage::engine::coordinator::SnapshotPin>,
+}
+
+impl ReadHold {
+    /// The storage snapshot the statement read (exclusive: it holds the
+    /// effects of seqnos strictly below it); `None` when it read none.
+    pub fn snapshot(&self) -> Option<u64> {
+        self.pin.as_ref().map(|pin| pin.seqno())
+    }
 }
 
 /// One page of a keyset-resumable server-side cursor.
@@ -2395,25 +2402,26 @@ impl Database {
             .record_version(coordinode_storage::engine::partition::Partition::Node, &key)?)
     }
 
-    /// The version of a node as a read at `read_ts` (inclusive, a statement's
-    /// [`WriteStats::read_ts`]) saw it: the commit that wrote the node state
-    /// that read returned, or `None` when the node was not there. A value and
-    /// a version read this way are of one write, whatever landed since.
+    /// The version of a node as the statement `hold` came from saw it: read
+    /// on the very snapshot the statement read, which `hold` keeps readable.
+    /// A statement's receipt ([`WriteStats::read_ts`]) can name an earlier
+    /// point than its snapshot on a replicated member, so it does not name
+    /// where the statement read. `None` when the node was not there, or when
+    /// the statement read no snapshot (an empty view, which returns no node).
     ///
     /// # Errors
     ///
-    /// The read is no longer retained, or the node's original commit is not
-    /// known ([`DatabaseError::RevisionUnavailable`]).
-    pub fn node_version_at(
+    /// The node's original commit is not known
+    /// ([`DatabaseError::RevisionUnavailable`]).
+    pub fn node_version_held(
         &self,
+        hold: &ReadHold,
         node_id: coordinode_core::graph::node::NodeId,
-        read_ts: u64,
     ) -> Result<Option<u64>, DatabaseError> {
+        let Some(snapshot) = hold.snapshot() else {
+            return Ok(None);
+        };
         let key = coordinode_core::graph::node::encode_node_key(self.shard_id, node_id);
-        // A storage snapshot at S sees seqnos strictly below S. Saturating by
-        // design: at u64::MAX nothing is above to include, so the top
-        // snapshot is the bound.
-        let snapshot = read_ts.saturating_add(1);
         Ok(self.engine.record_version_at(
             &snapshot,
             coordinode_storage::engine::partition::Partition::Node,
@@ -2812,9 +2820,9 @@ impl Database {
 
     /// [`Self::execute_cypher_shared_with`], also returning the snapshot the
     /// statement read, kept readable while the [`ReadHold`] is held: for a
-    /// caller that reads more at the statement's timestamp afterwards, such
+    /// caller that reads more on the statement's snapshot afterwards, such
     /// as the versions of the records it returned
-    /// ([`Self::node_version_at`]).
+    /// ([`Self::node_version_held`]).
     ///
     /// # Errors
     ///

@@ -15,35 +15,32 @@ use crate::services::cypher::{proto_to_value_pub, value_to_proto_pub};
 use crate::services::db_err_to_status;
 
 /// The version of each node a read returned, as that read saw it: the commit
-/// that wrote the state the read returned, read at the read's own timestamp
-/// (`read_ts`, inclusive), so a node and its version are of one write
-/// whatever landed since. A node the read returned is there at its
-/// timestamp, so each has a version.
+/// that wrote the state the read returned, read on the very snapshot the
+/// read chose, which `hold` keeps, so a node and its version are of one
+/// write whatever landed since. Not at the read's receipt: on a replicated
+/// member that can name an earlier point than the snapshot. A node the read
+/// returned is there on its snapshot, so each has a version.
 ///
 /// # Errors
 ///
-/// The read's timestamp is no longer retained, or a node's original commit
-/// is not known; the call fails rather than report a version it cannot name.
-pub(crate) fn versions_at(
+/// A node's original commit is not known; the call fails rather than report
+/// a version it cannot name.
+pub(crate) fn versions_held(
     db: &Database,
-    read_ts: Option<u64>,
+    hold: &coordinode_embed::db::ReadHold,
     nodes: impl IntoIterator<Item = u64>,
 ) -> Result<std::collections::HashMap<u64, u64>, Status> {
     let mut versions = std::collections::HashMap::new();
     for node_id in nodes {
-        // Only an empty view has no timestamp, and it returns no node.
-        let read_ts = read_ts.ok_or_else(|| {
-            Status::internal("a read returned a node but named no timestamp it read at")
-        })?;
         // The read's own error mapping: a record with no known version is
         // FAILED_PRECONDITION / REVISION_UNAVAILABLE, as the read promises,
         // not an internal failure.
         let version = db
-            .node_version_at(NodeId::from_raw(node_id), read_ts)
+            .node_version_held(hold, NodeId::from_raw(node_id))
             .map_err(crate::services::cypher::db_error_to_status)?
             .ok_or_else(|| {
                 Status::internal(format!(
-                    "node {node_id} returned by a read is absent at the read's timestamp"
+                    "node {node_id} returned by a read is absent on the read's snapshot"
                 ))
             })?;
         versions.insert(node_id, version);
@@ -51,7 +48,7 @@ pub(crate) fn versions_at(
     Ok(versions)
 }
 
-/// Run a read whose versions [`versions_at`] resolves afterwards, keeping the
+/// Run a read whose versions [`versions_held`] resolves afterwards, keeping the
 /// snapshot the read chose readable until the returned hold is dropped.
 /// Without it the GC watermark may pass the read's timestamp before the
 /// version lookup runs (at once under a zero retention window), and the call
@@ -85,7 +82,7 @@ pub(crate) fn node_of(row: &coordinode_query::executor::Row) -> Option<u64> {
     }
 }
 
-/// The version [`versions_at`] found for `node_id`.
+/// The version [`versions_held`] found for `node_id`.
 pub(crate) fn version_of(
     versions: &std::collections::HashMap<u64, u64>,
     node_id: u64,
@@ -330,16 +327,12 @@ impl graph::graph_service_server::GraphService for GraphServiceImpl {
         // An explicit `RETURN n, n.__label__` would strip `n.*` properties in the Project step.
         // get_node is read-only — shared lock lets parallel reads
         // proceed without blocking on each other. The version is the one the
-        // read saw, read at its timestamp under the same lock.
+        // read saw, read on its snapshot under the same lock.
         let (rows, versions) = super::blocking(|| {
             let db = database.read();
-            let (result, _hold) = read_held(&db, "MATCH (n) WHERE n = $id RETURN *", params)
+            let (result, hold) = read_held(&db, "MATCH (n) WHERE n = $id RETURN *", params)
                 .map_err(|e| db_err_to_status("get_node", e))?;
-            let versions = versions_at(
-                &db,
-                result.write_stats.read_ts,
-                result.rows.iter().filter_map(node_of),
-            )?;
+            let versions = versions_held(&db, &hold, result.rows.iter().filter_map(node_of))?;
             Ok::<_, Status>((result.rows, versions))
         })?;
 
@@ -513,16 +506,12 @@ impl graph::graph_service_server::GraphService for GraphServiceImpl {
         };
 
         // Traversal is read-only: shared lock for parallel reads. Every node
-        // reports the version the traversal saw, read at its timestamp.
+        // reports the version the traversal saw, read on its snapshot.
         let nodes = super::blocking(|| {
             let db = database.read();
-            let (result, _hold) =
+            let (result, hold) =
                 read_held(&db, &cypher, params).map_err(|e| db_err_to_status("traverse", e))?;
-            let versions = versions_at(
-                &db,
-                result.write_stats.read_ts,
-                result.rows.iter().filter_map(node_of),
-            )?;
+            let versions = versions_held(&db, &hold, result.rows.iter().filter_map(node_of))?;
             traversed_nodes(&result.rows, &versions)
         })?;
 
@@ -535,7 +524,7 @@ impl graph::graph_service_server::GraphService for GraphServiceImpl {
 }
 
 /// The nodes a traversal returned, each with the version the traversal saw
-/// ([`versions_at`]).
+/// ([`versions_held`]).
 fn traversed_nodes(
     rows: &[coordinode_query::executor::Row],
     versions: &std::collections::HashMap<u64, u64>,
