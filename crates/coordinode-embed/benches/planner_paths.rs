@@ -36,7 +36,13 @@
 //! A parameterized part runs one text, `n.a = $x AND n.b = $y`, with value
 //! pairs whose best path differs, and compares the static rule, the first
 //! plan cached for the text, a cache keyed by a selectivity class from the
-//! range estimates, and a fresh choice per execution.
+//! range estimates, exact joint statistics of both fields built by one
+//! label pass (the broad cost-based comparison point), and a fresh choice
+//! per execution. A drift part moves values between executions and
+//! compares those statistics left as built, kept current on every write
+//! (upkeep timed), and the per-execution probe. A search part counts the
+//! join pairs an exhaustive bushy enumeration costs against greedy ordering
+//! for chain, star and clique graphs, and the plan cost greedy gives up.
 //!
 //! Costs per entry read, record read and seek are calibrated on this run.
 //! Cases vary the list lengths at a fixed overlap and the overlap at equal
@@ -45,7 +51,7 @@
 //! policy's check and the bounded probe against its size.
 //!
 //! Run: cargo bench -p coordinode-embed --bench planner_paths
-//! (`PLANNER_PATHS=cases|hot|sequence` runs one part only).
+//! (`PLANNER_PATHS=cases|hot|sequence|drift|search` runs one part only).
 
 #![allow(
     clippy::expect_used,
@@ -265,8 +271,22 @@ impl Reader<'_> {
             })
     }
 
-    /// The record of node `id`, and whether its field `field` holds `want`.
+    /// Whether field `field` of node `id`'s record holds `want`.
     fn doc_holds(&self, id: u64, field: u32, want: i64) -> bool {
+        self.record(id).get(field) == Some(&Value::Int(want))
+    }
+
+    /// The integer values of two fields of node `id`'s record.
+    fn fields(&self, id: u64, fa: u32, fb: u32) -> (Option<i64>, Option<i64>) {
+        let record = self.record(id);
+        let int = |f| match record.get(f) {
+            Some(Value::Int(v)) => Some(*v),
+            _ => None,
+        };
+        (int(fa), int(fb))
+    }
+
+    fn record(&self, id: u64) -> NodeRecord {
         let value = self
             .engine
             .snapshot_get(
@@ -282,8 +302,7 @@ impl Reader<'_> {
         } else {
             &value[..]
         };
-        let record = NodeRecord::from_msgpack(body).expect("record");
-        record.get(field) == Some(&Value::Int(want))
+        NodeRecord::from_msgpack(body).expect("record")
     }
 
     fn read_docs(&self, ids: &[u64], field: u32, want: i64, work: &mut Work) {
@@ -752,7 +771,25 @@ fn probe(
     limit: f64,
     gate: bool,
 ) -> Choice {
-    let known = match estimated(engine, reader.snap, pair, label_rows, costs, limit, gate) {
+    probe_with(engine, reader, pair, label_rows, costs, limit, gate, false)
+}
+
+/// [`probe`]; with `estimate_capped`, two prefixes that both reach the cap
+/// with no SST estimate in hand are sized by the lsm range estimate, its
+/// memtable walk paid, instead of extrapolating from the node range they
+/// cover (which assumes the list's members spread evenly over node ids).
+#[allow(clippy::too_many_arguments)]
+fn probe_with(
+    engine: &StorageEngine,
+    reader: &Reader<'_>,
+    pair: &Pair,
+    label_rows: f64,
+    costs: Costs,
+    limit: f64,
+    gate: bool,
+    estimate_capped: bool,
+) -> Choice {
+    let mut known = match estimated(engine, reader.snap, pair, label_rows, costs, limit, gate) {
         Ok(choice) => return choice,
         Err(known) => known,
     };
@@ -807,6 +844,12 @@ fn probe(
     // A prefix of at most `PROBE` entries is the whole list: the read stopped
     // at its end, not at the cap.
     let done = (xs.len() <= PROBE, ys.len() <= PROBE);
+    if estimate_capped && known.is_none() && !done.0 && !done.1 {
+        known = Some((
+            estimate(engine, reader.snap, &pair.a),
+            estimate(engine, reader.snap, &pair.b),
+        ));
+    }
     from_prefixes(xs, ys, done, known, label_rows, costs, limit)
 }
 
@@ -1233,6 +1276,20 @@ fn s_values(i: usize) -> (i64, i64) {
 fn sequence() {
     let dir = tempfile::tempdir_in(".").expect("tempdir");
     let mut db = Database::open(dir.path()).expect("open");
+    let ids = load_s(&mut db);
+    let values: &[(i64, i64)] = &[(1, 2), (2, 1), (2, 2), (3, 3), (1, 3), (3, 1), (2, 3)];
+    sequence_state(&db, &ids, values, "as loaded");
+    db.engine()
+        .persist_partition(Partition::Idx)
+        .expect("flush");
+    db.engine()
+        .persist_partition(Partition::Node)
+        .expect("flush");
+    sequence_state(&db, &ids, values, "flushed");
+}
+
+/// Load the parameterized fixture; node ids by the generator's number `i`.
+fn load_s(db: &mut Database) -> HashMap<i64, u64> {
     db.execute_cypher("CREATE INDEX sa ON :S(a)")
         .expect("index");
     db.execute_cypher("CREATE INDEX sb ON :S(b)")
@@ -1252,24 +1309,62 @@ fn sequence() {
         db.execute_cypher(&format!("CREATE {}", nodes.join(", ")))
             .expect("load");
     }
-    let ids: HashMap<i64, u64> = db
-        .execute_cypher("MATCH (n:S) RETURN n.i AS i, id(n) AS id")
+    db.execute_cypher("MATCH (n:S) RETURN n.i AS i, id(n) AS id")
         .expect("ids")
         .iter()
         .map(|row| match (row.get("i"), row.get("id")) {
             (Some(Value::Int(i)), Some(Value::Int(id))) => (*i, *id as u64),
             other => panic!("i and id expected: {other:?}"),
         })
-        .collect();
-    let values: &[(i64, i64)] = &[(1, 2), (2, 1), (2, 2), (3, 3), (1, 3), (3, 1), (2, 3)];
-    sequence_state(&db, &ids, values, "as loaded");
-    db.engine()
-        .persist_partition(Partition::Idx)
-        .expect("flush");
-    db.engine()
-        .persist_partition(Partition::Node)
-        .expect("flush");
-    sequence_state(&db, &ids, values, "flushed");
+        .collect()
+}
+
+/// Exact per-value and joint counts of `a` and `b`: the column-group
+/// statistics a broad cost-based planner keeps.
+#[derive(Default, Clone)]
+struct Joint {
+    a: HashMap<i64, u64>,
+    b: HashMap<i64, u64>,
+    ab: HashMap<(i64, i64), u64>,
+}
+
+impl Joint {
+    /// Count one record holding `(a, b)` in (`delta` 1) or out (-1).
+    fn add(&mut self, a: i64, b: i64, delta: i64) {
+        fn bump<K: std::hash::Hash + Eq>(map: &mut HashMap<K, u64>, key: K, delta: i64) {
+            let count = map.entry(key).or_insert(0);
+            *count = count
+                .checked_add_signed(delta)
+                .expect("count stays non-negative");
+        }
+        bump(&mut self.a, a, delta);
+        bump(&mut self.b, b, delta);
+        bump(&mut self.ab, (a, b), delta);
+    }
+
+    /// One full pass over the label's records.
+    fn build(reader: &Reader<'_>, ids: &HashMap<i64, u64>, fa: u32, fb: u32) -> Self {
+        let mut joint = Self::default();
+        for &id in ids.values() {
+            if let (Some(a), Some(b)) = reader.fields(id, fa, fb) {
+                joint.add(a, b, 1);
+            }
+        }
+        joint
+    }
+
+    /// List lengths and matches for `a = x AND b = y`.
+    fn lens(&self, x: i64, y: i64) -> (f64, f64, f64) {
+        (
+            self.a.get(&x).copied().unwrap_or(0) as f64,
+            self.b.get(&y).copied().unwrap_or(0) as f64,
+            self.ab.get(&(x, y)).copied().unwrap_or(0) as f64,
+        )
+    }
+
+    fn counts(&self) -> usize {
+        self.a.len() + self.b.len() + self.ab.len()
+    }
 }
 
 fn sequence_state(db: &Database, ids: &HashMap<i64, u64>, values: &[(i64, i64)], label: &str) {
@@ -1324,6 +1419,16 @@ fn sequence_state(db: &Database, ids: &HashMap<i64, u64>, values: &[(i64, i64)],
             bucket(estimate(engine, snap, &pair.b)),
         )
     };
+    // The broad-CBO comparison point: exact column-group statistics, built
+    // by one pass over the label before the sequence (maintenance, not
+    // per-statement work), then read by the `joint` policy at no cost.
+    let started = Instant::now();
+    let joint = Joint::build(&reader, ids, field_a, field_b);
+    println!(
+        "   joint statistics: one label pass {:.1?}, {} counts",
+        started.elapsed(),
+        joint.counts()
+    );
     for (limit, page_name) in [(PAGE, "first page"), (usize::MAX, "full")] {
         let lim = limit as f64;
         let expected = |k: usize| {
@@ -1385,13 +1490,27 @@ fn sequence_state(db: &Database, ids: &HashMap<i64, u64>, values: &[(i64, i64)],
                     });
                     (run(&reader, pair, path, limit).0, path)
                 }
-                _ => {
-                    let choice = probe(engine, &reader, pair, label_rows, costs, lim, true);
+                "joint" => {
+                    let (la, lb, out) = joint.lens(pair.value_a, pair.value_b);
+                    let path = cheapest(costs, la, lb, out, lim).0;
+                    (run(&reader, pair, path, limit).0, path)
+                }
+                name => {
+                    let choice = probe_with(
+                        engine,
+                        &reader,
+                        pair,
+                        label_rows,
+                        costs,
+                        lim,
+                        true,
+                        name == "each+est",
+                    );
                     (run_reusing(&reader, pair, &choice, limit).0, choice.path)
                 }
             }
         };
-        for name in ["static", "first", "class", "each"] {
+        for name in ["static", "first", "class", "joint", "each", "each+est"] {
             for (k, v) in values.iter().enumerate() {
                 let (got, _) = policy(name, k);
                 assert_eq!(got.as_slice(), expected(k), "{name} {v:?}");
@@ -1403,9 +1522,348 @@ fn sequence_state(db: &Database, ids: &HashMap<i64, u64>, values: &[(i64, i64)],
                 chosen.push(policy(name, k).1.name());
             }
             println!(
-                "   {page_name:<10} policy {name:<6} sequence {:>9.1?}  regret {:>6.2}  paths {chosen:?}",
+                "   {page_name:<10} policy {name:<8} sequence {:>9.1?}  regret {:>6.2}  paths {chosen:?}",
                 total,
                 total.as_secs_f64() / best_total.as_secs_f64(),
+            );
+        }
+    }
+}
+
+/// Writes between executions shift the distribution: nodes with `a = 3` are
+/// moved to `a = 1` in rounds, and the same value pairs run after each
+/// round. Compared: the joint statistics as built before the writes
+/// (`stale`), the same kept current on every write with that upkeep timed
+/// (`kept`), the per-execution probe (`each`) and the same sizing two
+/// capped prefixes by the range estimate (`each+est`), against the best
+/// forced path of each round.
+fn drift() {
+    let dir = tempfile::tempdir_in(".").expect("tempdir");
+    let mut db = Database::open(dir.path()).expect("open");
+    let ids = load_s(&mut db);
+    db.engine()
+        .persist_partition(Partition::Idx)
+        .expect("flush");
+    db.engine()
+        .persist_partition(Partition::Node)
+        .expect("flush");
+    let mut values: Vec<(i64, i64)> = (0..S_NODES).map(s_values).collect();
+    let interner = db.interner().expect("interner");
+    let (field_a, field_b) = (
+        interner.lookup("a").expect("field"),
+        interner.lookup("b").expect("field"),
+    );
+    let pair_of = |engine: &StorageEngine, snap: u64, (x, y): (i64, i64)| Pair {
+        a: locate_value(engine, snap, S_MARK, x),
+        b: locate_value(engine, snap, S_MARK + 1, y),
+        field_a,
+        field_b,
+        value_a: x,
+        value_b: y,
+    };
+    let (stale, costs) = {
+        let engine = db.engine();
+        let (snap, _pin) = engine.pin_latest_snapshot();
+        let reader = Reader {
+            engine,
+            snap,
+            shard: shard_of(engine, snap),
+        };
+        let cal = pair_of(engine, snap, (2, 2));
+        let out = values.iter().filter(|&&v| v == (2, 2)).count() as f64;
+        (
+            Joint::build(&reader, &ids, field_a, field_b),
+            calibrate(&reader, &cal, 10_000.0, out),
+        )
+    };
+    let mut kept = stale.clone();
+    let movers: Vec<usize> = (0..S_NODES).filter(|&i| values[i].0 == 3).collect();
+    let probes = [(1, 2), (1, 3), (2, 1), (3, 1)];
+    println!("== drift: a = 3 -> a = 1 between executions, statistics built when flushed");
+    let mut moved = 0usize;
+    for target in [0usize, 2_000, 10_000, 30_000] {
+        let mut upkeep = Duration::ZERO;
+        if target > moved {
+            for chunk in movers[moved..target].chunks(1_000) {
+                let list: Vec<String> = chunk.iter().map(ToString::to_string).collect();
+                db.execute_cypher(&format!(
+                    "MATCH (n:S) WHERE n.i IN [{}] SET n.a = 1",
+                    list.join(", ")
+                ))
+                .expect("move");
+            }
+            let started = Instant::now();
+            for &i in &movers[moved..target] {
+                let (a, b) = values[i];
+                kept.add(a, b, -1);
+                kept.add(1, b, 1);
+                values[i].0 = 1;
+            }
+            upkeep = started.elapsed() / (target - moved) as u32;
+            moved = target;
+        }
+        let engine = db.engine();
+        let (snap, _pin) = engine.pin_latest_snapshot();
+        let reader = Reader {
+            engine,
+            snap,
+            shard: shard_of(engine, snap),
+        };
+        let label_rows = *db.label_counts().expect("counts").get("S").expect("S") as f64;
+        println!(
+            "   moved {moved:>6}  upkeep of kept statistics {upkeep:.1?} per write  memtable {}",
+            !memtable_empty(engine)
+        );
+        let pairs: Vec<Pair> = probes.iter().map(|&v| pair_of(engine, snap, v)).collect();
+        let oracles: Vec<Vec<u64>> = probes
+            .iter()
+            .map(|&v| {
+                let mut o: Vec<u64> = (0..S_NODES)
+                    .filter(|&i| values[i] == v)
+                    .map(|i| ids[&(i as i64)])
+                    .collect();
+                o.sort_unstable();
+                o
+            })
+            .collect();
+        for (limit, page_name) in [(PAGE, "first page"), (usize::MAX, "full")] {
+            let lim = limit as f64;
+            let mut totals = [Duration::ZERO; 5];
+            for (k, pair) in pairs.iter().enumerate() {
+                let expected = if limit == usize::MAX {
+                    &oracles[k][..]
+                } else {
+                    &oracles[k][..PAGE.min(oracles[k].len())]
+                };
+                let mut best = Duration::MAX;
+                for path in PathKind::ALL {
+                    assert_eq!(run(&reader, pair, path, limit).0.as_slice(), expected);
+                    best = best.min(time(|| run(&reader, pair, path, limit)));
+                }
+                let by_stats = |joint: &Joint| {
+                    let (la, lb, out) = joint.lens(pair.value_a, pair.value_b);
+                    cheapest(costs, la, lb, out, lim).0
+                };
+                let (p_stale, p_kept) = (by_stats(&stale), by_stats(&kept));
+                let choose = |est: bool| {
+                    probe_with(engine, &reader, pair, label_rows, costs, lim, true, est)
+                };
+                let each = |est: bool| run_reusing(&reader, pair, &choose(est), limit).0;
+                assert_eq!(each(false).as_slice(), expected, "each {:?}", probes[k]);
+                assert_eq!(each(true).as_slice(), expected, "each+est {:?}", probes[k]);
+                let (seen, seen_est) = (choose(false), choose(true));
+                let took = [
+                    best,
+                    time(|| run(&reader, pair, p_stale, limit)),
+                    time(|| run(&reader, pair, p_kept, limit)),
+                    time(|| each(false)),
+                    time(|| each(true)),
+                ];
+                for (total, t) in totals.iter_mut().zip(took) {
+                    *total += t;
+                }
+                println!(
+                    "     {page_name:<10} {:?}: {} matches  best {:.1?}  stale {} {:.1?}  kept {} {:.1?}  each {} {:.1?} ({:?}/{:?}, {} probed)  each+est {} {:.1?}",
+                    probes[k],
+                    oracles[k].len(),
+                    took[0],
+                    p_stale.name(),
+                    took[1],
+                    p_kept.name(),
+                    took[2],
+                    seen.path.name(),
+                    took[3],
+                    seen.la,
+                    seen.lb,
+                    seen.probed,
+                    seen_est.path.name(),
+                    took[4],
+                );
+            }
+            let regret = |t: Duration| t.as_secs_f64() / totals[0].as_secs_f64();
+            println!(
+                "     {page_name:<10} regret  stale {:.2}  kept {:.2}  each {:.2}  each+est {:.2}",
+                regret(totals[1]),
+                regret(totals[2]),
+                regret(totals[3]),
+                regret(totals[4]),
+            );
+        }
+    }
+}
+
+/// A join graph for the search-space part: base cardinalities and the
+/// selectivity of each edge.
+struct JoinGraph {
+    card: Vec<f64>,
+    adj: Vec<u32>,
+    sel: Vec<Vec<f64>>,
+}
+
+impl JoinGraph {
+    /// `k` relations of 10^2..10^6 rows (fixed generator), linked as a chain,
+    /// a star or a clique; each edge a key join, selectivity 1 / larger side.
+    fn new(shape: &str, k: usize) -> Self {
+        let mut seed = 0x9E37_79B9_7F4A_7C15_u64 ^ k as u64;
+        let card: Vec<f64> = (0..k)
+            .map(|_| {
+                seed = seed
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                10f64.powf(2.0 + 4.0 * ((seed >> 11) as f64 / (1u64 << 53) as f64))
+            })
+            .collect();
+        let mut adj = vec![0u32; k];
+        let mut sel = vec![vec![1.0; k]; k];
+        let mut link = |i: usize, j: usize| {
+            adj[i] |= 1 << j;
+            adj[j] |= 1 << i;
+            let s = 1.0 / card[i].max(card[j]);
+            sel[i][j] = s;
+            sel[j][i] = s;
+        };
+        match shape {
+            "chain" => (1..k).for_each(|i| link(i - 1, i)),
+            "star" => (1..k).for_each(|i| link(0, i)),
+            _ => (0..k).for_each(|i| (i + 1..k).for_each(|j| link(i, j))),
+        }
+        Self { card, adj, sel }
+    }
+
+    fn neighbours(&self, set: u32) -> u32 {
+        let mut out = 0;
+        let mut m = set;
+        while m != 0 {
+            out |= self.adj[m.trailing_zeros() as usize];
+            m &= m - 1;
+        }
+        out & !set
+    }
+
+    fn connected(&self, set: u32) -> bool {
+        let mut seen = set.isolate_lowest_one();
+        loop {
+            let next = (seen | self.neighbours(seen)) & set;
+            if next == seen {
+                return seen == set;
+            }
+            seen = next;
+        }
+    }
+
+    /// Rows of joining two disjoint sets of known rows.
+    fn joined(&self, x: u32, cx: f64, y: u32, cy: f64) -> f64 {
+        let mut rows = cx * cy;
+        let mut m = x;
+        while m != 0 {
+            let i = m.trailing_zeros() as usize;
+            let mut n = y & self.adj[i];
+            while n != 0 {
+                rows *= self.sel[i][n.trailing_zeros() as usize];
+                n &= n - 1;
+            }
+            m &= m - 1;
+        }
+        rows
+    }
+
+    /// Exhaustive bushy enumeration over connected subsets without cross
+    /// products (DPsub), cost = sum of intermediate rows: the pairs costed
+    /// and the optimal cost.
+    fn exhaustive(&self) -> (u64, f64) {
+        let n = 1usize << self.card.len();
+        let mut rows = vec![0.0f64; n];
+        let mut cost = vec![f64::INFINITY; n];
+        let mut conn = vec![false; n];
+        let mut pairs = 0u64;
+        for s in 1..n {
+            let set = s as u32;
+            let i = set.trailing_zeros() as usize;
+            let rest = set & (set - 1);
+            rows[s] = if rest == 0 {
+                self.card[i]
+            } else {
+                self.joined(1 << i, self.card[i], rest, rows[rest as usize])
+            };
+            conn[s] = self.connected(set);
+            if !conn[s] {
+                continue;
+            }
+            if rest == 0 {
+                cost[s] = 0.0;
+                continue;
+            }
+            let mut s1 = (set - 1) & set;
+            while s1 != 0 {
+                let s2 = set ^ s1;
+                if s1 < s2
+                    && conn[s1 as usize]
+                    && conn[s2 as usize]
+                    && self.neighbours(s1) & s2 != 0
+                {
+                    pairs += 1;
+                    let c = cost[s1 as usize] + cost[s2 as usize] + rows[s];
+                    if c < cost[s] {
+                        cost[s] = c;
+                    }
+                }
+                s1 = (s1 - 1) & set;
+            }
+        }
+        (pairs, cost[n - 1])
+    }
+
+    /// Greedy operator ordering: join the connected pair with the fewest
+    /// result rows until one plan is left; the pairs costed and the cost.
+    fn greedy(&self) -> (u64, f64) {
+        let mut parts: Vec<(u32, f64, f64)> = (0..self.card.len())
+            .map(|i| (1u32 << i, self.card[i], 0.0))
+            .collect();
+        let mut pairs = 0u64;
+        while parts.len() > 1 {
+            let mut best: Option<(usize, usize, f64)> = None;
+            for x in 0..parts.len() {
+                for y in x + 1..parts.len() {
+                    let ((mx, cx, _), (my, cy, _)) = (parts[x], parts[y]);
+                    if self.neighbours(mx) & my == 0 {
+                        continue;
+                    }
+                    pairs += 1;
+                    let rows = self.joined(mx, cx, my, cy);
+                    if best.is_none_or(|(_, _, b)| rows < b) {
+                        best = Some((x, y, rows));
+                    }
+                }
+            }
+            let (x, y, rows) = best.expect("a connected pair");
+            let joined = (
+                parts[x].0 | parts[y].0,
+                rows,
+                parts[x].2 + parts[y].2 + rows,
+            );
+            // y > x, so removing y leaves x in place.
+            parts.swap_remove(y);
+            parts[x] = joined;
+        }
+        (pairs, parts[0].2)
+    }
+}
+
+/// The search space of join ordering: pairs costed and planning time of the
+/// exhaustive enumeration (the broad approach) against greedy ordering (the
+/// cheapest bounded one), and the plan cost greedy gives up.
+fn search() {
+    println!("== join-order search, cost = sum of intermediate rows");
+    for shape in ["chain", "star", "clique"] {
+        for k in [4usize, 6, 8, 10, 12, 14] {
+            let graph = JoinGraph::new(shape, k);
+            let (dp_pairs, dp_cost) = graph.exhaustive();
+            let (g_pairs, g_cost) = graph.greedy();
+            let dp_time = time(|| graph.exhaustive());
+            let g_time = time(|| graph.greedy());
+            println!(
+                "   {shape:<6} k={k:>2}  exhaustive {dp_pairs:>9} pairs {dp_time:>9.1?}  greedy {g_pairs:>4} pairs {g_time:>8.1?}  greedy/optimal cost {:.3}",
+                g_cost / dp_cost
             );
         }
     }
@@ -1484,13 +1942,17 @@ fn locate_value(engine: &StorageEngine, snap: u64, mark: i64, value: i64) -> Lis
 
 fn main() {
     let only = std::env::var("PLANNER_PATHS").ok();
-    if only.is_none() || only.as_deref() == Some("sequence") {
+    let part = |name: &str| only.is_none() || only.as_deref() == Some(name);
+    if part("sequence") {
         sequence();
     }
-    if only.as_deref() == Some("sequence") {
-        return;
+    if part("drift") {
+        drift();
     }
-    if only.as_deref() != Some("hot") {
+    if part("search") {
+        search();
+    }
+    if part("cases") {
         let dir = tempfile::tempdir_in(".").expect("tempdir");
         let mut db = Database::open(dir.path()).expect("open");
         let ids = load(&mut db);
@@ -1503,7 +1965,7 @@ fn main() {
             .expect("flush");
         state(&db, &ids, "flushed");
     }
-    if only.as_deref() != Some("cases") {
+    if part("hot") {
         hot_range();
     }
 }
