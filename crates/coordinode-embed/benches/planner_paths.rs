@@ -1392,9 +1392,9 @@ fn sequence_state(db: &Database, ids: &HashMap<i64, u64>, values: &[(i64, i64)],
             }
         };
         for name in ["static", "first", "class", "each"] {
-            for k in 0..pairs.len() {
+            for (k, v) in values.iter().enumerate() {
                 let (got, _) = policy(name, k);
-                assert_eq!(got.as_slice(), expected(k), "{name} {:?}", values[k]);
+                assert_eq!(got.as_slice(), expected(k), "{name} {v:?}");
             }
             let mut total = Duration::ZERO;
             let mut chosen = Vec::new();

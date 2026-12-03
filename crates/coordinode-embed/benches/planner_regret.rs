@@ -25,9 +25,20 @@
 //!   current now, and the cost of the current scan as history deepens.
 //! - `pushdown`: a graph-to-vector filter after a point lookup: the
 //!   candidate count the push-down rule estimates against the traversal's.
+//! - `scope`: fragments of a topic inside a user's authorized groups,
+//!   written from the user and from the topic, narrow and wide scopes.
+//! - `layers`: two indexed properties of a selected layer on a temporal
+//!   label as corrections deepen one layer's history, now and at a past
+//!   instant.
+//! - `deep_history`: one identity with hundreds of versions among shallow
+//!   ones: point reads now and in the past, an instant across all
+//!   identities, and the planner's estimates.
+//! - `joins`: two patterns joined on a skewed hub, in both orders and as one
+//!   path from either end.
 //!
 //! Run: cargo bench -p coordinode-embed --bench planner_regret
-//! One case alone: `PLANNER_REGRET=anchor` (or conjunction, history, pushdown).
+//! One case alone: `PLANNER_REGRET=anchor` (or conjunction, skew, history,
+//! pushdown, scope, layers, deep_history, joins).
 
 #![allow(clippy::expect_used, clippy::print_stdout)]
 
@@ -198,6 +209,7 @@ fn anchor() {
     for ddl in [
         "CREATE UNIQUE INDEX small_id ON :Small(id)",
         "CREATE UNIQUE INDEX big_id ON :Big(id)",
+        "CREATE INDEX big_g ON :Big(g)",
     ] {
         db.execute_cypher(ddl).expect("index");
     }
@@ -208,7 +220,7 @@ fn anchor() {
         format!(
             "UNWIND range({s}, {e}) AS i \
              MATCH (b:Small {{id: CASE WHEN i % 10 = 0 THEN 0 ELSE i % 1000 END}}) \
-             CREATE (:Big {{id: i}})-[:R]->(b)"
+             CREATE (:Big {{id: i, g: CASE WHEN i % 2 = 0 THEN 0 ELSE i END}})-[:R]->(b)"
         )
     });
     // Hub: every tenth Big. Leaf 7: i % 1000 = 7, never a multiple of ten.
@@ -237,6 +249,35 @@ fn anchor() {
         1,
         "id",
     );
+    // Both ends eligible, the cheaper one changing with the values: `g` is 0
+    // on every even Big and the node's own number on every odd one. `g = 0`
+    // with the hub (5 000 candidates from the hub against 25 000 from `g`)
+    // is best started at Small; `g = 12345` with its leaf 345 (one candidate
+    // against 50) at Big.
+    for (g, small) in [(0usize, 0usize), (12_345, 345)] {
+        let expect = (0..BIG)
+            .filter(|&i| {
+                let gi = if i % 2 == 0 { 0 } else { i };
+                let si = if i % 10 == 0 { 0 } else { i % 1000 };
+                gi == g && si == small
+            })
+            .count() as i64;
+        compare(
+            &db,
+            &format!("both ends eligible, big g {g}, small id {small}"),
+            &format!(
+                "MATCH (a:Big {{g: {g}}})-[:R]->(b:Small {{id: {small}}}) RETURN count(a) AS n"
+            ),
+            &[(
+                "written from small",
+                &format!(
+                    "MATCH (b:Small {{id: {small}}})<-[:R]-(a:Big {{g: {g}}}) RETURN count(a) AS n"
+                ),
+            )],
+            expect,
+            "id",
+        );
+    }
 }
 
 /// `n.p = v AND n.q = w` on `label`, written in both predicate orders,
@@ -445,6 +486,283 @@ fn pushdown() {
     );
 }
 
+/// The topic of fragment `i` in [`scope`]: 7 on ten fragments, otherwise
+/// `i % 5` (10 000 each).
+fn topic(i: usize) -> usize {
+    if i % 5_000 == 7 { 7 } else { i % 5 }
+}
+
+/// Retrieval inside an authorized scope: 50 000 fragments in 1 000 groups of
+/// 50; user 0 is a member of group 0 only, user 1 of every group. Fragments
+/// of a topic visible to a user, written from the user and from the topic.
+/// A narrow scope with a common topic is best read from the user, a wide
+/// scope with a rare topic from the topic index.
+fn scope() {
+    const FRAGMENTS: usize = 50_000;
+    const PER_GROUP: usize = 50;
+    let dir = tempfile::tempdir_in(".").expect("tempdir");
+    let mut db = Database::open(dir.path()).expect("open");
+    for ddl in [
+        "CREATE UNIQUE INDEX user_id ON :User(id)",
+        "CREATE UNIQUE INDEX group_id ON :Group(id)",
+        "CREATE INDEX fragment_topic ON :Fragment(topic)",
+    ] {
+        db.execute_cypher(ddl).expect("index");
+    }
+    let groups = FRAGMENTS / PER_GROUP;
+    db.execute_cypher(&format!(
+        "UNWIND range(0, {}) AS i CREATE (:Group {{id: i}})",
+        groups - 1
+    ))
+    .expect("groups");
+    db.execute_cypher("CREATE (:User {id: 0}), (:User {id: 1})")
+        .expect("users");
+    db.execute_cypher("MATCH (u:User {id: 0}), (g:Group {id: 0}) CREATE (u)-[:MEMBER]->(g)")
+        .expect("narrow member");
+    db.execute_cypher("MATCH (u:User {id: 1}), (g:Group) CREATE (u)-[:MEMBER]->(g)")
+        .expect("wide member");
+    load(&mut db, FRAGMENTS, |s, e| {
+        format!(
+            "UNWIND range({s}, {e}) AS i MATCH (g:Group {{id: i / {PER_GROUP}}}) \
+             CREATE (:Fragment {{i: i, topic: CASE WHEN i % 5000 = 7 THEN 7 ELSE i % 5 END}})-[:IN]->(g)"
+        )
+    });
+    for (user, t) in [(0usize, 1usize), (1, 7), (1, 1), (0, 7)] {
+        let visible = |i: usize| user == 1 || i / PER_GROUP == 0;
+        let expect = (0..FRAGMENTS)
+            .filter(|&i| visible(i) && topic(i) == t)
+            .count() as i64;
+        compare(
+            &db,
+            &format!("scope: user {user}, topic {t}"),
+            &format!(
+                "MATCH (u:User {{id: {user}}})-[:MEMBER]->(:Group)<-[:IN]-(f:Fragment) \
+                 WHERE f.topic = {t} RETURN count(f) AS n"
+            ),
+            &[(
+                "written from topic",
+                &format!(
+                    "MATCH (f:Fragment {{topic: {t}}})-[:IN]->(:Group)<-[:MEMBER]-(u:User {{id: {user}}}) \
+                     RETURN count(f) AS n"
+                ),
+            )],
+            expect,
+            "i",
+        );
+    }
+}
+
+/// Selected-layer facts on a temporal label, two indexed properties, as
+/// history deepens on one layer: 20 000 facts, `layer = i % 10`,
+/// `p = i % 1000` (so `p = 13` implies `layer = 3`). Every fact of layer 3 is
+/// corrected `depth` times; each correction is a new version, and the
+/// indexes hold an entry per version. Checked now and at an instant before
+/// every correction.
+fn layers() {
+    const N: usize = 20_000;
+    let dir = tempfile::tempdir_in(".").expect("tempdir");
+    let mut db = Database::open(dir.path()).expect("open");
+    db.execute_cypher(
+        "CREATE NODE TYPE Fact TEMPORAL WITH \
+         (i: INT, layer: INT, p: INT, q: INT, valid_from: INT, valid_to: INT)",
+    )
+    .expect("type");
+    for ddl in [
+        "CREATE INDEX fact_layer ON :Fact(layer)",
+        "CREATE INDEX fact_p ON :Fact(p)",
+    ] {
+        db.execute_cypher(ddl).expect("index");
+    }
+    load(&mut db, N, |s, e| {
+        format!(
+            "UNWIND range({s}, {e}) AS i \
+             CREATE (:Fact {{i: i, layer: i % 10, p: i % 1000, q: 0, valid_from: 0}})"
+        )
+    });
+    let matches = |layer: usize, p: usize| {
+        (0..N).filter(|&i| i % 10 == layer && i % 1000 == p).count() as i64
+    };
+    let mut depth = 0usize;
+    for target in [0usize, 8] {
+        while depth < target {
+            db.execute_cypher(&format!(
+                "MATCH (n:Fact {{layer: 3}}) SET n.q = {}",
+                depth + 1
+            ))
+            .expect("correction");
+            depth += 1;
+        }
+        for layer in [3usize, 4] {
+            conjunct_pair(
+                &db,
+                &format!("layers depth {depth}: layer {layer}, p 13, now"),
+                "Fact",
+                ("layer", layer as i64),
+                ("p", 13),
+                matches(layer, 13),
+            );
+        }
+        // The same facts at an instant before any correction.
+        let past = "AND temporal_active_at(n, 1) RETURN count(n) AS n";
+        compare(
+            &db,
+            &format!("layers depth {depth}: layer 3, p 13, at instant 1"),
+            &format!("MATCH (n:Fact) WHERE n.layer = 3 AND n.p = 13 {past}"),
+            &[
+                (
+                    "written p first",
+                    &format!("MATCH (n:Fact) WHERE n.p = 13 AND n.layer = 3 {past}"),
+                ),
+                (
+                    "index on layer",
+                    &format!("MATCH (n:Fact {{layer: 3}}) WHERE n.p = 13 {past}"),
+                ),
+                (
+                    "index on p",
+                    &format!("MATCH (n:Fact {{p: 13}}) WHERE n.layer = 3 {past}"),
+                ),
+            ],
+            matches(3, 13),
+            "i",
+        );
+    }
+}
+
+/// One identity with a deep history among many shallow ones: 1 000
+/// identities, identity 7 updated `depth` times (a version each). The point
+/// read now and at an instant before every update, the same instant across
+/// every identity, and the current scan, against the planner's estimates.
+fn deep_history() {
+    const N: usize = 1_000;
+    let dir = tempfile::tempdir_in(".").expect("tempdir");
+    let mut db = Database::open(dir.path()).expect("open");
+    db.execute_cypher(
+        "CREATE NODE TYPE D TEMPORAL WITH (id: INT, v: INT, valid_from: INT, valid_to: INT)",
+    )
+    .expect("type");
+    db.execute_cypher("CREATE UNIQUE INDEX d_id ON :D(id)")
+        .expect("index");
+    load(&mut db, N, |s, e| {
+        format!("UNWIND range({s}, {e}) AS i CREATE (:D {{id: i, v: 0, valid_from: 0}})")
+    });
+    println!("-- deep history: {N} temporal identities, identity 7 updated `depth` times");
+    let mut depth = 0usize;
+    for target in [0usize, 16, 256] {
+        while depth < target {
+            db.execute_cypher(&format!("MATCH (n:D {{id: 7}}) SET n.v = {}", depth + 1))
+                .expect("update");
+            depth += 1;
+        }
+        for (name, query, expect) in [
+            ("point now", "MATCH (n:D {id: 7}) RETURN count(n) AS n", 1),
+            (
+                "point at instant 1",
+                "MATCH (n:D {id: 7}) WHERE temporal_active_at(n, 1) RETURN count(n) AS n",
+                1,
+            ),
+            (
+                "all at instant 1",
+                "MATCH (n:D) WHERE temporal_active_at(n, 1) RETURN count(n) AS n",
+                N as i64,
+            ),
+            ("all now", "MATCH (n:D) RETURN count(n) AS n", N as i64),
+        ] {
+            let samples = measure(&db, query, expect);
+            println!(
+                "  depth {depth:>3} {name:<18} p50={:>10.3?} p99={:>10.3?} est.rows={:>7} actual={expect}",
+                at(&samples, 500),
+                at(&samples, 990),
+                estimated_rows(&db, query),
+            );
+        }
+    }
+}
+
+/// The hub of `:A` node `i` in [`joins`]: hub 0 for nine in ten, the other
+/// tenth spread over hubs 1..=49.
+fn hub_a(i: usize) -> usize {
+    if i.is_multiple_of(10) {
+        1 + (i / 10) % 49
+    } else {
+        0
+    }
+}
+
+/// Two patterns joined on a skewed hub: 1 000 `:A` point at 50 hubs, 900 of
+/// them at hub 0; 1 000 `:B` spread evenly (`i % 50`). `k = i % 100` on both
+/// selects ten nodes. Written as two patterns in both orders and as one path
+/// from either end.
+fn joins() {
+    const N: usize = 1_000;
+    const HUBS: usize = 50;
+    let dir = tempfile::tempdir_in(".").expect("tempdir");
+    let mut db = Database::open(dir.path()).expect("open");
+    for ddl in [
+        "CREATE UNIQUE INDEX h_id ON :H(id)",
+        "CREATE INDEX a_k ON :A(k)",
+        "CREATE INDEX b_k ON :B(k)",
+    ] {
+        db.execute_cypher(ddl).expect("index");
+    }
+    db.execute_cypher(&format!(
+        "UNWIND range(0, {}) AS i CREATE (:H {{id: i}})",
+        HUBS - 1
+    ))
+    .expect("hubs");
+    load(&mut db, N, |s, e| {
+        format!(
+            "UNWIND range({s}, {e}) AS i \
+             MATCH (h:H {{id: CASE WHEN i % 10 = 0 THEN 1 + (i / 10) % 49 ELSE 0 END}}) \
+             CREATE (:A {{i: i, k: i % 100}})-[:R]->(h)"
+        )
+    });
+    load(&mut db, N, |s, e| {
+        format!(
+            "UNWIND range({s}, {e}) AS i MATCH (h:H {{id: i % {HUBS}}}) \
+             CREATE (:B {{i: i, k: i % 100}})-[:R]->(h)"
+        )
+    });
+    for (x, y) in [(1usize, 0usize), (0, 1), (1, 5)] {
+        let expect: i64 = (0..N)
+            .filter(|&a| a % 100 == x)
+            .map(|a| {
+                (0..N)
+                    .filter(|&b| b % 100 == y && b % HUBS == hub_a(a))
+                    .count() as i64
+            })
+            .sum();
+        compare(
+            &db,
+            &format!("joins: a.k {x}, b.k {y}"),
+            &format!(
+                "MATCH (a:A {{k: {x}}})-[:R]->(h:H), (b:B {{k: {y}}})-[:R]->(h) RETURN count(b) AS n"
+            ),
+            &[
+                (
+                    "patterns swapped",
+                    &format!(
+                        "MATCH (b:B {{k: {y}}})-[:R]->(h:H), (a:A {{k: {x}}})-[:R]->(h) RETURN count(b) AS n"
+                    ),
+                ),
+                (
+                    "one path from a",
+                    &format!(
+                        "MATCH (a:A {{k: {x}}})-[:R]->(h:H)<-[:R]-(b:B {{k: {y}}}) RETURN count(b) AS n"
+                    ),
+                ),
+                (
+                    "one path from b",
+                    &format!(
+                        "MATCH (b:B {{k: {y}}})-[:R]->(h:H)<-[:R]-(a:A {{k: {x}}}) RETURN count(b) AS n"
+                    ),
+                ),
+            ],
+            expect,
+            "i",
+        );
+    }
+}
+
 fn main() {
     let only = std::env::var("PLANNER_REGRET").ok();
     let wants = |case: &str| only.as_deref().is_none_or(|o| o == case);
@@ -462,5 +780,17 @@ fn main() {
     }
     if wants("pushdown") {
         pushdown();
+    }
+    if wants("scope") {
+        scope();
+    }
+    if wants("layers") {
+        layers();
+    }
+    if wants("deep_history") {
+        deep_history();
+    }
+    if wants("joins") {
+        joins();
     }
 }
