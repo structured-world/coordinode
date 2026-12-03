@@ -283,11 +283,53 @@ impl Reader<'_> {
         }
     }
 
+    /// The entries of `list` after node `after`, read by a range scan that
+    /// starts past it: a probe's continuation.
+    fn entries_after(&self, list: &List, after: u64) -> impl Iterator<Item = u64> + '_ {
+        let generation = list.generation;
+        let mut start = list.logical.clone();
+        start.extend_from_slice(&(after + 1).to_be_bytes());
+        self.engine
+            .range_seekable(Partition::Idx, &start, &list_end(&list.logical), self.snap)
+            .expect("range")
+            .map(move |g| {
+                let (key, _) = g.into_inner().expect("entry");
+                decode_entry(generation, &key).expect("an entry").0
+            })
+    }
+
+    /// A list's entries with the probed prefix `probed` taken as read: the
+    /// rest is read after its last node, unless the probe reached the end.
+    fn resumed<'s>(
+        &'s self,
+        list: &'s List,
+        probed: &'s [u64],
+    ) -> Box<dyn Iterator<Item = u64> + 's> {
+        if probed.len() <= PROBE {
+            return Box::new(probed.iter().copied());
+        }
+        let kept = &probed[..PROBE];
+        Box::new(
+            kept.iter()
+                .copied()
+                .chain(self.entries_after(list, kept[PROBE - 1])),
+        )
+    }
+
     /// `driver` entries, each record read and `other_field` checked.
     fn residual(&self, driver: &List, other_field: u32, limit: usize) -> (Vec<u64>, Work) {
+        self.residual_over(self.entries(driver), other_field, limit)
+    }
+
+    fn residual_over(
+        &self,
+        ids: impl Iterator<Item = u64>,
+        other_field: u32,
+        limit: usize,
+    ) -> (Vec<u64>, Work) {
         let mut work = Work::default();
         let mut out = Vec::new();
-        for id in self.entries(driver) {
+        for id in ids {
             work.keys += 1;
             work.docs += 1;
             if self.doc_holds(id, other_field) {
@@ -303,10 +345,18 @@ impl Reader<'_> {
     /// Both lists streamed in node order and intersected, then the matches'
     /// records read.
     fn merge(&self, a: &List, b: &List, field: u32, limit: usize) -> (Vec<u64>, Work) {
+        self.merge_over(self.entries(a), self.entries(b), field, limit)
+    }
+
+    fn merge_over(
+        &self,
+        mut xs: impl Iterator<Item = u64>,
+        mut ys: impl Iterator<Item = u64>,
+        field: u32,
+        limit: usize,
+    ) -> (Vec<u64>, Work) {
         let mut work = Work::default();
         let mut out = Vec::new();
-        let mut xs = self.entries(a);
-        let mut ys = self.entries(b);
         let (mut x, mut y) = (xs.next(), ys.next());
         work.keys += usize::from(x.is_some()) + usize::from(y.is_some());
         while let (Some(xv), Some(yv)) = (x, y) {
@@ -333,6 +383,16 @@ impl Reader<'_> {
     /// `driver` walked, each node looked up in `other` by a seek, then the
     /// matches' records read.
     fn seek(&self, driver: &List, other: &List, field: u32, limit: usize) -> (Vec<u64>, Work) {
+        self.seek_over(self.entries(driver), other, field, limit)
+    }
+
+    fn seek_over(
+        &self,
+        ids: impl Iterator<Item = u64>,
+        other: &List,
+        field: u32,
+        limit: usize,
+    ) -> (Vec<u64>, Work) {
         let mut work = Work::default();
         let mut out = Vec::new();
         let mut probe = self
@@ -346,7 +406,7 @@ impl Reader<'_> {
             .expect("seekable");
         let mut target = other.logical.clone();
         let base = target.len();
-        for id in self.entries(driver) {
+        for id in ids {
             work.keys += 1;
             target.truncate(base);
             target.extend_from_slice(&id.to_be_bytes());
@@ -503,6 +563,9 @@ struct Choice {
     la: Len,
     lb: Len,
     probed: usize,
+    /// The probed prefixes of A and B, empty without a probe.
+    xs: Vec<u64>,
+    ys: Vec<u64>,
 }
 
 /// Only statistics that cost no pass over memtable data.
@@ -520,6 +583,8 @@ fn cheap(
             la: Len::Unknown,
             lb: Len::Unknown,
             probed: 0,
+            xs: Vec::new(),
+            ys: Vec::new(),
         };
     }
     let (la, lb) = (
@@ -533,11 +598,15 @@ fn cheap(
         la: Len::Estimate(la),
         lb: Len::Estimate(lb),
         probed: 0,
+        xs: Vec::new(),
+        ys: Vec::new(),
     }
 }
 
 /// The cheap statistics, then a probe of at most `PROBE` entries of each list
-/// when they are missing or do not separate the best two paths by 4x.
+/// when they are missing or do not separate the best two paths by 4x. With
+/// `gate`, an estimated best path predicted to cost less than the probe
+/// itself is taken without probing.
 fn probe(
     engine: &StorageEngine,
     reader: &Reader<'_>,
@@ -545,6 +614,7 @@ fn probe(
     label_rows: f64,
     costs: Costs,
     limit: f64,
+    gate: bool,
 ) -> Choice {
     let known = memtable_empty(engine).then(|| {
         (
@@ -554,17 +624,64 @@ fn probe(
     });
     if let Some((la, lb)) = known {
         let (path, best, second) = cheapest(costs, la, lb, la * lb / label_rows, limit);
-        if second >= 4.0 * best {
+        let probe_cost = 2.0 * PROBE as f64 * costs.key;
+        if second >= 4.0 * best || (gate && best < probe_cost) {
             return Choice {
                 path,
                 la: Len::Estimate(la),
                 lb: Len::Estimate(lb),
                 probed: 0,
+                xs: Vec::new(),
+                ys: Vec::new(),
             };
         }
     }
-    let read = |list: &List| -> Vec<u64> { reader.entries(list).take(PROBE + 1).collect() };
-    let (xs, ys) = (read(&pair.a), read(&pair.b));
+    // The probe reads both lists in node order, as a merge would, and stops
+    // as soon as `limit` nodes are in both: a page found within the probe is
+    // the answer, read once. Otherwise each list is read on to `PROBE + 1`
+    // entries (or its end) for the estimates below.
+    let mut xs: Vec<u64> = Vec::new();
+    let mut ys: Vec<u64> = Vec::new();
+    let mut ai = reader.entries(&pair.a);
+    let mut bi = reader.entries(&pair.b);
+    let (mut x, mut y) = (ai.next(), bi.next());
+    let mut found = 0usize;
+    while let (Some(xv), Some(yv)) = (x, y) {
+        if xs.len() > PROBE || ys.len() > PROBE || (found as f64) >= limit {
+            break;
+        }
+        if xv <= yv {
+            xs.push(xv);
+            x = ai.next();
+        }
+        if yv <= xv {
+            ys.push(yv);
+            y = bi.next();
+        }
+        found += usize::from(xv == yv);
+    }
+    if (found as f64) >= limit {
+        let probed = xs.len() + ys.len();
+        return Choice {
+            path: PathKind::Merge,
+            la: Len::AtLeast(xs.len() as f64),
+            lb: Len::AtLeast(ys.len() as f64),
+            probed,
+            xs,
+            ys,
+        };
+    }
+    for (ids, next, rest) in [
+        (&mut xs, x, &mut ai as &mut dyn Iterator<Item = u64>),
+        (&mut ys, y, &mut bi),
+    ] {
+        let mut next = next;
+        while ids.len() <= PROBE {
+            let Some(v) = next else { break };
+            ids.push(v);
+            next = rest.next();
+        }
+    }
     let probed = xs.len() + ys.len();
     let len_of = |ids: &[u64], est: Option<f64>| {
         if ids.len() <= PROBE {
@@ -616,6 +733,29 @@ fn probe(
         la,
         lb,
         probed,
+        xs,
+        ys,
+    }
+}
+
+/// Run `choice`, its probed prefixes taken as already read.
+fn run_reusing(
+    reader: &Reader<'_>,
+    pair: &Pair,
+    choice: &Choice,
+    limit: usize,
+) -> (Vec<u64>, Work) {
+    if choice.probed == 0 {
+        return run(reader, pair, choice.path, limit);
+    }
+    let a = || reader.resumed(&pair.a, &choice.xs);
+    let b = || reader.resumed(&pair.b, &choice.ys);
+    match choice.path {
+        PathKind::ResidualA => reader.residual_over(a(), pair.field_b, limit),
+        PathKind::ResidualB => reader.residual_over(b(), pair.field_a, limit),
+        PathKind::Merge => reader.merge_over(a(), b(), pair.field_a, limit),
+        PathKind::SeekA => reader.seek_over(a(), &pair.b, pair.field_a, limit),
+        PathKind::SeekB => reader.seek_over(b(), &pair.a, pair.field_a, limit),
     }
 }
 
@@ -775,8 +915,38 @@ fn state(db: &Database, ids: &HashMap<i64, u64>, label: &str) {
             let lim = limit as f64;
             let cheap_choice = cheap(engine, snap, pair, label_rows, costs, lim);
             let cheap_select = time(|| cheap(engine, snap, pair, label_rows, costs, lim).path);
-            let probe_choice = probe(engine, &reader, pair, label_rows, costs, lim);
-            let probe_select = time(|| probe(engine, &reader, pair, label_rows, costs, lim).path);
+            let probe_choice = probe(engine, &reader, pair, label_rows, costs, lim, false);
+            let probe_select =
+                time(|| probe(engine, &reader, pair, label_rows, costs, lim, false).path);
+            // Gated probe whose read prefix the execution continues from:
+            // timed whole, selection and execution together.
+            let reuse_choice = probe(engine, &reader, pair, label_rows, costs, lim, true);
+            let (reused, reuse_work) = run_reusing(&reader, pair, &reuse_choice, limit);
+            let expected = if limit == usize::MAX {
+                &oracle[..]
+            } else {
+                &oracle[..PAGE.min(oracle.len())]
+            };
+            assert_eq!(
+                reused.as_slice(),
+                expected,
+                "{} reuse binds other nodes",
+                case.name
+            );
+            let reuse_total = time(|| {
+                let choice = probe(engine, &reader, pair, label_rows, costs, lim, true);
+                run_reusing(&reader, pair, &choice, limit).0.len()
+            });
+            println!(
+                "   {page_name:<10} policy reuse -> {:<18} select+run {:>9.1?}  regret {:>6.2}  (probed {}, then entries {} seeks {} records {})",
+                reuse_choice.path.name(),
+                reuse_total,
+                reuse_total.as_secs_f64() / best.as_secs_f64(),
+                reuse_choice.probed,
+                reuse_work.keys,
+                reuse_work.seeks,
+                reuse_work.docs,
+            );
             for (name, choice, select) in [
                 ("cheap", cheap_choice, cheap_select),
                 ("probe", probe_choice, probe_select),
