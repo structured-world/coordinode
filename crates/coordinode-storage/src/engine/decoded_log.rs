@@ -41,6 +41,10 @@ use crate::oplog::segment::{FrameCursor, HEADER_SIZE, Peeked};
 /// that follow it.
 const READ_AHEAD: usize = 64;
 
+/// Bytes of a segment between the frame positions it keeps once its entries
+/// are let go: a reader resuming there passes at most this much of it.
+const MARK_SPACING: u64 = 256 << 10;
+
 /// Default target of the decoded entries a store holds for its change feeds:
 /// 64 MiB, the server's `cdc_buffer_bytes` default.
 pub const DEFAULT_DECODED_BYTES: usize = 64 << 20;
@@ -225,6 +229,15 @@ struct Segment {
     /// What each followed interest selected of its entries, by the
     /// interest's [`Variant`] id.
     selections: rustc_hash::FxHashMap<u64, Selections>,
+    /// Where frames start, by the index of the entry each holds, about
+    /// [`MARK_SPACING`] bytes apart: kept when the entries are let go, so a
+    /// reader resuming in the segment starts near its place rather than at
+    /// the first frame. At most one per [`MARK_SPACING`] of the file, with
+    /// the segment while the log holds it.
+    marks: BTreeMap<u64, u64>,
+    /// The frame after the last entry a fill decoded, by the index it is
+    /// to hold: where a reader reading on from there starts.
+    resume: Option<(u64, u64)>,
 }
 
 impl Segment {
@@ -235,7 +248,21 @@ impl Segment {
             slots: BTreeMap::new(),
             filling: false,
             selections: rustc_hash::FxHashMap::default(),
+            marks: BTreeMap::new(),
+            resume: None,
         }
+    }
+
+    /// Keep that the frame of entry `index` starts at byte `at`, unless a
+    /// kept position lies less than [`MARK_SPACING`] from it.
+    fn mark(&mut self, index: u64, at: u64) {
+        let near = |(_, &other): (&u64, &u64)| other.abs_diff(at) < MARK_SPACING;
+        if self.marks.range(..=index).next_back().is_some_and(near)
+            || self.marks.range(index..).next().is_some_and(near)
+        {
+            return;
+        }
+        self.marks.insert(index, at);
     }
 
     /// Whether a fill of the segment or of a selection of it runs.
@@ -245,18 +272,32 @@ impl Segment {
 
     /// Whether anything is left to look up in it.
     fn kept(&self) -> bool {
-        self.busy() || !self.slots.is_empty() || !self.selections.is_empty()
+        self.busy()
+            || !self.slots.is_empty()
+            || !self.selections.is_empty()
+            || !self.marks.is_empty()
+            || self.resume.is_some()
     }
 
-    /// Where the frame of entry `index` starts, when the entry before it is
-    /// decoded; the first frame otherwise, the fill passing the frames
-    /// before by their headers.
+    /// Where the fill of entry `index` starts: its own frame when the entry
+    /// before it is decoded or a reader stopped just before it; otherwise
+    /// the nearest kept frame position before it, or the first frame, the
+    /// fill passing the frames between by their headers.
     fn start_of(&self, index: u64) -> u64 {
-        index
+        if let Some(end) = index
             .checked_sub(1)
             .and_then(|before| self.slots.get(&before))
             .and_then(Slot::get)
-            .map_or(HEADER_SIZE, |entry| entry.end)
+            .map(|entry| entry.end)
+        {
+            return end;
+        }
+        let mark = self.marks.range(..=index).next_back().map(|(_, &at)| at);
+        let resume = self
+            .resume
+            .filter(|&(from, _)| from <= index)
+            .map(|(_, at)| at);
+        mark.max(resume).unwrap_or(HEADER_SIZE)
     }
 
     /// Stop holding its entries and the selections of them: what readers
@@ -425,6 +466,14 @@ impl crate::engine::change_feed::Room for SharedRoom<'_> {
     }
 }
 
+/// What a fill of a segment read: the entries it decoded, each with whether
+/// it is held, and the frame positions it passed.
+struct Filled {
+    decoded: Vec<(Arc<DecodedEntry>, bool)>,
+    /// `(index, offset)` of frames about [`MARK_SPACING`] apart.
+    marks: Vec<(u64, u64)>,
+}
+
 #[derive(Debug, Default)]
 struct State {
     /// By first index: the log's own order.
@@ -449,6 +498,10 @@ pub struct DecodedLog {
     /// Frames decoded, for tests counting the work readers share.
     #[cfg(any(test, feature = "test-faults"))]
     decodes: AtomicUsize,
+    /// Frames passed by their headers to reach a read's place, for tests
+    /// counting what resuming costs.
+    #[cfg(any(test, feature = "test-faults"))]
+    passes: AtomicUsize,
     /// Units selected for a followed interest, for the same tests.
     #[cfg(any(test, feature = "test-faults"))]
     selects: AtomicUsize,
@@ -491,6 +544,8 @@ impl DecodedLog {
             #[cfg(any(test, feature = "test-faults"))]
             decodes: AtomicUsize::new(0),
             #[cfg(any(test, feature = "test-faults"))]
+            passes: AtomicUsize::new(0),
+            #[cfg(any(test, feature = "test-faults"))]
             selects: AtomicUsize::new(0),
             #[cfg(test)]
             panic_next: Mutex::new(None),
@@ -528,6 +583,12 @@ impl DecodedLog {
     #[cfg(any(test, feature = "test-faults"))]
     pub fn decodes(&self) -> usize {
         self.decodes.load(Ordering::Acquire)
+    }
+
+    /// Frames passed by their headers so far.
+    #[cfg(any(test, feature = "test-faults"))]
+    pub fn passes(&self) -> usize {
+        self.passes.load(Ordering::Acquire)
     }
 
     /// Units selected for a followed interest so far.
@@ -830,8 +891,14 @@ impl DecodedLog {
             }
             let room = out.capacity().min(max);
             let cuts = self.cuts();
-            let Some(start) = self.claim(first, &path, cuts, &mut out, &mut next, until, room)
-            else {
+            let Some(start) = self.claim(
+                (first, &path, cuts),
+                held_from,
+                &mut out,
+                &mut next,
+                until,
+                room,
+            ) else {
                 continue;
             };
             let claim = Claim::new(self, first, cuts, None);
@@ -887,13 +954,12 @@ impl DecodedLog {
     /// on; when the read needs more of this segment, take its fill and return
     /// where it starts. `None` when the read is done, moved on (its next entry
     /// may be in a later segment), or another fill ended while waiting: the
-    /// caller looks again.
-    #[allow(clippy::too_many_arguments)]
+    /// caller looks again. Segments starting below `retained`, the first
+    /// index the log's files hold, are gone and forgotten.
     fn claim(
         &self,
-        first: u64,
-        path: &Path,
-        cuts: u64,
+        (first, path, cuts): (u64, &Path, u64),
+        retained: Option<u64>,
         out: &mut Vec<Arc<DecodedEntry>>,
         next: &mut u64,
         until: u64,
@@ -901,6 +967,18 @@ impl DecodedLog {
     ) -> Option<u64> {
         let file = path_id(path);
         let mut state = self.state.lock();
+        if let Some(retained) = retained
+            && state
+                .segments
+                .first_key_value()
+                .is_some_and(|(&oldest, _)| oldest < retained)
+        {
+            // One a fill still runs in stays for the fill to publish; a later
+            // claim drops it.
+            state
+                .segments
+                .retain(|&start, segment| start >= retained || segment.busy());
+        }
         let segment = state
             .segments
             .entry(first)
@@ -940,7 +1018,7 @@ impl DecodedLog {
         &self,
         first: u64,
         cuts: u64,
-        filled: StorageResult<Vec<(Arc<DecodedEntry>, bool)>>,
+        filled: StorageResult<Filled>,
     ) -> StorageResult<Option<Vec<Arc<DecodedEntry>>>> {
         let mut state = self.state.lock();
         let current = self.cuts() == cuts;
@@ -948,8 +1026,8 @@ impl DecodedLog {
             && segment.cuts == cuts
         {
             segment.filling = false;
-            if current && let Ok(decoded) = &filled {
-                for (entry, held) in decoded {
+            if current && let Ok(filled) = &filled {
+                for (entry, held) in &filled.decoded {
                     let slot = if *held {
                         Slot::Held(Arc::clone(entry))
                     } else {
@@ -957,15 +1035,27 @@ impl DecodedLog {
                     };
                     segment.slots.insert(entry.index, slot);
                 }
+                for &(index, at) in &filled.marks {
+                    segment.mark(index, at);
+                }
+                if let Some((last, _)) = filled.decoded.last() {
+                    // A reader reading on lays a mark each spacing too.
+                    segment.mark(last.index + 1, last.end);
+                    if segment.resume.is_none_or(|(from, _)| from <= last.index) {
+                        segment.resume = Some((last.index + 1, last.end));
+                    }
+                }
             }
         }
         drop(state);
         self.filled.notify_all();
-        let decoded = filled?;
+        let filled = filled?;
         if !current {
             return Ok(None);
         }
-        Ok(Some(decoded.into_iter().map(|(entry, _)| entry).collect()))
+        Ok(Some(
+            filled.decoded.into_iter().map(|(entry, _)| entry).collect(),
+        ))
     }
 
     /// Let go of the oldest segments, in the log's order, until `needed`
@@ -1005,7 +1095,8 @@ impl DecodedLog {
     /// held for later readers when the budget has room for it, after the
     /// oldest segments are let go if needed; the first one the budget cannot
     /// hold is decoded within `reader_room` and only lent. Returns each
-    /// entry with whether it is held.
+    /// entry with whether it is held, and frame positions about
+    /// [`MARK_SPACING`] apart that it passed.
     #[allow(clippy::too_many_arguments)]
     fn fill(
         &self,
@@ -1016,23 +1107,39 @@ impl DecodedLog {
         until: u64,
         want: usize,
         reader: &mut Reader<'_, '_>,
-    ) -> StorageResult<Vec<(Arc<DecodedEntry>, bool)>> {
+    ) -> StorageResult<Filled> {
         #[cfg(test)]
         self.maybe_panic(false);
         let mut frames = match FrameCursor::open_at(path, start) {
             Ok(frames) => frames,
             // Purged since it was found: the caller reads the log again.
-            Err(_) if !path.exists() => return Ok(Vec::new()),
+            Err(_) if !path.exists() => {
+                return Ok(Filled {
+                    decoded: Vec::new(),
+                    marks: Vec::new(),
+                });
+            }
             Err(e) => return Err(e),
         };
         let mut decoded: Vec<(Arc<DecodedEntry>, bool)> = Vec::new();
+        // Positions of the frames passed: a handful per fill, each a
+        // spacing past the last.
+        let mut marks: Vec<(u64, u64)> = Vec::new();
+        let mut marked = start;
         let mut expect = next;
         loop {
+            let at = frames.at();
             let (len, index, ops) = match frames.peek()? {
                 Peeked::End => break,
                 Peeked::Frame { len, index, ops } => (len, index, ops),
             };
+            if at - marked >= MARK_SPACING {
+                marks.push((index, at));
+                marked = at;
+            }
             if index < expect {
+                #[cfg(any(test, feature = "test-faults"))]
+                self.passes.fetch_add(1, Ordering::AcqRel);
                 frames.skip();
                 continue;
             }
@@ -1155,7 +1262,7 @@ impl DecodedLog {
             // One entry past the store's budget at a time.
             break;
         }
-        Ok(decoded)
+        Ok(Filled { decoded, marks })
     }
 
     /// A decoded entry, charged to the store's budget for `held` bytes, or

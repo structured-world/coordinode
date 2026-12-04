@@ -319,3 +319,37 @@ fn open_datasync_does_not_overwrite_an_existing_segment() {
     assert!(SegmentWriter::create(&path, 0, 0, SyncMethod::OpenDatasync).is_err());
     assert_eq!(std::fs::read(&path).expect("read"), b"x");
 }
+
+/// A cursor passing and reading small frames one after another reads each
+/// byte of the segment about once: frames that follow one another come from
+/// one fill of its buffer, not one fill per frame.
+#[test]
+fn a_cursor_reads_consecutive_frames_from_one_buffer_fill() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("seg-00000.bin");
+    let mut writer = SegmentWriter::create(&path, 0, 0, SyncMethod::Full).expect("create");
+    for i in 0..2_000u64 {
+        writer.append(&make_entry(i, 1_000 + i)).expect("append");
+    }
+    writer.seal().expect("seal");
+    let len = std::fs::metadata(&path).expect("stat").len();
+
+    let mut frames = FrameCursor::open(&path).expect("open");
+    let mut seen = 0u64;
+    while let Peeked::Frame { index, .. } = frames.peek().expect("peek") {
+        assert_eq!(index, seen);
+        // Half passed by their headers, half read whole.
+        if index % 2 == 0 {
+            frames.skip();
+        } else {
+            assert!(frames.read_payload().expect("read").is_some());
+        }
+        seen += 1;
+    }
+    assert_eq!(seen, 2_000);
+    let read = frames.file_bytes();
+    assert!(
+        read <= len + FRAME_CURSOR_BUFFER as u64,
+        "read {read} bytes of a {len}-byte segment"
+    );
+}

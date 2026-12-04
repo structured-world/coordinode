@@ -366,11 +366,70 @@ pub(crate) enum Peeked {
     End,
 }
 
+/// The segment file under a [`FrameCursor`]'s buffer; tests count the bytes
+/// read from it.
+struct SegmentFile {
+    file: std::fs::File,
+    #[cfg(test)]
+    read: u64,
+}
+
+impl Read for SegmentFile {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.file.read(buf)?;
+        #[cfg(test)]
+        {
+            self.read += n as u64;
+        }
+        Ok(n)
+    }
+}
+
+impl Seek for SegmentFile {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        self.file.seek(pos)
+    }
+}
+
+/// A segment file read through a buffer that knows where it stands, so a
+/// move to a byte already buffered costs no call: frames that follow one
+/// another are read from one fill of the buffer.
+struct Tracked {
+    buf: io::BufReader<SegmentFile>,
+    /// The file offset of the next byte the buffer yields.
+    pos: u64,
+}
+
+impl Tracked {
+    /// Move to file offset `to`, keeping the buffer when `to` lies in it.
+    fn seek_to(&mut self, to: u64) -> io::Result<()> {
+        if to == self.pos {
+            return Ok(());
+        }
+        let delta = i64::try_from(to)
+            .ok()
+            .zip(i64::try_from(self.pos).ok())
+            .map(|(to, pos)| to - pos)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "offset past i64"))?;
+        self.buf.seek_relative(delta)?;
+        self.pos = to;
+        Ok(())
+    }
+}
+
+impl Read for Tracked {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.buf.read(buf)?;
+        self.pos += n as u64;
+        Ok(n)
+    }
+}
+
 /// Reads one segment's frames one at a time, from its first frame on, so a
 /// reader allocates for the frames it takes and none for those it passes:
 /// a frame's length and log index are read before its payload is.
 pub(crate) struct FrameCursor {
-    file: io::BufReader<std::fs::File>,
+    file: Tracked,
     path: PathBuf,
     /// The segment's length when opened: frames past it are not read.
     len: u64,
@@ -378,6 +437,23 @@ pub(crate) struct FrameCursor {
     at: u64,
     /// The peeked frame: its payload's start and length.
     peeked: Option<(u64, u64)>,
+    /// The leading bytes of the peeked payload the peek read, its entry's
+    /// first fields: its read takes them from here rather than going back.
+    head: Vec<u8>,
+}
+
+/// Reads through `inner`, keeping a copy of what it read in `head`.
+struct Recording<'a, R> {
+    inner: R,
+    head: &'a mut Vec<u8>,
+}
+
+impl<R: Read> Read for Recording<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.head.extend_from_slice(&buf[..n]);
+        Ok(n)
+    }
 }
 
 impl FrameCursor {
@@ -407,7 +483,17 @@ impl FrameCursor {
             .metadata()
             .map_err(|e| StorageError::Io(format!("stat segment {path:?}: {e}")))?
             .len();
-        let mut file = io::BufReader::with_capacity(FRAME_CURSOR_BUFFER, file);
+        let mut file = Tracked {
+            buf: io::BufReader::with_capacity(
+                FRAME_CURSOR_BUFFER,
+                SegmentFile {
+                    file,
+                    #[cfg(test)]
+                    read: 0,
+                },
+            ),
+            pos: 0,
+        };
         let offset = offset.max(HEADER_SIZE);
         if offset == HEADER_SIZE {
             let mut header = [0u8; HEADER_SIZE as usize];
@@ -421,6 +507,7 @@ impl FrameCursor {
             len,
             at: offset,
             peeked: None,
+            head: Vec::new(),
         })
     }
 
@@ -441,7 +528,7 @@ impl FrameCursor {
         let Ok(len) = decode_varint(&mut self.file) else {
             return Ok(Peeked::End);
         };
-        let start = self.position()?;
+        let start = self.file.pos;
         let fits = len
             .checked_add(4)
             .and_then(|n| start.checked_add(n))
@@ -451,7 +538,11 @@ impl FrameCursor {
         }
         // An entry is encoded as the array of its fields: its timestamp,
         // term, index and shard come first, then the array of its ops.
-        let mut payload = (&mut self.file).take(len);
+        self.head.clear();
+        let mut payload = Recording {
+            inner: (&mut self.file).take(len),
+            head: &mut self.head,
+        };
         let fields = (|| {
             rmp::decode::read_array_len(&mut payload).ok()?;
             let _ts: u64 = rmp::decode::read_int(&mut payload).ok()?;
@@ -486,12 +577,20 @@ impl FrameCursor {
             .peeked
             .take()
             .ok_or_else(|| StorageError::Io("a frame is read before it is peeked".into()))?;
-        self.seek(start)?;
+        // The peek read the payload's first bytes and stopped right after
+        // them: the rest follows from where the file stands.
+        let read = if self.file.pos == start + self.head.len() as u64 {
+            self.head.len()
+        } else {
+            self.seek(start)?;
+            0
+        };
         // Within the segment's length, checked by the peek.
         let mut payload = vec![0u8; len as usize];
+        payload[..read].copy_from_slice(&self.head[..read]);
         let mut crc = [0u8; 4];
         self.file
-            .read_exact(&mut payload)
+            .read_exact(&mut payload[read..])
             .and_then(|()| self.file.read_exact(&mut crc))
             .map_err(|e| StorageError::Io(format!("read segment {:?}: {e}", self.path)))?;
         self.at = start + len + 4;
@@ -501,16 +600,15 @@ impl FrameCursor {
         Ok(Some(payload))
     }
 
-    fn seek(&mut self, to: u64) -> StorageResult<()> {
-        self.file
-            .seek(SeekFrom::Start(to))
-            .map(drop)
-            .map_err(|e| StorageError::Io(format!("seek segment {:?}: {e}", self.path)))
+    /// Bytes read from the file so far.
+    #[cfg(test)]
+    pub(crate) fn file_bytes(&self) -> u64 {
+        self.file.buf.get_ref().read
     }
 
-    fn position(&mut self) -> StorageResult<u64> {
+    fn seek(&mut self, to: u64) -> StorageResult<()> {
         self.file
-            .stream_position()
+            .seek_to(to)
             .map_err(|e| StorageError::Io(format!("seek segment {:?}: {e}", self.path)))
     }
 }

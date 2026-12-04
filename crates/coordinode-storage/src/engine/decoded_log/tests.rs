@@ -817,6 +817,106 @@ fn a_small_first_page_decodes_no_more_for_a_longer_suffix() {
     );
 }
 
+/// Small pages read on at the end of a long segment whose entries are no
+/// longer held pass no more frames for a longer prefix already read: each
+/// page starts where the one before ended, not at the segment's first frame.
+/// The first, cold pass over the prefix is apart.
+#[test]
+fn small_pages_after_a_long_read_prefix_pass_no_more_frames() {
+    let passed_after = |prefix: u64| {
+        let data = tempfile::tempdir().unwrap();
+        let logs = tempfile::tempdir().unwrap();
+        let engine = open_engine(data.path());
+        let mut log = log_of(&engine, logs.path(), 1_000_000);
+        append(&mut log, 0..prefix + 20, 1_000);
+        let dirs = vec![logs.path().to_path_buf()];
+        // Nothing is held: every entry is let go once its reader has it.
+        engine.set_change_feed_cache_bytes(0);
+        read_all(&engine, &dirs, 0, prefix, 64);
+        let decoded = engine.decoded_log(&dirs, None);
+        let cold = decoded.passes();
+        let tail = read_all(&engine, &dirs, prefix, prefix + 20, 2);
+        assert_eq!(
+            tail,
+            (prefix..prefix + 20).map(|i| 1_000 + i).collect::<Vec<_>>()
+        );
+        decoded.passes() - cold
+    };
+    let (short, long) = (passed_after(200), passed_after(4_000));
+    assert_eq!(short, long, "the read prefix's length changes nothing");
+    assert_eq!(long, 0, "each page starts at its own frame");
+}
+
+/// A reader starting deep in a segment whose entries are no longer held,
+/// after another reader passed that part, passes at most the frames of one
+/// mark spacing to reach its place, not the segment's prefix.
+#[test]
+fn a_read_deep_in_a_let_go_segment_passes_at_most_one_spacing() {
+    const ENTRIES: u64 = 20_000;
+    let data = tempfile::tempdir().unwrap();
+    let logs = tempfile::tempdir().unwrap();
+    let engine = open_engine(data.path());
+    let mut log = log_of(&engine, logs.path(), 1_000_000);
+    append(&mut log, 0..ENTRIES, 1_000);
+    let dirs = vec![logs.path().to_path_buf()];
+    engine.set_change_feed_cache_bytes(0);
+    read_all(&engine, &dirs, 0, ENTRIES, 256);
+
+    let segment_bytes: u64 = std::fs::read_dir(logs.path())
+        .expect("list")
+        .map(|e| e.expect("entry").metadata().expect("stat").len())
+        .sum();
+    let frames_per_spacing = super::MARK_SPACING / (segment_bytes / ENTRIES) + 1;
+    assert!(
+        frames_per_spacing < ENTRIES / 4,
+        "the segment spans several spacings"
+    );
+
+    let decoded = engine.decoded_log(&dirs, None);
+    for from in [ENTRIES / 2 + 17, ENTRIES - 3] {
+        let before = decoded.passes();
+        let budget = QueryBudget::new(64 << 20);
+        let (read, _charge) = engine
+            .change_read_log(&dirs, from, ENTRIES, 1, &budget)
+            .expect("read");
+        assert_eq!(read.next, from + 1);
+        let passed = (decoded.passes() - before) as u64;
+        assert!(
+            passed <= frames_per_spacing,
+            "{passed} frames passed to reach {from}, one spacing holds {frames_per_spacing}"
+        );
+    }
+}
+
+/// A log cut back and written again with frames of other sizes, while
+/// nothing is held but the positions earlier reads kept, is read as written
+/// again: no position kept before the cut is taken for one after it.
+#[test]
+fn positions_kept_before_a_cut_are_not_used_after_it() {
+    const ENTRIES: u64 = 6_000;
+    let data = tempfile::tempdir().unwrap();
+    let logs = tempfile::tempdir().unwrap();
+    let engine = open_engine(data.path());
+    let mut log = log_of(&engine, logs.path(), 1_000_000);
+    append(&mut log, 0..ENTRIES, 1_000);
+    let dirs = vec![logs.path().to_path_buf()];
+    engine.set_change_feed_cache_bytes(0);
+    read_all(&engine, &dirs, 0, ENTRIES, 128);
+
+    log.truncate_from(10).expect("cut back");
+    // Labelled entries: frames of another size from the cut on.
+    append_labelled(&mut log, 10..ENTRIES);
+    let cold = tempfile::tempdir().unwrap();
+    let cold = open_engine(cold.path());
+    for from in [ENTRIES / 2 + 3, ENTRIES - 2, 10] {
+        assert_eq!(
+            read_all(&engine, &dirs, from, from + 2, 1),
+            read_all(&cold, &dirs, from, from + 2, 1),
+            "read from {from} after the cut"
+        );
+    }
+}
+
 /// With no room to hold anything, a reader still reads every entry, each
 /// within its own budget; a frame larger than that budget is refused as the
 /// budget's, the reader's position unchanged.
