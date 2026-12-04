@@ -40,7 +40,10 @@
 //! label pass (the broad cost-based comparison point), and a fresh choice
 //! per execution. A drift part moves values between executions and
 //! compares those statistics left as built, kept current on every write
-//! (upkeep timed), and the per-execution probe. A concurrent part runs the
+//! (upkeep timed), the per-execution probe, and `bounded`, the single rule:
+//! only cheap statistics, a probe only where no memtable data and no table
+//! tombstones bound its physical work, capped prefixes as lower bounds, and
+//! otherwise the merge at once. A concurrent part runs the
 //! same choices while a writer commits on another thread: every policy
 //! checked against every forced path on the pinned snapshot, regret, probe
 //! cost, choice flips and the writer's rate beside the reader. A search part counts the
@@ -797,10 +800,63 @@ fn probe_with(
         Ok(choice) => return choice,
         Err(known) => known,
     };
-    // The probe reads both lists in node order, as a merge would, and stops
-    // as soon as `limit` nodes are in both: a page found within the probe is
-    // the answer, read once. Otherwise each list is read on to `PROBE + 1`
-    // entries (or its end) for the estimates below.
+    let (xs, ys, done) = match read_prefixes(reader, pair, limit) {
+        Ok(page) => return page,
+        Err(prefixes) => prefixes,
+    };
+    if estimate_capped && known.is_none() && !done.0 && !done.1 {
+        known = Some((
+            estimate(engine, reader.snap, &pair.a),
+            estimate(engine, reader.snap, &pair.b),
+        ));
+    }
+    from_prefixes(xs, ys, done, known, label_rows, costs, limit)
+}
+
+/// The single selection rule. Only statistics known to be cheap: the
+/// counter check, and the SST range estimates when the index tree holds no
+/// memtable data (no memtable walk is ever paid for a choice). A probe only
+/// where its physical work is bounded: no memtable data and no tombstones in
+/// the tree's tables, so every entry it visits is live and it visits at most
+/// `PROBE + 1` per list (a timer around an uninterruptible `next()` bounds
+/// nothing). Two prefixes that both reach the cap are lower bounds and are
+/// priced by the estimates, never by the node-id span they cover. Where no
+/// such probe is possible and the estimates settle nothing, the merge runs
+/// at once: it reads each list at most once in node order and records only
+/// for matches, so lengths that are unknown cannot make it read every record
+/// of a long list, which a residual plan on the wrong list does.
+fn bounded(
+    engine: &StorageEngine,
+    reader: &Reader<'_>,
+    pair: &Pair,
+    label_rows: f64,
+    costs: Costs,
+    limit: f64,
+) -> Choice {
+    let known = match estimated(engine, reader.snap, pair, label_rows, costs, limit, true) {
+        Ok(choice) => return choice,
+        Err(known) => known,
+    };
+    let tree = engine.tree(Partition::Idx).expect("tree");
+    // `known` is present only when the tree holds no memtable data.
+    if known.is_none() || tree.tombstone_count() > 0 {
+        return Choice::unprobed(PathKind::Merge, Len::Unknown, Len::Unknown);
+    }
+    match read_prefixes(reader, pair, limit) {
+        Ok(page) => page,
+        Err((xs, ys, done)) => from_prefixes(xs, ys, done, known, label_rows, costs, limit),
+    }
+}
+
+/// Probed prefixes of both lists and whether each read reached the list's
+/// end; or, `Ok`, the merge choice when a page was found within the probe.
+type Prefixes = (Vec<u64>, Vec<u64>, (bool, bool));
+
+/// Read both lists in node order, as a merge would, stopping as soon as
+/// `limit` nodes are in both: a page found within the probe is the answer,
+/// read once. Otherwise each list is read on to `PROBE + 1` entries (or its
+/// end).
+fn read_prefixes(reader: &Reader<'_>, pair: &Pair, limit: f64) -> Result<Choice, Prefixes> {
     let mut xs: Vec<u64> = Vec::new();
     let mut ys: Vec<u64> = Vec::new();
     let mut ai = reader.entries(&pair.a);
@@ -823,7 +879,7 @@ fn probe_with(
     }
     if (found as f64) >= limit {
         let probed = xs.len() + ys.len();
-        return Choice {
+        return Ok(Choice {
             path: PathKind::Merge,
             la: Len::AtLeast(xs.len() as f64),
             lb: Len::AtLeast(ys.len() as f64),
@@ -832,7 +888,7 @@ fn probe_with(
             ys,
             a_done: x.is_none(),
             b_done: y.is_none(),
-        };
+        });
     }
     for (ids, next, rest) in [
         (&mut xs, x, &mut ai as &mut dyn Iterator<Item = u64>),
@@ -848,13 +904,7 @@ fn probe_with(
     // A prefix of at most `PROBE` entries is the whole list: the read stopped
     // at its end, not at the cap.
     let done = (xs.len() <= PROBE, ys.len() <= PROBE);
-    if estimate_capped && known.is_none() && !done.0 && !done.1 {
-        known = Some((
-            estimate(engine, reader.snap, &pair.a),
-            estimate(engine, reader.snap, &pair.b),
-        ));
-    }
-    from_prefixes(xs, ys, done, known, label_rows, costs, limit)
+    Err((xs, ys, done))
 }
 
 /// The probe with the lists read alternately, one entry from each, instead
@@ -1632,7 +1682,7 @@ fn drift() {
             .collect();
         for (limit, page_name) in [(PAGE, "first page"), (usize::MAX, "full")] {
             let lim = limit as f64;
-            let mut totals = [Duration::ZERO; 5];
+            let mut totals = [Duration::ZERO; 6];
             for (k, pair) in pairs.iter().enumerate() {
                 let expected = if limit == usize::MAX {
                     &oracles[k][..]
@@ -1644,30 +1694,37 @@ fn drift() {
                     assert_eq!(run(&reader, pair, path, limit).0.as_slice(), expected);
                     best = best.min(time(|| run(&reader, pair, path, limit)));
                 }
+                // Statistics read and the cheapest path priced inside the
+                // timed call, as every other policy's choice is.
                 let by_stats = |joint: &Joint| {
                     let (la, lb, out) = joint.lens(pair.value_a, pair.value_b);
                     cheapest(costs, la, lb, out, lim).0
                 };
+                let stats_run = |joint: &Joint| run(&reader, pair, by_stats(joint), limit).0;
                 let (p_stale, p_kept) = (by_stats(&stale), by_stats(&kept));
                 let choose = |est: bool| {
                     probe_with(engine, &reader, pair, label_rows, costs, lim, true, est)
                 };
+                let pick = || bounded(engine, &reader, pair, label_rows, costs, lim);
                 let each = |est: bool| run_reusing(&reader, pair, &choose(est), limit).0;
+                let rule = || run_reusing(&reader, pair, &pick(), limit).0;
                 assert_eq!(each(false).as_slice(), expected, "each {:?}", probes[k]);
                 assert_eq!(each(true).as_slice(), expected, "each+est {:?}", probes[k]);
-                let (seen, seen_est) = (choose(false), choose(true));
+                assert_eq!(rule().as_slice(), expected, "bounded {:?}", probes[k]);
+                let (seen, seen_est, seen_rule) = (choose(false), choose(true), pick());
                 let took = [
                     best,
-                    time(|| run(&reader, pair, p_stale, limit)),
-                    time(|| run(&reader, pair, p_kept, limit)),
+                    time(|| stats_run(&stale)),
+                    time(|| stats_run(&kept)),
                     time(|| each(false)),
                     time(|| each(true)),
+                    time(rule),
                 ];
                 for (total, t) in totals.iter_mut().zip(took) {
                     *total += t;
                 }
                 println!(
-                    "     {page_name:<10} {:?}: {} matches  best {:.1?}  stale {} {:.1?}  kept {} {:.1?}  each {} {:.1?} ({:?}/{:?}, {} probed)  each+est {} {:.1?}",
+                    "     {page_name:<10} {:?}: {} matches  best {:.1?}  stale {} {:.1?}  kept {} {:.1?}  each {} {:.1?} ({:?}/{:?}, {} probed)  each+est {} {:.1?}  bounded {} {:.1?} ({} probed)",
                     probes[k],
                     oracles[k].len(),
                     took[0],
@@ -1682,15 +1739,19 @@ fn drift() {
                     seen.probed,
                     seen_est.path.name(),
                     took[4],
+                    seen_rule.path.name(),
+                    took[5],
+                    seen_rule.probed,
                 );
             }
             let regret = |t: Duration| t.as_secs_f64() / totals[0].as_secs_f64();
             println!(
-                "     {page_name:<10} regret  stale {:.2}  kept {:.2}  each {:.2}  each+est {:.2}",
+                "     {page_name:<10} regret  stale {:.2}  kept {:.2}  each {:.2}  each+est {:.2}  bounded {:.2}",
                 regret(totals[1]),
                 regret(totals[2]),
                 regret(totals[3]),
                 regret(totals[4]),
+                regret(totals[5]),
             );
         }
     }
@@ -1709,10 +1770,11 @@ const C_ROUND_WRITES: usize = 6_000;
 const C_PACE: Duration = Duration::from_millis(800);
 
 /// Per page: the summed times of the best forced path, the stale and the
-/// kept statistics, `each` and `each+est`; the probe alone; queries.
+/// kept statistics, `each`, `each+est` and `bounded`, each with its choice;
+/// the probe alone; queries.
 #[derive(Default)]
 struct Tally {
-    totals: [Duration; 5],
+    totals: [Duration; 6],
     probe: Duration,
     runs: usize,
 }
@@ -1768,8 +1830,14 @@ fn c_round(ctx: &Ctx<'_>, tallies: &mut [Tally; 2], paths: &mut Vec<PathKind>) {
                 let (la, lb, out) = joint.lens(x, y);
                 cheapest(ctx.costs, la, lb, out, lim).0
             };
-            let p_stale = by_stats(ctx.stale);
-            let p_kept = by_stats(&ctx.kept.lock());
+            // The kept statistics are read under their lock, released before
+            // the plan runs; the read, the lock and the pricing are inside
+            // the timed call, as every other policy's choice is.
+            let stale_run = || run(&reader, &pair, by_stats(ctx.stale), limit).0;
+            let kept_run = || {
+                let path = by_stats(&ctx.kept.lock());
+                run(&reader, &pair, path, limit).0
+            };
             let choose = |est: bool| {
                 probe_with(
                     engine,
@@ -1782,18 +1850,24 @@ fn c_round(ctx: &Ctx<'_>, tallies: &mut [Tally; 2], paths: &mut Vec<PathKind>) {
                     est,
                 )
             };
+            let pick = || bounded(engine, &reader, &pair, ctx.label_rows, ctx.costs, lim);
             let each = |est: bool| run_reusing(&reader, &pair, &choose(est), limit).0;
+            let rule = || run_reusing(&reader, &pair, &pick(), limit).0;
+            assert_eq!(stale_run(), expected, "stale {:?}", (x, y));
+            assert_eq!(kept_run(), expected, "kept {:?}", (x, y));
             assert_eq!(each(false), expected, "each {:?}", (x, y));
             assert_eq!(each(true), expected, "each+est {:?}", (x, y));
+            assert_eq!(rule(), expected, "bounded {:?}", (x, y));
             if limit == usize::MAX {
                 paths.push(choose(true).path);
             }
             let took = [
                 best,
-                time(|| run(&reader, &pair, p_stale, limit)),
-                time(|| run(&reader, &pair, p_kept, limit)),
+                time(stale_run),
+                time(kept_run),
                 time(|| each(false)),
                 time(|| each(true)),
+                time(rule),
             ];
             for (total, t) in tally.totals.iter_mut().zip(took) {
                 *total += t;
@@ -1823,12 +1897,13 @@ fn c_phase(ctx: &Ctx<'_>, name: &str, mut round: impl FnMut(&mut [Tally; 2], &mu
         let regret = |i: usize| tally.totals[i].as_secs_f64() / base;
         let per = |d: Duration| d / tally.runs as u32;
         println!(
-            "   {name:<20} {page:<10} best {:.1?}/query  regret stale {:.2}  kept {:.2}  each {:.2}  each+est {:.2}  probe {:.1?}/query",
+            "   {name:<20} {page:<10} best {:.1?}/query  regret stale {:.2}  kept {:.2}  each {:.2}  each+est {:.2}  bounded {:.2}  probe {:.1?}/query",
             per(tally.totals[0]),
             regret(1),
             regret(2),
             regret(3),
             regret(4),
+            regret(5),
             per(tally.probe),
         );
     }
