@@ -1,7 +1,6 @@
 target/
 .git/
 .github/
-arch/
 benches/
 docs/
 examples/
@@ -13,4 +12,6 @@ deploy/k8s/
 *.md
 !README.md
 .cargo/
+# The linker selection the build uses.
+!.cargo/config.toml
 sdk/

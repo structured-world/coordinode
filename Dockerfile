@@ -17,21 +17,23 @@ FROM rust:1-trixie AS builder
 # authoritative for the build, and a base image on the same channel needs no
 # second toolchain pulled at build time.
 
+# mold: the project's cargo config links with it on Linux.
 RUN apt-get update && apt-get install -y --no-install-recommends \
         protobuf-compiler \
         libprotobuf-dev \
+        mold \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /build
 
 COPY rust-toolchain.toml /build/
+# The cargo config selects the mold linker for Linux targets.
+COPY .cargo/config.toml /build/.cargo/config.toml
 
 # Copy proto submodule + workspace
 COPY proto/ /build/proto/
 COPY Cargo.toml Cargo.lock /build/
 COPY crates/ /build/crates/
-# openraft's source: the workspace depends on it by path.
-COPY vendor/ /build/vendor/
 # Integration test crate is a workspace member: Cargo needs its Cargo.toml
 # for workspace resolution even when building only the server binary.
 # The test code itself is not compiled during Docker build.

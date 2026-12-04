@@ -160,10 +160,12 @@ jobs:
     steps:
       - name: Install build and packaging tools
         run: |
-          # gcc links the binary; git lets checkout fetch the proto submodule.
+          # gcc drives the link and mold performs it (the project's cargo
+          # config selects mold on Linux); git lets checkout fetch the proto
+          # submodule; unzip unpacks the protoc release.
           dnf install -y --setopt=install_weak_deps=False \
             rpm-build rpmdevtools systemd-rpm-macros findutils tar \
-            gcc git
+            gcc mold git unzip
           rpmdev-setuptree
 
       - uses: actions/checkout@v6
@@ -291,11 +293,13 @@ jobs:
         run: |
           apt-get update
           # build-essential satisfies the implicit Build-Depends pulled in by
-          # debhelper-compat (= 13) and links the binary; git lets checkout
-          # fetch the proto submodule; curl installs rustup.
+          # debhelper-compat (= 13) and drives the link, which mold performs
+          # (the project's cargo config selects it on Linux); git lets
+          # checkout fetch the proto submodule; curl installs rustup; unzip
+          # unpacks the protoc release.
           apt-get install -y --no-install-recommends \
             debhelper dpkg-dev ca-certificates findutils \
-            build-essential adduser git curl
+            build-essential mold adduser git curl unzip
 
       - uses: actions/checkout@v6
         with:
