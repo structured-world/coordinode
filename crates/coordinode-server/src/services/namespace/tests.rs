@@ -81,6 +81,8 @@ async fn typed_reads_see_their_own_namespace_alone() {
         // The text worker indexes in the background.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
         loop {
+            // What this attempt saw, so a timeout says why it never settled.
+            let mut last;
             let hits = |term: &str| {
                 text_svc.text_search(in_ns(
                     namespace,
@@ -103,8 +105,15 @@ async fn typed_reads_see_their_own_namespace_alone() {
                         .is_some_and(|info| info.reason == "TEXT_INDEX_NOT_READY")
             };
             let own = match hits(word).await {
-                Ok(answer) => answer.into_inner().results,
-                Err(status) if not_ready(&status) => Vec::new(),
+                Ok(answer) => {
+                    let results = answer.into_inner().results;
+                    last = format!("own words found {} of 2", results.len());
+                    results
+                }
+                Err(status) if not_ready(&status) => {
+                    last = format!("own words refused: {}", status.message());
+                    Vec::new()
+                }
                 Err(status) => panic!("text search: {status:?}"),
             };
             if own.len() == 2 {
@@ -114,11 +123,16 @@ async fn typed_reads_see_their_own_namespace_alone() {
                         assert!(foreign.is_empty(), "{namespace} finds another's words");
                         break;
                     }
-                    Err(status) if not_ready(&status) => {}
+                    Err(status) if not_ready(&status) => {
+                        last = format!("other words refused: {}", status.message());
+                    }
                     Err(status) => panic!("text search: {status:?}"),
                 }
             }
-            assert!(std::time::Instant::now() < deadline, "never indexed");
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{namespace} never indexed; last attempt: {last}"
+            );
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
     }
