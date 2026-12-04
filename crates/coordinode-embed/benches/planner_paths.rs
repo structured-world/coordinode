@@ -40,10 +40,9 @@
 //! label pass (the broad cost-based comparison point), and a fresh choice
 //! per execution. A drift part moves values between executions and
 //! compares those statistics left as built, kept current on every write
-//! (upkeep timed), the per-execution probe, and `bounded`, the single rule:
-//! only cheap statistics, a probe only where no memtable data and no table
-//! tombstones bound its physical work, capped prefixes as lower bounds, and
-//! otherwise the merge at once. A concurrent part runs the
+//! (upkeep timed), the per-execution probe, and `bounded`: a probe only on
+//! an empty memtable and tombstone-free tables, capped prefixes as lower
+//! bounds, otherwise the merge at once. A concurrent part runs the
 //! same choices while a writer commits on another thread: every policy
 //! checked against every forced path on the pinned snapshot, regret, probe
 //! cost, choice flips and the writer's rate beside the reader. A search part counts the
@@ -813,18 +812,17 @@ fn probe_with(
     from_prefixes(xs, ys, done, known, label_rows, costs, limit)
 }
 
-/// The single selection rule. Only statistics known to be cheap: the
-/// counter check, and the SST range estimates when the index tree holds no
-/// memtable data (no memtable walk is ever paid for a choice). A probe only
-/// where its physical work is bounded: no memtable data and no tombstones in
-/// the tree's tables, so every entry it visits is live and it visits at most
-/// `PROBE + 1` per list (a timer around an uninterruptible `next()` bounds
-/// nothing). Two prefixes that both reach the cap are lower bounds and are
-/// priced by the estimates, never by the node-id span they cover. Where no
-/// such probe is possible and the estimates settle nothing, the merge runs
-/// at once: it reads each list at most once in node order and records only
-/// for matches, so lengths that are unknown cannot make it read every record
-/// of a long list, which a residual plan on the wrong list does.
+/// A variant that probes only when the index tree holds no memtable data
+/// and its tables hold no tombstones, and otherwise runs the merge at once.
+/// Two prefixes that both reach the cap are lower bounds, priced by the
+/// table estimates, never by the node-id span they cover. The conditions do
+/// not bound the probe's or the estimate's physical work: `PROBE + 1` caps
+/// the logical ids returned, while rows newer than the snapshot and older
+/// versions of a key can still precede the first visible entry, and a
+/// writer can fill the memtable between the counter check and the estimate.
+/// The merge reads each list at most once in node order and records only
+/// for matches, so unknown lengths cannot make it read every record of a
+/// long list, which a residual plan on the wrong list does.
 fn bounded(
     engine: &StorageEngine,
     reader: &Reader<'_>,
