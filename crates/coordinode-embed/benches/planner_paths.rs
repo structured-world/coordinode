@@ -40,7 +40,10 @@
 //! label pass (the broad cost-based comparison point), and a fresh choice
 //! per execution. A drift part moves values between executions and
 //! compares those statistics left as built, kept current on every write
-//! (upkeep timed), and the per-execution probe. A search part counts the
+//! (upkeep timed), and the per-execution probe. A concurrent part runs the
+//! same choices while a writer commits on another thread: every policy
+//! checked against every forced path on the pinned snapshot, regret, probe
+//! cost, choice flips and the writer's rate beside the reader. A search part counts the
 //! join pairs an exhaustive bushy enumeration costs against greedy ordering
 //! for chain, star and clique graphs, and the plan cost greedy gives up.
 //!
@@ -51,7 +54,7 @@
 //! policy's check and the bounded probe against its size.
 //!
 //! Run: cargo bench -p coordinode-embed --bench planner_paths
-//! (`PLANNER_PATHS=cases|hot|sequence|drift|search` runs one part only).
+//! (`PLANNER_PATHS=cases|hot|sequence|drift|concurrent|search` runs one part only).
 
 #![allow(
     clippy::expect_used,
@@ -65,6 +68,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::ops::Bound;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use coordinode_core::graph::node::{NodeId, NodeRecord, encode_node_key};
@@ -1578,7 +1582,7 @@ fn drift() {
     };
     let mut kept = stale.clone();
     let movers: Vec<usize> = (0..S_NODES).filter(|&i| values[i].0 == 3).collect();
-    let probes = [(1, 2), (1, 3), (2, 1), (3, 1)];
+    let probes = C_PROBES;
     println!("== drift: a = 3 -> a = 1 between executions, statistics built when flushed");
     let mut moved = 0usize;
     for target in [0usize, 2_000, 10_000, 30_000] {
@@ -1690,6 +1694,319 @@ fn drift() {
             );
         }
     }
+}
+
+/// Value pairs the drift and concurrent parts choose for.
+const C_PROBES: [(i64, i64); 4] = [(1, 2), (1, 3), (2, 1), (3, 1)];
+/// Nodes per commit of the concurrent writer.
+const C_CHUNK: usize = 500;
+/// Measured rounds per phase of the concurrent part.
+const C_ROUNDS: usize = 4;
+/// Nodes the concurrent writer moves at most per round.
+const C_ROUND_WRITES: usize = 6_000;
+/// Pause after each commit of the writer that runs beside the reader: a
+/// round (about 8 s) then sees a commit about every second.
+const C_PACE: Duration = Duration::from_millis(800);
+
+/// Per page: the summed times of the best forced path, the stale and the
+/// kept statistics, `each` and `each+est`; the probe alone; queries.
+#[derive(Default)]
+struct Tally {
+    totals: [Duration; 5],
+    probe: Duration,
+    runs: usize,
+}
+
+/// What a round of the concurrent part reads with.
+struct Ctx<'a> {
+    engine: &'a StorageEngine,
+    field_a: u32,
+    field_b: u32,
+    label_rows: f64,
+    costs: Costs,
+    stale: &'a Joint,
+    kept: &'a parking_lot::Mutex<Joint>,
+}
+
+/// One round: a snapshot pinned, every pair of [`C_PROBES`] run by every
+/// forced path and chosen by every policy on it. All of them must return the
+/// same nodes on that snapshot, whatever the writer commits meanwhile. The
+/// full-drain `each+est` choice of each pair goes to `paths`.
+fn c_round(ctx: &Ctx<'_>, tallies: &mut [Tally; 2], paths: &mut Vec<PathKind>) {
+    let engine = ctx.engine;
+    let (snap, _pin) = engine.pin_latest_snapshot();
+    let reader = Reader {
+        engine,
+        snap,
+        shard: shard_of(engine, snap),
+    };
+    for (slot, limit) in [PAGE, usize::MAX].into_iter().enumerate() {
+        let lim = limit as f64;
+        let tally = &mut tallies[slot];
+        for &(x, y) in &C_PROBES {
+            let pair = Pair {
+                a: locate_value(engine, snap, S_MARK, x),
+                b: locate_value(engine, snap, S_MARK + 1, y),
+                field_a: ctx.field_a,
+                field_b: ctx.field_b,
+                value_a: x,
+                value_b: y,
+            };
+            let expected = run(&reader, &pair, PathKind::ALL[0], limit).0;
+            let mut best = Duration::MAX;
+            for path in PathKind::ALL {
+                assert_eq!(
+                    run(&reader, &pair, path, limit).0,
+                    expected,
+                    "{} on {:?}",
+                    path.name(),
+                    (x, y)
+                );
+                best = best.min(time(|| run(&reader, &pair, path, limit)));
+            }
+            let by_stats = |joint: &Joint| {
+                let (la, lb, out) = joint.lens(x, y);
+                cheapest(ctx.costs, la, lb, out, lim).0
+            };
+            let p_stale = by_stats(ctx.stale);
+            let p_kept = by_stats(&ctx.kept.lock());
+            let choose = |est: bool| {
+                probe_with(
+                    engine,
+                    &reader,
+                    &pair,
+                    ctx.label_rows,
+                    ctx.costs,
+                    lim,
+                    true,
+                    est,
+                )
+            };
+            let each = |est: bool| run_reusing(&reader, &pair, &choose(est), limit).0;
+            assert_eq!(each(false), expected, "each {:?}", (x, y));
+            assert_eq!(each(true), expected, "each+est {:?}", (x, y));
+            if limit == usize::MAX {
+                paths.push(choose(true).path);
+            }
+            let took = [
+                best,
+                time(|| run(&reader, &pair, p_stale, limit)),
+                time(|| run(&reader, &pair, p_kept, limit)),
+                time(|| each(false)),
+                time(|| each(true)),
+            ];
+            for (total, t) in tally.totals.iter_mut().zip(took) {
+                *total += t;
+            }
+            tally.probe += time(|| choose(true));
+            tally.runs += 1;
+        }
+    }
+}
+
+/// Run [`C_ROUNDS`] rounds through `round` and print the phase: regret per
+/// page, the probe's own cost, and how often the full-drain choice of a pair
+/// changed between consecutive rounds.
+fn c_phase(ctx: &Ctx<'_>, name: &str, mut round: impl FnMut(&mut [Tally; 2], &mut Vec<PathKind>)) {
+    let mut tallies = [Tally::default(), Tally::default()];
+    let mut paths = Vec::new();
+    let started = Instant::now();
+    for _ in 0..C_ROUNDS {
+        round(&mut tallies, &mut paths);
+    }
+    println!(
+        "   {name:<20} {C_ROUNDS} rounds in {:.1?}",
+        started.elapsed()
+    );
+    for (tally, page) in tallies.iter().zip(["first page", "full"]) {
+        let base = tally.totals[0].as_secs_f64();
+        let regret = |i: usize| tally.totals[i].as_secs_f64() / base;
+        let per = |d: Duration| d / tally.runs as u32;
+        println!(
+            "   {name:<20} {page:<10} best {:.1?}/query  regret stale {:.2}  kept {:.2}  each {:.2}  each+est {:.2}  probe {:.1?}/query",
+            per(tally.totals[0]),
+            regret(1),
+            regret(2),
+            regret(3),
+            regret(4),
+            per(tally.probe),
+        );
+    }
+    let n = C_PROBES.len();
+    let changes = (n..paths.len())
+        .filter(|&k| paths[k] != paths[k - n])
+        .count();
+    println!(
+        "   {name:<20} full-drain each+est choice changed {changes} times over {} round transitions of {n} pairs  memtable {}",
+        C_ROUNDS - 1,
+        !memtable_empty(ctx.engine)
+    );
+}
+
+/// Move `movers` between `a = 3` and `a = 1`, [`C_CHUNK`] nodes per commit,
+/// back and forth until `stop` or `budget` nodes moved; the kept statistics
+/// follow each commit under their lock, `pace` passes after each. Returns the
+/// nodes moved, the time spent in the commits and the upkeep time.
+fn write_until(
+    db: &mut Database,
+    movers: &[usize],
+    to_one: &mut bool,
+    kept: &parking_lot::Mutex<Joint>,
+    stop: &AtomicBool,
+    budget: usize,
+    pace: Duration,
+) -> (usize, Duration, Duration) {
+    let (mut moved, mut committing, mut upkeep) = (0usize, Duration::ZERO, Duration::ZERO);
+    'writing: loop {
+        let (from, to) = if *to_one { (3, 1) } else { (1, 3) };
+        for chunk in movers.chunks(C_CHUNK) {
+            if stop.load(Ordering::Relaxed) || moved >= budget {
+                break 'writing;
+            }
+            let list: Vec<String> = chunk.iter().map(ToString::to_string).collect();
+            let t = Instant::now();
+            db.execute_cypher(&format!(
+                "MATCH (n:S) WHERE n.i IN [{}] SET n.a = {to}",
+                list.join(", ")
+            ))
+            .expect("move");
+            committing += t.elapsed();
+            let t = Instant::now();
+            {
+                let mut joint = kept.lock();
+                for &i in chunk {
+                    let b = s_values(i).1;
+                    joint.add(from, b, -1);
+                    joint.add(to, b, 1);
+                }
+            }
+            upkeep += t.elapsed();
+            moved += chunk.len();
+            std::thread::sleep(pace);
+        }
+        // A pass that completed leaves every mover on `to`; a stopped one
+        // leaves part of them on `from`, which the next pass skips over
+        // harmlessly (its SET writes the value the node already holds).
+        *to_one = !*to_one;
+    }
+    (moved, committing, upkeep)
+}
+
+/// A writer commits while plans are chosen and run. Choice and execution
+/// share one pinned snapshot, so every policy must still return what every
+/// forced path returns on it; the part measures what the writer costs them:
+/// regret against the best forced path on the same snapshot, the probe's
+/// own time, how often a pair's choice flips between rounds, the writer's
+/// rate alone and beside the reader, and the upkeep of statistics kept
+/// current under a lock the reader also takes. Phases: quiet on flushed
+/// data, quiet after the writes (the memtable holds them), writer running.
+fn concurrent() {
+    let dir = tempfile::tempdir_in(".").expect("tempdir");
+    let mut db = Database::open(dir.path()).expect("open");
+    let ids = load_s(&mut db);
+    db.engine()
+        .persist_partition(Partition::Idx)
+        .expect("flush");
+    db.engine()
+        .persist_partition(Partition::Node)
+        .expect("flush");
+    let interner = db.interner().expect("interner");
+    let (field_a, field_b) = (
+        interner.lookup("a").expect("field"),
+        interner.lookup("b").expect("field"),
+    );
+    let label_rows = *db.label_counts().expect("counts").get("S").expect("S") as f64;
+    let engine = db.engine_handle();
+    let (stale, costs) = {
+        let (snap, _pin) = engine.pin_latest_snapshot();
+        let reader = Reader {
+            engine: &engine,
+            snap,
+            shard: shard_of(&engine, snap),
+        };
+        let cal = Pair {
+            a: locate_value(&engine, snap, S_MARK, 2),
+            b: locate_value(&engine, snap, S_MARK + 1, 2),
+            field_a,
+            field_b,
+            value_a: 2,
+            value_b: 2,
+        };
+        let out = (0..S_NODES).filter(|&i| s_values(i) == (2, 2)).count() as f64;
+        (
+            Joint::build(&reader, &ids, field_a, field_b),
+            calibrate(&reader, &cal, 10_000.0, out),
+        )
+    };
+    let kept = parking_lot::Mutex::new(stale.clone());
+    let movers: Vec<usize> = (0..S_NODES)
+        .filter(|&i| s_values(i).0 == 3)
+        .take(10_000)
+        .collect();
+    let ctx = Ctx {
+        engine: &engine,
+        field_a,
+        field_b,
+        label_rows,
+        costs,
+        stale: &stale,
+        kept: &kept,
+    };
+    let stop = AtomicBool::new(false);
+    let mut to_one = true;
+    println!(
+        "== concurrent: a writer moves {} nodes a = 3 <-> a = 1, {C_CHUNK} per commit, while plans are chosen and run",
+        movers.len()
+    );
+    c_phase(&ctx, "quiet, flushed", |t, p| c_round(&ctx, t, p));
+    let rate = |(moved, spent, upkeep): (usize, Duration, Duration)| {
+        format!(
+            "{:.0} nodes/s committed ({moved} moved, {spent:.1?} in commits), kept upkeep {:.2?} per node",
+            moved as f64 / spent.as_secs_f64(),
+            upkeep / moved.max(1) as u32
+        )
+    };
+    let alone = write_until(
+        &mut db,
+        &movers,
+        &mut to_one,
+        &kept,
+        &stop,
+        C_ROUND_WRITES,
+        Duration::ZERO,
+    );
+    println!("   writer alone: {}", rate(alone));
+    c_phase(&ctx, "quiet, after writes", |t, p| c_round(&ctx, t, p));
+    // Each round gets a writer of its own, paced at one commit per
+    // C_PACE and bounded by a budget, so it writes through the round while
+    // the versions it leaves stay bounded; a round that outlasts the budget
+    // is counted as not fully overlapped.
+    let (mut beside, mut overlapped) = ((0usize, Duration::ZERO, Duration::ZERO), 0usize);
+    c_phase(&ctx, "writer running", |t, p| {
+        stop.store(false, Ordering::Relaxed);
+        let (moved, spent, upkeep) = std::thread::scope(|s| {
+            let writer = s.spawn(|| {
+                write_until(
+                    &mut db,
+                    &movers,
+                    &mut to_one,
+                    &kept,
+                    &stop,
+                    C_ROUND_WRITES,
+                    C_PACE,
+                )
+            });
+            c_round(&ctx, t, p);
+            stop.store(true, Ordering::Relaxed);
+            writer.join().expect("writer")
+        });
+        overlapped += usize::from(moved < C_ROUND_WRITES);
+        beside = (beside.0 + moved, beside.1 + spent, beside.2 + upkeep);
+    });
+    println!(
+        "   writer beside the reader: {}; writing through the whole round in {overlapped} of {C_ROUNDS} rounds",
+        rate(beside)
+    );
 }
 
 /// A join graph for the search-space part: base cardinalities and the
@@ -1948,6 +2265,9 @@ fn main() {
     }
     if part("drift") {
         drift();
+    }
+    if part("concurrent") {
+        concurrent();
     }
     if part("search") {
         search();
