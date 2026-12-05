@@ -4620,6 +4620,168 @@ async fn a_member_out_of_command_slots_refuses_every_command_before_it_runs() {
     assert_eq!(rows.len(), 1, "nothing of the refused commands ran");
 }
 
+/// A write whose statement time runs out after it was handed to consensus
+/// (its entry committed, its apply held) ends at its statement time with
+/// DEADLINE_EXCEEDED, reason WRITE_OUTCOME_UNKNOWN, cause STATEMENT_DEADLINE,
+/// and keeps its operation: once the apply goes on, the operation resolves
+/// to its commit, and a retry under the same reference is answered with
+/// that outcome and writes nothing again. A write that must first register
+/// a new name ends at its statement time too, with QUERY_DEADLINE_EXCEEDED:
+/// its own write was not handed over. Before, both waited out the
+/// proposal's own retries, about half a minute, and the second ended
+/// INTERNAL.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_write_timed_out_after_submission_keeps_its_operation_outcome() {
+    use crate::proto::operation as wire;
+    use crate::proto::operation::operation_service_server::OperationService;
+    use tonic_types::StatusExt;
+
+    let (svc, _node, _dir) = test_service_raft().await;
+    let executor = svc.executor.clone();
+    let operations = crate::services::operation::OperationServiceImpl::new(executor.clone());
+    let issuer = vec![0x5a; 16];
+    let enrolled = operations
+        .enroll_issuer(Request::new(wire::EnrollIssuerRequest {
+            issuer: issuer.clone(),
+        }))
+        .await
+        .expect("enroll")
+        .into_inner();
+    let op = wire::OperationRef {
+        issuer,
+        incarnation: enrolled.incarnation,
+        sequence: enrolled.next_sequence,
+        deployment: enrolled.deployment,
+    };
+    let write = |timeout_ms: Option<u64>| {
+        let mut request = cypher_request("CREATE (:AfterSubmit {k: 1})");
+        request.get_mut().operation = Some(op.clone());
+        request.get_mut().statement_timeout_ms = timeout_ms;
+        request
+    };
+    // Its names registered now, so the write under test registers none.
+    svc.execute_cypher(cypher_request("CREATE (:AfterSubmit {k: 0})"))
+        .await
+        .expect("seed");
+
+    // Hold apply: the write's entry commits, its apply waits.
+    let engine = executor.database().read().engine_shared();
+    let gate = engine.raft_fence().expect("Raft apply gate");
+    let (held_tx, held_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let holder = tokio::task::spawn_blocking(move || {
+        let mut held_tx = Some(held_tx);
+        gate.with_applies_paused(&mut |_, _| {
+            held_tx
+                .take()
+                .expect("one callback")
+                .send(())
+                .expect("held");
+            release_rx.recv().expect("release apply");
+            Ok(())
+        })
+        .expect("hold apply");
+    });
+    held_rx.await.expect("apply is held");
+
+    let started = std::time::Instant::now();
+    let timed = tokio::time::timeout(
+        Duration::from_secs(20),
+        svc.execute_cypher(write(Some(300))),
+    )
+    .await
+    .expect("the statement time ends the write");
+    let timed_took = started.elapsed();
+    // A new name to register: its registration waits on the held apply.
+    let mut fresh = cypher_request("CREATE (:NeverRegistered {fresh: 1})");
+    fresh.get_mut().statement_timeout_ms = Some(300);
+    let started = std::time::Instant::now();
+    let registering = tokio::time::timeout(Duration::from_secs(20), svc.execute_cypher(fresh))
+        .await
+        .expect("the statement time ends the registration");
+    let registering_took = started.elapsed();
+    release_tx.send(()).expect("release apply");
+    holder.await.expect("holder");
+
+    let timed = timed.expect_err("its time ran out after submission");
+    assert_eq!(timed.code(), tonic::Code::DeadlineExceeded, "{timed:?}");
+    let info = timed
+        .get_error_details()
+        .error_info()
+        .cloned()
+        .expect("ErrorInfo");
+    assert_eq!(info.reason, "WRITE_OUTCOME_UNKNOWN", "{timed:?}");
+    assert_eq!(info.metadata["cause"], "STATEMENT_DEADLINE");
+    assert!(
+        timed_took < Duration::from_secs(5),
+        "ended at its statement time, not the proposal's retries: {timed_took:?}"
+    );
+
+    let registering = registering.expect_err("its time ran out registering a name");
+    assert_eq!(
+        registering.code(),
+        tonic::Code::DeadlineExceeded,
+        "{registering:?}"
+    );
+    assert_eq!(
+        registering
+            .get_error_details()
+            .error_info()
+            .expect("ErrorInfo")
+            .reason,
+        "QUERY_DEADLINE_EXCEEDED"
+    );
+    assert!(
+        registering_took < Duration::from_secs(5),
+        "ended at its statement time: {registering_took:?}"
+    );
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let resolved = loop {
+        let resolved = operations
+            .resolve_operation(Request::new(wire::ResolveOperationRequest {
+                operation: Some(op.clone()),
+                exclude: false,
+            }))
+            .await
+            .expect("resolve")
+            .into_inner();
+        if resolved.state() == wire::OperationState::Committed {
+            break resolved;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the operation never resolved to its commit: {resolved:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert!(resolved.commit_ts > 0);
+
+    let retried = svc
+        .execute_cypher(write(None))
+        .await
+        .expect_err("a retry is answered with the outcome");
+    assert_eq!(
+        retried.code(),
+        tonic::Code::FailedPrecondition,
+        "{retried:?}"
+    );
+    let info = retried
+        .get_error_details()
+        .error_info()
+        .cloned()
+        .expect("ErrorInfo");
+    assert_eq!(info.reason, "OPERATION_SETTLED");
+    assert_eq!(info.metadata["outcome"], "COMMITTED");
+    let rows = svc
+        .execute_cypher(cypher_request("MATCH (n:AfterSubmit) RETURN n"))
+        .await
+        .expect("read")
+        .into_inner()
+        .rows;
+    assert_eq!(rows.len(), 2, "the seed, and the write once");
+}
+
 /// A member out of command slots with room to wait holds an ordinary command
 /// instead of refusing it, whichever way it arrives: with its one slot held,
 /// a unary call and a session statement wait, holding no thread, and both run

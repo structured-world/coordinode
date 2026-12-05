@@ -228,6 +228,7 @@ fn unknown_outcome_to_wire(cause: UnknownOutcome) -> wire::write_outcome_unknown
         UnknownOutcome::WriteConcernTimeout { timeout_ms } => {
             Cause::WriteConcernTimeoutMs(timeout_ms)
         }
+        UnknownOutcome::StatementDeadline { waited_ms } => Cause::StatementDeadlineMs(waited_ms),
     }
 }
 
@@ -239,6 +240,7 @@ fn unknown_outcome_from_wire(cause: wire::write_outcome_unknown::Cause) -> Unkno
         Cause::WriteConcernTimeoutMs(timeout_ms) => {
             UnknownOutcome::WriteConcernTimeout { timeout_ms }
         }
+        Cause::StatementDeadlineMs(waited_ms) => UnknownOutcome::StatementDeadline { waited_ms },
     }
 }
 

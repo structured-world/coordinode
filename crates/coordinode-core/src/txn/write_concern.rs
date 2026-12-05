@@ -108,6 +108,26 @@ pub struct WriteConcern {
 }
 
 impl WriteConcern {
+    /// This concern with its wait for the acknowledgement cut at `left`,
+    /// what remains of the statement's time, when that comes first; and
+    /// whether it does, so a wait that runs out is told apart from the
+    /// concern's own timeout. A shorter timeout of the concern's own stays.
+    /// A remainder under a millisecond counts as one: the wait still ends.
+    #[must_use]
+    pub fn within(self, left: core::time::Duration) -> (Self, bool) {
+        let left_ms = u32::try_from(left.as_millis()).unwrap_or(u32::MAX).max(1);
+        if self.timeout_ms != 0 && self.timeout_ms <= left_ms {
+            return (self, false);
+        }
+        (
+            Self {
+                timeout_ms: left_ms,
+                ..self
+            },
+            true,
+        )
+    }
+
     /// `w: 0`: fire-and-forget, no acknowledgement.
     pub fn w0() -> Self {
         Self {

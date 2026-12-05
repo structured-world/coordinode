@@ -1269,6 +1269,18 @@ pub enum UnknownOutcome {
         /// The timeout, in milliseconds.
         timeout_ms: u32,
     },
+    /// The statement's own time ran out before the write was acknowledged:
+    /// the wait for the acknowledgement spends the statement's time, and
+    /// the write is not rolled back.
+    #[error(
+        "the statement's time ran out {waited_ms} ms after its write was handed to the log, \
+         before the write was acknowledged"
+    )]
+    StatementDeadline {
+        /// How long the write waited for its acknowledgement, in
+        /// milliseconds.
+        waited_ms: u32,
+    },
 }
 
 /// Error from the proposal pipeline.

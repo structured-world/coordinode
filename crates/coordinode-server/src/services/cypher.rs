@@ -693,19 +693,24 @@ pub(crate) fn db_error_to_status(err: DatabaseError) -> Status {
         // committed, so it is neither a refusal nor an abort.
         DatabaseError::WriteOutcomeUnknown { cause, transaction } => {
             use coordinode_core::txn::proposal::UnknownOutcome;
-            let cause = match cause {
-                UnknownOutcome::LeadershipLost { .. } => "LEADERSHIP_LOST",
-                UnknownOutcome::NotSeenCommitted { .. } => "NOT_SEEN_COMMITTED",
-                UnknownOutcome::WriteConcernTimeout { .. } => "WRITE_CONCERN_TIMEOUT",
+            let (cause, code) = match cause {
+                UnknownOutcome::LeadershipLost { .. } => ("LEADERSHIP_LOST", Code::Unavailable),
+                UnknownOutcome::NotSeenCommitted { .. } => {
+                    ("NOT_SEEN_COMMITTED", Code::Unavailable)
+                }
+                UnknownOutcome::WriteConcernTimeout { .. } => {
+                    ("WRITE_CONCERN_TIMEOUT", Code::Unavailable)
+                }
+                // The statement's time ran out: DEADLINE_EXCEEDED, as any
+                // statement past its time, with the reason saying the write
+                // was handed over and its operation tells its outcome.
+                UnknownOutcome::StatementDeadline { .. } => {
+                    ("STATEMENT_DEADLINE", Code::DeadlineExceeded)
+                }
             };
             let mut metadata = vec![("cause", cause.to_owned())];
             metadata.extend(transaction.map(|id| ("transaction", id.to_string())));
-            return status_with_reason(
-                Code::Unavailable,
-                rendered,
-                Reason::WriteOutcomeUnknown,
-                metadata,
-            );
+            return status_with_reason(code, rendered, Reason::WriteOutcomeUnknown, metadata);
         }
         // Nothing was applied and the retry is the whole transaction, or the
         // statement outside one: ABORTED, naming the transaction when there

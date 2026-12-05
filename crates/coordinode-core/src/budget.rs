@@ -210,6 +210,16 @@ impl QueryBudget {
         self.limit
     }
 
+    /// What is left of the query's time now: zero once its deadline has
+    /// passed, `None` when it has no deadline.
+    pub fn time_left(&self) -> Option<core::time::Duration> {
+        self.deadline.map(|(at, clock)| {
+            // Saturating by design: a deadline already passed leaves no
+            // time, not a negative amount.
+            core::time::Duration::from_nanos(at.saturating_sub(clock()))
+        })
+    }
+
     /// Bytes reserved now.
     pub fn memory_used(&self) -> u64 {
         self.used.load(Ordering::Acquire)

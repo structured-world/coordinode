@@ -229,10 +229,20 @@ impl FieldDictionary {
         // A registration promises nothing on its own: it is logged ahead of
         // every entry that uses its ids, so the sync those entries wait for
         // covers it, and a crash before that loses it together with them.
-        self.pipeline
-            .propose_with_concern(&proposal, &self.engine.bookkeeping_concern())
-            .map(|_| ())
-            .map_err(registration_refusal)
+        // Its wait spends the statement's time: one out of it ends there,
+        // its own write not yet handed over, whatever the registration
+        // comes to.
+        let (concern, cut_by_deadline) = match stop.and_then(QueryBudget::time_left) {
+            Some(left) => self.engine.bookkeeping_concern().within(left),
+            None => (self.engine.bookkeeping_concern(), false),
+        };
+        match self.pipeline.propose_with_concern(&proposal, &concern) {
+            Ok(_) => Ok(()),
+            Err(ProposalError::WriteConcernTimeout { .. }) if cut_by_deadline => {
+                Err(DictionaryError::Stopped(BudgetStop::Deadline))
+            }
+            Err(e) => Err(registration_refusal(e)),
+        }
     }
 
     fn view_or_err(&self) -> Result<FieldInterner, DictionaryError> {

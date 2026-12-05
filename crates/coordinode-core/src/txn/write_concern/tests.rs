@@ -1,5 +1,44 @@
 use super::*;
 
+/// A concern's wait is cut at what is left of the statement's time when
+/// that comes first, saying so; a shorter timeout of its own stays, and a
+/// remainder under a millisecond still ends the wait.
+#[test]
+fn a_concerns_wait_is_cut_at_the_statements_time() {
+    use core::time::Duration;
+    let none = WriteConcern::default();
+    assert_eq!(
+        none.within(Duration::from_millis(250)),
+        (
+            WriteConcern {
+                timeout_ms: 250,
+                ..none
+            },
+            true
+        )
+    );
+    let short = WriteConcern {
+        timeout_ms: 100,
+        ..WriteConcern::acks(2)
+    };
+    assert_eq!(short.within(Duration::from_millis(250)), (short, false));
+    let long = WriteConcern {
+        timeout_ms: 1_000,
+        ..WriteConcern::w1()
+    };
+    assert_eq!(
+        long.within(Duration::from_millis(250)),
+        (
+            WriteConcern {
+                timeout_ms: 250,
+                ..long
+            },
+            true
+        )
+    );
+    assert_eq!(none.within(Duration::from_micros(10)).0.timeout_ms, 1);
+}
+
 /// Leaving both axes unset gives the safest concern: a majority, fsynced.
 #[test]
 fn default_is_majority_journaled() {

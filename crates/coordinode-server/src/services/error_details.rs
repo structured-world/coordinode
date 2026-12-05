@@ -342,11 +342,12 @@ pub enum Reason {
     /// through its operation, never by sending it again.
     RoutedOutcomeUnknown,
     /// A write was handed to the replication log and its outcome is unknown:
-    /// the leader stepped down while it waited, it was not seen committed, or
-    /// its write concern timed out. It may have committed, or may yet; it is
+    /// the leader stepped down while it waited, it was not seen committed, its
+    /// write concern timed out, or its statement's time ran out (then the
+    /// code is DEADLINE_EXCEEDED). It may have committed, or may yet; it is
     /// never rolled back. Metadata carries `cause` (LEADERSHIP_LOST,
-    /// NOT_SEEN_COMMITTED or WRITE_CONCERN_TIMEOUT) and `transaction` when it
-    /// was the commit of one. Terminal: its outcome is resolved through its
+    /// NOT_SEEN_COMMITTED, WRITE_CONCERN_TIMEOUT or STATEMENT_DEADLINE) and
+    /// `transaction` when it was the commit of one. Terminal: its outcome is resolved through its
     /// operation or by reading it back, never by sending it again blindly.
     WriteOutcomeUnknown,
     /// A blob write on a member of a group with other members: blob payload

@@ -187,6 +187,25 @@ fn the_deadline_is_checked_as_work_accrues() {
     assert_eq!(budget.check(), Err(BudgetStop::Deadline));
 }
 
+/// What is left of a query's time: the distance to its deadline, zero once
+/// passed, none without one.
+#[test]
+fn time_left_counts_down_to_zero_and_none_without_a_deadline() {
+    static NOW_LEFT: AtomicU64 = AtomicU64::new(0);
+    fn now() -> u64 {
+        NOW_LEFT.load(Ordering::Acquire)
+    }
+    let budget = QueryBudget::new(100).with_deadline(1_000_000, now);
+    NOW_LEFT.store(400_000, Ordering::Release);
+    assert_eq!(
+        budget.time_left(),
+        Some(core::time::Duration::from_nanos(600_000))
+    );
+    NOW_LEFT.store(2_000_000, Ordering::Release);
+    assert_eq!(budget.time_left(), Some(core::time::Duration::ZERO));
+    assert_eq!(QueryBudget::new(100).time_left(), None);
+}
+
 /// Work between checks is not interrupted, even past the deadline: the cost
 /// of a check is paid once per CHECK_EVERY units.
 #[test]

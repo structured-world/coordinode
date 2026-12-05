@@ -5273,7 +5273,18 @@ impl<'a> ExecutionContext<'a> {
         // Asked before the commit drains the buffers, which is the only
         // moment the answer exists.
         let wrote = !self.txn.write_buffer_is_empty() || self.txn.has_pending_merges();
-        let write_concern = self.write_concern;
+        // The wait for the write's acknowledgement spends what is left of
+        // the statement's time; a statement already out of it hands nothing
+        // over.
+        let (write_concern, cut_by_deadline) = match self.budget.time_left() {
+            Some(left) if wrote && left.is_zero() => {
+                return Err(ExecutionError::Budget(
+                    coordinode_core::budget::BudgetStop::Deadline,
+                ));
+            }
+            Some(left) => self.write_concern.within(left),
+            None => (self.write_concern, false),
+        };
         let ctx = coordinode_storage::engine::transaction::CommitContext {
             write_concern: &write_concern,
             pipeline: self.proposal_pipeline,
@@ -5282,6 +5293,20 @@ impl<'a> ExecutionContext<'a> {
         let outcome = match self.txn.commit(&ctx) {
             Ok(outcome) => outcome,
             Err(e) => {
+                // The statement's time, not the concern's own timeout, ended
+                // the wait: the write is handed over and may still commit.
+                use coordinode_core::txn::proposal::UnknownOutcome;
+                use coordinode_storage::engine::transaction::CommitError;
+                let e = match e {
+                    CommitError::OutcomeUnknown(UnknownOutcome::WriteConcernTimeout {
+                        timeout_ms,
+                    }) if cut_by_deadline => {
+                        CommitError::OutcomeUnknown(UnknownOutcome::StatementDeadline {
+                            waited_ms: timeout_ms,
+                        })
+                    }
+                    e => e,
+                };
                 let e = match self.explain_unique_refusal(e) {
                     Ok(explained) => return Err(explained),
                     Err(e) => e,
