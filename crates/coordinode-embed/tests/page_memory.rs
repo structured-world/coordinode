@@ -160,10 +160,13 @@ fn a_vector_index_read_refuses_candidates_before_reading_them_all() {
         db.execute_cypher(ddl).unwrap();
     }
     let body = "b".repeat(16 << 10);
-    for i in 0..2000 {
+    // Ten statements of two hundred records each: the same records as two
+    // thousand single creates, without parsing the 16 KiB literal per record.
+    for batch in 0..10 {
         db.execute_cypher(&format!(
-            "CREATE (:Doc {{title: '{body}', emb: [{}, 0.0]}})",
-            f64::from(i)
+            "UNWIND range({}, {}) AS i CREATE (:Doc {{title: '{body}', emb: [toFloat(i), 0.0]}})",
+            batch * 200,
+            batch * 200 + 199
         ))
         .unwrap();
     }

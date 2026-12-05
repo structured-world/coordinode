@@ -3202,9 +3202,7 @@ fn a_node_beside_a_removed_one_survives_its_neighbours_update() {
         ready.wait();
         failure
     });
-    if let Some(failure) = failure {
-        panic!("{failure}");
-    }
+    assert!(failure.is_none(), "{}", failure.as_deref().unwrap_or(""));
 }
 
 /// Removing the entry point hands it to a node that serves, so every other
