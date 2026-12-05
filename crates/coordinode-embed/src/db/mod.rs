@@ -1329,7 +1329,25 @@ impl Database {
         let text_coverage = Arc::new(coordinode_query::index::IndexCoverage::new(
             text_applied.position(),
         ));
-        let text_index_base = path.join("text_indexes");
+        // Each namespace numbers its own index generations, so two namespaces
+        // indexing one label and property name the same index directory: each
+        // keeps its indexes under a directory of its own.
+        let text_indexes = path.join("text_indexes");
+        if opens_deployment {
+            // Every index is rebuilt from the store when its namespace opens,
+            // and no namespace is open yet: what earlier runs left (dropped
+            // generations, namespaces since dropped) only takes room.
+            match std::fs::remove_dir_all(&text_indexes) {
+                Ok(()) => engine.footprints().removed_tree(&text_indexes),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => tracing::warn!(
+                    path = %text_indexes.display(),
+                    error = %e,
+                    "text index files of an earlier run could not be removed"
+                ),
+            }
+        }
+        let text_index_base = text_indexes.join(engine.namespace().as_raw().to_string());
         let text_index_registry = Arc::new(Self::load_text_indexes(
             &engine,
             &opened_view,

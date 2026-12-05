@@ -1738,3 +1738,131 @@ fn a_transaction_searches_the_index_at_its_own_snapshot() {
     );
     db.rollback_transaction(tx).expect("rollback");
 }
+
+/// Every file under `root`, recursively.
+fn files_under(root: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut found = Vec::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                pending.push(path);
+            } else {
+                found.push(path);
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+/// Two namespaces of one deployment each index the same label and property
+/// under the same catalog generation (each namespace numbers its own). The
+/// second namespace creating its index leaves the first one's folded files
+/// where they were: one namespace's index never replaces another's on disk.
+#[test]
+fn a_text_index_of_another_namespace_leaves_this_ones_files_alone() {
+    let (db, _dir) = open_db();
+    db.create_namespace("other").expect("create other");
+    let run = |db: &Database, query: &str| {
+        db.execute_cypher_shared(query, None, None, None, None)
+            .expect(query)
+    };
+    run(&db, "CREATE TEXT INDEX doc_body ON :Doc(body)");
+    run(&db, "CREATE (:Doc {body: 'shared alpha'})");
+
+    // The worker folds the write into the index's files in the background.
+    let coverage = db
+        .text_index_registry()
+        .coverage()
+        .expect("a worker maintains the text indexes");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !coverage.delta(1).is_empty() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the write was never folded"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let base = db.text_index_registry().base_dir().to_path_buf();
+    let folded = files_under(&base);
+    assert!(
+        !folded.is_empty(),
+        "the index keeps its files under {base:?}"
+    );
+
+    let other = db.session("other").expect("session of other");
+    run(&other, "CREATE TEXT INDEX doc_body ON :Doc(body)");
+    run(&other, "CREATE (:Doc {body: 'shared beta'})");
+
+    let gone: Vec<_> = folded.iter().filter(|path| !path.exists()).collect();
+    assert!(
+        gone.is_empty(),
+        "another namespace's index creation removed this one's files: {gone:?}"
+    );
+    let found = run(
+        &db,
+        "MATCH (n:Doc) WHERE text_match(n.body, 'alpha') RETURN n.body AS b",
+    );
+    assert_eq!(
+        found.rows.len(),
+        1,
+        "this namespace still finds its own document"
+    );
+    let found = run(
+        &db,
+        "MATCH (n:Doc) WHERE text_match(n.body, 'beta') RETURN n.body AS b",
+    );
+    assert!(found.rows.is_empty(), "nor another namespace's");
+}
+
+/// Text index files an earlier run left (a dropped generation, the files of
+/// a namespace since dropped) are removed when the database opens, and its
+/// indexes come back rebuilt from the store.
+#[test]
+fn text_index_files_of_an_earlier_run_are_removed_on_open() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    {
+        let db = Database::open(dir.path()).expect("open");
+        db.execute_cypher_shared(
+            "CREATE TEXT INDEX doc_body ON :Doc(body)",
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("index");
+        db.execute_cypher_shared(
+            "CREATE (:Doc {body: 'Rust graph engine'})",
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("write");
+    }
+    let stale = dir
+        .path()
+        .join("text_indexes")
+        .join("text_idx_9_body")
+        .join("left.idx");
+    std::fs::create_dir_all(stale.parent().expect("a parent")).expect("mkdir");
+    std::fs::write(&stale, b"left behind").expect("plant");
+
+    let db = Database::open(dir.path()).expect("reopen");
+    assert!(!stale.exists(), "the earlier run's files are gone");
+    let found = db
+        .execute_cypher_shared(
+            "MATCH (n:Doc) WHERE text_match(n.body, 'rust') RETURN n.body AS b",
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("search");
+    assert_eq!(found.rows.len(), 1, "the index is rebuilt from the store");
+}
