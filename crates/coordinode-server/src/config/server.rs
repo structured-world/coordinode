@@ -22,6 +22,7 @@
 use std::collections::BTreeMap;
 use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 
+use coordinode_core::txn::command::StatementTimeout;
 use coordinode_storage::engine::config::{
     CompressionCodec, Durability, EndpointConfig, EndpointConfigError, Media, StorageConfig,
     SyncMethod, Tier,
@@ -563,6 +564,10 @@ pub struct ServerConfig {
     /// Write concern of a statement that names none and whose session set
     /// none (`None` = majority, journal, no timeout).
     pub default_write_concern: Option<WriteConcernSetting>,
+    /// How long a statement that names no timeout, on a session that set
+    /// none, may run from its receipt, in milliseconds; 0 sets no limit
+    /// (`None` = 60000).
+    pub statement_timeout_ms: Option<u64>,
     /// Interactive-transaction idle timeout in seconds.
     pub interactive_txn_idle_timeout_secs: u64,
     /// Max buffered (uncommitted) bytes per interactive transaction.
@@ -800,6 +805,7 @@ impl Default for ServerConfig {
             default_read_concern: None,
             default_read_preference: None,
             default_write_concern: None,
+            statement_timeout_ms: None,
             interactive_txn_idle_timeout_secs: 30,
             interactive_txn_max_bytes: 256 * 1024 * 1024,
             interactive_txn_timeout_outcome: TimeoutOutcomeSetting::Rollback,
@@ -932,6 +938,9 @@ impl ServerConfig {
             write_concern: self
                 .default_write_concern
                 .map_or(builtin.write_concern, |s| s.0),
+            statement_timeout: self
+                .statement_timeout_ms
+                .map_or(builtin.statement_timeout, StatementTimeout::from_millis),
         }
     }
 

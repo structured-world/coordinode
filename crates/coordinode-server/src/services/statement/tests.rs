@@ -368,6 +368,61 @@ fn a_slow_statement_is_logged_and_a_fast_one_is_not() {
     );
 }
 
+/// A statement's deadline counts from its receipt: its own timeout, else the
+/// server's; zero names no limit, and a transport deadline that comes earlier
+/// ends it first. The server's timeout changes for every later statement of
+/// every clone of the executor.
+#[test]
+fn a_statement_deadline_counts_from_receipt_and_takes_the_earlier_end() {
+    let (executor, _dir) = standalone();
+    let received = Instant::now();
+    let minute = Duration::from_secs(60);
+
+    // The built-in server timeout: finite.
+    assert_eq!(
+        executor.statement_deadline(received, None, None),
+        Some(received + minute),
+        "an unnamed timeout takes the server's minute"
+    );
+    // Its own timeout wins over the server's.
+    let own = StatementTimeout::Limit(Duration::from_millis(250));
+    assert_eq!(
+        executor.statement_deadline(received, Some(own), None),
+        Some(received + Duration::from_millis(250))
+    );
+    // No limit of its own: only the transport limits it, if anything.
+    assert_eq!(
+        executor.statement_deadline(received, Some(StatementTimeout::Unlimited), None),
+        None
+    );
+    let transport = received + Duration::from_secs(5);
+    assert_eq!(
+        executor.statement_deadline(received, Some(StatementTimeout::Unlimited), Some(transport)),
+        Some(transport)
+    );
+    // The earlier of the two ends it.
+    assert_eq!(
+        executor.statement_deadline(received, Some(own), Some(transport)),
+        Some(received + Duration::from_millis(250))
+    );
+    assert_eq!(
+        executor.statement_deadline(received, None, Some(transport)),
+        Some(transport),
+        "a transport deadline earlier than the server's minute"
+    );
+
+    // A change of the server's timeout reaches every clone.
+    let clone = executor.clone();
+    executor.set_statement_timeout(StatementTimeout::Limit(Duration::from_millis(40)));
+    assert_eq!(
+        clone.statement_deadline(received, None, None),
+        Some(received + Duration::from_millis(40))
+    );
+    executor.set_statement_timeout(StatementTimeout::Unlimited);
+    assert_eq!(clone.statement_timeout(), StatementTimeout::Unlimited);
+    assert_eq!(clone.statement_deadline(received, None, None), None);
+}
+
 /// The server's configured defaults reach the checks: a statement that names
 /// no read preference is fenced with the configured one, so a SECONDARY
 /// default is refused on the leader where PRIMARY would be served.
@@ -378,6 +433,7 @@ async fn the_configured_defaults_reach_the_checks() {
         read_concern: ExecutorReadConcernLevel::Majority,
         read_preference: ReadPreference::Secondary,
         write_concern: WriteConcern::w1(),
+        ..StatementDefaults::default()
     });
     let refused = executor
         .admit("RETURN 1", &Requested::default(), false)

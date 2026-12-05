@@ -275,6 +275,8 @@ impl Session {
                 source,
                 operation,
             } => {
+                // Its time counts from here, a wait for a slot included.
+                let received = std::time::Instant::now();
                 // Taken before anything of the statement is placed: a refused
                 // one leaves its transaction's order and begin as they were.
                 let Some(slot) = self.slots.take() else {
@@ -289,6 +291,7 @@ impl Session {
                     source,
                     operation,
                     cancel: self.cancels.register(request_id),
+                    received,
                 };
                 match transaction {
                     None => self.spawn(out, Some(slot), |engine, _, out, slot| async move {
@@ -827,6 +830,8 @@ struct Statement {
     operation: Option<OperationDescriptor>,
     /// Its registration as cancellable, from the moment it is received.
     cancel: CancelGuard,
+    /// When it was received: its statement timeout counts from here.
+    received: std::time::Instant,
 }
 
 /// Open a server-side cursor for one statement and page it into a
@@ -859,6 +864,7 @@ async fn execute(
         source,
         operation,
         cancel,
+        received,
     } = statement;
     // The stream going away stops the statement, a wait for its causal bound
     // included: its answer has nowhere to go.
@@ -871,6 +877,7 @@ async fn execute(
         source,
         operation,
         cancel: cancel.flag.clone(),
+        received,
     });
     // Admitted on the runtime first, where waiting holds no thread; then
     // opened on the blocking pool, where a write commits through Raft.
@@ -903,6 +910,7 @@ async fn execute(
                     call.source.as_deref(),
                     call.operation.as_ref(),
                     &call.cancel,
+                    call.received,
                 )?;
                 let columns = cursor.columns();
                 Ok::<_, EngineError>((cursor, columns))

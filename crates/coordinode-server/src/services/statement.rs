@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use crate::writer::ReplicatedWriter;
 use coordinode_core::graph::types::Value;
-use coordinode_core::txn::command::AdmissionSignal;
+use coordinode_core::txn::command::{AdmissionSignal, StatementTimeout};
 use coordinode_embed::db::CypherResult;
 pub(crate) use coordinode_embed::replication::admission::{
     Admission, Admitted, Checked, ReadForward, Requested, leader_hint,
@@ -46,6 +46,10 @@ pub struct StatementExecutor {
     slow_query: Option<Duration>,
     /// The member's slots every command runs in, whichever way it arrives.
     slots: CommandSlots,
+    /// How long a statement that names no timeout, on a session that set
+    /// none, may run, in milliseconds; 0 sets no limit. Shared by every
+    /// clone, so a change reaches the next statement of every session.
+    statement_timeout_ms: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl StatementExecutor {
@@ -56,6 +60,7 @@ impl StatementExecutor {
             writer: Arc::new(ReplicatedWriter::new(database)),
             slow_query: Some(DEFAULT_SLOW_QUERY),
             slots: CheckedRoutingLimits::default().command_slots(),
+            statement_timeout_ms: default_statement_timeout(),
         }
     }
 
@@ -75,6 +80,7 @@ impl StatementExecutor {
             writer: Arc::new(ReplicatedWriter::new(database)),
             slow_query: Some(DEFAULT_SLOW_QUERY),
             slots: CheckedRoutingLimits::default().command_slots(),
+            statement_timeout_ms: default_statement_timeout(),
         })
     }
 
@@ -136,7 +142,44 @@ impl StatementExecutor {
             read_concern: defaults.read_concern,
             read_preference: defaults.read_preference,
         });
+        self.set_statement_timeout(defaults.statement_timeout);
         self
+    }
+
+    /// How long a statement that names no timeout, on a session that set
+    /// none, may run from now on. Statements already running keep theirs.
+    pub fn set_statement_timeout(&self, timeout: StatementTimeout) {
+        self.statement_timeout_ms
+            .store(timeout.as_millis(), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// How long a statement that names no timeout, on a session that set
+    /// none, may run.
+    pub fn statement_timeout(&self) -> StatementTimeout {
+        StatementTimeout::from_millis(
+            self.statement_timeout_ms
+                .load(std::sync::atomic::Ordering::Relaxed),
+        )
+    }
+
+    /// When a statement received at `received` must end: its own timeout, or
+    /// this server's when it names none, counted from its receipt, or an
+    /// earlier `transport` deadline. `None` when neither limits it.
+    pub(crate) fn statement_deadline(
+        &self,
+        received: Instant,
+        named: Option<StatementTimeout>,
+        transport: Option<Instant>,
+    ) -> Option<Instant> {
+        let own = named
+            .unwrap_or_else(|| self.statement_timeout())
+            .limit()
+            // A limit past what the clock can name limits nothing.
+            .and_then(|limit| received.checked_add(limit));
+        match (own, transport) {
+            (Some(own), Some(transport)) => Some(own.min(transport)),
+            (own, transport) => own.or(transport),
+        }
     }
 
     /// The database statements run against.
@@ -348,6 +391,13 @@ impl QueryKind {
 /// How long a statement runs before it is logged as slow, unless the
 /// configuration names another bound.
 pub const DEFAULT_SLOW_QUERY: Duration = Duration::from_millis(100);
+
+/// A fresh setting holding the built-in statement timeout.
+fn default_statement_timeout() -> Arc<std::sync::atomic::AtomicU64> {
+    Arc::new(std::sync::atomic::AtomicU64::new(
+        crate::config::statement_defaults::DEFAULT_STATEMENT_TIMEOUT.as_millis(),
+    ))
+}
 
 /// The most of a statement's text a slow-statement line carries.
 const SLOW_QUERY_TEXT_LIMIT: usize = 2048;

@@ -708,6 +708,7 @@ impl CoordinodeClient {
                     source: location.map(source::statement_source),
                     // The driver does not number its writes yet.
                     operation: None,
+                    statement_timeout_ms: self.config.statement_timeout_ms(),
                 },
             )
             .await;
@@ -728,6 +729,7 @@ impl CoordinodeClient {
             query_memory_limit_mb: None,
             // The driver does not number its writes yet.
             operation: None,
+            statement_timeout_ms: self.config.statement_timeout_ms(),
         };
         let mut cypher = self.cypher.clone();
         self.unary(&mut cypher, request, location).await

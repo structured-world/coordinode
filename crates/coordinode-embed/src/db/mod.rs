@@ -372,6 +372,11 @@ pub struct Database {
     /// [`Database::set_query_memory_limit`]; the server sets it from its
     /// configuration.
     query_memory_limit: u64,
+    /// How long each statement may run from when it starts, unless it names
+    /// its own timeout. No limit unless the host sets one with
+    /// [`Database::set_statement_timeout`]; a server sets its own on its
+    /// statement path.
+    statement_timeout: coordinode_core::txn::command::StatementTimeout,
     /// Session-level read concern. Default: Local.
     read_concern: coordinode_core::txn::read_concern::ReadConcernLevel,
     /// One-shot snapshot timestamp for the next query (consumed on use).
@@ -691,6 +696,10 @@ pub struct StatementOptions {
     /// When this statement must have finished: a client's deadline. Work past
     /// it stops with a deadline error.
     pub deadline: Option<Instant>,
+    /// How long this statement may run from when it starts; the database's
+    /// ([`Database::set_statement_timeout`]) when `None`. The earlier of this
+    /// and `deadline` ends it.
+    pub statement_timeout: Option<coordinode_core::txn::command::StatementTimeout>,
     /// The switch that cancels this statement, held by whoever may cancel
     /// it: work after it is thrown stops with a cancellation error.
     pub cancel: Option<coordinode_core::budget::CancelFlag>,
@@ -1077,6 +1086,7 @@ impl Database {
         self.vector_consistency = other.vector_consistency;
         self.vector_build_wait = other.vector_build_wait;
         self.query_memory_limit = other.query_memory_limit;
+        self.statement_timeout = other.statement_timeout;
         self.read_concern = other.read_concern;
         self.write_concern = other.write_concern;
         self.stats_ttl = other.stats_ttl;
@@ -1462,6 +1472,7 @@ impl Database {
             vector_consistency: None,
             vector_build_wait: DEFAULT_VECTOR_BUILD_WAIT,
             query_memory_limit: coordinode_core::budget::DEFAULT_QUERY_MEMORY_LIMIT,
+            statement_timeout: coordinode_core::txn::command::StatementTimeout::Unlimited,
             read_concern: coordinode_core::txn::read_concern::ReadConcernLevel::default(),
             snapshot_read_ts: None,
             cached_stats: Mutex::new(None),
@@ -1969,7 +1980,7 @@ impl Database {
             vector_consistency: self.vector_consistency,
             vector_build_wait: self.vector_build_wait,
             after_commit_generation: 0,
-            budget: statement_budget(self.query_memory_limit, None, None),
+            budget: self.default_budget(),
             operation: None,
             // The handle's own statements: the embedding host's trusted
             // access.
@@ -2988,7 +2999,7 @@ impl Database {
             vector_consistency: self.vector_consistency,
             vector_build_wait: self.vector_build_wait,
             after_commit_generation: 0,
-            budget: statement_budget(self.query_memory_limit, None, None),
+            budget: self.default_budget(),
             operation: None,
             actor,
         };
@@ -4450,9 +4461,9 @@ impl Database {
             None,
         );
         // A search request is a query: it runs under this database's
-        // statement memory limit like any other.
+        // statement memory limit and timeout like any other.
         use coordinode_query::index::text_registry::FindError;
-        let budget = statement_budget(self.query_memory_limit, None, None);
+        let budget = self.default_budget();
         let mut search = coordinode_core::budget::BatchedWork::new(&budget);
         let carriers = coordinode_query::index::membership::label_carriers(&self.engine, label)
             .map_err(|e| DatabaseError::Other(e.to_string()))?;
@@ -4800,8 +4811,45 @@ impl Database {
         self.query_memory_limit
     }
 
+    /// Let each later statement that names no timeout run at most as long
+    /// as `timeout` says, counted from when it starts: its wait for the
+    /// state its read needs, execution and acknowledgement together. A
+    /// statement past it ends with [`DatabaseError::Budget`] for its
+    /// deadline. Statements already running keep theirs.
+    pub fn set_statement_timeout(
+        &mut self,
+        timeout: coordinode_core::txn::command::StatementTimeout,
+    ) {
+        self.statement_timeout = timeout;
+    }
+
+    /// How long a statement that names no timeout may run.
+    pub fn statement_timeout(&self) -> coordinode_core::txn::command::StatementTimeout {
+        self.statement_timeout
+    }
+
+    /// When a statement starting at `started` must end: its own timeout, or
+    /// the database's when it names none, or an earlier `deadline` its
+    /// caller set. `None` when neither limits it.
+    pub fn statement_deadline(
+        &self,
+        started: Instant,
+        named: Option<coordinode_core::txn::command::StatementTimeout>,
+        deadline: Option<Instant>,
+    ) -> Option<Instant> {
+        let own = named
+            .unwrap_or(self.statement_timeout)
+            .limit()
+            // A limit past what the clock can name limits nothing.
+            .and_then(|limit| started.checked_add(limit));
+        match (own, deadline) {
+            (Some(own), Some(deadline)) => Some(own.min(deadline)),
+            (own, deadline) => own.or(deadline),
+        }
+    }
+
     /// The budget of a statement run under `options`: its own memory limit
-    /// or the database's, and its deadline.
+    /// or the database's, and the earlier of its deadline and its timeout.
     fn options_budget(
         &self,
         options: &StatementOptions,
@@ -4812,9 +4860,19 @@ impl Database {
         };
         Ok(statement_budget(
             limit,
-            options.deadline,
+            self.statement_deadline(Instant::now(), options.statement_timeout, options.deadline),
             options.cancel.clone(),
         ))
+    }
+
+    /// The budget of a statement that names nothing: the database's memory
+    /// limit and timeout.
+    fn default_budget(&self) -> Arc<coordinode_core::budget::QueryBudget> {
+        statement_budget(
+            self.query_memory_limit,
+            self.statement_deadline(Instant::now(), None, None),
+            None,
+        )
     }
 }
 

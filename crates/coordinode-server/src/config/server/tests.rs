@@ -426,6 +426,36 @@ fn statement_defaults_are_the_builtins_when_unset() {
     assert_eq!(d.write_concern, WriteConcern::majority());
 }
 
+/// `statement_timeout_ms` parses into the statement default: a value is that
+/// many milliseconds, 0 no limit, and a file that leaves it out keeps the
+/// built-in finite minute.
+#[test]
+fn statement_timeout_parses_with_zero_as_no_limit_and_a_finite_default() {
+    use coordinode_core::txn::command::StatementTimeout;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("c.yaml");
+    let timeout = |text: &str| {
+        std::fs::write(&path, text).unwrap();
+        ServerConfig::load(Some(path.to_str().unwrap()))
+            .unwrap()
+            .statement_defaults()
+            .statement_timeout
+    };
+    assert_eq!(
+        timeout("statement_timeout_ms: 1500\n"),
+        StatementTimeout::Limit(std::time::Duration::from_millis(1500))
+    );
+    assert_eq!(
+        timeout("statement_timeout_ms: 0\n"),
+        StatementTimeout::Unlimited
+    );
+    assert_eq!(
+        timeout("default_read_concern: local\n"),
+        StatementTimeout::Limit(std::time::Duration::from_secs(60))
+    );
+}
+
 /// Every statement default parses from the file, each key on its own: the
 /// write concern's unnamed fields keep their built-in values.
 #[test]

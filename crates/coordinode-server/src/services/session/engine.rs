@@ -222,7 +222,8 @@ async fn unless_cancelled<T>(
 }
 
 /// A statement of `transaction` as routed to the leader that holds it: the
-/// session's vector settings go with it, its concerns are the transaction's.
+/// session's vector settings go with it, its concerns are the transaction's,
+/// and it carries what is left of its time until `deadline`.
 fn transaction_statement(
     namespace: String,
     query: &str,
@@ -230,6 +231,7 @@ fn transaction_statement(
     settings: &ConnectionSettings,
     source: Option<SourceContext>,
     transaction: &InTransaction,
+    deadline: Option<Instant>,
 ) -> RoutedStatement {
     RoutedStatement {
         namespace,
@@ -244,7 +246,7 @@ fn transaction_statement(
         },
         transaction: Some(transaction.id),
         operation: None,
-        deadline: None,
+        deadline: deadline.map(|at| at.saturating_duration_since(Instant::now())),
         source,
         // The transaction's first statement opens it, in the same step.
         start: transaction
@@ -307,6 +309,7 @@ impl CursorEngine for DatabaseCursorEngine {
         source: Option<&StatementSource>,
         operation: Option<&OperationDescriptor>,
         cancel: &coordinode_core::budget::CancelFlag,
+        received: Instant,
     ) -> Result<Box<dyn QueryCursor>, EngineError> {
         let params = if params.is_empty() {
             None
@@ -314,6 +317,10 @@ impl CursorEngine for DatabaseCursorEngine {
             Some(params)
         };
         let source = source.and_then(source_context);
+        // Counted from its receipt: a session has no call deadline.
+        let deadline = self
+            .executor
+            .statement_deadline(received, settings.statement_timeout, None);
         // A statement of an interactive transaction reads at the snapshot
         // pinned when it began and buffers its writes until the commit: no
         // fence and no commit of its own here. Its session's vector settings
@@ -329,6 +336,7 @@ impl CursorEngine for DatabaseCursorEngine {
                     settings,
                     source,
                     transaction,
+                    deadline,
                 );
                 return self.routed(leader, statement, &transaction.admission, cancel);
             }
@@ -341,6 +349,7 @@ impl CursorEngine for DatabaseCursorEngine {
                 vector_consistency: settings.vector_consistency,
                 vector_build_wait: settings.vector_build_wait,
                 query_memory_limit: settings.query_memory_limit,
+                deadline,
                 cancel: Some(cancel.clone()),
                 admission: Some(transaction.admission.clone()),
                 ..StatementOptions::default()
@@ -360,7 +369,7 @@ impl CursorEngine for DatabaseCursorEngine {
         }
 
         let start = Instant::now();
-        let requested = requested(settings, cancel, operation);
+        let requested = requested(settings, cancel, operation, deadline);
         let admission = self.admit(query, &requested)?;
         self.run_admission(query, params, source, &requested, admission, cancel, start)
     }
@@ -394,6 +403,7 @@ impl CursorEngine for DatabaseCursorEngine {
                     settings,
                     source,
                     cancel,
+                    received,
                     ..
                 } = call;
                 let transaction = transaction.ok_or_else(|| {
@@ -401,6 +411,10 @@ impl CursorEngine for DatabaseCursorEngine {
                 })?;
                 let params = (!params.is_empty()).then_some(params);
                 let source = source.as_deref().and_then(source_context);
+                let deadline =
+                    engine
+                        .executor
+                        .statement_deadline(received, settings.statement_timeout, None);
                 let statement = transaction_statement(
                     engine.executor.namespace(),
                     &query,
@@ -408,6 +422,7 @@ impl CursorEngine for DatabaseCursorEngine {
                     &settings,
                     source,
                     &transaction,
+                    deadline,
                 );
                 engine
                     .routed_async(leader, statement, &transaction.admission, cancel)
@@ -418,7 +433,17 @@ impl CursorEngine for DatabaseCursorEngine {
             let call = slot.take()?;
             return Some(Box::pin(async move {
                 let start = Instant::now();
-                let requested = requested(&call.settings, &call.cancel, call.operation.as_ref());
+                let deadline = engine.executor.statement_deadline(
+                    call.received,
+                    call.settings.statement_timeout,
+                    None,
+                );
+                let requested = requested(
+                    &call.settings,
+                    &call.cancel,
+                    call.operation.as_ref(),
+                    deadline,
+                );
                 let checked = engine
                     .executor
                     .check(&call.query, &requested)
@@ -916,6 +941,7 @@ impl PreparedStatement for Waited {
             call.source.as_deref(),
             call.operation.as_ref(),
             &call.cancel,
+            call.received,
         )
     }
 }
@@ -956,11 +982,13 @@ fn source_context(source: &StatementSource) -> Option<SourceContext> {
 /// A level or preference of zero is the wire's "unspecified": the server's
 /// default, like a setting left out. The binding admits only values the
 /// server knows into a session's settings, so none is refused here. `cancel`
-/// is the switch the session's Cancel throws.
+/// is the switch the session's Cancel throws; `deadline` is when the
+/// statement's own timeout ends it.
 fn requested(
     settings: &ConnectionSettings,
     cancel: &coordinode_core::budget::CancelFlag,
     operation: Option<&OperationDescriptor>,
+    deadline: Option<Instant>,
 ) -> Requested {
     Requested {
         read_concern: settings
@@ -977,9 +1005,12 @@ fn requested(
         vector_consistency: settings.vector_consistency,
         vector_build_wait: settings.vector_build_wait,
         query_memory_limit: settings.query_memory_limit,
-        // A session statement has no call deadline of its own; the session's
-        // stream lives on, and Cancel stops a statement.
-        deadline: None,
+        // A session's stream lives on: the statement's own timeout, counted
+        // from its receipt, ends it, and Cancel stops it earlier.
+        deadline,
+        // The deadline already holds the statement's, the session's or the
+        // server's timeout.
+        statement_timeout: Some(coordinode_core::txn::command::StatementTimeout::Unlimited),
         cancel: Some(cancel.clone()),
         operation: operation.copied(),
     }

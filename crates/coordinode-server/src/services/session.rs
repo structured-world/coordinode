@@ -17,7 +17,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use coordinode_core::graph::node::NodeId;
-use coordinode_core::txn::command::{ExpectedVersion, TimeoutOutcome};
+use coordinode_core::txn::command::{ExpectedVersion, StatementTimeout, TimeoutOutcome};
 use coordinode_query::advisor::source::grpc_keys;
 use coordinode_raft::cluster::RaftNode;
 use coordinode_session::{
@@ -577,6 +577,7 @@ fn settings_from_proto(c: &Configure) -> Result<ConnectionSettings, Status> {
             .flatten(),
         vector_build_wait: build_wait(c.vector_build_wait_ms),
         query_memory_limit: super::cypher::memory_limit_from_proto(c.query_memory_limit_mb)?,
+        statement_timeout: c.statement_timeout_ms.map(StatementTimeout::from_millis),
     })
 }
 
@@ -615,6 +616,8 @@ fn statement_settings(e: &Execute) -> Result<ConnectionSettings, Status> {
         vector_consistency: None,
         vector_build_wait: None,
         query_memory_limit: None,
+        // Its own time limit, over its session's.
+        statement_timeout: e.statement_timeout_ms.map(StatementTimeout::from_millis),
     })
 }
 
@@ -702,6 +705,7 @@ fn settings_to_proto(s: &ConnectionSettings) -> Configure {
         query_memory_limit_mb: s
             .query_memory_limit
             .and_then(|bytes| u32::try_from(bytes >> 20).ok()),
+        statement_timeout_ms: s.statement_timeout.map(StatementTimeout::as_millis),
     }
 }
 

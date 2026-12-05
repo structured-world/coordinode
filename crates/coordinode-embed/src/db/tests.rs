@@ -214,6 +214,79 @@ fn standalone_causal_wait_ends_at_its_deadline_or_cancel(
     });
 }
 
+/// A statement timeout ends an ordinary read waiting for a commit still in
+/// flight, with no deadline from its caller: the database's timeout for a
+/// statement that names none, and a statement's own over the database's.
+/// Either ends it as a deadline does, never below its bound. A statement
+/// that names no limit is ended by its cancel instead.
+#[test]
+fn a_statement_timeout_ends_an_ordinary_wait_with_no_caller_deadline() {
+    use coordinode_core::budget::{BudgetStop, CancelFlag};
+    use coordinode_core::txn::command::StatementTimeout;
+    use coordinode_core::txn::read_concern::{ReadConcern, ReadConcernLevel};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut db = Database::open(dir.path()).expect("open");
+    assert_eq!(db.statement_timeout(), StatementTimeout::Unlimited);
+    db.set_statement_timeout(StatementTimeout::Limit(Duration::from_millis(200)));
+    let pending = Arc::clone(db.engine().pending_commits());
+    let (in_flight, admission) = pending
+        .admit_allocated(|| db.oracle.next().as_raw(), Vec::new(), Vec::new(), None)
+        .expect("admit a commit in flight");
+    let bounded = |timeout, cancel| StatementOptions {
+        read_concern: Some(ReadConcern {
+            level: ReadConcernLevel::Majority,
+            after_ts: Some(in_flight),
+            ..ReadConcern::default()
+        }),
+        statement_timeout: timeout,
+        cancel,
+        ..StatementOptions::default()
+    };
+    let read = |options: &StatementOptions| {
+        let started = Instant::now();
+        let result =
+            db.execute_cypher_shared_with("MATCH (n) RETURN count(n) AS c", None, None, options);
+        (result, started.elapsed())
+    };
+
+    let (defaulted, took) = read(&bounded(None, None));
+    assert!(
+        matches!(defaulted, Err(DatabaseError::Budget(BudgetStop::Deadline))),
+        "the database's timeout ends it: {defaulted:?}"
+    );
+    assert!(took < Duration::from_secs(10), "{took:?}");
+
+    let (own, _) = read(&bounded(
+        Some(StatementTimeout::Limit(Duration::from_millis(100))),
+        None,
+    ));
+    assert!(
+        matches!(own, Err(DatabaseError::Budget(BudgetStop::Deadline))),
+        "its own timeout ends it: {own:?}"
+    );
+
+    // No limit of its own: only its cancel ends it.
+    let cancel = CancelFlag::new();
+    let thrower = cancel.clone();
+    let (unlimited, took) = std::thread::scope(|scope| {
+        scope.spawn(move || {
+            std::thread::sleep(Duration::from_millis(400));
+            thrower.cancel();
+        });
+        read(&bounded(Some(StatementTimeout::Unlimited), Some(cancel)))
+    });
+    assert!(
+        matches!(unlimited, Err(DatabaseError::Budget(BudgetStop::Cancelled))),
+        "with no limit the cancel ends it: {unlimited:?}"
+    );
+    assert!(
+        took >= Duration::from_millis(400),
+        "the database's timeout did not end it: {took:?}"
+    );
+    drop(admission);
+}
+
 /// A standalone transaction start waiting for a commit still in flight below
 /// its causal bound ends when its caller cancels it, long before the wait it
 /// asked for, and opens nothing.

@@ -8,7 +8,9 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use coordinode_core::graph::types::{Value, VectorConsistencyMode};
-use coordinode_core::txn::command::{ExpectedVersion, TimeoutOutcome, TransactionId};
+use coordinode_core::txn::command::{
+    ExpectedVersion, StatementTimeout, TimeoutOutcome, TransactionId,
+};
 use coordinode_core::txn::operation::OperationDescriptor;
 use coordinode_core::txn::read_concern::{CausalReceipt, HistoryPosition, Readiness};
 use coordinode_core::txn::transaction::CommitReceipt;
@@ -113,6 +115,9 @@ pub struct ConnectionSettings {
     /// Memory limit of each statement, in bytes, at most the server's
     /// administrative ceiling.
     pub query_memory_limit: Option<u64>,
+    /// How long each statement may run from its receipt; `None` takes the
+    /// session's, then the server's.
+    pub statement_timeout: Option<StatementTimeout>,
 }
 
 impl ConnectionSettings {
@@ -154,6 +159,9 @@ impl ConnectionSettings {
         }
         if change.query_memory_limit.is_some() {
             self.query_memory_limit = change.query_memory_limit;
+        }
+        if change.statement_timeout.is_some() {
+            self.statement_timeout = change.statement_timeout;
         }
     }
 

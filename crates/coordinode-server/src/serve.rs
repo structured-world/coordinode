@@ -209,6 +209,7 @@ pub(crate) async fn serve(
         default_read_concern: _,
         default_read_preference: _,
         default_write_concern: _,
+        statement_timeout_ms: _,
         interactive_txn_idle_timeout_secs,
         interactive_txn_max_bytes,
         interactive_txn_timeout_outcome,

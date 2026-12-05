@@ -247,6 +247,8 @@ pub fn routed_requested(statement: &RoutedStatement, cancel: &CancelFlag) -> Req
         vector_build_wait: settings.vector_build_wait,
         query_memory_limit: settings.query_memory_limit,
         deadline: deadline_after(statement.deadline),
+        // What is left of its time came with it as its deadline.
+        statement_timeout: Some(coordinode_core::txn::command::StatementTimeout::Unlimited),
         cancel: Some(cancel.clone()),
         operation: statement.operation,
     }

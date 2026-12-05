@@ -147,6 +147,7 @@ fn in_txn(
             None,
             None,
             &coordinode_core::budget::CancelFlag::new(),
+            std::time::Instant::now(),
         )
         .map_err(|e| crate::services::session::status(e.0))?;
     let mut rows = Vec::new();
@@ -4312,6 +4313,219 @@ async fn an_ordinary_command_waits_for_apply_and_a_probe_refuses_on_both_rpcs() 
     let answered = ordinary_unary.expect("the ordinary call runs").into_inner();
     assert_eq!(answered.rows.len(), 1, "exactly one beat changed");
     assert_eq!(session_rows.len(), 1, "exactly one beat changed");
+
+    drop(frames);
+    server.abort();
+    node.shutdown().await.expect("shutdown");
+}
+
+/// A statement's own timeout ends an ordinary command that waits for a held
+/// apply, with no transport deadline anywhere: over a real connection the
+/// unary call with `statement_timeout_ms` ends with DEADLINE_EXCEEDED /
+/// QUERY_DEADLINE_EXCEEDED while the apply is still held, and so does one
+/// that names none once the server's timeout is short. On a Session the
+/// timed-out statement alone ends, with that error addressed to it; a sibling
+/// statement on the same session is answered after it. Every command place
+/// comes back. Before, nothing but the transport ended such a wait, and a
+/// Session statement had no limit at all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_statement_timeout_ends_a_waiting_command_with_no_transport_deadline() {
+    use crate::proto::query::cypher_service_client::CypherServiceClient;
+    use crate::proto::session::session_service_client::SessionServiceClient;
+    use crate::proto::session::{ClientFrame, Execute, client_frame, server_frame};
+    use tokio::net::TcpListener;
+    use tokio_stream::wrappers::TcpListenerStream;
+    use tonic_types::StatusExt;
+
+    fn namespace<T>(message: T) -> tonic::Request<T> {
+        let mut request = tonic::Request::new(message);
+        request.metadata_mut().insert(
+            crate::services::namespace::NAMESPACE_HEADER,
+            coordinode_core::namespace::DEFAULT_NAMESPACE
+                .parse()
+                .expect("namespace header"),
+        );
+        request
+    }
+
+    let (svc, node, _dir) = test_service_raft().await;
+    svc.execute_cypher(cypher_request("CREATE (:TimedBeat {fp: 1})"))
+        .await
+        .expect("seed the beat");
+    let executor = svc.executor.clone();
+    let slots = executor.command_slots().clone();
+    let all_slots = slots.available();
+    let sessions = crate::services::session::SessionSvc::new(
+        executor.clone(),
+        Arc::new(coordinode_session::SessionRegistry::new()),
+    );
+    let engine = executor.database().read().engine_shared();
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("local_addr");
+    let server = tokio::spawn(
+        tonic::transport::Server::builder()
+            .add_service(crate::proto::query::cypher_service_server::CypherServiceServer::new(svc))
+            .add_service(
+                crate::proto::session::session_service_server::SessionServiceServer::new(sessions),
+            )
+            .serve_with_incoming(TcpListenerStream::new(listener)),
+    );
+    let channel = tonic::transport::Endpoint::from_shared(format!("http://{addr}"))
+        .expect("endpoint")
+        .connect()
+        .await
+        .expect("connect");
+    let update = |timeout_ms: Option<u64>| query::ExecuteCypherRequest {
+        query: heartbeat_query("TimedBeat"),
+        parameters: heartbeat_params(1, 2),
+        read_preference: 1, // PRIMARY
+        read_concern: Some(heartbeat(None)),
+        statement_timeout_ms: timeout_ms,
+        ..Default::default()
+    };
+    let (frames, outbound) = tokio::sync::mpsc::channel(8);
+    let mut replies = SessionServiceClient::new(channel.clone())
+        .session(namespace(tokio_stream::wrappers::ReceiverStream::new(
+            outbound,
+        )))
+        .await
+        .expect("open the session")
+        .into_inner();
+
+    // Hold apply, then commit one entry past it.
+    let gate = engine.raft_fence().expect("Raft apply gate");
+    let (held_tx, held_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let holder = tokio::task::spawn_blocking(move || {
+        let mut held_tx = Some(held_tx);
+        gate.with_applies_paused(&mut |_, _| {
+            held_tx
+                .take()
+                .expect("one callback")
+                .send(())
+                .expect("held");
+            release_rx.recv().expect("release apply");
+            Ok(())
+        })
+        .expect("hold apply");
+    });
+    held_rx.await.expect("apply is held");
+    let before = node.applied_index();
+    let raft = Arc::clone(node.raft());
+    let proposal = tokio::spawn(async move {
+        raft.client_write(coordinode_raft::storage::Request::closing(0))
+            .await
+    });
+    node.raft()
+        .wait(Some(Duration::from_secs(10)))
+        .metrics(
+            |m| {
+                m.local_committed
+                    .as_ref()
+                    .is_some_and(|id| id.index > before)
+            },
+            "the held entry committed",
+        )
+        .await
+        .expect("the entry past the held apply commits");
+
+    // Its own timeout, no call deadline.
+    let started = std::time::Instant::now();
+    let own = CypherServiceClient::new(channel.clone())
+        .execute_cypher(namespace(update(Some(300))))
+        .await;
+    let own_took = started.elapsed();
+    // No timeout of its own: the server's, made short.
+    executor.set_statement_timeout(coordinode_core::txn::command::StatementTimeout::Limit(
+        Duration::from_millis(300),
+    ));
+    let defaulted = CypherServiceClient::new(channel.clone())
+        .execute_cypher(namespace(update(None)))
+        .await;
+    executor.set_statement_timeout(crate::config::statement_defaults::DEFAULT_STATEMENT_TIMEOUT);
+
+    // On the session: the waiting statement times out alone; its sibling,
+    // sent after it, is answered.
+    frames
+        .send(ClientFrame {
+            request_id: 1,
+            op: Some(client_frame::Op::Execute(Execute {
+                query: heartbeat_query("TimedBeat"),
+                parameters: heartbeat_params(1, 2),
+                read_concern: Some(heartbeat(None)),
+                read_preference: Some(1), // PRIMARY
+                statement_timeout_ms: Some(300),
+                ..Default::default()
+            })),
+        })
+        .await
+        .expect("send the waiting statement");
+    frames
+        .send(ClientFrame {
+            request_id: 2,
+            op: Some(client_frame::Op::Execute(Execute {
+                query: "RETURN 1 AS one".to_owned(),
+                ..Default::default()
+            })),
+        })
+        .await
+        .expect("send the sibling");
+    let mut timed_out = None;
+    let mut sibling_rows = 0;
+    let mut sibling_ended = false;
+    let answers = tokio::time::timeout(Duration::from_secs(20), async {
+        while timed_out.is_none() || !sibling_ended {
+            let frame = replies.message().await.expect("stream").expect("a frame");
+            match (frame.request_id, frame.event.expect("an event")) {
+                (1, server_frame::Event::Error(error)) => timed_out = Some(error),
+                (1, other) => panic!("the waiting statement answered: {other:?}"),
+                (2, server_frame::Event::Rows(batch)) => sibling_rows += batch.rows.len(),
+                (2, server_frame::Event::CursorEnd(_)) => sibling_ended = true,
+                (2, server_frame::Event::CursorOpen(_)) | (_, _) => {}
+            }
+        }
+    })
+    .await;
+
+    // Release before asserting: even a red test leaves no blocked worker.
+    release_tx.send(()).expect("release");
+    holder.await.expect("holder");
+    proposal
+        .await
+        .expect("proposal task")
+        .expect("the held entry");
+    let slots_back = tokio::time::timeout(Duration::from_secs(10), async {
+        while slots.available() != all_slots {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+
+    let deadline_reason =
+        |status: &tonic::Status| status.get_details_error_info().map(|info| info.reason);
+    let own = own.expect_err("its own timeout ends the waiting call");
+    assert_eq!(own.code(), tonic::Code::DeadlineExceeded, "{own:?}");
+    assert_eq!(
+        deadline_reason(&own).as_deref(),
+        Some("QUERY_DEADLINE_EXCEEDED"),
+        "{own:?}"
+    );
+    assert!(own_took < Duration::from_secs(10), "{own_took:?}");
+    let defaulted = defaulted.expect_err("the server's timeout ends the waiting call");
+    assert_eq!(
+        defaulted.code(),
+        tonic::Code::DeadlineExceeded,
+        "{defaulted:?}"
+    );
+    answers.expect("both session statements answered");
+    let timed_out = timed_out.expect("the waiting statement's error");
+    assert_eq!(
+        timed_out.code,
+        tonic::Code::DeadlineExceeded as u32,
+        "{timed_out:?}"
+    );
+    assert_eq!(sibling_rows, 1, "the sibling's row");
+    assert!(slots_back.is_ok(), "every command place came back");
 
     drop(frames);
     server.abort();

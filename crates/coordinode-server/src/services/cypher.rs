@@ -1439,6 +1439,9 @@ fn requested_from_proto(
         vector_build_wait: build_wait(req.vector_build_wait_ms),
         query_memory_limit: memory_limit_from_proto(req.query_memory_limit_mb)?,
         deadline,
+        // The deadline already holds the statement's timeout or the
+        // server's, counted from its receipt.
+        statement_timeout: Some(coordinode_core::txn::command::StatementTimeout::Unlimited),
         cancel: Some(cancel.clone()),
         operation: super::operation::optional_descriptor("operation", req.operation.as_ref())?,
     })
@@ -1450,6 +1453,8 @@ impl query::cypher_service_server::CypherService for CypherServiceImpl {
         &self,
         request: Request<query::ExecuteCypherRequest>,
     ) -> Result<Response<query::ExecuteCypherResponse>, Status> {
+        // The statement's time counts from here, its wait for a slot included.
+        let received = std::time::Instant::now();
         // Held until the call ends, a causal wait and a statement passed to
         // the leader included; a call past the member's slots did not run.
         let _slot = self
@@ -1458,12 +1463,18 @@ impl query::cypher_service_server::CypherService for CypherServiceImpl {
             .take()
             .ok_or_else(|| db_error_to_status(DatabaseError::MemberBusy))?;
         let source_ctx = extract_source_context(&request);
-        let deadline = grpc_deadline(request.metadata());
+        let transport_deadline = grpc_deadline(request.metadata());
         // The call works in the namespace it names, and only there.
         let executor = self.bound(request.metadata())?;
         let cancel = coordinode_core::budget::CancelFlag::new();
         let _cancel_on_drop = CancelOnDrop(cancel.clone());
         let req = request.into_inner();
+        let deadline = executor.statement_deadline(
+            received,
+            req.statement_timeout_ms
+                .map(coordinode_core::txn::command::StatementTimeout::from_millis),
+            transport_deadline,
+        );
 
         let start = std::time::Instant::now();
 

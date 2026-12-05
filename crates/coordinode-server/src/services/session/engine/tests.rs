@@ -58,6 +58,7 @@ fn keyset_cursor_drains_every_row_across_small_batches() {
             None,
             None,
             &CancelFlag::new(),
+            std::time::Instant::now(),
         )
         .expect("open");
 
@@ -90,6 +91,7 @@ fn keyset_cursor_with_filter_still_drains_all_matches() {
             None,
             None,
             &CancelFlag::new(),
+            std::time::Instant::now(),
         )
         .expect("open");
 
@@ -124,6 +126,7 @@ fn blocking_plan_routes_to_materialize_and_still_returns_all_rows() {
             None,
             None,
             &CancelFlag::new(),
+            std::time::Instant::now(),
         )
         .expect("open");
 
@@ -154,6 +157,7 @@ fn a_cancelled_statement_answers_with_a_cancellation() {
             None,
             None,
             &cancelled,
+            std::time::Instant::now(),
         )
         .err()
         .expect("cancelled");
@@ -182,6 +186,7 @@ fn a_cancelled_statement_answers_with_a_cancellation() {
             None,
             None,
             &cancelled,
+            std::time::Instant::now(),
         )
         .err()
         .expect("cancelled in a transaction");
@@ -200,6 +205,7 @@ fn keyset_cursor_empty_label_yields_no_rows() {
             None,
             None,
             &CancelFlag::new(),
+            std::time::Instant::now(),
         )
         .expect("open");
     assert!(cursor.next_batch(8).expect("batch").is_empty());
@@ -372,6 +378,7 @@ fn a_session_statement_is_counted_where_it_was_issued() {
                 Some(&source),
                 None,
                 &CancelFlag::new(),
+                std::time::Instant::now(),
             )
             .expect("open");
         drain(cursor.as_mut(), 8);
@@ -434,6 +441,7 @@ fn a_cursor_over_pages_is_recorded_once_when_read_to_its_end() {
                 Some(&source),
                 None,
                 &CancelFlag::new(),
+                std::time::Instant::now(),
             )
             .expect("open")
     };

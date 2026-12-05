@@ -3,18 +3,25 @@
 //! A statement that names a read concern, read preference or write concern
 //! uses it. One that leaves a setting out takes its session's value, and a
 //! session that set nothing takes these. They come from the config file keys
-//! `default_read_concern`, `default_read_preference` and
-//! `default_write_concern`; a key left out keeps the built-in value: a local
-//! read from the leader, and a write acknowledged by a majority with the
-//! journal fsynced.
+//! `default_read_concern`, `default_read_preference`,
+//! `default_write_concern` and `statement_timeout_ms`; a key left out keeps
+//! the built-in value: a local read from the leader, a write acknowledged by
+//! a majority with the journal fsynced, and a minute for a statement.
 
+use coordinode_core::txn::command::StatementTimeout;
 use coordinode_core::txn::read_concern::ReadConcernLevel;
 use coordinode_core::txn::write_concern::{Journal, WriteAck, WriteConcern};
 use coordinode_raft::read_fence::ReadPreference;
 use serde::Deserialize;
 
+/// How long a statement that names no timeout, on a session that set none,
+/// may run: finite, so a client that sends no deadline cannot leave a
+/// command waiting for good.
+pub const DEFAULT_STATEMENT_TIMEOUT: StatementTimeout =
+    StatementTimeout::Limit(std::time::Duration::from_secs(60));
+
 /// The resolved defaults a statement falls back to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StatementDefaults {
     /// What a read may observe.
     pub read_concern: ReadConcernLevel,
@@ -22,6 +29,19 @@ pub struct StatementDefaults {
     pub read_preference: ReadPreference,
     /// When a write is acknowledged.
     pub write_concern: WriteConcern,
+    /// How long a statement may run from its receipt.
+    pub statement_timeout: StatementTimeout,
+}
+
+impl Default for StatementDefaults {
+    fn default() -> Self {
+        Self {
+            read_concern: ReadConcernLevel::default(),
+            read_preference: ReadPreference::default(),
+            write_concern: WriteConcern::default(),
+            statement_timeout: DEFAULT_STATEMENT_TIMEOUT,
+        }
+    }
 }
 
 /// `default_read_concern` as written in the file.

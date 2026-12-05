@@ -66,6 +66,9 @@ pub struct Requested {
     pub query_memory_limit: Option<u64>,
     /// When the caller stops waiting for the statement.
     pub deadline: Option<Instant>,
+    /// How long the statement may run from its admission; the database's
+    /// when `None`. The earlier of this and `deadline` ends it.
+    pub statement_timeout: Option<coordinode_core::txn::command::StatementTimeout>,
     /// Thrown when the caller cancels the statement or goes away.
     pub cancel: Option<CancelFlag>,
     /// The client operation the statement carries out; `None` runs it
@@ -273,7 +276,19 @@ impl Admitter {
         let causal = requested.after_ts > 0 || requested.after_position.is_some();
         // Known before it runs, from the parse execution reuses. A query that
         // does not parse runs on and fails there with the richer error.
-        let writes = self.database()?.read().statement_writes(query) == Some(true);
+        let (writes, deadline) = {
+            let database = self.database()?.read();
+            (
+                database.statement_writes(query) == Some(true),
+                // Its time counts from its admission: every wait below is
+                // within it.
+                database.statement_deadline(
+                    Instant::now(),
+                    requested.statement_timeout,
+                    requested.deadline,
+                ),
+            )
+        };
 
         // A causal read is bounded by what a majority committed. A LOCAL
         // read promises nothing about majority, so a bound on top of it is
@@ -343,7 +358,7 @@ impl Admitter {
             vector_consistency: requested.vector_consistency,
             vector_build_wait: requested.vector_build_wait,
             query_memory_limit: requested.query_memory_limit,
-            deadline: requested.deadline,
+            deadline,
             cancel: requested.cancel.clone(),
             operation: requested.operation,
             writes,

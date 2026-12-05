@@ -1,5 +1,31 @@
 use super::*;
 
+/// A statement timeout's wire form: zero is no limit, a positive value that
+/// many milliseconds, and both survive the round trip. A limit below one
+/// millisecond stays a limit rather than turning into no limit.
+#[test]
+fn a_statement_timeout_round_trips_with_zero_as_no_limit() {
+    use core::time::Duration;
+    assert_eq!(
+        StatementTimeout::from_millis(0),
+        StatementTimeout::Unlimited
+    );
+    assert_eq!(
+        StatementTimeout::from_millis(250),
+        StatementTimeout::Limit(Duration::from_millis(250))
+    );
+    for timeout in [
+        StatementTimeout::Unlimited,
+        StatementTimeout::Limit(Duration::from_millis(250)),
+    ] {
+        assert_eq!(StatementTimeout::from_millis(timeout.as_millis()), timeout);
+    }
+    let tiny = StatementTimeout::Limit(Duration::from_micros(10));
+    assert_eq!(tiny.as_millis(), 1, "a limit stays a limit");
+    assert_eq!(StatementTimeout::Unlimited.limit(), None);
+    assert_eq!(tiny.limit(), Some(Duration::from_micros(10)));
+}
+
 /// An ID survives its byte form exactly.
 #[test]
 fn an_id_round_trips_through_its_bytes() {

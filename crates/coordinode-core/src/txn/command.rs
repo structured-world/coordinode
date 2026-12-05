@@ -67,6 +67,47 @@ impl fmt::Display for MalformedTransactionId {
     }
 }
 
+/// How long a command may run, counted from when it was received: its
+/// admission, routing, waiting for the state it needs, execution and
+/// acknowledgement together.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatementTimeout {
+    /// No time limit of its own: only cancellation, a transport deadline or
+    /// another limit ends it.
+    Unlimited,
+    /// It ends this long after it was received.
+    Limit(core::time::Duration),
+}
+
+impl StatementTimeout {
+    /// The timeout a wire value in milliseconds names: zero is no limit, as
+    /// a PostgreSQL `statement_timeout` of zero is.
+    pub fn from_millis(ms: u64) -> Self {
+        if ms == 0 {
+            Self::Unlimited
+        } else {
+            Self::Limit(core::time::Duration::from_millis(ms))
+        }
+    }
+
+    /// The wire value in milliseconds: zero for no limit, a limit below one
+    /// millisecond rounded up so it stays a limit.
+    pub fn as_millis(self) -> u64 {
+        match self {
+            Self::Unlimited => 0,
+            Self::Limit(limit) => u64::try_from(limit.as_millis()).unwrap_or(u64::MAX).max(1),
+        }
+    }
+
+    /// The limit, `None` for none.
+    pub fn limit(self) -> Option<core::time::Duration> {
+        match self {
+            Self::Unlimited => None,
+            Self::Limit(limit) => Some(limit),
+        }
+    }
+}
+
 /// What ends an interactive transaction that stays idle past the idle
 /// timeout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

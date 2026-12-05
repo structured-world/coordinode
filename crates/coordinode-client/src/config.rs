@@ -28,6 +28,10 @@ pub struct ClientConfig {
     /// for its bound for as long as the call may run.
     pub(crate) causal_wait: Option<std::time::Duration>,
 
+    /// How long each statement may run on the server, in milliseconds from
+    /// its receipt, 0 for no limit; `None` takes the server's.
+    pub(crate) statement_timeout_ms: Option<u64>,
+
     /// The namespace every call and the session work in, as the metadata
     /// value naming it; a server refuses tenant data to a client that names
     /// none.
@@ -48,6 +52,11 @@ impl ClientConfig {
         if let Some(namespace) = &self.namespace {
             meta.insert(NAMESPACE_HEADER, namespace.clone());
         }
+    }
+
+    /// The statement timeout each request names, `None` for the server's.
+    pub(crate) fn statement_timeout_ms(&self) -> Option<u64> {
+        self.statement_timeout_ms
     }
 }
 
@@ -96,6 +105,7 @@ pub struct CoordinodeClientBuilder {
     pub(crate) app_version: String,
     pub(crate) transport: Transport,
     pub(crate) causal_wait: Option<std::time::Duration>,
+    pub(crate) statement_timeout_ms: Option<u64>,
     pub(crate) namespace: Option<String>,
     pub(crate) endpoints: Vec<String>,
 }
@@ -110,9 +120,29 @@ impl CoordinodeClientBuilder {
             app_version: String::new(),
             transport: Transport::default(),
             causal_wait: None,
+            statement_timeout_ms: None,
             namespace: None,
             endpoints: Vec::new(),
         }
+    }
+
+    /// Let each statement run at most `limit` on the server, counted from
+    /// when the server receives it: its wait for a command place and for the
+    /// state its read needs, execution and acknowledgement together. A
+    /// statement that runs out ends with `DEADLINE_EXCEEDED`. Without it the
+    /// server's `statement_timeout_ms` applies. A limit below a millisecond
+    /// counts as one.
+    pub fn statement_timeout(mut self, limit: std::time::Duration) -> Self {
+        self.statement_timeout_ms =
+            Some(u64::try_from(limit.as_millis()).unwrap_or(u64::MAX).max(1));
+        self
+    }
+
+    /// Let statements run without a time limit of the server's: only a call
+    /// deadline or a cancellation ends them.
+    pub fn no_statement_timeout(mut self) -> Self {
+        self.statement_timeout_ms = Some(0);
+        self
     }
 
     /// Also reach the group through `endpoints`, members this client is
@@ -204,6 +234,7 @@ impl CoordinodeClientBuilder {
             app_version: self.app_version,
             transport: self.transport,
             causal_wait: self.causal_wait,
+            statement_timeout_ms: self.statement_timeout_ms,
             namespace,
             endpoints: self.endpoints,
         };

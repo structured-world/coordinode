@@ -9,6 +9,7 @@ fn make_config(tracking: bool) -> ClientConfig {
         app_version: "v1.0.0".into(),
         transport: crate::Transport::default(),
         causal_wait: None,
+        statement_timeout_ms: None,
         namespace: None,
         endpoints: Vec::new(),
     }
@@ -46,6 +47,7 @@ fn skips_empty_app_fields() {
         app_version: String::new(),
         transport: crate::Transport::default(),
         causal_wait: None,
+        statement_timeout_ms: None,
         namespace: None,
         endpoints: Vec::new(),
     };

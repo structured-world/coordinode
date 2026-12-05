@@ -89,6 +89,7 @@ impl CursorEngine for MockEngine {
         _source: Option<&StatementSource>,
         _operation: Option<&OperationDescriptor>,
         _cancel: &coordinode_core::budget::CancelFlag,
+        _received: std::time::Instant,
     ) -> Result<Box<dyn QueryCursor>, EngineError> {
         if let Some(message) = &self.fail {
             return Err(EngineError(Failure {
@@ -250,6 +251,7 @@ impl CursorEngine for RecordingEngine {
         source: Option<&StatementSource>,
         operation: Option<&OperationDescriptor>,
         _cancel: &coordinode_core::budget::CancelFlag,
+        _received: std::time::Instant,
     ) -> Result<Box<dyn QueryCursor>, EngineError> {
         self.calls.lock().push(Call::Statement {
             query: query.to_string(),
@@ -389,6 +391,7 @@ async fn a_statement_failing_after_its_first_rows_ends_with_the_error() {
             _source: Option<&StatementSource>,
             _operation: Option<&OperationDescriptor>,
             _cancel: &coordinode_core::budget::CancelFlag,
+            _received: std::time::Instant,
         ) -> Result<Box<dyn QueryCursor>, EngineError> {
             Ok(Box::new(FailsOnSecondPage { pages: 0 }))
         }
@@ -730,6 +733,7 @@ impl CursorEngine for UntilCancelled {
         _source: Option<&StatementSource>,
         _operation: Option<&OperationDescriptor>,
         cancel: &coordinode_core::budget::CancelFlag,
+        _received: std::time::Instant,
     ) -> Result<Box<dyn QueryCursor>, EngineError> {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while !cancel.is_cancelled() {
@@ -1000,6 +1004,7 @@ async fn a_refused_begin_is_answered() {
             _source: Option<&StatementSource>,
             _operation: Option<&OperationDescriptor>,
             _cancel: &coordinode_core::budget::CancelFlag,
+            _received: std::time::Instant,
         ) -> Result<Box<dyn QueryCursor>, EngineError> {
             Ok(empty_cursor())
         }
@@ -1145,6 +1150,7 @@ impl CursorEngine for Gated {
         _source: Option<&StatementSource>,
         _operation: Option<&OperationDescriptor>,
         _cancel: &coordinode_core::budget::CancelFlag,
+        _received: std::time::Instant,
     ) -> Result<Box<dyn QueryCursor>, EngineError> {
         if query.starts_with("held") {
             // Blocking wait on the blocking pool, as the owner's queue does.

@@ -59,6 +59,8 @@ pub struct StatementCall {
     pub operation: Option<OperationDescriptor>,
     /// Thrown when the client cancels it.
     pub cancel: coordinode_core::budget::CancelFlag,
+    /// When the session received it: its time is counted from here.
+    pub received: std::time::Instant,
 }
 
 /// A statement [`CursorEngine::prepare`] admitted: what is left of it runs
@@ -131,7 +133,8 @@ impl std::error::Error for EngineError {}
 /// its writes take effect at most once, and a retry of one already settled is
 /// refused with its outcome. `cancel` is thrown when the client cancels the
 /// statement: the engine stops its work at the next check and answers with a
-/// cancellation.
+/// cancellation. `received` is when the session received the statement, from
+/// which its statement timeout is counted.
 #[diagnostic::on_unimplemented(
     message = "`{Self}` cannot serve a session's statements",
     label = "needs `CursorEngine`",
@@ -148,6 +151,7 @@ pub trait CursorEngine: Send + Sync {
         source: Option<&StatementSource>,
         operation: Option<&OperationDescriptor>,
         cancel: &coordinode_core::budget::CancelFlag,
+        received: std::time::Instant,
     ) -> Result<Box<dyn QueryCursor>, EngineError>;
 
     /// Admit the statement in `call` on the runtime before it runs: whatever

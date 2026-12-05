@@ -12,6 +12,7 @@ fn builder_defaults() {
         app_version: builder.app_version.clone(),
         transport: builder.transport,
         causal_wait: builder.causal_wait,
+        statement_timeout_ms: builder.statement_timeout_ms,
         namespace: None,
         endpoints: builder.endpoints.clone(),
     };
@@ -66,6 +67,7 @@ fn source_tracking_flag_reflects_config() {
         app_version: String::new(),
         transport: Transport::default(),
         causal_wait: None,
+        statement_timeout_ms: None,
         namespace: None,
         endpoints: Vec::new(),
     };
