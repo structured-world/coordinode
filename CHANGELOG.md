@@ -1,5 +1,84 @@
 # Changelog
 
+## v0.12.0 - 2026-12-05
+
+### Added
+
+- *(txn)* a host commit can wait its turn on its keys
+- *(pg)* statement_timeout and a timer for each statement
+- *(consistency)* wait for a closed bound before an aligned view
+- *(query)* a command waits for a slot within its time
+- *(query)* a statement runs within its own timeout
+- *(consistency)* ordinary commands wait for the state they need
+- *(migrate)* give 0.10.1 records the version they can prove
+- *(migrate)* bring a 0.10.1 data directory to this build
+- *(core)* carry the acting principal in a log unit
+- *(storage)* scope the change feed and fixed cuts to a namespace
+- *(storage)* units name the namespace their data belongs to
+- *(core)* carry the logical effect context in the unit frame
+- *(schema)* give labels a catalog identity records store
+- *(operation)* apply each client write once
+- *(storage)* store index generations under local installations
+- *(migrate)* add the node sizes report module
+- *(migrate)* catalog record migrations, check and journal stats
+- *(migrate)* offline tool to bring a data directory current
+
+### Documentation
+
+- ordinary commands wait within their statement time
+
+### Fixed
+
+- *(consistency)* a write's acknowledgement spends its statement time
+- *(server)* read a node's version on the read's snapshot, not its receipt
+- *(server)* keep a read's own snapshot until its versions are read
+- *(server)* hold a read's snapshot until its versions are read
+- *(text)* each namespace keeps its text indexes apart
+- *(storage)* never drop a compaction request
+- *(storage)* resume change feed reads near their frame
+- *(storage)* account every applied entry in the closure ledger
+- *(document)* judge a nested write by what the document holds
+- *(document)* never apply a nested write of release 0.10
+- *(ci)* public docs, bench lockfile, platform paths in a test
+- *(migrate)* prove a version only by a write the apply took
+- *(storage)* refuse a caller's condition on a lost revision
+- *(migrate)* prove a version by its unit and refuse unstamped stores
+- *(storage)* never copy a checkpoint over a file it holds
+- *(migrate)* find every marked store, Raft snapshot captures too
+
+### Performance
+
+- *(query)* bound property delta chains with whole writes
+
+### Testing
+
+- *(restore)* a restore cut short dies of a kill, not an abort
+- *(server)* say what the namespace text search last saw on timeout
+- *(server)* let the last linearizable read wait for its read point
+- *(integration)* an unmet causal bound waits unless it probes
+- *(text)* gate the two-namespace index test on tenancy
+- seed the vector-read memory test in batches
+- *(embed)* compare maps nested in lists after a reopen
+- *(embed)* read back a map written in another field order
+- *(storage)* run each fault chain of the copy model once
+- *(vector)* race the retire-together case on long-lived threads
+- *(migrate)* track the data directories of the receipt fixtures
+
+### Bench
+
+- *(embed)* describe what the bounded variant does not bound
+- *(embed)* time statistics choices whole and add the bounded rule
+- *(embed)* choose and run plans beside a concurrent writer
+- *(embed)* compare joint statistics, drift and join search
+- *(embed)* report wrong two-pattern answers instead of timing them
+- *(embed)* planner cases for scoped, temporal and joined reads
+- *(embed)* alternating probe and one parameterized text
+- *(embed)* time each selection policy as one call
+- *(embed)* reuse a probe's reads and stop it at a found page
+- *(embed)* compare access paths and selection policies for two equalities
+- *(embed)* check plan equivalence and parameter-dependent winners
+- *(embed)* measure planner regret per access-path choice
+
 ## v0.11.0 - 2026-12-03
 
 ### Added
