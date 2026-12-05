@@ -34,7 +34,7 @@ test-format-bump = ["coordinode-storage/test-format-bump"]
 # Test builds only: SIGUSR1 makes the node's Raft log refuse writes, as a full
 # disk does, and SIGUSR2 toggles a stalling disk under its syncs. Never
 # enabled in a release build.
-test-faults = ["coordinode-raft/test-faults"]
+test-faults = ["coordinode-raft/test-faults", "dep:coordinode-test-fixtures"]
 # Diagnostic builds only: how long each stage of a statement takes, from the
 # RPC to the consensus log, as `coordinode_stage_duration_seconds{stage}`.
 # Never in a release build, which pays nothing for it.
@@ -99,6 +99,8 @@ futures-util = { workspace = true }
 pgwire = { version = "0.42", default-features = false, features = ["server-api"] }
 async-trait = "0.1.92"
 futures = "0.3.34"
+# Test-fault builds only: a restore cut short dies the way a kill ends it.
+coordinode-test-fixtures = { workspace = true, optional = true }
 
 # Safe setrlimit(RLIMIT_NOFILE) wrapper for the configurable fd limit.
 [target.'cfg(unix)'.dependencies]

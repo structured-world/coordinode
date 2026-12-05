@@ -542,11 +542,13 @@ fn restore_snapshot_backup(
 
 /// Test builds only: COORDINODE_TEST_RESTORE_ABORT names a step of the
 /// restore at which the process dies on the spot, so a test cuts a restore
-/// short at that step through the process.
+/// short at that step through the process. It dies of a kill rather than an
+/// abort: nothing of the process runs either way, and an abort makes the OS
+/// write a crash dump of it, which takes tens of seconds for a debug build.
 fn abort_at(step: &str) {
     #[cfg(feature = "test-faults")]
     if std::env::var("COORDINODE_TEST_RESTORE_ABORT").as_deref() == Ok(step) {
-        std::process::abort();
+        coordinode_test_fixtures::die_killed();
     }
     #[cfg(not(feature = "test-faults"))]
     let _ = step;
