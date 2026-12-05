@@ -132,7 +132,7 @@ pub use value::Value;
 /// probe's allowance runs out. The same holds standalone, where the token is
 /// the write's commit timestamp, never zero.
 ///
-/// [`CoordinodeClientBuilder::causal_wait`]: config::CoordinodeClientBuilder::causal_wait
+/// [`CoordinodeClientBuilder::readiness_probe`]: config::CoordinodeClientBuilder::readiness_probe
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct CausalToken(u64);
 
@@ -494,7 +494,7 @@ impl CoordinodeClient {
     /// of the server.
     ///
     /// [`execute_causal_write`]: CoordinodeClient::execute_causal_write
-    /// [`CoordinodeClientBuilder::causal_wait`]: config::CoordinodeClientBuilder::causal_wait
+    /// [`CoordinodeClientBuilder::readiness_probe`]: config::CoordinodeClientBuilder::readiness_probe
     #[track_caller]
     pub fn execute_causal_read(
         &mut self,
@@ -616,7 +616,7 @@ impl CoordinodeClient {
             after_position: None,
             wait_ms: self
                 .config
-                .causal_wait
+                .readiness_probe
                 .map(|w| u32::try_from(w.as_millis()).unwrap_or(u32::MAX)),
             at_timestamp: 0,
         });

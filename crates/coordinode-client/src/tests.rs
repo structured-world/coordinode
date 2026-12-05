@@ -11,14 +11,14 @@ fn builder_defaults() {
         app_name: builder.app_name.clone(),
         app_version: builder.app_version.clone(),
         transport: builder.transport,
-        causal_wait: builder.causal_wait,
+        readiness_probe: builder.readiness_probe,
         statement_timeout_ms: builder.statement_timeout_ms,
         namespace: None,
         endpoints: builder.endpoints.clone(),
     };
     assert_eq!(
-        config.causal_wait, None,
-        "a causal read waits for nothing unless the client allows it"
+        config.readiness_probe, None,
+        "a causal read waits for its bound unless the client asks for a probe"
     );
     assert_eq!(builder.namespace, None, "no namespace unless named");
     assert!(
@@ -46,7 +46,7 @@ fn builder_custom() {
 
     assert_eq!(builder.namespace.as_deref(), Some("tenant"));
     assert_eq!(
-        builder.causal_wait,
+        builder.readiness_probe,
         Some(std::time::Duration::from_millis(300))
     );
     assert!(builder.debug_source_tracking);
@@ -66,7 +66,7 @@ fn source_tracking_flag_reflects_config() {
         app_name: String::new(),
         app_version: String::new(),
         transport: Transport::default(),
-        causal_wait: None,
+        readiness_probe: None,
         statement_timeout_ms: None,
         namespace: None,
         endpoints: Vec::new(),

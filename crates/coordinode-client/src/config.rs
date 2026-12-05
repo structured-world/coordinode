@@ -26,7 +26,7 @@ pub struct ClientConfig {
 
     /// A causal read's probe allowance on the serving member; `None` waits
     /// for its bound for as long as the call may run.
-    pub(crate) causal_wait: Option<std::time::Duration>,
+    pub(crate) readiness_probe: Option<std::time::Duration>,
 
     /// How long each statement may run on the server, in milliseconds from
     /// its receipt, 0 for no limit; `None` takes the server's.
@@ -104,7 +104,7 @@ pub struct CoordinodeClientBuilder {
     pub(crate) app_name: String,
     pub(crate) app_version: String,
     pub(crate) transport: Transport,
-    pub(crate) causal_wait: Option<std::time::Duration>,
+    pub(crate) readiness_probe: Option<std::time::Duration>,
     pub(crate) statement_timeout_ms: Option<u64>,
     pub(crate) namespace: Option<String>,
     pub(crate) endpoints: Vec<String>,
@@ -119,7 +119,7 @@ impl CoordinodeClientBuilder {
             app_name: String::new(),
             app_version: String::new(),
             transport: Transport::default(),
-            causal_wait: None,
+            readiness_probe: None,
             statement_timeout_ms: None,
             namespace: None,
             endpoints: Vec::new(),
@@ -179,7 +179,7 @@ impl CoordinodeClientBuilder {
     /// long as its call may run. Either way it is never answered from before
     /// its bound.
     pub fn readiness_probe(mut self, allowance: std::time::Duration) -> Self {
-        self.causal_wait = Some(allowance);
+        self.readiness_probe = Some(allowance);
         self
     }
 
@@ -233,7 +233,7 @@ impl CoordinodeClientBuilder {
             app_name: self.app_name,
             app_version: self.app_version,
             transport: self.transport,
-            causal_wait: self.causal_wait,
+            readiness_probe: self.readiness_probe,
             statement_timeout_ms: self.statement_timeout_ms,
             namespace,
             endpoints: self.endpoints,
