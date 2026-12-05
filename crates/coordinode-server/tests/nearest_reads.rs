@@ -56,7 +56,8 @@ fn fresh_read(
 async fn a_read_its_target_has_no_room_for_waits_where_it_arrived() {
     use coordinode_embed::replication::routing::{CommandSlots, SlotCount};
     let one = SlotCount::new(1).unwrap();
-    let slots = CommandSlots::new(one, one);
+    // No room to wait either: the target refuses the read at once.
+    let slots = CommandSlots::new(one, one, 0);
     let members = members::three_members_with_leader_slots(Some(slots.clone())).await;
     // The leader's one place is taken.
     let _held = slots.take().expect("the leader's one place");

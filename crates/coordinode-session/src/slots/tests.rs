@@ -4,6 +4,7 @@ fn slots(commands: usize, session_commands: usize) -> CommandSlots {
     CommandSlots::new(
         SlotCount::new(commands).expect("commands"),
         SlotCount::new(session_commands).expect("session commands"),
+        0,
     )
 }
 
@@ -67,6 +68,131 @@ fn an_ending_runs_on_a_full_member_within_its_sessions_bound() {
         session.take_ending().is_some(),
         "a freed one is taken again"
     );
+}
+
+/// A member with one slot and room for `waiting` commands to wait for it.
+fn waiting_slots(waiting: usize) -> CommandSlots {
+    CommandSlots::new(
+        SlotCount::new(1).expect("commands"),
+        SlotCount::new(4).expect("session commands"),
+        waiting,
+    )
+}
+
+/// The place a claim made while no slot is free gives.
+fn waiting(claim: Option<Claim>) -> SlotWait {
+    match claim {
+        Some(Claim::Waiting(wait)) => wait,
+        other => panic!("a place to wait, not {other:?}"),
+    }
+}
+
+/// With no slot free a command takes a place to wait instead of being
+/// refused, places are bounded, and slots go to waiters in the order they
+/// began to wait.
+#[tokio::test]
+async fn waiters_take_freed_slots_in_order_within_their_places() {
+    let slots = waiting_slots(2);
+    let held = slots.take().expect("the one slot");
+    let first = waiting(slots.claim());
+    let second = waiting(slots.session().claim());
+    assert!(
+        slots.claim().is_none(),
+        "a command past the waiting places is refused"
+    );
+
+    let first = tokio::spawn(first.slot(None));
+    tokio::task::yield_now().await;
+    let second = tokio::spawn(second.slot(None));
+    tokio::task::yield_now().await;
+    drop(held);
+    let first_slot = first
+        .await
+        .unwrap()
+        .expect("the first waiter gets the slot");
+    tokio::task::yield_now().await;
+    assert!(!second.is_finished(), "the second still waits");
+    assert!(
+        matches!(slots.claim(), Some(Claim::Waiting(_))),
+        "the first waiter's place is free again"
+    );
+    drop(first_slot);
+    drop(second.await.unwrap().expect("then the second"));
+    assert_eq!(slots.available(), 1);
+}
+
+/// A waiter whose time runs out gets no slot and gives its place back; one
+/// that is dropped gives its place back too; a member that stops taking
+/// commands ends its waiters and takes no new ones.
+#[tokio::test]
+async fn a_wait_ends_at_its_time_its_drop_or_the_members_close() {
+    let slots = waiting_slots(1);
+    let held = slots.take().expect("the one slot");
+
+    let until = Instant::now() + std::time::Duration::from_millis(20);
+    let failed = waiting(slots.claim())
+        .slot(Some(until))
+        .await
+        .expect_err("no slot came");
+    assert_eq!(failed.end(), SlotWaitEnd::TimedOut);
+    drop(failed);
+
+    let dropped = waiting(slots.claim());
+    drop(dropped);
+    let stopped = waiting(slots.claim())
+        .slot_unless(None, std::future::ready(()))
+        .await
+        .expect_err("stopped");
+    assert_eq!(stopped.end(), SlotWaitEnd::Stopped);
+    drop(stopped);
+
+    let pending = tokio::spawn(waiting(slots.claim()).slot(None));
+    tokio::task::yield_now().await;
+    slots.close();
+    let closed = pending.await.unwrap().expect_err("the member closed");
+    assert_eq!(closed.end(), SlotWaitEnd::Closed);
+    assert!(slots.claim().is_none(), "a closed member takes none");
+    assert!(slots.session().claim().is_none());
+    drop(held);
+}
+
+/// A session's command waiting for an earlier one of its transaction holds
+/// one of its session's waiting places and none of the member's; at its
+/// turn it claims a slot, or is refused keeping its place until dropped.
+#[tokio::test]
+async fn a_turn_place_holds_no_slot_until_its_turn() {
+    let slots = waiting_slots(0);
+    let session = slots.session();
+    let places: Vec<TurnPlace> = (0..4)
+        .map(|_| session.turn_place().expect("a place"))
+        .collect();
+    assert!(
+        session.turn_place().is_none(),
+        "past the session's places a command is refused"
+    );
+    assert_eq!(slots.available(), 1, "waiting places hold no slot");
+
+    let mut places = places.into_iter();
+    let first = places.next().expect("a place");
+    let slot = match first.claim() {
+        Ok(Claim::Ready(slot)) => slot,
+        other => panic!("a free slot at its turn, not {other:?}"),
+    };
+    let refill = session
+        .turn_place()
+        .expect("the place is given back once the slot is taken");
+    let refused = places
+        .next()
+        .expect("a place")
+        .claim()
+        .expect_err("no slot free and no member place to wait in");
+    assert!(
+        session.turn_place().is_none(),
+        "a refused command keeps its place until dropped"
+    );
+    drop(refused);
+    assert!(session.turn_place().is_some());
+    drop((slot, refill));
 }
 
 /// No slots, or more than can be counted, is no count.

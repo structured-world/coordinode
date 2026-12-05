@@ -225,6 +225,7 @@ pub(crate) async fn serve(
         raft_snapshot_min_interval_secs,
         commands_max,
         session_commands_max,
+        waiting_commands_max,
         routed_frames_ahead,
         routed_row_batch_bytes,
         // Already captured above (election_timing / _preference) before the move.
@@ -477,6 +478,7 @@ pub(crate) async fn serve(
     member_options.routing = coordinode_embed::replication::routing::RoutingLimits {
         commands: commands_max.map_or(routing.commands, |n| n.get()),
         session_commands: session_commands_max.map_or(routing.session_commands, |n| n.get()),
+        waiting_commands: waiting_commands_max.unwrap_or(routing.waiting_commands),
         frames_ahead: routed_frames_ahead.map_or(routing.frames_ahead, |n| n.get()),
         row_batch_bytes: routed_row_batch_bytes.map_or(routing.row_batch_bytes, |n| n.get()),
     };

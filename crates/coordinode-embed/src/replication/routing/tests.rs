@@ -1552,9 +1552,10 @@ fn is_busy(reply: &wire::routed_reply::Reply) -> bool {
     matches!(reply, wire::routed_reply::Reply::Refused(r) if r.reason == "busy")
 }
 
-/// A command past the bound on one session's running commands is refused
-/// as busy and does not run. Once the running one has answered, its slot is
-/// free: the next command sent on that answer runs, with no busy in between.
+/// A command past the bound on one session's running commands, with no room
+/// to wait, is refused as busy and does not run. Once the running one has
+/// answered, its slot is free: the next command sent on that answer runs,
+/// with no busy in between.
 #[tokio::test]
 async fn a_command_past_the_session_bound_is_refused_until_a_slot_frees() {
     let executor = Arc::new(Scripted::default());
@@ -1566,6 +1567,8 @@ async fn a_command_past_the_session_bound_is_refused_until_a_slot_frees() {
         Arc::clone(&executor),
         RoutingLimits {
             session_commands: 1,
+            // No room to wait: a command past the slots is refused at once.
+            waiting_commands: 0,
             ..RoutingLimits::default()
         },
     )
@@ -1634,12 +1637,12 @@ async fn an_ingress_that_sends_and_never_reads_has_its_session_ended() {
     .expect("the session ended");
     let status = ended.expect("ended with an error, not cleanly");
     assert_eq!(status.code(), Code::ResourceExhausted, "{status:?}");
-    assert_eq!(limits.session_replies(), Some(4));
+    assert_eq!(limits.session_replies(), Some(5));
 }
 
 /// The bound on the member's running commands spans its sessions: with one
-/// slot held by one peer's statement, another peer's command is refused as
-/// busy without running.
+/// slot held by one peer's statement and no room to wait, another peer's
+/// command is refused as busy without running.
 #[tokio::test]
 async fn the_member_bound_spans_sessions() {
     let executor = Arc::new(Scripted::default());
@@ -1647,6 +1650,7 @@ async fn the_member_bound_spans_sessions() {
         Arc::clone(&executor),
         RoutingLimits {
             commands: 1,
+            waiting_commands: 0,
             ..RoutingLimits::default()
         },
     )
@@ -1675,15 +1679,16 @@ async fn the_member_bound_spans_sessions() {
 }
 
 /// Routed commands run in the member's slots, the ones its own clients'
-/// commands take: while a local command holds the only one, a routed command
-/// is refused before it runs, and the member that routed it answers its
-/// client with the same retryable refusal. Once the slot is free it runs.
+/// commands take: while a local command holds the only one and there is no
+/// room to wait, a routed command is refused before it runs, and the member
+/// that routed it answers its client with the same retryable refusal. Once
+/// the slot is free it runs.
 #[tokio::test]
 async fn a_routed_command_shares_the_members_slots_with_its_own_clients() {
     let executor = Arc::new(Scripted::default());
     *executor.answer.lock().unwrap() = Some(Script::Rows(RoutedAnswer::default()));
     let one = SlotCount::new(1).expect("one slot");
-    let slots = CommandSlots::new(one, one);
+    let slots = CommandSlots::new(one, one, 0);
     let router =
         serve_handler(CommandRoutingHandler::new(Arc::clone(&executor)).sharing(slots.clone()))
             .await;
@@ -1708,6 +1713,88 @@ async fn a_routed_command_shares_the_members_slots_with_its_own_clients() {
         .expect("runs once the slot is free");
 }
 
+/// A routed command that finds the member's slots taken waits for one there,
+/// within the time its ingress gave it, instead of being refused: it runs
+/// once a local command frees the slot. One whose time runs out first ends as
+/// a deadline (the ingress's own timer, counted from before it sent, usually
+/// ends it first), never runs, and the member stops its wait and gives its
+/// place back; one past the waiting places is refused as busy at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_routed_command_waits_for_a_slot_within_its_time() {
+    let executor = Arc::new(Scripted::default());
+    *executor.answer.lock().unwrap() = Some(Script::Rows(RoutedAnswer::default()));
+    let one = SlotCount::new(1).expect("one slot");
+    let slots = CommandSlots::new(one, one, 1);
+    let router =
+        serve_handler(CommandRoutingHandler::new(Arc::clone(&executor)).sharing(slots.clone()))
+            .await;
+    let local = slots
+        .take()
+        .expect("a local command holds the member's one slot");
+
+    let short = RoutedStatement {
+        deadline: Some(Duration::from_millis(50)),
+        ..statement(None)
+    };
+    let err = router
+        .execute(short, &AdmissionSignal::new(|| {}))
+        .await
+        .expect_err("its time ran out waiting");
+    assert!(
+        matches!(
+            err,
+            DatabaseError::Budget(coordinode_core::budget::BudgetStop::Deadline)
+                | DatabaseError::PeerOutcomeUnknown {
+                    failure: PeerFailure::Deadline,
+                    ..
+                }
+        ),
+        "{err:?}"
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    // The member ends its own wait as the time runs out there.
+    while !matches!(slots.claim(), Some(Claim::Waiting(_))) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the member never gave the place back"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(
+        executor.statements.lock().unwrap().is_empty(),
+        "it never ran"
+    );
+
+    let waiting = router.clone();
+    let pending = tokio::spawn(async move {
+        waiting
+            .execute(statement(None), &AdmissionSignal::new(|| {}))
+            .await
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    // The waiting place is taken once the member has the command.
+    while matches!(slots.claim(), Some(Claim::Waiting(_))) {
+        assert!(std::time::Instant::now() < deadline, "never waited");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let refused = router
+        .execute(statement(None), &AdmissionSignal::new(|| {}))
+        .await
+        .expect_err("no slot and no waiting place");
+    assert!(matches!(refused, DatabaseError::MemberBusy), "{refused:?}");
+    assert!(!pending.is_finished(), "the waiting command still waits");
+    assert!(executor.statements.lock().unwrap().is_empty());
+
+    drop(local);
+    tokio::time::timeout(Duration::from_secs(10), pending)
+        .await
+        .expect("it runs once the slot is free")
+        .expect("task")
+        .expect("ran");
+    assert_eq!(executor.statements.lock().unwrap().len(), 1);
+    assert_eq!(slots.available(), 1, "every slot came back");
+}
+
 /// A routed rollback only ends work, so a member out of slots still runs it:
 /// with the member's one slot held by a local command the rollback reaches the
 /// executor, and once the slot is free the next command runs.
@@ -1716,7 +1803,7 @@ async fn a_routed_rollback_runs_on_a_member_out_of_slots() {
     let executor = Arc::new(Scripted::default());
     *executor.answer.lock().unwrap() = Some(Script::Rows(RoutedAnswer::default()));
     let one = SlotCount::new(1).expect("one slot");
-    let slots = CommandSlots::new(one, one);
+    let slots = CommandSlots::new(one, one, 0);
     let router =
         serve_handler(CommandRoutingHandler::new(Arc::clone(&executor)).sharing(slots.clone()))
             .await;

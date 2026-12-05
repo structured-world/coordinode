@@ -379,12 +379,17 @@ pub struct ServerConfig {
     /// seconds (`None` = 60). Time alone never takes a snapshot.
     pub raft_snapshot_min_interval_secs: Option<NonZeroU64>,
     /// Commands that run on this member at once, its own clients' and the
-    /// ones its peers route here together (`None` = 512). One past it is
-    /// refused before it runs.
+    /// ones its peers route here together (`None` = 512). One past it waits
+    /// for a slot within its time, or is refused before it runs when no
+    /// waiting place is left.
     pub commands_max: Option<NonZeroUsize>,
     /// Commands of one session that run at once: a client's session or a
-    /// peer's routing session (`None` = 256).
+    /// peer's routing session (`None` = 256). As many more of one session
+    /// may wait.
     pub session_commands_max: Option<NonZeroUsize>,
+    /// Commands waiting for a slot on this member at once (`None` = 512;
+    /// zero refuses every command past the slots at once).
+    pub waiting_commands_max: Option<usize>,
     /// Frames of a routed statement's answer sent ahead of the peer taking
     /// them (`None` = 4).
     pub routed_frames_ahead: Option<NonZeroU32>,
@@ -745,6 +750,7 @@ impl Default for ServerConfig {
             raft_snapshot_min_interval_secs: None,
             commands_max: None,
             session_commands_max: None,
+            waiting_commands_max: None,
             routed_frames_ahead: None,
             routed_row_batch_bytes: None,
             election_profile: ElectionProfile::Rack,

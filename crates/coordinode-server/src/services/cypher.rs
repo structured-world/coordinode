@@ -1455,26 +1455,43 @@ impl query::cypher_service_server::CypherService for CypherServiceImpl {
     ) -> Result<Response<query::ExecuteCypherResponse>, Status> {
         // The statement's time counts from here, its wait for a slot included.
         let received = std::time::Instant::now();
+        let transport_deadline = grpc_deadline(request.metadata());
+        let deadline = self.executor.statement_deadline(
+            received,
+            request
+                .get_ref()
+                .statement_timeout_ms
+                .map(coordinode_core::txn::command::StatementTimeout::from_millis),
+            transport_deadline,
+        );
         // Held until the call ends, a causal wait and a statement passed to
-        // the leader included; a call past the member's slots did not run.
+        // the leader included. With none free the call waits for one within
+        // its time, holding no thread, and gives its place up if the client
+        // goes away; one past the waiting places too did not run.
         let _slot = self
             .executor
             .command_slots()
-            .take()
-            .ok_or_else(|| db_error_to_status(DatabaseError::MemberBusy))?;
+            .claim()
+            .ok_or_else(|| db_error_to_status(DatabaseError::MemberBusy))?
+            .slot(deadline)
+            .await
+            .map_err(|failed| {
+                db_error_to_status(match failed.end() {
+                    coordinode_session::SlotWaitEnd::TimedOut => {
+                        DatabaseError::Budget(coordinode_core::budget::BudgetStop::Deadline)
+                    }
+                    coordinode_session::SlotWaitEnd::Stopped => {
+                        DatabaseError::Budget(coordinode_core::budget::BudgetStop::Cancelled)
+                    }
+                    coordinode_session::SlotWaitEnd::Closed => DatabaseError::MemberBusy,
+                })
+            })?;
         let source_ctx = extract_source_context(&request);
-        let transport_deadline = grpc_deadline(request.metadata());
         // The call works in the namespace it names, and only there.
         let executor = self.bound(request.metadata())?;
         let cancel = coordinode_core::budget::CancelFlag::new();
         let _cancel_on_drop = CancelOnDrop(cancel.clone());
         let req = request.into_inner();
-        let deadline = executor.statement_deadline(
-            received,
-            req.statement_timeout_ms
-                .map(coordinode_core::txn::command::StatementTimeout::from_millis),
-            transport_deadline,
-        );
 
         let start = std::time::Instant::now();
 

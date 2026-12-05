@@ -36,7 +36,9 @@ use coordinode_query::advisor::source::SourceContext;
 use coordinode_raft::cluster::RaftNode;
 use coordinode_raft::proto::internode::routing as wire;
 use coordinode_raft::read_fence::ReadPreference;
-pub use coordinode_session::{CommandSlot, CommandSlots, SessionSlots, SlotCount};
+pub use coordinode_session::{
+    Claim, CommandSlot, CommandSlots, SessionSlots, SlotCount, SlotWait, SlotWaitEnd,
+};
 use coordinode_wire::peer::PeerConnectInfo;
 use tonic::metadata::MetadataValue;
 use tonic::transport::Channel;
@@ -73,6 +75,10 @@ const COMMANDS: usize = 512;
 /// [`COMMANDS`], so one session leaves room for the others.
 const SESSION_COMMANDS: usize = 256;
 
+/// The default of [`RoutingLimits::waiting_commands`]: as many commands
+/// waiting for a slot as run, each holding only its request meanwhile.
+const WAITING_COMMANDS: usize = COMMANDS;
+
 /// [`COMMANDS`] as slots.
 const COMMAND_SLOTS: SlotCount = match SlotCount::new(COMMANDS) {
     Some(slots) => slots,
@@ -90,17 +96,23 @@ const SESSION_COMMAND_SLOTS: SlotCount = match SlotCount::new(SESSION_COMMANDS) 
 pub const MAX_ROUTED_MESSAGE: usize = 64 << 20;
 
 /// What the executing member lets commands hold. A command past a bound on
-/// running commands is refused before it runs, and its sender learns it did
-/// not run; what is queued for a routing session's replies is bounded by
-/// these together.
+/// running commands waits for a slot within its time, in a bounded number of
+/// waiting places; one past those too is refused before it runs, and its
+/// sender learns it did not run. What is queued for a routing session's
+/// replies is bounded by these together.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RoutingLimits {
     /// Commands running on this member at once: routed by its peers and
     /// sent by a server's own clients together.
     pub commands: usize,
     /// Commands of one session running at once: one peer's routing session,
-    /// or one client's session.
+    /// or one client's session. As many more of one session may wait for a
+    /// slot, or for an earlier command of their transaction.
     pub session_commands: usize,
+    /// Commands waiting for a slot on this member at once, from every
+    /// session and single call together; zero for none, every command past
+    /// the slots then being refused at once.
+    pub waiting_commands: usize,
     /// Frames of one answer sent ahead of the ingress taking them.
     pub frames_ahead: u32,
     /// The encoded size a batch of rows grows to before it is sent.
@@ -138,7 +150,7 @@ impl RoutingLimits {
         }
         let Some(session_replies) = self.session_replies() else {
             return Err(InvalidRoutingLimits(format!(
-                "session_commands {} times frames_ahead {} plus 3 passes usize",
+                "session_commands {} times frames_ahead {} plus 4 passes usize",
                 self.session_commands, self.frames_ahead
             )));
         };
@@ -152,12 +164,13 @@ impl RoutingLimits {
 
     /// Replies a session may leave unread before it is ended: what its
     /// running commands produce at most (an admission, the frames their
-    /// credit allows and the frame that ends each), and as many refusals
-    /// again as it may run commands. `None` past `usize`.
+    /// credit allows and the frame that ends each), as many refusals again
+    /// as it may run commands, and one for each it may have waiting for a
+    /// slot. `None` past `usize`.
     fn session_replies(&self) -> Option<usize> {
         usize::try_from(self.frames_ahead)
             .ok()?
-            .checked_add(3)?
+            .checked_add(4)?
             .checked_mul(self.session_commands)
     }
 }
@@ -179,9 +192,13 @@ impl CheckedRoutingLimits {
     }
 
     /// New slots for the commands these limits allow, member-wide and per
-    /// session.
+    /// session, with their places to wait for one.
     pub fn command_slots(&self) -> CommandSlots {
-        CommandSlots::new(self.command_slots, self.session_command_slots)
+        CommandSlots::new(
+            self.command_slots,
+            self.session_command_slots,
+            self.limits.waiting_commands,
+        )
     }
 }
 
@@ -190,7 +207,7 @@ impl Default for CheckedRoutingLimits {
         Self {
             limits: RoutingLimits::default(),
             // The defaults are small constants: no bound overflows.
-            session_replies: (FRAMES_AHEAD as usize + 3) * SESSION_COMMANDS,
+            session_replies: (FRAMES_AHEAD as usize + 4) * SESSION_COMMANDS,
             command_slots: COMMAND_SLOTS,
             session_command_slots: SESSION_COMMAND_SLOTS,
         }
@@ -202,6 +219,7 @@ impl Default for RoutingLimits {
         Self {
             commands: COMMANDS,
             session_commands: SESSION_COMMANDS,
+            waiting_commands: WAITING_COMMANDS,
             frames_ahead: FRAMES_AHEAD,
             row_batch_bytes: ROW_BATCH_BYTES,
         }
@@ -572,6 +590,14 @@ pub type RoutedWait =
 /// The refusal reason of a command the executing member had no slot for.
 const REFUSED_BUSY: &str = "busy";
 
+/// The refusal reason of a command whose time ran out while it waited for a
+/// slot: it did not run.
+const REFUSED_DEADLINE: &str = "deadline";
+
+/// The refusal reason of a command cancelled while it waited for a slot: it
+/// did not run.
+const REFUSED_CANCELLED: &str = "cancelled";
+
 /// Decides, before each command of a session, whether the connection it
 /// arrived on may still route commands here.
 pub type CommandAdmission = fn(Option<&PeerConnectInfo>) -> Result<(), Status>;
@@ -917,26 +943,63 @@ type RunningCalls = Arc<parking_lot::Mutex<rustc_hash::FxHashMap<u64, Running>>>
 /// One session at the executing member: reads the ingress's commands, runs
 /// each on the blocking pool and queues its replies.
 struct ServedSession<E> {
-    executor: Arc<E>,
     admit: Option<CommandAdmission>,
     /// The connection the session arrived on, rechecked before each command.
     connection: Option<PeerConnectInfo>,
-    replies: Replies,
-    running: RunningCalls,
-    limits: RoutingLimits,
     /// This session's slots, within the member's.
     slots: SessionSlots,
+    commands: SessionCommands<E>,
 }
 
 impl<E> Drop for ServedSession<E> {
     /// Whatever still runs has lost its ingress: its client cannot know what
-    /// it did, so it stops, and its transaction is aborted. This runs however
-    /// the session ends, also when its task is dropped unfinished, as a
-    /// runtime shutting down drops it; a statement left waiting for credit
-    /// would otherwise never return.
+    /// it did, so it stops, and its transaction is aborted; whatever waits
+    /// for a slot stops waiting. This runs however the session ends, also
+    /// when its task is dropped unfinished, as a runtime shutting down drops
+    /// it; a statement left waiting for credit would otherwise never return.
     fn drop(&mut self) {
-        for (_, running) in self.running.lock().drain() {
+        for (_, running) in self.commands.running.lock().drain() {
             running.stop();
+        }
+    }
+}
+
+/// What runs one session's commands and queues their replies. Cheap to
+/// clone: a command waiting for its slot runs from its own task.
+struct SessionCommands<E> {
+    executor: Arc<E>,
+    replies: Replies,
+    running: RunningCalls,
+    limits: RoutingLimits,
+}
+
+impl<E> Clone for SessionCommands<E> {
+    fn clone(&self) -> Self {
+        Self {
+            executor: Arc::clone(&self.executor),
+            replies: self.replies.clone(),
+            running: Arc::clone(&self.running),
+            limits: self.limits,
+        }
+    }
+}
+
+/// A routed command read from its request, before it has its slot.
+enum Command {
+    /// Boxed as on the wire: a statement is many times the other commands.
+    Execute(Box<RoutedStatement>),
+    Begin(RoutedBegin),
+    Commit(RoutedCommit),
+    Operation(ActingContext, RoutedOperationCall),
+}
+
+impl Command {
+    /// What is left of the time its ingress gave it; `None` for none.
+    fn deadline(&self) -> Option<Duration> {
+        match self {
+            Self::Execute(statement) => statement.deadline,
+            Self::Commit(commit) => commit.deadline,
+            Self::Begin(_) | Self::Operation(..) => None,
         }
     }
 }
@@ -946,7 +1009,7 @@ impl<E: CommandExecutor> ServedSession<E> {
         loop {
             let next = tokio::select! {
                 next = requests.message() => next,
-                () = self.replies.closed() => break,
+                () = self.commands.replies.closed() => break,
             };
             match next {
                 Ok(Some(request)) => self.dispatch(request),
@@ -960,17 +1023,6 @@ impl<E: CommandExecutor> ServedSession<E> {
         // What still runs is stopped when the session drops.
     }
 
-    fn refuse(&self, call: u64, reason: &str, message: String) {
-        queue(
-            &self.replies,
-            call,
-            wire::routed_reply::Reply::Refused(wire::RoutedRefusal {
-                reason: reason.to_owned(),
-                message,
-            }),
-        );
-    }
-
     fn dispatch(&self, request: wire::RoutedRequest) {
         use wire::routed_request::Request as R;
 
@@ -978,13 +1030,13 @@ impl<E: CommandExecutor> ServedSession<E> {
         let namespace = request.namespace;
         match request.request {
             Some(R::Credit(frames)) => {
-                if let Some(running) = self.running.lock().get(&call) {
+                if let Some(running) = self.commands.running.lock().get(&call) {
                     running.credit.grant(frames);
                 }
                 return;
             }
             Some(R::Cancel(_)) => {
-                if let Some(running) = self.running.lock().get(&call) {
+                if let Some(running) = self.commands.running.lock().get(&call) {
                     running.stop();
                 }
                 return;
@@ -996,14 +1048,15 @@ impl<E: CommandExecutor> ServedSession<E> {
         if let Some(admit) = self.admit
             && let Err(status) = admit(self.connection.as_ref())
         {
-            self.refuse(call, "admission", status.message().to_owned());
+            self.commands
+                .refuse(call, "admission", status.message().to_owned());
             return;
         }
         // A rollback only ends work: a member busy with other commands still
         // runs it, in one of the session's slots for that.
         if let Some(R::Rollback(rollback)) = request.request {
             let Some(slot) = self.slots.take_ending() else {
-                self.refuse(
+                self.commands.refuse(
                     call,
                     REFUSED_BUSY,
                     "the session ends as many transactions at once as it takes".to_owned(),
@@ -1011,7 +1064,7 @@ impl<E: CommandExecutor> ServedSession<E> {
                 return;
             };
             match rollback_from_wire(rollback, namespace) {
-                Ok(rollback) => self.answer(call, slot, move |e| {
+                Ok(rollback) => self.commands.answer(call, slot, move |e| {
                     wire::routed_reply::Reply::RolledBack(wire::RoutedRolledBack {
                         error: e
                             .rollback(rollback)
@@ -1020,24 +1073,156 @@ impl<E: CommandExecutor> ServedSession<E> {
                             .unwrap_or_default(),
                     })
                 }),
-                Err(status) => self.refuse(call, "request", status.message().to_owned()),
+                Err(status) => self
+                    .commands
+                    .refuse(call, "request", status.message().to_owned()),
             }
             return;
         }
-        // Taken without waiting: a reader that waited for a slot would hold
-        // back the credits and cancellations that free one.
-        let Some(slot) = self.slot() else {
-            self.refuse(
+        let command = match request.request {
+            Some(R::Execute(statement)) => statement_from_wire(*statement, namespace)
+                .map(|statement| Command::Execute(Box::new(statement))),
+            Some(R::Begin(begin)) => begin_from_wire(begin, namespace).map(Command::Begin),
+            Some(R::Commit(commit)) => commit_from_wire(commit, namespace).map(Command::Commit),
+            Some(R::Operation(operation)) => actor_from_wire(operation.actor).and_then(|actor| {
+                Ok(Command::Operation(
+                    actor,
+                    operation_call_from_wire(operation.call)?,
+                ))
+            }),
+            Some(R::Credit(_) | R::Cancel(_) | R::Rollback(_)) => return,
+            None => Err(Status::invalid_argument(
+                "a routed request names no command",
+            )),
+        };
+        let command = match command {
+            Ok(command) => command,
+            Err(status) => {
+                self.commands
+                    .refuse(call, "request", status.message().to_owned());
+                return;
+            }
+        };
+        // A command with time left waits for a slot within it; one with no
+        // time limit is refused at once rather than wait for good on behalf
+        // of a peer. The reader itself never waits: it would hold back the
+        // credits and cancellations that free a slot.
+        let left = command.deadline();
+        let until = left.and_then(|left| std::time::Instant::now().checked_add(left));
+        let claim = match left {
+            Some(_) => self.slots.claim(),
+            None => self.slots.take().map(Claim::Ready),
+        };
+        match claim {
+            Some(Claim::Ready(slot)) => self.commands.run(call, command, slot, None),
+            Some(Claim::Waiting(wait)) => self.commands.run_after(call, command, wait, until),
+            None => self.commands.refuse(
                 call,
                 REFUSED_BUSY,
                 "the member runs as many commands as it takes".to_owned(),
+            ),
+        }
+    }
+}
+
+impl<E: CommandExecutor> SessionCommands<E> {
+    fn refuse(&self, call: u64, reason: &str, message: String) {
+        queue(
+            &self.replies,
+            call,
+            wire::routed_reply::Reply::Refused(wire::RoutedRefusal {
+                reason: reason.to_owned(),
+                message,
+            }),
+        );
+    }
+
+    /// Register `call` as running, stopped by a Cancel naming it or the
+    /// session's end: its cancel and its answer's credit. `None`, and the
+    /// call refused, when a command of that number already runs.
+    fn register(&self, call: u64) -> Option<(CancelFlag, Arc<Credit>)> {
+        let mut running = self.running.lock();
+        if running.contains_key(&call) {
+            drop(running);
+            self.refuse(
+                call,
+                "duplicate",
+                format!("command {call} is already running on this session"),
             );
+            return None;
+        }
+        let cancel = CancelFlag::new();
+        let credit = Arc::new(Credit::new(self.limits.frames_ahead));
+        running.insert(
+            call,
+            Running {
+                cancel: cancel.clone(),
+                credit: Arc::clone(&credit),
+            },
+        );
+        Some((cancel, credit))
+    }
+
+    /// Wait on the runtime for the slot `wait` gives until `until`, `call`
+    /// registered meanwhile so a Cancel or the session's end stops the wait;
+    /// then run `command` in it. A command that gets none is refused, saying
+    /// why: it did not run.
+    fn run_after(
+        &self,
+        call: u64,
+        command: Command,
+        wait: SlotWait,
+        until: Option<std::time::Instant>,
+    ) {
+        let Some((cancel, credit)) = self.register(call) else {
             return;
         };
-        let result = match request.request {
-            Some(R::Execute(statement)) => statement_from_wire(*statement, namespace)
-                .map(|statement| self.execute(call, statement, slot)),
-            Some(R::Begin(begin)) => begin_from_wire(begin, namespace).map(|begin| {
+        let commands = self.clone();
+        tokio::spawn(async move {
+            let slot = wait.slot_unless(until, cancel.thrown()).await;
+            match slot {
+                Ok(slot) => commands.run(call, command, slot, Some((cancel, credit))),
+                Err(failed) => {
+                    commands.running.lock().remove(&call);
+                    let (reason, message) = match failed.end() {
+                        SlotWaitEnd::TimedOut => (
+                            REFUSED_DEADLINE,
+                            "its time ran out waiting for a command slot",
+                        ),
+                        SlotWaitEnd::Stopped => (
+                            REFUSED_CANCELLED,
+                            "it was cancelled waiting for a command slot",
+                        ),
+                        SlotWaitEnd::Closed => (REFUSED_BUSY, "the member takes no more commands"),
+                    };
+                    commands.refuse(call, reason, message.to_owned());
+                }
+            }
+        });
+    }
+
+    /// Run `command` in `slot`. `registered` is `call`'s registration when
+    /// it waited for the slot under it.
+    fn run(
+        &self,
+        call: u64,
+        command: Command,
+        slot: CommandSlot,
+        registered: Option<(CancelFlag, Arc<Credit>)>,
+    ) {
+        // Only a statement stays registered while it runs: the short
+        // commands are not stopped once they run.
+        if !matches!(command, Command::Execute(_)) && registered.is_some() {
+            self.running.lock().remove(&call);
+        }
+        match command {
+            Command::Execute(statement) => {
+                let Some(registered) = registered.or_else(|| self.register(call)) else {
+                    return;
+                };
+                self.execute(call, *statement, slot, registered);
+            }
+            Command::Begin(begin) => {
                 let cancel = CancelFlag::new();
                 let waiting = self
                     .executor
@@ -1052,50 +1237,31 @@ impl<E: CommandExecutor> ServedSession<E> {
                             .unwrap_or_default(),
                     })
                 });
+            }
+            Command::Commit(commit) => self.answer(call, slot, move |e| {
+                wire::routed_reply::Reply::Committed(match e.commit(commit) {
+                    Ok(receipt) => wire::RoutedCommitted {
+                        commit_ts: receipt.commit_ts.as_raw(),
+                        applied_index: receipt.applied_index.unwrap_or(0),
+                        error: Vec::new(),
+                    },
+                    Err(err) => wire::RoutedCommitted {
+                        error: errors::encode(err),
+                        ..wire::RoutedCommitted::default()
+                    },
+                })
             }),
-            Some(R::Commit(commit)) => commit_from_wire(commit, namespace).map(|commit| {
-                self.answer(call, slot, move |e| {
-                    wire::routed_reply::Reply::Committed(match e.commit(commit) {
-                        Ok(receipt) => wire::RoutedCommitted {
-                            commit_ts: receipt.commit_ts.as_raw(),
-                            applied_index: receipt.applied_index.unwrap_or(0),
-                            error: Vec::new(),
-                        },
-                        Err(err) => wire::RoutedCommitted {
-                            error: errors::encode(err),
-                            ..wire::RoutedCommitted::default()
-                        },
-                    })
-                });
+            Command::Operation(actor, operation) => self.answer(call, slot, move |e| {
+                wire::routed_reply::Reply::Operation(match e.operation(actor, operation) {
+                    Ok(answer) => operation_answer_to_wire(answer),
+                    Err(err) => wire::RoutedOperationAnswer {
+                        answer: Some(wire::routed_operation_answer::Answer::Error(
+                            errors::encode(err),
+                        )),
+                    },
+                })
             }),
-            Some(R::Operation(operation)) => actor_from_wire(operation.actor)
-                .and_then(|actor| Ok((actor, operation_call_from_wire(operation.call)?)))
-                .map(|(actor, operation)| {
-                    self.answer(call, slot, move |e| {
-                        wire::routed_reply::Reply::Operation(match e.operation(actor, operation) {
-                            Ok(answer) => operation_answer_to_wire(answer),
-                            Err(err) => wire::RoutedOperationAnswer {
-                                answer: Some(wire::routed_operation_answer::Answer::Error(
-                                    errors::encode(err),
-                                )),
-                            },
-                        })
-                    });
-                }),
-            Some(R::Credit(_) | R::Cancel(_) | R::Rollback(_)) => Ok(()),
-            None => Err(Status::invalid_argument(
-                "a routed request names no command",
-            )),
-        };
-        if let Err(status) = result {
-            self.refuse(call, "request", status.message().to_owned());
         }
-    }
-
-    /// A slot for one more command, when the member and this session both
-    /// have one free.
-    fn slot(&self) -> Option<CommandSlot> {
-        self.slots.take()
     }
 
     /// Run a short command on the blocking pool and queue its one reply.
@@ -1143,6 +1309,8 @@ impl<E: CommandExecutor> ServedSession<E> {
                 );
                 return;
             }
+            // The wait's own cancel, so a Cancel or the session's end stops
+            // it where it waits.
             running.insert(
                 call,
                 Running {
@@ -1170,30 +1338,15 @@ impl<E: CommandExecutor> ServedSession<E> {
     }
 
     /// Start `statement` on the blocking pool; its answer streams under
-    /// `call`, and it holds `slot` until it ends.
-    fn execute(&self, call: u64, statement: RoutedStatement, slot: CommandSlot) {
-        let cancel = CancelFlag::new();
-        let credit = Arc::new(Credit::new(self.limits.frames_ahead));
-        {
-            let mut running = self.running.lock();
-            if running.contains_key(&call) {
-                drop(running);
-                self.refuse(
-                    call,
-                    "duplicate",
-                    format!("command {call} is already running on this session"),
-                );
-                return;
-            }
-            running.insert(
-                call,
-                Running {
-                    cancel: cancel.clone(),
-                    credit: Arc::clone(&credit),
-                },
-            );
-        }
-
+    /// `call`, registered with `cancel` and `credit`, and it holds `slot`
+    /// until it ends.
+    fn execute(
+        &self,
+        call: u64,
+        statement: RoutedStatement,
+        slot: CommandSlot,
+        (cancel, credit): (CancelFlag, Arc<Credit>),
+    ) {
         // A statement of a transaction tells the ingress when it has its
         // place, at once and ahead of any frame, so the next command can
         // follow. Told twice, it is sent once. An autonomous statement waits
@@ -1294,13 +1447,15 @@ impl<E: CommandExecutor> CommandRoutingService for CommandRoutingHandler<E> {
         let connection = request.extensions().get::<PeerConnectInfo>().cloned();
         let (replies, answers) = Replies::new(self.session_replies);
         let session = ServedSession {
-            executor: Arc::clone(&self.executor),
             admit: self.admit,
             connection,
-            replies,
-            running: RunningCalls::default(),
-            limits: self.limits,
             slots: self.slots.session(),
+            commands: SessionCommands {
+                executor: Arc::clone(&self.executor),
+                replies,
+                running: RunningCalls::default(),
+                limits: self.limits,
+            },
         };
         tokio::spawn(session.run(request.into_inner()));
         Ok(Response::new(answers))
@@ -2039,6 +2194,24 @@ impl Call {
             {
                 self.open = false;
                 Err(DatabaseError::MemberBusy)
+            }
+            // Its time ran out, or it was cancelled, while it waited there for
+            // a slot: it did not run.
+            Some(Arrival::Reply(wire::routed_reply::Reply::Refused(refusal)))
+                if refusal.reason == REFUSED_DEADLINE =>
+            {
+                self.open = false;
+                Err(DatabaseError::Budget(
+                    coordinode_core::budget::BudgetStop::Deadline,
+                ))
+            }
+            Some(Arrival::Reply(wire::routed_reply::Reply::Refused(refusal)))
+                if refusal.reason == REFUSED_CANCELLED =>
+            {
+                self.open = false;
+                Err(DatabaseError::Budget(
+                    coordinode_core::budget::BudgetStop::Cancelled,
+                ))
             }
             Some(Arrival::Reply(wire::routed_reply::Reply::Refused(refusal))) => {
                 self.open = false;

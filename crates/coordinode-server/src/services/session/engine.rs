@@ -666,6 +666,24 @@ impl CursorEngine for DatabaseCursorEngine {
     fn busy(&self) -> coordinode_session::Failure {
         engine_error(DatabaseError::MemberBusy).0
     }
+
+    fn statement_deadline(
+        &self,
+        received: Instant,
+        settings: &ConnectionSettings,
+    ) -> Option<Instant> {
+        // A session has no call deadline: the statement's own timeout, its
+        // session's, or this server's.
+        self.executor
+            .statement_deadline(received, settings.statement_timeout, None)
+    }
+
+    fn timed_out(&self) -> coordinode_session::Failure {
+        engine_error(DatabaseError::Budget(
+            coordinode_core::budget::BudgetStop::Deadline,
+        ))
+        .0
+    }
 }
 
 impl DatabaseCursorEngine {

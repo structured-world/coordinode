@@ -3983,7 +3983,7 @@ async fn a_waiting_read_whose_stream_closes_gives_its_slot_back() {
 
     let (svc, node, _dir) = test_service_raft().await;
     let four = SlotCount::new(4).expect("four slots");
-    let slots = CommandSlots::new(four, four);
+    let slots = CommandSlots::new(four, four, 0);
     let manager = SessionManager::new(
         Arc::new(session_engine(&svc)),
         Arc::new(SessionRegistry::new()),
@@ -4533,10 +4533,10 @@ async fn a_statement_timeout_ends_a_waiting_command_with_no_transport_deadline()
 }
 
 /// A member runs no more commands at once than its slots, whichever way they
-/// arrive: with its one slot held, a unary call and a statement on a session
-/// of the same member are both refused before anything of them runs, as a
-/// retryable RESOURCE_EXHAUSTED / MEMBER_BUSY; once the slot is free the
-/// call runs.
+/// arrive: with its one slot held and no room to wait for it, a unary call
+/// and a statement on a session of the same member are both refused before
+/// anything of them runs, as a retryable RESOURCE_EXHAUSTED / MEMBER_BUSY;
+/// once the slot is free the call runs.
 #[tokio::test]
 async fn a_member_out_of_command_slots_refuses_every_command_before_it_runs() {
     use coordinode_session::{
@@ -4550,7 +4550,7 @@ async fn a_member_out_of_command_slots_refuses_every_command_before_it_runs() {
     ));
     let one = SlotCount::new(1).expect("one slot");
     let executor = crate::services::statement::StatementExecutor::new(Arc::clone(&database))
-        .with_command_slots(CommandSlots::new(one, one));
+        .with_command_slots(CommandSlots::new(one, one, 0));
     let svc = CypherServiceImpl::from_executor(executor.clone());
     let held = executor
         .command_slots()
@@ -4618,6 +4618,115 @@ async fn a_member_out_of_command_slots_refuses_every_command_before_it_runs() {
         .execute_cypher("MATCH (n:Busy) RETURN n.via AS via")
         .expect("read");
     assert_eq!(rows.len(), 1, "nothing of the refused commands ran");
+}
+
+/// A member out of command slots with room to wait holds an ordinary command
+/// instead of refusing it, whichever way it arrives: with its one slot held,
+/// a unary call and a session statement wait, holding no thread, and both run
+/// once the slot is free; a unary call with a short statement timeout ends
+/// with DEADLINE_EXCEEDED / QUERY_DEADLINE_EXCEEDED and never runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_member_out_of_command_slots_holds_commands_until_one_frees() {
+    use coordinode_session::{
+        CommandSlots, SessionEvent, SessionManager, SessionOp, SessionRegistry, SlotCount,
+    };
+    use tonic_types::StatusExt;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let database = Arc::new(RwLock::new(
+        Database::open(dir.path()).expect("open database"),
+    ));
+    let one = SlotCount::new(1).expect("one slot");
+    let executor = crate::services::statement::StatementExecutor::new(Arc::clone(&database))
+        .with_command_slots(CommandSlots::new(one, one, 4));
+    let held = executor
+        .command_slots()
+        .take()
+        .expect("the member's one slot");
+
+    let timed = CypherServiceImpl::from_executor(executor.clone());
+    let mut request = cypher_request("CREATE (:Waited {via: 'timed'})");
+    request.get_mut().statement_timeout_ms = Some(50);
+    let ended = timed
+        .execute_cypher(request)
+        .await
+        .expect_err("its time ran out waiting for the slot");
+    assert_eq!(ended.code(), tonic::Code::DeadlineExceeded, "{ended:?}");
+    assert_eq!(
+        ended
+            .get_error_details()
+            .error_info()
+            .expect("ErrorInfo")
+            .reason,
+        "QUERY_DEADLINE_EXCEEDED"
+    );
+
+    let unary = CypherServiceImpl::from_executor(executor.clone());
+    let call = tokio::spawn(async move {
+        unary
+            .execute_cypher(cypher_request("CREATE (:Waited {via: 'unary'})"))
+            .await
+    });
+    let svc = CypherServiceImpl::from_executor(executor.clone());
+    let manager = SessionManager::new(
+        Arc::new(session_engine(&svc)),
+        Arc::new(SessionRegistry::new()),
+    )
+    .with_command_slots(executor.command_slots().clone());
+    let (op_tx, op_rx) = tokio::sync::mpsc::channel(8);
+    let (ev_tx, mut ev_rx) = tokio::sync::mpsc::channel(8);
+    let session = tokio::spawn(manager.open("test".into()).run(op_rx, ev_tx));
+    op_tx
+        .send((
+            1,
+            SessionOp::Execute {
+                query: "CREATE (:Waited {via: 'session'})".to_owned(),
+                params: std::collections::HashMap::new(),
+                transaction: None,
+                settings: coordinode_session::ConnectionSettings::default(),
+                source: None,
+                operation: None,
+            },
+        ))
+        .await
+        .expect("send");
+
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(!call.is_finished(), "the unary call waits for the slot");
+    assert!(
+        ev_rx.try_recv().is_err(),
+        "the session statement waits for it too"
+    );
+
+    drop(held);
+    tokio::time::timeout(std::time::Duration::from_secs(10), call)
+        .await
+        .expect("the call ends once the slot is free")
+        .expect("call task")
+        .expect("the call runs");
+    drop(op_tx);
+    let mut events = Vec::new();
+    while let Some((_, event)) = ev_rx.recv().await {
+        events.push(event);
+    }
+    session.await.expect("session task");
+    assert!(
+        matches!(events.last(), Some(SessionEvent::CursorEnd { .. })),
+        "the session statement runs: {events:?}"
+    );
+    let mut via: Vec<String> = database
+        .write()
+        .execute_cypher("MATCH (n:Waited) RETURN n.via AS via")
+        .expect("read")
+        .iter()
+        .filter_map(|row| match row.get("via") {
+            Some(coordinode_core::graph::types::Value::String(s)) => Some(s.clone()),
+            _ => None,
+        })
+        .collect();
+    via.sort();
+    assert_eq!(via, ["session", "unary"], "the timed-out call never ran");
+    assert_eq!(executor.command_slots().available(), 1);
 }
 
 /// A call `query` naming `namespace`; `None` names none.

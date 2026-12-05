@@ -263,6 +263,18 @@ fn command_limits_parse_from_the_config_file() {
     assert_eq!(c.session_commands_max.map(|v| v.get()), Some(16));
     assert_eq!(c.routed_frames_ahead.map(|v| v.get()), Some(8));
     assert_eq!(c.routed_row_batch_bytes.map(|v| v.get()), Some(65_536));
+    assert!(c.waiting_commands_max.is_none(), "unset, the default holds");
+
+    // Zero waiting places is a real choice: every command past the slots is
+    // refused at once, as before waiting existed.
+    for (text, waiting) in [
+        ("waiting_commands_max: 2048\n", 2048),
+        ("waiting_commands_max: 0\n", 0),
+    ] {
+        std::fs::write(&path, text).unwrap();
+        let c = ServerConfig::load(Some(path.to_str().unwrap())).unwrap();
+        assert_eq!(c.waiting_commands_max, Some(waiting), "{text:?}");
+    }
 
     for zero in [
         "commands_max: 0\n",

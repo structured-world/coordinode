@@ -21,7 +21,10 @@ pub use engine::{
 };
 pub use registry::SessionRegistry;
 pub use session::{InOp, OutEvent, Session, SessionManager};
-pub use slots::{CommandSlot, CommandSlots, EndingSlot, SessionSlots, SlotCount};
+pub use slots::{
+    Claim, CommandSlot, CommandSlots, EndingSlot, SessionSlots, SlotCount, SlotWait, SlotWaitEnd,
+    SlotWaitFailed, TurnPlace, TurnRefused,
+};
 pub use types::{
     ConnectionSettings, ConnectionState, ErrorCode, Failure, SessionEvent, SessionOp, SessionStats,
     StatementSource,

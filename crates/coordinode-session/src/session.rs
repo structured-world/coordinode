@@ -33,7 +33,10 @@ use crate::engine::{
     BeginStep, CursorEngine, EngineError, InTransaction, StatementCall, TransactionStart,
 };
 use crate::registry::SessionRegistry;
-use crate::slots::{CommandSlot, CommandSlots, SessionSlots, SlotCount};
+use crate::slots::{
+    Claim, CommandSlot, CommandSlots, SessionSlots, SlotCount, SlotWaitEnd, SlotWaitFailed,
+    TurnPlace, TurnRefused,
+};
 use crate::types::{
     ConnectionSettings, ConnectionState, ErrorCode, Failure, SessionEvent, SessionOp, SessionStats,
     StatementSource,
@@ -81,7 +84,7 @@ impl SessionManager {
             connection: rx,
             // As many as can be counted: the binding that serves clients
             // names the member's own with `with_command_slots`.
-            slots: CommandSlots::new(UNBOUNDED, UNBOUNDED),
+            slots: CommandSlots::new(UNBOUNDED, UNBOUNDED, 0),
         }
     }
 
@@ -277,9 +280,10 @@ impl Session {
             } => {
                 // Its time counts from here, a wait for a slot included.
                 let received = std::time::Instant::now();
-                // Taken before anything of the statement is placed: a refused
-                // one leaves its transaction's order and begin as they were.
-                let Some(slot) = self.slots.take() else {
+                // Claimed before anything of the statement is placed: a
+                // refused one leaves its transaction's order and begin as
+                // they were.
+                let Some(claim) = self.claim(transaction.is_some_and(|id| lanes.waits(id))) else {
                     send_error(out, request_id, self.engine.busy()).await;
                     return;
                 };
@@ -294,8 +298,20 @@ impl Session {
                     received,
                 };
                 match transaction {
-                    None => self.spawn(out, Some(slot), |engine, _, out, slot| async move {
+                    None => self.spawn(out, |engine, _, out| async move {
                         let request_id = statement.request_id;
+                        let until = engine.statement_deadline(received, &statement.settings);
+                        let slot = match seated(&engine, &out, claim, until, &statement.cancel.flag)
+                            .await
+                        {
+                            Ok(slot) => slot,
+                            Err(Unseated { failure, kept }) => {
+                                drop(statement);
+                                let last = Some(SessionEvent::Error(failure));
+                                finish(&out, kept, request_id, last).await;
+                                return;
+                            }
+                        };
                         let last = execute(&engine, statement, None, &out).await;
                         finish(&out, slot, request_id, last).await;
                     }),
@@ -304,12 +320,13 @@ impl Session {
                         let start = lanes.starts.remove(&id).map(|pending| pending.start);
                         let lane = lanes.step(id);
                         self.registry.attach(self.session_id, id);
-                        self.spawn(out, Some(slot), move |engine, _, out, slot| async move {
+                        self.spawn(out, move |engine, _, out| async move {
                             let request_id = statement.request_id;
                             // A Cancel or the stream closing ends its wait for
-                            // its turn: it gives its slot back at once, passes
-                            // its place to the command before it, so the ones
-                            // after it wait for that one, and is answered.
+                            // its turn: it passes its place to the command
+                            // before it, so the ones after it wait for that
+                            // one, and is answered, keeping its claim until
+                            // the answer has room.
                             let watch = CloseWatch::cancelling(&out, &statement.cancel.flag);
                             if !lane.turn_unless(&statement.cancel.flag).await {
                                 drop((watch, statement));
@@ -319,10 +336,26 @@ impl Session {
                                     "the statement was cancelled",
                                 );
                                 let last = Some(SessionEvent::Error(cancelled));
-                                finish(&out, slot, request_id, last).await;
+                                finish(&out, claim, request_id, last).await;
                                 return;
                             }
                             drop(watch);
+                            // Its turn first, then its slot: a slot never sits
+                            // with a command waiting for the one before it.
+                            let until = engine.statement_deadline(received, &statement.settings);
+                            let slot =
+                                match seated(&engine, &out, claim, until, &statement.cancel.flag)
+                                    .await
+                                {
+                                    Ok(slot) => slot,
+                                    Err(Unseated { failure, kept }) => {
+                                        drop(statement);
+                                        lane.pass();
+                                        let last = Some(SessionEvent::Error(failure));
+                                        finish(&out, kept, request_id, last).await;
+                                        return;
+                                    }
+                                };
                             let transaction = InTransaction {
                                 id,
                                 admission: lane.signal(),
@@ -371,44 +404,68 @@ impl Session {
                 operation,
                 expect,
             } => {
+                let received = std::time::Instant::now();
+                // A transaction whose begin no statement carried opens first,
+                // as a command of its own in this one's lane, with a claim
+                // of its own.
+                let opens = lanes.starts.contains_key(&transaction);
+                let begin = if opens {
+                    let Some(claim) = self.claim(lanes.waits(transaction)) else {
+                        send_error(out, request_id, self.engine.busy()).await;
+                        return;
+                    };
+                    Some(claim)
+                } else {
+                    None
+                };
                 // Refused before the transaction's order moves: the commit can
                 // be sent again, and runs after the same commands.
-                let Some(slot) = self.slots.take() else {
+                let Some(claim) = self.claim(opens || lanes.waits(transaction)) else {
+                    drop(begin);
                     send_error(out, request_id, self.engine.busy()).await;
                     return;
                 };
-                // A transaction whose begin no statement carried opens first,
-                // as part of this command: the commit's slot, held while it
-                // waits behind the begin in the lane, covers both.
-                if let Some(pending) = lanes.starts.remove(&transaction) {
-                    self.open(transaction, pending, None, lanes, out);
+                if let Some(begin) = begin
+                    && let Some(pending) = lanes.starts.remove(&transaction)
+                {
+                    self.open(transaction, pending, begin, lanes, out);
                 }
                 let lane = lanes.step(transaction);
                 let session_id = self.session_id;
-                self.spawn(
-                    out,
-                    Some(slot),
-                    move |engine, registry, out, slot| async move {
-                        lane.after_previous().await;
-                        let admission = lane.signal();
-                        let committed = blocking(move || {
-                            engine.commit_transaction(
-                                transaction,
-                                operation.as_ref(),
-                                &expect,
-                                &admission,
-                            )
-                        })
-                        .await;
-                        lane.mine.release();
-                        registry.detach(session_id, &transaction);
-                        let event = match committed {
-                            Ok(receipt) => SessionEvent::Committed { receipt },
-                            Err(failure) => SessionEvent::Error(failure),
-                        };
-                        finish(&out, slot, request_id, Some(event)).await;
-                    },
-                );
+                let settings = self.settings.lock().clone();
+                self.spawn(out, move |engine, registry, out| async move {
+                    lane.after_previous().await;
+                    // Its time counts from its receipt, as a statement's.
+                    let until = engine.statement_deadline(received, &settings);
+                    let slot = match seated(&engine, &out, claim, until, &CancelFlag::new()).await {
+                        Ok(slot) => slot,
+                        Err(Unseated { failure, kept }) => {
+                            // Not committed: the transaction stays open,
+                            // and the commit can be sent again.
+                            lane.pass();
+                            let last = Some(SessionEvent::Error(failure));
+                            finish(&out, kept, request_id, last).await;
+                            return;
+                        }
+                    };
+                    let admission = lane.signal();
+                    let committed = blocking(move || {
+                        engine.commit_transaction(
+                            transaction,
+                            operation.as_ref(),
+                            &expect,
+                            &admission,
+                        )
+                    })
+                    .await;
+                    lane.mine.release();
+                    registry.detach(session_id, &transaction);
+                    let event = match committed {
+                        Ok(receipt) => SessionEvent::Committed { receipt },
+                        Err(failure) => SessionEvent::Error(failure),
+                    };
+                    finish(&out, slot, request_id, Some(event)).await;
+                });
             }
 
             // Silent, as a rollback of a transaction already resolved is: the
@@ -428,7 +485,7 @@ impl Session {
                 };
                 let lane = lanes.step(transaction);
                 let session_id = self.session_id;
-                self.spawn(out, None, move |engine, registry, _, _| async move {
+                self.spawn(out, move |engine, registry, _| async move {
                     let _ending = ending;
                     lane.after_previous().await;
                     let admission = lane.signal();
@@ -473,46 +530,64 @@ impl Session {
         out: &mpsc::Sender<OutEvent>,
     ) {
         // A start waits for its causal bound like a read: it runs in a slot.
-        let Some(slot) = self.slots.take() else {
+        let Some(claim) = self.claim(lanes.waits(transaction)) else {
             self.registry.detach(self.session_id, &transaction);
             send_error(out, pending.request_id, self.engine.busy()).await;
             return;
         };
-        self.open(transaction, pending, Some(slot), lanes, out);
+        self.open(transaction, pending, claim, lanes, out);
     }
 
-    /// Open `transaction` with `pending` in its lane: for a transaction whose
-    /// first command is not a statement. `slot` is the begin's own, or `None`
-    /// when the command that carries it holds one for both. Only a refusal
-    /// answers, on the begin's request.
+    /// Open `transaction` with `pending` in its lane, in the slot `claim`
+    /// gives: for a transaction whose first command is not a statement. Only
+    /// a refusal answers, on the begin's request.
     fn open(
         &self,
         transaction: TransactionId,
         pending: PendingStart,
-        slot: Option<CommandSlot>,
+        claim: Seat,
         lanes: &mut Lanes,
         out: &mpsc::Sender<OutEvent>,
     ) {
+        // Its time counts from the command that opens it.
+        let received = std::time::Instant::now();
         let lane = lanes.step(transaction);
         // A Cancel naming the begin reaches its start, from the moment it is
         // received.
         let registered = self.cancels.register(pending.request_id);
-        self.spawn(out, slot, move |engine, _, out, slot| async move {
+        self.spawn(out, move |engine, _, out| async move {
             let PendingStart { start, request_id } = pending;
             let cancel = registered.flag.clone();
             // The whole start, its wait for its turn and for its bound
             // included, ends when the stream goes away: nobody waits for its
             // answer.
             let watch = CloseWatch::cancelling(&out, &cancel);
-            // Cancelled while it waits for its turn, it gives its slot back,
-            // passes its place to the command before it and opens nothing.
+            // Cancelled while it waits for its turn, it passes its place to
+            // the command before it and opens nothing, keeping its claim
+            // until its answer has room.
             if !lane.turn_unless(&cancel).await {
                 drop((watch, registered));
                 lane.pass();
                 let cancelled = Failure::new(ErrorCode::Cancelled, "the start was cancelled");
-                finish(&out, slot, request_id, Some(SessionEvent::Error(cancelled))).await;
+                finish(
+                    &out,
+                    claim,
+                    request_id,
+                    Some(SessionEvent::Error(cancelled)),
+                )
+                .await;
                 return;
             }
+            let until = engine.statement_deadline(received, &start.settings);
+            let slot = match seated(&engine, &out, claim, until, &cancel).await {
+                Ok(slot) => slot,
+                Err(Unseated { failure, kept }) => {
+                    drop((watch, registered));
+                    lane.pass();
+                    finish(&out, kept, request_id, Some(SessionEvent::Error(failure))).await;
+                    return;
+                }
+            };
             // What only waits for others waits on the runtime, holding no
             // thread; what is left opens on the blocking pool.
             let step = match engine.prepare_begin(
@@ -546,18 +621,24 @@ impl Session {
         });
     }
 
+    /// A slot for a command, or a place to wait for one; `after_earlier` for
+    /// a command that waits for an earlier one of its transaction first, so
+    /// it takes its slot only once that one has its place. `None` when the
+    /// member's or the session's waiting places are taken too.
+    fn claim(&self, after_earlier: bool) -> Option<Seat> {
+        if after_earlier {
+            return self.slots.turn_place().map(Seat::AfterEarlier);
+        }
+        self.slots.claim().map(Seat::Claimed)
+    }
+
     /// Run `request` on its own task, counted as in flight for its lifetime.
-    /// It is handed `slot` and gives it back once its last answer has room,
-    /// before handing it over: a client that sends its next command on that
-    /// answer finds the slot free.
-    fn spawn<F, Fut>(&self, out: &mpsc::Sender<OutEvent>, slot: Option<CommandSlot>, request: F)
+    /// A command gives its slot back once its last answer has room, before
+    /// handing it over: a client that sends its next command on that answer
+    /// finds the slot free.
+    fn spawn<F, Fut>(&self, out: &mpsc::Sender<OutEvent>, request: F)
     where
-        F: FnOnce(
-            Arc<dyn CursorEngine>,
-            Arc<SessionRegistry>,
-            mpsc::Sender<OutEvent>,
-            Option<CommandSlot>,
-        ) -> Fut,
+        F: FnOnce(Arc<dyn CursorEngine>, Arc<SessionRegistry>, mpsc::Sender<OutEvent>) -> Fut,
         Fut: std::future::Future<Output = ()> + Send + 'static,
     {
         let registry = Arc::clone(&self.registry);
@@ -567,7 +648,6 @@ impl Session {
             Arc::clone(&self.engine),
             Arc::clone(&self.registry),
             out.clone(),
-            slot,
         );
         tokio::spawn(async move {
             work.await;
@@ -607,6 +687,12 @@ impl Lanes {
         let mine = Arc::new(LaneStep::after(before));
         self.steps.insert(id, Arc::clone(&mine));
         LanePosition { mine }
+    }
+
+    /// Whether the next command for transaction `id` would wait for an
+    /// earlier one: a command of it still holds its place.
+    fn waits(&self, id: TransactionId) -> bool {
+        self.steps.get(&id).and_then(LaneStep::holder).is_some()
     }
 }
 
@@ -976,14 +1062,82 @@ async fn execute(
     })
 }
 
-/// End a request: wait for room for `last`, its last event, while still
-/// holding `slot`, then give the slot back and hand the event over at once.
-/// A client that stops reading thus stops the session at its slots: no
-/// command that gave its slot back is left waiting to send. Returns whether
-/// the whole answer was handed to the stream.
-async fn finish(
+/// What a command holds toward its slot from its receipt until it runs.
+enum Seat {
+    /// A slot, or a place to wait for one.
+    Claimed(Claim),
+    /// A place among its session's commands waiting for an earlier one of
+    /// their transaction: it claims its slot once it has its turn.
+    AfterEarlier(TurnPlace),
+}
+
+/// The slot `seat` gives, called once the command has its turn: at once, or
+/// waited for on the runtime until `until`, unless `cancel` is thrown or the
+/// stream goes away first. The failure that answers the command otherwise;
+/// nothing of it ran.
+async fn seated(
+    engine: &Arc<dyn CursorEngine>,
     out: &mpsc::Sender<OutEvent>,
-    slot: Option<CommandSlot>,
+    seat: Seat,
+    until: Option<std::time::Instant>,
+    cancel: &CancelFlag,
+) -> Result<CommandSlot, Unseated> {
+    let claim = match seat {
+        Seat::Claimed(claim) => claim,
+        Seat::AfterEarlier(place) => match place.claim() {
+            Ok(claim) => claim,
+            Err(refused) => {
+                return Err(Unseated {
+                    failure: engine.busy(),
+                    kept: Kept::Turn { _refused: refused },
+                });
+            }
+        },
+    };
+    let waiting = match claim {
+        Claim::Ready(slot) => return Ok(slot),
+        Claim::Waiting(waiting) => waiting,
+    };
+    let _watch = CloseWatch::cancelling(out, cancel);
+    waiting
+        .slot_unless(until, cancel.thrown())
+        .await
+        .map_err(|failed| Unseated {
+            failure: match failed.end() {
+                SlotWaitEnd::TimedOut => engine.timed_out(),
+                SlotWaitEnd::Closed => engine.busy(),
+                SlotWaitEnd::Stopped => Failure::new(
+                    ErrorCode::Cancelled,
+                    "the statement was cancelled while it waited for a command slot",
+                ),
+            },
+            kept: Kept::Waited { _failed: failed },
+        })
+}
+
+/// A command that got no slot: the failure that answers it, and what of its
+/// claim it keeps until that answer has room, so a client that stops reading
+/// stops its session at its bounds.
+struct Unseated {
+    failure: Failure,
+    kept: Kept,
+}
+
+/// What a command that got no slot keeps until its answer has room.
+enum Kept {
+    Turn { _refused: TurnRefused },
+    Waited { _failed: SlotWaitFailed },
+}
+
+/// End a request: wait for room for `last`, its last event, while still
+/// holding `held`, its slot or its waiting place, then give that back and
+/// hand the event over at once. A client that stops reading thus stops the
+/// session at its bounds: no command that gave its slot or place back is
+/// left waiting to send. Returns whether the whole answer was handed to the
+/// stream.
+async fn finish<H>(
+    out: &mpsc::Sender<OutEvent>,
+    held: H,
     request_id: u64,
     last: Option<SessionEvent>,
 ) -> bool {
@@ -993,7 +1147,7 @@ async fn finish(
     let Ok(room) = out.reserve().await else {
         return false;
     };
-    drop(slot);
+    drop(held);
     room.send((request_id, event));
     true
 }

@@ -243,12 +243,38 @@ pub trait CursorEngine: Send + Sync {
     fn abandon_transaction(&self, transaction: TransactionId) -> Result<(), EngineError>;
 
     /// The failure of a command refused because the member, or its session,
-    /// runs as many commands as it takes: nothing of it ran, and it may be
-    /// sent again. A binding answers with its own structured details.
+    /// runs as many commands as it takes and has no room left for more to
+    /// wait: nothing of it ran, and it may be sent again. A binding answers
+    /// with its own structured details.
     fn busy(&self) -> Failure {
         Failure::new(
             ErrorCode::ResourceExhausted,
             "the member runs as many commands as it takes; this one did not run, retry it shortly",
+        )
+    }
+
+    /// When a command received at `received` under `settings` runs out of
+    /// time: its statement timeout counted from its receipt, a setting
+    /// still unset being the engine's default; `None` for no limit. A
+    /// command waiting for a slot waits no longer than this.
+    fn statement_deadline(
+        &self,
+        received: std::time::Instant,
+        settings: &ConnectionSettings,
+    ) -> Option<std::time::Instant> {
+        settings
+            .statement_timeout
+            .and_then(|timeout| timeout.limit())
+            .and_then(|limit| received.checked_add(limit))
+    }
+
+    /// The failure of a command whose time ran out before a slot came free
+    /// for it: nothing of it ran. A binding answers with its own structured
+    /// details.
+    fn timed_out(&self) -> Failure {
+        Failure::new(
+            ErrorCode::DeadlineExceeded,
+            "the statement ran out of time waiting for a command slot; it did not run",
         )
     }
 }

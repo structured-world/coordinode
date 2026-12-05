@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use coordinode_core::graph::node::NodeId;
 use coordinode_core::graph::types::Value;
 use coordinode_core::operations::OperationsView;
-use coordinode_core::txn::command::{ExpectedVersion, TimeoutOutcome};
+use coordinode_core::txn::command::{ExpectedVersion, StatementTimeout, TimeoutOutcome};
 use coordinode_core::txn::timestamp::Timestamp;
 use coordinode_core::txn::transaction::CommitReceipt;
 use coordinode_core::txn::write_concern::WriteConcern;
@@ -1211,15 +1211,17 @@ impl CursorEngine for Gated {
 }
 
 /// A session runs no more commands at once than its slots: while its one
-/// slot is held by a running statement, the next is refused before it runs as
-/// retryable, and the slot is back before the statement's answer reaches the
-/// client, so the one it sends after is not refused.
+/// slot is held by a running statement, the next, with no room to wait, is
+/// refused before it runs as retryable, and the slot is back before the
+/// statement's answer reaches the client, so the one it sends after is not
+/// refused.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_command_past_the_sessions_slots_is_refused_before_it_runs() {
     let (gated, _abandoned) = Gated::new();
     let slots = CommandSlots::new(
         SlotCount::new(8).expect("member slots"),
         SlotCount::new(1).expect("session slots"),
+        0,
     );
     let manager = SessionManager::new(
         Arc::clone(&gated) as Arc<dyn CursorEngine>,
@@ -1271,9 +1273,10 @@ impl Drop for OpensGate {
     }
 }
 
-/// A transaction's three statements, the first held before it takes its place:
-/// returns the session's stream, the slots and the engine. The slots have room
-/// for all three.
+/// A transaction's three statements, the first held before it takes its place
+/// and the other two waiting for their turn: returns the session's stream,
+/// the slots and the engine. The slots have room for all three; only the
+/// first holds one, as a statement waiting for its turn holds none.
 async fn three_in_one_transaction() -> (
     mpsc::Sender<InOp>,
     mpsc::Receiver<OutEvent>,
@@ -1284,7 +1287,7 @@ async fn three_in_one_transaction() -> (
 ) {
     let (gated, _abandoned) = Gated::new();
     let four = SlotCount::new(4).expect("slots");
-    let slots = CommandSlots::new(four, four);
+    let slots = CommandSlots::new(four, four, 0);
     let registry = Arc::new(SessionRegistry::new());
     let manager = SessionManager::new(
         Arc::clone(&gated) as Arc<dyn CursorEngine>,
@@ -1306,23 +1309,25 @@ async fn three_in_one_transaction() -> (
         .send((3, statement("third", Some(txid(7)))))
         .await
         .unwrap();
-    let taken = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        while slots.available() != 1 {
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        }
+    eventually("the three statements are in flight", || {
+        in_flight_of(&registry) == 3
     })
     .await;
-    assert!(taken.is_ok(), "the three statements took their slots");
+    assert_eq!(
+        slots.available(),
+        3,
+        "only the first holds a slot: the two waiting for their turn hold none"
+    );
     (op_tx, ev_rx, slots, gated, run, registry)
 }
 
 /// A statement waiting for its turn in its transaction ends with its cancel:
-/// it is answered cancelled and gives its slot back while the statement
-/// before it still waits, never runs, and keeps its place, so the one after
-/// it runs only once the first has.
+/// it is answered cancelled while the statement before it still waits, never
+/// runs, and passes its place on, so the one after it runs only once the
+/// first has.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_statement_waiting_for_its_turn_ends_with_its_cancel() {
-    let (op_tx, mut ev_rx, slots, gated, run, _registry) = three_in_one_transaction().await;
+    let (op_tx, mut ev_rx, slots, gated, run, registry) = three_in_one_transaction().await;
     let _opens = OpensGate(Arc::clone(&gated));
 
     op_tx
@@ -1347,11 +1352,11 @@ async fn a_statement_waiting_for_its_turn_ends_with_its_cancel() {
         matches!(&cancelled, SessionEvent::Error(f) if f.code == ErrorCode::Cancelled),
         "{cancelled:?}"
     );
-    assert_eq!(
-        slots.available(),
-        2,
-        "the cancelled statement's slot is back"
-    );
+    eventually("the cancelled statement is no longer in flight", || {
+        in_flight_of(&registry) == 2
+    })
+    .await;
+    assert_eq!(slots.available(), 3, "only the held first holds a slot");
     assert!(gated.order.lock().is_empty(), "nothing ran yet");
 
     gated.gate.add_permits(1);
@@ -1378,7 +1383,7 @@ async fn cancelled_statements_waiting_for_their_turn_leave_nothing_behind() {
     let (gated, _abandoned) = Gated::new();
     let _opens = OpensGate(Arc::clone(&gated));
     let two = SlotCount::new(2).expect("slots");
-    let slots = CommandSlots::new(two, two);
+    let slots = CommandSlots::new(two, two, 0);
     let registry = Arc::new(SessionRegistry::new());
     let manager = SessionManager::new(
         Arc::clone(&gated) as Arc<dyn CursorEngine>,
@@ -1410,10 +1415,12 @@ async fn cancelled_statements_waiting_for_their_turn_leave_nothing_behind() {
             .send((rid, statement("cancelled", Some(txid(7)))))
             .await
             .unwrap();
-        until("the statement took the other slot", || {
-            slots.available() == 0
-        })
-        .await;
+        until("the statement waits for its turn", || in_flight() == 2).await;
+        assert_eq!(
+            slots.available(),
+            1,
+            "waiting for its turn, it holds no slot"
+        );
         op_tx
             .send((
                 rid + 1,
@@ -1438,7 +1445,7 @@ async fn cancelled_statements_waiting_for_their_turn_leave_nothing_behind() {
             matches!(&answered, SessionEvent::Error(f) if f.code == ErrorCode::Cancelled),
             "{answered:?}"
         );
-        until("its slot came back", || slots.available() == 1).await;
+        until("it is no longer in flight", || in_flight() == 1).await;
     }
     until("only the held statement is in flight", || in_flight() == 1).await;
 
@@ -1479,21 +1486,24 @@ fn is_error(event: &SessionEvent, code: ErrorCode) -> bool {
 }
 
 /// A session whose client stops reading its answers: room for four answers,
-/// three slots, the transaction's first statement (request 1) held in the
-/// engine. Every step waits for the state it leads to, so what the test then
-/// sees is the session at rest, not work that has not started yet:
+/// three slots and three places to wait, the transaction's first statement
+/// (request 1) held in the engine. Every step waits for the state it leads
+/// to, so what the test then sees is the session at rest, not work that has
+/// not started yet:
 ///
-/// - statements 10, 12, 14, 16 each take a slot, are cancelled (by 11, 13,
-///   15, 17) and answer, until the four answers fill the output;
-/// - statements 18 and 20 take the two free slots and are cancelled (by 19,
-///   21): their answers have no room, so they keep their slots;
-/// - statement 22 finds no slot: it is refused, and the refusal has no room
+/// - statements 10, 12, 14, 16 each take a place to wait for their turn, are
+///   cancelled (by 11, 13, 15, 17) and answer, until the four answers fill
+///   the output;
+/// - statements 18, 20 and 22 take the three places and are cancelled (by
+///   19, 21, 23): their answers have no room, so they keep their places;
+/// - statement 24 finds no place: it is refused, and the refusal has no room
 ///   either.
 ///
-/// So three commands are in flight (the held one and the two waiting for
-/// room), no slot is free and the output is full. The returned guard opens
-/// the engine's gate when dropped, so a failure here does not leave the
-/// held statement blocking the runtime's end.
+/// So four commands are in flight (the held one and the three waiting for
+/// room), every waiting place is taken, only the held one holds a slot and
+/// the output is full. The returned guard opens the engine's gate when
+/// dropped, so a failure here does not leave the held statement blocking
+/// the runtime's end.
 async fn unread_session() -> (
     mpsc::Sender<InOp>,
     mpsc::Receiver<OutEvent>,
@@ -1505,7 +1515,7 @@ async fn unread_session() -> (
     let (gated, _abandoned) = Gated::new();
     let opens = OpensGate(Arc::clone(&gated));
     let three = SlotCount::new(3).expect("slots");
-    let slots = CommandSlots::new(three, three);
+    let slots = CommandSlots::new(three, three, 0);
     let registry = Arc::new(SessionRegistry::new());
     let manager = SessionManager::new(
         Arc::clone(&gated) as Arc<dyn CursorEngine>,
@@ -1538,36 +1548,40 @@ async fn unread_session() -> (
             .send((rid, statement("cancelled", Some(txid(7)))))
             .await
             .unwrap();
-        eventually("the statement took a slot", || slots.available() == 1).await;
+        eventually("the statement waits for its turn", || {
+            in_flight_of(&registry) == 2
+        })
+        .await;
         op_tx.send(cancel(rid)).await.unwrap();
         eventually(
-            "the cancelled statement answered and gave its slot back",
-            || ev_rx.len() == answered && slots.available() == 2,
+            "the cancelled statement answered and gave its place back",
+            || ev_rx.len() == answered && in_flight_of(&registry) == 1,
         )
         .await;
     }
-    for (rid, free) in [(18u64, 1usize), (20, 0)] {
+    for (rid, in_flight) in [(18u64, 2u64), (20, 3), (22, 4)] {
         op_tx
             .send((rid, statement("cancelled", Some(txid(7)))))
             .await
             .unwrap();
         eventually(
-            "the statement took a slot: the one cancelled before it kept its own",
-            || slots.available() == free,
+            "the statement took a place: the one cancelled before it kept its own",
+            || in_flight_of(&registry) == in_flight,
         )
         .await;
         op_tx.send(cancel(rid)).await.unwrap();
     }
     op_tx
-        .send((22, statement("refused", Some(txid(7)))))
+        .send((24, statement("refused", Some(txid(7)))))
         .await
         .unwrap();
-    // Statement 22 taken off the input with no slot free is refused whatever
-    // happens next: nothing frees a slot while the output stays full.
-    eventually("the session took 22 and holds its three commands", || {
+    // Statement 24 taken off the input with no place free is refused
+    // whatever happens next: nothing frees a place while the output stays
+    // full.
+    eventually("the session took 24 and holds its four commands", || {
         op_tx.capacity() == op_tx.max_capacity()
-            && in_flight_of(&registry) == 3
-            && slots.available() == 0
+            && in_flight_of(&registry) == 4
+            && slots.available() == 2
             && ev_rx.len() == 4
     })
     .await;
@@ -1584,29 +1598,29 @@ async fn next_event(ev_rx: &mut mpsc::Receiver<OutEvent>, seen: impl std::fmt::D
 }
 
 /// A client that stops reading its answers cannot make the session hold
-/// more than its slots: a cancelled command keeps its slot until its answer
-/// has room, so the session stops at three commands in flight. Read again,
-/// it answers every request it took exactly once (the cancelled ones
-/// cancelled, the one past its slots refused, a Cancel itself never), runs
-/// none of the cancelled ones, and runs a live statement sent meanwhile
-/// after the held first one; that statement's slot is free by the time its
-/// answer arrives.
+/// more than its bounds: a cancelled command keeps its waiting place until
+/// its answer has room, so the session stops at its held command and three
+/// waiting ones. Read again, it answers every request it took exactly once
+/// (the cancelled ones cancelled, the one past its places refused, a Cancel
+/// itself never), runs none of the cancelled ones, and runs a live statement
+/// sent meanwhile after the held first one; that statement's slot is free by
+/// the time its answer arrives.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_unread_session_holds_no_more_than_its_slots() {
+async fn an_unread_session_holds_no_more_than_its_bounds() {
     let (op_tx, mut ev_rx, slots, opens, registry, run) = unread_session().await;
     let gated = Arc::clone(&opens.0);
 
     // The held statement still holds the transaction: every answer that
     // arrives now comes from a command that waited for room, not its turn.
     let mut finals: HashMap<u64, SessionEvent> = HashMap::new();
-    while finals.len() < 7 {
+    while finals.len() < 8 {
         let (rid, event) = next_event(&mut ev_rx, (&finals, slots.available())).await;
         assert!(
             finals.insert(rid, event).is_none(),
             "request {rid} answered twice"
         );
     }
-    for rid in [10, 12, 14, 16, 18, 20] {
+    for rid in [10, 12, 14, 16, 18, 20, 22] {
         assert!(
             finals
                 .get(&rid)
@@ -1616,11 +1630,11 @@ async fn an_unread_session_holds_no_more_than_its_slots() {
     }
     assert!(
         finals
-            .get(&22)
+            .get(&24)
             .is_some_and(|e| is_error(e, ErrorCode::ResourceExhausted)),
-        "request 22: {finals:?}"
+        "request 24: {finals:?}"
     );
-    eventually("the answered commands gave their slots back", || {
+    eventually("the answered commands gave their places back", || {
         slots.available() == 2 && in_flight_of(&registry) == 1
     })
     .await;
@@ -1628,10 +1642,15 @@ async fn an_unread_session_holds_no_more_than_its_slots() {
         .send((100, statement("last", Some(txid(7)))))
         .await
         .unwrap();
-    eventually("the live statement took a slot behind the held one", || {
-        slots.available() == 1 && in_flight_of(&registry) == 2
+    eventually("the live statement waits behind the held one", || {
+        in_flight_of(&registry) == 2
     })
     .await;
+    assert_eq!(
+        slots.available(),
+        2,
+        "waiting for its turn, it holds no slot"
+    );
     assert!(
         gated.order.lock().is_empty(),
         "nothing ran before the first"
@@ -1776,8 +1795,8 @@ async fn a_step_given_up_passes_its_place_to_the_one_before_it() {
 }
 
 /// The stream going away ends the statements waiting for their turn in a
-/// transaction: their slots come back while the statement before them still
-/// waits, and none of them runs.
+/// transaction while the statement before them still waits, and none of
+/// them runs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn statements_waiting_for_their_turn_end_when_the_stream_closes() {
     use coordinode_core::operations::OperationsView;
@@ -1786,17 +1805,6 @@ async fn statements_waiting_for_their_turn_end_when_the_stream_closes() {
     let _opens = OpensGate(Arc::clone(&gated));
 
     drop(ev_rx);
-    let returned = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        while slots.available() != 3 {
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        }
-    })
-    .await;
-    assert!(
-        returned.is_ok(),
-        "the waiting statements still hold their slots: {} free",
-        slots.available()
-    );
     // Nothing of them stays behind waiting for the first.
     let in_flight = || registry.sessions().first().map_or(0, |s| s.in_flight);
     let ended = tokio::time::timeout(std::time::Duration::from_secs(5), async {
@@ -1826,7 +1834,7 @@ async fn statements_waiting_for_their_turn_end_when_the_stream_closes() {
 async fn a_rollback_runs_on_a_member_out_of_slots() {
     let recording = Arc::new(RecordingEngine::default());
     let one = SlotCount::new(1).expect("one slot");
-    let slots = CommandSlots::new(one, one);
+    let slots = CommandSlots::new(one, one, 0);
     let manager = SessionManager::new(
         Arc::clone(&recording) as Arc<dyn CursorEngine>,
         Arc::new(SessionRegistry::new()),
@@ -1874,15 +1882,16 @@ async fn a_rollback_runs_on_a_member_out_of_slots() {
     drop(held);
 }
 
-/// A commit that opens its own transaction is one command in one slot: with a
-/// single slot an empty transaction begins and commits, and a commit refused
-/// for want of the slot keeps its begin, so the commit sent again opens and
+/// A commit that opens its own transaction runs in a single slot: with one
+/// slot an empty transaction begins and commits, the commit taking the slot
+/// once the begin gave it back, and a commit refused for want of a slot and
+/// of room to wait keeps its begin, so the commit sent again opens and
 /// commits it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_commit_that_opens_its_transaction_takes_one_slot() {
+async fn a_commit_that_opens_its_transaction_runs_in_one_slot() {
     let recording = Arc::new(RecordingEngine::default());
     let one = SlotCount::new(1).expect("one slot");
-    let slots = CommandSlots::new(one, one);
+    let slots = CommandSlots::new(one, one, 0);
     let manager = SessionManager::new(
         Arc::clone(&recording) as Arc<dyn CursorEngine>,
         Arc::new(SessionRegistry::new()),
@@ -2324,4 +2333,240 @@ async fn a_connection_that_regains_a_leader_tells_the_client() {
 
     drop(op_tx);
     handle.await.unwrap();
+}
+
+/// A session over a recording engine in `slots`: its stream, the engine and
+/// the session's task.
+fn recorded_session(
+    slots: &CommandSlots,
+) -> (
+    mpsc::Sender<InOp>,
+    mpsc::Receiver<OutEvent>,
+    Arc<RecordingEngine>,
+    tokio::task::JoinHandle<()>,
+) {
+    let recording = Arc::new(RecordingEngine::default());
+    let manager = SessionManager::new(
+        Arc::clone(&recording) as Arc<dyn CursorEngine>,
+        Arc::new(SessionRegistry::new()),
+    )
+    .with_command_slots(slots.clone());
+    let (op_tx, op_rx) = mpsc::channel(64);
+    let (ev_tx, ev_rx) = mpsc::channel(64);
+    let run = tokio::spawn(manager.open("test".into()).run(op_rx, ev_tx));
+    (op_tx, ev_rx, recording, run)
+}
+
+/// The queries of the statements that reached `recording`, in order.
+fn queries(recording: &RecordingEngine) -> Vec<String> {
+    recording
+        .calls()
+        .into_iter()
+        .filter_map(|call| match call {
+            Call::Statement { query, .. } => Some(query),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The last event answering `rid`, within five seconds: its end or its error.
+async fn answer_of(ev_rx: &mut mpsc::Receiver<OutEvent>, rid: u64) -> SessionEvent {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            match ev_rx.recv().await.expect("an answer") {
+                (id, event @ (SessionEvent::CursorEnd { .. } | SessionEvent::Error(_)))
+                    if id == rid =>
+                {
+                    return event;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("request {rid} was not answered"))
+}
+
+/// One member slot, with room for `waiting` commands to wait for it.
+fn one_slot(waiting: usize) -> CommandSlots {
+    CommandSlots::new(
+        SlotCount::new(1).expect("one slot"),
+        SlotCount::new(4).expect("session slots"),
+        waiting,
+    )
+}
+
+/// A statement that finds the member's slots taken waits for one instead of
+/// being refused: it is not answered and does not run while the slot is
+/// held, and runs and is answered once the slot is freed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_statement_with_no_free_slot_waits_for_one() {
+    let slots = one_slot(4);
+    let held = slots.take().expect("the member's one slot");
+    let (op_tx, mut ev_rx, recording, run) = recorded_session(&slots);
+
+    op_tx.send((1, exec())).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(
+        ev_rx.try_recv().is_err(),
+        "a statement waiting for a slot is not answered"
+    );
+    assert!(queries(&recording).is_empty(), "nor does it run");
+
+    drop(held);
+    let answered = answer_of(&mut ev_rx, 1).await;
+    assert!(
+        matches!(answered, SessionEvent::CursorEnd { .. }),
+        "{answered:?}"
+    );
+    assert_eq!(queries(&recording), ["RETURN 1"]);
+    drop(op_tx);
+    run.await.unwrap();
+    assert_eq!(slots.available(), 1, "the slot came back");
+}
+
+/// A statement waits for a slot no longer than its statement timeout: it
+/// ends with a deadline failure, never runs, and gives its place back, so
+/// the next statement waits in it and runs once the slot is freed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_statement_waiting_for_a_slot_ends_at_its_statement_timeout() {
+    let slots = one_slot(1);
+    let held = slots.take().expect("the member's one slot");
+    let (op_tx, mut ev_rx, recording, run) = recorded_session(&slots);
+
+    let timed = SessionOp::Execute {
+        query: "timed".into(),
+        params: HashMap::new(),
+        transaction: None,
+        settings: ConnectionSettings {
+            statement_timeout: Some(StatementTimeout::Limit(std::time::Duration::from_millis(
+                50,
+            ))),
+            ..ConnectionSettings::default()
+        },
+        source: None,
+        operation: None,
+    };
+    let sent = std::time::Instant::now();
+    op_tx.send((1, timed)).await.unwrap();
+    let answered = answer_of(&mut ev_rx, 1).await;
+    assert!(
+        is_error(&answered, ErrorCode::DeadlineExceeded),
+        "{answered:?}"
+    );
+    assert!(
+        sent.elapsed() >= std::time::Duration::from_millis(50),
+        "it waited its timeout out"
+    );
+    assert!(queries(&recording).is_empty(), "it never ran");
+
+    op_tx.send((2, exec())).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    drop(held);
+    let answered = answer_of(&mut ev_rx, 2).await;
+    assert!(
+        matches!(answered, SessionEvent::CursorEnd { .. }),
+        "the next statement waited in the place given back: {answered:?}"
+    );
+    assert_eq!(queries(&recording), ["RETURN 1"]);
+    drop(op_tx);
+    run.await.unwrap();
+}
+
+/// A Cancel ends a statement waiting for a slot: it is answered cancelled
+/// and never runs, while the slot stays held.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cancel_ends_a_statement_waiting_for_a_slot() {
+    let slots = one_slot(4);
+    let held = slots.take().expect("the member's one slot");
+    let (op_tx, mut ev_rx, recording, run) = recorded_session(&slots);
+
+    op_tx.send((1, exec())).await.unwrap();
+    op_tx
+        .send((
+            2,
+            SessionOp::Cancel {
+                target_request_id: 1,
+            },
+        ))
+        .await
+        .unwrap();
+    let answered = answer_of(&mut ev_rx, 1).await;
+    assert!(is_error(&answered, ErrorCode::Cancelled), "{answered:?}");
+    drop(held);
+    drop(op_tx);
+    while ev_rx.recv().await.is_some() {}
+    run.await.unwrap();
+    assert!(queries(&recording).is_empty(), "it never ran");
+    assert_eq!(slots.available(), 1);
+}
+
+/// With every slot taken and every waiting place too, a statement is refused
+/// at once as retryable, before it runs; the one waiting still runs once the
+/// slot is freed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_statement_past_the_waiting_places_is_refused() {
+    let slots = one_slot(1);
+    let held = slots.take().expect("the member's one slot");
+    let (op_tx, mut ev_rx, recording, run) = recorded_session(&slots);
+
+    op_tx.send((1, statement("waits", None))).await.unwrap();
+    op_tx.send((2, statement("refused", None))).await.unwrap();
+    let refused = answer_of(&mut ev_rx, 2).await;
+    assert!(
+        is_error(&refused, ErrorCode::ResourceExhausted),
+        "{refused:?}"
+    );
+    drop(held);
+    let answered = answer_of(&mut ev_rx, 1).await;
+    assert!(
+        matches!(answered, SessionEvent::CursorEnd { .. }),
+        "{answered:?}"
+    );
+    drop(op_tx);
+    run.await.unwrap();
+    assert_eq!(queries(&recording), ["waits"]);
+}
+
+/// A transaction's statements that find no slot free wait for one and still
+/// reach the engine in the order sent, the commit after them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_transactions_statements_waiting_for_slots_keep_their_order() {
+    let slots = one_slot(4);
+    let held = slots.take().expect("the member's one slot");
+    let (op_tx, mut ev_rx, recording, run) = recorded_session(&slots);
+
+    for (rid, query) in [(1, "a"), (2, "b"), (3, "c")] {
+        op_tx
+            .send((rid, statement(query, Some(txid(9)))))
+            .await
+            .unwrap();
+    }
+    op_tx.send((4, commit(txid(9)))).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert!(queries(&recording).is_empty(), "nothing ran yet");
+    drop(held);
+    let committed = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if let (4, event) = ev_rx.recv().await.expect("an answer") {
+                return event;
+            }
+        }
+    })
+    .await
+    .expect("the commit is answered");
+    assert!(
+        matches!(committed, SessionEvent::Committed { .. }),
+        "{committed:?}"
+    );
+    assert_eq!(queries(&recording), ["a", "b", "c"]);
+    assert!(
+        matches!(recording.calls().last(), Some(Call::Commit(t, ..)) if *t == txid(9)),
+        "{:?}",
+        recording.calls()
+    );
+    drop(op_tx);
+    while ev_rx.recv().await.is_some() {}
+    run.await.unwrap();
+    assert_eq!(slots.available(), 1);
 }

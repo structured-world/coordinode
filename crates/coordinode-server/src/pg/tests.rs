@@ -479,15 +479,16 @@ async fn key_errors_carry_their_sqlstate() {
 }
 
 /// A SQL statement takes one of the member's command slots, as every other
-/// command does: with the only one held elsewhere it is refused before it
-/// runs as insufficient_resources, and runs once the slot is free.
+/// command does: with the only one held elsewhere and no room to wait it is
+/// refused before it runs as insufficient_resources, and runs once the slot
+/// is free.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_statement_past_the_members_slots_is_refused_before_it_runs() {
     use coordinode_session::{CommandSlots, SlotCount};
     use tokio_postgres::error::SqlState;
 
     let one = SlotCount::new(1).expect("one slot");
-    let slots = CommandSlots::new(one, one);
+    let slots = CommandSlots::new(one, one, 0);
     let (client, _dir) = connect_in(slots.clone()).await;
     client
         .simple_query("CREATE TABLE Busy (id BIGINT PRIMARY KEY)")
