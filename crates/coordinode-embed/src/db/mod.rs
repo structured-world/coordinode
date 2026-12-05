@@ -3100,6 +3100,14 @@ impl Database {
             .is_ok_and(|cached| Self::spine_is_keyset_pageable(&cached.plan.root))
     }
 
+    /// Whether `query` reads a view every modality resolves at one timestamp
+    /// (`read_consistency` `snapshot` or `exact`), which on a replicated
+    /// member stands on its closed bound; `None` when it does not parse.
+    pub fn statement_reads_aligned_view(&self, query: &str) -> Option<bool> {
+        let cached = self.cached_plan(query).ok()?;
+        Some(cached.plan.read_consistency.requires_aligned_view())
+    }
+
     /// Whether `query` writes, known before it runs: a member that does not
     /// lead sends such a statement to the leader rather than run it to have
     /// consensus refuse it. `None` when the query does not parse; it fails

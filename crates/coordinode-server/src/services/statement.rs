@@ -213,6 +213,13 @@ impl StatementExecutor {
         self.admitter.needs_fence()
     }
 
+    /// Whether a transaction start with a causal bound `after_ts` has to
+    /// wait on the runtime before it opens: for its bound, or for the
+    /// closed bound its view stands on.
+    pub(crate) fn start_waits(&self, after_ts: Option<u64>) -> bool {
+        self.admitter.start_waits(after_ts)
+    }
+
     /// Resolve `requested` against the defaults and refuse a combination
     /// that cannot be served, before anything waits or runs.
     pub(crate) fn check(

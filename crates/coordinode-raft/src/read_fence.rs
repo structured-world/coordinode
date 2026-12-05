@@ -352,6 +352,32 @@ impl ReadFence {
             .and_then(|engine| engine.complete_cut())
     }
 
+    /// Whether this member's applied log has carried a closed bound: until it
+    /// has, no state here is proven complete, not even an empty one, and a
+    /// view chosen at the bound has nothing to stand on.
+    pub fn closed_bound_held(&self) -> bool {
+        self.engine
+            .as_ref()
+            .is_none_or(|engine| engine.closure_frontier() > 0)
+    }
+
+    /// Wait, holding no thread, until this member's applied log has carried a
+    /// closed bound, or `until` passes or its state machine closes: whether
+    /// it has. The bound only rises as entries apply, so the wait wakes on
+    /// each one.
+    pub async fn await_closed_bound(&mut self, until: std::time::Instant) -> bool {
+        let until = tokio::time::Instant::from_std(until);
+        loop {
+            if self.closed_bound_held() {
+                return true;
+            }
+            match tokio::time::timeout_at(until, self.applied_rx.changed()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) | Err(_) => return self.closed_bound_held(),
+            }
+        }
+    }
+
     /// This member's history, `None` before its deployment is known.
     pub fn history(&self) -> Option<coordinode_core::txn::read_concern::HistoryId> {
         self.history

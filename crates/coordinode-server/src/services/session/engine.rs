@@ -523,21 +523,33 @@ impl CursorEngine for DatabaseCursorEngine {
             }));
         };
         // A transaction's first statement on the member that leads it waits
-        // here for its start's causal bound, which its start then meets at
-        // once; any other runs as one.
+        // here for its start's causal bound, or the closed bound its view
+        // stands on, which its start then meets at once; any other runs as
+        // one.
         let start = transaction
             .start
             .as_ref()
             .map(|start| transaction_start(&start.settings, start.operation.as_ref()))
-            .filter(|start| start.after_ts.is_some())?;
+            .filter(|start| self.executor.start_waits(start.after_ts))?;
         if !matches!(self.transaction_leader(), Ok(None)) {
             return None;
         }
         let call = slot.take()?;
         Some(Box::pin(async move {
+            // Within the statement's time, counted from its receipt.
+            let deadline = engine.executor.statement_deadline(
+                call.received,
+                call.settings.statement_timeout,
+                None,
+            );
             engine
                 .executor
-                .await_start_bound(start.after_ts, start.readiness, None, Some(&call.cancel))
+                .await_start_bound(
+                    start.after_ts,
+                    start.readiness,
+                    deadline,
+                    Some(&call.cancel),
+                )
                 .await
                 .map_err(engine_error)?;
             Ok(Box::new(Waited { engine, call }) as Box<dyn PreparedStatement>)
@@ -571,12 +583,13 @@ impl CursorEngine for DatabaseCursorEngine {
                 .await?;
                 Ok(BeginStep::Begun)
             })),
-            // This member leads, or stands alone: the start's causal bound is
-            // waited for here, and the start then meets it at once. Standalone
-            // there is nothing to establish for a probe refusing at once.
+            // This member leads, or stands alone: the start's causal bound, or
+            // the closed bound its view stands on, is waited for here, and the
+            // start then meets it at once. Standalone there is nothing to
+            // establish for a probe refusing at once.
             Ok(None)
-                if start.after_ts.is_some()
-                    && (self.executor.needs_fence() || start.readiness != Readiness::IMMEDIATE) =>
+                if self.executor.start_waits(start.after_ts)
+                    || (start.after_ts.is_some() && start.readiness != Readiness::IMMEDIATE) =>
             {
                 Some(Box::pin(async move {
                     executor
@@ -832,9 +845,10 @@ impl DatabaseCursorEngine {
         start: RoutedStart,
         cancel: Option<&coordinode_core::budget::CancelFlag>,
     ) -> Result<(), EngineError> {
-        // A causal bound is established on the log before the snapshot is
-        // pinned, as for a read; the database then checks the snapshot.
-        if start.after_ts.is_some() && self.executor.needs_fence() {
+        // A causal bound, and the closed bound the view stands on, are
+        // established on the log before the snapshot is pinned, as for a
+        // read; the database then checks the snapshot.
+        if self.executor.start_waits(start.after_ts) {
             let runtime = tokio::runtime::Handle::try_current().map_err(|e| {
                 EngineError::internal(format!("no runtime to fence the start on: {e}"))
             })?;

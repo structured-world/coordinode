@@ -545,6 +545,67 @@ async fn a_causal_timestamp_past_the_closed_bound_is_not_ready() {
     );
 }
 
+/// A member whose applied log has carried no closed bound yet waits for one
+/// holding no thread: a wait that runs out says it is still missing, and a
+/// wait under way ends at the first entry applied once a bound is held. The
+/// store here has no clock, so its leader stamps no bound; the test raises
+/// it on the store as an entry carrying one would.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wait_for_the_closed_bound_ends_once_one_is_held() {
+    let (_dir, engine) = test_engine();
+    let node = RaftNode::single_node(Arc::clone(&engine))
+        .await
+        .expect("bootstrap");
+    for _ in 0..150 {
+        if node.is_leader().await {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(node.is_leader().await, "a single node never became leader");
+    let mut fence = node.read_fence();
+    assert!(
+        !fence.closed_bound_held(),
+        "a fresh member's log has carried no closed bound"
+    );
+    let short = std::time::Instant::now() + Duration::from_millis(100);
+    assert!(
+        !fence.await_closed_bound(short).await,
+        "nothing applied in the wait carries one"
+    );
+
+    let mut waiting = node.read_fence();
+    let waiter = tokio::spawn(async move {
+        waiting
+            .await_closed_bound(std::time::Instant::now() + Duration::from_secs(20))
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!waiter.is_finished(), "the wait goes on without a bound");
+    let applied = node.read_fence().applied_index();
+    engine
+        .raise_closure_frontier(100, applied + 1)
+        .expect("raise the bound");
+    node.pipeline()
+        .propose_and_wait(&RaftProposal {
+            id: ProposalIdGenerator::new().next(),
+            commit_ts: Timestamp::from_raw(200),
+            start_ts: Timestamp::from_raw(199),
+            bypass_rate_limiter: false,
+            mutations: unit![Mutation::Put {
+                partition: PartitionId::Node,
+                key: b"closed:first".to_vec(),
+                value: b"v".to_vec(),
+            }],
+        })
+        .expect("propose");
+    let held = tokio::time::timeout(Duration::from_secs(20), waiter)
+        .await
+        .expect("the wait ends")
+        .expect("waiter task");
+    assert!(held, "the wait saw the bound once an entry applied");
+}
+
 /// A linearizable read's bound is the commits of the prefix its authority
 /// barrier proved, not of what applied after: a later commit, readable yet
 /// or not, does not hold the read back, so a view covering the barrier

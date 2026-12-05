@@ -90,6 +90,9 @@ pub struct Checked {
     operation: Option<OperationDescriptor>,
     /// The statement writes, so only the leader can take it.
     writes: bool,
+    /// The statement reads a view every modality resolves at one timestamp,
+    /// which stands on the member's closed bound.
+    aligned: bool,
 }
 
 /// A statement this member may run, with what the fence learned about it.
@@ -276,10 +279,11 @@ impl Admitter {
         let causal = requested.after_ts > 0 || requested.after_position.is_some();
         // Known before it runs, from the parse execution reuses. A query that
         // does not parse runs on and fails there with the richer error.
-        let (writes, deadline) = {
+        let (writes, aligned, deadline) = {
             let database = self.database()?.read();
             (
                 database.statement_writes(query) == Some(true),
+                database.statement_reads_aligned_view(query) == Some(true),
                 // Its time counts from its admission: every wait below is
                 // within it.
                 database.statement_deadline(
@@ -362,6 +366,7 @@ impl Admitter {
             cancel: requested.cancel.clone(),
             operation: requested.operation,
             writes,
+            aligned,
         })
     }
 
@@ -442,6 +447,13 @@ impl Admitter {
                 return Err(DatabaseError::Budget(BudgetStop::Deadline));
             }
             Err(e) => return fence_refusal(e, node.current_leader(), already_forwarded),
+        }
+        // A member whose log has carried no closed bound yet proves nothing
+        // complete: a read of an aligned view, which stands on that bound,
+        // waits for one within the same budget. Any other read is answered
+        // from what is applied here.
+        if checked.aligned {
+            await_closed_bound(&mut fence, waited, checked.cancel.as_ref()).await?;
         }
         let mut read_concern = checked.read_concern;
         if read_concern.is_causal() {
@@ -557,9 +569,6 @@ impl Admitter {
         deadline: Option<Instant>,
         cancel: Option<&CancelFlag>,
     ) -> Result<(), DatabaseError> {
-        let Some(after_ts) = after_ts else {
-            return Ok(());
-        };
         let readiness = match (readiness, deadline, cancel) {
             (Readiness::Await, None, None) => Readiness::IMMEDIATE,
             (readiness, ..) => readiness,
@@ -567,17 +576,42 @@ impl Admitter {
         let waited = WaitEnd::of(readiness, deadline)?;
         let Some(node) = self.node.as_ref() else {
             // Standalone, a start waits for its bound here, as a read does.
-            return match waited {
-                Some(waited) => self.await_in_flight_bound(after_ts, waited, cancel).await,
-                None => Ok(()),
+            return match (after_ts, waited) {
+                (Some(after_ts), Some(waited)) => {
+                    self.await_in_flight_bound(after_ts, waited, cancel).await
+                }
+                _ => Ok(()),
             };
         };
         let mut fence = node.read_fence();
+        // The view a start takes stands on the closed bound: a member whose
+        // log has carried none yet waits for one first.
+        await_closed_bound(&mut fence, waited, cancel).await?;
+        let Some(after_ts) = after_ts else {
+            return Ok(());
+        };
         within_operation(waited, cancel, |wait| {
             fence.await_causal(Some(after_ts), None, wait)
         })
         .await
         .map(|_| ())
+    }
+
+    /// Whether a view chosen at this member's closed bound has one to stand
+    /// on now: always standalone, on a replicated member once its log has
+    /// carried one. A start on a member without one waits in
+    /// [`Self::await_start_bound`].
+    pub fn closed_bound_held(&self) -> bool {
+        self.node
+            .as_ref()
+            .is_none_or(|node| node.read_fence().closed_bound_held())
+    }
+
+    /// Whether a transaction start with the causal bound `after_ts` waits on
+    /// the runtime before it opens here, in [`Self::await_start_bound`]: for
+    /// that bound, or for the closed bound its view stands on.
+    pub fn start_waits(&self, after_ts: Option<u64>) -> bool {
+        self.needs_fence() && (after_ts.is_some() || !self.closed_bound_held())
     }
 
     /// Wait, holding no thread, until no commit at or below `after_ts` is in
@@ -777,6 +811,29 @@ where
         }
         outcome => outcome.map_err(fence_error),
     }
+}
+
+/// Wait, holding no thread, until `fence`'s member has a closed bound, within
+/// `waited` and until `cancel` is thrown. A wait the operation's deadline
+/// cut ends as the deadline does; a probe's allowance running out refuses
+/// nothing here, a view chosen at the bound being refused where it is chosen.
+async fn await_closed_bound(
+    fence: &mut coordinode_raft::read_fence::ReadFence,
+    waited: Option<WaitEnd>,
+    cancel: Option<&CancelFlag>,
+) -> Result<(), DatabaseError> {
+    if fence.closed_bound_held() {
+        return Ok(());
+    }
+    let Some(waited) = waited else {
+        return Ok(());
+    };
+    let held =
+        within_deadline_and_cancel(None, cancel, fence.await_closed_bound(waited.at)).await?;
+    if !held && waited.cut {
+        return Err(DatabaseError::Budget(BudgetStop::Deadline));
+    }
+    Ok(())
 }
 
 /// The member a read this member is behind for goes to, from what the group

@@ -617,13 +617,14 @@ impl CommandExecutor for MemberCommandExecutor {
         let cancel = cancel.clone();
         if slot.as_ref()?.transaction.is_some() {
             // A transaction's first statement waits here for its start's
-            // causal bound, which the start then meets at once.
+            // causal bound, or the closed bound its view stands on, which
+            // the start then meets at once.
             let waits = slot
                 .as_ref()?
                 .start
                 .as_ref()
-                .is_some_and(|start| start.after_ts.is_some());
-            if !waits || !admitter.needs_fence() {
+                .is_some_and(|start| admitter.start_waits(start.after_ts));
+            if !waits {
                 return None;
             }
             let statement = slot.take()?;
@@ -668,7 +669,7 @@ impl CommandExecutor for MemberCommandExecutor {
     }
 
     fn prepare_begin(&self, begin: &RoutedBegin, cancel: &CancelFlag) -> Option<RoutedWait> {
-        if begin.after_ts.is_none() || !self.admitter.needs_fence() {
+        if !self.admitter.start_waits(begin.after_ts) {
             return None;
         }
         let (admitter, cancel) = (self.admitter.clone(), cancel.clone());

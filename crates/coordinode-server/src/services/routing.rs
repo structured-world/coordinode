@@ -52,7 +52,7 @@ impl ServerCommandExecutor {
         deadline: Option<Instant>,
         cancel: Option<&CancelFlag>,
     ) -> Result<(), DatabaseError> {
-        if after_ts.is_none() || !self.executor.needs_fence() {
+        if !self.executor.start_waits(after_ts) {
             return Ok(());
         }
         let runtime = tokio::runtime::Handle::try_current()
@@ -140,12 +140,13 @@ impl CommandExecutor for ServerCommandExecutor {
         let cancel = cancel.clone();
         if slot.as_ref()?.transaction.is_some() {
             // A transaction's first statement waits here for its start's
-            // causal bound, which the start then meets at once.
+            // causal bound, or the closed bound its view stands on, which
+            // the start then meets at once.
             let waits = slot
                 .as_ref()?
                 .start
                 .as_ref()
-                .is_some_and(|start| start.after_ts.is_some());
+                .is_some_and(|start| executor.start_waits(start.after_ts));
             if !waits {
                 return None;
             }
@@ -181,7 +182,7 @@ impl CommandExecutor for ServerCommandExecutor {
     }
 
     fn prepare_begin(&self, begin: &RoutedBegin, cancel: &CancelFlag) -> Option<RoutedWait> {
-        if begin.after_ts.is_none() || !self.executor.needs_fence() {
+        if !self.executor.start_waits(begin.after_ts) {
             return None;
         }
         let (executor, cancel) = (self.executor.clone(), cancel.clone());
