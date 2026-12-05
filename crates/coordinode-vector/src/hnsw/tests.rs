@@ -3115,61 +3115,95 @@ fn removed_ids_are_never_results() {
 /// row found it.
 #[test]
 fn a_node_beside_a_removed_one_survives_its_neighbours_update() {
-    for round in 0..50_000 {
-        let index = HnswIndex::new(HnswConfig {
-            metric: VectorMetric::L2,
-            max_elements: 64,
-            ..Default::default()
-        });
-        index.insert_shared(1, &[1.0, 0.0]);
-        index.insert_shared(2, &[0.8, 0.0]);
-        index.insert_shared(3, &[-5.0, 0.0]);
-        let gate = std::sync::Barrier::new(3);
-        std::thread::scope(|s| {
-            s.spawn(|| {
-                gate.wait();
-                index.remove(1);
-            });
-            s.spawn(|| {
-                gate.wait();
-                index.insert_shared(4, &[1.0, 0.0]);
-            });
-            s.spawn(|| {
-                gate.wait();
-                if round % 2 == 0 {
-                    index.insert_shared(2, &[-9.0, 0.0]);
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Barrier, Mutex};
+
+    // The three operations run on threads that live through every round and
+    // start each one together from one gate: a round races them as three
+    // fresh threads would, without starting 150,000 threads.
+    let current: Mutex<Option<Arc<HnswIndex>>> = Mutex::new(None);
+    let round_of = AtomicUsize::new(0);
+    // The main thread and the three: a round is set up / every op is done.
+    let (ready, done) = (Barrier::new(4), Barrier::new(4));
+    let gate = Barrier::new(3);
+    let failure = std::thread::scope(|s| {
+        for op in 0..3 {
+            let (current, round_of, ready, done, gate) =
+                (&current, &round_of, &ready, &done, &gate);
+            s.spawn(move || {
+                loop {
+                    ready.wait();
+                    let Some(index) = current.lock().expect("current index").clone() else {
+                        return;
+                    };
+                    let round = round_of.load(Ordering::Acquire);
+                    gate.wait();
+                    match op {
+                        0 => {
+                            index.remove(1);
+                        }
+                        1 => {
+                            index.insert_shared(4, &[1.0, 0.0]);
+                        }
+                        _ if round % 2 == 0 => {
+                            index.insert_shared(2, &[-9.0, 0.0]);
+                        }
+                        _ => {}
+                    }
+                    drop(index);
+                    done.wait();
                 }
             });
-        });
-        if round % 2 == 1 {
-            index.insert_shared(2, &[-9.0, 0.0]);
         }
-        let hits: Vec<u64> = index.search(&[1.0, 0.0], 2).iter().map(|h| h.id).collect();
-        // The graph as it was left, for a failure to show where c lost its
-        // way in.
-        let graph = || {
-            let store = index.nodes();
-            (0..index.node_len())
-                .map(|i| {
-                    let lists: Vec<Vec<u64>> = (0..index.node_levels(i))
-                        .map(|l| index.layer_snapshot(i, l))
-                        .collect();
-                    format!(
-                        "slot {i} id {} {:?} lists {lists:?}",
-                        index.node_id(i),
-                        store.state(i)
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join("\n")
-        };
-        assert_eq!(
-            hits,
-            [4, 3],
-            "round {round}; entry {:?}\n{}",
-            index.entry_point.for_search(),
-            graph()
-        );
+        let mut failure = None;
+        for round in 0..50_000 {
+            let index = Arc::new(HnswIndex::new(HnswConfig {
+                metric: VectorMetric::L2,
+                max_elements: 64,
+                ..Default::default()
+            }));
+            index.insert_shared(1, &[1.0, 0.0]);
+            index.insert_shared(2, &[0.8, 0.0]);
+            index.insert_shared(3, &[-5.0, 0.0]);
+            round_of.store(round, Ordering::Release);
+            *current.lock().expect("current index") = Some(Arc::clone(&index));
+            ready.wait();
+            done.wait();
+            if round % 2 == 1 {
+                index.insert_shared(2, &[-9.0, 0.0]);
+            }
+            let hits: Vec<u64> = index.search(&[1.0, 0.0], 2).iter().map(|h| h.id).collect();
+            if hits != [4, 3] {
+                // The graph as it was left, for a failure to show where c
+                // lost its way in.
+                let store = index.nodes();
+                let graph = (0..index.node_len())
+                    .map(|i| {
+                        let lists: Vec<Vec<u64>> = (0..index.node_levels(i))
+                            .map(|l| index.layer_snapshot(i, l))
+                            .collect();
+                        format!(
+                            "slot {i} id {} {:?} lists {lists:?}",
+                            index.node_id(i),
+                            store.state(i)
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                failure = Some(format!(
+                    "round {round}: found {hits:?}, not [4, 3]; entry {:?}\n{graph}",
+                    index.entry_point.for_search()
+                ));
+                break;
+            }
+        }
+        // Let the three go before reporting anything.
+        *current.lock().expect("current index") = None;
+        ready.wait();
+        failure
+    });
+    if let Some(failure) = failure {
+        panic!("{failure}");
     }
 }
 
