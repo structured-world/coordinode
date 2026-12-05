@@ -2,6 +2,17 @@
 
 All notable changes to this crate are documented in this file.
 
+## v0.12.0 - 2026-12-05
+
+### Added
+
+- *(query)* a statement runs within its own timeout
+- *(consistency)* ordinary commands wait for the state they need
+
+### Documentation
+
+- ordinary commands wait within their statement time
+
 ## v0.11.0 - 2026-12-03
 
 ### Added

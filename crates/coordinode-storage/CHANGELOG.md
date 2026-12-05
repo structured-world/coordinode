@@ -2,6 +2,19 @@
 
 All notable changes to this crate are documented in this file.
 
+## v0.12.0 - 2026-12-05
+
+### Fixed
+
+- *(storage)* never drop a compaction request
+- *(storage)* resume change feed reads near their frame
+- *(server)* keep a read's own snapshot until its versions are read
+- *(storage)* account every applied entry in the closure ledger
+
+### Testing
+
+- *(storage)* run each fault chain of the copy model once
+
 ## v0.11.0 - 2026-12-03
 
 ### Added
