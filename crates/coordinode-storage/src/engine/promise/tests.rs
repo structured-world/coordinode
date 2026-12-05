@@ -651,7 +651,12 @@ fn a_crash_after_a_failed_write_and_its_retry_keeps_the_last_success() {
                             }
                         }
                         for retry in retries {
-                            assert!(run(Chain { retry, ..base }, &mut reached));
+                            // The chains ending at the retry already ran
+                            // above (no retry is `base` itself), all but
+                            // the retry that fails nothing.
+                            if retry == Some(None) {
+                                assert!(run(Chain { retry, ..base }, &mut reached));
+                            }
                             for op3 in FAULT_OPS {
                                 for k3 in 0.. {
                                     let next = Some((op3, k3));
