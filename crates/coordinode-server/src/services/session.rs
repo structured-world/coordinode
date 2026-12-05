@@ -503,6 +503,9 @@ fn to_op(op: Option<client_frame::Op>, client: &ClientApp) -> Result<SessionOp, 
                     version: e.version,
                 })
                 .collect(),
+            // Zero is the ordinary commit, refused at once on an overlap.
+            overlap_wait: (c.overlap_wait_ms > 0)
+                .then(|| std::time::Duration::from_millis(u64::from(c.overlap_wait_ms))),
         },
         client_frame::Op::Rollback(r) => SessionOp::Rollback {
             transaction: super::error_details::transaction_id("rollback.txid", &r.txid)?,

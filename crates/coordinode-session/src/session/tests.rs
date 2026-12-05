@@ -123,6 +123,7 @@ impl CursorEngine for MockEngine {
         _transaction: TransactionId,
         _operation: Option<&OperationDescriptor>,
         _expect: &[ExpectedVersion],
+        _overlap_wait: Option<std::time::Duration>,
         admission: &AdmissionSignal,
     ) -> Result<CommitReceipt, EngineError> {
         admission.admitted();
@@ -178,6 +179,7 @@ fn commit(transaction: TransactionId) -> SessionOp {
         transaction,
         operation: None,
         expect: Vec::new(),
+        overlap_wait: None,
     }
 }
 
@@ -213,6 +215,8 @@ enum Call {
 #[derive(Default)]
 struct RecordingEngine {
     calls: parking_lot::Mutex<Vec<Call>>,
+    /// The overlap wait each commit reached the engine with.
+    overlap_waits: parking_lot::Mutex<Vec<Option<std::time::Duration>>>,
 }
 
 impl RecordingEngine {
@@ -287,9 +291,11 @@ impl CursorEngine for RecordingEngine {
         transaction: TransactionId,
         operation: Option<&OperationDescriptor>,
         expect: &[ExpectedVersion],
+        overlap_wait: Option<std::time::Duration>,
         admission: &AdmissionSignal,
     ) -> Result<CommitReceipt, EngineError> {
         admission.admitted();
+        self.overlap_waits.lock().push(overlap_wait);
         self.calls.lock().push(Call::Commit(
             transaction,
             operation.copied(),
@@ -409,6 +415,7 @@ async fn a_statement_failing_after_its_first_rows_ends_with_the_error() {
             _transaction: TransactionId,
             _operation: Option<&OperationDescriptor>,
             _expect: &[ExpectedVersion],
+            _overlap_wait: Option<std::time::Duration>,
             _admission: &AdmissionSignal,
         ) -> Result<CommitReceipt, EngineError> {
             Ok(MOCK_RECEIPT)
@@ -690,6 +697,7 @@ async fn operations_reach_the_engine_and_a_transaction_statement_names_none() {
                 transaction: txid(1),
                 operation: Some(op(3)),
                 expect: expect.clone(),
+                overlap_wait: Some(std::time::Duration::from_millis(250)),
             },
         ],
     )
@@ -717,6 +725,11 @@ async fn operations_reach_the_engine_and_a_transaction_statement_names_none() {
         "the engine never saw it"
     );
     assert!(calls.contains(&Call::Commit(txid(1), Some(op(3)), expect)));
+    assert_eq!(
+        *recording.overlap_waits.lock(),
+        [Some(std::time::Duration::from_millis(250))],
+        "the commit's wait on its keys reaches the engine, well within its time"
+    );
 }
 
 /// An engine whose statement works until it is cancelled, checking the
@@ -764,6 +777,7 @@ impl CursorEngine for UntilCancelled {
         _transaction: TransactionId,
         _operation: Option<&OperationDescriptor>,
         _expect: &[ExpectedVersion],
+        _overlap_wait: Option<std::time::Duration>,
         _admission: &AdmissionSignal,
     ) -> Result<CommitReceipt, EngineError> {
         Ok(MOCK_RECEIPT)
@@ -1025,6 +1039,7 @@ async fn a_refused_begin_is_answered() {
             _transaction: TransactionId,
             _operation: Option<&OperationDescriptor>,
             _expect: &[ExpectedVersion],
+            _overlap_wait: Option<std::time::Duration>,
             _admission: &AdmissionSignal,
         ) -> Result<CommitReceipt, EngineError> {
             Ok(MOCK_RECEIPT)
@@ -1181,6 +1196,7 @@ impl CursorEngine for Gated {
         transaction: TransactionId,
         _operation: Option<&OperationDescriptor>,
         _expect: &[ExpectedVersion],
+        _overlap_wait: Option<std::time::Duration>,
         admission: &AdmissionSignal,
     ) -> Result<CommitReceipt, EngineError> {
         self.order.lock().push("commit".to_string());

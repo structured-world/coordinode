@@ -930,6 +930,7 @@ fn commit(transaction: TransactionId) -> SessionOp {
         transaction,
         operation: None,
         expect: Vec::new(),
+        overlap_wait: None,
     }
 }
 
@@ -1136,6 +1137,7 @@ async fn a_session_commit_naming_zero_on_a_lost_revision_is_refused() {
                 node,
                 version: Some(0),
             }],
+            overlap_wait: None,
         })
         .await;
     let (why, _) = settled_reason(&refused);
@@ -1226,6 +1228,7 @@ async fn a_session_write_retried_with_its_operation_runs_once() {
         transaction,
         operation: Some(commit_op),
         expect: Vec::new(),
+        overlap_wait: None,
     };
     let committed = session.send(commit.clone()).await;
     let [SessionEvent::Committed { receipt }] = committed.as_slice() else {
@@ -1247,4 +1250,166 @@ async fn a_session_write_retried_with_its_operation_runs_once() {
             .expect("count");
         assert_eq!(rows.len(), expected, "{label}");
     }
+}
+
+/// A `Setting` node in `database`, and a commit admitted on its key held on
+/// another thread until `release` is dropped: a guarded writer still being
+/// written. The receiver says when the hold is in place.
+fn hold_a_commit_on_a_setting(
+    database: &Arc<RwLock<Database>>,
+) -> (std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>) {
+    use coordinode_core::graph::node::{NodeId, encode_node_key};
+    use coordinode_storage::engine::partition::Partition;
+
+    let (engine, node) = {
+        let mut db = database.write();
+        let rows = db
+            .execute_cypher("CREATE (n:Setting {level: 0}) RETURN id(n) AS id")
+            .expect("seed");
+        let Some(Value::Int(id)) = rows.first().and_then(|r| r.get("id")) else {
+            panic!("an id, got {rows:?}");
+        };
+        let node = NodeId::from_raw(u64::try_from(*id).expect("id"));
+        (db.engine_handle(), node)
+    };
+    let (held, holding) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let holder = std::thread::spawn(move || {
+        let oracle = engine.oracle().expect("an oracle");
+        // A store of its own is shard 1.
+        let (_, admission) = engine
+            .pending_commits()
+            .admit_allocated(
+                || oracle.next().as_raw(),
+                Vec::new(),
+                vec![(Partition::Node, encode_node_key(1, node))],
+                None,
+            )
+            .expect("admit a guarded commit");
+        held.send(()).expect("say it holds");
+        // Until the test lets go, or drops its end.
+        let _ = released.recv();
+        drop(admission);
+    });
+    holding.recv().expect("the hold is in place");
+    (release, holder)
+}
+
+/// A session transaction that changes the `Setting` with an overlap wait.
+async fn change_the_setting(
+    session: &mut Driver,
+    overlap_wait: Option<std::time::Duration>,
+) -> Vec<SessionEvent> {
+    let transaction = session.begin().await;
+    let ran = session
+        .execute("MATCH (n:Setting) SET n.level = 1", Some(transaction), None)
+        .await;
+    assert!(
+        matches!(ran.last(), Some(SessionEvent::CursorEnd { .. })),
+        "{ran:?}"
+    );
+    session
+        .send(SessionOp::Commit {
+            transaction,
+            operation: None,
+            expect: Vec::new(),
+            overlap_wait,
+        })
+        .await
+}
+
+/// The level the `Setting` holds.
+fn setting_level(database: &Arc<RwLock<Database>>) -> Option<Value> {
+    database
+        .try_write_for(std::time::Duration::from_secs(30))
+        .expect("nothing holds the database once the session is idle")
+        .execute_cypher("MATCH (n:Setting) RETURN n.level AS level")
+        .expect("read")
+        .first()
+        .and_then(|r| r.get("level").cloned())
+}
+
+/// Over a session, with a commit still being written on the setting's key:
+/// an ordinary commit of a change to it is refused as a conflict, and one
+/// carrying an overlap wait waits until that commit lands, then commits.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_commit_with_an_overlap_wait_takes_its_turn() {
+    let database = seeded_db(0);
+    let (release, holder) = hold_a_commit_on_a_setting(&database);
+    let mut session = Driver::open(DatabaseCursorEngine::new(Arc::clone(&database)));
+
+    let refused = change_the_setting(&mut session, None).await;
+    let [SessionEvent::Error(failure)] = refused.as_slice() else {
+        panic!("the ordinary commit is refused, got {refused:?}");
+    };
+    assert_eq!(
+        failure.code,
+        coordinode_session::ErrorCode::Aborted,
+        "{failure:?}"
+    );
+
+    let landed = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        release.send(()).expect("let go");
+    });
+    let started = std::time::Instant::now();
+    let committed =
+        change_the_setting(&mut session, Some(std::time::Duration::from_secs(20))).await;
+    assert!(
+        matches!(committed.as_slice(), [SessionEvent::Committed { .. }]),
+        "the waiting commit takes its turn, got {committed:?}"
+    );
+    assert!(
+        started.elapsed() >= std::time::Duration::from_millis(250),
+        "it waited for the earlier commit"
+    );
+    landed.await.expect("released");
+    holder.join().expect("holder");
+    drop(session);
+    assert_eq!(setting_level(&database), Some(Value::Int(1)));
+}
+
+/// The wait on its keys is part of the commit command: under a statement
+/// time shorter than the wait asked for, a commit behind one that never lands
+/// is refused once its time is up rather than after the whole wait, and
+/// applies nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_commit_waits_on_its_keys_no_longer_than_its_statement_time() {
+    use coordinode_core::txn::command::StatementTimeout;
+
+    let database = seeded_db(0);
+    let (release, holder) = hold_a_commit_on_a_setting(&database);
+    let mut session = Driver::open(DatabaseCursorEngine::new(Arc::clone(&database)));
+    session
+        .send_configure(ConnectionSettings {
+            statement_timeout: Some(StatementTimeout::Limit(std::time::Duration::from_millis(
+                200,
+            ))),
+            ..ConnectionSettings::default()
+        })
+        .await;
+
+    let started = std::time::Instant::now();
+    let refused = change_the_setting(&mut session, Some(std::time::Duration::from_secs(20))).await;
+    let waited = started.elapsed();
+    let [SessionEvent::Error(failure)] = refused.as_slice() else {
+        panic!("the commit is refused once its time is up, got {refused:?}");
+    };
+    assert_eq!(
+        failure.code,
+        coordinode_session::ErrorCode::Aborted,
+        "{failure:?}"
+    );
+    assert!(
+        waited < std::time::Duration::from_secs(10),
+        "it waited {waited:?}, past its statement time"
+    );
+    release.send(()).expect("let go");
+    holder.join().expect("holder");
+    drop(session);
+    assert_eq!(
+        setting_level(&database),
+        Some(Value::Int(0)),
+        "nothing applied"
+    );
 }

@@ -633,6 +633,7 @@ impl CursorEngine for DatabaseCursorEngine {
         transaction: TransactionId,
         operation: Option<&OperationDescriptor>,
         expect: &[ExpectedVersion],
+        overlap_wait: Option<std::time::Duration>,
         admission: &AdmissionSignal,
     ) -> Result<CommitReceipt, EngineError> {
         if let Some(leader) = self.transaction_leader()? {
@@ -644,7 +645,7 @@ impl CursorEngine for DatabaseCursorEngine {
                 operation: operation.copied(),
                 deadline: None,
                 expect: expect.to_vec(),
-                overlap_wait: None,
+                overlap_wait,
             };
             return self.block_on_routed(
                 &coordinode_core::budget::CancelFlag::new(),
@@ -659,6 +660,7 @@ impl CursorEngine for DatabaseCursorEngine {
                     operation,
                     admission: Some(admission),
                     expect,
+                    overlap_wait,
                     ..CommitOptions::default()
                 },
             )

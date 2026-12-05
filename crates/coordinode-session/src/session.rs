@@ -403,6 +403,7 @@ impl Session {
                 transaction,
                 operation,
                 expect,
+                overlap_wait,
             } => {
                 let received = std::time::Instant::now();
                 // A transaction whose begin no statement carried opens first,
@@ -449,11 +450,21 @@ impl Session {
                         }
                     };
                     let admission = lane.signal();
+                    // The wait on its keys is part of the command: it ends
+                    // with the command's time.
+                    let overlap_wait = overlap_wait.map(|wait| match until {
+                        // Past its time the command waits no more: zero left.
+                        Some(until) => {
+                            wait.min(until.saturating_duration_since(std::time::Instant::now()))
+                        }
+                        None => wait,
+                    });
                     let committed = blocking(move || {
                         engine.commit_transaction(
                             transaction,
                             operation.as_ref(),
                             &expect,
+                            overlap_wait,
                             &admission,
                         )
                     })

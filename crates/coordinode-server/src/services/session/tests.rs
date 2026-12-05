@@ -196,6 +196,7 @@ fn to_op_maps_commit_rollback_cancel() {
                     version: None,
                 },
             ],
+            overlap_wait_ms: 1500,
         })),
     };
     match to_op(commit.op, &anonymous()) {
@@ -203,7 +204,13 @@ fn to_op_maps_commit_rollback_cancel() {
             transaction,
             operation: Some(descriptor),
             expect,
+            overlap_wait,
         }) if transaction == id => {
+            assert_eq!(
+                overlap_wait,
+                Some(std::time::Duration::from_millis(1500)),
+                "the wait on its keys crosses in milliseconds"
+            );
             assert_eq!(
                 crate::services::operation::descriptor_to_proto(&descriptor),
                 reference()
@@ -235,12 +242,30 @@ fn to_op_maps_commit_rollback_cancel() {
                 ..reference()
             }),
             expect: Vec::new(),
+            overlap_wait_ms: 0,
         })),
     };
     assert_eq!(
         to_op(stripped.op, &anonymous()).unwrap_err().code(),
         tonic::Code::InvalidArgument
     );
+    // Zero is the ordinary commit, refused at once on an overlap.
+    let ordinary = ClientFrame {
+        request_id: 1,
+        op: Some(client_frame::Op::Commit(Commit {
+            txid: wire.clone(),
+            operation: None,
+            expect: Vec::new(),
+            overlap_wait_ms: 0,
+        })),
+    };
+    assert!(matches!(
+        to_op(ordinary.op, &anonymous()),
+        Ok(SessionOp::Commit {
+            overlap_wait: None,
+            ..
+        })
+    ));
     let rollback = ClientFrame {
         request_id: 1,
         op: Some(client_frame::Op::Rollback(Rollback { txid: wire })),

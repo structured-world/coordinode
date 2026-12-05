@@ -50,11 +50,14 @@ pub enum SessionOp {
     },
     /// Commit an interactive transaction by ID, carrying out `operation`
     /// when the client named one, and only while the nodes in `expect` are
-    /// at the versions named there.
+    /// at the versions named there. `overlap_wait` is how long it waits for
+    /// commits already being written on its keys, reserving them, instead
+    /// of being refused by them; never past the command's statement time.
     Commit {
         transaction: TransactionId,
         operation: Option<OperationDescriptor>,
         expect: Vec<ExpectedVersion>,
+        overlap_wait: Option<Duration>,
     },
     /// Roll back an interactive transaction by ID.
     Rollback { transaction: TransactionId },

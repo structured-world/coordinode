@@ -219,12 +219,16 @@ pub trait CursorEngine: Send + Sync {
     /// `operation`, the commit carries out that client operation: it takes
     /// effect at most once, and a repeat of one already settled is refused
     /// with its outcome. `expect` names the node versions the caller built
-    /// on. `admission` is told when the commit has its place.
+    /// on. `overlap_wait` is how long the commit waits for commits already
+    /// being written on its keys, reserving them meanwhile, instead of being
+    /// refused by them; `None` refuses at once. `admission` is told when the
+    /// commit has its place.
     fn commit_transaction(
         &self,
         transaction: TransactionId,
         operation: Option<&OperationDescriptor>,
         expect: &[ExpectedVersion],
+        overlap_wait: Option<std::time::Duration>,
         admission: &AdmissionSignal,
     ) -> Result<CommitReceipt, EngineError>;
 
