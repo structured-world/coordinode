@@ -109,6 +109,9 @@ struct CompactionRequest {
     strategy: Arc<dyn lsm_tree::compaction::CompactionStrategy>,
     priority: CompactionPriority,
     gc_watermark: u64,
+    /// The tree's "a request is queued" flag, cleared by the worker that
+    /// takes this request.
+    queued: Arc<AtomicBool>,
 }
 
 /// Background priority-based LSM compaction worker pool.
@@ -152,10 +155,7 @@ impl CompactionScheduler {
         tables: Option<TableSource>,
     ) -> StorageResult<Self> {
         let shutdown = Arc::new(AtomicBool::new(false));
-
-        // Bounded channel: capacity = workers × 4 (one slot per partition per poll).
-        let capacity = (num_workers * 4).max(8);
-        let (sender, receiver) = flume::bounded::<CompactionRequest>(capacity);
+        let (sender, receiver) = request_queue();
 
         // Spawn N worker threads.
         let mut workers = Vec::with_capacity(num_workers);
@@ -202,6 +202,18 @@ impl CompactionScheduler {
             sender: Some(sender),
         })
     }
+}
+
+/// The queue the monitor hands requests to the workers through.
+///
+/// Unbounded, so no request is ever dropped: a dropped one was asked for again
+/// only when another compaction finished, and after the last one nothing did.
+/// It still stays short, because a tree is queued at most once at a time.
+fn request_queue() -> (
+    flume::Sender<CompactionRequest>,
+    flume::Receiver<CompactionRequest>,
+) {
+    flume::unbounded()
 }
 
 impl Drop for CompactionScheduler {
@@ -255,6 +267,9 @@ struct MonitoredTree {
     /// A table's id and where its own verdict is latched; `None` for a
     /// partition, whose verdict joins the partitions' one.
     table: Option<MonitoredTable>,
+    /// Set while a request for this tree waits in the queue, so a pass does
+    /// not queue it again.
+    queued: Arc<AtomicBool>,
 }
 
 /// What the monitor keeps of a table beside its tree.
@@ -296,6 +311,7 @@ fn compaction_monitor_loop(sets: &OpenSets, cfg: MonitorConfig, wake: &Wake) {
                 source: CompactionSource::Partition(id),
                 strategy: cfg.strategy.for_tree(),
                 table: None,
+                queued: Arc::default(),
             });
         }
         if let Some(source) = &cfg.tables {
@@ -325,6 +341,7 @@ fn compaction_monitor_loop(sets: &OpenSets, cfg: MonitorConfig, wake: &Wake) {
                             pressure,
                             metrics,
                         }),
+                        queued: Arc::default(),
                     },
                 );
             }
@@ -349,6 +366,7 @@ fn compaction_monitor_loop(sets: &OpenSets, cfg: MonitorConfig, wake: &Wake) {
                     source,
                     strategy,
                     table,
+                    queued,
                 } = monitored;
                 // A table being dropped is judged no more. Its series is set
                 // while the tree is held, and its drop removes the series
@@ -406,12 +424,17 @@ fn compaction_monitor_loop(sets: &OpenSets, cfg: MonitorConfig, wake: &Wake) {
                         label.1 += debt;
                     }
                 }
+                // Its waiting request will run: one more adds nothing.
+                if queued.swap(true, Ordering::AcqRel) {
+                    return None;
+                }
                 Some(CompactionRequest {
                     tree: handle.clone(),
                     source: source.clone(),
                     strategy: Arc::clone(strategy),
                     priority,
                     gc_watermark: cfg.gc_watermarks.for_partition(partition),
+                    queued: Arc::clone(queued),
                 })
             })
             .collect();
@@ -426,10 +449,8 @@ fn compaction_monitor_loop(sets: &OpenSets, cfg: MonitorConfig, wake: &Wake) {
         requests.sort_by_key(|r| r.priority);
 
         for req in requests {
-            // Non-blocking: if the channel is full, workers are busy. A
-            // partition skipped here is asked again when a running compaction
-            // finishes and wakes the monitor.
-            let _ = cfg.sender.try_send(req);
+            // Fails only once the workers are gone, at shutdown.
+            let _ = cfg.sender.send(req);
         }
 
         wake.wait(None);
@@ -459,8 +480,12 @@ fn compaction_worker_loop(receiver: flume::Receiver<CompactionRequest>, compacte
         strategy,
         priority,
         gc_watermark,
+        queued,
     }) = receiver.recv()
     {
+        // Cleared before the compaction, so a change it does not see queues
+        // the tree again.
+        queued.store(false, Ordering::Release);
         let started = std::time::Instant::now();
         // A table dropped since the request was queued has nothing to compact.
         let Some(result) = tree.with_live(|tree| tree.compact(strategy, gc_watermark)) else {

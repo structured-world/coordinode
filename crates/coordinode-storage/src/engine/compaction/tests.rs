@@ -189,6 +189,7 @@ fn a_compaction_that_did_work_is_counted_for_its_partition() {
                 strategy: CompactionStrategyKind::Leveled.for_tree(),
                 priority: CompactionPriority::Urgent,
                 gc_watermark: seqno.get(),
+                queued: Arc::default(),
             })
             .expect("queue");
     }
@@ -490,6 +491,167 @@ fn the_monitor_judges_each_table_into_its_own_verdict_and_one_series() {
         "{rendered}"
     );
     assert!(!rendered.contains("dropped"), "{rendered}");
+}
+
+/// A request the monitor cannot queue at once is not lost. The queue is full
+/// of earlier requests for a partition with nothing to do when a pass finds a
+/// table far past its urgent threshold; the workers then take those requests,
+/// find nothing and wake no one. The table must still reach a worker: before,
+/// its request was dropped and nothing ever asked for it again, so its L0
+/// stayed tall for good.
+#[test]
+fn a_pass_finding_the_queue_full_still_hands_the_table_over() {
+    let (trees, partition, dir) = make_test_trees();
+    let seqno: lsm_tree::SharedSequenceNumberGenerator =
+        Arc::new(lsm_tree::SequenceNumberCounter::default());
+    let table = lsm_tree::Config::new_with_generators(
+        dir.path().join("trades"),
+        Arc::clone(&seqno),
+        Arc::clone(&seqno),
+    )
+    .open()
+    .expect("open table tree");
+    // Overlapping runs past the urgent threshold of 8.
+    for round in 0_u64..12 {
+        table.insert(b"key", round.to_le_bytes(), seqno.next());
+        table.rotate_memtable();
+        let lock = table.get_flush_lock();
+        table.flush(&lock, 0).expect("flush");
+    }
+    let listed = TableTree {
+        id: "trades".to_string(),
+        tree: table.downgrade(),
+        pressure: Arc::new(std::sync::atomic::AtomicU8::new(0)),
+        metrics: Arc::new(crate::engine::owned_metrics::TableMetrics::default()),
+    };
+    // The monitor lists the tables at the start of each pass.
+    let passes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+    // As many earlier requests as the queue takes, at most 64.
+    let (sender, receiver) = request_queue();
+    let stale = || CompactionRequest {
+        tree: TreeRef::Partition(partition.downgrade()),
+        source: CompactionSource::Partition(crate::engine::scope::TreeId::namespace(
+            crate::engine::scope::NamespaceId::from_raw(1),
+            Partition::Node,
+        )),
+        strategy: CompactionStrategyKind::Leveled.for_tree(),
+        priority: CompactionPriority::Normal,
+        gc_watermark: 0,
+        queued: Arc::default(),
+    };
+    let mut earlier = 0;
+    while earlier < 64 && sender.try_send(stale()).is_ok() {
+        earlier += 1;
+    }
+
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let wake = Arc::new(Wake::default());
+    let monitor = {
+        let cfg = MonitorConfig {
+            sender,
+            gc_watermarks: GcWatermarks::uniform(&Arc::new(AtomicU64::new(0))),
+            l0_urgent_threshold: 8,
+            debt_urgent_bytes: 64 * 1024 * 1024 * 1024,
+            write_pressure: Arc::new(std::sync::atomic::AtomicU8::new(0)),
+            shutdown: Arc::clone(&shutdown),
+            strategy: CompactionStrategyKind::Leveled,
+            tables: Some(Box::new({
+                let passes = Arc::clone(&passes);
+                move || {
+                    passes.fetch_add(1, Ordering::SeqCst);
+                    vec![listed.clone()]
+                }
+            })),
+        };
+        let wake = Arc::clone(&wake);
+        std::thread::spawn(move || compaction_monitor_loop(&trees, cfg, &wake))
+    };
+
+    // Once the first pass has begun, stop the monitor after it: it queues
+    // what it can while the queue is still full, and no pass follows.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while passes.load(Ordering::SeqCst) == 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the monitor never made a pass"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    shutdown.store(true, Ordering::Relaxed);
+    wake.notify();
+    monitor.join().expect("monitor");
+
+    // The workers' side: every request they take for the partition finds
+    // nothing to do, which wakes no one; what the queue holds is all that
+    // will ever reach them.
+    let handed_over = receiver
+        .drain()
+        .any(|request| matches!(request.source, CompactionSource::Table));
+    assert!(
+        handed_over,
+        "the table past its urgent threshold never reached a worker"
+    );
+}
+
+/// The queue holds at most one request per tree: passes made while the
+/// workers take nothing (one per flush under a write burst) queue no tree a
+/// second time, so the unbounded queue stays as short as the tree list. Once
+/// a worker takes a tree's request, the next pass queues the tree again.
+#[test]
+fn passes_while_the_workers_are_busy_queue_each_tree_once() {
+    let (trees, _partition, _dir) = make_test_trees();
+    let (sender, receiver) = request_queue();
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let wake = Arc::new(Wake::default());
+    let passes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let monitor = {
+        let cfg = MonitorConfig {
+            sender,
+            gc_watermarks: GcWatermarks::uniform(&Arc::new(AtomicU64::new(0))),
+            l0_urgent_threshold: 8,
+            debt_urgent_bytes: 64 * 1024 * 1024 * 1024,
+            write_pressure: Arc::new(std::sync::atomic::AtomicU8::new(0)),
+            shutdown: Arc::clone(&shutdown),
+            strategy: CompactionStrategyKind::Leveled,
+            tables: Some(Box::new({
+                let passes = Arc::clone(&passes);
+                move || {
+                    passes.fetch_add(1, Ordering::SeqCst);
+                    Vec::new()
+                }
+            })),
+        };
+        let wake = Arc::clone(&wake);
+        std::thread::spawn(move || compaction_monitor_loop(&trees, cfg, &wake))
+    };
+    let reached = |count: usize| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while passes.load(Ordering::SeqCst) < count {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the monitor never made pass {count}"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    // Pass n + 1 begins only after pass n queued what it would.
+    for pass in 1..=5 {
+        reached(pass);
+        wake.notify();
+    }
+    reached(6);
+    assert_eq!(receiver.len(), 1, "the one partition tree queued twice");
+
+    // A worker takes the request: the next pass queues the tree again.
+    let taken = receiver.try_recv().expect("the queued request");
+    taken.queued.store(false, Ordering::Release);
+    wake.notify();
+    reached(7);
+    shutdown.store(true, Ordering::Relaxed);
+    wake.notify();
+    monitor.join().expect("monitor");
+    assert_eq!(receiver.len(), 1, "the taken tree was not queued again");
 }
 
 #[test]
