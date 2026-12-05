@@ -1740,6 +1740,7 @@ fn a_transaction_searches_the_index_at_its_own_snapshot() {
 }
 
 /// Every file under `root`, recursively.
+#[cfg(feature = "tenancy")]
 fn files_under(root: &std::path::Path) -> Vec<std::path::PathBuf> {
     let mut found = Vec::new();
     let mut pending = vec![root.to_path_buf()];
@@ -1764,6 +1765,7 @@ fn files_under(root: &std::path::Path) -> Vec<std::path::PathBuf> {
 /// under the same catalog generation (each namespace numbers its own). The
 /// second namespace creating its index leaves the first one's folded files
 /// where they were: one namespace's index never replaces another's on disk.
+#[cfg(feature = "tenancy")]
 #[test]
 fn a_text_index_of_another_namespace_leaves_this_ones_files_alone() {
     let (db, _dir) = open_db();
