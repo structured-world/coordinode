@@ -2129,6 +2129,22 @@ impl Database {
     /// plan is seeded into the plan cache so that shared path picks it up
     /// instead of cypher-parsing the text.
     pub fn execute_sql(&mut self, query: &str) -> Result<Vec<Row>, DatabaseError> {
+        let deadline = self.statement_deadline(Instant::now(), None, None);
+        self.execute_sql_within(query, deadline)
+    }
+
+    /// [`Self::execute_sql`] ending at `deadline`, whatever the database's
+    /// own statement timeout: the caller resolved the statement's time.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::execute_sql`]; [`DatabaseError::Budget`] once the deadline
+    /// passes.
+    pub fn execute_sql_within(
+        &mut self,
+        query: &str,
+        deadline: Option<Instant>,
+    ) -> Result<Vec<Row>, DatabaseError> {
         use coordinode_query::frontend::QueryFrontend;
         // Parsed once per text: a repeat finds the lowered plan cached.
         if self.plan_cache.get(query).is_none() {
@@ -2136,7 +2152,8 @@ impl Database {
             self.plan_cache
                 .put(query.to_string(), Arc::new(CachedPlan::from(parsed)));
         }
-        let session = self.capture_session();
+        let mut session = self.capture_session();
+        session.budget = statement_budget(self.query_memory_limit, deadline, None);
         self.execute_cypher_impl(
             query,
             Advice::Record(None),

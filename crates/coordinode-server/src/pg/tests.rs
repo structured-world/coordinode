@@ -33,6 +33,16 @@ async fn connect_in(slots: coordinode_session::CommandSlots) -> (tokio_postgres:
 /// Serve the pg protocol over `database`'s deployment on an ephemeral port,
 /// each connection's statements in a session of `slots`; the port.
 async fn listen(database: Arc<RwLock<Database>>, slots: coordinode_session::CommandSlots) -> u16 {
+    let executor = crate::services::statement::StatementExecutor::new(Arc::clone(&database));
+    listen_timed(database, slots, executor).await
+}
+
+/// [`listen`] with the server's statement timeout read from `executor`.
+async fn listen_timed(
+    database: Arc<RwLock<Database>>,
+    slots: coordinode_session::CommandSlots,
+    executor: crate::services::statement::StatementExecutor,
+) -> u16 {
     let databases = crate::services::namespace::Databases::of(database);
     // Bind to port 0 so the OS picks a free port, then read it back.
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -43,10 +53,11 @@ async fn listen(database: Arc<RwLock<Database>>, slots: coordinode_session::Comm
         loop {
             let (socket, _) = listener.accept().await.expect("accept");
             let handlers = Arc::new(super::PgHandlers {
-                backend: Arc::new(super::PgBackend {
-                    databases: databases.clone(),
-                    slots: slots.session(),
-                }),
+                backend: Arc::new(super::PgBackend::new(
+                    databases.clone(),
+                    slots.session(),
+                    executor.clone(),
+                )),
             });
             tokio::spawn(async move {
                 let _ = pgwire::tokio::process_socket(socket, None, handlers).await;
@@ -520,4 +531,226 @@ async fn a_statement_past_the_members_slots_is_refused_before_it_runs() {
             .expect("select"),
     );
     assert_eq!(rows.len(), 1, "the refused insert did not run");
+}
+
+/// A server whose member has one command slot and room for four commands to
+/// wait for it: a client of the default namespace, the slots and the
+/// executor whose statement timeout is the server's.
+async fn one_slot_server() -> (
+    tokio_postgres::Client,
+    coordinode_session::CommandSlots,
+    crate::services::statement::StatementExecutor,
+    TempDir,
+) {
+    use coordinode_session::{CommandSlots, SlotCount};
+    let dir = TempDir::new().expect("temp dir");
+    let database = Arc::new(RwLock::new(Database::open(dir.path()).expect("open db")));
+    let one = SlotCount::new(1).expect("one slot");
+    let slots = CommandSlots::new(one, SlotCount::new(4).expect("session slots"), 4);
+    let executor = crate::services::statement::StatementExecutor::new(Arc::clone(&database));
+    let port = listen_timed(database, slots.clone(), executor.clone()).await;
+    let client = client(port, coordinode_core::namespace::DEFAULT_NAMESPACE).await;
+    client
+        .simple_query("CREATE TABLE Busy (id BIGINT PRIMARY KEY)")
+        .await
+        .expect("create");
+    (client, slots, executor, dir)
+}
+
+/// The one value a single-row, single-column answer holds.
+async fn shown(client: &tokio_postgres::Client, query: &str) -> String {
+    let rows = data_rows(&client.simple_query(query).await.expect("show"));
+    let [row] = rows.as_slice() else {
+        panic!("one row, got {rows:?}");
+    };
+    row.values().next().cloned().expect("one value")
+}
+
+/// `statement_timeout` takes PostgreSQL's spellings: SET with milliseconds or
+/// a unit, SHOW in the largest whole unit, zero for none, RESET and DEFAULT
+/// back to the server's value; SET LOCAL outside a transaction block changes
+/// nothing; a value PostgreSQL refuses is refused as invalid_parameter_value.
+#[tokio::test(flavor = "multi_thread")]
+async fn statement_timeout_is_set_shown_and_reset_as_postgresql_does() {
+    use tokio_postgres::error::SqlState;
+    let (client, _slots, executor, _dir) = one_slot_server().await;
+    let server = super::timeout::render(executor.statement_timeout());
+    assert_eq!(shown(&client, "SHOW statement_timeout").await, server);
+
+    client
+        .simple_query("SET statement_timeout TO '2s'")
+        .await
+        .expect("set");
+    assert_eq!(shown(&client, "SHOW statement_timeout").await, "2s");
+    client
+        .simple_query("SET statement_timeout = 1500")
+        .await
+        .expect("set");
+    assert_eq!(shown(&client, "SHOW statement_timeout").await, "1500ms");
+    client
+        .simple_query("SET LOCAL statement_timeout TO 10")
+        .await
+        .expect("set local");
+    assert_eq!(
+        shown(&client, "SHOW statement_timeout").await,
+        "1500ms",
+        "SET LOCAL outside a transaction block changes nothing"
+    );
+    client
+        .simple_query("SET statement_timeout TO 0")
+        .await
+        .expect("set");
+    assert_eq!(shown(&client, "SHOW statement_timeout").await, "0");
+    client
+        .simple_query("RESET statement_timeout")
+        .await
+        .expect("reset");
+    assert_eq!(shown(&client, "SHOW statement_timeout").await, server);
+    client
+        .simple_query("SET statement_timeout TO 75; SET statement_timeout TO DEFAULT")
+        .await
+        .expect("set default");
+    assert_eq!(shown(&client, "SHOW statement_timeout").await, server);
+
+    let err = client
+        .simple_query("SET statement_timeout TO -1")
+        .await
+        .expect_err("negative");
+    assert_eq!(
+        err.code(),
+        Some(&SqlState::INVALID_PARAMETER_VALUE),
+        "{err:?}"
+    );
+}
+
+/// A statement's timer runs from when it is taken up, its wait for a command
+/// slot included: with the member's one slot held, a statement under the
+/// connection's timeout ends with 57014 query_canceled and never runs, and
+/// one under the server's timeout the same; with no limit it waits for the
+/// slot and runs once it is freed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_statement_waits_for_a_slot_within_its_timeout_and_ends_with_57014() {
+    use coordinode_core::txn::command::StatementTimeout;
+    use tokio_postgres::error::SqlState;
+    let (client, slots, executor, _dir) = one_slot_server().await;
+    let held = slots.take().expect("the member's one slot");
+
+    client
+        .simple_query("SET statement_timeout TO 100")
+        .await
+        .expect("set");
+    let err = client
+        .simple_query("INSERT INTO Busy (id) VALUES (1)")
+        .await
+        .expect_err("its time ran out waiting for the slot");
+    assert_eq!(err.code(), Some(&SqlState::QUERY_CANCELED), "{err:?}");
+    let message = err.as_db_error().map(|db| db.message().to_owned());
+    assert_eq!(
+        message.as_deref(),
+        Some("canceling statement due to statement timeout"),
+        "PostgreSQL's wording"
+    );
+
+    // The server's timeout, for a connection that set none.
+    client
+        .simple_query("RESET statement_timeout")
+        .await
+        .expect("reset");
+    executor.set_statement_timeout(StatementTimeout::Limit(std::time::Duration::from_millis(
+        100,
+    )));
+    let err = client
+        .simple_query("INSERT INTO Busy (id) VALUES (2)")
+        .await
+        .expect_err("the server's time ran out");
+    assert_eq!(err.code(), Some(&SqlState::QUERY_CANCELED), "{err:?}");
+
+    client
+        .simple_query("SET statement_timeout TO 0")
+        .await
+        .expect("no limit");
+    let release = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        drop(held);
+    });
+    client
+        .simple_query("INSERT INTO Busy (id) VALUES (3)")
+        .await
+        .expect("it waits for the slot and runs");
+    release.await.expect("released");
+    let rows = data_rows(
+        &client
+            .simple_query("SELECT id FROM Busy")
+            .await
+            .expect("select"),
+    );
+    let ids: Vec<&str> = rows.iter().map(|row| row["id"].as_str()).collect();
+    assert_eq!(ids, ["3"], "the timed-out statements never ran");
+    assert_eq!(slots.available(), 1);
+}
+
+/// Each statement of a Simple Query message runs under its own timer and
+/// its own settings: two statements that each wait for the slot less than
+/// the timeout, together longer, both run; a SET earlier in the message
+/// applies to the statements after it; the first that fails ends the
+/// message, and nothing after it runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn each_statement_of_a_simple_query_has_its_own_timer() {
+    use tokio_postgres::error::SqlState;
+    let (client, slots, _executor, _dir) = one_slot_server().await;
+    let held = slots.take().expect("the member's one slot");
+    // Holds the slot 150 ms, lets the first statement have it, then takes it
+    // back before the second for another 150 ms: each waits under the 250 ms
+    // timeout, the message's two waits together over it.
+    let contender = slots.clone();
+    let hold = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        drop(held);
+        let again = contender
+            .claim()
+            .expect("a place")
+            .slot(None)
+            .await
+            .expect("the slot again");
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        drop(again);
+    });
+    client
+        .simple_query(
+            "SET statement_timeout TO 250; INSERT INTO Busy (id) VALUES (1); \
+             INSERT INTO Busy (id) VALUES (2)",
+        )
+        .await
+        .expect("each statement waited less than its own timeout");
+    hold.await.expect("contender");
+
+    let held = slots.take().expect("the member's one slot");
+    let err = client
+        .simple_query("SET statement_timeout TO 50; INSERT INTO Busy (id) VALUES (3)")
+        .await
+        .expect_err("the SET applies to the statement after it");
+    assert_eq!(err.code(), Some(&SqlState::QUERY_CANCELED), "{err:?}");
+    drop(held);
+
+    let err = client
+        .simple_query(
+            "INSERT INTO Busy (id) VALUES (4); INSERT INTO Busy (id) VALUES (1); \
+             INSERT INTO Busy (id) VALUES (5)",
+        )
+        .await
+        .expect_err("the second statement repeats a key");
+    assert_eq!(err.code(), Some(&SqlState::UNIQUE_VIOLATION), "{err:?}");
+    let rows = data_rows(
+        &client
+            .simple_query("SELECT id FROM Busy")
+            .await
+            .expect("select"),
+    );
+    let mut ids: Vec<&str> = rows.iter().map(|row| row["id"].as_str()).collect();
+    ids.sort_unstable();
+    assert_eq!(
+        ids,
+        ["1", "2", "4"],
+        "the statements before the failure ran, none after it"
+    );
 }

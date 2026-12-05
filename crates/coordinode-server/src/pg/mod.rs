@@ -9,8 +9,10 @@
 //! encoded back as Postgres rows.
 //!
 //! Scope: the Simple Query sub-protocol with trust authentication (no password).
-//! A small [`catalog`] shim answers the introspection probes drivers send on
-//! connect (`version()`, `SHOW ...`). The extended (parameterized /
+//! A message may carry several statements, each run in turn under its own
+//! statement timeout, which a connection sets with `SET statement_timeout`
+//! (the [`timeout`] module). A small [`catalog`] shim answers the
+//! introspection probes drivers send on connect (`version()`, `SHOW ...`). The extended (parameterized /
 //! prepared-statement) protocol, authentication, and tabular catalog
 //! introspection (`information_schema` / `pg_catalog` relations) are not wired
 //! yet; until then this binding is meant for trusted local / inter-service
@@ -31,11 +33,19 @@ use pgwire::error::{ErrorInfo, PgWireError, PgWireResult};
 use pgwire::tokio::process_socket;
 
 use std::collections::BTreeMap;
+use std::time::Instant;
 
+use coordinode_core::budget::BudgetStop;
 use coordinode_core::graph::types::Value;
-use coordinode_session::{CommandSlots, SessionSlots};
+use coordinode_core::txn::command::StatementTimeout;
+use coordinode_embed::db::DatabaseError;
+use coordinode_session::{CommandSlots, SessionSlots, SlotWaitEnd};
+
+use timeout::TimeoutCommand;
 
 mod catalog;
+mod split;
+mod timeout;
 
 /// The database-backed Simple Query handler.
 ///
@@ -51,6 +61,36 @@ struct PgBackend {
     /// This connection's slots within the member's, the ones every other
     /// way a command reaches the member takes too.
     slots: SessionSlots,
+    /// Where the server's statement timeout is read, live: the one a
+    /// connection that set none runs under.
+    executor: crate::services::statement::StatementExecutor,
+    /// The statement timeout this connection set; `None` for the server's.
+    // no-std: spin::Mutex; taken once per statement.
+    statement_timeout: parking_lot::Mutex<Option<StatementTimeout>>,
+}
+
+impl PgBackend {
+    /// The backend of one connection, in `slots`, its statements timed by
+    /// `executor`'s statement timeout until it sets its own.
+    fn new(
+        databases: crate::services::namespace::Databases,
+        slots: SessionSlots,
+        executor: crate::services::statement::StatementExecutor,
+    ) -> Self {
+        Self {
+            databases,
+            slots,
+            executor,
+            statement_timeout: parking_lot::Mutex::new(None),
+        }
+    }
+
+    /// The statement timeout statements of this connection run under now.
+    fn effective_timeout(&self) -> StatementTimeout {
+        self.statement_timeout
+            .lock()
+            .unwrap_or_else(|| self.executor.statement_timeout())
+    }
 }
 
 /// Map a CoordiNode [`Value`] to the Postgres type advertised in `RowDescription`.
@@ -222,6 +262,12 @@ fn sqlstate(error: &coordinode_embed::db::DatabaseError) -> &'static str {
         DatabaseError::WriteBackpressure
         | DatabaseError::UniquenessUnresolved { .. }
         | DatabaseError::MemberBusy => "53000",
+        // query_canceled: the statement's timer ran out, or it was
+        // cancelled, PostgreSQL's answer to both.
+        DatabaseError::Budget(
+            coordinode_core::budget::BudgetStop::Deadline
+            | coordinode_core::budget::BudgetStop::Cancelled,
+        ) => "57014",
         // disk_full: the disk is below its reserve, writes wait for space.
         DatabaseError::StorageFull { .. } => "53100",
         // read_only_sql_transaction: this member takes no writes, the leader
@@ -272,26 +318,142 @@ impl SimpleQueryHandler for PgBackend {
             .map(String::as_str);
         let database = self.databases.in_namespace(namespace).map_err(refused)?;
 
+        // Each statement of the message runs in turn, under its own timer;
+        // the first that fails ends the message, as PostgreSQL's implicit
+        // transaction does (55.2.2.1 "Multiple Statements in a Simple
+        // Query").
+        let mut responses = Vec::new();
+        for statement in split::statements(query) {
+            match self.run(statement, namespace, &database).await {
+                Ok(response) => responses.push(response),
+                Err(error) => {
+                    responses.push(Response::Error(error));
+                    break;
+                }
+            }
+        }
+        if responses.is_empty() {
+            responses.push(Response::EmptyQuery);
+        }
+        Ok(responses)
+    }
+}
+
+impl PgBackend {
+    /// Run one statement of a Simple Query in `database`, the namespace the
+    /// connection named: the answer, or the error that ends the message.
+    async fn run(
+        &self,
+        statement: &str,
+        namespace: Option<&str>,
+        database: &Arc<parking_lot::RwLock<coordinode_embed::Database>>,
+    ) -> Result<Response, Box<ErrorInfo>> {
+        let refused = |e: coordinode_embed::db::DatabaseError| {
+            Box::new(ErrorInfo::new(
+                "ERROR".to_owned(),
+                sqlstate(&e).to_owned(),
+                message(&e),
+            ))
+        };
+        if let Some(command) = timeout::command(statement) {
+            return self.set_timeout(command?);
+        }
         // Answer driver / client introspection probes (version(), SHOW, ...)
         // without touching the execution path: they reference server
         // built-ins the SQL frontend does not implement.
-        if let Some(rows) = catalog::intercept(query, namespace.unwrap_or_default()) {
-            return Ok(vec![query_response(&rows)?]);
+        if let Some(rows) = catalog::intercept(statement, namespace.unwrap_or_default()) {
+            return query_response(&rows).map_err(wire_error);
         }
-        // Held until the statement ends; one past the member's or this
-        // connection's slots did not run.
+        // Its timer starts as it is taken up, its wait for a slot included.
+        let deadline = self
+            .effective_timeout()
+            .limit()
+            .and_then(|limit| Instant::now().checked_add(limit));
+        // Held until the statement ends. With none free it waits for one
+        // within its time; one past the waiting places too did not run.
         let _slot = self
             .slots
-            .take()
-            .ok_or_else(|| refused(coordinode_embed::db::DatabaseError::MemberBusy))?;
+            .claim()
+            .ok_or_else(|| refused(DatabaseError::MemberBusy))?
+            .slot(deadline)
+            .await
+            .map_err(|failed| {
+                refused(match failed.end() {
+                    SlotWaitEnd::TimedOut => DatabaseError::Budget(BudgetStop::Deadline),
+                    SlotWaitEnd::Stopped => DatabaseError::Budget(BudgetStop::Cancelled),
+                    SlotWaitEnd::Closed => DatabaseError::MemberBusy,
+                })
+            })?;
         let rows =
-            crate::services::blocking(|| database.write().execute_sql(query)).map_err(refused)?;
-
-        if !returns_rows(query) {
-            return Ok(vec![Response::Execution(command_tag(query))]);
+            crate::services::blocking(|| database.write().execute_sql_within(statement, deadline))
+                .map_err(refused)?;
+        if !returns_rows(statement) {
+            return Ok(Response::Execution(command_tag(statement)));
         }
-        Ok(vec![query_response(&rows)?])
+        query_response(&rows).map_err(wire_error)
     }
+
+    /// Apply a statement about the connection's statement timeout.
+    fn set_timeout(&self, command: TimeoutCommand) -> Result<Response, Box<ErrorInfo>> {
+        match command {
+            TimeoutCommand::Show => {
+                let mut row = BTreeMap::new();
+                row.insert(
+                    "statement_timeout".to_owned(),
+                    Value::String(timeout::render(self.effective_timeout())),
+                );
+                query_response(&[row]).map_err(wire_error)
+            }
+            // A connection here runs no transaction block, and outside one
+            // PostgreSQL's SET LOCAL has no effect.
+            TimeoutCommand::Set { local: true, .. } => Ok(Response::Execution(Tag::new("SET"))),
+            TimeoutCommand::Set {
+                local: false,
+                value,
+            } => {
+                *self.statement_timeout.lock() = value;
+                Ok(Response::Execution(Tag::new("SET")))
+            }
+            TimeoutCommand::Reset => {
+                *self.statement_timeout.lock() = None;
+                Ok(Response::Execution(Tag::new("RESET")))
+            }
+        }
+    }
+}
+
+impl From<timeout::Refused> for Box<ErrorInfo> {
+    fn from(refused: timeout::Refused) -> Self {
+        Box::new(ErrorInfo::new(
+            "ERROR".to_owned(),
+            refused.sqlstate.to_owned(),
+            refused.message,
+        ))
+    }
+}
+
+/// The message a client is told for `error`: PostgreSQL's own wording for a
+/// statement its timer or a cancellation ended (`ProcessInterrupts`), the
+/// error's text otherwise.
+fn message(error: &DatabaseError) -> String {
+    match error {
+        DatabaseError::Budget(BudgetStop::Deadline) => {
+            "canceling statement due to statement timeout".to_owned()
+        }
+        DatabaseError::Budget(BudgetStop::Cancelled) => {
+            "canceling statement due to user request".to_owned()
+        }
+        other => other.to_string(),
+    }
+}
+
+/// A failure encoding an answer, as the statement's error.
+fn wire_error(error: PgWireError) -> Box<ErrorInfo> {
+    Box::new(ErrorInfo::new(
+        "ERROR".to_owned(),
+        "XX000".to_owned(),
+        error.to_string(),
+    ))
 }
 
 /// The handler factory `process_socket` needs. Only the Simple Query handler is
@@ -310,7 +472,8 @@ impl PgWireServerHandlers for PgHandlers {
 /// Bind the Postgres wire listener on `addr` and serve connections until the
 /// task is dropped. Each accepted socket is handled on its own task, its
 /// statements running in a session of `slots`, the member's, in the
-/// namespace of `databases` its `database` startup parameter names.
+/// namespace of `databases` its `database` startup parameter names, each
+/// under `executor`'s statement timeout until the connection sets its own.
 ///
 /// # Errors
 ///
@@ -319,6 +482,7 @@ pub async fn serve(
     addr: SocketAddr,
     databases: crate::services::namespace::Databases,
     slots: CommandSlots,
+    executor: crate::services::statement::StatementExecutor,
 ) -> std::io::Result<()> {
     let listener = TcpListener::bind(addr).await?;
     info!(port = addr.port(), "PostgreSQL wire server listening");
@@ -332,10 +496,11 @@ pub async fn serve(
         };
         // A connection is a session: its own slots within the member's.
         let handlers = Arc::new(PgHandlers {
-            backend: Arc::new(PgBackend {
-                databases: databases.clone(),
-                slots: slots.session(),
-            }),
+            backend: Arc::new(PgBackend::new(
+                databases.clone(),
+                slots.session(),
+                executor.clone(),
+            )),
         });
         tokio::spawn(async move {
             if let Err(e) = process_socket(socket, None, handlers).await {

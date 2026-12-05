@@ -1404,8 +1404,11 @@ pub(crate) async fn serve(
                 // SQL statements run in the member's slots, as every other
                 // command does.
                 let pg_slots = member.command_slots().clone();
+                // The server's statement timeout, read live, for connections
+                // that set none.
+                let pg_executor = statement_executor.clone();
                 tokio::spawn(async move {
-                    if let Err(e) = pg::serve(pg_sockaddr, pg_db, pg_slots).await {
+                    if let Err(e) = pg::serve(pg_sockaddr, pg_db, pg_slots, pg_executor).await {
                         tracing::error!("PostgreSQL wire server error: {e}");
                     }
                 });
