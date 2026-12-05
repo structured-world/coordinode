@@ -205,6 +205,7 @@ async fn transaction_control_fails_the_same_way_on_both_paths() {
         operation: None,
         deadline: None,
         expect: Vec::new(),
+        overlap_wait: None,
     };
     let local = {
         let executor = Arc::clone(&executor);

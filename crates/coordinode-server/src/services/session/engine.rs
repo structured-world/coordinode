@@ -644,6 +644,7 @@ impl CursorEngine for DatabaseCursorEngine {
                 operation: operation.copied(),
                 deadline: None,
                 expect: expect.to_vec(),
+                overlap_wait: None,
             };
             return self.block_on_routed(
                 &coordinode_core::budget::CancelFlag::new(),

@@ -54,6 +54,8 @@ struct Scripted {
     commit_delay: Mutex<Duration>,
     /// Commits that took effect.
     commits: AtomicUsize,
+    /// The overlap waits the commits that arrived carried, in order.
+    overlap_waits: Mutex<Vec<Option<Duration>>>,
     /// Rollbacks that arrived, in order.
     rollbacks: Mutex<Vec<RoutedRollback>>,
     /// Rows written to answers so far.
@@ -164,6 +166,7 @@ impl CommandExecutor for Scripted {
             "{:?}",
             commit.deadline
         );
+        self.overlap_waits.lock().unwrap().push(commit.overlap_wait);
         std::thread::sleep(*self.commit_delay.lock().unwrap());
         self.commits.fetch_add(1, Ordering::AcqRel);
         Ok(CommitReceipt {
@@ -1079,6 +1082,7 @@ async fn a_commit_whose_answer_is_lost_is_not_an_abort() {
             operation: None,
             deadline: Some(Duration::from_millis(50)),
             expect: expectations(),
+            overlap_wait: None,
         })
         .await
         .expect_err("the answer came too late");
@@ -1210,12 +1214,18 @@ async fn transaction_commands_cross_both_ways() {
             operation: None,
             deadline: Some(COMMIT_DEADLINE),
             expect: expectations(),
+            overlap_wait: Some(Duration::from_millis(1500)),
         })
         .await
         .expect("committed");
     assert_eq!(receipt.commit_ts, Timestamp::from_raw(77));
     assert_eq!(receipt.applied_index, Some(12));
     assert_eq!(executor.commits.load(Ordering::Acquire), 1);
+    assert_eq!(
+        executor.overlap_waits.lock().unwrap().as_slice(),
+        [Some(Duration::from_millis(1500))],
+        "the commit's overlap wait crosses with it"
+    );
     for abandoned in [false, true] {
         let err = router
             .rollback(RoutedRollback {

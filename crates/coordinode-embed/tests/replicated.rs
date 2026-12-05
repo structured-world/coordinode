@@ -2163,6 +2163,7 @@ fn commit_of(id: TransactionId) -> RoutedCommit {
         operation: None,
         deadline: None,
         expect: Vec::new(),
+        overlap_wait: None,
     }
 }
 

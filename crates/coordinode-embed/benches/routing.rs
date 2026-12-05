@@ -236,6 +236,7 @@ async fn transaction(member: &ReplicatedDatabase, k: usize) {
                 operation: None,
                 deadline: None,
                 expect: Vec::new(),
+                overlap_wait: None,
             },
             Placement::Anywhere,
         )

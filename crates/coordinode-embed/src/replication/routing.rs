@@ -411,6 +411,10 @@ pub struct RoutedCommit {
     pub deadline: Option<Duration>,
     /// The node versions the caller built its statements on.
     pub expect: Vec<ExpectedVersion>,
+    /// How long the commit waits its turn behind the commits already
+    /// admitted on its keys; `None` refuses at once on an overlap. See
+    /// [`crate::db::CommitOptions::overlap_wait`].
+    pub overlap_wait: Option<Duration>,
 }
 
 /// Roll back an interactive transaction at the leader.
@@ -2818,6 +2822,7 @@ fn commit_to_wire(commit: RoutedCommit) -> wire::RoutedCommit {
                 version: e.version,
             })
             .collect(),
+        overlap_wait_ms: deadline_to_wire(commit.overlap_wait),
     }
 }
 
@@ -2836,6 +2841,7 @@ fn commit_from_wire(commit: wire::RoutedCommit, namespace: String) -> Result<Rou
                 version: e.version,
             })
             .collect(),
+        overlap_wait: deadline_from_wire(commit.overlap_wait_ms),
     })
 }
 

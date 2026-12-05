@@ -1254,3 +1254,256 @@ fn a_causal_start_pins_no_earlier_than_its_bound() {
         "a refused start opens nothing"
     );
 }
+
+/// A host transaction that writes a node every concurrent writer guards (a
+/// setting each commit is decided on) loses to whichever guarded commit is
+/// in flight, at once, unless its commit waits its turn. With an overlap
+/// wait it reserves its keys and waits for the guarded commit admitted
+/// before it: a guarded commit arriving meanwhile is refused and retries
+/// after it, and once the earlier one has landed the transition commits; a
+/// commit later decided on the old setting is refused with the new version.
+#[test]
+fn a_host_commit_with_an_overlap_wait_takes_its_turn_on_a_guarded_node() {
+    use coordinode_core::graph::node::NodeId;
+    use coordinode_core::txn::transaction::CommitReceipt;
+    use coordinode_storage::engine::partition::Partition;
+
+    let (db, _dir) = open();
+    for create in ["CREATE (:Setting {level: 0})", "CREATE (:Item {k: 0})"] {
+        db.execute_cypher_shared(create, None, None, None, None)
+            .expect("seed");
+    }
+    // The first node of a fresh database: the version read also asserts it.
+    let setting = NodeId::from_raw(1);
+    let old = db
+        .node_version(setting)
+        .expect("version")
+        .expect("the setting exists");
+    let key = coordinode_core::graph::node::encode_node_key(db.shard_id, setting);
+
+    // A commit guarding the setting, admitted and still in flight.
+    let pending = Arc::clone(db.engine.pending_commits());
+    let (_, held) = pending
+        .admit_allocated(
+            || db.oracle.next().as_raw(),
+            Vec::new(),
+            vec![(Partition::Node, key)],
+            None,
+        )
+        .expect("admit a guarded commit");
+
+    let transition = || {
+        let id = db.begin_transaction().expect("begin");
+        db.execute_in_transaction(id, "MATCH (n:Setting) SET n.level = 1", None)
+            .expect("statement");
+        id
+    };
+    let guarded = |k: i64| -> Result<CommitReceipt, DatabaseError> {
+        let id = db.begin_transaction()?;
+        // A node of its own: the guarded writers conflict with nobody but
+        // the transition, through the setting they all guard.
+        db.execute_in_transaction(id, &format!("CREATE (:Item {{k: {k}}})"), None)?;
+        db.expect_node_version(id, setting, Some(old))?;
+        db.commit_transaction(id)
+    };
+
+    // An ordinary commit still refuses at once on the overlap.
+    let refused = db.commit_transaction_with(transition(), &CommitOptions::default());
+    assert!(
+        matches!(refused, Err(DatabaseError::TransactionConflict { .. })),
+        "{refused:?}"
+    );
+
+    std::thread::scope(|s| {
+        let id = transition();
+        let db = &db;
+        let waiting = s.spawn(move || {
+            db.commit_transaction_with(
+                id,
+                &CommitOptions {
+                    overlap_wait: Some(Duration::from_secs(20)),
+                    ..CommitOptions::default()
+                },
+            )
+        });
+        // Once it waits its keys are reserved: a guarded commit arriving
+        // then is refused, while the earlier one is still in flight. Before
+        // that, a guarded commit lands beside the held one.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match guarded(1) {
+                Err(DatabaseError::TransactionConflict { message, .. })
+                    if message.contains("reserved") =>
+                {
+                    break;
+                }
+                Ok(_) => {}
+                other => panic!("a guarded commit lands or is refused as reserved: {other:?}"),
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the transition never reserved its keys"
+            );
+            std::thread::yield_now();
+        }
+        assert!(
+            !waiting.is_finished(),
+            "the transition waits for the commit admitted before it"
+        );
+        drop(held);
+        waiting
+            .join()
+            .expect("the committing thread")
+            .expect("the transition commits once the earlier commit landed");
+    });
+
+    match guarded(2) {
+        Err(DatabaseError::RevisionMismatch {
+            expected, current, ..
+        }) => {
+            assert_eq!(expected, Some(old));
+            assert_ne!(current, Some(old), "the transition moved the version");
+        }
+        other => panic!("a commit decided on the old setting is refused: {other:?}"),
+    }
+    let level = db
+        .execute_cypher_shared(
+            "MATCH (n:Setting) RETURN n.level AS level",
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("read")
+        .rows;
+    assert_eq!(
+        level[0].get("level"),
+        Some(&coordinode_core::graph::types::Value::Int(1))
+    );
+}
+
+/// The setting, its version, and a guarded writer of a fresh database:
+/// `guarded(k)` creates an `Item` and commits only while the setting is at
+/// the version read here.
+fn guarded_setting(db: &Database) -> (coordinode_core::graph::node::NodeId, u64) {
+    db.execute_cypher_shared("CREATE (:Setting {level: 0})", None, None, None, None)
+        .expect("seed");
+    let setting = coordinode_core::graph::node::NodeId::from_raw(1);
+    let old = db
+        .node_version(setting)
+        .expect("version")
+        .expect("the setting exists");
+    (setting, old)
+}
+
+/// One guarded writer's commit: an `Item` of its own, committed only while
+/// the setting is still at `old`.
+fn commit_guarded(
+    db: &Database,
+    setting: coordinode_core::graph::node::NodeId,
+    old: u64,
+    k: i64,
+) -> Result<coordinode_core::txn::transaction::CommitReceipt, DatabaseError> {
+    let id = db.begin_transaction()?;
+    db.execute_in_transaction(id, &format!("CREATE (:Item {{k: {k}}})"), None)?;
+    db.expect_node_version(id, setting, Some(old))?;
+    db.commit_transaction(id)
+}
+
+/// Under eight guarded writers committing in a tight loop, a transition of
+/// the setting they all guard commits within its overlap wait; every writer
+/// is then refused with the new version and stops. Without the wait such a
+/// transition lost to some guarded commit on every attempt.
+#[test]
+fn a_waiting_host_commit_takes_its_turn_under_eight_steady_writers() {
+    let (db, _dir) = open();
+    let (setting, old) = guarded_setting(&db);
+    let landed = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        for writer in 0..8i64 {
+            let (db, landed) = (&db, &landed);
+            s.spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(30);
+                let mut k = writer * 1_000_000;
+                loop {
+                    k += 1;
+                    match commit_guarded(db, setting, old, k) {
+                        Ok(_) => {
+                            landed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        // Arrived while the transition waited: retried.
+                        Err(DatabaseError::TransactionConflict { .. }) => {}
+                        // The transition landed: the old setting is gone.
+                        Err(DatabaseError::RevisionMismatch { .. }) => return,
+                        Err(other) => panic!("writer {writer}: {other:?}"),
+                    }
+                    assert!(Instant::now() < deadline, "writer {writer} never stopped");
+                }
+            });
+        }
+        // Let the writers fill the window first.
+        while landed.load(std::sync::atomic::Ordering::Relaxed) < 64 {
+            std::thread::yield_now();
+        }
+        let id = db.begin_transaction().expect("begin");
+        db.execute_in_transaction(id, "MATCH (n:Setting) SET n.level = 1", None)
+            .expect("statement");
+        db.commit_transaction_with(
+            id,
+            &CommitOptions {
+                overlap_wait: Some(Duration::from_secs(10)),
+                ..CommitOptions::default()
+            },
+        )
+        .expect("the transition commits within its wait under steady writes");
+    });
+    assert_ne!(db.node_version(setting).expect("version"), Some(old));
+}
+
+/// A wait that runs out with the earlier commit still in flight refuses the
+/// commit as an overlap, and gives its reservation back: guarded commits
+/// are no longer refused as reserved behind it.
+#[test]
+fn a_host_commit_whose_wait_runs_out_releases_its_reservation() {
+    use coordinode_storage::engine::partition::Partition;
+
+    let (db, _dir) = open();
+    let (setting, old) = guarded_setting(&db);
+    let key = coordinode_core::graph::node::encode_node_key(db.shard_id, setting);
+    let pending = Arc::clone(db.engine.pending_commits());
+    let (_, held) = pending
+        .admit_allocated(
+            || db.oracle.next().as_raw(),
+            Vec::new(),
+            vec![(Partition::Node, key)],
+            None,
+        )
+        .expect("admit a guarded commit");
+
+    let id = db.begin_transaction().expect("begin");
+    db.execute_in_transaction(id, "MATCH (n:Setting) SET n.level = 1", None)
+        .expect("statement");
+    let started = Instant::now();
+    let refused = db.commit_transaction_with(
+        id,
+        &CommitOptions {
+            overlap_wait: Some(Duration::from_millis(100)),
+            ..CommitOptions::default()
+        },
+    );
+    assert!(
+        matches!(&refused, Err(DatabaseError::TransactionConflict { message, .. }) if message.contains("already being written")),
+        "{refused:?}"
+    );
+    assert!(
+        started.elapsed() >= Duration::from_millis(100),
+        "it waited its turn first"
+    );
+    commit_guarded(&db, setting, old, 1).expect("no reservation is left behind");
+    drop(held);
+    assert_eq!(
+        db.node_version(setting).expect("version"),
+        Some(old),
+        "the refused transition wrote nothing"
+    );
+}

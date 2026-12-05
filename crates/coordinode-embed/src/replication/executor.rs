@@ -398,6 +398,7 @@ pub fn commit(db: &Database, commit: RoutedCommit) -> Result<CommitReceipt, Data
             actor: Some(&commit.actor),
             admission: None,
             expect: &commit.expect,
+            overlap_wait: commit.overlap_wait,
         },
     )
 }

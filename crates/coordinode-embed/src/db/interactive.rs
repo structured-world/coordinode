@@ -139,6 +139,15 @@ pub struct CommitOptions<'a> {
     /// another refuses the whole commit, as
     /// [`Database::expect_node_version`] states for the host.
     pub expect: &'a [ExpectedVersion],
+    /// Wait up to this long for the commits already admitted on the
+    /// transaction's keys to land instead of being refused by them,
+    /// reserving its keys meanwhile so commits arriving later are refused
+    /// and retry after it. For a transaction that writes what every
+    /// concurrent writer conditions its commit on (a setting guarded with
+    /// [`Database::expect_node_version`]), which otherwise loses to
+    /// whichever of them is in flight. `None` refuses at once on an
+    /// overlap, as an ordinary commit does.
+    pub overlap_wait: Option<Duration>,
 }
 
 /// What a rollback carries besides the transaction ID.
@@ -982,7 +991,13 @@ impl Database {
             return Err(self.interactive.missing(&id));
         };
         let operation = options.operation.copied().or(finished.operation);
-        self.commit_finished(id, finished, operation.as_ref(), options.expect)
+        self.commit_finished(
+            id,
+            finished,
+            operation.as_ref(),
+            options.expect,
+            options.overlap_wait,
+        )
     }
 
     fn commit_finished(
@@ -991,6 +1006,7 @@ impl Database {
         finished: Finished,
         operation: Option<&OperationDescriptor>,
         expect: &[ExpectedVersion],
+        overlap_wait: Option<Duration>,
     ) -> Result<coordinode_core::txn::transaction::CommitReceipt, DatabaseError> {
         let Finished {
             mut state,
@@ -1011,6 +1027,9 @@ impl Database {
             Some(&self.oracle),
             state,
         );
+        if let Some(wait) = overlap_wait {
+            txn.wait_for_overlapping_commits(wait);
+        }
         if let Some(descriptor) = operation {
             let principal = txn.actor().cloned();
             self.admit_operation(principal.as_ref(), descriptor, &chain)?;
@@ -1291,7 +1310,7 @@ impl Database {
         // Outside the registry's lock: a commit waits on consensus.
         for (id, finished) in commits {
             let operation = finished.operation;
-            let result = self.commit_finished(id, finished, operation.as_ref(), &[]);
+            let result = self.commit_finished(id, finished, operation.as_ref(), &[], None);
             if let Err(e) = &result {
                 tracing::warn!(transaction = %id, error = %e, "commit at idle expiry failed");
             }
