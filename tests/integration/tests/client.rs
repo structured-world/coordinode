@@ -105,13 +105,19 @@ async fn causal_reads_are_monotonic() {
 }
 
 /// A token past anything this server committed (another database's clock,
-/// a fabricated value) is refused as not ready: the read is never answered
-/// from before its bound.
+/// a fabricated value) is never answered from before its bound: a probing
+/// client is refused as not ready at once, and an ordinary one waits out its
+/// statement time and ends with DEADLINE_EXCEEDED.
 #[tokio::test]
 async fn a_token_from_another_clock_is_refused_as_not_ready() {
     let server = CoordinodeProcess::start().await;
-    let mut client = named_client(&server).await;
-    let err = client
+    let mut probing = CoordinodeClient::builder(server.endpoint())
+        .namespace(coordinode_integration::harness::NAMESPACE)
+        .readiness_probe(std::time::Duration::ZERO)
+        .build()
+        .await
+        .expect("connect coordinode-client");
+    let err = probing
         .execute_causal_read("MATCH (n) RETURN n LIMIT 1", CausalToken::from(u64::MAX))
         .await
         .expect_err("a bound never met here");
@@ -123,6 +129,21 @@ async fn a_token_from_another_clock_is_refused_as_not_ready() {
         status.message().contains("not ready") || status.message().contains("not met"),
         "{status:?}"
     );
+
+    let mut ordinary = CoordinodeClient::builder(server.endpoint())
+        .namespace(coordinode_integration::harness::NAMESPACE)
+        .statement_timeout(std::time::Duration::from_millis(300))
+        .build()
+        .await
+        .expect("connect coordinode-client");
+    let err = ordinary
+        .execute_causal_read("MATCH (n) RETURN n LIMIT 1", CausalToken::from(u64::MAX))
+        .await
+        .expect_err("a bound never met here");
+    let coordinode_client::ClientError::Grpc(status) = err else {
+        panic!("expected a server status, got {err:?}");
+    };
+    assert_eq!(status.code(), tonic::Code::DeadlineExceeded, "{status:?}");
 }
 
 /// A client working in the server's namespace.

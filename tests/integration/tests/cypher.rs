@@ -347,6 +347,22 @@ async fn a_causal_read_bounded_by_a_write_receipt_sees_the_write() {
     );
     assert!(seen.position.is_none(), "a read names no log position");
 
+    // A bound never met here: a probe is refused as not ready at once, and an
+    // ordinary read waits out its statement time.
+    let status = client
+        .execute_cypher(ExecuteCypherRequest {
+            query: "MATCH (n:Ryw) RETURN n.v AS v".to_string(),
+            read_concern: Some(ReadConcern {
+                level: 2,
+                after_ts: u64::MAX,
+                wait_ms: Some(0),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .await
+        .expect_err("a bound never met here");
+    assert_eq!(status.code(), tonic::Code::Unavailable, "{status:?}");
     let status = client
         .execute_cypher(ExecuteCypherRequest {
             query: "MATCH (n:Ryw) RETURN n.v AS v".to_string(),
@@ -355,11 +371,12 @@ async fn a_causal_read_bounded_by_a_write_receipt_sees_the_write() {
                 after_ts: u64::MAX,
                 ..Default::default()
             }),
+            statement_timeout_ms: Some(300),
             ..Default::default()
         })
         .await
         .expect_err("a bound never met here");
-    assert_eq!(status.code(), tonic::Code::Unavailable, "{status:?}");
+    assert_eq!(status.code(), tonic::Code::DeadlineExceeded, "{status:?}");
 }
 
 // ── MATCH+SET property change must persist across query boundaries ────────────
