@@ -1426,7 +1426,8 @@ fn requested_from_proto(
             "read_concern.after_position",
             rc.and_then(|rc| rc.after_position.as_ref()),
         )?,
-        causal_wait: rc.and_then(|rc| super::causal::wait_from_proto(rc.wait_ms)),
+        readiness: super::causal::readiness_from_proto(rc.and_then(|rc| rc.wait_ms))
+            .unwrap_or_default(),
         at_timestamp: rc.map_or(0, |rc| rc.at_timestamp),
         read_preference: read_preference("read_preference", req.read_preference)?,
         write_concern: req
@@ -1497,7 +1498,7 @@ impl query::cypher_service_server::CypherService for CypherServiceImpl {
                             .await
                             .map_err(db_error_to_status)?;
                         let mut requested = requested;
-                        requested.causal_wait = forward.wait;
+                        requested.readiness = forward.readiness;
                         (admitted, requested)
                     }
                     // The target's refusal, as far as one hop took it.

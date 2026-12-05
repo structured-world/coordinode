@@ -40,7 +40,8 @@ fn fresh_read(
         read_concern: Some(replication::ReadConcern {
             level: replication::ReadConcernLevel::Majority as i32,
             after_ts,
-            wait_ms,
+            // A probe with this allowance, zero refusing at once.
+            wait_ms: Some(wait_ms),
             ..Default::default()
         }),
         ..Default::default()
@@ -133,7 +134,7 @@ async fn each_client_refreshes_through_its_own_nearest_member() {
     let mut near_three = CoordinodeClient::builder(url(far_leader))
         .namespace("default")
         .endpoints([url(near_port)])
-        .causal_wait(Duration::from_secs(5))
+        .readiness_probe(Duration::from_secs(5))
         .build()
         .await
         .unwrap();
@@ -236,7 +237,7 @@ async fn a_refresh_then_acknowledge_consumer_publishes_before_it_acknowledges() 
     let mut refresher = CoordinodeClient::builder(url(near_port))
         .namespace("default")
         .endpoints([url(leader_port)])
-        .causal_wait(Duration::from_secs(10))
+        .readiness_probe(Duration::from_secs(10))
         .transport(coordinode_client::Transport::Unary)
         .build()
         .await

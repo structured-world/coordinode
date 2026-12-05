@@ -115,12 +115,24 @@ fn an_auto_commit_statement_outwaits_a_slow_commit_in_flight() {
     assert_eq!(rows[0].get("n"), Some(&Value::Int(2)));
 }
 
-/// A standalone causal wait lasts no longer than its statement: a read
-/// allowed a minute to see a commit still in flight ends with the deadline's
-/// outcome once its deadline passes, and with the cancel's once it is
-/// cancelled, while the commit stays in flight. Neither reads below the bound.
+/// A standalone causal wait lasts no longer than its statement: a probe
+/// allowed a minute, and an ordinary read, to see a commit still in flight
+/// end with the deadline's outcome once their deadline passes, and with the
+/// cancel's once they are cancelled, while the commit stays in flight. None
+/// reads below the bound.
 #[test]
 fn a_standalone_causal_wait_ends_at_its_deadline_or_cancel() {
+    for readiness in [
+        coordinode_core::txn::read_concern::Readiness::Probe(Duration::from_secs(60)),
+        coordinode_core::txn::read_concern::Readiness::Await,
+    ] {
+        standalone_causal_wait_ends_at_its_deadline_or_cancel(readiness);
+    }
+}
+
+fn standalone_causal_wait_ends_at_its_deadline_or_cancel(
+    readiness: coordinode_core::txn::read_concern::Readiness,
+) {
     use coordinode_core::budget::{BudgetStop, CancelFlag};
     use coordinode_core::txn::read_concern::{ReadConcern, ReadConcernLevel};
 
@@ -148,7 +160,7 @@ fn a_standalone_causal_wait_ends_at_its_deadline_or_cancel() {
                 after_ts: Some(in_flight),
                 after_position: None,
                 at_timestamp: None,
-                wait: Some(Duration::from_secs(60)),
+                readiness,
             }),
             deadline,
             cancel,
@@ -239,7 +251,9 @@ fn a_standalone_start_waiting_for_its_bound_ends_with_its_cancel() {
             id,
             &TransactionOptions {
                 after_ts: Some(in_flight),
-                causal_wait: Some(Duration::from_secs(60)),
+                readiness: coordinode_core::txn::read_concern::Readiness::Probe(
+                    Duration::from_secs(60),
+                ),
                 cancel: Some(cancel),
                 ..TransactionOptions::trusted()
             },
@@ -2718,16 +2732,18 @@ fn an_ordinary_read_does_not_wait_for_a_commit_in_flight() {
         started.elapsed()
     );
 
+    // A probe: refused at once rather than waited for.
     let bounded = ReadConcern {
         level: ReadConcernLevel::Majority,
         after_ts: Some(in_flight),
+        readiness: coordinode_core::txn::read_concern::Readiness::IMMEDIATE,
         ..ReadConcern::default()
     };
     let refused =
         db.execute_cypher_shared("MATCH (n:Seen) RETURN n", None, None, Some(&bounded), None);
     assert!(
         matches!(refused, Err(DatabaseError::ReadNotReady { requested, .. }) if requested == in_flight),
-        "a read bounded at a commit in flight is not ready: {refused:?}"
+        "a probe bounded at a commit in flight is not ready: {refused:?}"
     );
 
     drop(admission);
@@ -2740,9 +2756,21 @@ fn an_ordinary_read_does_not_wait_for_a_commit_in_flight() {
 /// commit is applied through the log, and only its writer has not withdrawn
 /// its registration yet. Refusing at once turned that moment into a
 /// not-ready answer naming the timestamp just below the commit, for a
-/// linearizable read too, whose bound the member chooses itself.
+/// linearizable read too, whose bound the member chooses itself. A probe
+/// with an allowance and an ordinary read both wait.
 #[test]
 fn a_replicated_read_bounded_at_a_commit_in_flight_waits_for_it() {
+    for readiness in [
+        coordinode_core::txn::read_concern::Readiness::Probe(Duration::from_secs(5)),
+        coordinode_core::txn::read_concern::Readiness::Await,
+    ] {
+        replicated_read_bounded_at_a_commit_in_flight_waits_for_it(readiness);
+    }
+}
+
+fn replicated_read_bounded_at_a_commit_in_flight_waits_for_it(
+    readiness: coordinode_core::txn::read_concern::Readiness,
+) {
     use coordinode_core::txn::read_concern::{ReadConcern, ReadConcernLevel};
 
     let dir = tempfile::tempdir().expect("tempdir");
@@ -2757,7 +2785,7 @@ fn a_replicated_read_bounded_at_a_commit_in_flight_waits_for_it() {
     let bounded = ReadConcern {
         level: ReadConcernLevel::Majority,
         after_ts: Some(in_flight),
-        wait: Some(Duration::from_secs(5)),
+        readiness,
         ..ReadConcern::default()
     };
 

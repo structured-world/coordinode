@@ -10,7 +10,7 @@ use std::time::Duration;
 use coordinode_core::graph::types::{Value, VectorConsistencyMode};
 use coordinode_core::txn::command::{ExpectedVersion, TimeoutOutcome, TransactionId};
 use coordinode_core::txn::operation::OperationDescriptor;
-use coordinode_core::txn::read_concern::{CausalReceipt, HistoryPosition};
+use coordinode_core::txn::read_concern::{CausalReceipt, HistoryPosition, Readiness};
 use coordinode_core::txn::transaction::CommitReceipt;
 use coordinode_core::txn::write_concern::WriteConcern;
 
@@ -93,8 +93,9 @@ pub struct ConnectionSettings {
     /// Causal log position applied to reads that carry no concern of their
     /// own.
     pub after_position: Option<HistoryPosition>,
-    /// How long a read may wait for a causal bound not met yet.
-    pub causal_wait: Option<Duration>,
+    /// What a read does while the state it needs is not ready; `None`
+    /// inherits the session's, then the protocol's default.
+    pub readiness: Option<Readiness>,
     /// Snapshot pin applied to reads that carry no concern of their own.
     pub at_timestamp: Option<u64>,
     /// Default write concern for statements that carry none.
@@ -130,8 +131,8 @@ impl ConnectionSettings {
         if change.after_position.is_some() {
             self.after_position = change.after_position;
         }
-        if change.causal_wait.is_some() {
-            self.causal_wait = change.causal_wait;
+        if change.readiness.is_some() {
+            self.readiness = change.readiness;
         }
         if change.at_timestamp.is_some() {
             self.at_timestamp = change.at_timestamp;
@@ -170,7 +171,7 @@ impl ConnectionSettings {
         self.read_concern.is_some()
             || self.after_ts.is_some()
             || self.after_position.is_some()
-            || self.causal_wait.is_some()
+            || self.readiness.is_some()
             || self.at_timestamp.is_some()
             || self.write_concern.is_some()
             || self.read_preference.is_some()

@@ -17,7 +17,11 @@ fn default_is_local() {
     assert!(rc.after_ts.is_none());
     assert!(rc.after_position.is_none());
     assert!(rc.at_timestamp.is_none());
-    assert!(rc.wait.is_none(), "an unnamed wait waits for nothing");
+    assert_eq!(
+        rc.readiness,
+        Readiness::Await,
+        "an ordinary read waits for its state within its lifetime"
+    );
     assert!(!rc.is_causal());
 }
 

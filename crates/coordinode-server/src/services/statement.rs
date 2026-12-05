@@ -155,12 +155,12 @@ impl StatementExecutor {
     pub(crate) async fn await_start_bound(
         &self,
         after_ts: Option<u64>,
-        wait: Option<std::time::Duration>,
+        readiness: coordinode_core::txn::read_concern::Readiness,
         deadline: Option<Instant>,
         cancel: Option<&coordinode_core::budget::CancelFlag>,
     ) -> Result<(), DatabaseError> {
         self.admitter
-            .await_start_bound(after_ts, wait, deadline, cancel)
+            .await_start_bound(after_ts, readiness, deadline, cancel)
             .await
     }
 

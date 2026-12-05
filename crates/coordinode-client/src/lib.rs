@@ -76,7 +76,6 @@
 //! let mut client = CoordinodeClient::builder("http://node1:7080")
 //!     .namespace("default")
 //!     .endpoints(["http://node2:7080", "http://node3:7080"])
-//!     .causal_wait(std::time::Duration::from_millis(500))
 //!     .build()
 //!     .await
 //!     .unwrap();
@@ -127,10 +126,11 @@ pub use value::Value;
 /// the largest token it has received; tokens order by time, so
 /// `a.max(b)` combines two.
 ///
-/// A member that does not meet the bound yet refuses the read with
-/// `UNAVAILABLE`, reason `READ_NOT_READY`, unless the client allows a wait
-/// ([`CoordinodeClientBuilder::causal_wait`]). The same holds standalone,
-/// where the token is the write's commit timestamp, never zero.
+/// A member that does not meet the bound yet waits for it within the call,
+/// or, for a client that probes ([`CoordinodeClientBuilder::readiness_probe`]),
+/// refuses the read with `UNAVAILABLE`, reason `READ_NOT_READY`, once the
+/// probe's allowance runs out. The same holds standalone, where the token is
+/// the write's commit timestamp, never zero.
 ///
 /// [`CoordinodeClientBuilder::causal_wait`]: config::CoordinodeClientBuilder::causal_wait
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
@@ -488,9 +488,10 @@ impl CoordinodeClient {
     /// # Errors
     ///
     /// `ClientError::Grpc` with `UNAVAILABLE`, reason `READ_NOT_READY`, when
-    /// the serving member does not meet `after` (after the wait the client
-    /// allows, see [`CoordinodeClientBuilder::causal_wait`]); any other
-    /// refusal of the server.
+    /// a probing client's allowance runs out before the serving member meets
+    /// `after` (see [`CoordinodeClientBuilder::readiness_probe`]); with
+    /// `DEADLINE_EXCEEDED` when the call's deadline does; any other refusal
+    /// of the server.
     ///
     /// [`execute_causal_write`]: CoordinodeClient::execute_causal_write
     /// [`CoordinodeClientBuilder::causal_wait`]: config::CoordinodeClientBuilder::causal_wait
@@ -616,7 +617,7 @@ impl CoordinodeClient {
             wait_ms: self
                 .config
                 .causal_wait
-                .map_or(0, |w| u32::try_from(w.as_millis()).unwrap_or(u32::MAX)),
+                .map(|w| u32::try_from(w.as_millis()).unwrap_or(u32::MAX)),
             at_timestamp: 0,
         });
         let (rows, operation_time) = self

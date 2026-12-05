@@ -90,9 +90,23 @@ fn a_position_without_a_whole_history_is_refused() {
     assert_eq!(err.code(), tonic::Code::InvalidArgument);
 }
 
-/// Zero milliseconds allow no wait.
+/// An absent wait names no readiness of its own (the session's or the
+/// ordinary wait applies); zero is a probe refusing at once, not an absent
+/// one; a positive value a probe with that allowance. An ordinary wait
+/// travels back as absent.
 #[test]
-fn zero_wait_is_no_wait() {
-    assert_eq!(wait_from_proto(0), None);
-    assert_eq!(wait_from_proto(250), Some(Duration::from_millis(250)));
+fn a_wait_names_a_probe_and_its_absence_none() {
+    use coordinode_core::txn::read_concern::Readiness;
+    assert_eq!(readiness_from_proto(None), None);
+    assert_eq!(readiness_from_proto(Some(0)), Some(Readiness::IMMEDIATE));
+    assert_eq!(
+        readiness_from_proto(Some(250)),
+        Some(Readiness::Probe(Duration::from_millis(250)))
+    );
+    assert_eq!(readiness_to_proto(Readiness::Await), None);
+    assert_eq!(readiness_to_proto(Readiness::IMMEDIATE), Some(0));
+    assert_eq!(
+        readiness_to_proto(Readiness::Probe(Duration::from_millis(250))),
+        Some(250)
+    );
 }

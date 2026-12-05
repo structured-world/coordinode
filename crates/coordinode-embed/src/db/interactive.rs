@@ -22,7 +22,7 @@ use coordinode_core::operations::{TransactionSnapshot, TransactionsView};
 use coordinode_core::txn::command::{
     ActingContext, AdmissionSignal, ExpectedVersion, TimeoutOutcome, TransactionId,
 };
-use coordinode_core::txn::read_concern::ReadConcernLevel;
+use coordinode_core::txn::read_concern::{ReadConcernLevel, Readiness};
 use coordinode_core::txn::write_concern::WriteConcern;
 use coordinode_storage::engine::transaction::TransactionState;
 use parking_lot::{Condvar, Mutex, MutexGuard};
@@ -104,10 +104,14 @@ pub struct TransactionOptions {
     /// timestamp is in what its statements read. Refused as not ready when
     /// the snapshot it would pin is earlier.
     pub after_ts: Option<u64>,
-    /// How long the start may wait, standalone, for commits still in flight
-    /// at or below `after_ts`; a replicated member waits in its read fence
-    /// before the start reaches here.
-    pub causal_wait: Option<Duration>,
+    /// What the start does, standalone, while commits at or below
+    /// `after_ts` are still in flight: wait to its `deadline`, or probe. A
+    /// replicated member waits in its read fence before the start reaches
+    /// here.
+    pub readiness: Readiness,
+    /// When the start must have finished: what is left of its command's
+    /// lifetime. An ordinary wait ends there, as a statement's does.
+    pub deadline: Option<Instant>,
     /// Thrown when the start's caller cancels it or goes away: ends that
     /// wait, and the start is refused as cancelled.
     pub cancel: Option<coordinode_core::budget::CancelFlag>,
@@ -639,20 +643,21 @@ impl Database {
         self.reap_idle_transactions(self.interactive_idle_timeout);
         let tenure = self.interactive.current()?;
         let read_concern = options.read_concern.unwrap_or(self.read_concern);
-        // The start's wait ends with its cancel, as a statement's does; no
-        // query runs on this budget, so its memory limit bounds nothing.
-        let budget = options.cancel.clone().map(|cancel| {
+        // The start's wait ends with its deadline or its cancel, as a
+        // statement's does; no query runs on this budget, so its memory limit
+        // bounds nothing.
+        let budget = (options.deadline.is_some() || options.cancel.is_some()).then(|| {
             super::statement_budget(
                 coordinode_core::budget::DEFAULT_QUERY_MEMORY_LIMIT,
-                None,
-                Some(cancel),
+                options.deadline,
+                options.cancel.clone(),
             )
         });
         let causal_after_ts = self.prepare_causal_read(
             &super::CausalBound {
                 after_ts: options.after_ts,
                 after_position: None,
-                wait: options.causal_wait,
+                readiness: options.readiness,
             },
             budget.as_deref(),
         )?;

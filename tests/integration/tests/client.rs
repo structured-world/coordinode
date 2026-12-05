@@ -134,12 +134,12 @@ async fn named_client(server: &CoordinodeProcess) -> CoordinodeClient {
         .expect("connect coordinode-client")
 }
 
-/// A client that lets causal reads wait for the member to catch up with
-/// their bound.
+/// A client whose causal reads probe, waiting at most five seconds for the
+/// member to catch up with their bound.
 async fn causal_client(server: &CoordinodeProcess) -> CoordinodeClient {
     CoordinodeClient::builder(server.endpoint())
         .namespace(coordinode_integration::harness::NAMESPACE)
-        .causal_wait(std::time::Duration::from_secs(5))
+        .readiness_probe(std::time::Duration::from_secs(5))
         .build()
         .await
         .expect("connect coordinode-client")

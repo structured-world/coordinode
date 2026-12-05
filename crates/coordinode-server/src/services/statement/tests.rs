@@ -54,11 +54,10 @@ pub(crate) async fn raft() -> (StatementExecutor, Arc<RaftNode>, tempfile::TempD
 
 /// A committed entry held before apply must not turn LOCAL routing (or its
 /// response metadata) into a linearizable wait. A LINEARIZABLE read with its
-/// authority proven waits for that entry only as it asks: without a wait it
-/// is refused at once as not ready, with a short one after it, and with a
-/// long one it stays pending until the entry applies and then holds it.
-/// Before, the read waited for the apply whatever it asked, cut only by its
-/// authority timeout.
+/// authority proven waits for that entry as it asks: a probe refusing at
+/// once is refused as not ready, a short probe after its allowance, and a
+/// long probe or an ordinary command stays pending until the entry applies
+/// and then holds it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_linearizable_read_waits_for_apply_only_as_it_asks() {
     let (executor, node, _dir) = raft().await;
@@ -133,12 +132,30 @@ async fn a_linearizable_read_waits_for_apply_only_as_it_asks() {
             &Requested {
                 read_preference: Some(ReadPreference::Nearest),
                 read_concern: Some(ExecutorReadConcernLevel::Linearizable),
+                readiness: coordinode_core::txn::read_concern::Readiness::IMMEDIATE,
                 ..Default::default()
             },
             false,
         ),
     )
     .await;
+    // An ordinary command asks nothing of readiness: it waits for the held
+    // entry within its own lifetime.
+    let ordinary_executor = executor.clone();
+    let ordinary = tokio::spawn(async move {
+        ordinary_executor
+            .admit(
+                "RETURN 1",
+                &Requested {
+                    read_preference: Some(ReadPreference::Nearest),
+                    read_concern: Some(ExecutorReadConcernLevel::Linearizable),
+                    deadline: Some(std::time::Instant::now() + Duration::from_secs(20)),
+                    ..Default::default()
+                },
+                false,
+            )
+            .await
+    });
     // Asked to wait long, it is still pending while the entry is held.
     let mut waiting_fence = node.read_fence();
     let waiting = tokio::spawn(async move {
@@ -153,6 +170,7 @@ async fn a_linearizable_read_waits_for_apply_only_as_it_asks() {
     });
     tokio::time::sleep(Duration::from_millis(300)).await;
     let pending = !waiting.is_finished();
+    let ordinary_pending = !ordinary.is_finished();
     let admitted = tokio::time::timeout(
         Duration::from_secs(1),
         executor.admit(
@@ -177,6 +195,10 @@ async fn a_linearizable_read_waits_for_apply_only_as_it_asks() {
         .await
         .expect("the waiting read ends once the entry applies")
         .expect("waiting task");
+    let ordinary = tokio::time::timeout(Duration::from_secs(10), ordinary)
+        .await
+        .expect("the ordinary command is admitted once the entry applies")
+        .expect("ordinary task");
     assert!(committed.is_ok(), "entry never committed: {committed:?}");
     assert!(matches!(local, Ok(Ok(()))), "LOCAL waited: {local:?}");
     assert!(
@@ -201,9 +223,17 @@ async fn a_linearizable_read_waits_for_apply_only_as_it_asks() {
                 ..
             }))
         ),
-        "admission without a wait refuses as not ready: {admitted_unwaited:?}"
+        "a probe refusing at once refuses as not ready: {admitted_unwaited:?}"
     );
     assert!(pending, "a read asking to wait answered before the apply");
+    assert!(
+        ordinary_pending,
+        "an ordinary command answered before the apply"
+    );
+    assert!(
+        matches!(ordinary, Ok(Admission::Run(_))),
+        "an ordinary command runs once the entry applies: {ordinary:?}"
+    );
     assert!(
         matches!(waited, Ok(())),
         "the waiting read holds the entry once applied: {waited:?}"

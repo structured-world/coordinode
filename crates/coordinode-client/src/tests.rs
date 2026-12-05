@@ -41,7 +41,7 @@ fn builder_custom() {
         .debug_source_tracking(true)
         .app_name("my-svc")
         .app_version("v2.0")
-        .causal_wait(std::time::Duration::from_millis(300));
+        .readiness_probe(std::time::Duration::from_millis(300));
 
     assert_eq!(builder.namespace.as_deref(), Some("tenant"));
     assert_eq!(

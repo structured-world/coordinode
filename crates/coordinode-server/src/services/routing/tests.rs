@@ -180,7 +180,7 @@ async fn transaction_control_fails_the_same_way_on_both_paths() {
         timeout_outcome: None,
         operation: None,
         after_ts: None,
-        causal_wait: None,
+        readiness: coordinode_core::txn::read_concern::Readiness::IMMEDIATE,
     };
     router.begin(begin()).await.expect("begun");
 

@@ -6,7 +6,7 @@ use std::time::Duration;
 use tonic::Status;
 
 use coordinode_core::group::{DeploymentId, GroupId};
-use coordinode_core::txn::read_concern::{CausalReceipt, HistoryId, HistoryPosition};
+use coordinode_core::txn::read_concern::{CausalReceipt, HistoryId, HistoryPosition, Readiness};
 
 use crate::proto::replication;
 
@@ -47,9 +47,22 @@ pub(crate) fn position_to_proto(position: HistoryPosition) -> replication::Histo
     }
 }
 
-/// The wait a request allows for a causal bound; zero allows none.
-pub(crate) fn wait_from_proto(wait_ms: u32) -> Option<Duration> {
-    (wait_ms > 0).then(|| Duration::from_millis(u64::from(wait_ms)))
+/// The readiness a request names with its `wait_ms`: a probe with that
+/// allowance, refusing at once for zero; `None` when it names none, which
+/// leaves it to the session, then to the ordinary wait.
+pub(crate) fn readiness_from_proto(wait_ms: Option<u32>) -> Option<Readiness> {
+    wait_ms.map(|ms| Readiness::Probe(Duration::from_millis(u64::from(ms))))
+}
+
+/// The `wait_ms` a readiness travels as: a probe's allowance, absent for an
+/// ordinary wait.
+pub(crate) fn readiness_to_proto(readiness: Readiness) -> Option<u32> {
+    match readiness {
+        Readiness::Await => None,
+        Readiness::Probe(allowance) => {
+            Some(u32::try_from(allowance.as_millis()).unwrap_or(u32::MAX))
+        }
+    }
 }
 
 /// The receipt of a statement that committed at `commit_ts` with its entry

@@ -24,8 +24,8 @@ pub struct ClientConfig {
     /// How statements reach the server.
     pub(crate) transport: Transport,
 
-    /// How long a causal read may wait on the serving member for its bound;
-    /// `None` refuses a read whose bound is not met yet at once.
+    /// A causal read's probe allowance on the serving member; `None` waits
+    /// for its bound for as long as the call may run.
     pub(crate) causal_wait: Option<std::time::Duration>,
 
     /// The namespace every call and the session work in, as the metadata
@@ -141,14 +141,15 @@ impl CoordinodeClientBuilder {
         self
     }
 
-    /// Let a causal read wait up to `wait` on the serving member for a bound
-    /// it does not meet yet, for example a follower still applying the write
-    /// the read depends on. Without it such a read is refused at once with
-    /// `UNAVAILABLE`, reason `READ_NOT_READY`, and the caller decides whether
-    /// to retry; with it the same refusal comes once the wait runs out. The
-    /// read is never answered from before its bound.
-    pub fn causal_wait(mut self, wait: std::time::Duration) -> Self {
-        self.causal_wait = Some(wait);
+    /// Make causal reads probes: a read whose bound the serving member does
+    /// not meet yet (a follower still applying the write the read depends
+    /// on) waits at most `allowance`, then is refused with `UNAVAILABLE`,
+    /// reason `READ_NOT_READY`, at once for zero, and the caller decides
+    /// whether to retry. Without it such a read waits for its bound for as
+    /// long as its call may run. Either way it is never answered from before
+    /// its bound.
+    pub fn readiness_probe(mut self, allowance: std::time::Duration) -> Self {
+        self.causal_wait = Some(allowance);
         self
     }
 

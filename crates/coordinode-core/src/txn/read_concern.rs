@@ -109,9 +109,31 @@ pub struct ReadConcern {
     /// Mutually exclusive with the causal bounds.
     pub at_timestamp: Option<u64>,
 
-    /// How long the read may wait for a causal bound it cannot meet yet.
-    /// `None` waits for nothing: a bound not met is refused as not ready.
-    pub wait: Option<core::time::Duration>,
+    /// What the command does while the state its read needs is not ready
+    /// here yet: an applied prefix, a closed causal bound, proved authority.
+    pub readiness: Readiness,
+}
+
+/// What a command does while the state its read needs is not ready yet.
+///
+/// An ordinary command waits for it within its own lifetime, so a leader one
+/// applied entry behind its proved read point answers once the entry lands
+/// instead of refusing a command that would succeed a moment later. A
+/// caller that would rather decide itself asks for a probe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Readiness {
+    /// Wait until the state is ready, the command's lifetime ends or it is
+    /// cancelled: the ordinary command.
+    #[default]
+    Await,
+    /// Refuse as not ready once this allowance passes, at once for zero. The
+    /// command's lifetime still ends the wait earlier, with its own outcome.
+    Probe(core::time::Duration),
+}
+
+impl Readiness {
+    /// A probe that refuses at once a read whose state is not ready.
+    pub const IMMEDIATE: Self = Self::Probe(core::time::Duration::ZERO);
 }
 
 impl ReadConcern {

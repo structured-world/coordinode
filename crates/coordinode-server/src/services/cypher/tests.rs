@@ -1677,7 +1677,8 @@ fn timestamp_roundtrip_keeps_type_and_sign() {
 
 // --- Causal consistency tests ---
 
-/// A request bounded below by `after_ts` / `after_position` at `level`.
+/// A probe bounded below by `after_ts` / `after_position` at `level`, with
+/// an allowance of `wait_ms` (zero refuses at once).
 fn causal_request(
     query: &str,
     level: i32,
@@ -1691,7 +1692,7 @@ fn causal_request(
             level,
             after_ts,
             after_position,
-            wait_ms,
+            wait_ms: Some(wait_ms),
             ..Default::default()
         }),
         ..Default::default()
@@ -2100,14 +2101,14 @@ async fn no_read_is_answered_from_a_hole_below_an_applied_commit() {
         tonic::Code::Unavailable,
         "{by_position:?}"
     );
-    // Selecting linearizable alone allows no wait: a read whose read point
-    // the log has not applied yet is refused as not ready unless it allows
-    // a bounded wait.
+    // A linearizable probe: a read whose read point the log has not applied
+    // yet is refused as not ready once its allowance passes, at once for
+    // zero.
     let linearizable = |wait_ms: u32| {
         let mut request = cypher_request(aligned);
         request.get_mut().read_concern = Some(crate::proto::replication::ReadConcern {
             level: 3, // LINEARIZABLE
-            wait_ms,
+            wait_ms: Some(wait_ms),
             ..Default::default()
         });
         request
@@ -3794,7 +3795,9 @@ fn a_waiting_causal_read_holds_no_thread() {
         let waiting = ConnectionSettings {
             read_concern: Some(2), // MAJORITY
             after_ts: Some(u64::MAX / 2),
-            causal_wait: Some(std::time::Duration::from_secs(60)),
+            readiness: Some(coordinode_core::txn::read_concern::Readiness::Probe(
+                std::time::Duration::from_secs(60),
+            )),
             ..ConnectionSettings::default()
         };
         op_tx
@@ -3905,7 +3908,9 @@ fn a_standalone_read_waiting_for_its_bound_holds_no_thread() {
         let waiting = ConnectionSettings {
             read_concern: Some(2), // MAJORITY
             after_ts: Some(in_flight),
-            causal_wait: Some(std::time::Duration::from_secs(60)),
+            readiness: Some(coordinode_core::txn::read_concern::Readiness::Probe(
+                std::time::Duration::from_secs(60),
+            )),
             ..ConnectionSettings::default()
         };
         op_tx
@@ -3990,7 +3995,9 @@ async fn a_waiting_read_whose_stream_closes_gives_its_slot_back() {
     let waiting = ConnectionSettings {
         read_concern: Some(2), // MAJORITY
         after_ts: Some(u64::MAX / 2),
-        causal_wait: Some(std::time::Duration::from_secs(60)),
+        readiness: Some(coordinode_core::txn::read_concern::Readiness::Probe(
+            std::time::Duration::from_secs(60),
+        )),
         ..ConnectionSettings::default()
     };
     op_tx
@@ -4030,6 +4037,284 @@ async fn a_waiting_read_whose_stream_closes_gives_its_slot_back() {
 
     drop(op_tx);
     session.await.expect("session task");
+    node.shutdown().await.expect("shutdown");
+}
+
+/// The read concern a heartbeat's guarded update runs under: LINEARIZABLE,
+/// as an ordinary command (`None`) or a probe of `wait_ms`.
+fn heartbeat(wait_ms: Option<u32>) -> crate::proto::replication::ReadConcern {
+    crate::proto::replication::ReadConcern {
+        level: 3, // LINEARIZABLE
+        wait_ms,
+        ..Default::default()
+    }
+}
+
+/// The text of [`heartbeat`]'s guarded update on `label`.
+fn heartbeat_query(label: &str) -> String {
+    format!("MATCH (b:{label} {{fp: $seen}}) SET b.fp = $next RETURN b.fp AS fp")
+}
+
+fn heartbeat_params(
+    seen: i64,
+    next: i64,
+) -> std::collections::HashMap<String, crate::proto::common::PropertyValue> {
+    let int = |v: i64| crate::proto::common::PropertyValue {
+        value: Some(crate::proto::common::property_value::Value::IntValue(v)),
+    };
+    std::collections::HashMap::from([
+        ("seen".to_owned(), int(seen)),
+        ("next".to_owned(), int(next)),
+    ])
+}
+
+/// A leader one applied entry behind the read point a linearizable command
+/// proved: the entry is committed and its apply held. Over a real gRPC
+/// connection, the unary ExecuteCypher and a Session statement send the same
+/// guarded update with no readiness option and with `wait_ms = 0`.
+///
+/// The ordinary command waits while the apply is held (no answer arrives),
+/// then runs once it is released and changes exactly its beat; nothing
+/// retries it. The probe of zero is refused as not ready while the apply is
+/// still held, the unary call with UNAVAILABLE / READ_NOT_READY and the
+/// Session statement with that error addressed to its own request. Before,
+/// the ordinary command was refused the same way as the probe.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_ordinary_command_waits_for_apply_and_a_probe_refuses_on_both_rpcs() {
+    use crate::proto::query::cypher_service_client::CypherServiceClient;
+    use crate::proto::session::session_service_client::SessionServiceClient;
+    use crate::proto::session::{ClientFrame, Execute, client_frame, server_frame};
+    use tokio::net::TcpListener;
+    use tokio_stream::wrappers::TcpListenerStream;
+    use tonic_types::StatusExt;
+
+    let (svc, node, _dir) = test_service_raft().await;
+    for label in ["UnaryBeat", "SessionBeat"] {
+        svc.execute_cypher(cypher_request(&format!("CREATE (:{label} {{fp: 1}})")))
+            .await
+            .expect("seed the beat");
+    }
+    let sessions = crate::services::session::SessionSvc::new(
+        svc.executor.clone(),
+        Arc::new(coordinode_session::SessionRegistry::new()),
+    );
+    let engine = svc.executor.database().read().engine_shared();
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("local_addr");
+    let server = tokio::spawn(
+        tonic::transport::Server::builder()
+            .add_service(crate::proto::query::cypher_service_server::CypherServiceServer::new(svc))
+            .add_service(
+                crate::proto::session::session_service_server::SessionServiceServer::new(sessions),
+            )
+            .serve_with_incoming(TcpListenerStream::new(listener)),
+    );
+    let channel = tonic::transport::Endpoint::from_shared(format!("http://{addr}"))
+        .expect("endpoint")
+        .connect()
+        .await
+        .expect("connect");
+    fn namespace<T>(message: T) -> tonic::Request<T> {
+        let mut request = tonic::Request::new(message);
+        request.metadata_mut().insert(
+            crate::services::namespace::NAMESPACE_HEADER,
+            coordinode_core::namespace::DEFAULT_NAMESPACE
+                .parse()
+                .expect("namespace header"),
+        );
+        request
+    }
+    let unary = |wait_ms| query::ExecuteCypherRequest {
+        query: heartbeat_query("UnaryBeat"),
+        parameters: heartbeat_params(1, 2),
+        read_preference: 1, // PRIMARY
+        read_concern: Some(heartbeat(wait_ms)),
+        ..Default::default()
+    };
+    let statement = |request_id, wait_ms| ClientFrame {
+        request_id,
+        op: Some(client_frame::Op::Execute(Execute {
+            query: heartbeat_query("SessionBeat"),
+            parameters: heartbeat_params(1, 2),
+            read_concern: Some(heartbeat(wait_ms)),
+            read_preference: Some(1), // PRIMARY
+            ..Default::default()
+        })),
+    };
+
+    // The session's stream, opened before the apply is held.
+    let (frames, outbound) = tokio::sync::mpsc::channel(8);
+    let mut replies = SessionServiceClient::new(channel.clone())
+        .session(namespace(tokio_stream::wrappers::ReceiverStream::new(
+            outbound,
+        )))
+        .await
+        .expect("open the session")
+        .into_inner();
+
+    // Hold apply, then commit one entry past it.
+    let gate = engine.raft_fence().expect("Raft apply gate");
+    let (held_tx, held_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let holder = tokio::task::spawn_blocking(move || {
+        let mut held_tx = Some(held_tx);
+        gate.with_applies_paused(&mut |_, _| {
+            held_tx
+                .take()
+                .expect("one callback")
+                .send(())
+                .expect("held");
+            release_rx.recv().expect("release apply");
+            Ok(())
+        })
+        .expect("hold apply");
+    });
+    held_rx.await.expect("apply is held");
+    let before = node.applied_index();
+    let raft = Arc::clone(node.raft());
+    let proposal = tokio::spawn(async move {
+        raft.client_write(coordinode_raft::storage::Request::closing(0))
+            .await
+    });
+    node.raft()
+        .wait(Some(Duration::from_secs(10)))
+        .metrics(
+            |m| {
+                m.local_committed
+                    .as_ref()
+                    .is_some_and(|id| id.index > before)
+            },
+            "the held entry committed",
+        )
+        .await
+        .expect("the entry past the held apply commits");
+
+    // The probes, while the apply is held.
+    let unary_probe = CypherServiceClient::new(channel.clone())
+        .execute_cypher(namespace(unary(Some(0))))
+        .await;
+    frames
+        .send(statement(1, Some(0)))
+        .await
+        .expect("send the probe");
+    let session_probe = loop {
+        let frame = tokio::time::timeout(Duration::from_secs(10), replies.message())
+            .await
+            .expect("an answer to the probe")
+            .expect("the stream")
+            .expect("a frame");
+        if frame.request_id == 1 {
+            break frame;
+        }
+    };
+
+    // The ordinary commands, sent while the apply is held: no answer comes.
+    let ordinary_unary = tokio::spawn({
+        let channel = channel.clone();
+        let request = namespace(unary(None));
+        async move {
+            CypherServiceClient::new(channel)
+                .execute_cypher(request)
+                .await
+        }
+    });
+    frames
+        .send(statement(2, None))
+        .await
+        .expect("send the ordinary statement");
+    let held_back = tokio::time::timeout(Duration::from_millis(500), async {
+        loop {
+            match replies.message().await {
+                Ok(Some(frame)) if frame.request_id == 2 => return frame,
+                Ok(Some(_)) => continue,
+                other => panic!("the stream ended: {other:?}"),
+            }
+        }
+    })
+    .await;
+    let unary_waiting = !ordinary_unary.is_finished();
+
+    // Release: the entry applies, and the waiting commands run.
+    release_tx.send(()).expect("release");
+    holder.await.expect("holder");
+    proposal
+        .await
+        .expect("proposal task")
+        .expect("the held entry");
+    let ordinary_unary = tokio::time::timeout(Duration::from_secs(20), ordinary_unary)
+        .await
+        .expect("the ordinary call ends once the entry applies")
+        .expect("ordinary task");
+    // An ordinary command must neither answer while the apply is held nor
+    // be refused: either names the command that did.
+    let mut not_waited = Vec::new();
+    if !unary_waiting {
+        not_waited.push(format!(
+            "unary answered while held: {:?}",
+            ordinary_unary.as_ref().map(|_| "rows")
+        ));
+    }
+    if let Err(refused) = &ordinary_unary {
+        not_waited.push(format!("unary refused: {refused:?}"));
+    }
+    if let Ok(frame) = &held_back {
+        not_waited.push(format!("session answered while held: {frame:?}"));
+    }
+    assert!(
+        not_waited.is_empty(),
+        "ordinary commands did not wait for the held apply: {not_waited:#?}"
+    );
+    let mut session_rows = Vec::new();
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let frame = replies.message().await.expect("stream").expect("a frame");
+            if frame.request_id != 2 {
+                continue;
+            }
+            match frame.event.expect("an event") {
+                server_frame::Event::Rows(batch) => session_rows.extend(batch.rows),
+                server_frame::Event::CursorEnd(_) => break,
+                server_frame::Event::CursorOpen(_) => {}
+                other => panic!("the ordinary statement failed: {other:?}"),
+            }
+        }
+    })
+    .await
+    .expect("the ordinary statement ends once the entry applies");
+
+    // The unary probe: refused as not ready, nothing of it ran.
+    let refused = unary_probe.expect_err("the probe is refused while the apply is held");
+    assert_eq!(refused.code(), tonic::Code::Unavailable, "{refused:?}");
+    assert_eq!(
+        refused.get_details_error_info().map(|info| info.reason),
+        Some("READ_NOT_READY".to_owned()),
+        "{refused:?}"
+    );
+    // The session probe: the error is its own request's.
+    let Some(server_frame::Event::Error(error)) = session_probe.event else {
+        panic!("the probe was not refused: {session_probe:?}");
+    };
+    assert_eq!(error.code, tonic::Code::Unavailable as u32, "{error:?}");
+    assert!(
+        error.status.as_ref().is_some_and(|status| status
+            .details
+            .iter()
+            .any(|detail| detail.value.windows(14).any(|w| w == b"READ_NOT_READY"))),
+        "{error:?}"
+    );
+    // The ordinary commands: held back while the apply was, then each
+    // changed its beat exactly once.
+    assert!(
+        held_back.is_err(),
+        "the session statement answered while held"
+    );
+    assert!(unary_waiting, "the unary call answered while held");
+    let answered = ordinary_unary.expect("the ordinary call runs").into_inner();
+    assert_eq!(answered.rows.len(), 1, "exactly one beat changed");
+    assert_eq!(session_rows.len(), 1, "exactly one beat changed");
+
+    drop(frames);
+    server.abort();
     node.shutdown().await.expect("shutdown");
 }
 

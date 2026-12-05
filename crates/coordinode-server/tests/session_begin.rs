@@ -76,7 +76,7 @@ fn unreachable_bound() -> client_frame::Op {
         read_concern: Some(ReadConcern {
             level: ReadConcernLevel::Majority as i32,
             after_ts: u64::MAX / 2,
-            wait_ms: 60_000,
+            wait_ms: Some(60_000),
             ..ReadConcern::default()
         }),
         ..Configure::default()

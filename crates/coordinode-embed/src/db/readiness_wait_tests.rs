@@ -5,7 +5,7 @@
 
 use std::time::{Duration, Instant};
 
-use coordinode_core::txn::read_concern::ReadConcern;
+use coordinode_core::txn::read_concern::{ReadConcern, Readiness};
 
 use super::{Database, DatabaseError, StatementOptions};
 
@@ -26,7 +26,7 @@ fn write(db: &Database) -> u64 {
 fn read_after(
     db: &Database,
     after_ts: u64,
-    wait: Duration,
+    readiness: Readiness,
     deadline: Option<Instant>,
 ) -> Result<usize, DatabaseError> {
     db.execute_cypher_shared_with(
@@ -36,7 +36,7 @@ fn read_after(
         &StatementOptions {
             read_concern: Some(ReadConcern {
                 after_ts: Some(after_ts),
-                wait: Some(wait),
+                readiness,
                 ..ReadConcern::majority()
             }),
             deadline,
@@ -46,25 +46,31 @@ fn read_after(
     .map(|result| result.rows.len())
 }
 
-/// A causal read whose wait no clock can end is refused as a setting, even
-/// with its bound already met; under a statement deadline the same wait is
-/// a finite one and the read runs. Zero reads at once.
+/// A causal probe whose allowance no clock can end is refused as a setting,
+/// even with its bound already met; under a statement deadline the same
+/// allowance is a finite one and the read runs. A probe of zero reads at
+/// once, and so does an ordinary read whose bound is met.
 #[test]
-fn a_causal_read_refuses_a_wait_the_clock_cannot_end() {
+fn a_causal_probe_refuses_an_allowance_the_clock_cannot_end() {
     let (db, _dir) = open();
     let ts = write(&db);
-    let refused = read_after(&db, ts, Duration::MAX, None);
+    let refused = read_after(&db, ts, Readiness::Probe(Duration::MAX), None);
     assert!(
         matches!(refused, Err(DatabaseError::SettingsRefused(_))),
         "{refused:?}"
     );
     let deadline = Instant::now() + Duration::from_secs(30);
     assert_eq!(
-        read_after(&db, ts, Duration::MAX, Some(deadline)).expect("bounded by the deadline"),
+        read_after(&db, ts, Readiness::Probe(Duration::MAX), Some(deadline))
+            .expect("bounded by the deadline"),
         1
     );
     assert_eq!(
-        read_after(&db, ts, Duration::ZERO, None).expect("met at once"),
+        read_after(&db, ts, Readiness::IMMEDIATE, None).expect("met at once"),
+        1
+    );
+    assert_eq!(
+        read_after(&db, ts, Readiness::Await, None).expect("an ordinary read, met"),
         1
     );
 }

@@ -21,6 +21,7 @@ use std::time::Instant;
 use coordinode_core::graph::types::Value;
 use coordinode_core::txn::command::{AdmissionSignal, ExpectedVersion, TransactionId};
 use coordinode_core::txn::operation::OperationDescriptor;
+use coordinode_core::txn::read_concern::Readiness;
 use coordinode_core::txn::transaction::CommitReceipt;
 use coordinode_embed::db::{
     CommitOptions, RollbackOptions, SessionSetting, StatementOptions, TransactionEnd,
@@ -268,8 +269,14 @@ fn transaction_start(
         timeout_outcome: settings.timeout_outcome,
         operation: operation.copied(),
         after_ts: settings.after_ts,
-        causal_wait: settings.causal_wait,
+        readiness: readiness_of(settings),
     }
+}
+
+/// The readiness `settings` resolve to: what the statement or its session
+/// named, else the ordinary wait.
+fn readiness_of(settings: &ConnectionSettings) -> Readiness {
+    settings.readiness.unwrap_or_default()
 }
 
 impl CursorEngine for DatabaseCursorEngine {
@@ -360,14 +367,15 @@ impl CursorEngine for DatabaseCursorEngine {
 
     fn prepare(&self, slot: &mut Option<StatementCall>) -> Option<Preparing> {
         // Standalone only a causal bound the statement, or the start it
-        // carries, allows a wait for waits on others; any other runs as one.
+        // carries, waits for waits on others; a probe refusing at once and
+        // any other statement run as one.
         if !self.executor.needs_fence() {
             let call = slot.as_ref()?;
             let settings = match call.transaction.as_ref() {
                 Some(transaction) => &transaction.start.as_ref()?.settings,
                 None => &call.settings,
             };
-            if settings.after_ts.is_none() || settings.causal_wait.is_none() {
+            if settings.after_ts.is_none() || readiness_of(settings) == Readiness::IMMEDIATE {
                 return None;
             }
         }
@@ -457,7 +465,7 @@ impl CursorEngine for DatabaseCursorEngine {
                                 .admit_unsent(&call.query, &requested, &forward)
                                 .await
                                 .map_err(engine_error)?;
-                            requested.causal_wait = forward.wait;
+                            requested.readiness = forward.readiness;
                             admission = Admission::Run(admitted);
                         }
                         Err(e) => return Err(engine_error(e)),
@@ -504,7 +512,7 @@ impl CursorEngine for DatabaseCursorEngine {
         Some(Box::pin(async move {
             engine
                 .executor
-                .await_start_bound(start.after_ts, start.causal_wait, None, Some(&call.cancel))
+                .await_start_bound(start.after_ts, start.readiness, None, Some(&call.cancel))
                 .await
                 .map_err(engine_error)?;
             Ok(Box::new(Waited { engine, call }) as Box<dyn PreparedStatement>)
@@ -540,14 +548,14 @@ impl CursorEngine for DatabaseCursorEngine {
             })),
             // This member leads, or stands alone: the start's causal bound is
             // waited for here, and the start then meets it at once. Standalone
-            // there is nothing to establish unless the start allows a wait.
+            // there is nothing to establish for a probe refusing at once.
             Ok(None)
                 if start.after_ts.is_some()
-                    && (self.executor.needs_fence() || start.causal_wait.is_some()) =>
+                    && (self.executor.needs_fence() || start.readiness != Readiness::IMMEDIATE) =>
             {
                 Some(Box::pin(async move {
                     executor
-                        .await_start_bound(start.after_ts, start.causal_wait, None, Some(&cancel))
+                        .await_start_bound(start.after_ts, start.readiness, None, Some(&cancel))
                         .await
                         .map_err(engine_error)?;
                     Ok(BeginStep::Ready)
@@ -790,7 +798,7 @@ impl DatabaseCursorEngine {
             runtime
                 .block_on(self.executor.await_start_bound(
                     start.after_ts,
-                    start.causal_wait,
+                    start.readiness,
                     None,
                     cancel,
                 ))
@@ -806,7 +814,7 @@ impl DatabaseCursorEngine {
                     timeout_outcome: start.timeout_outcome,
                     operation: start.operation,
                     after_ts: start.after_ts,
-                    causal_wait: start.causal_wait,
+                    readiness: start.readiness,
                     cancel: cancel.cloned(),
                     ..TransactionOptions::trusted()
                 },
@@ -960,7 +968,7 @@ fn requested(
             .and_then(|level| read_concern_level("", i32::from(level)).ok().flatten()),
         after_ts: settings.after_ts.unwrap_or(0),
         after_position: settings.after_position,
-        causal_wait: settings.causal_wait,
+        readiness: readiness_of(settings),
         at_timestamp: settings.at_timestamp.unwrap_or(0),
         read_preference: settings
             .read_preference

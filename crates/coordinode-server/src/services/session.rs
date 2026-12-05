@@ -548,10 +548,10 @@ fn settings_from_proto(c: &Configure) -> Result<ConnectionSettings, Status> {
                 .as_ref()
                 .and_then(|rc| rc.after_position.as_ref()),
         )?,
-        causal_wait: c
-            .read_concern
-            .as_ref()
-            .and_then(|rc| super::causal::wait_from_proto(rc.wait_ms)),
+        // An absent wait leaves the session's as it is.
+        readiness: super::causal::readiness_from_proto(
+            c.read_concern.as_ref().and_then(|rc| rc.wait_ms),
+        ),
         at_timestamp: c
             .read_concern
             .as_ref()
@@ -595,7 +595,8 @@ fn statement_settings(e: &Execute) -> Result<ConnectionSettings, Status> {
             "read_concern.after_position",
             rc.and_then(|rc| rc.after_position.as_ref()),
         )?,
-        causal_wait: rc.and_then(|rc| super::causal::wait_from_proto(rc.wait_ms)),
+        // An absent wait inherits the session's.
+        readiness: super::causal::readiness_from_proto(rc.and_then(|rc| rc.wait_ms)),
         at_timestamp: rc.and_then(|rc| (rc.at_timestamp != 0).then_some(rc.at_timestamp)),
         write_concern: e
             .write_concern
@@ -676,16 +677,14 @@ fn settings_to_proto(s: &ConnectionSettings) -> Configure {
     let read_concern_set = s.read_concern.is_some()
         || s.after_ts.is_some()
         || s.after_position.is_some()
-        || s.causal_wait.is_some()
+        || s.readiness.is_some()
         || s.at_timestamp.is_some();
     Configure {
         read_concern: read_concern_set.then(|| replication::ReadConcern {
             level: s.read_concern.map_or(0, i32::from),
             after_ts: s.after_ts.unwrap_or(0),
             after_position: s.after_position.map(super::causal::position_to_proto),
-            wait_ms: s
-                .causal_wait
-                .map_or(0, |d| u32::try_from(d.as_millis()).unwrap_or(u32::MAX)),
+            wait_ms: s.readiness.and_then(super::causal::readiness_to_proto),
             at_timestamp: s.at_timestamp.unwrap_or(0),
         }),
         write_concern: s.write_concern.as_ref().map(write_concern_to_proto),

@@ -1242,7 +1242,7 @@ fn a_causal_start_pins_no_earlier_than_its_bound() {
     let refused = db.begin_transaction_with(&TransactionOptions {
         read_concern: Some(ReadConcernLevel::Majority),
         after_ts: Some(u64::MAX - 1),
-        causal_wait: Some(Duration::from_millis(20)),
+        readiness: coordinode_core::txn::read_concern::Readiness::Probe(Duration::from_millis(20)),
         ..TransactionOptions::trusted()
     });
     assert!(

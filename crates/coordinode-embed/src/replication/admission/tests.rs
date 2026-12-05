@@ -10,31 +10,85 @@ fn standalone(defaults: AdmissionDefaults) -> (Admitter, tempfile::TempDir) {
     )
 }
 
-/// A read's wait ends once for all its stages: cut first at an earlier
-/// deadline, so even a wait no clock can end is a finite one under it;
-/// without a deadline such a wait is refused as a setting. Zero ends now
-/// and asks no wait; no wait asked stays none.
+/// A probe's wait ends once for all its stages: cut first at an earlier
+/// deadline, so even an allowance no clock can end is a finite one under
+/// it; without a deadline such an allowance is refused as a setting. Zero
+/// ends now. A probe's own end refuses as not ready; a deadline that cut it
+/// ends it as the deadline does.
 #[test]
-fn a_reads_wait_ends_once_within_its_deadline() {
-    let refused = WaitEnd::of(Some(Duration::MAX), None);
+fn a_probes_wait_ends_once_within_its_deadline() {
+    let refused = WaitEnd::of(Readiness::Probe(Duration::MAX), None);
     assert!(
         matches!(refused, Err(DatabaseError::SettingsRefused(_))),
         "{refused:?}"
     );
     let deadline = Instant::now() + Duration::from_secs(5);
-    let cut = WaitEnd::of(Some(Duration::MAX), Some(deadline))
+    let cut = WaitEnd::of(Readiness::Probe(Duration::MAX), Some(deadline))
         .expect("finite under the deadline")
         .expect("a wait");
     assert!(cut.cut && cut.at <= deadline, "{cut:?}");
-    let own = WaitEnd::of(Some(Duration::from_millis(10)), Some(deadline))
+    let own = WaitEnd::of(Readiness::Probe(Duration::from_millis(10)), Some(deadline))
         .expect("finite")
         .expect("a wait");
     assert!(!own.cut && own.at < deadline, "{own:?}");
-    let zero = WaitEnd::of(Some(Duration::ZERO), None)
+    let zero = WaitEnd::of(Readiness::IMMEDIATE, None)
         .expect("zero")
         .expect("a wait");
     assert_eq!(zero.left(), Duration::ZERO);
-    assert!(WaitEnd::of(None, None).expect("none").is_none());
+    assert!(!zero.cut, "a probe at once refuses as not ready");
+}
+
+/// An ordinary read waits to the end of its statement, never to an
+/// allowance of its own, and that end is the deadline's outcome, not not
+/// ready. Without a time limit it waits on for as long as the clock can
+/// count, which only the state arriving or a cancellation cuts short.
+#[test]
+fn an_ordinary_reads_wait_ends_at_its_statements_deadline() {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let bounded = WaitEnd::of(Readiness::Await, Some(deadline))
+        .expect("finite")
+        .expect("a wait");
+    assert_eq!(bounded.at, deadline);
+    assert!(bounded.cut, "the deadline ends an ordinary wait");
+
+    let unlimited = WaitEnd::of(Readiness::Await, None)
+        .expect("representable")
+        .expect("a wait");
+    assert!(unlimited.cut);
+    assert!(
+        unlimited.left() > Duration::from_secs(24 * 60 * 60),
+        "no time limit waits on: {unlimited:?}"
+    );
+
+    // A past deadline leaves nothing to wait: the read ends at once, as the
+    // deadline.
+    let passed = Instant::now();
+    let ended = WaitEnd::of(Readiness::Await, Some(passed))
+        .expect("finite")
+        .expect("a wait");
+    assert_eq!(ended.left(), Duration::ZERO);
+    assert!(ended.cut);
+}
+
+/// A read handed to another member keeps what it was: an ordinary read stays
+/// ordinary, its deadline travelling with it; a probe carries what is left
+/// of its allowance, never a fresh one.
+#[test]
+fn a_forwarded_read_keeps_its_readiness_and_whats_left_of_a_probe() {
+    assert_eq!(remaining(Readiness::Await, None), Readiness::Await);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let ordinary = WaitEnd::of(Readiness::Await, Some(deadline)).expect("finite");
+    assert_eq!(remaining(Readiness::Await, ordinary), Readiness::Await);
+
+    let probe = Readiness::Probe(Duration::from_secs(60));
+    let waited = WaitEnd::of(probe, Some(deadline)).expect("finite");
+    let Readiness::Probe(left) = remaining(probe, waited) else {
+        panic!("a probe stays a probe");
+    };
+    assert!(
+        left <= Duration::from_secs(5),
+        "cut at the deadline: {left:?}"
+    );
 }
 
 /// A causal read on a standalone store refuses a wait the clock cannot
@@ -43,7 +97,7 @@ fn a_reads_wait_ends_once_within_its_deadline() {
 async fn a_standalone_causal_wait_the_clock_cannot_end_is_refused() {
     let (admitter, _dir) = standalone(AdmissionDefaults::default());
     let refused = admitter
-        .await_start_bound(Some(1), Some(Duration::MAX), None, None)
+        .await_start_bound(Some(1), Readiness::Probe(Duration::MAX), None, None)
         .await;
     assert!(
         matches!(refused, Err(DatabaseError::SettingsRefused(_))),

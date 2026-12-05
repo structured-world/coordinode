@@ -28,7 +28,7 @@ use coordinode_core::txn::command::{
     ActingContext, AdmissionSignal, ExpectedVersion, Principal, TimeoutOutcome, TransactionId,
 };
 use coordinode_core::txn::operation::OperationDescriptor;
-use coordinode_core::txn::read_concern::{HistoryId, HistoryPosition, ReadConcernLevel};
+use coordinode_core::txn::read_concern::{HistoryId, HistoryPosition, ReadConcernLevel, Readiness};
 use coordinode_core::txn::timestamp::Timestamp;
 use coordinode_core::txn::transaction::CommitReceipt;
 use coordinode_core::txn::write_concern::{Journal, WriteAck, WriteConcern};
@@ -218,8 +218,9 @@ pub struct RoutedSettings {
     pub after_ts: Option<u64>,
     /// Causal position in one history's log.
     pub after_position: Option<HistoryPosition>,
-    /// How long the read may wait for a causal bound not met yet.
-    pub causal_wait: Option<Duration>,
+    /// What the read does while the state it needs is not ready: wait within
+    /// the statement's deadline, or probe with what is left of an allowance.
+    pub readiness: Readiness,
     /// Timestamp a snapshot read is pinned to.
     pub at_timestamp: Option<u64>,
     /// When a write is acknowledged.
@@ -275,8 +276,8 @@ pub struct TransactionStart {
     pub operation: Option<OperationDescriptor>,
     /// Causal lower bound of its snapshot; none when `None`.
     pub after_ts: Option<u64>,
-    /// How long its start may wait for that bound.
-    pub causal_wait: Option<Duration>,
+    /// What its start does while that bound is not met yet.
+    pub readiness: Readiness,
 }
 
 impl RoutedBegin {
@@ -296,7 +297,7 @@ impl RoutedBegin {
             timeout_outcome: start.timeout_outcome,
             operation: start.operation,
             after_ts: start.after_ts,
-            causal_wait: start.causal_wait,
+            readiness: start.readiness,
         }
     }
 
@@ -308,7 +309,7 @@ impl RoutedBegin {
             timeout_outcome: self.timeout_outcome,
             operation: self.operation,
             after_ts: self.after_ts,
-            causal_wait: self.causal_wait,
+            readiness: self.readiness,
         }
     }
 }
@@ -372,8 +373,8 @@ pub struct RoutedBegin {
     pub operation: Option<OperationDescriptor>,
     /// Causal lower bound of its snapshot; none when `None`.
     pub after_ts: Option<u64>,
-    /// How long its start may wait for that bound.
-    pub causal_wait: Option<Duration>,
+    /// What its start does while that bound is not met yet.
+    pub readiness: Readiness,
 }
 
 /// Commit an interactive transaction at the leader.
@@ -2354,6 +2355,24 @@ fn vector_consistency_from_wire(mode: u32) -> Result<Option<VectorConsistencyMod
     })
 }
 
+/// A read's readiness on the wire: a probe's allowance in milliseconds;
+/// absent for an ordinary wait, which the statement's deadline ends.
+fn readiness_to_wire(readiness: Readiness) -> Option<u32> {
+    match readiness {
+        Readiness::Await => None,
+        Readiness::Probe(allowance) => {
+            Some(u32::try_from(allowance.as_millis()).unwrap_or(u32::MAX))
+        }
+    }
+}
+
+/// A read's readiness from the wire, the inverse of [`readiness_to_wire`].
+fn readiness_from_wire(ms: Option<u32>) -> Readiness {
+    ms.map_or(Readiness::Await, |ms| {
+        Readiness::Probe(Duration::from_millis(u64::from(ms)))
+    })
+}
+
 fn settings_to_wire(settings: RoutedSettings) -> wire::RoutedSettings {
     wire::RoutedSettings {
         read_concern_level: read_level_to_wire(settings.read_concern),
@@ -2363,9 +2382,7 @@ fn settings_to_wire(settings: RoutedSettings) -> wire::RoutedSettings {
             group: p.history.group.raw(),
             index: p.index,
         }),
-        causal_wait_ms: settings
-            .causal_wait
-            .map_or(0, |d| u32::try_from(d.as_millis()).unwrap_or(u32::MAX)),
+        causal_wait_ms: readiness_to_wire(settings.readiness),
         at_timestamp: settings.at_timestamp.unwrap_or(0),
         write_concern: settings.write_concern.map(write_concern_to_wire),
         vector_consistency: vector_consistency_to_wire(settings.vector_consistency),
@@ -2405,8 +2422,7 @@ fn settings_from_wire(settings: Option<wire::RoutedSettings>) -> Result<RoutedSe
                 })
             })
             .transpose()?,
-        causal_wait: (settings.causal_wait_ms > 0)
-            .then(|| Duration::from_millis(u64::from(settings.causal_wait_ms))),
+        readiness: readiness_from_wire(settings.causal_wait_ms),
         at_timestamp: (settings.at_timestamp > 0).then_some(settings.at_timestamp),
         write_concern: settings
             .write_concern
@@ -2469,7 +2485,7 @@ fn start_to_wire(start: TransactionStart) -> wire::RoutedStart {
             read_concern: start.read_concern,
             write_concern: start.write_concern,
             after_ts: start.after_ts,
-            causal_wait: start.causal_wait,
+            readiness: start.readiness,
             ..RoutedSettings::default()
         })),
         timeout_outcome: timeout_outcome_to_wire(start.timeout_outcome),
@@ -2485,7 +2501,7 @@ fn start_from_wire(start: wire::RoutedStart) -> Result<TransactionStart, Status>
         timeout_outcome: timeout_outcome_from_wire(start.timeout_outcome)?,
         operation: operation_from_wire(&start.operation)?,
         after_ts: settings.after_ts,
-        causal_wait: settings.causal_wait,
+        readiness: settings.readiness,
     })
 }
 
@@ -2592,7 +2608,7 @@ fn begin_to_wire(begin: RoutedBegin) -> wire::RoutedBegin {
             read_concern: begin.read_concern,
             write_concern: begin.write_concern,
             after_ts: begin.after_ts,
-            causal_wait: begin.causal_wait,
+            readiness: begin.readiness,
             ..RoutedSettings::default()
         })),
         timeout_outcome: timeout_outcome_to_wire(begin.timeout_outcome),
@@ -2611,7 +2627,7 @@ fn begin_from_wire(begin: wire::RoutedBegin, namespace: String) -> Result<Routed
         timeout_outcome: timeout_outcome_from_wire(begin.timeout_outcome)?,
         operation: operation_from_wire(&begin.operation)?,
         after_ts: settings.after_ts,
-        causal_wait: settings.causal_wait,
+        readiness: settings.readiness,
     })
 }
 

@@ -813,7 +813,7 @@ async fn cypher_after_on(
             read_concern: Some(coordinode_integration::proto::replication::ReadConcern {
                 level: 2, // MAJORITY
                 after_ts,
-                wait_ms: 10_000,
+                wait_ms: Some(10_000),
                 ..Default::default()
             }),
             ..Default::default()
@@ -1328,7 +1328,7 @@ async fn a_write_through_a_follower_runs_at_the_leader() {
                     level: 2, // MAJORITY
                     after_ts,
                     after_position,
-                    wait_ms: 10_000,
+                    wait_ms: Some(10_000),
                     ..Default::default()
                 }),
                 ..Default::default()

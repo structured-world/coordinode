@@ -2151,7 +2151,7 @@ fn begin_of(id: TransactionId) -> RoutedBegin {
         timeout_outcome: None,
         operation: None,
         after_ts: None,
-        causal_wait: None,
+        readiness: coordinode_core::txn::read_concern::Readiness::IMMEDIATE,
     }
 }
 
@@ -2222,7 +2222,9 @@ async fn a_host_works_through_any_member() {
         dependent.requested.read_concern =
             Some(coordinode_core::txn::read_concern::ReadConcernLevel::Majority);
         dependent.requested.after_ts = written.value.stats.commit_ts;
-        dependent.requested.causal_wait = Some(std::time::Duration::from_secs(10));
+        dependent.requested.readiness = coordinode_core::txn::read_concern::Readiness::Probe(
+            std::time::Duration::from_secs(10),
+        );
         let read = members[2]
             .execute(dependent)
             .await
@@ -2885,11 +2887,14 @@ async fn a_read_behind_its_bound_goes_once_to_a_member_that_can_serve_it() {
         wait_until("member 2 applies C", || count(&members[1], "Fresh") == 1).await;
         assert_eq!(count(&members[2], "Fresh"), 0, "member 3 is held below C");
 
+        // Probes: `None` refuses at once, a duration is the allowance.
         let read = |preference: ReadPreference, wait: Option<Duration>| Statement {
             requested: Requested {
                 read_concern: Some(ReadConcernLevel::Majority),
                 after_ts: c,
-                causal_wait: wait,
+                readiness: coordinode_core::txn::read_concern::Readiness::Probe(
+                    wait.unwrap_or(Duration::ZERO),
+                ),
                 read_preference: Some(preference),
                 ..Requested::default()
             },
@@ -3896,7 +3901,9 @@ async fn a_read_continues_at_its_timestamp_on_a_replacement_replica() {
             first.requested = Requested {
                 read_concern: Some(ReadConcernLevel::Majority),
                 after_ts: written.value.stats.commit_ts,
-                causal_wait: Some(Duration::from_secs(10)),
+                readiness: coordinode_core::txn::read_concern::Readiness::Probe(
+                    Duration::from_secs(10),
+                ),
                 read_preference: Some(ReadPreference::Nearest),
                 ..Requested::default()
             };
@@ -3995,7 +4002,9 @@ async fn a_causal_wait_ends_at_its_deadline_or_cancel() {
             requested: Requested {
                 read_concern: Some(ReadConcernLevel::Majority),
                 after_ts: u64::MAX / 2,
-                causal_wait: Some(Duration::from_secs(60)),
+                readiness: coordinode_core::txn::read_concern::Readiness::Probe(
+                    Duration::from_secs(60),
+                ),
                 ..requested
             },
             ..Statement::new("MATCH (n) RETURN count(n) AS c")

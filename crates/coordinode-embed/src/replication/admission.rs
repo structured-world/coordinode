@@ -13,7 +13,7 @@ use coordinode_core::budget::{BudgetStop, CancelFlag};
 use coordinode_core::graph::types::VectorConsistencyMode;
 use coordinode_core::txn::operation::OperationDescriptor;
 use coordinode_core::txn::read_concern::{
-    HistoryId, HistoryPosition, ReadConcern, ReadConcernLevel,
+    HistoryId, HistoryPosition, ReadConcern, ReadConcernLevel, Readiness,
 };
 use coordinode_core::txn::write_concern::WriteConcern;
 use coordinode_raft::cluster::RaftNode;
@@ -47,9 +47,9 @@ pub struct Requested {
     pub after_ts: u64,
     /// Causal position in one history's log; `None` is no bound.
     pub after_position: Option<HistoryPosition>,
-    /// How long the read may wait for a causal bound not met yet; `None`
-    /// refuses it as not ready at once.
-    pub causal_wait: Option<Duration>,
+    /// What the read does while the state it needs is not ready here: wait
+    /// within the statement's lifetime, or probe.
+    pub readiness: Readiness,
     /// Snapshot timestamp the read is pinned to; zero pins none.
     pub at_timestamp: u64,
     /// Which member may serve the read.
@@ -157,8 +157,10 @@ pub struct ReadForward {
     /// The members it may be served by, which the target checks against its
     /// own role.
     pub preference: ReadPreference,
-    /// What is left of the read's wait: one budget through the hop.
-    pub wait: Option<Duration>,
+    /// The read's readiness with what is left of a probe's allowance: one
+    /// budget through the hop. An ordinary wait goes on to the statement's
+    /// deadline, which travels with it.
+    pub readiness: Readiness,
 }
 
 /// Resolves, checks and fences statements on one member.
@@ -332,7 +334,7 @@ impl Admitter {
                 after_ts: (requested.after_ts > 0).then_some(requested.after_ts),
                 after_position: requested.after_position,
                 at_timestamp: (requested.at_timestamp > 0).then_some(requested.at_timestamp),
-                wait: requested.causal_wait,
+                readiness: requested.readiness,
             },
             read_preference: requested
                 .read_preference
@@ -381,7 +383,7 @@ impl Admitter {
     ) -> Result<Admission, DatabaseError> {
         // One end for the read's whole wait, every stage below within it; a
         // wait whose end the clock cannot represent is refused before any.
-        let waited = WaitEnd::of(checked.read_concern.wait, checked.deadline)?;
+        let waited = WaitEnd::of(checked.read_concern.readiness, checked.deadline)?;
         let Some(node) = self.node.as_ref() else {
             // A causal bound a read allows a wait for is waited for here,
             // holding no thread; the store then finds it met.
@@ -427,7 +429,6 @@ impl Admitter {
             Err(e) => return fence_refusal(e, node.current_leader(), already_forwarded),
         }
         let mut read_concern = checked.read_concern;
-        let linearizable = read_concern.level == ReadConcernLevel::Linearizable;
         if read_concern.is_causal() {
             // A position becomes the commit timestamp bound its prefix needs,
             // which the database's view must reach; the position itself is
@@ -447,7 +448,7 @@ impl Admitter {
                         return Ok(Admission::ForwardRead(ReadForward {
                             to,
                             preference: checked.read_preference,
-                            wait: waited.map(WaitEnd::left),
+                            readiness: remaining(read_concern.readiness, waited),
                         }));
                     }
                     Err(e) => return Err(fence_error(e)),
@@ -475,21 +476,10 @@ impl Admitter {
         // A commit of the bound's prefix is applied through the log before
         // its writer withdraws its registration: the read waits out that
         // moment here, holding no thread, and the store then finds the bound
-        // met. A linearizable read waits for the bound it was given without
-        // asking, within the fence's own time; a causal one as it allows.
-        if let Some(bound) = read_concern.after_ts {
-            let waited = if linearizable {
-                WaitEnd::of(
-                    Some(coordinode_raft::read_fence::READ_FENCE_TIMEOUT),
-                    checked.deadline,
-                )?
-            } else {
-                waited
-            };
-            if let Some(waited) = waited {
-                self.await_in_flight_bound(bound, waited, checked.cancel.as_ref())
-                    .await?;
-            }
+        // met, within the same wait as every stage before.
+        if let (Some(bound), Some(waited)) = (read_concern.after_ts, waited) {
+            self.await_in_flight_bound(bound, waited, checked.cancel.as_ref())
+                .await?;
         }
         let applied_index = fence.applied_index();
         let history = fence.history();
@@ -524,7 +514,7 @@ impl Admitter {
         forward: &ReadForward,
     ) -> Result<Box<Admitted>, DatabaseError> {
         let mut requested = requested.clone();
-        requested.causal_wait = forward.wait;
+        requested.readiness = forward.readiness;
         match self.admit(query, &requested, true).await? {
             Admission::Run(admitted) => Ok(admitted),
             Admission::Forward(to) | Admission::ForwardRead(ReadForward { to, .. }) => {
@@ -536,10 +526,10 @@ impl Admitter {
     }
 
     /// Establish a transaction start's causal bound on this member's log, as
-    /// a causal read's: met at once, after `wait` when one is allowed, or
-    /// refused as not ready. The wait ends with the start's `deadline` or
-    /// `cancel`, as a read's does. Nothing to establish standalone, where the
-    /// database checks the bound against the snapshot it pins.
+    /// a causal read's: met at once, after waiting as its `readiness` says,
+    /// or refused as not ready. The wait ends with the start's `deadline` or
+    /// `cancel`, as a read's does; an ordinary start with neither only
+    /// checks, never waiting without an end.
     ///
     /// # Errors
     ///
@@ -548,17 +538,20 @@ impl Admitter {
     pub async fn await_start_bound(
         &self,
         after_ts: Option<u64>,
-        wait: Option<Duration>,
+        readiness: Readiness,
         deadline: Option<Instant>,
         cancel: Option<&CancelFlag>,
     ) -> Result<(), DatabaseError> {
         let Some(after_ts) = after_ts else {
             return Ok(());
         };
-        let waited = WaitEnd::of(wait, deadline)?;
+        let readiness = match (readiness, deadline, cancel) {
+            (Readiness::Await, None, None) => Readiness::IMMEDIATE,
+            (readiness, ..) => readiness,
+        };
+        let waited = WaitEnd::of(readiness, deadline)?;
         let Some(node) = self.node.as_ref() else {
-            // Standalone, a start that allows a wait waits for its bound
-            // here, as a read does.
+            // Standalone, a start waits for its bound here, as a read does.
             return match waited {
                 Some(waited) => self.await_in_flight_bound(after_ts, waited, cancel).await,
                 None => Ok(()),
@@ -794,6 +787,16 @@ fn behind_route(node: &RaftNode, preference: ReadPreference) -> Option<u64> {
     }
 }
 
+/// `readiness` with what is left of a probe's allowance at `waited`, for a
+/// read handed on to another member: one budget through the hop. An
+/// ordinary read stays ordinary; its deadline travels with it.
+fn remaining(readiness: Readiness, waited: Option<WaitEnd>) -> Readiness {
+    match readiness {
+        Readiness::Await => Readiness::Await,
+        Readiness::Probe(_) => Readiness::Probe(waited.map_or(Duration::ZERO, WaitEnd::left)),
+    }
+}
+
 /// When a request's wait ends: fixed once, so every stage of a causal read
 /// waits within the one budget.
 #[derive(Debug, Clone, Copy)]
@@ -805,26 +808,31 @@ struct WaitEnd {
 }
 
 impl WaitEnd {
-    /// The request's own `wait`, cut first at an earlier operation
-    /// `deadline`; `None` when the request allows no wait. Zero stays zero:
-    /// readiness is checked at once.
+    /// When a read with `readiness` stops waiting, `deadline` being the
+    /// statement's. An ordinary read waits to the deadline, which ends it as
+    /// the deadline does; a probe to its allowance, cut first at an earlier
+    /// deadline. Zero stays zero: readiness is checked at once. Always
+    /// `Some`; the option is what every stage takes.
     ///
     /// # Errors
     ///
     /// [`DatabaseError::SettingsRefused`] when the monotonic clock cannot
     /// represent the wait's end, before anything waits.
-    fn of(
-        wait: Option<Duration>,
-        deadline: Option<Instant>,
-    ) -> Result<Option<Self>, DatabaseError> {
-        let Some(wait) = wait else {
-            return Ok(None);
-        };
+    fn of(readiness: Readiness, deadline: Option<Instant>) -> Result<Option<Self>, DatabaseError> {
         let now = Instant::now();
+        let wait = match readiness {
+            Readiness::Probe(allowance) => allowance,
+            Readiness::Await => match deadline {
+                Some(at) => return Ok(Some(Self { at, cut: true })),
+                // A statement without a time limit: only progress or its
+                // cancellation ends the wait.
+                None => crate::db::UNLIMITED_WAIT,
+            },
+        };
         // The time left is zero once the deadline has passed: no wait at all.
         let (effective, cut) = match deadline.map(|d| d.saturating_duration_since(now)) {
             Some(left) if left < wait => (left, true),
-            _ => (wait, false),
+            _ => (wait, readiness == Readiness::Await),
         };
         let at = now.checked_add(effective).ok_or_else(|| {
             DatabaseError::SettingsRefused(format!(

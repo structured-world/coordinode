@@ -6,6 +6,7 @@ use std::time::Instant;
 
 use coordinode_core::budget::CancelFlag;
 use coordinode_core::txn::command::{ActingContext, AdmissionSignal};
+use coordinode_core::txn::read_concern::Readiness;
 use coordinode_core::txn::transaction::CommitReceipt;
 use coordinode_embed::DatabaseError;
 use coordinode_embed::replication::executor;
@@ -47,7 +48,7 @@ impl ServerCommandExecutor {
     fn await_start_bound(
         &self,
         after_ts: Option<u64>,
-        wait: Option<std::time::Duration>,
+        readiness: Readiness,
         deadline: Option<Instant>,
         cancel: Option<&CancelFlag>,
     ) -> Result<(), DatabaseError> {
@@ -58,7 +59,7 @@ impl ServerCommandExecutor {
             .map_err(|e| DatabaseError::Other(format!("no runtime to fence the start on: {e}")))?;
         runtime.block_on(
             self.executor
-                .await_start_bound(after_ts, wait, deadline, cancel),
+                .await_start_bound(after_ts, readiness, deadline, cancel),
         )
     }
 }
@@ -76,7 +77,7 @@ impl CommandExecutor for ServerCommandExecutor {
             if let Some(start) = &statement.start {
                 self.await_start_bound(
                     start.after_ts,
-                    start.causal_wait,
+                    start.readiness,
                     executor::deadline_after(statement.deadline),
                     Some(cancel),
                 )?;
@@ -101,8 +102,8 @@ impl CommandExecutor for ServerCommandExecutor {
 
     fn begin(&self, begin: RoutedBegin) -> Result<(), DatabaseError> {
         let bound = self.bound(&begin.namespace)?;
-        self.await_start_bound(begin.after_ts, begin.causal_wait, None, None)?;
-        executor::begin(&bound.database().read(), begin)
+        self.await_start_bound(begin.after_ts, begin.readiness, None, None)?;
+        executor::begin(&bound.database().read(), begin, None)
     }
 
     fn commit(&self, commit: RoutedCommit) -> Result<CommitReceipt, DatabaseError> {
@@ -154,7 +155,7 @@ impl CommandExecutor for ServerCommandExecutor {
                     executor
                         .await_start_bound(
                             start.after_ts,
-                            start.causal_wait,
+                            start.readiness,
                             executor::deadline_after(statement.deadline),
                             Some(&cancel),
                         )
@@ -184,10 +185,10 @@ impl CommandExecutor for ServerCommandExecutor {
             return None;
         }
         let (executor, cancel) = (self.executor.clone(), cancel.clone());
-        let (after_ts, wait) = (begin.after_ts, begin.causal_wait);
+        let (after_ts, readiness) = (begin.after_ts, begin.readiness);
         Some(Box::pin(async move {
             executor
-                .await_start_bound(after_ts, wait, None, Some(&cancel))
+                .await_start_bound(after_ts, readiness, None, Some(&cancel))
                 .await
         }))
     }

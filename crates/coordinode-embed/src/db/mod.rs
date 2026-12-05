@@ -749,8 +749,8 @@ struct CausalBound {
     after_ts: Option<u64>,
     /// The log entry the read's member must have applied.
     after_position: Option<coordinode_core::txn::read_concern::HistoryPosition>,
-    /// How long the read may wait for a bound not met yet.
-    wait: Option<Duration>,
+    /// What the read does while a bound is not met yet.
+    readiness: coordinode_core::txn::read_concern::Readiness,
 }
 
 impl QuerySession {
@@ -766,7 +766,7 @@ impl QuerySession {
         self.causal = CausalBound {
             after_ts: rc.after_ts,
             after_position: rc.after_position,
-            wait: rc.wait,
+            readiness: rc.readiness,
         };
         Ok(())
     }
@@ -792,6 +792,12 @@ pub(crate) fn wait_end(wait: Duration, left: Option<Duration>) -> Result<Instant
 /// The longest a standalone causal wait goes without asking the statement's
 /// budget whether its deadline passed or it was cancelled.
 const BUDGET_CHECK_SLICE: Duration = Duration::from_millis(50);
+
+/// How long an ordinary read of a statement with no time limit may wait for
+/// the state it needs: long enough that only the state arriving or the
+/// statement's cancellation ends it, and representable by the monotonic
+/// clock everywhere.
+pub(crate) const UNLIMITED_WAIT: Duration = Duration::from_secs(365 * 24 * 60 * 60);
 
 /// Nanoseconds on the process's monotonic clock: the clock statement
 /// deadlines are read on.
@@ -2255,35 +2261,47 @@ impl Database {
         let Some(bound) = causal.after_ts else {
             return Ok(None);
         };
-        if let Some(wait) = causal.wait {
-            // Waited in slices: a commit finishing wakes the wait, and between
-            // slices the budget says whether the statement's deadline passed
-            // or it was cancelled, which nothing else would wake. The
-            // statement's deadline bounds the wait before its end is taken.
-            let left = budget
-                .and_then(coordinode_core::budget::QueryBudget::time_left_nanos)
-                .map(Duration::from_nanos);
-            let until = wait_end(wait, left)?;
-            loop {
-                let slice = until
-                    .saturating_duration_since(Instant::now())
-                    .min(BUDGET_CHECK_SLICE);
-                let Err(blocking) = self
-                    .engine
-                    .pending_commits()
-                    .await_complete_at(bound, slice)
-                else {
-                    break;
-                };
-                if let Some(budget) = budget {
-                    budget.check()?;
+        // Waited in slices: a commit finishing wakes the wait, and between
+        // slices the budget says whether the statement's deadline passed or
+        // it was cancelled, which nothing else would wake. An ordinary read
+        // waits to the deadline; a probe to its allowance, cut at an earlier
+        // deadline.
+        let left = budget
+            .and_then(coordinode_core::budget::QueryBudget::time_left_nanos)
+            .map(Duration::from_nanos);
+        let (wait, ordinary) = match causal.readiness {
+            coordinode_core::txn::read_concern::Readiness::Await => {
+                (left.unwrap_or(UNLIMITED_WAIT), true)
+            }
+            coordinode_core::txn::read_concern::Readiness::Probe(allowance) => (allowance, false),
+        };
+        let until = wait_end(wait, left)?;
+        loop {
+            let slice = until
+                .saturating_duration_since(Instant::now())
+                .min(BUDGET_CHECK_SLICE);
+            let Err(blocking) = self
+                .engine
+                .pending_commits()
+                .await_complete_at(bound, slice)
+            else {
+                break;
+            };
+            if let Some(budget) = budget {
+                budget.check()?;
+            }
+            if Instant::now() >= until {
+                // An ordinary read ends with its statement's lifetime, a
+                // probe as not ready.
+                if ordinary {
+                    return Err(DatabaseError::Budget(
+                        coordinode_core::budget::BudgetStop::Deadline,
+                    ));
                 }
-                if Instant::now() >= until {
-                    return Err(DatabaseError::ReadNotReady {
-                        requested: bound,
-                        ready_through: blocking.checked_sub(1),
-                    });
-                }
+                return Err(DatabaseError::ReadNotReady {
+                    requested: bound,
+                    ready_through: blocking.checked_sub(1),
+                });
             }
         }
         Ok(Some(bound))

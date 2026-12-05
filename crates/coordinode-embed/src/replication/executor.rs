@@ -12,6 +12,7 @@ use std::collections::HashMap;
 use coordinode_core::budget::CancelFlag;
 use coordinode_core::graph::types::Value;
 use coordinode_core::txn::command::{ActingContext, AdmissionSignal};
+use coordinode_core::txn::read_concern::Readiness;
 use coordinode_core::txn::transaction::CommitReceipt;
 use coordinode_query::advisor::source::SourceContext;
 use coordinode_query::executor::row::Row;
@@ -206,7 +207,7 @@ pub fn routed_settings(requested: &Requested) -> RoutedSettings {
         read_concern: requested.read_concern,
         after_ts: (requested.after_ts > 0).then_some(requested.after_ts),
         after_position: requested.after_position,
-        causal_wait: requested.causal_wait,
+        readiness: requested.readiness,
         at_timestamp: (requested.at_timestamp > 0).then_some(requested.at_timestamp),
         write_concern: requested.write_concern,
         vector_consistency: requested.vector_consistency,
@@ -222,7 +223,7 @@ pub fn routed_settings(requested: &Requested) -> RoutedSettings {
 /// left of its wait, one budget through the hop.
 pub fn forwarded_read_settings(requested: &Requested, forward: &ReadForward) -> RoutedSettings {
     RoutedSettings {
-        causal_wait: forward.wait,
+        readiness: forward.readiness,
         read_preference: Some(forward.preference),
         ..routed_settings(requested)
     }
@@ -238,7 +239,7 @@ pub fn routed_requested(statement: &RoutedStatement, cancel: &CancelFlag) -> Req
         read_concern: settings.read_concern,
         after_ts: settings.after_ts.unwrap_or(0),
         after_position: settings.after_position,
-        causal_wait: settings.causal_wait,
+        readiness: settings.readiness,
         at_timestamp: settings.at_timestamp.unwrap_or(0),
         read_preference: Some(settings.read_preference.unwrap_or(ReadPreference::Primary)),
         write_concern: settings.write_concern,
@@ -325,7 +326,11 @@ fn rows_in_transaction(
     // The first statement opens the transaction it runs in; a start naming
     // an open ID is refused before the statement runs.
     if let Some(start) = start {
-        begin(db, RoutedBegin::new(namespace, id, actor.clone(), start))?;
+        begin(
+            db,
+            RoutedBegin::new(namespace, id, actor.clone(), start),
+            deadline_after(deadline),
+        )?;
     }
     let options = StatementOptions {
         vector_consistency: settings.vector_consistency,
@@ -341,13 +346,27 @@ fn rows_in_transaction(
     db.execute_in_transaction_with(id, &query, params, &options)
 }
 
-/// Open a transaction under the ID the client drew.
+/// Open a transaction under the ID the client drew, its start ending by
+/// `deadline`.
 ///
 /// # Errors
 ///
 /// Why the transaction was not opened: this member does not lead, the ID is
 /// taken, the settings are refused.
-pub fn begin(db: &Database, begin: RoutedBegin) -> Result<(), DatabaseError> {
+pub fn begin(
+    db: &Database,
+    begin: RoutedBegin,
+    deadline: Option<std::time::Instant>,
+) -> Result<(), DatabaseError> {
+    // A routed start reaches a replicated member, whose wait ran in its read
+    // fence; what is left is the moment a commit of the bound's prefix is
+    // applied before its writer withdraws it. An ordinary start waits that
+    // out within its deadline; with none it only checks, the fence having
+    // waited already, and never holds the thread without an end.
+    let readiness = match (begin.readiness, deadline) {
+        (Readiness::Await, None) => Readiness::IMMEDIATE,
+        (readiness, _) => readiness,
+    };
     db.begin_transaction_as(
         begin.transaction,
         &TransactionOptions {
@@ -357,9 +376,8 @@ pub fn begin(db: &Database, begin: RoutedBegin) -> Result<(), DatabaseError> {
             timeout_outcome: begin.timeout_outcome,
             operation: begin.operation,
             after_ts: begin.after_ts,
-            causal_wait: begin.causal_wait,
-            // A routed start reaches a replicated member, whose wait ran in
-            // its read fence; the store waits for nothing more here.
+            readiness,
+            deadline,
             cancel: None,
         },
     )
@@ -521,7 +539,7 @@ impl CommandExecutor for MemberCommandExecutor {
             if let Some(start) = &statement.start {
                 self.runtime.block_on(self.admitter.await_start_bound(
                     start.after_ts,
-                    start.causal_wait,
+                    start.readiness,
                     deadline_after(statement.deadline),
                     Some(cancel),
                 ))?;
@@ -565,11 +583,11 @@ impl CommandExecutor for MemberCommandExecutor {
     fn begin(&self, call: RoutedBegin) -> Result<(), DatabaseError> {
         self.runtime.block_on(self.admitter.await_start_bound(
             call.after_ts,
-            call.causal_wait,
+            call.readiness,
             None,
             None,
         ))?;
-        begin(&self.admitter.database()?.read(), call)
+        begin(&self.admitter.database()?.read(), call, None)
     }
 
     fn commit(&self, call: RoutedCommit) -> Result<CommitReceipt, DatabaseError> {
@@ -612,7 +630,7 @@ impl CommandExecutor for MemberCommandExecutor {
                     admitter
                         .await_start_bound(
                             start.after_ts,
-                            start.causal_wait,
+                            start.readiness,
                             deadline_after(statement.deadline),
                             Some(&cancel),
                         )
@@ -652,10 +670,10 @@ impl CommandExecutor for MemberCommandExecutor {
             return None;
         }
         let (admitter, cancel) = (self.admitter.clone(), cancel.clone());
-        let (after_ts, wait) = (begin.after_ts, begin.causal_wait);
+        let (after_ts, readiness) = (begin.after_ts, begin.readiness);
         Some(Box::pin(async move {
             admitter
-                .await_start_bound(after_ts, wait, None, Some(&cancel))
+                .await_start_bound(after_ts, readiness, None, Some(&cancel))
                 .await
         }))
     }

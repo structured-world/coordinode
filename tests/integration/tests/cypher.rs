@@ -84,7 +84,7 @@ async fn cypher_q_after(
             read_concern: Some(ReadConcern {
                 level: 2, // MAJORITY
                 after_ts,
-                wait_ms: 10_000,
+                wait_ms: Some(10_000),
                 ..Default::default()
             }),
             ..Default::default()
@@ -293,7 +293,7 @@ fn met_causal_bound() -> ReadConcern {
     ReadConcern {
         level: 2, // MAJORITY
         after_ts: 1,
-        wait_ms: 10_000,
+        wait_ms: Some(10_000),
         ..Default::default()
     }
 }
@@ -326,7 +326,7 @@ async fn a_causal_read_bounded_by_a_write_receipt_sees_the_write() {
             read_concern: Some(ReadConcern {
                 level: 2,
                 after_ts: written.operation_time,
-                wait_ms: 10_000,
+                wait_ms: Some(10_000),
                 ..Default::default()
             }),
             ..Default::default()
