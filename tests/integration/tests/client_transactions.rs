@@ -71,64 +71,55 @@ async fn count(client: &mut CoordinodeClient, query: &str, after: CausalToken) -
     int(&rows, "c")
 }
 
-/// The package a client publishes once: a strict label and its uniqueness,
-/// waited on until both are in force.
-async fn publish_accounts(client: &mut CoordinodeClient) {
-    // A catalog conflict refuses the whole package with nothing published,
-    // and publishing the same package again is safe: retried as asked.
+/// A strict `Account` label and its uniqueness on `email`.
+fn accounts(ready_wait: Option<Duration>) -> SchemaPackage {
+    SchemaPackage {
+        labels: vec![schema::label(
+            "Account",
+            SchemaMode::Strict,
+            vec![
+                schema::property("email", ScalarType::String, true),
+                schema::property("level", ScalarType::Int64, false),
+            ],
+        )],
+        constraints: vec![schema::unique("account_email", "Account", ["email"])],
+        ready_wait,
+        ..SchemaPackage::default()
+    }
+}
+
+/// Publish `package`, retrying a catalog conflict: it refuses the whole
+/// package with nothing published, and publishing the same package again is
+/// safe.
+async fn publish(client: &mut CoordinodeClient, package: SchemaPackage) -> schema::Publication {
     let mut attempts = 0;
-    let publication = loop {
+    loop {
         attempts += 1;
-        match client
-            .publish_schema(SchemaPackage {
-                labels: vec![schema::label(
-                    "Account",
-                    SchemaMode::Strict,
-                    vec![
-                        schema::property("email", ScalarType::String, true),
-                        schema::property("level", ScalarType::Int64, false),
-                    ],
-                )],
-                constraints: vec![schema::unique("account_email", "Account", ["email"])],
-                ..SchemaPackage::default()
-            })
-            .await
-        {
-            Ok(publication) => break publication,
+        match client.publish_schema(package.clone()).await {
+            Ok(publication) => return publication,
             Err(e) if e.reason() == Some(Reason::TransactionConflict) && attempts < 20 => {
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
             Err(e) => panic!("publish: {e}"),
         }
-    };
+    }
+}
+
+/// The package a client publishes once, in one call that answers when both
+/// objects are in force; nothing else is called before a transaction uses
+/// them.
+async fn publish_accounts(client: &mut CoordinodeClient) {
+    let publication = publish(client, accounts(Some(Duration::from_secs(30)))).await;
     assert!(publication.committed, "{publication:?}");
+    assert!(publication.is_ready(), "{publication:?}");
+    assert!(publication.receipt.as_u64() > 0, "{publication:?}");
     let constraint = publication.object("account_email").expect("the constraint");
     assert_eq!(constraint.kind, schema::SchemaObjectKind::Constraint);
-    let ready = client
-        .await_schema(&publication.operations(), Duration::from_secs(30))
-        .await
-        .expect("await");
-    assert!(
-        ready.iter().all(|r| r.state == SchemaReadinessState::Ready),
-        "{ready:?}"
-    );
+    assert_eq!(constraint.readiness, SchemaReadinessState::Ready);
 
-    // The same package again changes nothing and starts nothing.
-    let again = client
-        .publish_schema(SchemaPackage {
-            labels: vec![schema::label(
-                "Account",
-                SchemaMode::Strict,
-                vec![
-                    schema::property("email", ScalarType::String, true),
-                    schema::property("level", ScalarType::Int64, false),
-                ],
-            )],
-            constraints: vec![schema::unique("account_email", "Account", ["email"])],
-            ..SchemaPackage::default()
-        })
-        .await
-        .expect("publish again");
+    // The same package again changes nothing, starts nothing, and answers
+    // ready at once without being asked to wait.
+    let again = publish(client, accounts(None)).await;
     assert!(!again.committed, "{again:?}");
     assert!(
         again
@@ -137,17 +128,12 @@ async fn publish_accounts(client: &mut CoordinodeClient) {
             .all(|o| o.disposition == schema::PublicationDisposition::Retained),
         "{again:?}"
     );
-    // A retained object names the work that put it in force, already done:
-    // asked without waiting, it is ready at once.
-    let ready = client
-        .await_schema(&again.operations(), Duration::ZERO)
-        .await
-        .expect("await");
-    assert!(ready.iter().all(|r| r.is_ready()), "{ready:?}");
+    assert!(again.is_ready(), "{again:?}");
 }
 
-/// Publish a schema, receive a generated ID inside a transaction before its
-/// decision, roll it back, and prove the node absent.
+/// Publish a schema in one call, and in the transaction begun right after it
+/// (no marker write, no wait, no bound passed) create under it: receive a
+/// generated ID before the decision, roll it back, and prove the node absent.
 #[tokio::test]
 async fn a_generated_id_is_returned_before_an_explicit_rollback() {
     let server = CoordinodeProcess::start().await;
@@ -414,12 +400,13 @@ async fn a_key_claimed_meanwhile_refuses_the_commit() {
     );
 }
 
-/// A transaction begun with a causal bound waits for it: its first read is
-/// held on the server until the readable state reaches the bound, and then
-/// sees a write committed while it waited. Without the bound the read runs
-/// at once, before that write, and finds nothing.
+/// A plain transaction of a client carries the client's causal session: its
+/// first read is held on the server until the readable state reaches the
+/// session's bound, and then sees a write committed while it waited. Without
+/// the bound on the wire the read runs at once, before that write, and finds
+/// nothing.
 #[tokio::test]
-async fn a_transaction_waits_for_its_causal_bound() {
+async fn a_transaction_waits_for_its_sessions_causal_bound() {
     let server = CoordinodeProcess::start().await;
     let mut writer = client(&server).await;
     // The receipts below are real causal receipts: majority-journaled
@@ -432,14 +419,11 @@ async fn a_transaction_waits_for_its_causal_bound() {
     // until a later commit carries the state past it.
     let bound = base.as_u64() + 1_500_000;
 
+    // The reader's session depends on the bound, as on a bookmark handed
+    // over from another client; its transaction names none.
     let mut reader = client(&server).await;
-    let mut tx = reader
-        .begin_with(BeginOptions {
-            after: Some(CausalToken::from(bound)),
-            ..BeginOptions::default()
-        })
-        .await
-        .expect("begin");
+    reader.advance_causal_bookmark(CausalToken::from(bound));
+    let mut tx = reader.begin().await.expect("begin");
     let read = tokio::spawn(async move {
         let rows = tx
             .execute("MATCH (p:Probe) RETURN count(p) AS c")
@@ -628,6 +612,9 @@ async fn operation_outcomes_are_distinguished() {
 struct LossyRelay {
     port: u16,
     swallow: Arc<AtomicBool>,
+    /// Bumped to close every connection open through the relay; later ones
+    /// are relayed as before.
+    cut: tokio::sync::watch::Sender<u64>,
 }
 
 impl LossyRelay {
@@ -636,16 +623,30 @@ impl LossyRelay {
         let port = listener.local_addr().unwrap().port();
         let swallow = Arc::new(AtomicBool::new(false));
         let gate = Arc::clone(&swallow);
+        let (cut, cuts) = tokio::sync::watch::channel(0u64);
         tokio::spawn(async move {
             while let Ok((inbound, _)) = listener.accept().await {
                 let outbound = tokio::net::TcpStream::connect(upstream.clone())
                     .await
                     .unwrap();
                 let gate = Arc::clone(&gate);
-                tokio::spawn(relay(inbound, outbound, gate));
+                let mut cuts = cuts.clone();
+                cuts.mark_unchanged();
+                tokio::spawn(async move {
+                    tokio::select! {
+                        () = relay(inbound, outbound, gate) => {}
+                        _ = cuts.changed() => {}
+                    }
+                });
             }
         });
-        Self { port, swallow }
+        Self { port, swallow, cut }
+    }
+
+    /// Close every connection open through the relay now: the client's next
+    /// call goes over a new one.
+    fn sever(&self) {
+        self.cut.send_modify(|epoch| *epoch += 1);
     }
 
     fn endpoint(&self) -> String {
@@ -793,4 +794,101 @@ async fn statement_rows_arrive_before_the_decision() {
         .await
         .expect("causal read");
     assert_eq!(int(&rows, "c"), 3);
+}
+
+/// One client is one causal session: after its commit, its connection is
+/// replaced, and a plain transaction and a plain statement over the new one,
+/// naming no timestamp, both read the committed row.
+#[tokio::test]
+async fn a_write_is_read_by_the_same_client_over_a_new_connection() {
+    let server = CoordinodeProcess::start().await;
+    let upstream = server.endpoint().trim_start_matches("http://").to_owned();
+    let relay = LossyRelay::start(upstream).await;
+    let mut client = client_at(relay.endpoint()).await;
+
+    let mut tx = client.begin().await.expect("begin");
+    tx.execute("CREATE (:Visit {n: 1})").await.expect("create");
+    let committed = tx.commit(CommitOptions::default()).await.expect("commit");
+    assert_eq!(client.causal_bookmark(), committed.token());
+
+    // Every connection the client had is gone; the next call opens another.
+    relay.sever();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let mut tx = client.begin().await.expect("begin on a new connection");
+    let rows = tx
+        .execute("MATCH (v:Visit) RETURN count(v) AS c")
+        .await
+        .expect("read in the transaction");
+    assert_eq!(
+        int(&rows, "c"),
+        1,
+        "the transaction sees the client's write"
+    );
+    tx.rollback().await.expect("rollback");
+    let rows = client
+        .execute_cypher("MATCH (v:Visit) RETURN count(v) AS c")
+        .await
+        .expect("plain read");
+    assert_eq!(int(&rows, "c"), 1, "a plain statement sees it too");
+}
+
+/// Background schema work outlives the call that started it. A uniqueness
+/// whose build waits behind an open transaction is submitted once with a
+/// finite wait: the call answers when the wait runs out, the publication
+/// committed and the build named, still running. The submitting client goes
+/// away; a fresh connection finds the same build running, and once the
+/// transaction ends, a fresh connection finds it done, with nothing
+/// submitted again.
+#[tokio::test]
+async fn background_schema_work_is_followed_from_a_fresh_connection() {
+    let server = CoordinodeProcess::start().await;
+    let mut holder = client(&server).await;
+    // A transaction open before the index: the build waits for it to end.
+    let mut held = holder.begin().await.expect("begin");
+    held.execute("MATCH (n) RETURN count(n) AS c")
+        .await
+        .expect("open the transaction's view");
+
+    let ops = {
+        let mut submitter = client(&server).await;
+        let started = std::time::Instant::now();
+        let publication = publish(&mut submitter, accounts(Some(Duration::from_millis(500)))).await;
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "the call returned while the build was held"
+        );
+        assert!(publication.committed, "{publication:?}");
+        let constraint = publication.object("account_email").expect("the constraint");
+        assert_eq!(
+            constraint.readiness,
+            SchemaReadinessState::Pending,
+            "{publication:?}"
+        );
+        assert!(constraint.operation.is_some(), "{publication:?}");
+        assert!(!publication.is_ready());
+        publication.operations()
+        // The submitting client and its connection end here.
+    };
+
+    let mut inspector = client(&server).await;
+    let still = inspector
+        .await_schema(&ops, Duration::ZERO)
+        .await
+        .expect("inspect");
+    assert!(
+        still
+            .iter()
+            .any(|r| r.state == SchemaReadinessState::Pending),
+        "the build waits behind the open transaction: {still:?}"
+    );
+
+    held.rollback().await.expect("end the transaction");
+
+    let mut later = client(&server).await;
+    let done = later
+        .await_schema(&ops, Duration::from_secs(30))
+        .await
+        .expect("inspect again");
+    assert!(done.iter().all(|r| r.is_ready()), "{done:?}");
 }

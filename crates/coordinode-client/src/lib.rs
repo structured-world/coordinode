@@ -199,7 +199,7 @@ mod proto {
     // The v2 schema package names v1 types by their package path
     // (`super::super::v1::...`), which these re-exports resolve.
     pub mod v1 {
-        pub use super::{common, operation, query};
+        pub use super::{common, operation, query, replication};
     }
     pub mod v2 {
         pub mod graph {
@@ -275,6 +275,12 @@ pub struct CoordinodeClient {
     /// The endpoints of the group this client reaches, fastest first, when
     /// it was given more than one.
     routes: Option<routing::Routes>,
+    /// The client's causal session: the largest causal receipt it has
+    /// received, from statements, commits, publications and resolved
+    /// operations. Every later read and transaction of the client is bounded
+    /// by it, whichever connection carries it. Shared with the client's open
+    /// transactions, whose commits raise it.
+    causal: Arc<core::sync::atomic::AtomicU64>,
 }
 
 impl CoordinodeClient {
@@ -308,7 +314,53 @@ impl CoordinodeClient {
             cypher,
             session: None,
             routes,
+            causal: Arc::default(),
         })
+    }
+
+    // ── Causal session ────────────────────────────────────────────────────────
+
+    /// The client's causal bookmark: the largest causal receipt it has
+    /// received. Every read and transaction this client runs is bounded by
+    /// it on its own; hand it to another client
+    /// ([`Self::advance_causal_bookmark`]) to carry a dependency between
+    /// independent sessions.
+    pub fn causal_bookmark(&self) -> CausalToken {
+        CausalToken(self.causal.load(core::sync::atomic::Ordering::Acquire))
+    }
+
+    /// Bound this client's later reads and transactions by `bookmark` too: a
+    /// bookmark another client took after a write this one must see.
+    pub fn advance_causal_bookmark(&self, bookmark: CausalToken) {
+        self.observe(bookmark.as_u64());
+    }
+
+    /// Fold a received causal receipt into the client's session.
+    fn observe(&self, operation_time: u64) {
+        self.causal
+            .fetch_max(operation_time, core::sync::atomic::Ordering::AcqRel);
+    }
+
+    /// The read concern a statement that names none runs under: none before
+    /// the session has received a receipt, then a causal bound at it.
+    fn session_read_concern(&self) -> Option<ReadConcern> {
+        let after = self.causal.load(core::sync::atomic::Ordering::Acquire);
+        (after > 0).then(|| ReadConcern {
+            level: ReadConcernLevel::Majority as i32,
+            after_ts: after,
+            after_position: None,
+            wait_ms: self.readiness_wait_ms(),
+            at_timestamp: 0,
+        })
+    }
+
+    /// A causal read's probe allowance in milliseconds, `None` for the
+    /// ordinary wait.
+    fn readiness_wait_ms(&self) -> Option<u32> {
+        // A probe longer than the wire names is the longest it names.
+        self.config
+            .readiness_probe
+            .map(|w| u32::try_from(w.as_millis()).unwrap_or(u32::MAX))
     }
 
     /// The endpoints this client reaches, fastest first, as it measured them
@@ -416,7 +468,21 @@ impl CoordinodeClient {
     /// As [`Self::begin`].
     pub async fn begin_with(&mut self, options: BeginOptions) -> Result<Transaction, ClientError> {
         let link = self.session().await?;
-        Transaction::begin(link, options, self.config.debug_source_tracking).await
+        // An explicit bound, or the session's: a transaction reads every
+        // write the client received a receipt for.
+        let session = self.causal_bookmark();
+        let options = BeginOptions {
+            after: Some(options.after.map_or(session, |after| after.max(session)))
+                .filter(|after| after.as_u64() > 0),
+            ..options
+        };
+        Transaction::begin(
+            link,
+            options,
+            self.config.debug_source_tracking,
+            Arc::clone(&self.causal),
+        )
+        .await
     }
 
     // ── Operation identity ────────────────────────────────────────────────────
@@ -504,7 +570,12 @@ impl CoordinodeClient {
             }))
             .await?
             .into_inner();
-        Ok(OperationOutcome::from_proto(&response))
+        let outcome = OperationOutcome::from_proto(&response);
+        if let OperationOutcome::Committed { commit_ts } = outcome {
+            // A resolved commit is a write the session depends on now.
+            self.observe(commit_ts);
+        }
+        Ok(outcome)
     }
 
     /// Release the outcomes of `sequences` of `issuer`'s incarnation, which
@@ -596,6 +667,7 @@ impl CoordinodeClient {
             let (rows, operation_time) = self
                 .execute_bound(query, params, Some(operation), location)
                 .await?;
+            self.observe(operation_time);
             Ok((rows, CausalToken(operation_time)))
         }
     }
@@ -623,15 +695,24 @@ impl CoordinodeClient {
 
     /// Publish label definitions, edge types and constraints together, in
     /// one catalog change or none. An absent object is created, an equal one
-    /// kept; the response names, per object, the background work putting it
-    /// in force, which [`Self::await_schema`] waits for.
+    /// kept.
+    ///
+    /// The call answers once the publication committed, with each object's
+    /// readiness ([`schema::Publication::is_ready`]). Background work still
+    /// running goes on without the call; [`schema::SchemaPackage::ready_wait`]
+    /// waits that long at most for it, within the call. The answer's receipt
+    /// joins the client's causal session, so a transaction begun after a
+    /// ready publication sees its objects in force.
     ///
     /// # Errors
     ///
     /// Refused with nothing published: [`Reason::CatalogObjectDiffers`],
     /// [`Reason::CatalogRevisionMismatch`], an invalid declaration;
-    /// [`ClientError::OperationSettled`] / [`ClientError::OutcomeUnknown`]
-    /// for a publication carrying an operation.
+    /// [`ClientError::SchemaFailed`] when background work ended without
+    /// putting an object in force (the publication stands, every other object
+    /// as reported); [`ClientError::OperationSettled`] /
+    /// [`ClientError::OutcomeUnknown`] for a publication carrying an
+    /// operation.
     pub async fn publish_schema(
         &mut self,
         package: schema::SchemaPackage,
@@ -641,15 +722,23 @@ impl CoordinodeClient {
         let answer = schema::client(self.channel.clone())
             .publish_schema(self.request(request))
             .await;
-        match answer {
-            Ok(response) => Ok(schema::Publication::from_proto(response.into_inner())),
-            Err(status) => Err(classify_unary(operation, status.into())),
+        let publication = match answer {
+            Ok(response) => schema::Publication::from_proto(response.into_inner()),
+            Err(status) => return Err(classify_unary(operation, status.into())),
+        };
+        self.observe(publication.receipt.as_u64());
+        if publication.failed().next().is_some() {
+            return Err(ClientError::SchemaFailed {
+                publication: Box::new(publication),
+            });
         }
+        Ok(publication)
     }
 
     /// Wait up to `wait` for the background work `operations` names (from
-    /// [`schema::PublishedObject::operation`]) to put its objects in force.
-    /// Waiting, or giving up, cancels nothing.
+    /// [`schema::PublishedObject::operation`]) to put its objects in force:
+    /// the administrative way to follow work a publication left running,
+    /// from any connection. Waiting, or giving up, cancels nothing.
     ///
     /// # Errors
     ///
@@ -962,6 +1051,43 @@ impl CoordinodeClient {
         Ok((rows, after.max(CausalToken(operation_time))))
     }
 
+    /// Run an autonomous statement in the client's causal session: one that
+    /// names no read concern reads at the session's bound, one that names a
+    /// causal bound reads at the larger of the two, and the statement's
+    /// receipt joins the session.
+    async fn execute_request(
+        &mut self,
+        query: String,
+        params: HashMap<String, Value>,
+        preference: Option<ReadPreference>,
+        read_concern: Option<ReadConcern>,
+        write_concern: Option<WriteConcern>,
+        location: Option<&'static Location<'static>>,
+    ) -> Result<(Vec<Row>, u64), ClientError> {
+        let session = self.causal.load(core::sync::atomic::Ordering::Acquire);
+        let read_concern = match read_concern {
+            None => self.session_read_concern(),
+            Some(mut named) => {
+                if named.after_ts > 0 {
+                    named.after_ts = named.after_ts.max(session);
+                }
+                Some(named)
+            }
+        };
+        let (rows, operation_time) = self
+            .execute_request_as(
+                query,
+                params,
+                preference,
+                read_concern,
+                write_concern,
+                location,
+            )
+            .await?;
+        self.observe(operation_time);
+        Ok((rows, operation_time))
+    }
+
     /// Low-level request executor shared by all public methods.
     ///
     /// Returns the decoded rows **and** the receipt's operation time from
@@ -970,7 +1096,7 @@ impl CoordinodeClient {
     /// read whose preference lets this client choose where it goes, when the
     /// client reaches several endpoints, goes as one unary call there; the
     /// rest take the client's transport.
-    async fn execute_request(
+    async fn execute_request_as(
         &mut self,
         query: String,
         params: HashMap<String, Value>,
@@ -1086,6 +1212,8 @@ impl CoordinodeClient {
             .map(|(k, v)| (k, value::to_proto(v)))
             .collect();
         let wire_operation = operation.map(OperationRef::to_proto);
+        // What the write reads, it reads in the client's causal session.
+        let read_concern = self.session_read_concern();
         if self.config.transport == Transport::Session {
             let link = self.session().await?;
             return execute_on_session(
@@ -1094,7 +1222,7 @@ impl CoordinodeClient {
                     query,
                     parameters,
                     txid: Vec::new(),
-                    read_concern: None,
+                    read_concern,
                     write_concern: None,
                     read_preference: None,
                     source: location.map(source::statement_source),
@@ -1109,6 +1237,7 @@ impl CoordinodeClient {
         let request = ExecuteCypherRequest {
             query,
             parameters,
+            read_concern,
             operation: wire_operation,
             statement_timeout_ms: self.config.statement_timeout_ms(),
             ..Default::default()

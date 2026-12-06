@@ -24,29 +24,79 @@ fn a_package_is_one_request() {
     assert!(request.operation.is_none());
 }
 
-/// The operations of a publication are listed once each, objects already in
-/// force adding none.
-#[test]
-fn a_publication_lists_its_operations_once() {
-    let object = |name: &str, operation| PublishedObject {
+fn object(name: &str, operation: Option<u64>, readiness: SchemaReadinessState) -> PublishedObject {
+    PublishedObject {
         kind: SchemaObjectKind::Constraint,
         name: name.into(),
         disposition: PublicationDisposition::Created,
         revision: 1,
         constraint_state: ConstraintState::Validating,
         operation,
-    };
+        readiness,
+        failure: String::new(),
+    }
+}
+
+/// The operations of a publication are listed once each, objects already in
+/// force adding none.
+#[test]
+fn a_publication_lists_its_operations_once() {
+    use SchemaReadinessState::{Pending, Ready};
     let publication = Publication {
         committed: true,
         objects: vec![
-            object("a", Some(4)),
-            object("b", Some(4)),
-            object("c", None),
-            object("d", Some(2)),
+            object("a", Some(4), Pending),
+            object("b", Some(4), Pending),
+            object("c", None, Ready),
+            object("d", Some(2), Pending),
         ],
+        receipt: crate::CausalToken::from(7),
     };
     assert_eq!(publication.operations(), vec![4, 2]);
     assert_eq!(publication.object("d").unwrap().operation, Some(2));
+}
+
+/// A publication is ready only when every object is; pending and failed
+/// objects are listed apart.
+#[test]
+fn readiness_is_read_per_object() {
+    use SchemaReadinessState::{Failed, Pending, Ready};
+    let all_ready = Publication {
+        committed: false,
+        objects: vec![object("a", None, Ready), object("b", Some(1), Ready)],
+        receipt: crate::CausalToken::from(1),
+    };
+    assert!(all_ready.is_ready());
+    let mixed = Publication {
+        committed: true,
+        objects: vec![
+            object("a", None, Ready),
+            object("b", Some(1), Pending),
+            object("c", Some(2), Failed),
+        ],
+        receipt: crate::CausalToken::from(1),
+    };
+    assert!(!mixed.is_ready());
+    assert_eq!(
+        mixed.pending().map(|o| o.name.as_str()).collect::<Vec<_>>(),
+        ["b"]
+    );
+    assert_eq!(
+        mixed.failed().map(|o| o.name.as_str()).collect::<Vec<_>>(),
+        ["c"]
+    );
+}
+
+/// A ready wait travels as the protocol's duration; none, as none.
+#[test]
+fn a_ready_wait_travels_with_the_package() {
+    let request = SchemaPackage {
+        ready_wait: Some(std::time::Duration::from_secs(2)),
+        ..SchemaPackage::default()
+    }
+    .into_proto();
+    assert_eq!(request.ready_wait.map(|w| w.seconds), Some(2));
+    assert!(SchemaPackage::default().into_proto().ready_wait.is_none());
 }
 
 /// A wait becomes the protocol's duration.

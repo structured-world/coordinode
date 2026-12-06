@@ -57,6 +57,7 @@ pub mod proto {
         pub use super::common;
         pub use super::operation;
         pub use super::query;
+        pub use super::replication;
     }
     pub mod v2 {
         pub mod graph {

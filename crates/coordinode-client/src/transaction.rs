@@ -13,6 +13,7 @@
 //! fails with [`ClientError::OutcomeUnknown`] carrying the reference, which
 //! [`crate::CoordinodeClient::resolve_operation`] resolves on any connection.
 
+use core::sync::atomic::{AtomicU64, Ordering};
 use std::collections::HashMap;
 use std::panic::Location;
 use std::sync::Arc;
@@ -132,6 +133,9 @@ pub struct Transaction {
     operation: Option<OperationRef>,
     state: State,
     source_tracking: bool,
+    /// The causal session of the client that opened it: the commit's
+    /// timestamp joins it.
+    causal: Arc<AtomicU64>,
 }
 
 impl std::fmt::Debug for Transaction {
@@ -154,6 +158,7 @@ impl Transaction {
         link: Arc<SessionLink>,
         options: BeginOptions,
         source_tracking: bool,
+        causal: Arc<AtomicU64>,
     ) -> Result<Self, ClientError> {
         let txid = random_txid();
         if let Some(after) = options.after {
@@ -173,6 +178,7 @@ impl Transaction {
             operation: options.operation,
             state: State::Open,
             source_tracking,
+            causal,
         })
     }
 
@@ -310,10 +316,13 @@ impl Transaction {
             return Err(unknown(operation, ClientError::SessionClosed));
         };
         match frame.event {
-            Some(server_frame::Event::Committed(committed)) => Ok(Committed {
-                commit_ts: committed.commit_ts,
-                operation,
-            }),
+            Some(server_frame::Event::Committed(committed)) => {
+                self.causal.fetch_max(committed.commit_ts, Ordering::AcqRel);
+                Ok(Committed {
+                    commit_ts: committed.commit_ts,
+                    operation,
+                })
+            }
             Some(server_frame::Event::Error(error)) => {
                 let error = ClientError::from(crate::session::error_status(error));
                 Err(settle(operation, error))

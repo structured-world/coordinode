@@ -74,6 +74,16 @@ pub enum ClientError {
         source: Box<ServerError>,
     },
 
+    /// A schema publication committed, and background work ended without
+    /// putting one of its objects in force: [`crate::schema::Publication::failed`]
+    /// names those objects and why. The publication stands; the other objects
+    /// are as the publication reports them.
+    #[error("schema publication committed, but an object was not put in force")]
+    SchemaFailed {
+        /// The publication, with each object's readiness.
+        publication: Box<crate::schema::Publication>,
+    },
+
     /// The caller asked for something the client cannot send.
     #[error("invalid argument: {0}")]
     InvalidArgument(String),

@@ -63,10 +63,28 @@ let committed = tx.commit(CommitOptions::default()).await?;
 - `rollback` discards the transaction. A transaction dropped before its commit
   was sent asks the server to roll it back without waiting; nothing of it is
   applied either way.
-- Without a causal bound a transaction may read an older closed view. Pass a
-  write's receipt (a `CausalToken`, a commit's `Committed::token`) as
-  `BeginOptions::after` to read at or after it. The bound is raised on the
-  client's session, which then reads at `MAJORITY` at or after it.
+- A client is one causal session: see [Causal session](#causal-session).
+  `BeginOptions::after` adds a bound of the caller's own on top of it.
+
+## Causal session
+
+A client keeps the largest causal receipt it has received: from its commits,
+its statements, its schema publications and the operations it resolved. Every
+later transaction and statement of that client reads at `MAJORITY` at or
+after it, without the caller passing anything, and this holds when the client
+replaces its connection to the group. A write is therefore read by the same
+client's next transaction, and a ready schema publication is in force for it.
+
+Two clients are independent sessions and do not wait for each other. To carry
+a dependency from one to another, hand over the bookmark:
+
+```rust
+let bookmark = writer.causal_bookmark();     // a CausalToken
+reader.advance_causal_bookmark(bookmark);    // reader now sees writer's writes
+```
+
+`execute_causal_write` / `execute_causal_read` return and accept the same
+tokens explicitly.
 
 ### Conditional commits
 
@@ -153,19 +171,36 @@ let publication = client
             vec![schema::property("email", ScalarType::String, true)],
         )],
         constraints: vec![schema::unique("account_email", "Account", ["email"])],
+        ready_wait: Some(Duration::from_secs(30)),
         ..SchemaPackage::default()
     })
     .await?;
-let readiness = client
-    .await_schema(&publication.operations(), Duration::from_secs(30))
-    .await?;
+if publication.is_ready() {
+    let mut tx = client.begin().await?;   // the schema is in force here
+    tx.execute("CREATE (:Account {email: 'a@example.com'})").await?;
+}
 ```
 
-The package is published in one catalog change or none; an equal package
-changes nothing. Acceptance is not readiness: a uniqueness is enforced on
-every write from publication and proved over the stored data by its index
-build, which `await_schema` waits for. The declaration messages are the
-protocol's own, re-exported from `coordinode_client::schema`.
+- The package is published in one catalog change or none; an equal package
+  changes nothing and answers at once.
+- The call answers once the publication committed, with each object's
+  readiness: `Ready`, `Pending` (its background work still running) or
+  `Failed`. Acceptance is not readiness: a uniqueness is enforced on every
+  write from publication and proved over the stored data by its index build.
+- `ready_wait` waits that long at most, within the call, for that work. When it
+  runs out the call still succeeds: the publication stands, the work goes on,
+  and `pending()` names it with its `operation`. Nothing is cancelled. Without
+  `ready_wait` the call answers right after the publication.
+- Work left running needs no client: `await_schema(&operations, wait)` from any
+  connection, later or after a restart, reports where it stands.
+- Work that ended without putting an object in force fails the call with
+  `ClientError::SchemaFailed`, carrying the publication (the other objects as
+  reported).
+- The answer's receipt joins the client's causal session, so its next
+  transaction sees every object reported ready.
+
+The declaration messages are the protocol's own, re-exported from
+`coordinode_client::schema`.
 
 ## Typed errors
 

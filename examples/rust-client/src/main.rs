@@ -1,6 +1,6 @@
 //! An application on the official Rust client.
 //!
-//! It publishes a schema and waits for it, runs an interactive transaction
+//! It publishes a schema in one call, runs an interactive transaction
 //! that returns a generated ID before its decision and rolls it back, commits
 //! a change only while the node is still at the version it read, and runs a
 //! write as an operation whose outcome it can resolve after a lost answer.
@@ -26,7 +26,8 @@ async fn main() -> Result<(), ClientError> {
         .build()
         .await?;
 
-    // Schema: one strict label and its uniqueness, waited on until in force.
+    // Schema: one strict label and its uniqueness, in one call that waits up
+    // to 30 s for them to be in force.
     let publication = client
         .publish_schema(SchemaPackage {
             labels: vec![schema::label(
@@ -38,18 +39,23 @@ async fn main() -> Result<(), ClientError> {
                 ],
             )],
             constraints: vec![schema::unique("account_email", "Account", ["email"])],
+            ready_wait: Some(Duration::from_secs(30)),
             ..SchemaPackage::default()
         })
         .await?;
-    let readiness = client
-        .await_schema(&publication.operations(), Duration::from_secs(30))
-        .await?;
-    println!(
-        "schema in force: {}",
-        readiness.iter().all(|r| r.is_ready())
-    );
+    if !publication.is_ready() {
+        // The work goes on without this call; follow it from any connection.
+        let operations = publication.operations();
+        println!("schema still being put in force: {operations:?}");
+        let readiness = client
+            .await_schema(&operations, Duration::from_secs(300))
+            .await?;
+        println!("in force: {}", readiness.iter().all(|r| r.is_ready()));
+    }
 
-    // A generated ID before the decision, then an explicit rollback.
+    // A generated ID before the decision, then an explicit rollback. The
+    // transaction is in the client's causal session: it sees the schema the
+    // publication reported ready, with nothing passed.
     let mut tx = client.begin().await?;
     let rows = tx
         .execute("CREATE (a:Account {email: 'draft@example.com'}) RETURN id(a) AS id")

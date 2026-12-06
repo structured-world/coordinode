@@ -5,8 +5,10 @@
 //! The declarations are the protocol's own messages, re-exported here; the
 //! helpers build the common ones. Acceptance is not readiness: a uniqueness is
 //! enforced on every write from publication, and proved over the stored data
-//! by its index build, which [`crate::CoordinodeClient::await_schema`] waits
-//! for.
+//! by its index build. One call publishes and, with
+//! [`SchemaPackage::ready_wait`], waits for that work too; its receipt joins
+//! the client's causal session, so a transaction begun next sees the schema
+//! in force.
 //!
 //! ```no_run
 //! # tokio_test::block_on(async {
@@ -23,15 +25,16 @@
 //!             vec![schema::property("email", ScalarType::String, true)],
 //!         )],
 //!         constraints: vec![schema::unique("user_email", "User", ["email"])],
+//!         ready_wait: Some(Duration::from_secs(30)),
 //!         ..SchemaPackage::default()
 //!     })
 //!     .await
 //!     .unwrap();
-//! let ready = client
-//!     .await_schema(&publication.operations(), Duration::from_secs(30))
-//!     .await
-//!     .unwrap();
-//! # let _ = ready;
+//! if publication.is_ready() {
+//!     let mut tx = client.begin().await.unwrap();
+//!     tx.execute("CREATE (:User {email: 'a@example.com'})").await.unwrap();
+//!     # let _ = tx;
+//! }
 //! # })
 //! ```
 
@@ -57,6 +60,11 @@ pub struct SchemaPackage {
     /// The client operation the publication is, so it takes effect at most
     /// once however it is retried.
     pub operation: Option<OperationRef>,
+    /// How long, at most, the call waits after the publication for its
+    /// background work to put the objects in force. `None`: the call answers
+    /// once the publication committed. Running out answers the same way,
+    /// with the work still running named per object; nothing is cancelled.
+    pub ready_wait: Option<std::time::Duration>,
 }
 
 impl SchemaPackage {
@@ -66,6 +74,7 @@ impl SchemaPackage {
             edge_types: self.edge_types,
             constraints: self.constraints,
             operation: self.operation.map(OperationRef::to_proto),
+            ready_wait: self.ready_wait.map(duration),
         }
     }
 }
@@ -84,8 +93,14 @@ pub struct PublishedObject {
     /// For a constraint, where it is in its life.
     pub constraint_state: ConstraintState,
     /// The background work putting the object in force; `None` when it is
-    /// in force already.
+    /// in force already. Inspect it later, from any connection, with
+    /// [`crate::CoordinodeClient::await_schema`].
     pub operation: Option<u64>,
+    /// Where the object stood when the call answered.
+    pub readiness: SchemaReadinessState,
+    /// Why its work failed, for [`SchemaReadinessState::Failed`]; empty
+    /// otherwise.
+    pub failure: String,
 }
 
 /// What a publication did.
@@ -97,12 +112,19 @@ pub struct Publication {
     /// Every declared object: labels, then edge types, then constraints, each
     /// in request order.
     pub objects: Vec<PublishedObject>,
+    /// A causal receipt covering the publication and the activation of every
+    /// object ready in this answer. The client's session holds it already;
+    /// another client sees those objects by advancing its bookmark to it.
+    pub receipt: crate::CausalToken,
 }
 
 impl Publication {
     pub(crate) fn from_proto(response: wire::PublishSchemaResponse) -> Self {
         Self {
             committed: response.committed,
+            receipt: crate::CausalToken::from(
+                response.receipt.as_ref().map_or(0, |r| r.operation_time),
+            ),
             objects: response
                 .objects
                 .into_iter()
@@ -110,12 +132,36 @@ impl Publication {
                     kind: object.kind(),
                     disposition: object.disposition(),
                     constraint_state: object.constraint_state(),
+                    readiness: object.readiness(),
                     name: object.name,
                     revision: object.revision,
                     operation: object.operation,
+                    failure: object.failure,
                 })
                 .collect(),
         }
+    }
+
+    /// Whether every object was in force when the call answered.
+    pub fn is_ready(&self) -> bool {
+        self.objects
+            .iter()
+            .all(|object| object.readiness == SchemaReadinessState::Ready)
+    }
+
+    /// The objects whose background work was still running.
+    pub fn pending(&self) -> impl Iterator<Item = &PublishedObject> {
+        self.objects
+            .iter()
+            .filter(|object| object.readiness == SchemaReadinessState::Pending)
+    }
+
+    /// The objects whose background work ended without putting them in
+    /// force, each with its failure.
+    pub fn failed(&self) -> impl Iterator<Item = &PublishedObject> {
+        self.objects
+            .iter()
+            .filter(|object| object.readiness == SchemaReadinessState::Failed)
     }
 
     /// The background operations of the publication, without repeats, in

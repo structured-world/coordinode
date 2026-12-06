@@ -56,6 +56,7 @@ fn request() -> schema::PublishSchemaRequest {
             scope: None,
         }],
         operation: None,
+        ready_wait: None,
     }
 }
 

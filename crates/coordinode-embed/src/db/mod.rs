@@ -2449,6 +2449,31 @@ impl Database {
         Timestamp::from_raw(seqno)
     }
 
+    /// The causal receipt a durable read taken now is answered with: every
+    /// commit applied here by the moment of the call, and nothing a member
+    /// applying the same log cannot be brought to. A read or transaction
+    /// bounded by it sees what was in force here when it was taken, an
+    /// activation of background schema work included.
+    ///
+    /// It is the read's receipt rather than a clock reading: a timestamp from
+    /// the clock can be later than every commit, and an idle group never
+    /// closes a bound up to it, so a read bounded by it would never be ready.
+    ///
+    /// ```
+    /// let dir = tempfile::tempdir().unwrap();
+    /// let db = coordinode_embed::Database::open(dir.path()).unwrap();
+    /// let before = db.causal_receipt();
+    /// assert!(db.causal_receipt() >= before);
+    /// ```
+    pub fn causal_receipt(&self) -> u64 {
+        // The pin only keeps the view's history for the duration of the call.
+        let mut pin = None;
+        let view = self.fresh_pinned_read_ts(&mut pin, true).as_raw();
+        let ceiling = self.engine.observed_commit_ceiling(view);
+        view.checked_sub(1)
+            .map_or(0, |through| ceiling.map_or(through, |c| through.min(c)))
+    }
+
     /// The version of a node: the timestamp of the commit that last wrote it,
     /// or `None` when there is no such node.
     ///

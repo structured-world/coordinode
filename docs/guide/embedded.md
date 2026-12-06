@@ -1163,7 +1163,7 @@ fn declare_schema(db: &Database) -> Result<bool, DatabaseError> {
 - **Lost replies.** `Database::publish_schema_as(package, &descriptor)` publishes as a client operation: a retry of a publication that committed is answered with `OperationSettled` and its outcome instead of publishing again.
 - **Bounded.** A package carries at most `MAX_SCHEMA_PACKAGE_DECLARATIONS` (4096) declarations; a larger one is refused, never split into several commits.
 
-`define_label`, `create_label_schema`, `define_edge_type` and `create_edge_type_schema` publish one object through the same core. A single-object call that publishes a candidate waits for its proof within the statement wait (`index_build_statement_wait_secs`), as `CREATE CONSTRAINT` waits for its build. Over gRPC the package is `SchemaService.PublishSchema`, awaited with `AwaitSchema`.
+`define_label`, `create_label_schema`, `define_edge_type` and `create_edge_type_schema` publish one object through the same core. A single-object call that publishes a candidate waits for its proof within the statement wait (`index_build_statement_wait_secs`), as `CREATE CONSTRAINT` waits for its build. Over gRPC the package is `SchemaService.PublishSchema`: one call publishes, waits up to its `ready_wait` (within its deadline, after the publication committed, cancelling nothing when it runs out), and answers with each object's readiness and a causal receipt (`Database::causal_receipt` taken once readiness is known), so a read or transaction bounded by it sees every object reported ready. `AwaitSchema` follows work left running from any connection.
 
 ### Unordered members of a document
 

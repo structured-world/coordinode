@@ -934,8 +934,10 @@ must have exactly that type: a float is not an `INTEGER`.
   `ListConstraints`, or `/v2/graph/schema/constraints` over REST); each one
   reports its state and the index it owns. A label definition there carries no
   uniqueness: a unique property is a constraint. `PublishSchema` declares
-  labels, edge types and constraints together in one catalog change, and
-  `AwaitSchema` waits for the work putting them in force (see
+  labels, edge types and constraints together in one catalog change and
+  answers with each object's readiness and a causal receipt; its
+  `ready_wait` waits a bounded time for the work putting them in force, and
+  `AwaitSchema` follows work left running from any connection (see
   [Embedded: declaring the schema](../guide/embedded#declaring-the-schema)
   for the semantics, which are the same).
 - A `COLUMNAR` table cannot take a constraint: its rows are written outside

@@ -900,6 +900,33 @@ fn published_to_proto(o: &PublishedObject) -> schema::PublishedSchemaObject {
             Some(ConstraintState::Active) => schema::ConstraintState::Active,
         } as i32,
         operation: o.operation.map(GenerationId::as_raw),
+        // Filled in by the caller once the readiness is known.
+        readiness: schema::SchemaReadinessState::Unspecified as i32,
+        failure: String::new(),
+    }
+}
+
+/// Where `o` stands in `readiness`. An edge type has no background work: it
+/// is in force once published.
+fn readiness_of(
+    o: &PublishedObject,
+    readiness: &coordinode_embed::SchemaReadiness,
+) -> (schema::SchemaReadinessState, String) {
+    use schema::SchemaReadinessState as S;
+    if o.object == CatalogObject::EdgeType {
+        return (S::Ready, String::new());
+    }
+    match readiness
+        .objects
+        .iter()
+        .find(|(object, name, _)| *object == o.object && *name == o.name)
+        .map(|(_, _, state)| state)
+    {
+        Some(Readiness::Ready) => (S::Ready, String::new()),
+        Some(Readiness::Pending) => (S::Pending, String::new()),
+        Some(Readiness::Failed(why)) => (S::Failed, why.clone()),
+        // Every published object but an edge type is reported.
+        None => (S::Pending, String::new()),
     }
 }
 
@@ -972,9 +999,13 @@ impl schema::schema_service_server::SchemaService for SchemaServiceImpl {
         request: Request<schema::PublishSchemaRequest>,
     ) -> Result<Response<schema::PublishSchemaResponse>, Status> {
         let database = self.databases.for_call(request.metadata())?;
+        // The wait after the publication spends what is left of the call's
+        // own deadline, counted from its receipt.
+        let deadline = super::cypher::grpc_deadline(request.metadata());
         let mut req = request.into_inner();
         let operation =
             super::operation::optional_descriptor("operation", req.operation.take().as_ref())?;
+        let ready_wait = wait_from_proto("ready_wait", req.ready_wait.take())?;
         let package = package_from_proto(req)?;
         let published = super::blocking(|| -> Result<SchemaPublication, Status> {
             // Shared: publication commits through the catalog's own guards,
@@ -986,9 +1017,43 @@ impl schema::schema_service_server::SchemaService for SchemaServiceImpl {
             }
             .map_err(db_error_to_status)
         })?;
+        // Outside the publication, which has committed: a wait that runs out
+        // leaves it standing and cancels nothing. Zero reports where each
+        // object stands now.
+        let wait =
+            ready_wait
+                .unwrap_or(Duration::ZERO)
+                .min(deadline.map_or(Duration::MAX, |end| {
+                    end.saturating_duration_since(std::time::Instant::now())
+                }));
+        let (readiness, receipt) = super::blocking(|| {
+            let db = database.read();
+            let readiness = db
+                .await_schema(&published, wait)
+                .map_err(db_error_to_status)?;
+            // Taken after the readiness was established, as a read taken then
+            // would be answered: the activation of each object reported READY
+            // is under it.
+            let receipt = db.causal_receipt();
+            Ok::<_, Status>((readiness, receipt))
+        })?;
         Ok(Response::new(schema::PublishSchemaResponse {
             committed: published.committed,
-            objects: published.objects.iter().map(published_to_proto).collect(),
+            objects: published
+                .objects
+                .iter()
+                .map(|o| {
+                    let mut object = published_to_proto(o);
+                    let (state, failure) = readiness_of(o, &readiness);
+                    object.readiness = state as i32;
+                    object.failure = failure;
+                    object
+                })
+                .collect(),
+            receipt: Some(crate::proto::replication::CausalReceipt {
+                operation_time: receipt,
+                position: None,
+            }),
         }))
     }
 
