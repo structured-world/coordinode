@@ -2104,6 +2104,16 @@ fn a_routed_statement_queued_past_its_deadline_ends_unrun_on_the_member() {
         let blocker = tokio::task::spawn_blocking(move || held.recv());
         let limit = Duration::from_millis(200);
         send(1, create("Late", Some(open), limit));
+        // Counted from when the member has it: it holds a slot then, its
+        // end already fixed.
+        let arrived = std::time::Instant::now() + Duration::from_secs(10);
+        while slots.available() != 1 {
+            assert!(
+                std::time::Instant::now() < arrived,
+                "never reached the member"
+            );
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
         // Its end passes while it waits for the blocking pool.
         tokio::time::sleep(limit * 2).await;
         release.send(()).expect("release");
@@ -2136,9 +2146,9 @@ fn a_routed_statement_queued_past_its_deadline_ends_unrun_on_the_member() {
                 .get("c")
                 .cloned()
         };
-        // Whatever the transaction holds is committed now, if it still can
-        // be: nothing of the late statement is in it.
-        let _ = router
+        // The failed statement ended its transaction: a commit of it is
+        // refused as aborted for that reason, and applies nothing.
+        let refused = router
             .commit(RoutedCommit {
                 namespace: namespace.to_owned(),
                 actor: ActingContext::Trusted,
@@ -2149,6 +2159,16 @@ fn a_routed_statement_queued_past_its_deadline_ends_unrun_on_the_member() {
                 overlap_wait: None,
             })
             .await;
+        assert!(
+            matches!(
+                refused,
+                Err(DatabaseError::TransactionAborted {
+                    id,
+                    end: TransactionEnd::StatementFailed,
+                }) if id == open
+            ),
+            "{refused:?}"
+        );
         assert_eq!(
             count("Late"),
             Some(Value::Int(0)),
