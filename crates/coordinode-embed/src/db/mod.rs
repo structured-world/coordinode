@@ -2449,15 +2449,17 @@ impl Database {
         Timestamp::from_raw(seqno)
     }
 
-    /// The causal receipt a durable read taken now is answered with: every
-    /// commit applied here by the moment of the call, and nothing a member
-    /// applying the same log cannot be brought to. A read or transaction
-    /// bounded by it sees what was in force here when it was taken, an
-    /// activation of background schema work included.
+    /// A causal receipt covering every commit applied here by the moment of
+    /// the call, and nothing a member applying the same log cannot be brought
+    /// to. A read or transaction bounded by it sees what was in force here
+    /// when it was taken, an activation of background schema work included.
     ///
-    /// It is the read's receipt rather than a clock reading: a timestamp from
-    /// the clock can be later than every commit, and an idle group never
-    /// closes a bound up to it, so a read bounded by it would never be ready.
+    /// It is not cut at a read view: a durable view steps back below a commit
+    /// still in flight, which leaves out a later commit already applied. On a
+    /// replicated member it is the observed commit ceiling, which covers every
+    /// applied entry and which the closed bound reaches; not the clock, which
+    /// an idle group never closes a bound up to. Standalone it is the clock,
+    /// which a bounded read meets once the commits under it have landed.
     ///
     /// ```
     /// let dir = tempfile::tempdir().unwrap();
@@ -2466,12 +2468,13 @@ impl Database {
     /// assert!(db.causal_receipt() >= before);
     /// ```
     pub fn causal_receipt(&self) -> u64 {
-        // The pin only keeps the view's history for the duration of the call.
-        let mut pin = None;
-        let view = self.fresh_pinned_read_ts(&mut pin, true).as_raw();
-        let ceiling = self.engine.observed_commit_ceiling(view);
-        view.checked_sub(1)
-            .map_or(0, |through| ceiling.map_or(through, |c| through.min(c)))
+        // One clock stamps every commit here, so it is at or above each one
+        // applied by now.
+        let now = self.oracle.current().as_raw();
+        // The ceiling takes an exclusive view; at the top of the domain there
+        // is nothing above `now` to include.
+        let view = now.checked_add(1).unwrap_or(now);
+        self.engine.observed_commit_ceiling(view).unwrap_or(now)
     }
 
     /// The version of a node: the timestamp of the commit that last wrote it,

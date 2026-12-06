@@ -71,21 +71,31 @@ async fn count(client: &mut CoordinodeClient, query: &str, after: CausalToken) -
     int(&rows, "c")
 }
 
-/// A strict `Account` label and its uniqueness on `email`.
-fn accounts(ready_wait: Option<Duration>) -> SchemaPackage {
+/// A strict `label` and its uniqueness on `email`, named `<label>_email` in
+/// lower case.
+fn keyed(label: &str, ready_wait: Option<Duration>) -> SchemaPackage {
     SchemaPackage {
         labels: vec![schema::label(
-            "Account",
+            label,
             SchemaMode::Strict,
             vec![
                 schema::property("email", ScalarType::String, true),
                 schema::property("level", ScalarType::Int64, false),
             ],
         )],
-        constraints: vec![schema::unique("account_email", "Account", ["email"])],
+        constraints: vec![schema::unique(
+            format!("{}_email", label.to_lowercase()),
+            label,
+            ["email"],
+        )],
         ready_wait,
         ..SchemaPackage::default()
     }
+}
+
+/// A strict `Account` label and its uniqueness `account_email`.
+fn accounts(ready_wait: Option<Duration>) -> SchemaPackage {
+    keyed("Account", ready_wait)
 }
 
 /// Publish `package`, retrying a catalog conflict: it refuses the whole
@@ -116,10 +126,16 @@ async fn publish_accounts(client: &mut CoordinodeClient) {
     let constraint = publication.object("account_email").expect("the constraint");
     assert_eq!(constraint.kind, schema::SchemaObjectKind::Constraint);
     assert_eq!(constraint.readiness, SchemaReadinessState::Ready);
+}
 
-    // The same package again changes nothing, starts nothing, and answers
-    // ready at once without being asked to wait.
-    let again = publish(client, accounts(None)).await;
+/// The same package published again changes nothing, starts nothing, and
+/// answers ready at once without being asked to wait.
+#[tokio::test]
+async fn an_identical_publication_is_ready_at_once() {
+    let server = CoordinodeProcess::start().await;
+    let mut client = client(&server).await;
+    publish_accounts(&mut client).await;
+    let again = publish(&mut client, accounts(None)).await;
     assert!(!again.committed, "{again:?}");
     assert!(
         again
@@ -833,18 +849,41 @@ async fn a_write_is_read_by_the_same_client_over_a_new_connection() {
     assert_eq!(int(&rows, "c"), 1, "a plain statement sees it too");
 }
 
-/// Background schema work outlives the call that started it. A uniqueness
-/// whose build waits behind an open transaction is submitted once with a
-/// finite wait: the call answers when the wait runs out, the publication
-/// committed and the build named, still running. The submitting client goes
-/// away; a fresh connection finds the same build running, and once the
-/// transaction ends, a fresh connection finds it done, with nothing
-/// submitted again.
+/// Submit `package` once while its build is held, and check the answer: the
+/// publication committed, its uniqueness `constraint` still being built and
+/// named by its operation. Returns the operations and how long the call took.
+async fn submit_held(
+    client: &mut CoordinodeClient,
+    package: SchemaPackage,
+    constraint: &str,
+) -> (Vec<u64>, Duration) {
+    let started = std::time::Instant::now();
+    let publication = publish(client, package).await;
+    let took = started.elapsed();
+    assert!(publication.committed, "{publication:?}");
+    let object = publication.object(constraint).expect("the constraint");
+    assert_eq!(
+        object.readiness,
+        SchemaReadinessState::Pending,
+        "{publication:?}"
+    );
+    assert!(object.operation.is_some(), "{publication:?}");
+    assert!(!publication.is_ready());
+    (publication.operations(), took)
+}
+
+/// Background schema work outlives the call that started it. Uniqueness
+/// builds wait behind an open transaction. One package is submitted with no
+/// wait: the call answers at once. Another is submitted with a finite wait:
+/// the call answers when the wait runs out. Both publications committed with
+/// their builds named and still running. The submitting client goes away; a
+/// fresh connection finds the builds running, and once the transaction ends,
+/// a fresh connection finds them done, with nothing submitted again.
 #[tokio::test]
 async fn background_schema_work_is_followed_from_a_fresh_connection() {
     let server = CoordinodeProcess::start().await;
     let mut holder = client(&server).await;
-    // A transaction open before the index: the build waits for it to end.
+    // A transaction open before the indexes: their builds wait for it to end.
     let mut held = holder.begin().await.expect("begin");
     held.execute("MATCH (n) RETURN count(n) AS c")
         .await
@@ -852,22 +891,24 @@ async fn background_schema_work_is_followed_from_a_fresh_connection() {
 
     let ops = {
         let mut submitter = client(&server).await;
-        let started = std::time::Instant::now();
-        let publication = publish(&mut submitter, accounts(Some(Duration::from_millis(500)))).await;
+        let (mut ops, took) = submit_held(&mut submitter, accounts(None), "account_email").await;
         assert!(
-            started.elapsed() < Duration::from_secs(10),
-            "the call returned while the build was held"
+            took < Duration::from_secs(5),
+            "with no wait the call answers once published, took {took:?}"
         );
-        assert!(publication.committed, "{publication:?}");
-        let constraint = publication.object("account_email").expect("the constraint");
-        assert_eq!(
-            constraint.readiness,
-            SchemaReadinessState::Pending,
-            "{publication:?}"
+        let finite = Duration::from_millis(500);
+        let (more, took) = submit_held(
+            &mut submitter,
+            keyed("Member", Some(finite)),
+            "member_email",
+        )
+        .await;
+        assert!(
+            took >= finite && took < Duration::from_secs(10),
+            "a finite wait answers when it runs out, took {took:?}"
         );
-        assert!(constraint.operation.is_some(), "{publication:?}");
-        assert!(!publication.is_ready());
-        publication.operations()
+        ops.extend(more);
+        ops
         // The submitting client and its connection end here.
     };
 
@@ -879,8 +920,10 @@ async fn background_schema_work_is_followed_from_a_fresh_connection() {
     assert!(
         still
             .iter()
-            .any(|r| r.state == SchemaReadinessState::Pending),
-        "the build waits behind the open transaction: {still:?}"
+            .filter(|r| r.state == SchemaReadinessState::Pending)
+            .count()
+            >= 2,
+        "both builds wait behind the open transaction: {still:?}"
     );
 
     held.rollback().await.expect("end the transaction");
@@ -891,4 +934,59 @@ async fn background_schema_work_is_followed_from_a_fresh_connection() {
         .await
         .expect("inspect again");
     assert!(done.iter().all(|r| r.is_ready()), "{done:?}");
+}
+
+/// Background work that cannot put its object in force fails the call
+/// typed: stored duplicates fail the uniqueness build, and the client
+/// returns `SchemaFailed` carrying the publication, the constraint failed
+/// with its build's reason, the label in force beside it. A fresh connection
+/// inspecting the same operation finds it failed for the same cause, which
+/// is not the answer for an operation the server knows nothing of.
+#[tokio::test]
+async fn failed_background_work_is_a_typed_refusal() {
+    let server = CoordinodeProcess::start().await;
+    let mut client = client(&server).await;
+    let mut tx = client.begin().await.expect("begin");
+    tx.execute("CREATE (:Account {email: 'twice@x'}), (:Account {email: 'twice@x'})")
+        .await
+        .expect("seed duplicates");
+    tx.commit(CommitOptions::default()).await.expect("commit");
+
+    let error = client
+        .publish_schema(accounts(Some(Duration::from_secs(30))))
+        .await
+        .expect_err("the build fails on the stored duplicates");
+    let ClientError::SchemaFailed { publication } = error else {
+        panic!("expected a failed schema, got {error}");
+    };
+    assert!(publication.committed, "{publication:?}");
+    let constraint = publication.object("account_email").expect("the constraint");
+    assert_eq!(
+        constraint.readiness,
+        SchemaReadinessState::Failed,
+        "{publication:?}"
+    );
+    assert!(!constraint.failure.is_empty(), "{publication:?}");
+    let label = publication.object("Account").expect("the label");
+    assert_eq!(
+        label.readiness,
+        SchemaReadinessState::Ready,
+        "{publication:?}"
+    );
+    let operation = constraint.operation.expect("the build");
+
+    let mut fresh = client_at(server.endpoint()).await;
+    let inspected = fresh
+        .await_schema(&[operation], Duration::ZERO)
+        .await
+        .expect("inspect");
+    assert_eq!(inspected[0].state, SchemaReadinessState::Failed);
+    let unknown = fresh
+        .await_schema(&[u64::MAX - 1], Duration::ZERO)
+        .await
+        .expect("inspect an unknown operation");
+    assert_ne!(
+        inspected[0].failure, unknown[0].failure,
+        "the build's own failure, not an unknown operation's"
+    );
 }

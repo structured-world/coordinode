@@ -2824,6 +2824,66 @@ fn an_ordinary_read_does_not_wait_for_a_commit_in_flight() {
         .expect("met once the commit is no longer in flight");
 }
 
+/// A causal receipt covers every commit applied when it is taken, also one
+/// stamped above a commit still in flight. A durable view then steps back
+/// below that commit, so a receipt cut at the view would name a time before
+/// the later commit, and a read bounded by it could miss what was in force
+/// (a schema activation landing beside an unrelated slow commit). The
+/// receipt stays reachable: a read bounded by it waits for the commit in
+/// flight, then sees the later one.
+#[test]
+fn a_causal_receipt_covers_a_commit_above_one_in_flight() {
+    use coordinode_core::txn::read_concern::{ReadConcern, ReadConcernLevel, Readiness};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = Database::open(dir.path()).expect("open");
+    let pending = Arc::clone(db.engine().pending_commits());
+    let (in_flight, admission) = pending
+        .admit_allocated(|| db.oracle.next().as_raw(), Vec::new(), Vec::new(), None)
+        .expect("admit an unrelated commit");
+
+    let created = db
+        .execute_cypher_shared(
+            "CREATE (n:Later) RETURN id(n) AS id",
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("a commit above the one in flight");
+    let node = coordinode_core::graph::node::NodeId::from_raw(created_id(&created.rows));
+    let landed = db.node_version(node).expect("read").expect("the node");
+    assert!(landed > in_flight, "{landed} is stamped above {in_flight}");
+
+    let receipt = db.causal_receipt();
+    assert!(
+        receipt >= landed,
+        "receipt {receipt} leaves out the commit at {landed}"
+    );
+
+    let bounded = ReadConcern {
+        level: ReadConcernLevel::Majority,
+        after_ts: Some(receipt),
+        readiness: Readiness::IMMEDIATE,
+        ..ReadConcern::default()
+    };
+    let refused =
+        db.execute_cypher_shared("MATCH (n:Later) RETURN n", None, None, Some(&bounded), None);
+    assert!(
+        matches!(refused, Err(DatabaseError::ReadNotReady { .. })),
+        "not ready while the earlier commit is in flight: {refused:?}"
+    );
+    drop(admission);
+    let rows = db
+        .execute_cypher_shared("MATCH (n:Later) RETURN n", None, None, Some(&bounded), None)
+        .expect("met once the earlier commit is no longer in flight");
+    assert_eq!(
+        rows.rows.len(),
+        1,
+        "the later commit is in the bounded view"
+    );
+}
+
 /// On a replicated member a read bounded at a commit still registered in
 /// flight waits for it within the read's wait, as on a standalone store: the
 /// commit is applied through the log, and only its writer has not withdrawn

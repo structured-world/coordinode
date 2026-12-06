@@ -1,6 +1,6 @@
 ---
 title: Rust client
-description: The official Rust client for CoordiNode over the network: interactive transactions, conditional commits, operation identity and recovery, schema publication and typed errors.
+description: "The official Rust client for CoordiNode over the network: interactive transactions, conditional commits, operation identity and recovery, schema publication and typed errors."
 ---
 
 # Rust client
