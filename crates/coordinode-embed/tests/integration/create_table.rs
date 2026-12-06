@@ -202,8 +202,22 @@ fn a_stopped_columnar_table_refuses_its_statements_and_not_the_graphs() {
             coordinode_storage::engine::config::Tier::Warm,
         ),
     ]);
-    config.backpressure.l0_slowdown = 2;
+    // The table slows down at its first run and stops at its third. How many
+    // runs its tables make is the LSM's layout: it lays L0 out again on every
+    // flush, so one table can take it from one run to three. A statement's
+    // single table always takes it from none to one, so the slowdown is seen
+    // on the way to the stop whatever that layout does.
+    config.backpressure.l0_slowdown = 1;
     config.backpressure.l0_stop = 3;
+    let verdict_of = |runs: usize| {
+        if runs >= 3 {
+            WritePressure::Stop
+        } else if runs >= 1 {
+            WritePressure::Slowdown
+        } else {
+            WritePressure::None
+        }
+    };
     // Every statement's rows outgrow the memtable and are flushed as a run
     // of their own, and nothing compacts the runs away.
     config.max_write_buffer_bytes = 4 * 1024;
@@ -228,16 +242,7 @@ fn a_stopped_columnar_table_refuses_its_statements_and_not_the_graphs() {
         use lsm_tree::AbstractTree;
         coordinode_storage::engine::partition::Partition::all()
             .iter()
-            .map(|&p| {
-                let runs = db.engine().tree(p).expect("tree").l0_run_count();
-                if runs >= 3 {
-                    WritePressure::Stop
-                } else if runs >= 2 {
-                    WritePressure::Slowdown
-                } else {
-                    WritePressure::None
-                }
-            })
+            .map(|&p| verdict_of(db.engine().tree(p).expect("tree").l0_run_count()))
             .max_by_key(|w| match w {
                 WritePressure::None => 0,
                 WritePressure::Slowdown => 1,
@@ -281,6 +286,13 @@ fn a_stopped_columnar_table_refuses_its_statements_and_not_the_graphs() {
     // The table's runs once each statement settled: names the step that
     // skipped the slowdown, if one does.
     let mut settled_runs = Vec::new();
+    let table_tables = |db: &Database| {
+        use lsm_tree::AbstractTree;
+        db.engine()
+            .columnar_table_tree("Event")
+            .expect("the table")
+            .table_count()
+    };
     while db.engine().columnar_write_pressure("Event") != WritePressure::Stop {
         if !slowed && db.engine().columnar_write_pressure("Event") == WritePressure::Slowdown {
             judged_alone(&db, WritePressure::Slowdown);
@@ -290,34 +302,34 @@ fn a_stopped_columnar_table_refuses_its_statements_and_not_the_graphs() {
             std::time::Instant::now() < deadline,
             "{written} statements never stopped the table"
         );
-        match db.execute_cypher(&insert) {
-            Ok(_) => written += 1,
+        let tables_before = table_tables(&db);
+        let landed = match db.execute_cypher(&insert) {
+            Ok(_) => {
+                written += 1;
+                true
+            }
             // The verdict latched between the check and the statement.
-            Err(DatabaseError::WriteBackpressure) => {}
+            Err(DatabaseError::WriteBackpressure) => false,
             Err(e) => panic!("{e}"),
-        }
-        // The statement's run lands and the monitor latches the verdict its
-        // runs give before the next statement: runs grow one at a time, so
-        // the table is seen at two runs, its slowdown, on the way to three.
-        // Two flushes landing between two of the monitor's passes would skip
-        // it otherwise.
+        };
+        // The statement's table lands and the monitor latches the verdict its
+        // runs give before the next statement, so the slowdown the first
+        // table gives is seen before a later one stops the table. Two flushes
+        // landing between two of the monitor's passes could skip it otherwise.
         let settle = std::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
             use lsm_tree::AbstractTree;
             let tree = db.engine().columnar_table_tree("Event").expect("the table");
             let runs = tree.l0_run_count();
-            let expected = if runs >= 3 {
-                WritePressure::Stop
-            } else if runs >= 2 {
-                WritePressure::Slowdown
-            } else {
-                WritePressure::None
-            };
-            // The row left the active memtable (it outgrows the threshold, so
-            // the monitor rotates it) and its sealed memtable is flushed:
-            // before the monitor's pass the row is still active, no memtable
-            // is sealed, and the run it will make is not counted yet.
-            if tree.active_memtable().size() < body.len() as u64
+            let expected = verdict_of(runs);
+            // The row outgrows the memtable threshold, so it is flushed as a
+            // table of its own, and with compaction off no table goes away:
+            // the table count has grown past what it was before the
+            // statement. Neither the memtables' counters nor the run count
+            // show it: a row was seen in no memtable while its table had not
+            // landed yet, and a table disjoint from the run before it joins
+            // that run.
+            if (!landed || tree.table_count() > tables_before)
                 && tree.sealed_memtable_count() == 0
                 && db.engine().columnar_write_pressure("Event") == expected
             {
@@ -326,7 +338,10 @@ fn a_stopped_columnar_table_refuses_its_statements_and_not_the_graphs() {
             }
             assert!(
                 std::time::Instant::now() < settle,
-                "at {runs} runs the table's verdict {:?} is not {expected:?}",
+                "at {runs} runs (tables before {tables_before}, landed {landed}, tables {}, active {} B, sealed {}) the table's verdict {:?} is not {expected:?}",
+                tree.table_count(),
+                tree.active_memtable().size(),
+                tree.sealed_memtable_count(),
                 db.engine().columnar_write_pressure("Event")
             );
             std::thread::sleep(std::time::Duration::from_millis(10));
