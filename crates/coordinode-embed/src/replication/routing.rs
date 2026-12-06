@@ -1226,10 +1226,16 @@ impl<E: CommandExecutor> SessionCommands<E> {
             self.running.lock().remove(&call);
         }
         match command {
-            Command::Execute(statement) => {
+            Command::Execute(mut statement) => {
                 let Some(registered) = registered.or_else(|| self.register(call)) else {
                     return;
                 };
+                // What is left after the wait for a slot: its readiness wait
+                // and run share the one limit, not a fresh one from here.
+                if let Some(until) = until {
+                    statement.deadline =
+                        Some(until.saturating_duration_since(std::time::Instant::now()));
+                }
                 self.execute(call, *statement, slot, registered);
             }
             Command::Begin(begin) => {

@@ -1435,6 +1435,122 @@ async fn a_statement_waiting_for_its_turn_ends_with_its_cancel() {
     assert_eq!(slots.available(), 4);
 }
 
+/// A commit waiting for its turn behind a held statement of its transaction,
+/// before it is submitted, ends with a Cancel naming it, and with its own
+/// time running out under a statement timeout: answered while the statement
+/// before it still waits, never submitted, its place passed on, so the
+/// statement after it still runs after the first, and every slot comes back.
+/// Before, the commit waited for its turn whatever came.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_commit_waiting_for_its_turn_ends_with_its_cancel_or_its_time() {
+    for timed in [false, true] {
+        let (gated, _abandoned) = Gated::new();
+        let _opens = OpensGate(Arc::clone(&gated));
+        let four = SlotCount::new(4).expect("slots");
+        let slots = CommandSlots::new(four, four, 0);
+        let registry = Arc::new(SessionRegistry::new());
+        let manager = SessionManager::new(
+            Arc::clone(&gated) as Arc<dyn CursorEngine>,
+            Arc::clone(&registry),
+        )
+        .with_command_slots(slots.clone());
+        let (op_tx, op_rx) = mpsc::channel(64);
+        let (ev_tx, mut ev_rx) = mpsc::channel(64);
+        let run = tokio::spawn(manager.open("test".into()).run(op_rx, ev_tx));
+        if timed {
+            op_tx
+                .send((
+                    9,
+                    SessionOp::Configure(ConnectionSettings {
+                        statement_timeout: Some(StatementTimeout::Limit(
+                            std::time::Duration::from_millis(100),
+                        )),
+                        ..ConnectionSettings::default()
+                    }),
+                ))
+                .await
+                .unwrap();
+        }
+        op_tx
+            .send((1, statement("held first", Some(txid(7)))))
+            .await
+            .unwrap();
+        op_tx
+            .send((
+                2,
+                SessionOp::Commit {
+                    transaction: txid(7),
+                    operation: None,
+                    expect: Vec::new(),
+                    overlap_wait: None,
+                },
+            ))
+            .await
+            .unwrap();
+        op_tx
+            .send((3, statement("third", Some(txid(7)))))
+            .await
+            .unwrap();
+        if !timed {
+            eventually("the three commands are in flight", || {
+                in_flight_of(&registry) == 3
+            })
+            .await;
+            op_tx
+                .send((
+                    4,
+                    SessionOp::Cancel {
+                        target_request_id: 2,
+                    },
+                ))
+                .await
+                .unwrap();
+        }
+        let answered = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if let (2, event) = ev_rx.recv().await.expect("an event") {
+                    return event;
+                }
+            }
+        })
+        .await
+        .expect("the waiting commit is answered while the first still waits");
+        let code = if timed {
+            ErrorCode::DeadlineExceeded
+        } else {
+            ErrorCode::Cancelled
+        };
+        assert!(
+            matches!(&answered, SessionEvent::Error(f) if f.code == code),
+            "{answered:?}"
+        );
+        assert!(gated.order.lock().is_empty(), "nothing ran yet");
+
+        gated.gate.add_permits(16);
+        drop(op_tx);
+        while ev_rx.recv().await.is_some() {}
+        run.await.unwrap();
+        let order = gated.order.lock().clone();
+        assert!(
+            !order.iter().any(|ran| ran == "commit"),
+            "the stopped commit was never submitted: {order:?}"
+        );
+        assert_eq!(
+            order.first().map(String::as_str),
+            Some("held first"),
+            "the first ran first: {order:?}"
+        );
+        if !timed {
+            assert_eq!(
+                order,
+                ["held first", "third"],
+                "the third waited for the first"
+            );
+        }
+        assert_eq!(slots.available(), 4, "every slot came back");
+    }
+}
+
 /// A statement cancelled while it waits for its turn is done: nothing of it
 /// stays behind waiting for the statement before it. With the first held,
 /// twenty statements sent and cancelled one after another leave only the

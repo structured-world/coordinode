@@ -310,9 +310,10 @@ impl Transaction {
         }
         // From here the commit may be submitted: no rollback on drop.
         self.state = State::Ended;
-        // Dropped before its answer, the commit is cancelled: one still
-        // waiting its turn on its keys stops before it is submitted; one past
-        // that is not stopped, and its outcome is resolved by its operation.
+        // Dropped before its answer, the commit asks to be cancelled, if the
+        // queue has room: one still waiting its turn on its keys then stops
+        // before it is submitted; otherwise it runs to its end, and its
+        // outcome is resolved by its operation.
         let mut unanswered = CancelUnanswered {
             link: &self.link,
             id: Some(id),

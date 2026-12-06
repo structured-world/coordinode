@@ -438,9 +438,34 @@ impl Session {
                 // slot or its turn on its keys, before it is submitted.
                 let cancel = self.cancels.register(request_id);
                 self.spawn(out, move |engine, registry, out| async move {
-                    lane.after_previous().await;
-                    // Its time counts from its receipt, as a statement's.
+                    // Its time counts from its receipt, as a statement's, the
+                    // wait for the command before it included.
                     let until = engine.statement_deadline(received, &settings);
+                    // A Cancel naming it or its time running out ends its
+                    // wait for its turn: it was never submitted, passes its
+                    // place to the command before it, so the ones after it
+                    // keep their order, and gives its claim back.
+                    // A turn already there is taken: a Cancel arriving with
+                    // it is met by the commit's own checks before submission.
+                    let stopped = tokio::select! {
+                        biased;
+                        () = lane.after_previous() => None,
+                        () = cancel.flag.thrown() => Some(Failure::new(
+                            ErrorCode::Cancelled,
+                            "the commit was cancelled while it waited for its turn; it was not submitted",
+                        )),
+                        () = time_out_at(until) => Some(Failure::new(
+                            ErrorCode::DeadlineExceeded,
+                            "the commit ran out of time waiting for its turn; it was not submitted",
+                        )),
+                    };
+                    if let Some(failure) = stopped {
+                        lane.pass();
+                        drop(cancel);
+                        let last = Some(SessionEvent::Error(failure));
+                        finish(&out, claim, request_id, last).await;
+                        return;
+                    }
                     let slot = match seated(&engine, &out, claim, until, &cancel.flag).await {
                         Ok(slot) => slot,
                         Err(Unseated { failure, kept }) => {
@@ -1084,6 +1109,14 @@ enum Seat {
     /// A place among its session's commands waiting for an earlier one of
     /// their transaction: it claims its slot once it has its turn.
     AfterEarlier(TurnPlace),
+}
+
+/// Resolves at `until`; never without one.
+async fn time_out_at(until: Option<std::time::Instant>) {
+    match until {
+        Some(until) => tokio::time::sleep_until(tokio::time::Instant::from_std(until)).await,
+        None => std::future::pending().await,
+    }
 }
 
 /// The slot `seat` gives, called once the command has its turn: at once, or

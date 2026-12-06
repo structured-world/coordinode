@@ -74,6 +74,20 @@ impl SessionLink {
         }))
     }
 
+    /// A link with no server behind it: the frames it sends arrive on the
+    /// returned receiver, queued up to `outbound`.
+    #[cfg(test)]
+    pub(crate) fn detached(outbound: usize) -> (Arc<Self>, mpsc::Receiver<ClientFrame>) {
+        let (out, rx) = mpsc::channel(outbound);
+        let link = Arc::new(Self {
+            out,
+            routes: Arc::default(),
+            next_id: AtomicU64::new(1),
+            causal_floor: AtomicU64::new(0),
+        });
+        (link, rx)
+    }
+
     /// Raise the session's causal bound to `after` (a commit timestamp), if
     /// it is not there yet, by a Configure sent on the stream: every command
     /// sent after it, a Begin included, then reads at or after `after`, at

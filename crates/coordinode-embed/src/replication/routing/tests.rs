@@ -1945,6 +1945,57 @@ async fn a_routed_command_without_a_time_limit_waits_for_a_slot() {
     assert_eq!(slots.available(), 1, "every slot came back");
 }
 
+/// A routed statement's one time limit covers its wait for a slot and what
+/// follows: the time it spent waiting at the member is not given again to
+/// its readiness wait and run. The executor receives what is left after the
+/// slot wait. Before, it received the time the ingress sent, whole.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_routed_statement_runs_on_what_its_slot_wait_left() {
+    let executor = Arc::new(Scripted::default());
+    *executor.answer.lock().unwrap() = Some(Script::Rows(RoutedAnswer::default()));
+    let one = SlotCount::new(1).expect("one slot");
+    let slots = CommandSlots::new(one, one, 1);
+    let router =
+        serve_handler(CommandRoutingHandler::new(Arc::clone(&executor)).sharing(slots.clone()))
+            .await;
+    let local = slots
+        .take()
+        .expect("a local command holds the member's one slot");
+    let limit = Duration::from_secs(1);
+    let waiting = router.clone();
+    let pending = tokio::spawn(async move {
+        waiting
+            .execute(
+                RoutedStatement {
+                    deadline: Some(limit),
+                    ..statement(None)
+                },
+                &AdmissionSignal::new(|| {}),
+            )
+            .await
+    });
+    let queued = std::time::Instant::now() + Duration::from_secs(10);
+    while matches!(slots.claim(), Some(Claim::Waiting(_))) {
+        assert!(std::time::Instant::now() < queued, "never waited");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let spent = Duration::from_millis(400);
+    tokio::time::sleep(spent).await;
+    drop(local);
+    tokio::time::timeout(Duration::from_secs(10), pending)
+        .await
+        .expect("it runs once the slot is free")
+        .expect("task")
+        .expect("ran");
+    let left = executor.statements.lock().unwrap()[0]
+        .deadline
+        .expect("a time limit");
+    assert!(
+        left <= limit - spent,
+        "the slot wait was given again: {left:?} of {limit:?} after {spent:?} waiting"
+    );
+}
+
 /// A routed rollback only ends work, so a member out of slots still runs it:
 /// with the member's one slot held by a local command the rollback reaches the
 /// executor, and once the slot is free the next command runs.

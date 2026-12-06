@@ -120,3 +120,62 @@ fn expectations_carry_versions() {
     assert_eq!(Expect::absent(5).to_proto().version, None);
     assert_eq!(Expect::absent(5).to_proto().node_id, 5);
 }
+
+/// A commit dropped before its answer asks the server to cancel exactly that
+/// request, when the outbound queue has room; one answered asks nothing.
+/// With the queue full the attempt is not queued: the commit then runs to its
+/// end and its outcome is resolved by its operation.
+#[test]
+fn a_commit_dropped_before_its_answer_asks_to_cancel_it() {
+    let (link, mut frames) = SessionLink::detached(1);
+    drop(CancelUnanswered {
+        link: &link,
+        id: Some(7),
+    });
+    // A Cancel was queued.
+    let frame = frames.try_recv().unwrap();
+    assert!(
+        matches!(
+            frame.op,
+            Some(client_frame::Op::Cancel(crate::proto::session::Cancel {
+                target_request_id: 7
+            }))
+        ),
+        "{frame:?}"
+    );
+    assert_ne!(frame.request_id, 7, "the Cancel is a request of its own");
+
+    drop(CancelUnanswered {
+        link: &link,
+        id: None,
+    });
+    assert!(
+        frames.try_recv().is_err(),
+        "an answered commit asks nothing"
+    );
+
+    // A full queue: the attempt is dropped, nothing waits on it.
+    assert!(link.try_send(
+        link.fresh_id(),
+        client_frame::Op::Cancel(Default::default())
+    ));
+    drop(CancelUnanswered {
+        link: &link,
+        id: Some(8),
+    });
+    // The frame that filled the queue.
+    let queued = frames.try_recv().unwrap();
+    assert!(
+        !matches!(
+            queued.op,
+            Some(client_frame::Op::Cancel(crate::proto::session::Cancel {
+                target_request_id: 8
+            }))
+        ),
+        "{queued:?}"
+    );
+    assert!(
+        frames.try_recv().is_err(),
+        "the Cancel for 8 was not queued"
+    );
+}
