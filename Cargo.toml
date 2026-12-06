@@ -72,6 +72,10 @@ rust-stemmers = { package = "structured-stemmers", version = "1.2.1" }
 whatlang = "0.18"
 
 # CJK tokenization (optional, per-language feature flags)
+# The embedded Japanese and Korean dictionaries are fetched by lindera's
+# build scripts through ureq, whose rustls provider is aws-lc-rs: that C
+# code is compiled for the build scripts alone and never linked into a
+# CoordiNode binary.
 lindera = { version = "7", default-features = false }
 # Without its embedded dictionary, which it compresses with C zstd: the
 # Chinese analyzer embeds the same dictionary itself, compressed with the
