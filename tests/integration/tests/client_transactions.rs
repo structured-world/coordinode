@@ -1,0 +1,791 @@
+//! The Rust client's application surface against a real server: schema
+//! publication, interactive transactions with conditional commits, operation
+//! identity across a lost answer and a restart, and typed refusals.
+//!
+//! ## Running
+//!
+//! ```bash
+//! cargo build -p coordinode-server
+//! cargo nextest run -p coordinode-integration --test client_transactions
+//! ```
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use coordinode_client::schema::{
+    self, ScalarType, SchemaMode, SchemaPackage, SchemaReadinessState,
+};
+use coordinode_client::{
+    BeginOptions, CausalToken, ClientError, CommitOptions, CoordinodeClient, Expect, IssuerState,
+    OperationOutcome, Reason, Value,
+};
+use coordinode_integration::harness::{CoordinodeProcess, NAMESPACE};
+
+async fn client_at(endpoint: String) -> CoordinodeClient {
+    CoordinodeClient::builder(endpoint)
+        .namespace(NAMESPACE)
+        .build()
+        .await
+        .expect("connect coordinode-client")
+}
+
+async fn client(server: &CoordinodeProcess) -> CoordinodeClient {
+    client_at(server.endpoint()).await
+}
+
+/// A fresh 16-byte issuer, distinct per test.
+fn issuer_id(tag: u8) -> [u8; 16] {
+    let mut id: [u8; 16] = rand_bytes();
+    id[0] = tag;
+    id
+}
+
+fn rand_bytes() -> [u8; 16] {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let mut id = [0u8; 16];
+    id.copy_from_slice(&nanos.to_le_bytes());
+    id
+}
+
+fn int(rows: &[HashMap<String, Value>], column: &str) -> i64 {
+    match rows.first().and_then(|row| row.get(column)) {
+        Some(Value::Int(v)) => *v,
+        other => panic!("expected an integer {column}, got {other:?}"),
+    }
+}
+
+/// A count read at or after `after`: an unbounded read may take an older
+/// closed view, which would not show a write the test just committed.
+async fn count(client: &mut CoordinodeClient, query: &str, after: CausalToken) -> i64 {
+    let (rows, _) = client
+        .execute_causal_read(query, after)
+        .await
+        .expect("count");
+    int(&rows, "c")
+}
+
+/// The package a client publishes once: a strict label and its uniqueness,
+/// waited on until both are in force.
+async fn publish_accounts(client: &mut CoordinodeClient) {
+    // A catalog conflict refuses the whole package with nothing published,
+    // and publishing the same package again is safe: retried as asked.
+    let mut attempts = 0;
+    let publication = loop {
+        attempts += 1;
+        match client
+            .publish_schema(SchemaPackage {
+                labels: vec![schema::label(
+                    "Account",
+                    SchemaMode::Strict,
+                    vec![
+                        schema::property("email", ScalarType::String, true),
+                        schema::property("level", ScalarType::Int64, false),
+                    ],
+                )],
+                constraints: vec![schema::unique("account_email", "Account", ["email"])],
+                ..SchemaPackage::default()
+            })
+            .await
+        {
+            Ok(publication) => break publication,
+            Err(e) if e.reason() == Some(Reason::TransactionConflict) && attempts < 20 => {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            Err(e) => panic!("publish: {e}"),
+        }
+    };
+    assert!(publication.committed, "{publication:?}");
+    let constraint = publication.object("account_email").expect("the constraint");
+    assert_eq!(constraint.kind, schema::SchemaObjectKind::Constraint);
+    let ready = client
+        .await_schema(&publication.operations(), Duration::from_secs(30))
+        .await
+        .expect("await");
+    assert!(
+        ready.iter().all(|r| r.state == SchemaReadinessState::Ready),
+        "{ready:?}"
+    );
+
+    // The same package again changes nothing and starts nothing.
+    let again = client
+        .publish_schema(SchemaPackage {
+            labels: vec![schema::label(
+                "Account",
+                SchemaMode::Strict,
+                vec![
+                    schema::property("email", ScalarType::String, true),
+                    schema::property("level", ScalarType::Int64, false),
+                ],
+            )],
+            constraints: vec![schema::unique("account_email", "Account", ["email"])],
+            ..SchemaPackage::default()
+        })
+        .await
+        .expect("publish again");
+    assert!(!again.committed, "{again:?}");
+    assert!(
+        again
+            .objects
+            .iter()
+            .all(|o| o.disposition == schema::PublicationDisposition::Retained),
+        "{again:?}"
+    );
+    // A retained object names the work that put it in force, already done:
+    // asked without waiting, it is ready at once.
+    let ready = client
+        .await_schema(&again.operations(), Duration::ZERO)
+        .await
+        .expect("await");
+    assert!(ready.iter().all(|r| r.is_ready()), "{ready:?}");
+}
+
+/// Publish a schema, receive a generated ID inside a transaction before its
+/// decision, roll it back, and prove the node absent.
+#[tokio::test]
+async fn a_generated_id_is_returned_before_an_explicit_rollback() {
+    let server = CoordinodeProcess::start().await;
+    let mut client = client(&server).await;
+    publish_accounts(&mut client).await;
+
+    let mut tx = client.begin().await.expect("begin");
+    let rows = tx
+        .execute("CREATE (a:Account {email: 'gone@x'}) RETURN id(a) AS id")
+        .await
+        .expect("create");
+    let id = int(&rows, "id");
+    // The transaction sees its own write.
+    let seen = tx
+        .execute_with_params(
+            "MATCH (a:Account) WHERE id(a) = $id RETURN count(a) AS c",
+            HashMap::from([("id".to_owned(), Value::Int(id))]),
+        )
+        .await
+        .expect("own read");
+    assert_eq!(int(&seen, "c"), 1);
+    tx.rollback().await.expect("rollback");
+
+    // Rolled back: absent, through a statement that waits its turn after the
+    // rollback on the same session.
+    let mut params = HashMap::new();
+    params.insert("id".to_owned(), Value::Int(id));
+    let rows = client
+        .execute_cypher_with_params(
+            "MATCH (a:Account) WHERE id(a) = $id RETURN count(a) AS c",
+            params,
+        )
+        .await
+        .expect("read");
+    assert_eq!(int(&rows, "c"), 0);
+    assert_eq!(
+        client
+            .node_version(u64::try_from(id).unwrap())
+            .await
+            .unwrap(),
+        None
+    );
+}
+
+/// A guarded transaction commits while the node is at the version read, and
+/// a second one stated against that now stale version is refused with both
+/// versions and applies nothing.
+#[tokio::test]
+async fn a_guarded_commit_succeeds_and_a_stale_one_is_refused() {
+    let server = CoordinodeProcess::start().await;
+    let mut client = client(&server).await;
+    publish_accounts(&mut client).await;
+    let rows = client
+        .execute_cypher("CREATE (a:Account {email: 'g@x', level: 1}) RETURN id(a) AS id")
+        .await
+        .expect("create");
+    let id = u64::try_from(int(&rows, "id")).unwrap();
+    let read = client.node_version(id).await.unwrap().expect("a version");
+
+    let issuer = client
+        .enroll_issuer(issuer_id(1), None)
+        .await
+        .expect("enroll");
+    let mut tx = client.begin().await.expect("begin");
+    let set = |level: i64| {
+        HashMap::from([
+            ("id".to_owned(), Value::Int(i64::try_from(id).unwrap())),
+            ("level".to_owned(), Value::Int(level)),
+        ])
+    };
+    tx.execute_with_params("MATCH (a) WHERE id(a) = $id SET a.level = $level", set(2))
+        .await
+        .expect("set");
+    let committed = tx
+        .commit(CommitOptions {
+            operation: Some(issuer.allocate().unwrap()),
+            expect: vec![Expect::version(id, read)],
+            ..CommitOptions::default()
+        })
+        .await
+        .expect("a guarded commit at the read version");
+    let now = client.node_version(id).await.unwrap().expect("a version");
+    assert_eq!(
+        now, committed.commit_ts,
+        "the node is at the commit's version"
+    );
+
+    // Stated against the version read before that commit: refused.
+    let mut stale = client.begin().await.expect("begin");
+    stale
+        .execute_with_params("MATCH (a) WHERE id(a) = $id SET a.level = $level", set(9))
+        .await
+        .expect("set");
+    let refused = stale
+        .commit(CommitOptions {
+            operation: Some(issuer.allocate().unwrap()),
+            expect: vec![Expect::version(id, read)],
+            ..CommitOptions::default()
+        })
+        .await
+        .expect_err("a stale version");
+    let server_error = refused.server().expect("a refusal");
+    assert_eq!(
+        server_error.reason(),
+        Some(Reason::RevisionMismatch),
+        "{refused}"
+    );
+    assert_eq!(server_error.expected_version(), Some(read));
+    assert_eq!(server_error.current_version(), Some(now));
+
+    // Read at or after the successful commit: an unbounded read may take an
+    // older closed view.
+    let (rows, _) = client
+        .execute_causal_read_with_params(
+            "MATCH (a) WHERE id(a) = $id RETURN a.level AS level",
+            HashMap::from([("id".to_owned(), Value::Int(i64::try_from(id).unwrap()))]),
+            committed.token(),
+        )
+        .await
+        .expect("read");
+    assert_eq!(int(&rows, "level"), 2, "the refused commit applied nothing");
+}
+
+/// A duplicate of a unique key is refused naming the index, alone at once
+/// and inside a transaction at its commit, which then applies nothing.
+#[tokio::test]
+async fn a_duplicate_key_is_refused_typed() {
+    let server = CoordinodeProcess::start().await;
+    let mut client = client(&server).await;
+    publish_accounts(&mut client).await;
+    let (_, written) = client
+        .execute_causal_write("CREATE (:Account {email: 'dup@x'})")
+        .await
+        .expect("first");
+    let refused = client
+        .execute_cypher("CREATE (:Account {email: 'dup@x'})")
+        .await
+        .expect_err("a duplicate");
+    assert_eq!(refused.reason(), Some(Reason::DuplicateKey), "{refused}");
+    assert_eq!(refused.server().unwrap().index(), Some("account_email"));
+
+    // A transaction bounded by the first write reads it.
+    let issuer = client
+        .enroll_issuer(issuer_id(4), None)
+        .await
+        .expect("enroll");
+    let mut tx = client
+        .begin_with(BeginOptions {
+            after: Some(written),
+            ..BeginOptions::default()
+        })
+        .await
+        .expect("begin");
+    let seen = tx
+        .execute("MATCH (a:Account {email: 'dup@x'}) RETURN count(a) AS c")
+        .await
+        .expect("read");
+    assert_eq!(int(&seen, "c"), 1, "the bounded view holds the first write");
+
+    // The duplicate is refused, typed: by its statement when the statement
+    // finds the key, and in any case by the commit, which admits the
+    // transaction's writes. Nothing of the transaction is applied.
+    tx.execute("CREATE (:Account {email: 'other@x'})")
+        .await
+        .expect("a fresh key");
+    let refused = match tx.execute("CREATE (:Account {email: 'dup@x'})").await {
+        Err(at_statement) => {
+            tx.rollback().await.expect("rollback");
+            at_statement
+        }
+        Ok(_) => tx
+            .commit(CommitOptions {
+                operation: Some(issuer.allocate().unwrap()),
+                ..CommitOptions::default()
+            })
+            .await
+            .expect_err("a duplicate at commit"),
+    };
+    assert_eq!(refused.reason(), Some(Reason::DuplicateKey), "{refused}");
+    assert!(
+        !refused.outcome_unknown(),
+        "a refusal, not an unknown outcome"
+    );
+    assert_eq!(
+        count(
+            &mut client,
+            "MATCH (a:Account {email: 'other@x'}) RETURN count(a) AS c",
+            written,
+        )
+        .await,
+        0,
+        "the refused transaction applied nothing"
+    );
+    assert_eq!(
+        count(
+            &mut client,
+            "MATCH (a:Account {email: 'dup@x'}) RETURN count(a) AS c",
+            written,
+        )
+        .await,
+        1
+    );
+}
+
+/// Two transactions claim the same new key: the first commit takes it, and
+/// the second, whose statement ran before the key existed, is refused at
+/// its commit naming the index, with nothing of it applied.
+#[tokio::test]
+async fn a_key_claimed_meanwhile_refuses_the_commit() {
+    let server = CoordinodeProcess::start().await;
+    let mut client = client(&server).await;
+    publish_accounts(&mut client).await;
+    let mut other = client_at(server.endpoint()).await;
+
+    // A write committed after the schema is in force: its receipt bounds
+    // both transactions, so each reads a view holding the active constraint.
+    let (_, settled) = client
+        .execute_causal_write("CREATE (:Marker {settled: true})")
+        .await
+        .expect("a write after the schema settled");
+    let after = BeginOptions {
+        after: Some(settled),
+        ..BeginOptions::default()
+    };
+    let mut first = client.begin_with(after.clone()).await.expect("begin");
+    let mut second = other.begin_with(after).await.expect("begin");
+    first
+        .execute("CREATE (:Account {email: 'race@x'})")
+        .await
+        .expect("first claim");
+    second
+        .execute("CREATE (:Account {email: 'race@x', level: 2})")
+        .await
+        .expect("second claim, before the first commits");
+    let taken = first
+        .commit(CommitOptions::default())
+        .await
+        .expect("the first commit takes the key")
+        .token();
+    let refused = second
+        .commit(CommitOptions::default())
+        .await
+        .expect_err("the key is taken");
+    assert_eq!(refused.reason(), Some(Reason::DuplicateKey), "{refused}");
+    assert_eq!(refused.server().unwrap().index(), Some("account_email"));
+    assert_eq!(
+        count(
+            &mut client,
+            "MATCH (a:Account {email: 'race@x'}) WHERE a.level IS NULL RETURN count(a) AS c",
+            taken,
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        count(
+            &mut client,
+            "MATCH (a:Account {email: 'race@x'}) RETURN count(a) AS c",
+            taken,
+        )
+        .await,
+        1,
+        "nothing of the refused transaction"
+    );
+}
+
+/// A transaction begun with a write's receipt as its causal bound reads that
+/// write, even one acknowledged from memory before any sync, whose commit a
+/// plain Begin may not see yet (an ordinary Begin may read an older closed
+/// view).
+#[tokio::test]
+async fn a_transaction_bounded_by_a_receipt_reads_that_write() {
+    use coordinode_integration::proto::query::ExecuteCypherRequest;
+    use coordinode_integration::proto::replication::{Journal, WriteConcern};
+
+    let server = CoordinodeProcess::start().await;
+    let mut raw = server.cypher_client().await;
+    for round in 0..20 {
+        // Acknowledged from memory: committed and applied, not yet synced.
+        let written = raw
+            .execute_cypher(ExecuteCypherRequest {
+                query: format!("CREATE (:Volatile {{round: {round}}})"),
+                // The leader alone, from memory: the volatile states are
+                // honoured for one acknowledgement only.
+                write_concern: Some(WriteConcern {
+                    w: Some(coordinode_integration::proto::replication::write_concern::W::Acks(1)),
+                    journal: Journal::Memory as i32,
+                    ..WriteConcern::default()
+                }),
+                ..ExecuteCypherRequest::default()
+            })
+            .await
+            .expect("a volatile write")
+            .into_inner();
+        // The time the write landed at; a volatile write's receipt promises
+        // no causal position of its own.
+        let receipt = written
+            .stats
+            .map(|s| s.commit_ts)
+            .expect("the write's stats");
+        assert!(receipt > 0, "round {round}: a commit timestamp");
+
+        let mut client = client(&server).await;
+        let mut tx = client
+            .begin_with(BeginOptions {
+                after: Some(coordinode_client::CausalToken::from(receipt)),
+                ..BeginOptions::default()
+            })
+            .await
+            .expect("begin");
+        let rows = tx
+            .execute_with_params(
+                "MATCH (v:Volatile {round: $round}) RETURN count(v) AS c",
+                HashMap::from([("round".to_owned(), Value::Int(round))]),
+            )
+            .await
+            .expect("read");
+        assert_eq!(
+            int(&rows, "c"),
+            1,
+            "round {round}: the bounded view holds the write"
+        );
+        tx.rollback().await.expect("rollback");
+    }
+}
+
+/// A failing statement ends its transaction on the server: the client
+/// refuses later statements and the commit, and still sends a rollback.
+#[tokio::test]
+async fn a_failed_statement_ends_the_transaction() {
+    let server = CoordinodeProcess::start().await;
+    let mut client = client(&server).await;
+    let mut tx = client.begin().await.expect("begin");
+    tx.execute("CREATE (:Half {n: 1})").await.expect("create");
+    let refused = tx
+        .execute("MATCH (n RETURN n")
+        .await
+        .expect_err("a syntax error");
+    assert_eq!(refused.reason(), Some(Reason::QuerySyntax), "{refused}");
+    let after = tx
+        .execute("RETURN 1 AS one")
+        .await
+        .expect_err("the transaction ended");
+    assert!(matches!(after, ClientError::InvalidArgument(_)), "{after}");
+    tx.rollback().await.expect("rollback is still accepted");
+    assert_eq!(
+        count(
+            &mut client,
+            "MATCH (h:Half) RETURN count(h) AS c",
+            CausalToken::default()
+        )
+        .await,
+        0
+    );
+}
+
+/// A transaction dropped before its commit was sent asks for a rollback:
+/// nothing of it is ever visible.
+#[tokio::test]
+async fn an_early_exit_before_submission_applies_nothing() {
+    let server = CoordinodeProcess::start().await;
+    let mut client = client(&server).await;
+    {
+        let mut tx = client.begin().await.expect("begin");
+        tx.execute("CREATE (:Draft {n: 1})").await.expect("create");
+        // Dropped here, as an early return or a `?` would.
+    }
+    assert_eq!(
+        count(
+            &mut client,
+            "MATCH (d:Draft) RETURN count(d) AS c",
+            CausalToken::default()
+        )
+        .await,
+        0
+    );
+    // The session goes on serving transactions. A commit the server refuses
+    // as a conflict (the names the dropped one registered may still be
+    // committing) applied nothing and is retried whole, as it asks.
+    let mut attempts = 0;
+    let committed = loop {
+        attempts += 1;
+        let mut tx = client.begin().await.expect("begin");
+        tx.execute("CREATE (:Draft {n: 2})").await.expect("create");
+        match tx.commit(CommitOptions::default()).await {
+            Ok(committed) => break committed,
+            Err(e) if e.reason() == Some(Reason::TransactionConflict) && attempts < 20 => {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            Err(e) => panic!("commit: {e}"),
+        }
+    };
+    assert_eq!(
+        count(
+            &mut client,
+            "MATCH (d:Draft) RETURN count(d) AS c",
+            committed.token()
+        )
+        .await,
+        1,
+        "only the committed one"
+    );
+}
+
+/// The outcomes an operation can have, through the client: a commit is
+/// COMMITTED with its time, a number never sent is UNKNOWN until excluded
+/// and then ABORTED, an acknowledged one RETIRED, and a retry of a committed
+/// write is refused as settled without running again.
+#[tokio::test]
+async fn operation_outcomes_are_distinguished() {
+    let server = CoordinodeProcess::start().await;
+    let mut client = client(&server).await;
+    let issuer = client
+        .enroll_issuer(issuer_id(2), None)
+        .await
+        .expect("enroll");
+
+    let op = issuer.allocate().unwrap();
+    let (_, token) = client
+        .execute_operation("CREATE (:Once {k: 1})", HashMap::new(), op)
+        .await
+        .expect("write");
+    assert_eq!(
+        client.resolve_operation(&op, false).await.unwrap(),
+        OperationOutcome::Committed {
+            commit_ts: token.as_u64()
+        }
+    );
+    let retry = client
+        .execute_operation("CREATE (:Once {k: 1})", HashMap::new(), op)
+        .await
+        .expect_err("a retry of a committed write");
+    match retry {
+        ClientError::OperationSettled {
+            operation, outcome, ..
+        } => {
+            assert_eq!(operation, op);
+            assert!(
+                matches!(outcome, OperationOutcome::Committed { .. }),
+                "{outcome:?}"
+            );
+        }
+        other => panic!("expected a settled operation, got {other}"),
+    }
+    assert_eq!(
+        count(&mut client, "MATCH (o:Once) RETURN count(o) AS c", token).await,
+        1
+    );
+
+    let never_sent = issuer.allocate().unwrap();
+    assert_eq!(
+        client.resolve_operation(&never_sent, false).await.unwrap(),
+        OperationOutcome::Unknown
+    );
+    assert_eq!(
+        client.resolve_operation(&never_sent, true).await.unwrap(),
+        OperationOutcome::Aborted
+    );
+
+    client
+        .acknowledge_operations(&issuer.state(), &[op.sequence()])
+        .await
+        .expect("acknowledge");
+    assert_eq!(
+        client.resolve_operation(&op, false).await.unwrap(),
+        OperationOutcome::Retired
+    );
+}
+
+/// A relay in front of `upstream` that can swallow everything the server
+/// sends from a moment on, then close both sides: a commit whose answer is
+/// lost after the server received it.
+struct LossyRelay {
+    port: u16,
+    swallow: Arc<AtomicBool>,
+}
+
+impl LossyRelay {
+    async fn start(upstream: String) -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let swallow = Arc::new(AtomicBool::new(false));
+        let gate = Arc::clone(&swallow);
+        tokio::spawn(async move {
+            while let Ok((inbound, _)) = listener.accept().await {
+                let outbound = tokio::net::TcpStream::connect(upstream.clone())
+                    .await
+                    .unwrap();
+                let gate = Arc::clone(&gate);
+                tokio::spawn(relay(inbound, outbound, gate));
+            }
+        });
+        Self { port, swallow }
+    }
+
+    fn endpoint(&self) -> String {
+        format!("http://127.0.0.1:{}", self.port)
+    }
+
+    /// From now on, what the server sends is dropped, and the connection
+    /// closes a moment after the server's next bytes.
+    fn swallow_answers(&self) {
+        self.swallow.store(true, Ordering::SeqCst);
+    }
+}
+
+async fn relay(
+    inbound: tokio::net::TcpStream,
+    outbound: tokio::net::TcpStream,
+    gate: Arc<AtomicBool>,
+) {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let (mut client_read, mut client_write) = inbound.into_split();
+    let (mut server_read, mut server_write) = outbound.into_split();
+    let upward = tokio::spawn(async move {
+        let mut buf = vec![0u8; 16 * 1024];
+        while let Ok(n) = client_read.read(&mut buf).await {
+            if n == 0 || server_write.write_all(&buf[..n]).await.is_err() {
+                break;
+            }
+        }
+    });
+    let mut buf = vec![0u8; 16 * 1024];
+    while let Ok(n) = server_read.read(&mut buf).await {
+        if n == 0 {
+            break;
+        }
+        if gate.load(Ordering::SeqCst) {
+            // The server answered after the cut: let it finish the commit,
+            // then drop the connection without passing the answer on.
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            break;
+        }
+        if client_write.write_all(&buf[..n]).await.is_err() {
+            break;
+        }
+    }
+    upward.abort();
+    drop(client_write);
+}
+
+/// A commit whose answer is lost fails with an unknown outcome carrying its
+/// operation. After a restart of the server, a client resuming the issuer
+/// from its persisted state resolves the operation to COMMITTED on a fresh
+/// connection, and a retry of the same operation runs nothing.
+#[tokio::test]
+async fn a_lost_commit_answer_is_resolved_after_a_restart() {
+    let server = CoordinodeProcess::start().await;
+    let upstream = server.endpoint().trim_start_matches("http://").to_owned();
+    let relay = LossyRelay::start(upstream).await;
+    let mut through = client_at(relay.endpoint()).await;
+
+    let issuer = through
+        .enroll_issuer(issuer_id(3), None)
+        .await
+        .expect("enroll");
+    let mut tx = through
+        .begin_with(BeginOptions::default())
+        .await
+        .expect("begin");
+    tx.execute("CREATE (:Ledger {entry: 1})")
+        .await
+        .expect("create");
+    let op = issuer.allocate().unwrap();
+    // What a crash-safe client persists before it sends the commit.
+    let saved_op = op.to_bytes();
+    let saved_issuer: IssuerState = issuer.state();
+
+    relay.swallow_answers();
+    let lost = tx
+        .commit(CommitOptions {
+            operation: Some(op),
+            ..CommitOptions::default()
+        })
+        .await
+        .expect_err("the answer is swallowed");
+    match &lost {
+        ClientError::OutcomeUnknown { operation, .. } => assert_eq!(*operation, op),
+        other => panic!("expected an unknown outcome, got {other}"),
+    }
+    assert!(lost.outcome_unknown());
+
+    let server = server.restart().await;
+    let mut fresh = client(&server).await;
+    let op = coordinode_client::OperationRef::from_bytes(&saved_op).unwrap();
+    let resumed = fresh
+        .resume_issuer(saved_issuer, None)
+        .await
+        .expect("resume the incarnation");
+    assert!(resumed.state().next_sequence > op.sequence());
+    let outcome = fresh.resolve_operation(&op, true).await.expect("resolve");
+    let OperationOutcome::Committed { commit_ts } = outcome else {
+        panic!("expected the lost commit committed, got {outcome:?}");
+    };
+    assert!(commit_ts > 0);
+    let retry = fresh
+        .execute_operation("CREATE (:Ledger {entry: 1})", HashMap::new(), op)
+        .await
+        .expect_err("a retry of the committed operation");
+    assert!(
+        matches!(retry, ClientError::OperationSettled { .. }),
+        "{retry}"
+    );
+    assert_eq!(
+        count(
+            &mut fresh,
+            "MATCH (l:Ledger) RETURN count(l) AS c",
+            CausalToken::from(commit_ts)
+        )
+        .await,
+        1
+    );
+}
+
+/// Statements of a transaction carry their parameters and return their rows
+/// in order before the decision; the commit's token bounds a causal read.
+#[tokio::test]
+async fn statement_rows_arrive_before_the_decision() {
+    let server = CoordinodeProcess::start().await;
+    let mut client = client(&server).await;
+    let mut tx = client.begin().await.expect("begin");
+    for n in 1..=3 {
+        tx.execute_with_params(
+            "CREATE (:Step {n: $n})",
+            HashMap::from([("n".to_owned(), Value::Int(n))]),
+        )
+        .await
+        .expect("create");
+    }
+    let rows = tx
+        .execute("MATCH (s:Step) RETURN sum(s.n) AS c")
+        .await
+        .expect("sum");
+    assert_eq!(int(&rows, "c"), 6, "the transaction reads its own writes");
+    let committed = tx.commit(CommitOptions::default()).await.expect("commit");
+    let (rows, _) = client
+        .execute_causal_read("MATCH (s:Step) RETURN count(s) AS c", committed.token())
+        .await
+        .expect("causal read");
+    assert_eq!(int(&rows, "c"), 3);
+}

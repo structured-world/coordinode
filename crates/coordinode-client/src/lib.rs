@@ -1,7 +1,19 @@
 //! # CoordiNode Rust Client
 //!
-//! Official Rust gRPC driver for CoordiNode with optional source location
-//! tracking for the Query Advisor.
+//! Official Rust client for CoordiNode over native gRPC. It links no database
+//! engine and covers the application surface:
+//!
+//! - queries with parameters and causal reads ([`CoordinodeClient::execute_cypher`],
+//!   [`CoordinodeClient::execute_causal_read`]);
+//! - interactive transactions with rows before the decision, conditional
+//!   commits and explicit rollback ([`CoordinodeClient::begin`], [`transaction`]);
+//! - operation identity: writes that take effect at most once, resolved after
+//!   a lost answer on any connection ([`operation`],
+//!   [`CoordinodeClient::resolve_operation`]);
+//! - schema publication and readiness ([`schema`],
+//!   [`CoordinodeClient::publish_schema`]);
+//! - change streams ([`CoordinodeClient::subscribe`]);
+//! - typed refusals ([`ServerError`], [`Reason`]).
 //!
 //! ## Quick start
 //!
@@ -100,18 +112,23 @@
 
 pub mod config;
 pub mod error;
+pub mod operation;
 mod routing;
+pub mod schema;
 mod session;
 mod source;
 pub mod subscription;
+pub mod transaction;
 mod value;
 
 pub use config::{ClientConfig, CoordinodeClientBuilder, Transport};
-pub use error::ClientError;
+pub use error::{ClientError, Reason, ServerError};
+pub use operation::{Issuer, IssuerState, OperationOutcome, OperationRef, OperationStore};
 pub use subscription::{
     ChangeAction, ChangeBatch, ChangeDelivery, ChangeEvent, ChangeTarget, ChangeUnit, Cursor,
     Relationship, Retention, SubscribeOptions, Subscription,
 };
+pub use transaction::{BeginOptions, CommitOptions, Committed, Expect, Transaction};
 pub use value::Value;
 
 /// Causal consistency token: the latest operation time a causal session has
@@ -179,9 +196,25 @@ mod proto {
     pub mod operation {
         include!(concat!(env!("OUT_DIR"), "/coordinode.v1.operation.rs"));
     }
+    // The v2 schema package names v1 types by their package path
+    // (`super::super::v1::...`), which these re-exports resolve.
+    pub mod v1 {
+        pub use super::{common, operation, query};
+    }
+    pub mod v2 {
+        pub mod graph {
+            include!(concat!(env!("OUT_DIR"), "/coordinode.v2.graph.rs"));
+        }
+    }
 }
 
 use proto::{
+    graph::{GetNodeRequest, graph_service_client::GraphServiceClient},
+    operation::{
+        AcknowledgeOperationsRequest, EnrollIssuerRequest, ResolveOperationRequest,
+        ResumeIssuerRequest, RetireOperationsRequest,
+        operation_service_client::OperationServiceClient,
+    },
     query::{ExecuteCypherRequest, cypher_service_client::CypherServiceClient},
     replication::{Journal, ReadConcern, ReadConcernLevel, WriteConcern, WriteConcernMode},
     session::{Execute, client_frame, server_frame},
@@ -335,6 +368,309 @@ impl CoordinodeClient {
         Ok(link)
     }
 
+    /// `message` as a request naming this client's namespace.
+    fn request<T>(&self, message: T) -> tonic::Request<T> {
+        let mut request = tonic::Request::new(message);
+        self.config.name_namespace(request.metadata_mut());
+        request
+    }
+
+    // ── Interactive transactions ──────────────────────────────────────────────
+
+    /// Open an interactive transaction on the client's session.
+    ///
+    /// ```no_run
+    /// # tokio_test::block_on(async {
+    /// use coordinode_client::{CommitOptions, CoordinodeClient, Expect};
+    ///
+    /// let mut client = CoordinodeClient::connect("http://localhost:7080").await.unwrap();
+    /// let issuer = client.enroll_issuer(*b"my-service-id-01", None).await.unwrap();
+    ///
+    /// let version = client.node_version(42).await.unwrap().expect("the node exists");
+    /// let mut tx = client.begin().await.unwrap();
+    /// tx.execute("MATCH (s) WHERE id(s) = 42 SET s.level = 3").await.unwrap();
+    /// let committed = tx
+    ///     .commit(CommitOptions {
+    ///         operation: Some(issuer.allocate().unwrap()),
+    ///         expect: vec![Expect::version(42, version)],
+    ///         ..CommitOptions::default()
+    ///     })
+    ///     .await
+    ///     .unwrap();
+    /// # let _ = committed;
+    /// # })
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// The session could not be opened, or the Begin could not be sent. A
+    /// Begin the server refuses fails the first statement.
+    pub async fn begin(&mut self) -> Result<Transaction, ClientError> {
+        self.begin_with(BeginOptions::default()).await
+    }
+
+    /// [`Self::begin`] with options: the operation the transaction carries out.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::begin`].
+    pub async fn begin_with(&mut self, options: BeginOptions) -> Result<Transaction, ClientError> {
+        let link = self.session().await?;
+        Transaction::begin(link, options, self.config.debug_source_tracking).await
+    }
+
+    // ── Operation identity ────────────────────────────────────────────────────
+
+    /// Enroll a new incarnation of the logical client `issuer` (16 bytes it
+    /// keeps across restarts), closing every earlier one. `store`, when set,
+    /// records the issuer's state before each allocation is used.
+    ///
+    /// # Errors
+    ///
+    /// The server refused the enrollment.
+    pub async fn enroll_issuer(
+        &mut self,
+        issuer: [u8; 16],
+        store: Option<Arc<dyn OperationStore>>,
+    ) -> Result<Issuer, ClientError> {
+        let response = OperationServiceClient::new(self.channel.clone())
+            .enroll_issuer(self.request(EnrollIssuerRequest {
+                issuer: issuer.to_vec(),
+            }))
+            .await?
+            .into_inner();
+        let state = IssuerState {
+            issuer,
+            incarnation: response.incarnation,
+            next_sequence: response.next_sequence,
+            deployment: operation::array16(&response.deployment)?,
+        };
+        if let Some(store) = &store {
+            store.persist(&state).map_err(ClientError::Persistence)?;
+        }
+        Ok(Issuer::new(state, store))
+    }
+
+    /// Resume an incarnation after a restart from the state its store last
+    /// recorded. The server continues past every number already retired.
+    ///
+    /// # Errors
+    ///
+    /// The incarnation is closed or unknown here (`FAILED_PRECONDITION`):
+    /// enroll a new one, and resolve the old incarnation's unknown operations
+    /// first.
+    pub async fn resume_issuer(
+        &mut self,
+        state: IssuerState,
+        store: Option<Arc<dyn OperationStore>>,
+    ) -> Result<Issuer, ClientError> {
+        let response = OperationServiceClient::new(self.channel.clone())
+            .resume_issuer(self.request(ResumeIssuerRequest {
+                issuer: state.issuer.to_vec(),
+                incarnation: state.incarnation,
+                next_sequence: state.next_sequence,
+            }))
+            .await?
+            .into_inner();
+        let state = IssuerState {
+            next_sequence: response.next_sequence,
+            deployment: operation::array16(&response.deployment)?,
+            ..state
+        };
+        if let Some(store) = &store {
+            store.persist(&state).map_err(ClientError::Persistence)?;
+        }
+        Ok(Issuer::new(state, store))
+    }
+
+    /// How `operation` stands. With `exclude`, an operation nothing is
+    /// recorded of is first excluded through the log, so the answer is final:
+    /// [`OperationOutcome::Committed`] or [`OperationOutcome::Aborted`]. The
+    /// proof a client needs before running the work again under a new
+    /// reference. Without it, the serving member reports what it applied.
+    ///
+    /// # Errors
+    ///
+    /// The server refused (`NOT_LEADER` for `exclude` off the leader).
+    pub async fn resolve_operation(
+        &mut self,
+        operation: &OperationRef,
+        exclude: bool,
+    ) -> Result<OperationOutcome, ClientError> {
+        let response = OperationServiceClient::new(self.channel.clone())
+            .resolve_operation(self.request(ResolveOperationRequest {
+                operation: Some(operation.to_proto()),
+                exclude,
+            }))
+            .await?
+            .into_inner();
+        Ok(OperationOutcome::from_proto(&response))
+    }
+
+    /// Release the outcomes of `sequences` of `issuer`'s incarnation, which
+    /// the caller no longer needs: each settled one then reads as retired. An
+    /// operation still owed its outcome is left as it is.
+    ///
+    /// # Errors
+    ///
+    /// The server refused.
+    pub async fn acknowledge_operations(
+        &mut self,
+        issuer: &IssuerState,
+        sequences: &[u64],
+    ) -> Result<(), ClientError> {
+        OperationServiceClient::new(self.channel.clone())
+            .acknowledge_operations(self.request(AcknowledgeOperationsRequest {
+                issuer: issuer.issuer.to_vec(),
+                incarnation: issuer.incarnation,
+                sequences: sequences.to_vec(),
+                deployment: issuer.deployment.to_vec(),
+            }))
+            .await?;
+        Ok(())
+    }
+
+    /// Retire `issuer`'s numbers below `below`, up to the first one still
+    /// owed its outcome; retired numbers admit nothing again.
+    ///
+    /// # Errors
+    ///
+    /// The server refused.
+    pub async fn retire_operations(
+        &mut self,
+        issuer: &IssuerState,
+        below: u64,
+    ) -> Result<(), ClientError> {
+        OperationServiceClient::new(self.channel.clone())
+            .retire_operations(self.request(RetireOperationsRequest {
+                issuer: issuer.issuer.to_vec(),
+                incarnation: issuer.incarnation,
+                below,
+                deployment: issuer.deployment.to_vec(),
+            }))
+            .await?;
+        Ok(())
+    }
+
+    /// Run an autonomous write as `operation`: it takes effect at most once
+    /// however it is retried, on this connection or another.
+    ///
+    /// ```no_run
+    /// # tokio_test::block_on(async {
+    /// # use std::collections::HashMap;
+    /// use coordinode_client::{ClientError, CoordinodeClient};
+    ///
+    /// let mut client = CoordinodeClient::connect("http://localhost:7080").await.unwrap();
+    /// let issuer = client.enroll_issuer(*b"my-service-id-01", None).await.unwrap();
+    /// let op = issuer.allocate().unwrap();
+    /// match client.execute_operation("CREATE (:Event {kind: 'tick'})", HashMap::new(), op).await {
+    ///     Ok((_rows, token)) => println!("committed at {}", token.as_u64()),
+    ///     Err(ClientError::OutcomeUnknown { operation, .. }) => {
+    ///         let outcome = client.resolve_operation(&operation, true).await.unwrap();
+    ///         println!("{outcome:?}");
+    ///     }
+    ///     Err(e) => panic!("{e}"),
+    /// }
+    /// # })
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// A refusal ([`ClientError::Server`]); [`ClientError::OperationSettled`]
+    /// for an operation that settled already; [`ClientError::OutcomeUnknown`]
+    /// when the answer was lost after the write left the client.
+    #[track_caller]
+    pub fn execute_operation(
+        &mut self,
+        query: impl Into<String>,
+        params: HashMap<String, Value>,
+        operation: OperationRef,
+    ) -> impl Future<Output = Result<(Vec<Row>, CausalToken), ClientError>> + '_ {
+        let location = if self.config.debug_source_tracking {
+            Some(Location::caller())
+        } else {
+            None
+        };
+        let query = query.into();
+        async move {
+            let (rows, operation_time) = self
+                .execute_bound(query, params, Some(operation), location)
+                .await?;
+            Ok((rows, CausalToken(operation_time)))
+        }
+    }
+
+    // ── Nodes and schema ──────────────────────────────────────────────────────
+
+    /// The version node `node_id` is at: the commit timestamp of the write
+    /// that produced its current state, the value [`Expect::version`] names.
+    /// `None` when the node does not exist.
+    ///
+    /// # Errors
+    ///
+    /// The server refused; `FAILED_PRECONDITION`, reason
+    /// `REVISION_UNAVAILABLE`, for a node whose original commit is unknown.
+    pub async fn node_version(&mut self, node_id: u64) -> Result<Option<u64>, ClientError> {
+        let answer = GraphServiceClient::new(self.channel.clone())
+            .get_node(self.request(GetNodeRequest { node_id }))
+            .await;
+        match answer {
+            Ok(node) => Ok(Some(node.into_inner().version)),
+            Err(status) if status.code() == tonic::Code::NotFound => Ok(None),
+            Err(status) => Err(status.into()),
+        }
+    }
+
+    /// Publish label definitions, edge types and constraints together, in
+    /// one catalog change or none. An absent object is created, an equal one
+    /// kept; the response names, per object, the background work putting it
+    /// in force, which [`Self::await_schema`] waits for.
+    ///
+    /// # Errors
+    ///
+    /// Refused with nothing published: [`Reason::CatalogObjectDiffers`],
+    /// [`Reason::CatalogRevisionMismatch`], an invalid declaration;
+    /// [`ClientError::OperationSettled`] / [`ClientError::OutcomeUnknown`]
+    /// for a publication carrying an operation.
+    pub async fn publish_schema(
+        &mut self,
+        package: schema::SchemaPackage,
+    ) -> Result<schema::Publication, ClientError> {
+        let operation = package.operation;
+        let request = package.into_proto();
+        let answer = schema::client(self.channel.clone())
+            .publish_schema(self.request(request))
+            .await;
+        match answer {
+            Ok(response) => Ok(schema::Publication::from_proto(response.into_inner())),
+            Err(status) => Err(classify_unary(operation, status.into())),
+        }
+    }
+
+    /// Wait up to `wait` for the background work `operations` names (from
+    /// [`schema::PublishedObject::operation`]) to put its objects in force.
+    /// Waiting, or giving up, cancels nothing.
+    ///
+    /// # Errors
+    ///
+    /// The server refused.
+    pub async fn await_schema(
+        &mut self,
+        operations: &[u64],
+        wait: std::time::Duration,
+    ) -> Result<Vec<schema::Readiness>, ClientError> {
+        let request = schema::await_request(operations, wait);
+        let response = schema::client(self.channel.clone())
+            .await_schema(self.request(request))
+            .await?
+            .into_inner();
+        Ok(response
+            .operations
+            .into_iter()
+            .map(schema::Readiness::from_proto)
+            .collect())
+    }
+
     // ── Cypher ────────────────────────────────────────────────────────────────
 
     /// Execute a Cypher query with no parameters.
@@ -441,7 +777,7 @@ impl CoordinodeClient {
     ///
     /// # Errors
     ///
-    /// Returns `ClientError::Grpc` if the server rejects the request.
+    /// [`ClientError::Server`] when the server refuses the write.
     ///
     /// [`execute_causal_read`]: CoordinodeClient::execute_causal_read
     #[track_caller]
@@ -487,7 +823,7 @@ impl CoordinodeClient {
     ///
     /// # Errors
     ///
-    /// `ClientError::Grpc` with `UNAVAILABLE`, reason `READ_NOT_READY`, when
+    /// [`ClientError::Server`] with `UNAVAILABLE`, reason [`Reason::ReadNotReady`], when
     /// a probing client's allowance runs out before the serving member meets
     /// `after` (see [`CoordinodeClientBuilder::readiness_probe`]); with
     /// `DEADLINE_EXCEEDED` when the call's deadline does; any other refusal
@@ -668,7 +1004,7 @@ impl CoordinodeClient {
                 // A leader named on a forwarded answer that no longer
                 // carries the read: it goes on as if none had been named, to
                 // the fastest endpoint or the one the client was built for.
-                Err(ClientError::Grpc(status))
+                Err(ClientError::Server(status))
                     if direct && status.code() == tonic::Code::Unavailable =>
                 {
                     if let Some(routes) = self.routes.as_mut() {
@@ -706,10 +1042,12 @@ impl CoordinodeClient {
                     write_concern,
                     read_preference: (read_preference != 0).then_some(read_preference),
                     source: location.map(source::statement_source),
-                    // The driver does not number its writes yet.
+                    // Unbound: execute_operation names the operation.
                     operation: None,
                     statement_timeout_ms: self.config.statement_timeout_ms(),
                 },
+                STATEMENT_BATCHES,
+                None,
             )
             .await;
         }
@@ -727,12 +1065,58 @@ impl CoordinodeClient {
             // The server's memory limit; a session's `SET query_memory_limit_mb`
             // names another.
             query_memory_limit_mb: None,
-            // The driver does not number its writes yet.
+            // Unbound: execute_operation names the operation.
             operation: None,
             statement_timeout_ms: self.config.statement_timeout_ms(),
         };
         let mut cypher = self.cypher.clone();
         self.unary(&mut cypher, request, location).await
+    }
+
+    /// An autonomous write carrying `operation`, over the client's transport.
+    async fn execute_bound(
+        &mut self,
+        query: String,
+        params: HashMap<String, Value>,
+        operation: Option<OperationRef>,
+        location: Option<&'static Location<'static>>,
+    ) -> Result<(Vec<Row>, u64), ClientError> {
+        let parameters: HashMap<_, _> = params
+            .into_iter()
+            .map(|(k, v)| (k, value::to_proto(v)))
+            .collect();
+        let wire_operation = operation.map(OperationRef::to_proto);
+        if self.config.transport == Transport::Session {
+            let link = self.session().await?;
+            return execute_on_session(
+                &link,
+                Execute {
+                    query,
+                    parameters,
+                    txid: Vec::new(),
+                    read_concern: None,
+                    write_concern: None,
+                    read_preference: None,
+                    source: location.map(source::statement_source),
+                    operation: wire_operation,
+                    statement_timeout_ms: self.config.statement_timeout_ms(),
+                },
+                STATEMENT_BATCHES,
+                operation,
+            )
+            .await;
+        }
+        let request = ExecuteCypherRequest {
+            query,
+            parameters,
+            operation: wire_operation,
+            statement_timeout_ms: self.config.statement_timeout_ms(),
+            ..Default::default()
+        };
+        let mut cypher = self.cypher.clone();
+        self.unary(&mut cypher, request, location)
+            .await
+            .map_err(|error| classify_unary(operation, error))
     }
 
     /// Send `request` as one unary call through `cypher`, take the routing
@@ -786,19 +1170,57 @@ fn operation_time(stats: Option<&proto::query::QueryStats>) -> u64 {
 /// is merely collecting.
 const STATEMENT_BATCHES: usize = 16;
 
+/// A unary write's error, typed for the operation it carried: a settled
+/// operation, an outcome the server does not know, or a status with no
+/// server reason that a lost call ends with (the request may have been
+/// applied), each of which only resolving the operation settles.
+fn classify_unary(operation: Option<OperationRef>, error: ClientError) -> ClientError {
+    let Some(op) = operation else {
+        return error;
+    };
+    if let ClientError::Server(server) = &error
+        && server.reason().is_none()
+        && matches!(
+            server.code(),
+            tonic::Code::Unavailable
+                | tonic::Code::Unknown
+                | tonic::Code::Cancelled
+                | tonic::Code::DeadlineExceeded
+        )
+    {
+        return ClientError::OutcomeUnknown {
+            operation: op,
+            cause: Box::new(error),
+        };
+    }
+    transaction::settle(operation, error)
+}
+
 /// Run `execute` on the session and collect its cursor: the column header,
-/// every row batch, and the applied index its end reports.
-async fn execute_on_session(
+/// every row batch, and the applied index its end reports. For a write
+/// carrying `operation`, an answer lost after the frame left the client is
+/// [`ClientError::OutcomeUnknown`]; a frame never queued was not submitted.
+pub(crate) async fn execute_on_session(
     link: &session::SessionLink,
     execute: Execute,
+    batches: usize,
+    operation: Option<OperationRef>,
 ) -> Result<(Vec<Row>, u64), ClientError> {
-    let (id, mut answers) = link.request(STATEMENT_BATCHES);
+    let (id, mut answers) = link.request(batches);
     let collected = async {
         link.send(id, client_frame::Op::Execute(execute)).await?;
         let mut columns: Vec<String> = Vec::new();
         let mut rows: Vec<Row> = Vec::new();
         loop {
-            let frame = answers.recv().await.ok_or(ClientError::SessionClosed)?;
+            let Some(frame) = answers.recv().await else {
+                return Err(match operation {
+                    Some(operation) => ClientError::OutcomeUnknown {
+                        operation,
+                        cause: Box::new(ClientError::SessionClosed),
+                    },
+                    None => ClientError::SessionClosed,
+                });
+            };
             match frame.event {
                 Some(server_frame::Event::CursorOpen(open)) => columns = open.columns,
                 Some(server_frame::Event::Rows(batch)) => {
@@ -814,7 +1236,8 @@ async fn execute_on_session(
                     return Ok((rows, operation_time(end.stats.as_ref())));
                 }
                 Some(server_frame::Event::Error(error)) => {
-                    return Err(ClientError::Grpc(session::error_status(error)));
+                    let error = ClientError::from(session::error_status(error));
+                    return Err(transaction::settle(operation, error));
                 }
                 other => return Err(ClientError::UnexpectedAnswer(format!("{other:?}"))),
             }

@@ -107,6 +107,10 @@ benches/gold/Cargo.lock
 # Parser generator build output (its lockfile is committed: the generated
 # parser depends on the generator's version)
 tools/pest-codegen/target/
+# Example applications build on their own; the client example resolves the
+# client to the revision under test, so its lockfile is not committed.
+examples/*/target/
+examples/rust-client/Cargo.lock
 # Vendored openraft workspace: built only to package it for publication
 vendor/target/
 vendor/Cargo.lock

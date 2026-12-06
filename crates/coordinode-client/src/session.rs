@@ -25,6 +25,10 @@ pub(crate) struct SessionLink {
     // no-std: spin::Mutex; held only to insert, remove or clone one sender.
     routes: Arc<Mutex<HashMap<u64, mpsc::Sender<ServerFrame>>>>,
     next_id: AtomicU64,
+    /// The causal bound this client last configured on the session: the
+    /// server raises the session's bound and never lowers it, so neither
+    /// does this.
+    causal_floor: AtomicU64,
 }
 
 impl SessionLink {
@@ -66,7 +70,35 @@ impl SessionLink {
             out,
             routes,
             next_id: AtomicU64::new(1),
+            causal_floor: AtomicU64::new(0),
         }))
+    }
+
+    /// Raise the session's causal bound to `after` (a commit timestamp), if
+    /// it is not there yet, by a Configure sent on the stream: every command
+    /// sent after it, a Begin included, then reads at or after `after`, at
+    /// MAJORITY, the level a causal bound is honoured at. The answer is not
+    /// awaited; the stream's order is the guarantee.
+    pub(crate) async fn raise_causal_floor(&self, after: u64) -> Result<(), ClientError> {
+        if after <= self.causal_floor.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let configure = client_frame::Op::Configure(crate::proto::session::Configure {
+            read_concern: Some(crate::proto::replication::ReadConcern {
+                // A causal bound is honoured at MAJORITY: a LOCAL read with
+                // one is refused. Zero snapshot pin, absent wait and position
+                // leave the session's own settings as they are.
+                level: crate::proto::replication::ReadConcernLevel::Majority as i32,
+                after_ts: after,
+                after_position: None,
+                wait_ms: None,
+                at_timestamp: 0,
+            }),
+            ..Default::default()
+        });
+        self.send(self.fresh_id(), configure).await?;
+        self.causal_floor.fetch_max(after, Ordering::AcqRel);
+        Ok(())
     }
 
     /// Whether the session has ended.

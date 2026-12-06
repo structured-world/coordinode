@@ -1,0 +1,16 @@
+[package]
+name = "coordinode-rust-client-example"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+description = "An application using the official Rust client over the network: schema publication, an interactive transaction with a conditional commit, and a write resolved by its operation after a lost answer."
+
+# A project of its own, not a member of the engine's workspace: it depends on
+# the client exactly as an application does, through the CE repository at a
+# revision (the build fetches the protocol submodule with it), and links no
+# database engine.
+[workspace]
+
+[dependencies]
+coordinode-client = { git = "https://github.com/structured-world/coordinode" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }

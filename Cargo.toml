@@ -31,6 +31,8 @@ exclude = [
     "benches/vector-ann",
     # The parser generator, run at development time and by its CI check.
     "tools/pest-codegen",
+    # An application on the Rust client, built from the git revision by CI.
+    "examples/rust-client",
 ]
 
 [workspace.package]

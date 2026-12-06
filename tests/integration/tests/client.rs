@@ -121,12 +121,11 @@ async fn a_token_from_another_clock_is_refused_as_not_ready() {
         .execute_causal_read("MATCH (n) RETURN n LIMIT 1", CausalToken::from(u64::MAX))
         .await
         .expect_err("a bound never met here");
-    let coordinode_client::ClientError::Grpc(status) = err else {
-        panic!("expected a server status, got {err:?}");
-    };
+    let status = err.server().expect("a server refusal");
     assert_eq!(status.code(), tonic::Code::Unavailable, "{status:?}");
-    assert!(
-        status.message().contains("not ready") || status.message().contains("not met"),
+    assert_eq!(
+        status.reason(),
+        Some(coordinode_client::Reason::ReadNotReady),
         "{status:?}"
     );
 
@@ -140,9 +139,7 @@ async fn a_token_from_another_clock_is_refused_as_not_ready() {
         .execute_causal_read("MATCH (n) RETURN n LIMIT 1", CausalToken::from(u64::MAX))
         .await
         .expect_err("a bound never met here");
-    let coordinode_client::ClientError::Grpc(status) = err else {
-        panic!("expected a server status, got {err:?}");
-    };
+    let status = err.server().expect("a server refusal");
     assert_eq!(status.code(), tonic::Code::DeadlineExceeded, "{status:?}");
 }
 

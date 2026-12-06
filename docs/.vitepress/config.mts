@@ -181,7 +181,7 @@ export default defineConfig({
       { text: "Guide", link: "/guide/" },
       { text: "Cypher", link: "/cypher/" },
       { text: "API", link: "/api/" },
-      { text: "SDK", link: "/sdk/python" },
+      { text: "SDK", link: "/sdk/rust" },
       { text: "Benchmarks", link: "/benchmarks/" },
       { text: "Roadmap", link: "/ROADMAP" },
     ],
@@ -237,6 +237,7 @@ export default defineConfig({
         {
           text: "SDKs",
           items: [
+            { text: "Rust", link: "/sdk/rust" },
             { text: "Python", link: "/sdk/python" },
             { text: "LlamaIndex", link: "/sdk/llama-index" },
             { text: "LangChain", link: "/sdk/langchain" },

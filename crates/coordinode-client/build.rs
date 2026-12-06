@@ -83,6 +83,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // Client operation identity: enrollment, resolution and the
                 // reference a write carries.
                 format!("{proto_root_str}/coordinode/v1/operation/operation.proto"),
+                // Schema publication and readiness.
+                format!("{proto_root_str}/coordinode/v2/graph/schema.proto"),
             ],
             &includes,
         )?;

@@ -1,6 +1,6 @@
 [package]
 name = "coordinode-client"
-description = "Official Rust client for CoordiNode — gRPC driver with source location tracking"
+description = "Official Rust client for CoordiNode: interactive transactions, conditional commits, operation recovery, schema publication and typed errors over gRPC"
 version.workspace = true
 edition.workspace = true
 # Permissive on purpose, unlike the rest of the workspace: a driver is linked
@@ -16,10 +16,14 @@ tonic = { version = "0.14", features = ["transport"] }
 tonic-prost = "0.14"
 tonic-types = { workspace = true }
 prost = "0.14"
+# google.protobuf.Duration of the schema wait.
+prost-types = { workspace = true }
 tokio = { workspace = true }
 tokio-stream = "0.1"
 parking_lot = { workspace = true }
 thiserror = { workspace = true }
+# Draws transaction IDs (random UUIDs).
+rand = { workspace = true }
 
 [build-dependencies]
 tonic-prost-build = "0.14"
