@@ -1666,6 +1666,7 @@ async fn a_session_on_a_follower_works_on_the_leaders_transaction() {
             txid: transaction.clone(),
             operation: None,
             expect: Vec::new(),
+            overlap_wait_ms: 0,
         })),
     };
     second.send(commit(2)).await.expect("commit");
@@ -1837,6 +1838,7 @@ async fn a_lost_committed_answer_across_a_leader_stop_resolves_committed() {
                 txid,
                 operation: None,
                 expect: Vec::new(),
+                overlap_wait_ms: 0,
             })),
         })
         .await
@@ -2026,6 +2028,7 @@ async fn commits_across_a_leader_stop(stall_leader_log: bool) {
                     txid,
                     operation: None,
                     expect: Vec::new(),
+                    overlap_wait_ms: 0,
                 })),
             });
         }

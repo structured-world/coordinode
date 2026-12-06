@@ -131,6 +131,7 @@ fn commit_tx(request_id: u64, txid: &[u8]) -> ClientFrame {
             txid: txid.to_vec(),
             operation: None,
             expect: Vec::new(),
+            overlap_wait_ms: 0,
         })),
     }
 }
