@@ -50,10 +50,15 @@ struct Scripted {
     gate: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
     /// Set when a statement ran to its end with its cancel switch thrown.
     cancelled: AtomicBool,
-    /// How long a commit takes before it commits.
+    /// How long a commit waits its turn before it is submitted; a Cancel
+    /// ends this wait.
+    commit_turn: Mutex<Duration>,
+    /// How long a submitted commit takes before it commits.
     commit_delay: Mutex<Duration>,
     /// Commits that took effect.
     commits: AtomicUsize,
+    /// Commits a Cancel ended while they waited, before submission.
+    cancelled_commits: AtomicUsize,
     /// The overlap waits the commits that arrived carried, in order.
     overlap_waits: Mutex<Vec<Option<Duration>>>,
     /// Rollbacks that arrived, in order.
@@ -155,7 +160,11 @@ impl CommandExecutor for Scripted {
         Ok(())
     }
 
-    fn commit(&self, commit: RoutedCommit) -> Result<CommitReceipt, DatabaseError> {
+    fn commit(
+        &self,
+        commit: RoutedCommit,
+        cancel: &CancelFlag,
+    ) -> Result<CommitReceipt, DatabaseError> {
         assert_eq!(commit.transaction, txid());
         assert_eq!(commit.expect, expectations());
         // The time left is never more than the ingress gave the commit.
@@ -167,6 +176,19 @@ impl CommandExecutor for Scripted {
             commit.deadline
         );
         self.overlap_waits.lock().unwrap().push(commit.overlap_wait);
+        // A commit waiting its turn before submission: a Cancel naming it
+        // ends the wait, and it is never submitted.
+        let until = std::time::Instant::now() + *self.commit_turn.lock().unwrap();
+        while std::time::Instant::now() < until {
+            if cancel.is_cancelled() {
+                self.cancelled_commits.fetch_add(1, Ordering::AcqRel);
+                return Err(DatabaseError::Budget(
+                    coordinode_core::budget::BudgetStop::Cancelled,
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // Submitted: it takes effect whatever happens to its caller.
         std::thread::sleep(*self.commit_delay.lock().unwrap());
         self.commits.fetch_add(1, Ordering::AcqRel);
         Ok(CommitReceipt {
@@ -1186,6 +1208,52 @@ async fn an_ingress_that_leaves_cancels_the_statement() {
     }
 }
 
+/// A routed commit still waiting its turn before submission is stopped by
+/// its ingress: abandoned there, the member throws the commit's cancel, the
+/// wait ends, and the commit never takes effect. Before, a routed commit ran
+/// under a cancel nothing could throw.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_routed_commit_waiting_its_turn_is_cancelled_by_its_ingress() {
+    let executor = Arc::new(Scripted::default());
+    *executor.commit_turn.lock().unwrap() = Duration::from_secs(20);
+    let router = serve(Arc::clone(&executor)).await;
+    let waiting = router.clone();
+    let call = tokio::spawn(async move {
+        waiting
+            .commit(RoutedCommit {
+                namespace: NAMESPACE.to_owned(),
+                actor: principal(),
+                transaction: txid(),
+                operation: None,
+                deadline: Some(COMMIT_DEADLINE),
+                expect: expectations(),
+                overlap_wait: Some(Duration::from_secs(20)),
+            })
+            .await
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while executor.overlap_waits.lock().unwrap().is_empty() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the commit never arrived"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    call.abort();
+    while executor.cancelled_commits.load(Ordering::Acquire) == 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the member never stopped the waiting commit"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(
+        executor.commits.load(Ordering::Acquire),
+        0,
+        "it never took effect"
+    );
+}
+
 /// Begin, commit and rollback carry their transaction and settings, and the
 /// receipt and refusals come back.
 #[tokio::test]
@@ -1794,6 +1862,78 @@ async fn a_routed_command_waits_for_a_slot_within_its_time() {
     assert!(matches!(refused, DatabaseError::MemberBusy), "{refused:?}");
     assert!(!pending.is_finished(), "the waiting command still waits");
     assert!(executor.statements.lock().unwrap().is_empty());
+
+    drop(local);
+    tokio::time::timeout(Duration::from_secs(10), pending)
+        .await
+        .expect("it runs once the slot is free")
+        .expect("task")
+        .expect("ran");
+    assert_eq!(executor.statements.lock().unwrap().len(), 1);
+    assert_eq!(slots.available(), 1, "every slot came back");
+}
+
+/// A routed command with no time limit (its ingress runs without a statement
+/// timeout) that finds the member's slots taken takes a waiting place like any
+/// other, rather than being refused as busy: no timer is not a probe. It runs
+/// once the slot is free. Abandoned by its ingress while it waits, it never
+/// runs and its place comes back; only a full queue refuses it as busy.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_routed_command_without_a_time_limit_waits_for_a_slot() {
+    let executor = Arc::new(Scripted::default());
+    *executor.answer.lock().unwrap() = Some(Script::Rows(RoutedAnswer::default()));
+    let one = SlotCount::new(1).expect("one slot");
+    let slots = CommandSlots::new(one, one, 1);
+    let router =
+        serve_handler(CommandRoutingHandler::new(Arc::clone(&executor)).sharing(slots.clone()))
+            .await;
+    let local = slots
+        .take()
+        .expect("a local command holds the member's one slot");
+    let unlimited = || RoutedStatement {
+        deadline: None,
+        ..statement(None)
+    };
+    let wait_until_queued = |slots: CommandSlots| async move {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while matches!(slots.claim(), Some(Claim::Waiting(_))) {
+            assert!(std::time::Instant::now() < deadline, "never waited");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+
+    // Abandoned while it waits: it never runs and gives its place back.
+    let abandoned = router.clone();
+    let first = unlimited();
+    let pending =
+        tokio::spawn(async move { abandoned.execute(first, &AdmissionSignal::new(|| {})).await });
+    wait_until_queued(slots.clone()).await;
+    assert!(!pending.is_finished(), "it waits instead of being refused");
+    pending.abort();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !matches!(slots.claim(), Some(Claim::Waiting(_))) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the member never gave the abandoned place back"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(
+        executor.statements.lock().unwrap().is_empty(),
+        "it never ran"
+    );
+
+    let waiting = router.clone();
+    let second = unlimited();
+    let pending =
+        tokio::spawn(async move { waiting.execute(second, &AdmissionSignal::new(|| {})).await });
+    wait_until_queued(slots.clone()).await;
+    let refused = router
+        .execute(unlimited(), &AdmissionSignal::new(|| {}))
+        .await
+        .expect_err("no slot and no waiting place");
+    assert!(matches!(refused, DatabaseError::MemberBusy), "{refused:?}");
+    assert!(!pending.is_finished(), "the waiting command still waits");
 
     drop(local);
     tokio::time::timeout(Duration::from_secs(10), pending)

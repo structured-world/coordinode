@@ -515,7 +515,11 @@ pub trait CommandExecutor: Send + Sync + 'static {
     /// # Errors
     ///
     /// What the commit failed with.
-    fn commit(&self, commit: RoutedCommit) -> Result<CommitReceipt, DatabaseError>;
+    fn commit(
+        &self,
+        commit: RoutedCommit,
+        cancel: &CancelFlag,
+    ) -> Result<CommitReceipt, DatabaseError>;
 
     /// Roll back a transaction this member holds.
     ///
@@ -1107,18 +1111,17 @@ impl<E: CommandExecutor> ServedSession<E> {
                 return;
             }
         };
-        // A command with time left waits for a slot within it; one with no
-        // time limit is refused at once rather than wait for good on behalf
-        // of a peer. The reader itself never waits: it would hold back the
-        // credits and cancellations that free a slot.
-        let left = command.deadline();
-        let until = left.and_then(|left| std::time::Instant::now().checked_add(left));
-        let claim = match left {
-            Some(_) => self.slots.claim(),
-            None => self.slots.take().map(Claim::Ready),
-        };
-        match claim {
-            Some(Claim::Ready(slot)) => self.commands.run(call, command, slot, None),
+        // A command that finds no slot free takes a waiting place, within its
+        // time when it has a limit. One with no limit waits as long as its
+        // ingress keeps it: a Cancel or the session's end stops the wait, so
+        // no timer is not a probe. Only a full queue refuses it as busy. The
+        // reader itself never waits: it would hold back the credits and
+        // cancellations that free a slot.
+        let until = command
+            .deadline()
+            .and_then(|left| std::time::Instant::now().checked_add(left));
+        match self.slots.claim() {
+            Some(Claim::Ready(slot)) => self.commands.run(call, command, slot, None, until),
             Some(Claim::Waiting(wait)) => self.commands.run_after(call, command, wait, until),
             None => self.commands.refuse(
                 call,
@@ -1185,7 +1188,7 @@ impl<E: CommandExecutor> SessionCommands<E> {
         tokio::spawn(async move {
             let slot = wait.slot_unless(until, cancel.thrown()).await;
             match slot {
-                Ok(slot) => commands.run(call, command, slot, Some((cancel, credit))),
+                Ok(slot) => commands.run(call, command, slot, Some((cancel, credit)), until),
                 Err(failed) => {
                     commands.running.lock().remove(&call);
                     let (reason, message) = match failed.end() {
@@ -1206,17 +1209,20 @@ impl<E: CommandExecutor> SessionCommands<E> {
     }
 
     /// Run `command` in `slot`. `registered` is `call`'s registration when
-    /// it waited for the slot under it.
+    /// it waited for the slot under it; `until` is the end of its time, the
+    /// slot wait already spent from it.
     fn run(
         &self,
         call: u64,
         command: Command,
         slot: CommandSlot,
         registered: Option<(CancelFlag, Arc<Credit>)>,
+        until: Option<std::time::Instant>,
     ) {
-        // Only a statement stays registered while it runs: the short
-        // commands are not stopped once they run.
-        if !matches!(command, Command::Execute(_)) && registered.is_some() {
+        // A statement and a commit stay registered while they run, so a
+        // Cancel stops a commit still waiting its turn before it is
+        // submitted; the other short commands are not stopped once they run.
+        if !matches!(command, Command::Execute(_) | Command::Commit(_)) && registered.is_some() {
             self.running.lock().remove(&call);
         }
         match command {
@@ -1242,19 +1248,33 @@ impl<E: CommandExecutor> SessionCommands<E> {
                     })
                 });
             }
-            Command::Commit(commit) => self.answer(call, slot, move |e| {
-                wire::routed_reply::Reply::Committed(match e.commit(commit) {
-                    Ok(receipt) => wire::RoutedCommitted {
-                        commit_ts: receipt.commit_ts.as_raw(),
-                        applied_index: receipt.applied_index.unwrap_or(0),
-                        error: Vec::new(),
-                    },
-                    Err(err) => wire::RoutedCommitted {
-                        error: errors::encode(err),
-                        ..wire::RoutedCommitted::default()
-                    },
-                })
-            }),
+            Command::Commit(mut commit) => {
+                let Some((cancel, _)) = registered.or_else(|| self.register(call)) else {
+                    return;
+                };
+                // What is left after the wait for a slot: one allowance for
+                // the whole command, not a second one from here.
+                if let Some(until) = until {
+                    commit.deadline =
+                        Some(until.saturating_duration_since(std::time::Instant::now()));
+                }
+                let running = Arc::clone(&self.running);
+                self.answer(call, slot, move |e| {
+                    let committed = e.commit(commit, &cancel);
+                    running.lock().remove(&call);
+                    wire::routed_reply::Reply::Committed(match committed {
+                        Ok(receipt) => wire::RoutedCommitted {
+                            commit_ts: receipt.commit_ts.as_raw(),
+                            applied_index: receipt.applied_index.unwrap_or(0),
+                            error: Vec::new(),
+                        },
+                        Err(err) => wire::RoutedCommitted {
+                            error: errors::encode(err),
+                            ..wire::RoutedCommitted::default()
+                        },
+                    })
+                });
+            }
             Command::Operation(actor, operation) => self.answer(call, slot, move |e| {
                 wire::routed_reply::Reply::Operation(match e.operation(actor, operation) {
                     Ok(answer) => operation_answer_to_wire(answer),
@@ -1713,8 +1733,8 @@ impl CommandRouter {
     }
 
     /// Send `request` on the session to the member and return the call its
-    /// replies arrive on. A statement's call is cancelled at the member if
-    /// it is dropped before its answer ended.
+    /// replies arrive on. A statement's or a commit's call is cancelled at
+    /// the member if it is dropped before its answer ended.
     ///
     /// # Errors
     ///
@@ -1726,7 +1746,13 @@ impl CommandRouter {
         namespace: String,
         deadline: Option<Duration>,
     ) -> Result<Call, DatabaseError> {
-        let statement = matches!(request, wire::routed_request::Request::Execute(_));
+        // A commit dropped before its answer is cancelled too: one still
+        // waiting its turn at the member stops before submission; one past it
+        // is not stopped by the Cancel, and its outcome stays resolvable.
+        let statement = matches!(
+            request,
+            wire::routed_request::Request::Execute(_) | wire::routed_request::Request::Commit(_)
+        );
         let session = {
             let mut slot = self.link.session.lock();
             match slot.as_ref() {

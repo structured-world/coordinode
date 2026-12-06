@@ -45,6 +45,9 @@ pub enum ClaimRefusal {
         /// The number of claims the table admits.
         limit: usize,
     },
+    /// The command's own deadline or cancellation came while the attempt
+    /// waited for a conflicting claim ([`ClaimRegistry::reserve_attempt_waiting`]).
+    Stopped(coordinode_core::budget::BudgetStop),
 }
 
 /// Reserved claims of the attempts this leader is running.
@@ -95,30 +98,48 @@ impl ClaimRegistry {
         self.reserve_held(attempt, claims)
     }
 
-    /// [`Self::reserve_attempt`], waiting up to `wait` for the attempts that
+    /// [`Self::reserve_attempt`], waiting until `until` for the attempts that
     /// hold an incompatible claim to release theirs, as a commit waits for
     /// one in flight on its keys. A reservation lasts only while its commit
-    /// runs, so the wait is short; past `wait` the attempt is refused as
+    /// runs, so the wait is short; past `until` the attempt is refused as
     /// [`Self::reserve_attempt`] would refuse it at once. A full table is
-    /// refused at once.
+    /// refused at once. `stop`, the command's own deadline and cancellation,
+    /// ends the wait first when it comes first.
     ///
     /// # Errors
     ///
-    /// The conflict is still there at the deadline, or the table is full.
+    /// The conflict is still there at `until`, the table is full, or
+    /// [`ClaimRefusal::Stopped`] with the command's own reason.
     pub fn reserve_attempt_waiting(
         &self,
         claims: &ClaimSet,
-        wait: std::time::Duration,
+        until: std::time::Instant,
+        stop: Option<&coordinode_core::budget::QueryBudget>,
     ) -> Result<Reservation<'_>, Box<ClaimRefusal>> {
         let attempt = self
             .next_attempt
             .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        let deadline = std::time::Instant::now() + wait;
         let mut reg = self.inner.lock();
         loop {
+            // The command's own stop is looked at on every pass, before the
+            // admission it would otherwise take.
+            if let Some(stop) = stop
+                && let Err(stopped) = stop.check()
+            {
+                return Err(Box::new(ClaimRefusal::Stopped(stopped)));
+            }
             match Self::admit(&mut reg, self.max_claims, attempt, claims) {
                 Err(refusal) if matches!(*refusal, ClaimRefusal::Incompatible { .. }) => {
-                    if self.released.wait_until(&mut reg, deadline).timed_out() {
+                    let timed_out = self
+                        .released
+                        .wait_until(&mut reg, crate::engine::pending::wake_at(until, stop))
+                        .timed_out();
+                    if timed_out && std::time::Instant::now() >= until {
+                        if let Some(stop) = stop
+                            && let Err(stopped) = stop.check()
+                        {
+                            return Err(Box::new(ClaimRefusal::Stopped(stopped)));
+                        }
                         Self::admit(&mut reg, self.max_claims, attempt, claims)?;
                         break;
                     }

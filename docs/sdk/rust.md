@@ -122,7 +122,9 @@ match tx
 `Expect::absent(node_id)` commits only while the node does not exist.
 `CommitOptions::overlap_wait` lets a commit wait for commits already being
 written on its keys instead of being refused by them, within its statement
-time.
+time. Dropping the commit future before its answer cancels it: a commit still
+waiting its turn stops before submission and applies nothing; one past that
+runs to its end, and a lost answer is resolved by its operation.
 
 ## Operation identity and recovery
 

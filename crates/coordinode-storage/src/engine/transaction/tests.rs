@@ -2810,3 +2810,151 @@ mod unique_while_building {
         );
     }
 }
+
+/// A waiting commit's turn on its claims and on its keys share one allowance.
+mod overlap_wait {
+    use super::*;
+    use coordinode_core::graph::node::NodeId;
+    use coordinode_core::txn::invariant::{Claim, ClaimPredicate, ClaimScope, ClaimSet};
+    use std::time::{Duration, Instant};
+
+    const KEY: &[u8] = b"node:guarded";
+
+    /// An attempt that writes `KEY` and references node 1.
+    fn attempt<'a>(engine: &'a StorageEngine, oracle: &'a TimestampOracle) -> Transaction<'a> {
+        let mut txn = mvcc_txn(engine, oracle);
+        let generation = txn.schema_generation();
+        txn.claim(Claim::new(
+            ClaimScope::Node(NodeId::from_raw(1)),
+            ClaimPredicate::EndpointAlive,
+            generation,
+        ));
+        txn.put(Partition::Node, KEY, b"v").unwrap();
+        txn
+    }
+
+    /// A claim no attempt referencing node 1 coexists with.
+    fn destroying(txn: &Transaction<'_>) -> ClaimSet {
+        let mut set = ClaimSet::new();
+        set.insert(Claim::new(
+            ClaimScope::Node(NodeId::from_raw(1)),
+            ClaimPredicate::EndpointDestroyed,
+            txn.schema_generation(),
+        ));
+        set
+    }
+
+    /// The commit waits for an attempt holding a conflicting claim, then for
+    /// a commit in flight on its key. The time spent on the claim counts
+    /// against the one allowance: with the key still held, the commit is
+    /// refused once the allowance as a whole runs out, not after a second
+    /// full allowance started at the key. Before, each wait ran its own
+    /// timer from the same allowance.
+    #[test]
+    fn the_claim_wait_and_the_key_wait_share_one_allowance() {
+        let (engine, oracle, _d) = test_engine();
+        let wc = WriteConcern::default();
+        let ctx = CommitContext {
+            write_concern: &wc,
+            pipeline: None,
+            id_gen: None,
+        };
+        let allowance = Duration::from_millis(600);
+        let mut txn = attempt(&engine, &oracle);
+        txn.wait_for_overlapping_commits(allowance);
+        let claim = engine
+            .claim_registry()
+            .reserve_attempt(&destroying(&txn))
+            .expect("the other attempt holds its claim");
+        let (_, key) = engine
+            .pending_commits()
+            .admit_allocated(
+                || oracle.next().as_raw(),
+                vec![(Partition::Node, KEY.to_vec())],
+                Vec::new(),
+                None,
+            )
+            .expect("a commit in flight on the key");
+        let started = Instant::now();
+        let err = std::thread::scope(|s| {
+            s.spawn(move || {
+                std::thread::sleep(Duration::from_millis(400));
+                drop(claim);
+            });
+            txn.commit(&ctx).expect_err("the key is still held")
+        });
+        let waited = started.elapsed();
+        assert!(matches!(err, CommitError::Conflict(_)), "{err:?}");
+        assert!(waited >= allowance, "it waited its allowance: {waited:?}");
+        assert!(
+            waited < allowance + Duration::from_millis(300),
+            "the key wait started a second allowance: {waited:?}"
+        );
+        drop(key);
+        assert_eq!(
+            engine.get(Partition::Node, KEY).unwrap(),
+            None,
+            "nothing applied"
+        );
+    }
+
+    /// A commit cancelled while it waits for a conflicting claim ends at once
+    /// with its cancellation and holds nothing: neither its claims nor a
+    /// reservation of its keys stay behind, and it never applies once the
+    /// conflict is gone. Before, the claim wait did not look at the command's
+    /// cancellation and ran its whole allowance.
+    #[test]
+    fn a_commit_cancelled_while_it_waits_for_a_claim_stops_and_holds_nothing() {
+        let (engine, oracle, _d) = test_engine();
+        let wc = WriteConcern::default();
+        let ctx = CommitContext {
+            write_concern: &wc,
+            pipeline: None,
+            id_gen: None,
+        };
+        let cancel = coordinode_core::budget::CancelFlag::new();
+        let mut txn = attempt(&engine, &oracle);
+        txn.wait_for_overlapping_commits(Duration::from_secs(20));
+        txn.charge_writes_to(Some(Arc::new(
+            coordinode_core::budget::QueryBudget::new(u64::MAX).with_cancel(cancel.clone()),
+        )));
+        let claim = engine
+            .claim_registry()
+            .reserve_attempt(&destroying(&txn))
+            .expect("the other attempt holds its claim");
+        let started = Instant::now();
+        let err = std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(Duration::from_millis(200));
+                cancel.cancel();
+            });
+            txn.commit(&ctx).expect_err("cancelled while waiting")
+        });
+        assert!(
+            matches!(
+                err,
+                CommitError::Budget(coordinode_core::budget::BudgetStop::Cancelled)
+            ),
+            "{err:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "the cancellation ended the wait"
+        );
+        drop(claim);
+        assert_eq!(
+            engine.claim_registry().attempts(),
+            0,
+            "the cancelled commit holds no claim"
+        );
+        // A later writer of the key is admitted: no reservation stayed.
+        let mut later = mvcc_txn(&engine, &oracle);
+        later.put(Partition::Node, KEY, b"later").unwrap();
+        later.commit(&ctx).expect("the key is free");
+        assert_eq!(
+            engine.get(Partition::Node, KEY).unwrap().as_deref(),
+            Some(&b"later"[..]),
+            "the cancelled commit never applied"
+        );
+    }
+}

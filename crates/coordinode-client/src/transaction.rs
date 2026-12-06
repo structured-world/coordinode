@@ -310,7 +310,15 @@ impl Transaction {
         }
         // From here the commit may be submitted: no rollback on drop.
         self.state = State::Ended;
+        // Dropped before its answer, the commit is cancelled: one still
+        // waiting its turn on its keys stops before it is submitted; one past
+        // that is not stopped, and its outcome is resolved by its operation.
+        let mut unanswered = CancelUnanswered {
+            link: &self.link,
+            id: Some(id),
+        };
         let answer = answers.recv().await;
+        unanswered.id = None;
         self.link.forget(id);
         let Some(frame) = answer else {
             return Err(unknown(operation, ClientError::SessionClosed));
@@ -364,6 +372,30 @@ impl Drop for Transaction {
             self.link.fresh_id(),
             client_frame::Op::Rollback(Rollback {
                 txid: self.txid.to_vec(),
+            }),
+        );
+    }
+}
+
+/// Sends a Cancel for the request `id` when dropped while it is still set:
+/// the caller stopped waiting for the answer.
+struct CancelUnanswered<'a> {
+    link: &'a SessionLink,
+    id: Option<u64>,
+}
+
+impl Drop for CancelUnanswered<'_> {
+    fn drop(&mut self) {
+        let Some(id) = self.id else {
+            return;
+        };
+        self.link.forget(id);
+        // Not queued (a full or closed stream): the commit runs to its end,
+        // as one whose stream went away does.
+        let _queued = self.link.try_send(
+            self.link.fresh_id(),
+            client_frame::Op::Cancel(crate::proto::session::Cancel {
+                target_request_id: id,
             }),
         );
     }

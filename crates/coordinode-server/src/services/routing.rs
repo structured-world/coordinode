@@ -106,8 +106,16 @@ impl CommandExecutor for ServerCommandExecutor {
         executor::begin(&bound.database().read(), begin, None)
     }
 
-    fn commit(&self, commit: RoutedCommit) -> Result<CommitReceipt, DatabaseError> {
-        executor::commit(&self.bound(&commit.namespace)?.database().read(), commit)
+    fn commit(
+        &self,
+        commit: RoutedCommit,
+        cancel: &CancelFlag,
+    ) -> Result<CommitReceipt, DatabaseError> {
+        executor::commit(
+            &self.bound(&commit.namespace)?.database().read(),
+            commit,
+            cancel,
+        )
     }
 
     fn operation(

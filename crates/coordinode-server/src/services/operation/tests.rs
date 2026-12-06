@@ -208,7 +208,13 @@ async fn a_repeated_commit_answers_with_the_outcome() {
         .unwrap();
     let commit = || {
         s.session
-            .commit_transaction(txn, Some(&op), &[], None, &AdmissionSignal::new(|| {}))
+            .commit_transaction(
+                txn,
+                Some(&op),
+                &[],
+                coordinode_session::CommitWait::new(&coordinode_core::budget::CancelFlag::new()),
+                &AdmissionSignal::new(|| {}),
+            )
             .map_err(|e| crate::services::session::status(e.0))
     };
     let receipt = commit().unwrap();

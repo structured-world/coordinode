@@ -1371,8 +1371,8 @@ async fn a_session_commit_with_an_overlap_wait_takes_its_turn() {
 
 /// The wait on its keys is part of the commit command: under a statement
 /// time shorter than the wait asked for, a commit behind one that never lands
-/// is refused once its time is up rather than after the whole wait, and
-/// applies nothing.
+/// is refused once its time is up rather than after the whole wait, with the
+/// command's own reason (its deadline), and applies nothing.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_session_commit_waits_on_its_keys_no_longer_than_its_statement_time() {
     use coordinode_core::txn::command::StatementTimeout;
@@ -1397,7 +1397,7 @@ async fn a_session_commit_waits_on_its_keys_no_longer_than_its_statement_time() 
     };
     assert_eq!(
         failure.code,
-        coordinode_session::ErrorCode::Aborted,
+        coordinode_session::ErrorCode::DeadlineExceeded,
         "{failure:?}"
     );
     assert!(

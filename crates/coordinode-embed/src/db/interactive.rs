@@ -146,8 +146,25 @@ pub struct CommitOptions<'a> {
     /// concurrent writer conditions its commit on (a setting guarded with
     /// [`Database::expect_node_version`]), which otherwise loses to
     /// whichever of them is in flight. `None` refuses at once on an
-    /// overlap, as an ordinary commit does.
+    /// overlap, as an ordinary commit does. The wait on conflicting claims
+    /// and the wait on keys share this one allowance.
     pub overlap_wait: Option<Duration>,
+    /// What is left of the commit command's own time: its waits end with it,
+    /// as [`crate::DatabaseError::Budget`]. `None` sets no limit of its own.
+    pub deadline: Option<Duration>,
+    /// Thrown when the commit's caller cancels it before it is submitted:
+    /// ends its waits, gives back what it reserved, and nothing of it is
+    /// applied.
+    pub cancel: Option<&'a coordinode_core::budget::CancelFlag>,
+}
+
+/// How long a commit may wait and what stops it: its overlap allowance, the
+/// end of its command's time, and its cancellation.
+#[derive(Clone, Copy)]
+struct CommitWait<'a> {
+    overlap: Option<Duration>,
+    until: Option<std::time::Instant>,
+    cancel: Option<&'a coordinode_core::budget::CancelFlag>,
 }
 
 /// What a rollback carries besides the transaction ID.
@@ -955,6 +972,11 @@ impl Database {
         id: TransactionId,
         options: &CommitOptions<'_>,
     ) -> Result<coordinode_core::txn::transaction::CommitReceipt, DatabaseError> {
+        // The command's time counts from its call, the wait for its turn
+        // behind earlier commands included.
+        let until = options
+            .deadline
+            .and_then(|left| std::time::Instant::now().checked_add(left));
         let actor = host_actor(options.actor);
         if let Some(named) = options.operation {
             let started = self
@@ -996,7 +1018,11 @@ impl Database {
             finished,
             operation.as_ref(),
             options.expect,
-            options.overlap_wait,
+            CommitWait {
+                overlap: options.overlap_wait,
+                until,
+                cancel: options.cancel,
+            },
         )
     }
 
@@ -1006,7 +1032,7 @@ impl Database {
         finished: Finished,
         operation: Option<&OperationDescriptor>,
         expect: &[ExpectedVersion],
-        overlap_wait: Option<Duration>,
+        wait: CommitWait<'_>,
     ) -> Result<coordinode_core::txn::transaction::CommitReceipt, DatabaseError> {
         let Finished {
             mut state,
@@ -1027,8 +1053,17 @@ impl Database {
             Some(&self.oracle),
             state,
         );
-        if let Some(wait) = overlap_wait {
-            txn.wait_for_overlapping_commits(wait);
+        if let Some(overlap) = wait.overlap {
+            txn.wait_for_overlapping_commits(overlap);
+        }
+        // The commit's waits end with the command's own time and its
+        // cancellation; no memory limit of its own.
+        if wait.until.is_some() || wait.cancel.is_some() {
+            txn.charge_writes_to(Some(super::statement_budget(
+                u64::MAX,
+                wait.until,
+                wait.cancel.cloned(),
+            )));
         }
         if let Some(descriptor) = operation {
             let principal = txn.actor().cloned();
@@ -1310,7 +1345,17 @@ impl Database {
         // Outside the registry's lock: a commit waits on consensus.
         for (id, finished) in commits {
             let operation = finished.operation;
-            let result = self.commit_finished(id, finished, operation.as_ref(), &[], None);
+            let result = self.commit_finished(
+                id,
+                finished,
+                operation.as_ref(),
+                &[],
+                CommitWait {
+                    overlap: None,
+                    until: None,
+                    cancel: None,
+                },
+            );
             if let Err(e) = &result {
                 tracing::warn!(transaction = %id, error = %e, "commit at idle expiry failed");
             }

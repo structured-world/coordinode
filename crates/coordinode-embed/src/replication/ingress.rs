@@ -442,8 +442,12 @@ impl Ingress {
         let (receipt, ran_at) = match self.leader_for(placement)? {
             None => {
                 let db = self.database(&commit.namespace)?;
+                // A caller that goes away while the commit still waits its
+                // turn stops it before submission, as a routed one is.
+                let cancel = CancelFlag::new();
+                let _stop_on_drop = ThrowOnDrop(cancel.clone());
                 (
-                    blocking(move || executor::commit(&db.read(), commit)).await?,
+                    blocking(move || executor::commit(&db.read(), commit, &cancel)).await?,
                     None,
                 )
             }
@@ -585,6 +589,16 @@ async fn cancellable<T>(
         biased;
         () = cancel.thrown() => Err(DatabaseError::Budget(BudgetStop::Cancelled)),
         answered = call => answered,
+    }
+}
+
+/// Throws its flag when dropped: a future dropped by its caller stops the
+/// blocking work it started under that flag.
+struct ThrowOnDrop(CancelFlag);
+
+impl Drop for ThrowOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
     }
 }
 

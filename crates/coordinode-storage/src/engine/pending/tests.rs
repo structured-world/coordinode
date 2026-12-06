@@ -517,7 +517,7 @@ fn a_waiter_is_admitted_once_the_holder_lands() {
                     || 20,
                     key(Partition::Schema, b"def"),
                     Vec::new(),
-                    Duration::from_secs(10),
+                    Instant::now() + Duration::from_secs(10),
                     None,
                 )
                 .map(|(ts, _)| ts)
@@ -544,7 +544,7 @@ fn a_waiter_reserves_its_keys_against_later_commits() {
                     || 20,
                     key(Partition::Schema, b"def"),
                     Vec::new(),
-                    Duration::from_secs(10),
+                    Instant::now() + Duration::from_secs(10),
                     None,
                 )
                 .map(|(ts, _)| ts)
@@ -574,7 +574,7 @@ fn a_waiter_reserves_its_keys_against_later_commits() {
             || 30,
             key(Partition::Schema, b"def"),
             Vec::new(),
-            Duration::from_secs(10),
+            Instant::now() + Duration::from_secs(10),
             None,
         );
         assert!(
@@ -601,7 +601,7 @@ fn a_waiter_gives_up_at_its_deadline_and_releases_its_keys() {
             || 20,
             key(Partition::Schema, b"def"),
             Vec::new(),
-            Duration::from_millis(50),
+            Instant::now() + Duration::from_millis(50),
             None,
         )
         .map(|(ts, _)| ts)
@@ -851,7 +851,7 @@ fn a_command_resumed_past_both_bounds_ends_with_its_own_stop() {
                     || 21,
                     key(Partition::Schema, b"def"),
                     Vec::new(),
-                    Duration::from_millis(50),
+                    Instant::now() + Duration::from_millis(50),
                     Some(&budget),
                 )
                 .map(|(ts, _)| ts)
@@ -887,7 +887,7 @@ fn a_command_waiting_on_an_overlap_ends_with_its_budget() {
                 || 20,
                 key(Partition::Schema, b"def"),
                 Vec::new(),
-                Duration::from_secs(10),
+                Instant::now() + Duration::from_secs(10),
                 Some(budget),
             )
             .map(|(ts, _)| ts);

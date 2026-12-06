@@ -123,7 +123,7 @@ impl CursorEngine for MockEngine {
         _transaction: TransactionId,
         _operation: Option<&OperationDescriptor>,
         _expect: &[ExpectedVersion],
-        _overlap_wait: Option<std::time::Duration>,
+        _wait: crate::engine::CommitWait<'_>,
         admission: &AdmissionSignal,
     ) -> Result<CommitReceipt, EngineError> {
         admission.admitted();
@@ -217,6 +217,8 @@ struct RecordingEngine {
     calls: parking_lot::Mutex<Vec<Call>>,
     /// The overlap wait each commit reached the engine with.
     overlap_waits: parking_lot::Mutex<Vec<Option<std::time::Duration>>>,
+    /// The end of its command's time each commit reached the engine with.
+    commit_untils: parking_lot::Mutex<Vec<Option<std::time::Instant>>>,
 }
 
 impl RecordingEngine {
@@ -291,11 +293,12 @@ impl CursorEngine for RecordingEngine {
         transaction: TransactionId,
         operation: Option<&OperationDescriptor>,
         expect: &[ExpectedVersion],
-        overlap_wait: Option<std::time::Duration>,
+        wait: crate::engine::CommitWait<'_>,
         admission: &AdmissionSignal,
     ) -> Result<CommitReceipt, EngineError> {
         admission.admitted();
-        self.overlap_waits.lock().push(overlap_wait);
+        self.overlap_waits.lock().push(wait.overlap);
+        self.commit_untils.lock().push(wait.until);
         self.calls.lock().push(Call::Commit(
             transaction,
             operation.copied(),
@@ -415,7 +418,7 @@ async fn a_statement_failing_after_its_first_rows_ends_with_the_error() {
             _transaction: TransactionId,
             _operation: Option<&OperationDescriptor>,
             _expect: &[ExpectedVersion],
-            _overlap_wait: Option<std::time::Duration>,
+            _wait: crate::engine::CommitWait<'_>,
             _admission: &AdmissionSignal,
         ) -> Result<CommitReceipt, EngineError> {
             Ok(MOCK_RECEIPT)
@@ -777,10 +780,22 @@ impl CursorEngine for UntilCancelled {
         _transaction: TransactionId,
         _operation: Option<&OperationDescriptor>,
         _expect: &[ExpectedVersion],
-        _overlap_wait: Option<std::time::Duration>,
+        wait: crate::engine::CommitWait<'_>,
         _admission: &AdmissionSignal,
     ) -> Result<CommitReceipt, EngineError> {
-        Ok(MOCK_RECEIPT)
+        // A commit waiting its turn on its keys, as the engine's would.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !wait.cancel.is_cancelled() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the Cancel never reached the commit"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        Err(EngineError(Failure::new(
+            ErrorCode::Cancelled,
+            "the commit was cancelled",
+        )))
     }
 
     fn rollback_transaction(
@@ -794,6 +809,39 @@ impl CursorEngine for UntilCancelled {
     fn abandon_transaction(&self, _transaction: TransactionId) -> Result<(), EngineError> {
         Ok(())
     }
+}
+
+/// A Cancel naming a commit still waiting its turn reaches the engine, which
+/// stops it before submission; the client gets the cancellation. Before, a
+/// commit ran under a cancel nothing could throw.
+#[tokio::test]
+async fn a_cancel_stops_a_commit_waiting_its_turn() {
+    let by_id = run_session(
+        Arc::new(UntilCancelled),
+        vec![
+            SessionOp::Commit {
+                transaction: txid(1),
+                operation: None,
+                expect: Vec::new(),
+                overlap_wait: Some(std::time::Duration::from_secs(20)),
+            },
+            SessionOp::Cancel {
+                target_request_id: 1,
+            },
+        ],
+    )
+    .await;
+    assert!(
+        matches!(
+            by_id[&1].as_slice(),
+            [SessionEvent::Error(Failure {
+                code: ErrorCode::Cancelled,
+                ..
+            })]
+        ),
+        "{:?}",
+        by_id[&1]
+    );
 }
 
 /// A Cancel naming a running statement reaches the engine, which stops the
@@ -1039,7 +1087,7 @@ async fn a_refused_begin_is_answered() {
             _transaction: TransactionId,
             _operation: Option<&OperationDescriptor>,
             _expect: &[ExpectedVersion],
-            _overlap_wait: Option<std::time::Duration>,
+            _wait: crate::engine::CommitWait<'_>,
             _admission: &AdmissionSignal,
         ) -> Result<CommitReceipt, EngineError> {
             Ok(MOCK_RECEIPT)
@@ -1196,7 +1244,7 @@ impl CursorEngine for Gated {
         transaction: TransactionId,
         _operation: Option<&OperationDescriptor>,
         _expect: &[ExpectedVersion],
-        _overlap_wait: Option<std::time::Duration>,
+        _wait: crate::engine::CommitWait<'_>,
         admission: &AdmissionSignal,
     ) -> Result<CommitReceipt, EngineError> {
         self.order.lock().push("commit".to_string());

@@ -2732,6 +2732,17 @@ impl<'a> Transaction<'a> {
         // Before the timestamp: every snapshot taken after it waits for this
         // commit to land, so a long read here would hold up all of them.
         self.decide_uncovered_uniques()?;
+        // One allowance for the whole turn: the time spent waiting on the
+        // claims is not given again to the wait on the keys. An allowance past
+        // the clock's range waits until the command's own stop.
+        let overlap_until = self.overlap_wait.map(|wait| {
+            let now = std::time::Instant::now();
+            now.checked_add(wait)
+                .unwrap_or_else(|| now + std::time::Duration::from_secs(u64::from(u32::MAX)))
+        });
+        // A statement's commit waits no longer than the statement may.
+        let stop = self.write_budget.clone();
+        let stop = stop.as_deref();
         let reservation = if self.claims.is_empty() {
             None
         } else {
@@ -2740,12 +2751,16 @@ impl<'a> Transaction<'a> {
             // A commit that waits for one in flight on its keys waits for one
             // in flight on its claims too: that commit's effect can already
             // be visible while its reservation is still held.
-            let reserved = match self.overlap_wait {
-                Some(wait) => registry.reserve_attempt_waiting(&self.claims, wait),
+            let reserved = match overlap_until {
+                Some(until) => registry.reserve_attempt_waiting(&self.claims, until, stop),
                 None => registry.reserve_attempt(&self.claims),
             };
-            Some(reserved.map_err(|refusal| CommitError::InvariantRefused {
-                reason: format!("{refusal:?}"),
+            Some(reserved.map_err(|refusal| match *refusal {
+                // Its own deadline or cancellation, met while it waited.
+                crate::engine::claims::ClaimRefusal::Stopped(stop) => CommitError::Budget(stop),
+                refusal => CommitError::InvariantRefused {
+                    reason: format!("{refusal:?}"),
+                },
             })?)
         };
 
@@ -2790,14 +2805,12 @@ impl<'a> Transaction<'a> {
             .map(|(part, key, _, _)| (*part, key.clone()))
             .collect();
         let pending = self.engine.pending_commits();
-        // A statement's commit waits no longer than the statement may.
-        let stop = self.write_budget.as_deref();
-        let admitted = match self.overlap_wait {
-            Some(wait) => pending.admit_allocated_waiting(
+        let admitted = match overlap_until {
+            Some(until) => pending.admit_allocated_waiting(
                 || oracle.next().as_raw(),
                 scope.clone(),
                 guards,
-                wait,
+                until,
                 stop,
             ),
             None => pending.admit_allocated(|| oracle.next().as_raw(), scope.clone(), guards, stop),

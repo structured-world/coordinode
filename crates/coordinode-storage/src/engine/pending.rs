@@ -47,7 +47,7 @@ const STOP_CHECK_SLICE: Duration = Duration::from_millis(50);
 /// When a wait bounded by `deadline` on behalf of `stop` wakes next: at the
 /// deadline, at the command's own deadline if sooner, and within a slice to
 /// look at a cancellation, which throws a flag rather than the condvar.
-fn wake_at(deadline: Instant, stop: Option<&QueryBudget>) -> Instant {
+pub(crate) fn wake_at(deadline: Instant, stop: Option<&QueryBudget>) -> Instant {
     let Some(stop) = stop else {
         return deadline;
     };
@@ -381,7 +381,7 @@ impl PendingCommits {
     /// While it waits its keys are reserved, so a commit arriving later on
     /// them is refused and retried after it rather than overtaking it. The
     /// timestamp is taken only once the overlapping commits have landed, so
-    /// this commit is ordered after them. A wait past `wait` gives up with
+    /// this commit is ordered after them. A wait past `until` gives up with
     /// the overlap still standing; a reservation by another waiter is
     /// refused at once, as two waiters on one key would only queue behind
     /// each other's retries.
@@ -398,10 +398,10 @@ impl PendingCommits {
         allocate: impl FnOnce() -> u64,
         scope: Vec<(Partition, Vec<u8>)>,
         guards: Vec<(Partition, Vec<u8>)>,
-        wait: Duration,
+        until: Instant,
         stop: Option<&QueryBudget>,
     ) -> Result<(u64, Admission<'p>), Refusal> {
-        let deadline = Instant::now() + wait;
+        let deadline = until;
         let mut table = self.inner.lock();
         let candidate = Admitted {
             commit_ts: 0,

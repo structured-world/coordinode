@@ -211,7 +211,9 @@ async fn transaction_control_fails_the_same_way_on_both_paths() {
         let executor = Arc::clone(&executor);
         let commit = commit();
         blocking(Box::new(move || {
-            executor.commit(commit).expect_err("unknown")
+            executor
+                .commit(commit, &coordinode_core::budget::CancelFlag::new())
+                .expect_err("unknown")
         }))
         .await
     };

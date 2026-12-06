@@ -385,12 +385,17 @@ pub fn begin(
     )
 }
 
-/// Commit a transaction this member holds.
+/// Commit a transaction this member holds, within what is left of its
+/// ingress's time and until `cancel` is thrown.
 ///
 /// # Errors
 ///
 /// What the commit failed with.
-pub fn commit(db: &Database, commit: RoutedCommit) -> Result<CommitReceipt, DatabaseError> {
+pub fn commit(
+    db: &Database,
+    commit: RoutedCommit,
+    cancel: &CancelFlag,
+) -> Result<CommitReceipt, DatabaseError> {
     db.commit_transaction_with(
         commit.transaction,
         &CommitOptions {
@@ -399,6 +404,8 @@ pub fn commit(db: &Database, commit: RoutedCommit) -> Result<CommitReceipt, Data
             admission: None,
             expect: &commit.expect,
             overlap_wait: commit.overlap_wait,
+            deadline: commit.deadline,
+            cancel: Some(cancel),
         },
     )
 }
@@ -593,8 +600,12 @@ impl CommandExecutor for MemberCommandExecutor {
         begin(&self.admitter.database()?.read(), call, None)
     }
 
-    fn commit(&self, call: RoutedCommit) -> Result<CommitReceipt, DatabaseError> {
-        commit(&self.admitter.database()?.read(), call)
+    fn commit(
+        &self,
+        call: RoutedCommit,
+        cancel: &CancelFlag,
+    ) -> Result<CommitReceipt, DatabaseError> {
+        commit(&self.admitter.database()?.read(), call, cancel)
     }
 
     fn rollback(&self, call: RoutedRollback) -> Result<(), DatabaseError> {

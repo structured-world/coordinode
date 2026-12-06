@@ -16,8 +16,8 @@ mod slots;
 mod types;
 
 pub use engine::{
-    BeginReady, BeginStep, CursorEngine, EngineError, InTransaction, PreparedStatement, Preparing,
-    QueryCursor, StatementCall, TransactionStart,
+    BeginReady, BeginStep, CommitWait, CursorEngine, EngineError, InTransaction, PreparedStatement,
+    Preparing, QueryCursor, StatementCall, TransactionStart,
 };
 pub use registry::SessionRegistry;
 pub use session::{InOp, OutEvent, Session, SessionManager};

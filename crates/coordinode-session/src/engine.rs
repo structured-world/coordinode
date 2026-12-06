@@ -40,6 +40,32 @@ pub struct TransactionStart {
     pub operation: Option<OperationDescriptor>,
 }
 
+/// How long a commit may wait its turn and what stops it before submission.
+#[derive(Debug, Clone, Copy)]
+pub struct CommitWait<'a> {
+    /// How long the commit waits for commits already being written on its
+    /// keys and claims, reserving them meanwhile, instead of being refused
+    /// by them; `None` refuses at once. One allowance for both waits.
+    pub overlap: Option<std::time::Duration>,
+    /// When the commit command's own time ends; its waits end with it.
+    pub until: Option<std::time::Instant>,
+    /// Thrown by a Cancel naming the commit: stops a commit still waiting,
+    /// and nothing of it is applied.
+    pub cancel: &'a coordinode_core::budget::CancelFlag,
+}
+
+impl<'a> CommitWait<'a> {
+    /// A commit that refuses at once on an overlap, with no time limit of
+    /// its own, stopped by `cancel`.
+    pub fn new(cancel: &'a coordinode_core::budget::CancelFlag) -> Self {
+        Self {
+            overlap: None,
+            until: None,
+            cancel,
+        }
+    }
+}
+
 /// One statement as the session hands it to the engine: what
 /// [`CursorEngine::open_cursor`] takes, owned, so the engine can admit it on
 /// the runtime and run it on the blocking pool afterwards.
@@ -219,16 +245,15 @@ pub trait CursorEngine: Send + Sync {
     /// `operation`, the commit carries out that client operation: it takes
     /// effect at most once, and a repeat of one already settled is refused
     /// with its outcome. `expect` names the node versions the caller built
-    /// on. `overlap_wait` is how long the commit waits for commits already
-    /// being written on its keys, reserving them meanwhile, instead of being
-    /// refused by them; `None` refuses at once. `admission` is told when the
-    /// commit has its place.
+    /// on. `wait` bounds how long the commit waits its turn on keys and
+    /// claims held by commits in flight, and what stops it before it is
+    /// submitted. `admission` is told when the commit has its place.
     fn commit_transaction(
         &self,
         transaction: TransactionId,
         operation: Option<&OperationDescriptor>,
         expect: &[ExpectedVersion],
-        overlap_wait: Option<std::time::Duration>,
+        wait: CommitWait<'_>,
         admission: &AdmissionSignal,
     ) -> Result<CommitReceipt, EngineError>;
 

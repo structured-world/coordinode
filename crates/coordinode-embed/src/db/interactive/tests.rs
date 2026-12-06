@@ -1507,3 +1507,128 @@ fn a_host_commit_whose_wait_runs_out_releases_its_reservation() {
         "the refused transition wrote nothing"
     );
 }
+
+/// A host commit cancelled from its entry point while it waits its turn,
+/// before submission, ends with its cancellation and gives its reservation
+/// back at once: a later guarded writer uses the key while the commit it
+/// waited for is still in flight, and releasing that commit does not apply
+/// the cancelled transition. Before, nothing but the overlap allowance ended
+/// the wait.
+#[test]
+fn a_host_commit_cancelled_while_it_waits_releases_its_reservation() {
+    use coordinode_storage::engine::partition::Partition;
+
+    let (db, _dir) = open();
+    let (setting, old) = guarded_setting(&db);
+    let key = coordinode_core::graph::node::encode_node_key(db.shard_id, setting);
+    let pending = Arc::clone(db.engine.pending_commits());
+    let (_, held) = pending
+        .admit_allocated(
+            || db.oracle.next().as_raw(),
+            Vec::new(),
+            vec![(Partition::Node, key)],
+            None,
+        )
+        .expect("admit a guarded commit");
+    let id = db.begin_transaction().expect("begin");
+    db.execute_in_transaction(id, "MATCH (n:Setting) SET n.level = 1", None)
+        .expect("statement");
+    let cancel = coordinode_core::budget::CancelFlag::new();
+    let started = Instant::now();
+    let refused = std::thread::scope(|s| {
+        s.spawn(|| {
+            std::thread::sleep(Duration::from_millis(200));
+            cancel.cancel();
+        });
+        db.commit_transaction_with(
+            id,
+            &CommitOptions {
+                overlap_wait: Some(Duration::from_secs(20)),
+                cancel: Some(&cancel),
+                ..CommitOptions::default()
+            },
+        )
+    });
+    assert!(
+        matches!(
+            refused,
+            Err(DatabaseError::Budget(
+                coordinode_core::budget::BudgetStop::Cancelled
+            ))
+        ),
+        "{refused:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "the cancellation ended the wait"
+    );
+    commit_guarded(&db, setting, old, 1)
+        .expect("a compatible writer uses the key while the holder is present");
+    drop(held);
+    assert!(
+        db.node_version(setting).expect("version").is_some(),
+        "the setting is still there"
+    );
+    let level = db
+        .execute_cypher_shared(
+            "MATCH (n:Setting) RETURN n.level AS level",
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("read")
+        .rows;
+    assert_eq!(
+        level[0].get("level"),
+        Some(&coordinode_core::graph::types::Value::Int(0)),
+        "the cancelled transition never applied"
+    );
+}
+
+/// The commit command's own time ends its overlap wait when it comes first:
+/// a deadline shorter than the allowance stops the commit as a deadline,
+/// within the deadline, not the allowance.
+#[test]
+fn a_host_commit_waits_no_longer_than_its_command_time() {
+    use coordinode_storage::engine::partition::Partition;
+
+    let (db, _dir) = open();
+    let (setting, _) = guarded_setting(&db);
+    let key = coordinode_core::graph::node::encode_node_key(db.shard_id, setting);
+    let pending = Arc::clone(db.engine.pending_commits());
+    let (_, held) = pending
+        .admit_allocated(
+            || db.oracle.next().as_raw(),
+            Vec::new(),
+            vec![(Partition::Node, key)],
+            None,
+        )
+        .expect("admit a guarded commit");
+    let id = db.begin_transaction().expect("begin");
+    db.execute_in_transaction(id, "MATCH (n:Setting) SET n.level = 1", None)
+        .expect("statement");
+    let started = Instant::now();
+    let refused = db.commit_transaction_with(
+        id,
+        &CommitOptions {
+            overlap_wait: Some(Duration::from_secs(20)),
+            deadline: Some(Duration::from_millis(300)),
+            ..CommitOptions::default()
+        },
+    );
+    assert!(
+        matches!(
+            refused,
+            Err(DatabaseError::Budget(
+                coordinode_core::budget::BudgetStop::Deadline
+            ))
+        ),
+        "{refused:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "the command's time ended the wait, not the allowance"
+    );
+    drop(held);
+}

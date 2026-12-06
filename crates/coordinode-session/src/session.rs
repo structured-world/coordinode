@@ -434,11 +434,14 @@ impl Session {
                 let lane = lanes.step(transaction);
                 let session_id = self.session_id;
                 let settings = self.settings.lock().clone();
+                // A Cancel naming the commit stops it while it waits for a
+                // slot or its turn on its keys, before it is submitted.
+                let cancel = self.cancels.register(request_id);
                 self.spawn(out, move |engine, registry, out| async move {
                     lane.after_previous().await;
                     // Its time counts from its receipt, as a statement's.
                     let until = engine.statement_deadline(received, &settings);
-                    let slot = match seated(&engine, &out, claim, until, &CancelFlag::new()).await {
+                    let slot = match seated(&engine, &out, claim, until, &cancel.flag).await {
                         Ok(slot) => slot,
                         Err(Unseated { failure, kept }) => {
                             // Not committed: the transaction stays open,
@@ -451,24 +454,25 @@ impl Session {
                     };
                     let admission = lane.signal();
                     // The wait on its keys is part of the command: it ends
-                    // with the command's time.
-                    let overlap_wait = overlap_wait.map(|wait| match until {
-                        // Past its time the command waits no more: zero left.
-                        Some(until) => {
-                            wait.min(until.saturating_duration_since(std::time::Instant::now()))
-                        }
-                        None => wait,
-                    });
+                    // with the command's time and a Cancel naming it. The
+                    // stream going away does not stop it: a commit runs to
+                    // its end, and its client resolves it by its operation.
+                    let flag = cancel.flag.clone();
                     let committed = blocking(move || {
                         engine.commit_transaction(
                             transaction,
                             operation.as_ref(),
                             &expect,
-                            overlap_wait,
+                            crate::engine::CommitWait {
+                                overlap: overlap_wait,
+                                until,
+                                cancel: &flag,
+                            },
                             &admission,
                         )
                     })
                     .await;
+                    drop(cancel);
                     lane.mine.release();
                     registry.detach(session_id, &transaction);
                     let event = match committed {

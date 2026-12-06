@@ -633,9 +633,14 @@ impl CursorEngine for DatabaseCursorEngine {
         transaction: TransactionId,
         operation: Option<&OperationDescriptor>,
         expect: &[ExpectedVersion],
-        overlap_wait: Option<std::time::Duration>,
+        wait: coordinode_session::CommitWait<'_>,
         admission: &AdmissionSignal,
     ) -> Result<CommitReceipt, EngineError> {
+        // What is left of the command's time, counted at the hand-off: past
+        // it, nothing is left to wait.
+        let left = wait
+            .until
+            .map(|until| until.saturating_duration_since(std::time::Instant::now()));
         if let Some(leader) = self.transaction_leader()? {
             let router = self.executor.router(leader).map_err(engine_error)?;
             let commit = RoutedCommit {
@@ -643,14 +648,13 @@ impl CursorEngine for DatabaseCursorEngine {
                 actor: ActingContext::Trusted,
                 transaction,
                 operation: operation.copied(),
-                deadline: None,
+                deadline: left,
                 expect: expect.to_vec(),
-                overlap_wait,
+                overlap_wait: wait.overlap,
             };
-            return self.block_on_routed(
-                &coordinode_core::budget::CancelFlag::new(),
-                router.commit(commit),
-            );
+            // A cancel thrown while the commit waits at the leader drops the
+            // call, which cancels it there before submission.
+            return self.block_on_routed(wait.cancel, router.commit(commit));
         }
         self.database()
             .read()
@@ -660,7 +664,9 @@ impl CursorEngine for DatabaseCursorEngine {
                     operation,
                     admission: Some(admission),
                     expect,
-                    overlap_wait,
+                    overlap_wait: wait.overlap,
+                    deadline: left,
+                    cancel: Some(wait.cancel),
                     ..CommitOptions::default()
                 },
             )

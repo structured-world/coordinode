@@ -199,7 +199,13 @@ fn commit(
         })
         .collect();
     session_engine(svc)
-        .commit_transaction(tx, None, &expect, None, &AdmissionSignal::new(|| {}))
+        .commit_transaction(
+            tx,
+            None,
+            &expect,
+            coordinode_session::CommitWait::new(&coordinode_core::budget::CancelFlag::new()),
+            &AdmissionSignal::new(|| {}),
+        )
         .map_err(|e| crate::services::session::status(e.0))
 }
 
@@ -4313,6 +4319,34 @@ async fn an_ordinary_command_waits_for_apply_and_a_probe_refuses_on_both_rpcs() 
     let answered = ordinary_unary.expect("the ordinary call runs").into_inner();
     assert_eq!(answered.rows.len(), 1, "exactly one beat changed");
     assert_eq!(session_rows.len(), 1, "exactly one beat changed");
+
+    // After the release, the same guarded update by the same ordinary path:
+    // a writer still holding the superseded fingerprint changes nothing, the
+    // one holding the valid fingerprint changes exactly its beat.
+    let beat = |seen, next| query::ExecuteCypherRequest {
+        parameters: heartbeat_params(seen, next),
+        ..unary(None)
+    };
+    let superseded = CypherServiceClient::new(channel.clone())
+        .execute_cypher(namespace(beat(1, 3)))
+        .await
+        .expect("the superseded beat runs")
+        .into_inner();
+    assert_eq!(
+        superseded.rows.len(),
+        0,
+        "a superseded fingerprint changes no row"
+    );
+    let valid = CypherServiceClient::new(channel.clone())
+        .execute_cypher(namespace(beat(2, 3)))
+        .await
+        .expect("the valid beat runs")
+        .into_inner();
+    assert_eq!(
+        valid.rows.len(),
+        1,
+        "the valid fingerprint changes exactly one row"
+    );
 
     drop(frames);
     server.abort();
