@@ -414,64 +414,69 @@ async fn a_key_claimed_meanwhile_refuses_the_commit() {
     );
 }
 
-/// A transaction begun with a write's receipt as its causal bound reads that
-/// write, even one acknowledged from memory before any sync, whose commit a
-/// plain Begin may not see yet (an ordinary Begin may read an older closed
-/// view).
+/// A transaction begun with a causal bound waits for it: its first read is
+/// held on the server until the readable state reaches the bound, and then
+/// sees a write committed while it waited. Without the bound the read runs
+/// at once, before that write, and finds nothing.
 #[tokio::test]
-async fn a_transaction_bounded_by_a_receipt_reads_that_write() {
-    use coordinode_integration::proto::query::ExecuteCypherRequest;
-    use coordinode_integration::proto::replication::{Journal, WriteConcern};
-
+async fn a_transaction_waits_for_its_causal_bound() {
     let server = CoordinodeProcess::start().await;
-    let mut raw = server.cypher_client().await;
-    for round in 0..20 {
-        // Acknowledged from memory: committed and applied, not yet synced.
-        let written = raw
-            .execute_cypher(ExecuteCypherRequest {
-                query: format!("CREATE (:Volatile {{round: {round}}})"),
-                // The leader alone, from memory: the volatile states are
-                // honoured for one acknowledgement only.
-                write_concern: Some(WriteConcern {
-                    w: Some(coordinode_integration::proto::replication::write_concern::W::Acks(1)),
-                    journal: Journal::Memory as i32,
-                    ..WriteConcern::default()
-                }),
-                ..ExecuteCypherRequest::default()
-            })
-            .await
-            .expect("a volatile write")
-            .into_inner();
-        // The time the write landed at; a volatile write's receipt promises
-        // no causal position of its own.
-        let receipt = written
-            .stats
-            .map(|s| s.commit_ts)
-            .expect("the write's stats");
-        assert!(receipt > 0, "round {round}: a commit timestamp");
+    let mut writer = client(&server).await;
+    // The receipts below are real causal receipts: majority-journaled
+    // writes' operation times.
+    let (_, base) = writer
+        .execute_causal_write("CREATE (:Clock)")
+        .await
+        .expect("a write to read the clock from");
+    // A bound a little past anything committed: nothing readable meets it
+    // until a later commit carries the state past it.
+    let bound = base.as_u64() + 1_500_000;
 
-        let mut client = client(&server).await;
-        let mut tx = client
-            .begin_with(BeginOptions {
-                after: Some(coordinode_client::CausalToken::from(receipt)),
-                ..BeginOptions::default()
-            })
-            .await
-            .expect("begin");
+    let mut reader = client(&server).await;
+    let mut tx = reader
+        .begin_with(BeginOptions {
+            after: Some(CausalToken::from(bound)),
+            ..BeginOptions::default()
+        })
+        .await
+        .expect("begin");
+    let read = tokio::spawn(async move {
         let rows = tx
-            .execute_with_params(
-                "MATCH (v:Volatile {round: $round}) RETURN count(v) AS c",
-                HashMap::from([("round".to_owned(), Value::Int(round))]),
-            )
+            .execute("MATCH (p:Probe) RETURN count(p) AS c")
             .await
-            .expect("read");
-        assert_eq!(
-            int(&rows, "c"),
-            1,
-            "round {round}: the bounded view holds the write"
-        );
+            .expect("the bounded read");
         tx.rollback().await.expect("rollback");
-    }
+        rows
+    });
+
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!read.is_finished(), "the read waits for its bound");
+    let (_, probe) = writer
+        .execute_causal_write("CREATE (:Probe)")
+        .await
+        .expect("the write the read must see");
+    assert!(probe.as_u64() < bound, "the probe lands before the bound");
+    assert!(
+        !read.is_finished(),
+        "still waiting: nothing reached the bound"
+    );
+
+    // Past the bound on the clock, a commit carries the readable state past
+    // it, and the read goes on, with the probe in its view.
+    tokio::time::sleep(Duration::from_millis(1_600)).await;
+    let (_, advanced) = writer
+        .execute_causal_write("CREATE (:Advance)")
+        .await
+        .expect("a write past the bound");
+    assert!(
+        advanced.as_u64() >= bound,
+        "the advancing write is past the bound"
+    );
+    let rows = tokio::time::timeout(Duration::from_secs(10), read)
+        .await
+        .expect("the read ends once the bound is met")
+        .expect("the read task");
+    assert_eq!(int(&rows, "c"), 1, "the bounded view holds the probe");
 }
 
 /// A failing statement ends its transaction on the server: the client
