@@ -71,9 +71,8 @@ impl CommandExecutor for ServerCommandExecutor {
         cancel: &CancelFlag,
         admitted: &AdmissionSignal,
         answer: &mut AnswerWriter,
+        deadline: Option<Instant>,
     ) -> Result<RoutedStats, DatabaseError> {
-        // One end for every stage of its run here.
-        let deadline = executor::deadline_after(statement.deadline);
         let bound = self.bound(&statement.namespace)?;
         if statement.transaction.is_some() {
             if let Some(start) = &statement.start {
@@ -108,11 +107,13 @@ impl CommandExecutor for ServerCommandExecutor {
         &self,
         commit: RoutedCommit,
         cancel: &CancelFlag,
+        deadline: Option<Instant>,
     ) -> Result<CommitReceipt, DatabaseError> {
         executor::commit(
             &self.bound(&commit.namespace)?.database().read(),
             commit,
             cancel,
+            deadline,
         )
     }
 
@@ -136,6 +137,7 @@ impl CommandExecutor for ServerCommandExecutor {
         &self,
         slot: &mut Option<RoutedStatement>,
         cancel: &CancelFlag,
+        deadline: Option<Instant>,
     ) -> Option<RoutedPreparing> {
         if !self.executor.needs_fence() {
             return None;
@@ -144,9 +146,6 @@ impl CommandExecutor for ServerCommandExecutor {
         // `execute`, which answers with the refusal.
         let executor = self.bound(&slot.as_ref()?.namespace).ok()?;
         let cancel = cancel.clone();
-        // One end for every stage of its run here, taken now rather than
-        // when the preparation is first polled.
-        let deadline = executor::deadline_after(slot.as_ref()?.deadline);
         if slot.as_ref()?.transaction.is_some() {
             // A transaction's first statement waits here for its start's
             // causal bound, or the closed bound its view stands on, which

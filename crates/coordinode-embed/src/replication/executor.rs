@@ -393,8 +393,8 @@ pub fn begin(
     )
 }
 
-/// Commit a transaction this member holds, within what is left of its
-/// ingress's time and until `cancel` is thrown.
+/// Commit a transaction this member holds, its waits ending by `deadline`,
+/// fixed when the commit arrived, and when `cancel` is thrown.
 ///
 /// # Errors
 ///
@@ -403,6 +403,7 @@ pub fn commit(
     db: &Database,
     commit: RoutedCommit,
     cancel: &CancelFlag,
+    deadline: Option<std::time::Instant>,
 ) -> Result<CommitReceipt, DatabaseError> {
     db.commit_transaction_with(
         commit.transaction,
@@ -412,7 +413,10 @@ pub fn commit(
             admission: None,
             expect: &commit.expect,
             overlap_wait: commit.overlap_wait,
-            deadline: commit.deadline,
+            // Counted from the fixed end at the call itself: whatever the
+            // queue before it spent is gone from it already.
+            deadline: deadline
+                .map(|until| until.saturating_duration_since(std::time::Instant::now())),
             cancel: Some(cancel),
         },
     )
@@ -552,9 +556,8 @@ impl CommandExecutor for MemberCommandExecutor {
         cancel: &CancelFlag,
         admitted: &AdmissionSignal,
         answer: &mut AnswerWriter,
+        deadline: Option<std::time::Instant>,
     ) -> Result<RoutedStats, DatabaseError> {
-        // One end for every stage of its run here.
-        let deadline = deadline_after(statement.deadline);
         if statement.transaction.is_some() {
             if let Some(start) = &statement.start {
                 self.runtime.block_on(self.admitter.await_start_bound(
@@ -615,8 +618,9 @@ impl CommandExecutor for MemberCommandExecutor {
         &self,
         call: RoutedCommit,
         cancel: &CancelFlag,
+        deadline: Option<std::time::Instant>,
     ) -> Result<CommitReceipt, DatabaseError> {
-        commit(&self.admitter.database()?.read(), call, cancel)
+        commit(&self.admitter.database()?.read(), call, cancel, deadline)
     }
 
     fn rollback(&self, call: RoutedRollback) -> Result<(), DatabaseError> {
@@ -635,12 +639,10 @@ impl CommandExecutor for MemberCommandExecutor {
         &self,
         slot: &mut Option<RoutedStatement>,
         cancel: &CancelFlag,
+        deadline: Option<std::time::Instant>,
     ) -> Option<RoutedPreparing> {
         let admitter = self.admitter.clone();
         let cancel = cancel.clone();
-        // One end for every stage of its run here, taken now rather than
-        // when the preparation is first polled.
-        let deadline = deadline_after(slot.as_ref()?.deadline);
         if slot.as_ref()?.transaction.is_some() {
             // A transaction's first statement waits here for its start's
             // causal bound, or the closed bound its view stands on, which

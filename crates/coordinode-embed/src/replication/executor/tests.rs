@@ -87,6 +87,8 @@ async fn a_routed_first_statement_ends_by_its_one_deadline_on_the_member() {
         }),
     };
     let started = Instant::now();
+    // The end its member fixes when it arrives.
+    let deadline = super::deadline_after(statement.deadline);
     let running = {
         let executor = Arc::clone(&executor);
         tokio::task::spawn_blocking(move || {
@@ -95,6 +97,7 @@ async fn a_routed_first_statement_ends_by_its_one_deadline_on_the_member() {
                 &CancelFlag::new(),
                 &AdmissionSignal::new(|| {}),
                 &mut AnswerWriter::unread(),
+                deadline,
             )
         })
     };

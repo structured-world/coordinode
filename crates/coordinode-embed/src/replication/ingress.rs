@@ -454,8 +454,11 @@ impl Ingress {
                 // turn stops it before submission, as a routed one is.
                 let cancel = CancelFlag::new();
                 let _stop_on_drop = ThrowOnDrop(cancel.clone());
+                // Its end, fixed here, not again on the blocking pool.
+                let deadline = executor::deadline_after(commit.deadline);
                 (
-                    blocking(move || executor::commit(&db.read(), commit, &cancel)).await?,
+                    blocking(move || executor::commit(&db.read(), commit, &cancel, deadline))
+                        .await?,
                     None,
                 )
             }

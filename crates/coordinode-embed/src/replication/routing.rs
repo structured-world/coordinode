@@ -490,7 +490,9 @@ pub trait CommandExecutor: Send + Sync + 'static {
     /// and return its statistics. A statement of a transaction tells
     /// `admitted` when it has its place in the transaction's order; one that
     /// ends meanwhile was cancelled through `cancel`, and one whose
-    /// [`AnswerWriter::row`] says the ingress left may stop.
+    /// [`AnswerWriter::row`] says the ingress left may stop. Every stage of
+    /// it ends by `deadline`, the end this member fixed when the statement
+    /// arrived; `statement.deadline` is only what crossed the wire.
     ///
     /// # Errors
     ///
@@ -501,6 +503,7 @@ pub trait CommandExecutor: Send + Sync + 'static {
         cancel: &CancelFlag,
         admitted: &AdmissionSignal,
         answer: &mut AnswerWriter,
+        deadline: Option<std::time::Instant>,
     ) -> Result<RoutedStats, DatabaseError>;
 
     /// Open a transaction under the ID the client drew.
@@ -510,7 +513,8 @@ pub trait CommandExecutor: Send + Sync + 'static {
     /// Why the transaction was not opened.
     fn begin(&self, begin: RoutedBegin) -> Result<(), DatabaseError>;
 
-    /// Commit a transaction this member holds.
+    /// Commit a transaction this member holds, ending its waits by
+    /// `deadline`, the end this member fixed when the commit arrived.
     ///
     /// # Errors
     ///
@@ -519,6 +523,7 @@ pub trait CommandExecutor: Send + Sync + 'static {
         &self,
         commit: RoutedCommit,
         cancel: &CancelFlag,
+        deadline: Option<std::time::Instant>,
     ) -> Result<CommitReceipt, DatabaseError>;
 
     /// Roll back a transaction this member holds.
@@ -545,13 +550,15 @@ pub trait CommandExecutor: Send + Sync + 'static {
     /// out of `statement` and returns the admission, whose
     /// [`PreparedRouted::run`] runs what is left on the blocking pool; one
     /// that does not leaves it, and the statement runs through
-    /// [`Self::execute`] as a whole.
+    /// [`Self::execute`] as a whole. Both end by `deadline`, as in
+    /// [`Self::execute`].
     ///
     /// The returned future fails with the admission's refusal.
     fn prepare(
         &self,
         _statement: &mut Option<RoutedStatement>,
         _cancel: &CancelFlag,
+        _deadline: Option<std::time::Instant>,
     ) -> Option<RoutedPreparing> {
         None
     }
@@ -1226,17 +1233,14 @@ impl<E: CommandExecutor> SessionCommands<E> {
             self.running.lock().remove(&call);
         }
         match command {
-            Command::Execute(mut statement) => {
+            Command::Execute(statement) => {
                 let Some(registered) = registered.or_else(|| self.register(call)) else {
                     return;
                 };
-                // What is left after the wait for a slot: its readiness wait
-                // and run share the one limit, not a fresh one from here.
-                if let Some(until) = until {
-                    statement.deadline =
-                        Some(until.saturating_duration_since(std::time::Instant::now()));
-                }
-                self.execute(call, *statement, slot, registered);
+                // The end fixed on arrival goes to the executor as it is:
+                // the slot wait, the runtime and the blocking pool all
+                // spend from it, and nothing restarts it.
+                self.execute(call, *statement, slot, registered, until);
             }
             Command::Begin(begin) => {
                 let cancel = CancelFlag::new();
@@ -1254,19 +1258,16 @@ impl<E: CommandExecutor> SessionCommands<E> {
                     })
                 });
             }
-            Command::Commit(mut commit) => {
+            Command::Commit(commit) => {
                 let Some((cancel, _)) = registered.or_else(|| self.register(call)) else {
                     return;
                 };
-                // What is left after the wait for a slot: one allowance for
-                // the whole command, not a second one from here.
-                if let Some(until) = until {
-                    commit.deadline =
-                        Some(until.saturating_duration_since(std::time::Instant::now()));
-                }
+                // The end fixed on arrival goes to the executor as it is:
+                // one allowance for the whole command, the slot wait and the
+                // blocking pool spent from it.
                 let running = Arc::clone(&self.running);
                 self.answer(call, slot, move |e| {
-                    let committed = e.commit(commit, &cancel);
+                    let committed = e.commit(commit, &cancel, until);
                     running.lock().remove(&call);
                     wire::routed_reply::Reply::Committed(match committed {
                         Ok(receipt) => wire::RoutedCommitted {
@@ -1369,13 +1370,14 @@ impl<E: CommandExecutor> SessionCommands<E> {
 
     /// Start `statement` on the blocking pool; its answer streams under
     /// `call`, registered with `cancel` and `credit`, and it holds `slot`
-    /// until it ends.
+    /// until it ends. It ends by `until`, fixed when it arrived.
     fn execute(
         &self,
         call: u64,
         statement: RoutedStatement,
         slot: CommandSlot,
         (cancel, credit): (CancelFlag, Arc<Credit>),
+        until: Option<std::time::Instant>,
     ) {
         // A statement of a transaction tells the ingress when it has its
         // place, at once and ahead of any frame, so the next command can
@@ -1416,7 +1418,7 @@ impl<E: CommandExecutor> SessionCommands<E> {
         // causal bound holds no thread; then run on the blocking pool.
         tokio::spawn(async move {
             let mut pending = Some(statement);
-            let preparing = executor.prepare(&mut pending, &cancel);
+            let preparing = executor.prepare(&mut pending, &cancel, until);
             let prepared = match preparing {
                 Some(preparing) => Some(preparing.await),
                 None => None,
@@ -1432,7 +1434,7 @@ impl<E: CommandExecutor> SessionCommands<E> {
                     (Some(Ok(prepared)), _) => prepared.run(&admitted, &mut answer),
                     (Some(Err(refused)), _) => Err(refused),
                     (None, Some(statement)) => {
-                        executor.execute(statement, &cancel, &admitted, &mut answer)
+                        executor.execute(statement, &cancel, &admitted, &mut answer, until)
                     }
                     (None, None) => Err(DatabaseError::Other(
                         "the executor took the statement and admitted nothing".to_owned(),

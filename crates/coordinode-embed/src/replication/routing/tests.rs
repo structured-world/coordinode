@@ -45,6 +45,8 @@ struct Scripted {
     answer: Mutex<Option<Script>>,
     /// Each statement as it arrived.
     statements: Mutex<Vec<RoutedStatement>>,
+    /// The end each statement was handed, in order.
+    deadlines: Mutex<Vec<Option<std::time::Instant>>>,
     /// Held by a transaction's statement until the test lets it take its
     /// place: (taken, released).
     gate: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
@@ -99,9 +101,11 @@ impl CommandExecutor for Scripted {
         cancel: &CancelFlag,
         admitted: &AdmissionSignal,
         answer: &mut AnswerWriter,
+        deadline: Option<std::time::Instant>,
     ) -> Result<RoutedStats, DatabaseError> {
         let in_transaction = statement.transaction.is_some();
         self.statements.lock().unwrap().push(statement);
+        self.deadlines.lock().unwrap().push(deadline);
         if in_transaction {
             if let Some(gate) = self.gate.lock().unwrap().take() {
                 gate.recv().expect("the test lets the statement on");
@@ -164,6 +168,7 @@ impl CommandExecutor for Scripted {
         &self,
         commit: RoutedCommit,
         cancel: &CancelFlag,
+        _deadline: Option<std::time::Instant>,
     ) -> Result<CommitReceipt, DatabaseError> {
         assert_eq!(commit.transaction, txid());
         assert_eq!(commit.expect, expectations());
@@ -244,6 +249,7 @@ impl CommandExecutor for Scripted {
         &self,
         statement: &mut Option<RoutedStatement>,
         cancel: &CancelFlag,
+        _deadline: Option<std::time::Instant>,
     ) -> Option<RoutedPreparing> {
         if statement.as_ref()?.query != HELD_QUERY {
             return None;
@@ -380,7 +386,7 @@ async fn serve(executor: Arc<Scripted>) -> CommandRouter {
 }
 
 /// Serve `handler` on a local port and return a router to it.
-async fn serve_handler(handler: CommandRoutingHandler<Scripted>) -> CommandRouter {
+async fn serve_handler<E: CommandExecutor>(handler: CommandRoutingHandler<E>) -> CommandRouter {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind");
@@ -1947,8 +1953,9 @@ async fn a_routed_command_without_a_time_limit_waits_for_a_slot() {
 
 /// A routed statement's one time limit covers its wait for a slot and what
 /// follows: the time it spent waiting at the member is not given again to
-/// its readiness wait and run. The executor receives what is left after the
-/// slot wait. Before, it received the time the ingress sent, whole.
+/// its readiness wait and run. The executor is handed the end fixed when the
+/// statement arrived, before its slot wait. Before, it received the time the
+/// ingress sent, whole.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_routed_statement_runs_on_what_its_slot_wait_left() {
     let executor = Arc::new(Scripted::default());
@@ -1962,6 +1969,7 @@ async fn a_routed_statement_runs_on_what_its_slot_wait_left() {
         .take()
         .expect("a local command holds the member's one slot");
     let limit = Duration::from_secs(1);
+    let sent = std::time::Instant::now();
     let waiting = router.clone();
     let pending = tokio::spawn(async move {
         waiting
@@ -1987,13 +1995,174 @@ async fn a_routed_statement_runs_on_what_its_slot_wait_left() {
         .expect("it runs once the slot is free")
         .expect("task")
         .expect("ran");
-    let left = executor.statements.lock().unwrap()[0]
-        .deadline
-        .expect("a time limit");
+    let handed = executor.deadlines.lock().unwrap()[0].expect("an end");
+    // Fixed on arrival, a transit after sending; a restart after the slot
+    // wait would put it `spent` later still.
+    let transit = Duration::from_millis(150);
     assert!(
-        left <= limit - spent,
-        "the slot wait was given again: {left:?} of {limit:?} after {spent:?} waiting"
+        handed <= sent + limit + transit,
+        "the slot wait was given again: the end is {:?} after sending, past {limit:?}",
+        handed - sent
     );
+}
+
+/// The receiving handler with an open stream and no timer on the ingress:
+/// a statement of an open transaction (no start to wait for, so it runs
+/// whole on the blocking pool) has its end fixed when it arrives, and the
+/// wait for the blocking pool, held here past that end, spends from it. The
+/// statement then ends with its deadline and writes nothing, so the
+/// transaction commits nothing of it; the next request takes the slot it
+/// gave back and runs. Before, the executor counted the time sent from when
+/// the blocking pool ran it, so the write landed past its deadline.
+#[test]
+fn a_routed_statement_queued_past_its_deadline_ends_unrun_on_the_member() {
+    use crate::replication::admission::Admitter;
+    use crate::replication::executor::MemberCommandExecutor;
+
+    // One blocking thread, which the test holds to queue the statement.
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .expect("runtime");
+    runtime.block_on(async {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let database = Arc::new(parking_lot::RwLock::new(
+            crate::Database::open(dir.path()).expect("open"),
+        ));
+        let executor = Arc::new(MemberCommandExecutor::new(
+            Admitter::new(Arc::clone(&database)),
+            tokio::runtime::Handle::current(),
+        ));
+        let two = SlotCount::new(2).expect("two slots");
+        let slots = CommandSlots::new(two, two, 0);
+        let router =
+            serve_handler(CommandRoutingHandler::new(executor).sharing(slots.clone())).await;
+        let (requests, mut replies) = open_session(&router, ERROR_CODEC_VERSION)
+            .await
+            .expect("opened");
+        let namespace = coordinode_core::namespace::DEFAULT_NAMESPACE;
+        let open = TransactionId::from_raw([0x51; 16]);
+        router
+            .begin(RoutedBegin::new(
+                namespace.to_owned(),
+                open,
+                ActingContext::Trusted,
+                TransactionStart::default(),
+            ))
+            .await
+            .expect("the transaction opens");
+        let create = |label: &str, transaction, deadline: Duration| RoutedStatement {
+            namespace: namespace.to_owned(),
+            actor: ActingContext::Trusted,
+            query: format!("CREATE (:{label})"),
+            params: HashMap::new(),
+            settings: RoutedSettings::default(),
+            transaction,
+            operation: None,
+            deadline: Some(deadline),
+            source: None,
+            start: None,
+        };
+        let send = |call: u64, statement: RoutedStatement| {
+            requests
+                .send(wire::RoutedRequest {
+                    call,
+                    request: Some(wire::routed_request::Request::Execute(Box::new(
+                        statement_to_wire(statement).expect("encoded"),
+                    ))),
+                    namespace: coordinode_core::namespace::DEFAULT_NAMESPACE.to_owned(),
+                })
+                .expect("sent");
+        };
+        async fn answer(replies: &mut tonic::Streaming<wire::RoutedReply>, call: u64) -> Event {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let reply = replies.message().await.expect("stream").expect("a reply");
+                    if reply.call != call {
+                        continue;
+                    }
+                    let Some(wire::routed_reply::Reply::Frame(frame)) = reply.reply else {
+                        panic!("an answer frame: {reply:?}");
+                    };
+                    if let Some(last) = frame
+                        .events
+                        .into_iter()
+                        .filter_map(|e| e.event)
+                        .find(|e| matches!(e, Event::End(_) | Event::Error(_)))
+                    {
+                        return last;
+                    }
+                }
+            })
+            .await
+            .expect("answered")
+        }
+
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let blocker = tokio::task::spawn_blocking(move || held.recv());
+        let limit = Duration::from_millis(200);
+        send(1, create("Late", Some(open), limit));
+        // Its end passes while it waits for the blocking pool.
+        tokio::time::sleep(limit * 2).await;
+        release.send(()).expect("release");
+        blocker.await.expect("joined").expect("released");
+        match answer(&mut replies, 1).await {
+            Event::Error(bytes) => {
+                let failure = errors::decode(&bytes).expect("decoded");
+                assert!(
+                    matches!(
+                        failure,
+                        DatabaseError::Budget(coordinode_core::budget::BudgetStop::Deadline)
+                    ),
+                    "{failure:?}"
+                );
+            }
+            other => panic!("the statement ran past its deadline: {other:?}"),
+        }
+        let count = |label: &str| {
+            database
+                .read()
+                .execute_cypher_shared(
+                    &format!("MATCH (n:{label}) RETURN count(n) AS c"),
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .expect("count")
+                .rows[0]
+                .get("c")
+                .cloned()
+        };
+        // Whatever the transaction holds is committed now, if it still can
+        // be: nothing of the late statement is in it.
+        let _ = router
+            .commit(RoutedCommit {
+                namespace: namespace.to_owned(),
+                actor: ActingContext::Trusted,
+                transaction: open,
+                operation: None,
+                deadline: Some(Duration::from_secs(10)),
+                expect: Vec::new(),
+                overlap_wait: None,
+            })
+            .await;
+        assert_eq!(
+            count("Late"),
+            Some(Value::Int(0)),
+            "nothing of it was written"
+        );
+
+        send(2, create("OnTime", None, Duration::from_secs(10)));
+        assert!(
+            matches!(answer(&mut replies, 2).await, Event::End(_)),
+            "the next request runs in the slot given back"
+        );
+        assert_eq!(count("OnTime"), Some(Value::Int(1)));
+        assert_eq!(slots.available(), 2, "every slot came back");
+    });
 }
 
 /// A routed rollback only ends work, so a member out of slots still runs it:

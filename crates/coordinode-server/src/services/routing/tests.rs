@@ -68,6 +68,7 @@ fn statement(query: &str) -> RoutedStatement {
 async fn locally(executor: &Arc<ServerCommandExecutor>, query: &str) -> DatabaseError {
     let executor = Arc::clone(executor);
     let statement = statement(query);
+    let deadline = coordinode_embed::replication::executor::deadline_after(statement.deadline);
     tokio::task::spawn_blocking(move || {
         executor
             .execute(
@@ -75,6 +76,7 @@ async fn locally(executor: &Arc<ServerCommandExecutor>, query: &str) -> Database
                 &CancelFlag::new(),
                 &AdmissionSignal::new(|| {}),
                 &mut AnswerWriter::unread(),
+                deadline,
             )
             .expect_err("refused locally")
     })
@@ -212,7 +214,7 @@ async fn transaction_control_fails_the_same_way_on_both_paths() {
         let commit = commit();
         blocking(Box::new(move || {
             executor
-                .commit(commit, &coordinode_core::budget::CancelFlag::new())
+                .commit(commit, &coordinode_core::budget::CancelFlag::new(), None)
                 .expect_err("unknown")
         }))
         .await
