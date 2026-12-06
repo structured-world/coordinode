@@ -406,8 +406,16 @@ impl Ingress {
             None => {
                 let db = self.database(&statement.namespace)?;
                 let (admitted, cancel) = (admitted.clone(), cancel.clone());
+                // Its end, fixed here, not again on the blocking pool.
+                let deadline = executor::deadline_after(statement.deadline);
                 let answer = blocking(move || {
-                    executor::run_in_transaction(&db.read(), statement, &cancel, &admitted)
+                    executor::run_in_transaction(
+                        &db.read(),
+                        statement,
+                        &cancel,
+                        &admitted,
+                        deadline,
+                    )
                 })
                 .await?;
                 (answer, None)

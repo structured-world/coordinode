@@ -72,15 +72,12 @@ impl CommandExecutor for ServerCommandExecutor {
         admitted: &AdmissionSignal,
         answer: &mut AnswerWriter,
     ) -> Result<RoutedStats, DatabaseError> {
+        // One end for every stage of its run here.
+        let deadline = executor::deadline_after(statement.deadline);
         let bound = self.bound(&statement.namespace)?;
         if statement.transaction.is_some() {
             if let Some(start) = &statement.start {
-                self.await_start_bound(
-                    start.after_ts,
-                    start.readiness,
-                    executor::deadline_after(statement.deadline),
-                    Some(cancel),
-                )?;
+                self.await_start_bound(start.after_ts, start.readiness, deadline, Some(cancel))?;
             }
             return executor::write_in_transaction(
                 bound.database(),
@@ -88,12 +85,13 @@ impl CommandExecutor for ServerCommandExecutor {
                 cancel,
                 admitted,
                 answer,
+                deadline,
             );
         }
 
         // A statement routed here needs this member to lead: it is fenced as
         // such and never routed on.
-        let requested = executor::routed_requested(&statement, cancel);
+        let requested = executor::routed_requested(&statement, cancel, deadline);
         let runtime = tokio::runtime::Handle::try_current()
             .map_err(|e| DatabaseError::Other(format!("no runtime to fence the read on: {e}")))?;
         let fenced = leading(runtime.block_on(bound.admit(&statement.query, &requested, true))?)?;
@@ -146,6 +144,9 @@ impl CommandExecutor for ServerCommandExecutor {
         // `execute`, which answers with the refusal.
         let executor = self.bound(&slot.as_ref()?.namespace).ok()?;
         let cancel = cancel.clone();
+        // One end for every stage of its run here, taken now rather than
+        // when the preparation is first polled.
+        let deadline = executor::deadline_after(slot.as_ref()?.deadline);
         if slot.as_ref()?.transaction.is_some() {
             // A transaction's first statement waits here for its start's
             // causal bound, or the closed bound its view stands on, which
@@ -162,24 +163,20 @@ impl CommandExecutor for ServerCommandExecutor {
             return Some(Box::pin(async move {
                 if let Some(start) = &statement.start {
                     executor
-                        .await_start_bound(
-                            start.after_ts,
-                            start.readiness,
-                            executor::deadline_after(statement.deadline),
-                            Some(&cancel),
-                        )
+                        .await_start_bound(start.after_ts, start.readiness, deadline, Some(&cancel))
                         .await?;
                 }
                 Ok(Box::new(Started {
                     executor,
                     statement,
                     cancel,
+                    deadline,
                 }) as Box<dyn PreparedRouted>)
             }));
         }
         let statement = slot.take()?;
         Some(Box::pin(async move {
-            let requested = executor::routed_requested(&statement, &cancel);
+            let requested = executor::routed_requested(&statement, &cancel, deadline);
             let fenced = leading(executor.admit(&statement.query, &requested, true).await?)?;
             Ok(Box::new(Fenced {
                 executor,
@@ -246,6 +243,9 @@ struct Started {
     executor: StatementExecutor,
     statement: RoutedStatement,
     cancel: CancelFlag,
+    /// The end of its time here, fixed when it arrived: the start's wait
+    /// spent from it is not given again to the begin and the statement.
+    deadline: Option<Instant>,
 }
 
 impl PreparedRouted for Started {
@@ -258,8 +258,16 @@ impl PreparedRouted for Started {
             executor,
             statement,
             cancel,
+            deadline,
         } = *self;
-        executor::write_in_transaction(executor.database(), statement, &cancel, admitted, answer)
+        executor::write_in_transaction(
+            executor.database(),
+            statement,
+            &cancel,
+            admitted,
+            answer,
+            deadline,
+        )
     }
 }
 

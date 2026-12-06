@@ -232,8 +232,13 @@ pub fn forwarded_read_settings(requested: &Requested, forward: &ReadForward) -> 
 /// The settings an autonomous statement routed here is admitted with: the
 /// ones its ingress resolved, read from the leader unless it was forwarded
 /// as a read its ingress was behind for, then where its preference permits.
-/// Never routed on.
-pub fn routed_requested(statement: &RoutedStatement, cancel: &CancelFlag) -> Requested {
+/// Never routed on. `deadline` is the end of its time on this member,
+/// fixed once when it arrived ([`deadline_after`] of what it carried).
+pub fn routed_requested(
+    statement: &RoutedStatement,
+    cancel: &CancelFlag,
+    deadline: Option<std::time::Instant>,
+) -> Requested {
     let settings = &statement.settings;
     Requested {
         read_concern: settings.read_concern,
@@ -246,7 +251,7 @@ pub fn routed_requested(statement: &RoutedStatement, cancel: &CancelFlag) -> Req
         vector_consistency: settings.vector_consistency,
         vector_build_wait: settings.vector_build_wait,
         query_memory_limit: settings.query_memory_limit,
-        deadline: deadline_after(statement.deadline),
+        deadline,
         // What is left of its time came with it as its deadline.
         statement_timeout: Some(coordinode_core::txn::command::StatementTimeout::Unlimited),
         cancel: Some(cancel.clone()),
@@ -255,7 +260,8 @@ pub fn routed_requested(statement: &RoutedStatement, cancel: &CancelFlag) -> Req
 }
 
 /// The instant `left` from now; a span past what the clock can name bounds
-/// nothing.
+/// nothing. A routed command takes it once, when it arrives, and every stage
+/// of its run here ends by that one instant.
 pub fn deadline_after(left: Option<std::time::Duration>) -> Option<std::time::Instant> {
     left.and_then(|left| std::time::Instant::now().checked_add(left))
 }
@@ -268,14 +274,15 @@ pub fn deadline_after(left: Option<std::time::Duration>) -> Option<std::time::In
 /// # Errors
 ///
 /// What the statement failed with; a transaction this member does not hold
-/// is not found.
+/// is not found. It and its transaction's start end by `deadline`.
 pub fn run_in_transaction(
     db: &Database,
     statement: RoutedStatement,
     cancel: &CancelFlag,
     admitted: &AdmissionSignal,
+    deadline: Option<std::time::Instant>,
 ) -> Result<RoutedAnswer, DatabaseError> {
-    let rows = rows_in_transaction(db, statement, cancel, admitted)?;
+    let rows = rows_in_transaction(db, statement, cancel, admitted, deadline)?;
     let (columns, rows) = columns_and_values(&rows);
     Ok(RoutedAnswer {
         columns,
@@ -297,8 +304,9 @@ pub fn write_in_transaction(
     cancel: &CancelFlag,
     admitted: &AdmissionSignal,
     answer: &mut AnswerWriter,
+    deadline: Option<std::time::Instant>,
 ) -> Result<RoutedStats, DatabaseError> {
-    let rows = rows_in_transaction(&database.read(), statement, cancel, admitted)?;
+    let rows = rows_in_transaction(&database.read(), statement, cancel, admitted, deadline)?;
     write_rows(&rows, answer);
     Ok(RoutedStats::default())
 }
@@ -308,6 +316,7 @@ fn rows_in_transaction(
     statement: RoutedStatement,
     cancel: &CancelFlag,
     admitted: &AdmissionSignal,
+    deadline: Option<std::time::Instant>,
 ) -> Result<Vec<Row>, DatabaseError> {
     let RoutedStatement {
         namespace,
@@ -316,7 +325,6 @@ fn rows_in_transaction(
         params,
         settings,
         transaction,
-        deadline,
         start,
         ..
     } = statement;
@@ -331,14 +339,14 @@ fn rows_in_transaction(
         begin(
             db,
             RoutedBegin::new(namespace, id, actor.clone(), start),
-            deadline_after(deadline),
+            deadline,
         )?;
     }
     let options = StatementOptions {
         vector_consistency: settings.vector_consistency,
         vector_build_wait: settings.vector_build_wait,
         query_memory_limit: settings.query_memory_limit,
-        deadline: deadline_after(deadline),
+        deadline,
         cancel: Some(cancel.clone()),
         actor: Some(actor),
         admission: Some(admitted.clone()),
@@ -545,12 +553,14 @@ impl CommandExecutor for MemberCommandExecutor {
         admitted: &AdmissionSignal,
         answer: &mut AnswerWriter,
     ) -> Result<RoutedStats, DatabaseError> {
+        // One end for every stage of its run here.
+        let deadline = deadline_after(statement.deadline);
         if statement.transaction.is_some() {
             if let Some(start) = &statement.start {
                 self.runtime.block_on(self.admitter.await_start_bound(
                     start.after_ts,
                     start.readiness,
-                    deadline_after(statement.deadline),
+                    deadline,
                     Some(cancel),
                 ))?;
             }
@@ -560,11 +570,12 @@ impl CommandExecutor for MemberCommandExecutor {
                 cancel,
                 admitted,
                 answer,
+                deadline,
             );
         }
         // A statement routed here needs this member to lead: it is fenced as
         // such and never routed on.
-        let requested = routed_requested(&statement, cancel);
+        let requested = routed_requested(&statement, cancel, deadline);
         let fenced =
             match self
                 .runtime
@@ -627,6 +638,9 @@ impl CommandExecutor for MemberCommandExecutor {
     ) -> Option<RoutedPreparing> {
         let admitter = self.admitter.clone();
         let cancel = cancel.clone();
+        // One end for every stage of its run here, taken now rather than
+        // when the preparation is first polled.
+        let deadline = deadline_after(slot.as_ref()?.deadline);
         if slot.as_ref()?.transaction.is_some() {
             // A transaction's first statement waits here for its start's
             // causal bound, or the closed bound its view stands on, which
@@ -643,18 +657,14 @@ impl CommandExecutor for MemberCommandExecutor {
             return Some(Box::pin(async move {
                 if let Some(start) = &statement.start {
                     admitter
-                        .await_start_bound(
-                            start.after_ts,
-                            start.readiness,
-                            deadline_after(statement.deadline),
-                            Some(&cancel),
-                        )
+                        .await_start_bound(start.after_ts, start.readiness, deadline, Some(&cancel))
                         .await?;
                 }
                 Ok(Box::new(MemberStarted {
                     admitter,
                     statement,
                     cancel,
+                    deadline,
                 }) as Box<dyn PreparedRouted>)
             }));
         }
@@ -662,7 +672,7 @@ impl CommandExecutor for MemberCommandExecutor {
         Some(Box::pin(async move {
             // A statement routed here needs this member to lead: it is
             // fenced as such and never routed on.
-            let requested = routed_requested(&statement, &cancel);
+            let requested = routed_requested(&statement, &cancel, deadline);
             let fenced = match admitter.admit(&statement.query, &requested, true).await? {
                 Admission::Run(fenced) => fenced,
                 Admission::Forward(leader)
@@ -730,6 +740,9 @@ struct MemberStarted {
     admitter: Admitter,
     statement: RoutedStatement,
     cancel: CancelFlag,
+    /// The end of its time here, fixed when it arrived: the start's wait
+    /// spent from it is not given again to the begin and the statement.
+    deadline: Option<std::time::Instant>,
 }
 
 impl PreparedRouted for MemberStarted {
@@ -742,7 +755,19 @@ impl PreparedRouted for MemberStarted {
             admitter,
             statement,
             cancel,
+            deadline,
         } = *self;
-        write_in_transaction(admitter.database()?, statement, &cancel, admitted, answer)
+        write_in_transaction(
+            admitter.database()?,
+            statement,
+            &cancel,
+            admitted,
+            answer,
+            deadline,
+        )
     }
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests;
