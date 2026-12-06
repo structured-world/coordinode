@@ -31,14 +31,6 @@ ignore = [
     # Drop this once pg_interval puts chrono behind a feature and pgwire
     # takes it without that feature.
     "RUSTSEC-2026-0543",
-    # rsa "Marvin Attack" (timing sidechannel on RSA private-key operations).
-    # The maintained TLS provider only verifies RSA peer/certificate signatures
-    # with public keys. Its key loader and the wire identity admission refuse
-    # RSA private keys, including PKCS#8, before activation or rotation.
-    # No fixed rsa release exists (patched: []); upgrading to 0.10 alone does
-    # not fix Marvin. The REST transcoder has no built-in JWT dependency.
-    # Revisit once RustCrypto ships a constant-time `rsa` stable.
-    "RUSTSEC-2023-0071",
 ]
 
 [bans]

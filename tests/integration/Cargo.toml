@@ -68,7 +68,7 @@ coordinode-test-fixtures = { path = "../../crates/coordinode-test-fixtures" }
 # Asks a spawned server to stop with a console control event, the Windows
 # counterpart of SIGTERM.
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_System_Console", "Win32_System_Threading"] }
+windows-sys = { version = "0.101", features = ["Win32_System_Console", "Win32_System_Threading"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }

@@ -72,11 +72,11 @@ rust-stemmers = { package = "structured-stemmers", version = "1.2.1" }
 whatlang = "0.18"
 
 # CJK tokenization (optional, per-language feature flags)
-lindera = { version = "6", default-features = false }
+lindera = { version = "7", default-features = false }
 # Without its embedded dictionary, which it compresses with C zstd: the
 # Chinese analyzer embeds the same dictionary itself, compressed with the
 # pure-Rust structured-zstd.
-jieba-rs = { version = "0.11", default-features = false }
+jieba-rs = { version = "0.12", default-features = false }
 
 # gRPC
 tonic = "0.14"
@@ -105,12 +105,12 @@ rmpv = { version = "1", features = ["with-serde"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["json", "env-filter"] }
 tracing-appender = "0.2"
-metrics = "0.24"
+metrics = "0.25"
 # default-features off: we use install_recorder() + text render via our own ops
 # server, not the crate's built-in http-listener / push-gateway — whose default
 # features pull hyper-rustls and link aws-lc-sys (C FFI). Dropping them keeps the
 # server tier off C crypto from this path.
-metrics-exporter-prometheus = { version = "0.18", default-features = false }
+metrics-exporter-prometheus = { version = "0.19", default-features = false }
 
 # Parser
 # The Cypher parser is generated ahead of time (tools/pest-codegen); a build
@@ -118,7 +118,7 @@ metrics-exporter-prometheus = { version = "0.18", default-features = false }
 # pulls its native stack guard (stacker / psm, which need a C compiler).
 pest = { version = "2.9.5", default-features = false, features = ["memchr"] }
 # SQL parser for the SQL QueryFrontend, pure Rust, Apache-2.0.
-sqlparser = { version = "0.63", default-features = false, features = ["std"] }
+sqlparser = { version = "0.64", default-features = false, features = ["std"] }
 
 # Error handling
 thiserror = "2"

@@ -74,7 +74,7 @@ deranged = { version = "0.5", features = ["serde"] }
 digest = { version = "0.11", features = ["alloc", "mac", "oid"] }
 downcast-rs = { version = "2" }
 either = { version = "1", default-features = false, features = ["use_std"] }
-endian-type = { version = "0.1", default-features = false }
+endian-type = { version = "0.2", default-features = false }
 env_filter = { version = "2", default-features = false, features = ["std"] }
 env_logger = { version = "0.11", default-features = false, features = ["auto-color"] }
 equivalent = { version = "1", default-features = false }
@@ -97,8 +97,7 @@ ghash = { version = "0.6", default-features = false }
 half = { version = "2", default-features = false }
 hashbrown-3575ec1268b04181 = { package = "hashbrown", version = "0.15" }
 hashbrown-582f2526e08bb6a0 = { package = "hashbrown", version = "0.14", default-features = false, features = ["raw"] }
-hashbrown-9067fe90e8c1f593 = { package = "hashbrown", version = "0.17", default-features = false, features = ["default-hasher", "inline-more"] }
-hashbrown-986da7b5efc2b80e = { package = "hashbrown", version = "0.16", default-features = false, features = ["default-hasher", "raw-entry"] }
+hashbrown-9067fe90e8c1f593 = { package = "hashbrown", version = "0.17", default-features = false, features = ["default-hasher", "inline-more", "raw-entry"] }
 hmac = { version = "0.13", default-features = false }
 htmlescape = { version = "0.3", default-features = false }
 hybrid-array = { version = "0.4", default-features = false }
@@ -121,8 +120,8 @@ matchers = { version = "0.2", default-features = false }
 measure_time = { version = "0.9", default-features = false }
 memchr = { version = "2" }
 memmap2 = { version = "0.9", default-features = false }
-metrics = { version = "0.24", default-features = false }
-metrics-util = { version = "0.20" }
+metrics = { version = "0.25", default-features = false }
+metrics-util = { version = "0.21" }
 minimal-lexical = { version = "0.2", default-features = false, features = ["std"] }
 murmurhash32 = { version = "0.4", default-features = false }
 nanoid = { version = "0.5" }
@@ -153,14 +152,14 @@ ppv-lite86 = { version = "0.2", default-features = false, features = ["simd", "s
 proptest = { version = "1" }
 quanta = { version = "0.12", default-features = false }
 quick-error = { version = "1", default-features = false }
-radix_trie = { version = "0.2", default-features = false }
+radix_trie = { version = "0.3", default-features = false }
 rand-274715c4dabd11b0 = { package = "rand", version = "0.9" }
 rand-93f6ce9d446188ac = { package = "rand", version = "0.10" }
 rand_chacha = { version = "0.9", default-features = false, features = ["std"] }
 rand_core-274715c4dabd11b0 = { package = "rand_core", version = "0.9", default-features = false, features = ["os_rng", "std"] }
 rand_core-93f6ce9d446188ac = { package = "rand_core", version = "0.10", default-features = false }
 rand_xorshift = { version = "0.5", default-features = false }
-rand_xoshiro = { version = "0.7", default-features = false }
+rand_xoshiro = { version = "0.8", default-features = false }
 rapidhash = { version = "4", default-features = false }
 rayon = { version = "1", default-features = false }
 rayon-core = { version = "1", default-features = false }
@@ -183,12 +182,11 @@ serde_core = { version = "1", default-features = false, features = ["alloc", "re
 serde_json = { version = "1", features = ["float_roundtrip"] }
 sha2 = { version = "0.11" }
 sharded-slab = { version = "0.1", default-features = false }
-sketches-ddsketch-468e82937335b1c9 = { package = "sketches-ddsketch", version = "0.3", default-features = false }
-sketches-ddsketch-9fbad63c4bcf4a8f = { package = "sketches-ddsketch", version = "0.4", default-features = false, features = ["use_serde"] }
+sketches-ddsketch = { version = "0.4", default-features = false, features = ["use_serde"] }
 slab = { version = "0.4", default-features = false, features = ["std"] }
 smallvec = { version = "1", default-features = false, features = ["serde", "union"] }
 spin = { version = "0.9" }
-sqlparser = { version = "0.63", default-features = false, features = ["std"] }
+sqlparser = { version = "0.64", default-features = false, features = ["std"] }
 stable_deref_trait = { version = "1" }
 stats_alloc = { version = "0.1" }
 streamvbyte64 = { version = "0.2", default-features = false }
@@ -302,7 +300,7 @@ deranged = { version = "0.5", features = ["serde"] }
 digest = { version = "0.11", features = ["alloc", "mac", "oid"] }
 downcast-rs = { version = "2" }
 either = { version = "1", default-features = false, features = ["use_std"] }
-endian-type = { version = "0.1", default-features = false }
+endian-type = { version = "0.2", default-features = false }
 env_filter = { version = "2", default-features = false, features = ["std"] }
 env_logger = { version = "0.11", default-features = false, features = ["auto-color"] }
 equivalent = { version = "1", default-features = false }
@@ -326,8 +324,7 @@ ghash = { version = "0.6", default-features = false }
 half = { version = "2", default-features = false }
 hashbrown-3575ec1268b04181 = { package = "hashbrown", version = "0.15" }
 hashbrown-582f2526e08bb6a0 = { package = "hashbrown", version = "0.14", default-features = false, features = ["raw"] }
-hashbrown-9067fe90e8c1f593 = { package = "hashbrown", version = "0.17", default-features = false, features = ["default-hasher", "inline-more"] }
-hashbrown-986da7b5efc2b80e = { package = "hashbrown", version = "0.16", default-features = false, features = ["default-hasher", "raw-entry"] }
+hashbrown-9067fe90e8c1f593 = { package = "hashbrown", version = "0.17", default-features = false, features = ["default-hasher", "inline-more", "raw-entry"] }
 hmac = { version = "0.13", default-features = false }
 htmlescape = { version = "0.3", default-features = false }
 hybrid-array = { version = "0.4", default-features = false }
@@ -351,8 +348,8 @@ matchers = { version = "0.2", default-features = false }
 measure_time = { version = "0.9", default-features = false }
 memchr = { version = "2" }
 memmap2 = { version = "0.9", default-features = false }
-metrics = { version = "0.24", default-features = false }
-metrics-util = { version = "0.20" }
+metrics = { version = "0.25", default-features = false }
+metrics-util = { version = "0.21" }
 minimal-lexical = { version = "0.2", default-features = false, features = ["std"] }
 murmurhash32 = { version = "0.4", default-features = false }
 nanoid = { version = "0.5" }
@@ -386,14 +383,14 @@ proptest = { version = "1" }
 quanta = { version = "0.12", default-features = false }
 quick-error = { version = "1", default-features = false }
 quote = { version = "1" }
-radix_trie = { version = "0.2", default-features = false }
+radix_trie = { version = "0.3", default-features = false }
 rand-274715c4dabd11b0 = { package = "rand", version = "0.9" }
 rand-93f6ce9d446188ac = { package = "rand", version = "0.10" }
 rand_chacha = { version = "0.9", default-features = false, features = ["std"] }
 rand_core-274715c4dabd11b0 = { package = "rand_core", version = "0.9", default-features = false, features = ["os_rng", "std"] }
 rand_core-93f6ce9d446188ac = { package = "rand_core", version = "0.10", default-features = false }
 rand_xorshift = { version = "0.5", default-features = false }
-rand_xoshiro = { version = "0.7", default-features = false }
+rand_xoshiro = { version = "0.8", default-features = false }
 rapidhash = { version = "4", default-features = false }
 rayon = { version = "1", default-features = false }
 rayon-core = { version = "1", default-features = false }
@@ -420,12 +417,11 @@ serde_derive = { version = "1" }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 sha2 = { version = "0.11" }
 sharded-slab = { version = "0.1", default-features = false }
-sketches-ddsketch-468e82937335b1c9 = { package = "sketches-ddsketch", version = "0.3", default-features = false }
-sketches-ddsketch-9fbad63c4bcf4a8f = { package = "sketches-ddsketch", version = "0.4", default-features = false, features = ["use_serde"] }
+sketches-ddsketch = { version = "0.4", default-features = false, features = ["use_serde"] }
 slab = { version = "0.4", default-features = false, features = ["std"] }
 smallvec = { version = "1", default-features = false, features = ["serde", "union"] }
 spin = { version = "0.9" }
-sqlparser = { version = "0.63", default-features = false, features = ["std"] }
+sqlparser = { version = "0.64", default-features = false, features = ["std"] }
 stable_deref_trait = { version = "1" }
 stats_alloc = { version = "0.1" }
 streamvbyte64 = { version = "0.2", default-features = false }
@@ -591,9 +587,11 @@ once_cell_polyfill = { version = "1" }
 raw-cpuid = { version = "11", default-features = false }
 winapi = { version = "0.3", default-features = false, features = ["profileapi", "sysinfoapi"] }
 winapi-util = { version = "0.1", default-features = false }
-windows-link = { version = "0.2", default-features = false }
+windows-link-26f2e2773eea2a46 = { package = "windows-link", version = "0.101", default-features = false }
+windows-link-6f8ce4dd05d13bba = { package = "windows-link", version = "0.2", default-features = false }
+windows-sys-26f2e2773eea2a46 = { package = "windows-sys", version = "0.101", features = ["Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_IO"] }
 windows-sys-73dcd821b1037cfd = { package = "windows-sys", version = "0.59", features = ["Win32_Storage_FileSystem", "Win32_System_IO"] }
-windows-sys-d4189bed749088b6 = { package = "windows-sys", version = "0.61", features = ["Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_IO", "Win32_System_SystemInformation"] }
+windows-sys-d4189bed749088b6 = { package = "windows-sys", version = "0.61", features = ["Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_SystemInformation"] }
 windows-targets = { version = "0.52", default-features = false }
 windows_x86_64_msvc = { version = "0.52", default-features = false }
 
@@ -608,9 +606,11 @@ raw-cpuid = { version = "11", default-features = false }
 shlex = { version = "2" }
 winapi = { version = "0.3", default-features = false, features = ["profileapi", "sysinfoapi"] }
 winapi-util = { version = "0.1", default-features = false }
-windows-link = { version = "0.2", default-features = false }
+windows-link-26f2e2773eea2a46 = { package = "windows-link", version = "0.101", default-features = false }
+windows-link-6f8ce4dd05d13bba = { package = "windows-link", version = "0.2", default-features = false }
+windows-sys-26f2e2773eea2a46 = { package = "windows-sys", version = "0.101", features = ["Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_IO"] }
 windows-sys-73dcd821b1037cfd = { package = "windows-sys", version = "0.59", features = ["Win32_Storage_FileSystem", "Win32_System_IO"] }
-windows-sys-d4189bed749088b6 = { package = "windows-sys", version = "0.61", features = ["Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_IO", "Win32_System_SystemInformation"] }
+windows-sys-d4189bed749088b6 = { package = "windows-sys", version = "0.61", features = ["Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_SystemInformation"] }
 windows-targets = { version = "0.52", default-features = false }
 windows_x86_64_msvc = { version = "0.52", default-features = false }
 
