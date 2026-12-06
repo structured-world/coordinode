@@ -754,3 +754,112 @@ async fn each_statement_of_a_simple_query_has_its_own_timer() {
         "the statements before the failure ran, none after it"
     );
 }
+
+/// Simple Query on a Raft-backed member under transient lag (its apply
+/// held): an ordinary write with no limit waits and lands once the apply
+/// resumes; one under `SET statement_timeout` ends within its time with
+/// PostgreSQL's 57014 rather than waiting the lag out, and the connection
+/// stays usable. Its write was already handed to the log, so whether it
+/// lands is the operation's outcome, not the timeout's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_simple_query_waits_out_transient_lag_within_its_timeout() {
+    use tokio_postgres::error::SqlState;
+
+    let (executor, node, _dir) = crate::services::cypher::tests::raft_statement_executor().await;
+    let database = executor.database().clone();
+    let engine = database.read().engine_shared();
+    let port = listen_timed(
+        database,
+        coordinode_embed::replication::routing::CheckedRoutingLimits::default().command_slots(),
+        executor,
+    )
+    .await;
+    let client = client(port, coordinode_core::namespace::DEFAULT_NAMESPACE).await;
+    client
+        .simple_query("CREATE TABLE Lag (id BIGINT PRIMARY KEY)")
+        .await
+        .expect("create");
+
+    // Hold apply until released.
+    let hold = || {
+        let gate = engine.raft_fence().expect("Raft apply gate");
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let mut held_tx = Some(held_tx);
+            gate.with_applies_paused(&mut |_, _| {
+                held_tx
+                    .take()
+                    .expect("one callback")
+                    .send(())
+                    .expect("held");
+                release_rx.recv().expect("release apply");
+                Ok(())
+            })
+            .expect("hold apply");
+        });
+        held_rx.recv().expect("apply is held");
+        (release_tx, holder)
+    };
+
+    let (release, holder) = hold();
+    client
+        .simple_query("SET statement_timeout TO 300")
+        .await
+        .expect("set");
+    let started = std::time::Instant::now();
+    let err = client
+        .simple_query("INSERT INTO Lag (id) VALUES (1)")
+        .await
+        .expect_err("its time ran out in the lag");
+    assert_eq!(err.code(), Some(&SqlState::QUERY_CANCELED), "{err:?}");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "it ended within its time, not the lag's: {:?}",
+        started.elapsed()
+    );
+    release.send(()).expect("release");
+    holder.join().expect("holder");
+
+    // An ordinary write with no limit waits for the apply and lands.
+    client
+        .simple_query("SET statement_timeout TO 0")
+        .await
+        .expect("no limit");
+    let (release, holder) = hold();
+    let writer = {
+        let conn = format!(
+            "host=127.0.0.1 port={port} user=postgres dbname={}",
+            coordinode_core::namespace::DEFAULT_NAMESPACE
+        );
+        tokio::spawn(async move {
+            let (other, connection) = tokio_postgres::connect(&conn, NoTls)
+                .await
+                .expect("connect");
+            tokio::spawn(connection);
+            other
+                .simple_query("SET statement_timeout TO 0; INSERT INTO Lag (id) VALUES (2)")
+                .await
+        })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(
+        !writer.is_finished(),
+        "the write waits while the apply is held"
+    );
+    release.send(()).expect("release");
+    holder.join().expect("holder");
+    tokio::time::timeout(std::time::Duration::from_secs(20), writer)
+        .await
+        .expect("it lands once the apply resumes")
+        .expect("task")
+        .expect("the ordinary write runs");
+    let rows = data_rows(
+        &client
+            .simple_query("SELECT id FROM Lag WHERE id = 2")
+            .await
+            .expect("select"),
+    );
+    assert_eq!(rows.len(), 1, "the ordinary write landed");
+    node.shutdown().await.expect("shutdown");
+}

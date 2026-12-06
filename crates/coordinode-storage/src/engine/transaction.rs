@@ -2829,7 +2829,7 @@ impl<'a> Transaction<'a> {
             crate::engine::pending::Refusal::Reserved { partition, .. } => {
                 CommitError::Conflict(format!(
                     "write conflict: a key in the {partition:?} partition is reserved by a \
-                     catalog change waiting to commit. Nothing was applied; retry the whole \
+                     commit waiting its turn to commit. Nothing was applied; retry the whole \
                      transaction, which then runs after it."
                 ))
             }

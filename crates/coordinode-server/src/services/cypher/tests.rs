@@ -1863,6 +1863,14 @@ async fn test_service_raft() -> (CypherServiceImpl, Arc<RaftNode>, tempfile::Tem
     (svc, node, dir)
 }
 
+/// The statement executor of [`test_service_raft`], for the other front ends
+/// a Raft-backed member serves (pgwire), with its node and store.
+pub(crate) async fn raft_statement_executor()
+-> (StatementExecutor, Arc<RaftNode>, tempfile::TempDir) {
+    let (svc, node, dir) = test_service_raft().await;
+    (svc.executor.clone(), node, dir)
+}
+
 /// Receipt regression (end-to-end): a write through a Raft-backed service
 /// reports ITS OWN commit time and log position, qualified by its history,
 /// not the index the read fence sampled. Successive writes report advancing
@@ -5101,4 +5109,142 @@ async fn a_namespace_created_by_a_statement_serves_the_next_call() {
         .await
         .expect_err("a dropped namespace");
     assert_eq!(gone.code(), tonic::Code::NotFound);
+}
+
+/// End to end with the Rust client over the Session: a commit that waits
+/// its turn behind a commit in flight on its key, abandoned by its caller
+/// (the commit future dropped), is cancelled on the server before it is
+/// submitted. Its reservation goes at once, while the commit it waited for
+/// is still in flight, and once that one lands the abandoned change is not
+/// applied.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_client_commit_dropped_while_it_waits_its_turn_is_cancelled_on_the_server() {
+    use coordinode_client::{CommitOptions, CoordinodeClient};
+    use coordinode_core::graph::node::{NodeId, encode_node_key};
+    use coordinode_storage::engine::partition::Partition;
+    use tokio::net::TcpListener;
+    use tokio_stream::wrappers::TcpListenerStream;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let database = Arc::new(RwLock::new(
+        Database::open(dir.path()).expect("open database"),
+    ));
+    let node = {
+        let mut db = database.write();
+        let rows = db
+            .execute_cypher("CREATE (n:Setting {level: 0}) RETURN id(n) AS id")
+            .expect("seed");
+        let Some(Value::Int(id)) = rows.first().and_then(|r| r.get("id")) else {
+            panic!("an id, got {rows:?}");
+        };
+        NodeId::from_raw(u64::try_from(*id).expect("id"))
+    };
+    // A commit guarding the setting, admitted and in flight until released.
+    let engine = database.read().engine_handle();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let (held_tx, held_rx) = std::sync::mpsc::channel();
+    let holder = std::thread::spawn(move || {
+        let oracle = engine.oracle().expect("an oracle");
+        let (_, admission) = engine
+            .pending_commits()
+            .admit_allocated(
+                || oracle.next().as_raw(),
+                Vec::new(),
+                vec![(Partition::Node, encode_node_key(1, node))],
+                None,
+            )
+            .expect("admit a guarded commit");
+        held_tx.send(()).expect("held");
+        let _ = released.recv();
+        drop(admission);
+    });
+    held_rx.recv().expect("the hold is in place");
+
+    let sessions = crate::services::session::SessionSvc::new(
+        StatementExecutor::new(Arc::clone(&database)),
+        Arc::new(coordinode_session::SessionRegistry::new()),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("local_addr");
+    tokio::spawn(
+        tonic::transport::Server::builder()
+            .add_service(
+                crate::proto::session::session_service_server::SessionServiceServer::new(sessions),
+            )
+            .serve_with_incoming(TcpListenerStream::new(listener)),
+    );
+    let connect = || async {
+        CoordinodeClient::builder(format!("http://{addr}"))
+            .namespace(coordinode_core::namespace::DEFAULT_NAMESPACE)
+            .build()
+            .await
+            .expect("connect")
+    };
+    // Another writer of the setting with a short turn of its own: refused
+    // as reserved while a waiter holds the key, refused as overlapping the
+    // in-flight commit once nobody does.
+    async fn contend(other: &mut CoordinodeClient) -> String {
+        let mut tx = other.begin().await.expect("begin");
+        tx.execute("MATCH (n:Setting) SET n.level = 2")
+            .await
+            .expect("statement");
+        let refused = tx
+            .commit(CommitOptions {
+                overlap_wait: Some(std::time::Duration::from_millis(50)),
+                ..CommitOptions::default()
+            })
+            .await
+            .expect_err("the key is held");
+        refused.to_string()
+    }
+    let mut other = connect().await;
+
+    let mut client = connect().await;
+    let mut transition = client.begin().await.expect("begin");
+    transition
+        .execute("MATCH (n:Setting) SET n.level = 1")
+        .await
+        .expect("statement");
+    let waiting = tokio::spawn(async move {
+        transition
+            .commit(CommitOptions {
+                overlap_wait: Some(std::time::Duration::from_secs(30)),
+                ..CommitOptions::default()
+            })
+            .await
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        if contend(&mut other).await.contains("reserved") {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the transition never reserved its key"
+        );
+    }
+    // The caller goes away: the client asks the server to cancel the commit.
+    waiting.abort();
+    loop {
+        let refused = contend(&mut other).await;
+        if refused.contains("already being written") {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the abandoned commit kept its reservation: {refused}"
+        );
+    }
+
+    release.send(()).expect("release");
+    holder.join().expect("holder");
+    let level = database
+        .write()
+        .execute_cypher("MATCH (n:Setting) RETURN n.level AS level")
+        .expect("read");
+    assert_eq!(
+        level[0].get("level"),
+        Some(&Value::Int(0)),
+        "the abandoned change was never applied"
+    );
 }
