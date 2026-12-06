@@ -1,0 +1,15 @@
+coordinode-client Third-Party Notices
+=====================================
+
+This crate is published under the Apache License, version 2.0 (see LICENSE
+and COPYRIGHT).
+
+The Rust sources under `bindings/` of a registry archive are generated from
+the CoordiNode protocol definitions (structured-world/proto, Apache-2.0) at
+the revision recorded in the release evidence. The `google.rpc` types come
+from the `tonic-types` crate.
+
+Every crate this one depends on keeps its own licence, available from its
+source distribution or crates.io page. Each release attaches a licence
+inventory and a CycloneDX SBOM of the graph a consumer installs from
+crates.io to the GitHub release of that version.

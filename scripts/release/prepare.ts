@@ -11,6 +11,7 @@ import { dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { parse, stringify } from "smol-toml";
 import { checkNativeStackHelpers } from "./dependency_policy.ts";
+import { byCodeUnit } from "./order.ts";
 
 type Table = Record<string, unknown>;
 
@@ -33,14 +34,20 @@ interface CargoMetadata {
   resolve: { nodes: { id: string; deps: { pkg: string; dep_kinds: { kind: string | null }[] }[] }[] };
 }
 
-/** Traverse every target and optional dependency, but never dev-only edges. */
-export function libraryClosure(metadata: CargoMetadata, entrypoint: string): [Set<string>, MetadataPackage[]] {
+/**
+ * The union of the entrypoints' closures over every target and optional
+ * dependency, never dev-only edges.
+ */
+export function libraryClosure(metadata: CargoMetadata, entrypoints: string[]): [Set<string>, MetadataPackage[]] {
   const members = new Set(metadata.workspace_members);
   const packages = new Map(metadata.packages.map((p) => [p.id, p]));
   const nodes = new Map(metadata.resolve.nodes.map((n) => [n.id, n]));
-  const start = metadata.packages.find((p) => p.name === entrypoint)?.id as string;
+  const pending = entrypoints.map((entrypoint) => {
+    const start = metadata.packages.find((p) => p.name === entrypoint && members.has(p.id));
+    if (start === undefined) throw new Error(`entrypoint ${entrypoint} is not a workspace package`);
+    return start.id;
+  });
   const visited = new Set<string>();
-  const pending = [start];
   while (pending.length > 0) {
     const item = pending.pop() as string;
     if (visited.has(item)) continue;
@@ -93,12 +100,13 @@ export function prepareManifest(document: Table, version: string, names: Set<str
   return doc;
 }
 
-export type Build = (root: string) => { status: number | null; stdout: string };
+export type Build = (root: string, packages: string[]) => { status: number | null; stdout: string };
 
-const runBuild: Build = (root) => {
+/** Build exactly the packages whose generated bindings ship. */
+const runBuild: Build = (root, packages) => {
   const build = spawnSync(
     "cargo",
-    ["build", "-p", "coordinode-raft", "-p", "coordinode-replicate", "--message-format=json"],
+    ["build", ...packages.flatMap((p) => ["-p", p]), "--message-format=json"],
     { cwd: root, encoding: "utf8", maxBuffer: 1 << 30, stdio: ["ignore", "pipe", "inherit"] },
   );
   return { status: build.status, stdout: build.stdout };
@@ -116,12 +124,19 @@ export function main(
   if (values.checkout === undefined) throw new Error("--checkout is required (a dedicated disposable release checkout)");
   const root = resolve(values.checkout);
   const config = parse(readFileSync(join(root, ".config/registry-packages.toml"), "utf8")) as {
-    entrypoint: string;
+    entrypoints: string[];
     packages: string[];
     bindings: Record<string, string[]>;
   };
   const names = new Set(config.packages);
   if (names.size !== config.packages.length) throw new Error("duplicate package in release inventory");
+  if (!Array.isArray(config.entrypoints) || config.entrypoints.length === 0) {
+    throw new Error("release inventory names no entrypoints");
+  }
+  const generated = Object.keys(config.bindings).sort(byCodeUnit);
+  for (const name of generated) {
+    if (!names.has(name)) throw new Error(`bindings for ${name}, which is not in the release inventory`);
+  }
   const version = (parse(readFileSync(join(root, "Cargo.toml"), "utf8")) as { workspace: { package: { version: string } } })
     .workspace.package.version;
   const source = command(["git", "rev-parse", "HEAD"], root).trim();
@@ -135,7 +150,7 @@ export function main(
   // Use hakari's supported publication path. Do not ship a dummy hack crate.
   run(["cargo", "hakari", "remove-deps", "--yes"], root);
   const metadata = JSON.parse(command(["cargo", "metadata", "--all-features", "--format-version=1"], root)) as CargoMetadata;
-  const [internal, external] = libraryClosure(metadata, config.entrypoint);
+  const [internal, external] = libraryClosure(metadata, config.entrypoints);
   checkNativeStackHelpers(external);
   const missing = [...names].filter((n) => !internal.has(n));
   const extra = [...internal].filter((n) => !names.has(n));
@@ -153,7 +168,7 @@ export function main(
   const byId = new Map(metadata.packages.map((p) => [p.id, p.name]));
   // Build before replacing either build script. Cargo reports OUT_DIR even when
   // its fingerprint is fresh, so no filesystem guessing is required.
-  const built = build(root);
+  const built = build(root, generated);
   const outputs = new Map<string, string>();
   for (const line of built.stdout.split("\n")) {
     if (!line.trim()) continue;
@@ -171,6 +186,8 @@ export function main(
     }
   }
   if (built.status !== 0) throw new Error("source binding build failed");
+  const unbuilt = generated.filter((name) => !outputs.has(name));
+  if (unbuilt.length > 0) throw new Error(`no build script output for ${JSON.stringify(unbuilt)}`);
   if (command(["git", "rev-parse", "HEAD"], join(root, "proto")).trim() !== proto) {
     throw new Error("proto revision changed during generation");
   }

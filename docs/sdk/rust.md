@@ -14,15 +14,21 @@ and typed refusals.
 
 ## Installation
 
-The client ships with each CoordiNode CE release and is taken from the
-repository at its release tag; the build fetches the protocol definitions
-with it and needs `protoc` installed.
+The client is published on crates.io with each CoordiNode CE release, at the
+release's version. The crate carries the Rust bindings generated from that
+release's protocol revision, so the build needs no `protoc`, protocol checkout
+or Git dependency:
 
 ```toml
 [dependencies]
-coordinode-client = { git = "https://github.com/structured-world/coordinode", tag = "<release tag>" }
+coordinode-client = "0.11"
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 ```
+
+Your `Cargo.lock` records the resolved version and its registry checksum. The
+GitHub release of that version names the CE source and protocol commits the
+crate was built from, with a licence inventory and SBOM of the graph it
+installs.
 
 A runnable application using every part below is in
 [`examples/rust-client`](https://github.com/structured-world/coordinode/tree/main/examples/rust-client).

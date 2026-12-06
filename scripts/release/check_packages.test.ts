@@ -5,7 +5,15 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, test } from "node:test";
-import { admits, checkQuickstartRequirements, inspectArchive, main, QUICKSTART } from "./check_packages.ts";
+import {
+  admits,
+  checkClientLock,
+  checkExampleRequirements,
+  CLIENT_EXAMPLE,
+  inspectArchive,
+  main,
+  QUICKSTART,
+} from "./check_packages.ts";
 import { writeTarGz } from "./tar.ts";
 
 function withDirectory<T>(body: (directory: string) => T): T {
@@ -117,21 +125,63 @@ describe("quickstart requirement", () => {
   });
 
   test("an example left behind the release is refused", () => {
-    // The published example is the documented consumer entry point: a release
-    // its requirement does not admit would publish an example that builds
-    // against the previous release, or not at all.
+    // The published examples are the documented consumer entry points: a
+    // release their requirement does not admit would publish an example that
+    // builds against the previous release, or not at all. Both are checked.
     withDirectory((root) => {
       mkdirSync(join(root, QUICKSTART), { recursive: true });
       writeFileSync(
         join(root, QUICKSTART, "Cargo.toml"),
         '[package]\nname="quickstart"\n[dependencies]\ncoordinode-embed="0.9"\ntempfile="3"\n',
       );
-      checkQuickstartRequirements(root, new Set(["coordinode-embed"]), "0.9.3");
-      assert.throws(
-        () => checkQuickstartRequirements(root, new Set(["coordinode-embed"]), "0.10.0"),
-        /does not admit 0\.10\.0/,
+      mkdirSync(join(root, CLIENT_EXAMPLE), { recursive: true });
+      writeFileSync(
+        join(root, CLIENT_EXAMPLE, "Cargo.toml"),
+        '[package]\nname="client"\n[dependencies]\ncoordinode-client="0.9"\ntokio="1"\n',
       );
+      const names = new Set(["coordinode-embed", "coordinode-client"]);
+      checkExampleRequirements(root, names, "0.9.3");
+      assert.throws(() => checkExampleRequirements(root, names, "0.10.0"), /does not admit 0\.10\.0/);
+      writeFileSync(
+        join(root, QUICKSTART, "Cargo.toml"),
+        '[package]\nname="quickstart"\n[dependencies]\ncoordinode-embed="0.10"\n',
+      );
+      assert.throws(() => checkExampleRequirements(root, names, "0.10.0"), /rust-client.*coordinode-client/);
     });
+  });
+});
+
+describe("client example lock", () => {
+  const lock = (client: string, extra = "") =>
+    `version = 4\n${client}\n[[package]]\nname = "tokio"\nversion = "1.0.0"\n` +
+    `source = "registry+https://github.com/rust-lang/crates.io-index"\nchecksum = "${"c".repeat(64)}"\n${extra}`;
+  const client = (version: string, checksum: string, source = "registry+https://github.com/rust-lang/crates.io-index") =>
+    `[[package]]\nname = "coordinode-client"\nversion = "${version}"\nsource = "${source}"\nchecksum = "${checksum}"\n`;
+  const sha = "a".repeat(64);
+
+  test("the exact qualified archive is accepted", () => {
+    checkClientLock(lock(client("1.0.0", sha)), "1.0.0", sha);
+  });
+
+  test("another archive under the same version is refused", () => {
+    // A registry version whose bytes differ from what was qualified is not the
+    // release: the consumer would build code nobody tested.
+    assert.throws(() => checkClientLock(lock(client("1.0.0", "b".repeat(64))), "1.0.0", sha), /checksum/);
+  });
+
+  test("another version is refused", () => {
+    assert.throws(() => checkClientLock(lock(client("1.0.1", sha)), "1.0.0", sha), /not the qualified 1\.0\.0/);
+  });
+
+  test("a client not from a registry is refused", () => {
+    // A path or Git override would qualify the source, not the archive.
+    const git = `[[package]]\nname = "coordinode-client"\nversion = "1.0.0"\nsource = "git+https://example.invalid"\n`;
+    assert.throws(() => checkClientLock(lock(git), "1.0.0", sha), /registry/);
+  });
+
+  test("an engine crate in the client graph is refused", () => {
+    const engine = `[[package]]\nname = "coordinode-storage"\nversion = "1.0.0"\n`;
+    assert.throws(() => checkClientLock(lock(client("1.0.0", sha), engine), "1.0.0", sha), /coordinode-storage/);
   });
 });
 
@@ -166,6 +216,9 @@ describe("fresh resolution", () => {
       mkdirSync(join(root, QUICKSTART, "src"), { recursive: true });
       writeFileSync(join(root, QUICKSTART, "Cargo.toml"), '[package]\nname="quickstart"\n[dependencies]\ncoordinode-embed="1.0"\n');
       writeFileSync(join(root, QUICKSTART, "src/main.rs"), "fn main() {}\n");
+      mkdirSync(join(root, CLIENT_EXAMPLE, "src"), { recursive: true });
+      writeFileSync(join(root, CLIENT_EXAMPLE, "Cargo.toml"), '[package]\nname="client"\n[dependencies]\ntokio="1"\n');
+      writeFileSync(join(root, CLIENT_EXAMPLE, "src/main.rs"), "fn main() {}\n");
       const files = Object.fromEntries(
         Object.entries(baseFiles('[package]\nname="coordinode-embed"\nversion="1.0.0"\n')).map(([n, v]) => [
           `coordinode-embed-1.0.0/${n}`,

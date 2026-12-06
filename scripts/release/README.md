@@ -1,8 +1,11 @@
-# Embedded library releases
+# Registry library releases
 
-`.config/registry-packages.toml` names the complete embedded library dependency
-closure, including optional replication. These packages and the server share a
-version. The remaining workspace packages are not registry libraries.
+`.config/registry-packages.toml` names the registry libraries: the complete
+dependency closure of each entrypoint, including optional replication. The
+embedded API and the network client (`coordinode-client`) are separate roots;
+the client links no engine crate, so its closure is the client alone. These
+packages and the server share a version. The remaining workspace packages are
+not registry libraries.
 
 The `Embedded registry packages` workflow tests the actual archives before a PR
 lands. `Release PLZ` runs on a push to main and publishes only a merged release
@@ -28,12 +31,14 @@ skips the API comparison for the set and says so in its log. Registry failures s
 calculation. Upload always uses the checked-in `.release-plz.toml`, never this
 derived configuration; the server tag does not establish a library upload.
 
-`examples/embedded-quickstart` builds from registry packages, as an application
-does, so it is not a workspace member and release-plz leaves its manifest alone.
-After release-plz prepares the PR, `example_requirements.ts` sets the example's
-requirement on every registry package to the release's caret requirement
-(`0.10` for `0.10.0`) and pushes that commit to the release PR's branch. The
-package check refuses a release the example's requirements do not admit.
+`examples/embedded-quickstart` and `examples/rust-client` build from registry
+packages, as an application does, so they are not workspace members and
+release-plz leaves their manifests alone. After release-plz prepares the PR,
+`example_requirements.ts` sets each example's requirement on every registry
+package to the release's caret requirement (`0.10` for `0.10.0`), does the same
+for the `coordinode-client = "…"` snippet of the client's README and guide, and
+pushes that commit to the release PR's branch. The package check refuses a
+release the examples' requirements do not admit.
 
 ## Preparation and qualification
 
@@ -54,6 +59,14 @@ into a new domain (which refuses earlier operation descriptors), and the
 owned-footprint limit (typed refusal, reads, a raised limit, reopen). The
 replication-enabled fixture is not a multi-member failure qualification, and
 process exit is not a power-loss simulation.
+
+The checker then builds `examples/rust-client` as published, pinned to exactly
+the qualified client, with `PROTOC` naming a file that does not exist: any code
+generation in the consumer's build fails it. The resolved lock must name the
+qualified version from the registry with the archive's checksum, and no engine
+crate. The example needs a server to run, so it is built, not run; the source
+suite exercises the client against a live server. Its dependency graph gets
+its own `…-client-licenses.json` and SBOM.
 
 For each toolchain and feature set the checker records the graph Cargo resolved
 for the host target and its lock: `target/<source>-<toolchain>-<features>-licenses.json`

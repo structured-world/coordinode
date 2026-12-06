@@ -27,9 +27,41 @@ describe("preparation", () => {
         ],
       },
     };
-    const [internal, external] = libraryClosure(metadata, "embed");
+    const [internal, external] = libraryClosure(metadata, ["embed"]);
     assert.deepEqual(internal, new Set(["embed", "query", "raft"]));
     assert.deepEqual(external, []);
+  });
+
+  test("a second root adds its own closure without pulling in the first", () => {
+    // The network client is a root of its own: its closure is itself and its
+    // registry dependencies, never the engine crates of the embedded root.
+    const edge = (n: string, k: string | null) => ({ pkg: n, dep_kinds: [{ kind: k }] });
+    const metadata = {
+      packages: [
+        { id: "embed", name: "embed", source: null },
+        { id: "core", name: "core", source: null },
+        { id: "client", name: "client", source: null },
+        { id: "server", name: "server", source: null },
+        { id: "tonic", name: "tonic", version: "0.14.0", source: "registry+fixture" },
+      ],
+      workspace_members: ["embed", "core", "client", "server"],
+      resolve: {
+        nodes: [
+          { id: "embed", deps: [edge("core", null)] },
+          { id: "core", deps: [] },
+          // The server's tests use the client; a dev edge into it is no reason to ship the server.
+          { id: "client", deps: [edge("tonic", null), edge("server", "dev")] },
+          { id: "server", deps: [edge("client", null), edge("embed", null)] },
+          { id: "tonic", deps: [] },
+        ],
+      },
+    };
+    const [client] = libraryClosure(metadata, ["client"]);
+    assert.deepEqual(client, new Set(["client"]));
+    const [both, external] = libraryClosure(metadata, ["embed", "client"]);
+    assert.deepEqual(both, new Set(["embed", "core", "client"]));
+    assert.deepEqual(external.map((p) => p.name), ["tonic"]);
+    assert.throws(() => libraryClosure(metadata, ["tonic"]), /not a workspace package/);
   });
 
   test("prepared codegen has no generator or test dependency", () => {
@@ -92,7 +124,12 @@ tonic-prost-build={version="0.14", optional=true}
   // Changing proto contents without moving HEAD must invalidate generated
   // bindings. A dirty source checkout likewise cannot claim an exact source
   // revision. Simulate both around the real preparation entrypoint.
-  function runChangedCheckout({ sourceDirty = false, nativeStackHelper }: { sourceDirty?: boolean; nativeStackHelper?: string } = {}) {
+  function runChangedCheckout({
+    sourceDirty = false,
+    nativeStackHelper,
+    inventory = 'entrypoints=["coordinode-embed"]\npackages=["coordinode-embed"]\n[bindings]\n',
+    protoStatus = ["", " M replication.proto\n"],
+  }: { sourceDirty?: boolean; nativeStackHelper?: string; inventory?: string; protoStatus?: string[] } = {}) {
     const root = mkdtempSync(join(tmpdir(), "coordinode-release-test-"));
     try {
       mkdirSync(join(root, ".config"));
@@ -101,10 +138,7 @@ tonic-prost-build={version="0.14", optional=true}
       mkdirSync(crate, { recursive: true });
       writeFileSync(join(crate, "Cargo.toml"), '[package]\nname="coordinode-embed"\nversion="1.0.0"\n');
       writeFileSync(join(root, "Cargo.toml"), '[workspace.package]\nversion="1.0.0"\n');
-      writeFileSync(
-        join(root, ".config/registry-packages.toml"),
-        'entrypoint="coordinode-embed"\npackages=["coordinode-embed"]\n[bindings]\n',
-      );
+      writeFileSync(join(root, ".config/registry-packages.toml"), inventory);
       for (const name of ["LICENSE", "NOTICES", "COPYRIGHT"]) writeFileSync(join(root, name), "fixture");
       const metadata = {
         packages: [{ id: "embed", name: "coordinode-embed", manifest_path: join(crate, "Cargo.toml") }] as Table[],
@@ -116,7 +150,6 @@ tonic-prost-build={version="0.14", optional=true}
         (metadata.resolve.nodes[0].deps as Table[]).push({ pkg: "native-helper", dep_kinds: [{ kind: null }] });
         metadata.resolve.nodes.push({ id: "native-helper", deps: [] });
       }
-      const protoStatus = ["", " M replication.proto\n"];
       main(
         ["--checkout", root],
         (args, cwd) => {
@@ -142,6 +175,22 @@ tonic-prost-build={version="0.14", optional=true}
 
   test("editor changes cannot be published as the committed source", () => {
     assert.throws(() => runChangedCheckout({ sourceDirty: true }), /source checkout must be clean/);
+  });
+
+  test("bindings of a package outside the inventory are refused", () => {
+    // A generated package missing from the inventory would never be packaged,
+    // and its consumers would build against bindings nobody shipped.
+    const inventory =
+      'entrypoints=["coordinode-embed"]\npackages=["coordinode-embed"]\n[bindings]\ncoordinode-client=["a.rs"]\n';
+    assert.throws(() => runChangedCheckout({ inventory }), /not in the release inventory/);
+  });
+
+  test("a generated package whose build script did not run is refused", () => {
+    // Without its build output there are no bindings to ship; preparation
+    // must stop instead of copying from an undefined directory.
+    const inventory =
+      'entrypoints=["coordinode-embed"]\npackages=["coordinode-embed"]\n[bindings]\ncoordinode-embed=["a.rs"]\n';
+    assert.throws(() => runChangedCheckout({ inventory, protoStatus: ["", "", ""] }), /no build script output/);
   });
 
   test("native stack helpers cannot reenter the registry closure", () => {

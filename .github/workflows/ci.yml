@@ -519,15 +519,14 @@ jobs:
         run: cargo clean
 
   rust-client-consumer:
-    name: Rust client as an application dependency
+    name: Rust client example against the source client
     runs-on: ubuntu-latest
-    # A commit of this repository the consumer can fetch: a push to main, or
-    # a pull request from a branch of this repository.
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     env:
       CARGO_TARGET_DIR: target/rust-client-consumer
     steps:
       - uses: actions/checkout@v4
+        with:
+          submodules: recursive
       - uses: dtolnay/rust-toolchain@stable
       - name: Install protobuf compiler (skip if present)
         run: |
@@ -536,24 +535,25 @@ jobs:
           else
             sudo apt-get update && sudo apt-get install -y protobuf-compiler libprotobuf-dev
           fi
-      # The example depends on the client through this repository's git URL,
-      # as an application does; the build fetches the protocol submodule with
-      # it and links no database engine. It resolves to the commit under test.
-      - name: Resolve the client to the commit under test
-        env:
-          REVISION: ${{ github.event.pull_request.head.sha || github.sha }}
-        run: cargo update --manifest-path examples/rust-client/Cargo.toml -p coordinode-client --precise "$REVISION"
+      # The example takes the client by its registry version, as an
+      # application does. This job builds it against the client source of the
+      # commit under test, which generates the bindings from the proto
+      # submodule; the registry-package qualification builds the same example
+      # from the prepared archive with no protoc and no overrides.
       - name: Build the consumer
-        run: cargo build --manifest-path examples/rust-client/Cargo.toml
+        run: >-
+          cargo build --manifest-path examples/rust-client/Cargo.toml
+          --config "patch.crates-io.coordinode-client.path='$GITHUB_WORKSPACE/crates/coordinode-client'"
       - name: The consumer links no database engine
         run: |
-          if cargo tree --manifest-path examples/rust-client/Cargo.toml --prefix none | grep -E '^coordinode-(embed|storage|query) '; then
+          patch="patch.crates-io.coordinode-client.path='$GITHUB_WORKSPACE/crates/coordinode-client'"
+          if cargo tree --manifest-path examples/rust-client/Cargo.toml --config "$patch" --prefix none | grep -E '^coordinode-(embed|storage|query) '; then
             echo "::error::the client pulls in the database engine"
             exit 1
           fi
       - name: Record the tested revisions
         run: |
-          echo "client: $(cargo tree --manifest-path examples/rust-client/Cargo.toml -p coordinode-client --depth 0 --prefix none)"
+          echo "source: $(git rev-parse HEAD)"
           echo "proto submodule: $(git ls-tree HEAD proto)"
       - name: Clean the build output
         if: always()

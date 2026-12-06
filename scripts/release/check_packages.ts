@@ -121,6 +121,36 @@ export function inspectArchive(
 }
 
 export const QUICKSTART = "examples/embedded-quickstart";
+export const CLIENT_EXAMPLE = "examples/rust-client";
+export const CLIENT = "coordinode-client";
+/** The example projects an application copies; each builds from registry packages. */
+export const EXAMPLES = [QUICKSTART, CLIENT_EXAMPLE];
+// Engine crates a network client must never pull in.
+const ENGINE = ["coordinode-embed", "coordinode-storage", "coordinode-query"];
+
+/**
+ * The client a consumer's lockfile resolved is the exact qualified archive:
+ * the coordinated version, from the registry, with the archive's checksum,
+ * and no engine crate came with it.
+ */
+export function checkClientLock(lockText: string, version: string, sha256: string): void {
+  const lock = parse(lockText) as { package?: { name: string; version: string; source?: string; checksum?: string }[] };
+  const packages = lock.package ?? [];
+  const clients = packages.filter((p) => p.name === CLIENT);
+  if (clients.length !== 1) throw new Error(`${CLIENT_EXAMPLE}: expected one ${CLIENT} in the lock, found ${clients.length}`);
+  const [client] = clients;
+  if (client.version !== version) {
+    throw new Error(`${CLIENT_EXAMPLE}: resolved ${CLIENT} ${client.version}, not the qualified ${version}`);
+  }
+  if (!(client.source ?? "").startsWith("registry+")) {
+    throw new Error(`${CLIENT_EXAMPLE}: ${CLIENT} does not come from a registry`);
+  }
+  if (client.checksum !== sha256) {
+    throw new Error(`${CLIENT_EXAMPLE}: ${CLIENT} checksum ${client.checksum} differs from the qualified archive ${sha256}`);
+  }
+  const engine = packages.filter((p) => ENGINE.includes(p.name)).map((p) => p.name);
+  if (engine.length > 0) throw new Error(`${CLIENT_EXAMPLE}: the client pulls in ${JSON.stringify(engine)}`);
+}
 
 /** Whether a plain Cargo requirement (`0.9`, `1.2.3`: caret) admits `version`. */
 export function admits(requirement: string, version: string): boolean {
@@ -136,18 +166,20 @@ export function admits(requirement: string, version: string): boolean {
   return true;
 }
 
-/** The published example must build against the version being qualified. */
-export function checkQuickstartRequirements(root: string, names: Set<string>, version: string): void {
-  const manifest = parse(readFileSync(join(root, QUICKSTART, "Cargo.toml"), "utf8")) as {
-    dependencies: Record<string, unknown>;
-  };
-  for (const [name, requirement] of Object.entries(manifest.dependencies)) {
-    if (!names.has(name)) continue;
-    if (typeof requirement !== "string" || !admits(requirement, version)) {
-      throw new Error(
-        `${QUICKSTART}/Cargo.toml requires ${name} ${JSON.stringify(requirement)}, which does not ` +
-          `admit ${version}: update the example's requirement with the release`,
-      );
+/** The published examples must build against the version being qualified. */
+export function checkExampleRequirements(root: string, names: Set<string>, version: string): void {
+  for (const example of EXAMPLES) {
+    const manifest = parse(readFileSync(join(root, example, "Cargo.toml"), "utf8")) as {
+      dependencies: Record<string, unknown>;
+    };
+    for (const [name, requirement] of Object.entries(manifest.dependencies)) {
+      if (!names.has(name)) continue;
+      if (typeof requirement !== "string" || !admits(requirement, version)) {
+        throw new Error(
+          `${example}/Cargo.toml requires ${name} ${JSON.stringify(requirement)}, which does not ` +
+            `admit ${version}: update the example's requirement with the release`,
+        );
+      }
     }
   }
 }
@@ -171,13 +203,59 @@ function runQuickstart(root: string, network: string[], prefix: string[], env: N
   for (let i = 0; i < 2; i++) run([...prefix, "cargo", "run", ...network, "--", data], { cwd: project, env });
 }
 
-function consumerManifest(version: string): string {
+/**
+ * Build the network-client example as published, against exactly the
+ * qualified client, and check what its lockfile resolved. The build runs with
+ * `PROTOC` naming a file that does not exist: any code generation in the
+ * consumer's build fails it. The example needs a server to run, so it is built,
+ * not run; the source suite exercises its behaviour against a live server.
+ */
+function buildClientExample(
+  root: string,
+  network: string[],
+  prefix: string[],
+  env: NodeJS.ProcessEnv,
+  workdir: string,
+  version: string,
+  sha256: string,
+  run: Run,
+  output: Output,
+): { metadata: Metadata; lock: string } {
+  const project = join(workdir, "rust-client");
+  mkdirSync(join(project, "src"), { recursive: true });
+  for (const relative of ["Cargo.toml", "src/main.rs"]) {
+    writeFileSync(join(project, relative), readFileSync(join(root, CLIENT_EXAMPLE, relative)));
+  }
+  if (existsSync(join(workdir, ".cargo"))) {
+    mkdirSync(join(project, ".cargo"));
+    writeFileSync(join(project, ".cargo/config.toml"), readFileSync(join(workdir, ".cargo/config.toml")));
+  }
+  const noCodegen = { ...env, PROTOC: join(workdir, "no-protoc-in-a-consumer-build") };
+  run([...prefix, "cargo", "generate-lockfile", ...network], { cwd: project, env: noCodegen });
+  // The example's caret requirement admits later patch releases; qualify the exact version.
+  run([...prefix, "cargo", "update", ...network, "-p", CLIENT, "--precise", version], { cwd: project, env: noCodegen });
+  run([...prefix, "cargo", "build", ...network, "--locked"], { cwd: project, env: noCodegen });
+  const lock = readFileSync(join(project, "Cargo.lock"), "utf8");
+  checkClientLock(lock, version, sha256);
+  const host = hostTriple(prefix, project, env, output);
+  const metadata = JSON.parse(
+    output([...prefix, "cargo", "metadata", ...network, "--locked", "--filter-platform", host, "--format-version=1"], {
+      cwd: project,
+      env: noCodegen,
+    }),
+  ) as Metadata;
+  return { metadata, lock };
+}
+
+/** The embedded consumer; `withClient` adds the client for dependency discovery. */
+function consumerManifest(version: string, withClient = false): string {
   return (
     '[package]\nname="coordinode-registry-consumer"\nversion="0.0.0"\nedition="2024"\n' +
     '[features]\nreplication=["coordinode-embed/replication"]\n' +
     "[dependencies]\n" +
     `coordinode-embed="=${version}"\ncoordinode-core="=${version}"\n` +
-    `coordinode-storage="=${version}"\n`
+    `coordinode-storage="=${version}"\n` +
+    (withClient ? `${CLIENT}="=${version}"\n` : "")
   );
 }
 
@@ -220,7 +298,7 @@ function mirrorFreshDependencies(
       const consumer = join(discovery, String(index));
       mkdirSync(join(consumer, "src"), { recursive: true });
       writeFileSync(join(consumer, "src/main.rs"), "fn main() {}\n");
-      writeFileSync(join(consumer, "Cargo.toml"), consumerManifest(version) + patches);
+      writeFileSync(join(consumer, "Cargo.toml"), consumerManifest(version, true) + patches);
       const prefix = toolchain ? ["rustup", "run", toolchain] : [];
       const graph = output([...prefix, "cargo", "metadata", "--all-features", "--format-version=1"], { cwd: consumer, env });
       writeFileSync(join(root, "target/fresh-dependency-metadata.json"), graph);
@@ -264,7 +342,7 @@ export function main(argv: string[] = process.argv.slice(2), run: Run = runComma
   const report = JSON.parse(readFileSync(reportPath, "utf8")) as Report;
   const names = inventory.packages;
   const version = report.version;
-  checkQuickstartRequirements(root, new Set(names), version);
+  checkExampleRequirements(root, new Set(names), version);
   const toolchains: (string | null)[] = values["consumer-toolchain"] ?? [null];
   const registry = join(root, "target/package/tmp-registry");
   if (source === "prepared") {
@@ -351,12 +429,25 @@ export function main(argv: string[] = process.argv.slice(2), run: Run = runComma
         writeFileSync(join(quickstart, ".cargo/config.toml"), readFileSync(join(consumer, ".cargo/config.toml")));
       }
       runQuickstart(root, network, prefix, env, quickstart, run);
+      const clientArchive = (report.packages[CLIENT]?.archive as { sha256?: string } | undefined)?.sha256;
+      if (clientArchive === undefined) throw new Error(`${CLIENT}: the report holds no qualified archive checksum`);
+      const clientExample = buildClientExample(root, network, prefix, env, quickstart, version, clientArchive, run, output);
+      const clientEvidence = writeEvidence(
+        join(root, "target"),
+        `${source}-${toolchain ?? "current"}-client`,
+        clientExample.metadata,
+        clientExample.lock,
+        { source, version, toolchain: toolchain ?? "current", features: "client", target: host },
+      );
+      evidence.client = clientEvidence.packages.length;
       qualified.push({
         toolchain: toolchain ?? "current",
         target: host,
         standalone: "passed",
         replication_build: "passed",
         quickstart_example: "passed",
+        client_example_build: "passed",
+        client_checksum: clientArchive,
         license_inventory_packages: evidence,
       });
     });

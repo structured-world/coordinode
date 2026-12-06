@@ -1,5 +1,6 @@
 [workspace]
-# The server release and the embedded library closure share a version. Only
+# The server release, the embedded library closure and the network client
+# share a version. Only
 # the explicitly listed libraries publish to crates.io; the other packages
 # remain source/build tools or separately delivered server components.
 #
@@ -145,6 +146,9 @@ changelog_include = [
 [[package]]
 name = "coordinode-client"
 version_group = "coordinode"
+publish = true
+git_only = false
+semver_check = true
 
 [[package]]
 name = "coordinode-integration"

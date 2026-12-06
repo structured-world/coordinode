@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { describe, test } from "node:test";
 import { admits } from "./check_packages.ts";
-import { refreshLock, releaseBranch, requirementFor, updateManifest } from "./example_requirements.ts";
+import { refreshLock, releaseBranch, requirementFor, updateClientSnippet, updateManifest } from "./example_requirements.ts";
 
 const MANIFEST =
   '[package]\nname = "quickstart"\n\n[workspace]\n\n' +
@@ -42,6 +42,14 @@ describe("requirement", () => {
   test("a requirement in table form is refused, not guessed", () => {
     const manifest = '[dependencies]\ncoordinode-embed = { version = "0.9" }\n';
     assert.throws(() => updateManifest(manifest, NAMES, "0.10.0"), /plain version requirement/);
+  });
+
+  test("the client's installation snippet moves with the release", () => {
+    // The README and guide tell an application which version to depend on;
+    // left behind, they would install the previous release.
+    const doc = 'Install:\n\n```toml\ncoordinode-client = "0.9"\ntokio = { version = "1" }\n```\n';
+    assert.equal(updateClientSnippet(doc, "0.10.0", "README.md"), doc.replace('"0.9"', '"0.10"'));
+    assert.throws(() => updateClientSnippet("no snippet here\n", "0.10.0", "README.md"), /README\.md: no/);
   });
 });
 

@@ -1,13 +1,15 @@
-# The complete normal/build/optional dependency closure of the embedded API.
-# Server, client-only transports, test fixtures and feature-unification helpers
-# are deliberately not part of this library distribution.
-entrypoint = "coordinode-embed"
+# The registry libraries: the complete normal/build/optional dependency closure
+# of each entrypoint. The embedded API and the network client are separate
+# roots; the client links no engine crate, so its closure is the client alone.
+# Server, test fixtures and feature-unification helpers are deliberately not
+# part of this library distribution.
+entrypoints = ["coordinode-embed", "coordinode-client"]
 packages = [
   "coordinode-core", "coordinode-storage", "coordinode-vector",
   "coordinode-modality", "coordinode-search", "coordinode-cluster",
   "coordinode-query", "coordinode-swarm", "coordinode-wire",
   "coordinode-raft", "coordinode-replicate", "coordinode-session",
-  "coordinode-embed",
+  "coordinode-embed", "coordinode-client",
 ]
 
 [bindings]
@@ -17,3 +19,12 @@ coordinode-raft = [
   "coordinode.internode.routing.rs",
 ]
 coordinode-replicate = ["coordinode.v1.replication.rs"]
+coordinode-client = [
+  "coordinode.v1.common.rs",
+  "coordinode.v1.graph.rs",
+  "coordinode.v1.replication.rs",
+  "coordinode.v1.query.rs",
+  "coordinode.v1.session.rs",
+  "coordinode.v1.operation.rs",
+  "coordinode.v2.graph.rs",
+]
