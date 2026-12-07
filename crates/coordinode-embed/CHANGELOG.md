@@ -2,6 +2,58 @@
 
 All notable changes to this crate are documented in this file.
 
+## v0.12.0 - 2026-12-07
+
+### Added
+
+- *(client)* one causal session per client, ready schema in one call
+- *(txn)* a host commit can wait its turn on its keys
+- *(pg)* statement_timeout and a timer for each statement
+- *(consistency)* wait for a closed bound before an aligned view
+- *(query)* a command waits for a slot within its time
+- *(query)* a statement runs within its own timeout
+- *(consistency)* ordinary commands wait for the state they need
+
+### Fixed
+
+- *(routing)* hand the member's fixed end to its executor
+- *(routing)* end a routed statement by one deadline on its member
+- *(txn)* spend one deadline across slot and turn waits
+- *(txn)* bound a waiting commit by one allowance and its cancel
+- *(schema)* cover an activation above a commit in flight
+- *(text)* each namespace keeps its text indexes apart
+- *(consistency)* a write's acknowledgement spends its statement time
+- *(server)* read a node's version on the read's snapshot, not its receipt
+- *(server)* keep a read's own snapshot until its versions are read
+
+### Testing
+
+- *(search)* name the index state when a first node is followed
+- *(storage)* flush before judging where the cascade put the rows
+- *(search)* leave in-flight atomic writes out of the file snapshot
+- *(replication)* make the member deadline test independent of timing
+- *(routing)* tighten the queued-past-deadline fixture
+- *(embed)* see a columnar table's slowdown whatever its L0 layout
+- *(text)* gate the two-namespace index test on tenancy
+- seed the vector-read memory test in batches
+- *(embed)* compare maps nested in lists after a reopen
+- *(embed)* read back a map written in another field order
+
+### Bench
+
+- *(embed)* describe what the bounded variant does not bound
+- *(embed)* time statistics choices whole and add the bounded rule
+- *(embed)* choose and run plans beside a concurrent writer
+- *(embed)* compare joint statistics, drift and join search
+- *(embed)* report wrong two-pattern answers instead of timing them
+- *(embed)* planner cases for scoped, temporal and joined reads
+- *(embed)* alternating probe and one parameterized text
+- *(embed)* time each selection policy as one call
+- *(embed)* reuse a probe's reads and stop it at a found page
+- *(embed)* compare access paths and selection policies for two equalities
+- *(embed)* check plan equivalence and parameter-dependent winners
+- *(embed)* measure planner regret per access-path choice
+
 ## v0.11.0 - 2026-12-03
 
 ### Added

@@ -2,6 +2,26 @@
 
 All notable changes to this crate are documented in this file.
 
+## v0.12.0 - 2026-12-07
+
+### Added
+
+- *(client)* publish the Rust client on crates.io
+- *(client)* one causal session per client, ready schema in one call
+- *(client)* complete the Rust client for application use
+- *(query)* a statement runs within its own timeout
+- *(consistency)* ordinary commands wait for the state they need
+
+### Documentation
+
+- ordinary commands wait within their statement time
+
+### Fixed
+
+- *(client)* keep the statement time and readiness on every path
+- *(txn)* spend one deadline across slot and turn waits
+- *(txn)* bound a waiting commit by one allowance and its cancel
+
 ## v0.11.0 - 2026-12-03
 
 ### Added

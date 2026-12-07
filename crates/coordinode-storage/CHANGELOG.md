@@ -2,6 +2,21 @@
 
 All notable changes to this crate are documented in this file.
 
+## v0.12.0 - 2026-12-07
+
+### Fixed
+
+- *(txn)* bound a waiting commit by one allowance and its cancel
+- *(storage)* never drop a compaction request
+- *(storage)* resume change feed reads near their frame
+- *(server)* keep a read's own snapshot until its versions are read
+- *(storage)* account every applied entry in the closure ledger
+
+### Testing
+
+- *(consistency)* cover readiness and lag on every served surface
+- *(storage)* run each fault chain of the copy model once
+
 ## v0.11.0 - 2026-12-03
 
 ### Added
