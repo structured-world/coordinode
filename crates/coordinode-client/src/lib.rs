@@ -1148,7 +1148,7 @@ impl CoordinodeClient {
                     if let Some(routes) = self.routes.as_mut() {
                         routes.forget_direct();
                     }
-                    let left = statement_timeout_ms.map(|limit| remaining_ms(limit, started));
+                    let left = remaining_ms(statement_timeout_ms, started)?;
                     return Box::pin(
                         self.execute_request_as(
                             query,
@@ -1340,18 +1340,24 @@ fn classify_unary(operation: Option<OperationRef>, error: ClientError) -> Client
 }
 
 /// What is left of a statement's `limit` (milliseconds, as the wire names
-/// it) since `started`: 0, no limit, stays 0; a spent limit becomes one
-/// millisecond, the shortest the wire can name, rather than 0, which would
-/// lift it.
-fn remaining_ms(limit: u64, started: std::time::Instant) -> u64 {
-    if limit == 0 {
-        return 0;
-    }
+/// it) since `started`, for the statement passed on: `None` keeps the
+/// server's limit and 0 stays no limit. A limit already spent is refused
+/// with DEADLINE_EXCEEDED: the statement is not sent again past its time.
+fn remaining_ms(
+    limit: Option<u64>,
+    started: std::time::Instant,
+) -> Result<Option<u64>, ClientError> {
+    let Some(limit) = limit.filter(|&limit| limit > 0) else {
+        return Ok(limit);
+    };
     let spent = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    limit
-        .checked_sub(spent)
-        .filter(|&left| left > 0)
-        .unwrap_or(1)
+    match limit.checked_sub(spent).filter(|&left| left > 0) {
+        Some(left) => Ok(Some(left)),
+        None => Err(tonic::Status::deadline_exceeded(
+            "the statement's time ran out before it could be passed on",
+        )
+        .into()),
+    }
 }
 
 /// Run `execute` on the session and collect its cursor: the column header,

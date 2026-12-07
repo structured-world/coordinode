@@ -201,14 +201,24 @@ fn operation_time_comes_from_the_receipt() {
 #[test]
 fn what_is_left_of_a_statements_time() {
     let now = std::time::Instant::now();
-    assert_eq!(remaining_ms(0, now), 0, "no limit stays no limit");
-    let left = remaining_ms(60_000, now);
-    assert!(left > 0 && left <= 60_000, "{left}");
-    let long_ago = now - std::time::Duration::from_secs(2);
+    assert_eq!(remaining_ms(None, now).unwrap(), None, "the server's limit");
     assert_eq!(
-        remaining_ms(500, long_ago),
-        1,
-        "a spent limit stays a limit"
+        remaining_ms(Some(0), now).unwrap(),
+        Some(0),
+        "no limit stays no limit"
+    );
+    let left = remaining_ms(Some(60_000), now).unwrap().unwrap();
+    assert!(
+        left > 0 && left <= 60_000,
+        "what is left is passed on: {left}"
+    );
+    // A spent limit is refused before anything is sent again.
+    let long_ago = now - std::time::Duration::from_secs(2);
+    let spent = remaining_ms(Some(500), long_ago).unwrap_err();
+    assert_eq!(
+        spent.server().map(|s| s.code()),
+        Some(tonic::Code::DeadlineExceeded),
+        "{spent:?}"
     );
 }
 
