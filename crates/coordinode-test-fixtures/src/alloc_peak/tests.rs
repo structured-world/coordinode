@@ -87,6 +87,38 @@ fn an_allocation_freed_by_another_thread_is_not_the_works() {
     assert_eq!(held.over, None, "{held:?}");
 }
 
+/// A thread outside the work (a store's background worker) that entered the
+/// allocator's hook while an earlier run was tracing, took its slot and read
+/// the reservation once that run had ended, and wrote its event only during
+/// the next run, is not an event of the next run: its "nothing reserved"
+/// never stands for that run's reservation, nor does its write take the
+/// place of one of that run's events.
+#[test]
+fn a_late_event_of_an_earlier_run_is_not_the_next_runs() {
+    let ((), _) = held_against(Arc::new(|| 0), || {
+        let first = vec![7u8; 16];
+        std::hint::black_box(&first);
+    });
+    // Taken after the earlier run ended: no reservation to read.
+    let late = Peaks::claim().expect("the trace is allocated");
+
+    let reserved = Arc::new(AtomicU64::new(0));
+    let read = Arc::clone(&reserved);
+    let ((), held) = held_against(Arc::new(move || read.load(Ordering::Relaxed)), || {
+        reserved.store(4 * MIB as u64, Ordering::Relaxed);
+        let within = vec![8u8; MIB];
+        std::hint::black_box(&within);
+        let small: Vec<Box<u64>> = (0..64).map(Box::new).collect();
+        std::hint::black_box(&small);
+        // The late writer gets its turn only now.
+        Peaks::record(&late, 0, 1, Maker::Other);
+        drop(small);
+        drop(within);
+        reserved.store(0, Ordering::Relaxed);
+    });
+    assert_eq!(held.over, None, "{held:?}");
+}
+
 /// A transient reserved before it is allocated and released after it is
 /// freed never stands over the reservation.
 #[test]

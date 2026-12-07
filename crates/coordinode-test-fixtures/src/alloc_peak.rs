@@ -33,13 +33,21 @@ static PEAK: AtomicIsize = AtomicIsize::new(0);
 static TRACING: AtomicBool = AtomicBool::new(false);
 /// The group [`held_against`] traces, `0` for none.
 static TRACED: AtomicUsize = AtomicUsize::new(0);
-/// Events recorded so far, some of them perhaps past the log's end.
+/// Events claimed since the process started, over every run. Never reset: a
+/// thread that took a slot during one run and writes it late writes a
+/// position before the next run's, which that run never reads.
 static LOGGED: AtomicUsize = AtomicUsize::new(0);
-/// Room for this many events.
+/// Room for this many events of one run; positions wrap around the log.
 const LOG_EVENTS: usize = 1 << 21;
-/// Four words per event: address, signed size, whether counted, and the
-/// reservation read at the event. Allocated once, before any tracing.
+/// Words per event: address, signed size, maker, the reservation read at
+/// the event, and the event's position plus one, written last, which says
+/// the slot holds that event.
+const EVENT_WORDS: usize = 5;
+/// The events. Allocated once, before any tracing.
 static LOG: OnceLock<Box<[AtomicU64]>> = OnceLock::new();
+/// The reservation of an event recorded while no run was set to read one:
+/// a thread outside the work, late from a run that had ended.
+const NO_READING: u64 = u64::MAX;
 /// What the work holds reserved now, read at every event.
 type Reserved = Arc<dyn Fn() -> u64 + Send + Sync>;
 static RESERVED: Mutex<Option<Reserved>> = Mutex::new(None);
@@ -79,28 +87,57 @@ impl Maker {
     }
 }
 
+/// A slot of the trace taken for one event, with the reservation read for
+/// it; the event is written into the slot by [`Peaks::record`].
+struct Claim {
+    at: usize,
+    reserved: u64,
+}
+
 impl Peaks {
     fn log(addr: usize, size: isize, maker: Maker) {
-        let Some(log) = LOG.get() else {
-            return;
-        };
-        let at = LOGGED.fetch_add(1, Ordering::Relaxed);
-        if at >= LOG_EVENTS {
-            return;
+        if let Some(claim) = Self::claim() {
+            Self::record(&claim, addr, size, maker);
         }
+    }
+
+    /// Take the next position of the trace and read the reservation.
+    fn claim() -> Option<Claim> {
+        LOG.get()?;
+        let at = LOGGED.fetch_add(1, Ordering::AcqRel);
         // Reading the reservation allocates nothing; the lock is never held
         // across an allocation (see `held_against`).
         let reserved = RESERVED
             .lock()
             .ok()
             .and_then(|slot| slot.as_ref().map(|read| read()))
-            .unwrap_or(0);
-        let slot = &log[at * 4..at * 4 + 4];
+            .unwrap_or(NO_READING);
+        Some(Claim { at, reserved })
+    }
+
+    /// Write an event into the slot of the position `claim` took.
+    fn record(claim: &Claim, addr: usize, size: isize, maker: Maker) {
+        let Some(log) = LOG.get() else {
+            return;
+        };
+        let slot = slot_of(log, claim.at);
+        // A later position already holds the slot: this event is of a run
+        // that has ended, and the slot is no longer its.
+        if slot[4].load(Ordering::Acquire) > claim.at as u64 + 1 {
+            return;
+        }
         slot[0].store(addr as u64, Ordering::Relaxed);
         slot[1].store(size as u64, Ordering::Relaxed);
         slot[2].store(maker.encode(), Ordering::Relaxed);
-        slot[3].store(reserved, Ordering::Relaxed);
+        slot[3].store(claim.reserved, Ordering::Relaxed);
+        slot[4].store(claim.at as u64 + 1, Ordering::Release);
     }
+}
+
+/// The words of the slot holding position `at`.
+fn slot_of(log: &[AtomicU64], at: usize) -> &[AtomicU64] {
+    let start = (at % LOG_EVENTS) * EVENT_WORDS;
+    &log[start..start + EVENT_WORDS]
 }
 
 impl AllocationTracker for Peaks {
@@ -224,32 +261,47 @@ pub struct Held {
 #[allow(clippy::expect_used, clippy::panic)]
 pub fn held_against<T>(reserved: Reserved, f: impl FnOnce() -> T) -> (T, Held) {
     install();
-    let log = LOG.get_or_init(|| (0..LOG_EVENTS * 4).map(|_| AtomicU64::new(0)).collect());
+    let log = LOG.get_or_init(|| {
+        (0..LOG_EVENTS * EVENT_WORDS)
+            .map(|_| AtomicU64::new(0))
+            .collect()
+    });
     let mut token = AllocationGroupToken::register().expect("an allocation group");
     if let Ok(mut slot) = RESERVED.lock() {
         *slot = Some(reserved);
     }
-    LOGGED.store(0, Ordering::Relaxed);
     TRACED.store(token.id().as_usize().get(), Ordering::Relaxed);
+    // Every event of this run is claimed from here on.
+    let first = LOGGED.load(Ordering::SeqCst);
     TRACING.store(true, Ordering::SeqCst);
     let value = {
         let _traced = token.enter();
         f()
     };
     TRACING.store(false, Ordering::SeqCst);
+    let end = LOGGED.load(Ordering::SeqCst);
     TRACED.store(0, Ordering::Relaxed);
     // Taken out under the lock and dropped after it: dropping it frees.
     let taken = RESERVED.lock().ok().and_then(|mut slot| slot.take());
     drop(taken);
 
-    let logged = LOGGED.load(Ordering::Relaxed);
+    let logged = end - first;
     assert!(
-        logged <= LOG_EVENTS,
+        logged < LOG_EVENTS,
         "the trace holds {LOG_EVENTS} events, the work made {logged}"
     );
-    let events: Vec<(usize, isize, Maker, u64)> = (0..logged)
+    let events: Vec<(usize, isize, Maker, u64)> = (first..end)
         .map(|at| {
-            let slot = &log[at * 4..at * 4 + 4];
+            let slot = slot_of(log, at);
+            // A thread that claimed the position may still be writing it.
+            let waiting = std::time::Instant::now();
+            while slot[4].load(Ordering::Acquire) != at as u64 + 1 {
+                assert!(
+                    waiting.elapsed() < std::time::Duration::from_secs(10),
+                    "event {at} of the trace was claimed but never written"
+                );
+                std::thread::yield_now();
+            }
             (
                 slot[0].load(Ordering::Relaxed) as usize,
                 slot[1].load(Ordering::Relaxed) as i64 as isize,
@@ -293,8 +345,10 @@ pub fn held_against<T>(reserved: Reserved, f: impl FnOnce() -> T) -> (T, Held) {
             held -= freed;
         }
         transient = transient.max(held);
-        // Only an instant held above its reservation is a finding.
-        if let Some(excess) = (held as u64).checked_sub(reserved).filter(|&e| e > 0)
+        // Only an instant held above its reservation is a finding; an event
+        // that read no reservation says nothing of this run's.
+        if reserved != NO_READING
+            && let Some(excess) = (held as u64).checked_sub(reserved).filter(|&e| e > 0)
             && over.is_none_or(|(_, h, r)| excess > (h as u64) - r)
         {
             over = Some((at, held, reserved));
