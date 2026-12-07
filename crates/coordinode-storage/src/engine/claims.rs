@@ -57,9 +57,6 @@ pub enum ClaimRefusal {
 /// edge holds few, and what has to stay bounded is the memory.
 pub struct ClaimRegistry {
     inner: Mutex<Registry>,
-    /// Signalled whenever an attempt releases its claims, for attempts
-    /// waiting on one ([`Self::reserve_attempt_waiting`]).
-    released: parking_lot::Condvar,
     max_claims: usize,
     /// Source of attempt identities for [`Self::reserve_attempt`]. Starts in
     /// the upper half of the range so it never meets an identity a caller
@@ -71,6 +68,10 @@ pub struct ClaimRegistry {
 struct Registry {
     by_attempt: HashMap<u64, ClaimSet>,
     total_claims: usize,
+    /// The attempts waiting for a conflicting claim to be released
+    /// ([`ClaimRegistry::reserve_attempt_waiting`]), by wait: woken by every
+    /// release.
+    waiters: HashMap<u64, std::task::Waker>,
 }
 
 impl ClaimRegistry {
@@ -78,7 +79,6 @@ impl ClaimRegistry {
     pub fn new(max_claims: usize) -> Self {
         Self {
             inner: Mutex::new(Registry::default()),
-            released: parking_lot::Condvar::new(),
             max_claims,
             next_attempt: core::sync::atomic::AtomicU64::new(1 << 63),
         }
@@ -130,10 +130,20 @@ impl ClaimRegistry {
             }
             match Self::admit(&mut reg, self.max_claims, attempt, claims) {
                 Err(refusal) if matches!(*refusal, ClaimRefusal::Incompatible { .. }) => {
-                    let timed_out = self
-                        .released
-                        .wait_until(&mut reg, crate::engine::pending::wake_at(until, stop))
-                        .timed_out();
+                    let wait = self
+                        .next_attempt
+                        .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                    let timed_out = crate::engine::wait::park(
+                        &mut reg,
+                        |reg, waker| {
+                            reg.waiters.insert(wait, waker);
+                        },
+                        |reg| {
+                            reg.waiters.remove(&wait);
+                        },
+                        until,
+                        stop,
+                    );
                     if timed_out && std::time::Instant::now() >= until {
                         if let Some(stop) = stop
                             && let Err(stopped) = stop.check()
@@ -210,7 +220,13 @@ impl ClaimRegistry {
         let mut reg = self.inner.lock();
         if let Some(set) = reg.by_attempt.remove(&attempt) {
             reg.total_claims -= set.len();
-            self.released.notify_all();
+            // Every waiter looks again: which of them this release unblocks
+            // is decided by their own claims.
+            let waiters = std::mem::take(&mut reg.waiters);
+            drop(reg);
+            for waker in waiters.into_values() {
+                waker.wake();
+            }
         }
     }
 

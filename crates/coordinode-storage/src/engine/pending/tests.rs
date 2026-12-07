@@ -918,3 +918,118 @@ fn a_command_waiting_on_an_overlap_ends_with_its_budget() {
     );
     drop(holder);
 }
+
+/// A waiting admission sleeps until its events: it parks once while the
+/// holder stays, and its cancellation or the holder landing ends it at once,
+/// where a wait polling its budget wakes every few dozen milliseconds.
+#[test]
+fn a_waiting_admission_wakes_on_its_events_not_on_a_timer() {
+    use coordinode_core::budget::{BudgetStop, CancelFlag, QueryBudget};
+    for cancelled in [false, true] {
+        let pending = table();
+        let holder = admit_at(&pending, 10, key(Partition::Node, b"k")).expect("the holder");
+        let cancel = CancelFlag::new();
+        let budget = QueryBudget::new(1 << 20).with_cancel(cancel.clone());
+        let (outcome, parks, after) = std::thread::scope(|s| {
+            let waiter = s.spawn(|| {
+                let outcome = pending
+                    .admit_allocated_waiting(
+                        || 20,
+                        key(Partition::Node, b"k"),
+                        Vec::new(),
+                        Instant::now() + Duration::from_secs(30),
+                        Some(&budget),
+                    )
+                    .map(|(ts, _)| ts);
+                let parks = crate::engine::wait::PARKS.with(std::cell::Cell::get);
+                (outcome, parks, Instant::now())
+            });
+            std::thread::sleep(Duration::from_millis(600));
+            let event = Instant::now();
+            if cancelled {
+                cancel.cancel();
+            } else {
+                drop(holder);
+            }
+            let (outcome, parks, ended) = waiter.join().expect("waiter thread");
+            (outcome, parks, ended.duration_since(event))
+        });
+        if cancelled {
+            assert_eq!(outcome, Err(Refusal::Stopped(BudgetStop::Cancelled)));
+        } else {
+            assert_eq!(outcome, Ok(20));
+        }
+        assert!(
+            after < Duration::from_millis(200),
+            "cancelled={cancelled}: {after:?}"
+        );
+        assert!(
+            parks <= 2,
+            "cancelled={cancelled}: parked {parks} times in 600ms"
+        );
+    }
+}
+
+/// A commit admitted in turn waits behind another waiter's reservation
+/// instead of being refused by it, taking none of its own meanwhile; when
+/// that waiter goes without an admission (cancelled), it is woken, takes its
+/// place behind the holder, and is admitted once the holder lands.
+#[test]
+fn a_commit_in_turn_waits_behind_a_reservation_that_goes_unadmitted() {
+    use coordinode_core::budget::{BudgetStop, CancelFlag, QueryBudget};
+    let pending = table();
+    let holder = admit_at(&pending, 10, key(Partition::Node, b"k")).expect("the holder");
+    let cancel = CancelFlag::new();
+    let budget = QueryBudget::new(1 << 20).with_cancel(cancel.clone());
+    std::thread::scope(|s| {
+        let first = s.spawn(|| {
+            pending
+                .admit_allocated_waiting(
+                    || 20,
+                    key(Partition::Node, b"k"),
+                    Vec::new(),
+                    Instant::now() + Duration::from_secs(30),
+                    Some(&budget),
+                )
+                .map(|(ts, _)| ts)
+        });
+        // The first waiter's reservation stands once it waits.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while pending.inner.lock().reserved.is_empty() {
+            assert!(Instant::now() < deadline, "the first waiter never reserved");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let second = s.spawn(|| {
+            pending
+                .admit_allocated_in_turn(
+                    || 30,
+                    key(Partition::Node, b"k"),
+                    Vec::new(),
+                    Instant::now() + Duration::from_secs(30),
+                    None,
+                )
+                .map(|(ts, _)| ts)
+        });
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!second.is_finished(), "behind the reservation, not refused");
+        assert_eq!(
+            pending.inner.lock().reserved.len(),
+            1,
+            "no reservation of its own"
+        );
+        cancel.cancel();
+        assert_eq!(
+            first.join().expect("first waiter"),
+            Err(Refusal::Stopped(BudgetStop::Cancelled))
+        );
+        // Woken by the reservation going: now it waits on the holder itself.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while pending.inner.lock().reserved.is_empty() {
+            assert!(Instant::now() < deadline, "the second never took its place");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!second.is_finished(), "the holder still stands");
+        drop(holder);
+        assert_eq!(second.join().expect("second waiter"), Ok(30));
+    });
+}

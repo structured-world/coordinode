@@ -2382,7 +2382,14 @@ impl Database {
             }
             coordinode_core::txn::read_concern::Readiness::Probe(allowance) => (allowance, false),
         };
+        // An allowance the clock cannot end is refused as a setting, met or
+        // not.
         let until = wait_end(wait, left)?;
+        // A bound already met, the usual case, is answered by one look at the
+        // commits in flight; the wait is set up only for a real delay.
+        if self.engine.pending_commits().in_flight_at(bound).is_none() {
+            return Ok(Some(bound));
+        }
         match wait_on_events(self.causal_bound_met(bound), budget, until) {
             WaitEnd::Ready => Ok(Some(bound)),
             WaitEnd::Cancelled => Err(DatabaseError::Budget(
@@ -3626,6 +3633,13 @@ impl Database {
                     if let Some(actor) = &session.actor {
                         txn.act_as(actor.clone());
                     }
+                    // A commit in flight on its keys is waited out, in turn,
+                    // within the statement's time: refused by it, the
+                    // statement would only run again to meet it. What that
+                    // commit wrote is still checked at the commit.
+                    if reexecutable {
+                        txn.wait_in_turn_for_overlapping_commits(UNLIMITED_WAIT);
+                    }
                     txn
                 }
             };
@@ -3819,30 +3833,12 @@ impl Database {
                     #[cfg(feature = "stage-timing")]
                     let retrying = Instant::now();
                     tracing::debug!(attempt, %reason, "auto-commit statement refused at commit; running it again");
-                    // The holder was admitted before this refusal, so its
-                    // timestamp is at or below the clock now: run again once
-                    // it has landed, since a run while it is in flight only
-                    // meets it again. The wait is the statement's: its
-                    // cancellation or deadline ends it, and the statement
-                    // with it, while the holder is still held.
+                    // The commits in flight on its keys were already waited
+                    // out at its commit: this refusal is a write that landed
+                    // under its view, and the run again reads past it.
                     let budget = session.budget.as_ref();
                     let left = budget.time_left_nanos().map(Duration::from_nanos);
                     let until = wait_end(left.unwrap_or(UNLIMITED_WAIT), left)?;
-                    let landed = self.causal_bound_met(self.oracle.current().as_raw());
-                    match wait_on_events(landed, Some(budget), until) {
-                        WaitEnd::Ready => {}
-                        WaitEnd::Cancelled => {
-                            return Err(DatabaseError::Budget(
-                                coordinode_core::budget::BudgetStop::Cancelled,
-                            ));
-                        }
-                        WaitEnd::TimedOut => {
-                            budget.check()?;
-                            return Err(DatabaseError::Budget(
-                                coordinode_core::budget::BudgetStop::Deadline,
-                            ));
-                        }
-                    }
                     // The pause between runs spreads writers racing for one
                     // key; the statement's cancellation and deadline end it
                     // too.

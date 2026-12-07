@@ -55,6 +55,7 @@ pub(crate) mod test_labels;
 pub mod transaction;
 pub mod tree_set;
 pub mod vector_keys;
+pub(crate) mod wait;
 
 pub use compaction::CompactionStrategyKind;
 

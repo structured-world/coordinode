@@ -457,6 +457,10 @@ pub struct Transaction<'a> {
     /// How long admission waits for the commits in flight on its keys
     /// instead of refusing ([`Self::wait_for_overlapping_commits`]).
     overlap_wait: Option<std::time::Duration>,
+    /// Whether that wait also waits out another waiter's reservation on its
+    /// keys instead of being refused by it
+    /// ([`Self::wait_in_turn_for_overlapping_commits`]).
+    overlap_in_turn: bool,
     /// The changes to kept cardinality counts this commit derived from its
     /// staged edge effects. Derived anew by each commit attempt rather than
     /// added to [`Self::merge_counter_deltas`], so an attempt that fails
@@ -809,6 +813,7 @@ impl<'a> Transaction<'a> {
             post_state_checks: Vec::new(),
             pressure_exempt: false,
             overlap_wait: None,
+            overlap_in_turn: false,
             kept_counts: rustc_hash::FxHashMap::default(),
             operation: None,
             actor: None,
@@ -914,6 +919,16 @@ impl<'a> Transaction<'a> {
     /// while it waits are refused and retry against the new one.
     pub fn wait_for_overlapping_commits(&mut self, wait: std::time::Duration) {
         self.overlap_wait = Some(wait);
+    }
+
+    /// [`Self::wait_for_overlapping_commits`] that also waits out another
+    /// waiter's reservation on its keys, behind it, instead of being refused
+    /// by it: for a statement the database runs again itself, where a
+    /// refusal costs a whole run. Once the commits it waited for landed, the
+    /// commit is still checked against what they wrote.
+    pub fn wait_in_turn_for_overlapping_commits(&mut self, wait: std::time::Duration) {
+        self.overlap_wait = Some(wait);
+        self.overlap_in_turn = true;
     }
 
     /// Let this transaction commit while storage sheds writes under pressure.
@@ -1127,6 +1142,7 @@ impl<'a> Transaction<'a> {
             post_state_checks: state.post_state_checks,
             pressure_exempt: false,
             overlap_wait: None,
+            overlap_in_turn: false,
             kept_counts: rustc_hash::FxHashMap::default(),
             operation: None,
             actor: state.actor,
@@ -2816,6 +2832,13 @@ impl<'a> Transaction<'a> {
             .collect();
         let pending = self.engine.pending_commits();
         let admitted = match overlap_until {
+            Some(until) if self.overlap_in_turn => pending.admit_allocated_in_turn(
+                || oracle.next().as_raw(),
+                scope.clone(),
+                guards,
+                until,
+                stop,
+            ),
             Some(until) => pending.admit_allocated_waiting(
                 || oracle.next().as_raw(),
                 scope.clone(),

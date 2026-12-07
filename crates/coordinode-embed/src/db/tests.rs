@@ -47,18 +47,21 @@ fn a_session_of_another_namespace_works_in_it_alone() {
     );
 }
 
-/// An auto-commit statement refused at commit because another commit in
-/// flight holds its node (here one conditioned on the node, as a background
-/// index repair is) applied nothing, and runs again once that commit lands:
-/// the caller sees it succeed, not a conflict it never caused.
+/// An auto-commit statement whose node another commit in flight holds (here
+/// one conditioned on the node, as a background index repair is) waits for
+/// it at its commit; the node rewritten under the statement's view meanwhile
+/// refuses the commit, which applied nothing, and the statement runs again
+/// from a view past the rewrite: the caller sees it succeed, not a conflict
+/// it never caused.
 #[test]
 fn an_auto_commit_statement_refused_by_a_commit_in_flight_runs_again() {
     use coordinode_core::graph::types::Value;
 
     let dir = tempfile::tempdir().expect("tempdir");
     let mut db = Database::open(dir.path()).expect("open");
-    set_while_a_commit_holds_the_node(&mut db, Hold::UntilTheFirstRetry)
-        .expect("the statement lands once the holder has");
+    let (outcome, ran_again) = set_while_a_commit_holds_the_node(&mut db);
+    outcome.expect("the statement lands once the holder has");
+    assert!(ran_again, "refused by the rewrite, it ran again");
     let rows = db
         .execute_cypher("MATCH (u:U) RETURN u.n AS n")
         .expect("read");
@@ -66,9 +69,9 @@ fn an_auto_commit_statement_refused_by_a_commit_in_flight_runs_again() {
 }
 
 /// A commit in flight that lands later than the retries' own backoff adds up
-/// to (a catalog change synced through a slow disk) still lets the refused
-/// statement through: each retry waits for the commits that were in flight
-/// when it was refused, instead of meeting the same holder every time.
+/// to (a catalog change synced through a slow disk) still lets the statement
+/// through: its commit waits for the commit in flight on its keys, instead of
+/// meeting the same holder on every run.
 #[test]
 fn an_auto_commit_statement_outwaits_a_slow_commit_in_flight() {
     use coordinode_core::graph::node::{NodeId, encode_node_key};
@@ -384,6 +387,87 @@ fn a_refused_statement_waits_for_its_holder_within_its_own_time() {
     }
 }
 
+/// An auto-commit statement waiting for the commit holding its key resumes
+/// when that commit lands, not when every older commit in flight does: an
+/// unrelated commit admitted before it (B) is still held when the call on the
+/// released key (A) returns, and the statement pays no pause for the conflict
+/// already resolved. One call, default settings.
+#[test]
+fn a_refused_statement_resumes_on_its_own_holder_not_an_older_unrelated_one() {
+    use coordinode_core::graph::node::{NodeId, encode_node_key};
+    use coordinode_core::graph::types::Value;
+    use coordinode_storage::engine::partition::Partition;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut db = Database::open(dir.path()).expect("open");
+    let created = db
+        .execute_cypher("CREATE (n:Guarded {v: 0}) RETURN id(n) AS id")
+        .expect("create the node");
+    let Some(Value::Int(id)) = created[0].get("id").cloned() else {
+        panic!("an id: {created:?}");
+    };
+    let key = encode_node_key(db.shard_id, NodeId::from_raw(id as u64));
+    let pending = Arc::clone(db.engine().pending_commits());
+    // B: older, on a key the statement never touches.
+    let (older, unrelated) = pending
+        .admit_allocated(
+            || db.oracle.next().as_raw(),
+            vec![(Partition::Node, b"unrelated".to_vec())],
+            Vec::new(),
+            None,
+        )
+        .expect("hold an unrelated key");
+    // A: the holder of the statement's key.
+    let (holder, conflicting) = pending
+        .admit_allocated(
+            || db.oracle.next().as_raw(),
+            vec![(Partition::Node, key.clone())],
+            Vec::new(),
+            None,
+        )
+        .expect("hold the node's key");
+    assert!(older < holder, "B is older than A");
+    let query = format!("MATCH (n:Guarded) WHERE id(n) = {id} SET n.v = 7");
+    let (outcome, ended_after, unrelated_held) = std::thread::scope(|scope| {
+        let write = scope.spawn(|| {
+            let outcome =
+                db.execute_cypher_shared_with(&query, None, None, &StatementOptions::default());
+            (outcome, Instant::now())
+        });
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!write.is_finished(), "the statement waits for A");
+        let event = Instant::now();
+        drop(conflicting);
+        // A guard against a hang only: the statement is expected back at once.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !write.is_finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let unrelated_held = pending.in_flight_at(older) == Some(older);
+        let finished = write.is_finished();
+        drop(unrelated);
+        let (outcome, ended) = write.join().expect("the write thread");
+        assert!(finished, "the call on A returned while B was held");
+        (
+            outcome,
+            ended.saturating_duration_since(event),
+            unrelated_held,
+        )
+    });
+    assert!(outcome.is_ok(), "runs once A lands: {outcome:?}");
+    assert!(unrelated_held, "B was still held when the call returned");
+    assert!(
+        ended_after < Duration::from_millis(200),
+        "it ended {ended_after:?} after A landed"
+    );
+    let rows = db
+        .execute_cypher(&format!(
+            "MATCH (n:Guarded) WHERE id(n) = {id} RETURN n.v AS v"
+        ))
+        .expect("read the node");
+    assert_eq!(rows[0].get("v"), Some(&Value::Int(7)));
+}
+
 /// A statement timeout ends an ordinary read waiting for a commit still in
 /// flight, with no deadline from its caller: the database's timeout for a
 /// statement that names none, and a statement's own over the database's.
@@ -531,8 +615,9 @@ fn a_single_auto_commit_attempt_returns_the_refusal() {
     let dir = tempfile::tempdir().expect("tempdir");
     let mut db = Database::open(dir.path()).expect("open");
     db.set_autocommit_retry(core::num::NonZeroU32::MIN, Duration::from_millis(2));
-    let err = set_while_a_commit_holds_the_node(&mut db, Hold::UntilTheStatementReturns)
-        .expect_err("refused once, not retried");
+    let (outcome, ran_again) = set_while_a_commit_holds_the_node(&mut db);
+    assert!(!ran_again, "a single attempt runs once");
+    let err = outcome.expect_err("refused once, not retried");
     assert!(
         matches!(
             err,
@@ -552,48 +637,29 @@ fn a_single_auto_commit_attempt_returns_the_refusal() {
     );
 }
 
-/// How long the commit in flight holds the node.
-enum Hold {
-    /// Release after the first refused attempt, before its retry starts.
-    UntilTheFirstRetry,
-    /// Until the statement has returned: its every commit meets the holder,
-    /// however slowly the statement reaches it.
-    UntilTheStatementReturns,
-}
+/// Notes that the statement was refused at commit and runs again.
+#[derive(Default)]
+struct RanAgain(Arc<std::sync::atomic::AtomicBool>);
 
-/// Release the holder at an observed refusal, not after a scheduling delay.
-struct ReleaseAtRetry {
-    release: parking_lot::Mutex<Option<std::sync::mpsc::Sender<()>>>,
-    released: parking_lot::Mutex<std::sync::mpsc::Receiver<()>>,
-}
-
-impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for ReleaseAtRetry {
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for RanAgain {
     fn on_event(
         &self,
         event: &tracing::Event<'_>,
         _context: tracing_subscriber::layer::Context<'_, S>,
     ) {
-        if event.metadata().target() != "coordinode_embed::db"
-            || event.metadata().fields().field("attempt").is_none()
+        if event.metadata().target() == "coordinode_embed::db"
+            && event.metadata().fields().field("attempt").is_some()
         {
-            return;
-        }
-        if let Some(release) = self.release.lock().take() {
-            release.send(()).expect("release the conflicting commit");
-            self.released
-                .lock()
-                .recv_timeout(Duration::from_secs(10))
-                .expect("the conflicting commit released its admission");
+            self.0.store(true, std::sync::atomic::Ordering::Relaxed);
         }
     }
 }
 
 /// Create a node, then run `SET` on it while another commit is held in
-/// flight on its record as `hold` says; the statement's outcome.
-fn set_while_a_commit_holds_the_node(
-    db: &mut Database,
-    hold: Hold,
-) -> Result<Vec<coordinode_query::executor::row::Row>, DatabaseError> {
+/// flight on its record; once the statement waits for that commit at its
+/// commit, rewrite the node under the statement's view and release the
+/// holder. The statement's outcome, and whether it ran again.
+fn set_while_a_commit_holds_the_node(db: &mut Database) -> (Result<(), DatabaseError>, bool) {
     use coordinode_core::graph::node::{NodeId, encode_node_key};
     use coordinode_core::graph::types::Value;
     use tracing_subscriber::prelude::*;
@@ -610,57 +676,50 @@ fn set_while_a_commit_holds_the_node(
     };
     let node = encode_node_key(db.shard_id, NodeId::from_raw(id));
 
-    let (held, release) = std::sync::mpsc::channel::<()>();
-    let (returned, statement_done) = std::sync::mpsc::channel::<()>();
-    let (retry, retry_seen) = std::sync::mpsc::channel::<()>();
-    let (released, release_seen) = std::sync::mpsc::channel::<()>();
     let pending = Arc::clone(db.engine().pending_commits());
-    let holder_waits = matches!(hold, Hold::UntilTheStatementReturns);
+    let (_ts, holder) = pending
+        .admit_allocated(
+            || db.oracle.next().as_raw(),
+            Vec::new(),
+            vec![(Partition::Node, node.clone())],
+            None,
+        )
+        .expect("admit the holder");
+    let db = &*db;
+    let ran_again = RanAgain::default();
+    let seen = Arc::clone(&ran_again.0);
     std::thread::scope(|scope| {
-        let holder = scope.spawn(move || {
-            let (_ts, admission) = pending
-                .admit_allocated(
-                    || u64::MAX - 1,
-                    Vec::new(),
-                    vec![(Partition::Node, node)],
+        let statement = scope.spawn(move || {
+            let subscriber = tracing_subscriber::registry().with(ran_again);
+            tracing::subscriber::with_default(subscriber, || {
+                db.execute_cypher_shared_with(
+                    "MATCH (u:U {name: 'a'}) SET u.n = u.n + 1",
                     None,
+                    None,
+                    &StatementOptions::default(),
                 )
-                .expect("admit the holder");
-            held.send(()).expect("signal");
-            match hold {
-                Hold::UntilTheFirstRetry => {
-                    retry_seen
-                        .recv_timeout(Duration::from_secs(10))
-                        .expect("the first attempt was refused");
-                }
-                Hold::UntilTheStatementReturns => {
-                    statement_done
-                        .recv_timeout(Duration::from_secs(10))
-                        .expect("the statement returned");
-                }
-            }
-            drop(admission);
-            if !holder_waits {
-                released
-                    .send(())
-                    .expect("confirm the admission was released");
-            }
+            })
         });
-        release.recv_timeout(Duration::from_secs(10)).expect("held");
-        let subscriber = tracing_subscriber::registry().with(ReleaseAtRetry {
-            release: parking_lot::Mutex::new(Some(retry)),
-            released: parking_lot::Mutex::new(release_seen),
-        });
-        let outcome = tracing::subscriber::with_default(subscriber, || {
-            db.execute_cypher("MATCH (u:U {name: 'a'}) SET u.n = u.n + 1")
-        });
-        if holder_waits {
-            returned
-                .send(())
-                .expect("the holder waits for the statement");
+        // The statement waits at its commit, past the view it read.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while pending.waiting() == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "the statement never waited for the holder"
+            );
+            std::thread::sleep(Duration::from_millis(2));
         }
-        holder.join().expect("holder");
-        outcome
+        let record = db
+            .engine()
+            .get(Partition::Node, &node)
+            .expect("read the node")
+            .expect("the node");
+        db.engine()
+            .put(Partition::Node, &node, &record)
+            .expect("rewrite the node under the statement's view");
+        drop(holder);
+        let outcome = statement.join().expect("the statement thread").map(drop);
+        (outcome, seen.load(std::sync::atomic::Ordering::Relaxed))
     })
 }
 
