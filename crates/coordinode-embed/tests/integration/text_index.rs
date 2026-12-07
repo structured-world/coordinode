@@ -1752,7 +1752,9 @@ fn files_under(root: &std::path::Path) -> Vec<std::path::PathBuf> {
             let path = entry.path();
             if path.is_dir() {
                 pending.push(path);
-            } else {
+            } else if path.extension().is_none_or(|ext| ext != "staged") {
+                // A `.staged` sibling exists only while an atomic write is in
+                // flight: the rename that completes the write removes it.
                 found.push(path);
             }
         }
