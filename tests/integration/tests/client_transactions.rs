@@ -479,6 +479,81 @@ async fn a_transaction_waits_for_its_sessions_causal_bound() {
     assert_eq!(int(&rows, "c"), 1, "the bounded view holds the probe");
 }
 
+/// An ordinary transaction, on a client with default settings, whose
+/// session's bound is ahead of the readable state: its first command, a
+/// `CREATE ... RETURN id`, is held on the server and goes on once a commit
+/// carries the state past the bound, with nothing for the application to
+/// check or retry. The transaction reads its buffered node by that ID, then
+/// commits or rolls back, and an outside read counts the node: 1 after the
+/// commit, 0 after the rollback.
+#[tokio::test]
+async fn an_ordinary_transaction_runs_once_its_bound_is_met_then_commits_or_rolls_back() {
+    let server = CoordinodeProcess::start().await;
+    for commit in [true, false] {
+        let mut writer = client(&server).await;
+        let (_, base) = writer
+            .execute_causal_write("CREATE (:Clock)")
+            .await
+            .expect("a write to read the clock from");
+        let bound = base.as_u64() + 1_500_000;
+        let mut app = client(&server).await;
+        app.advance_causal_bookmark(CausalToken::from(bound));
+
+        let mut tx = app.begin().await.expect("begin");
+        let created = tokio::spawn(async move {
+            let rows = tx
+                .execute("CREATE (o:Ordinary) RETURN id(o) AS id")
+                .await
+                .expect("the create, once the bound is met");
+            (tx, rows)
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            !created.is_finished(),
+            "commit={commit}: held for its bound"
+        );
+        tokio::time::sleep(Duration::from_millis(1_500)).await;
+        writer
+            .execute_causal_write("CREATE (:Advance)")
+            .await
+            .expect("a write past the bound");
+        let (mut tx, rows) = tokio::time::timeout(Duration::from_secs(10), created)
+            .await
+            .expect("the create goes on once the bound is met")
+            .expect("the create task");
+        let id = int(&rows, "id");
+        let by_id = || HashMap::from([("id".to_owned(), Value::Int(id))]);
+        let own = tx
+            .execute_with_params(
+                "MATCH (o:Ordinary) WHERE id(o) = $id RETURN count(o) AS c",
+                by_id(),
+            )
+            .await
+            .expect("read its own write");
+        assert_eq!(
+            int(&own, "c"),
+            1,
+            "commit={commit}: the buffered node by its ID"
+        );
+        if commit {
+            tx.commit(CommitOptions::default()).await.expect("commit");
+        } else {
+            tx.rollback().await.expect("rollback");
+        }
+
+        let mut outside = client(&server).await;
+        outside.advance_causal_bookmark(app.causal_bookmark());
+        let rows = outside
+            .execute_cypher_with_params(
+                "MATCH (o:Ordinary) WHERE id(o) = $id RETURN count(o) AS c",
+                by_id(),
+            )
+            .await
+            .expect("an outside read");
+        assert_eq!(int(&rows, "c"), i64::from(commit), "commit={commit}");
+    }
+}
+
 /// A failing statement ends its transaction on the server: the client
 /// refuses later statements and the commit, and still sends a rollback.
 #[tokio::test]
