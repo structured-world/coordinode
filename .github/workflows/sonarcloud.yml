@@ -1,0 +1,36 @@
+name: SonarCloud
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+jobs:
+  analysis:
+    name: SonarCloud
+    # A release pull request carries versions and changelogs only: there is
+    # no code in it to analyse, and it is not reviewed. A pull request from
+    # a fork gets no identity token to authenticate with; its code is
+    # analysed once it reaches main.
+    if: >-
+      ${{ !startsWith(github.head_ref, 'release-plz-')
+      && (github.event_name == 'push'
+      || github.event.pull_request.head.repo.full_name == github.repository) }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+      # The scan authenticates with a short-lived token SonarCloud issues
+      # for this repository's GitHub identity token: no stored secret.
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # New-code detection compares against the history of main.
+          fetch-depth: 0
+      # Right before the scan: the token it issues lives thirty minutes.
+      - uses: SonarSource/sonarqube-auth-action@v1
+        id: auth
+      - name: Analyse
+        uses: SonarSource/sonarqube-scan-action@v8
