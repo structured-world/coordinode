@@ -85,28 +85,41 @@ let receipt = db.commit_transaction(tx)?;
 
 **Idle timeout and its outcome.** A transaction nobody sends a command to for `interactive_txn_idle_timeout_secs` (default 30 s) ends with the session's timeout outcome. `ROLLBACK`, the default, discards it (`end = IDLE_EXPIRED`). `COMMIT` commits what it holds, for a client that would rather keep the work done so far than lose it to a stall; such a transaction must name its operation reference at `Begin` (`Begin.operation`), so that a client which never heard the commit can resolve it, and a start without one is refused with `INVALID_ARGUMENT`, `reason = OPERATION_REQUIRED`, before the statement carrying it runs. A commit the client sends later under another reference is refused with `OPERATION_DIFFERS`. The transaction ends once that commit's result is known; a command arriving meanwhile waits for it and is then told how it ended. A command reaching a transaction committed on timeout is refused with `FAILED_PRECONDITION`, `reason = TRANSACTION_COMMITTED_ON_TIMEOUT`, and `ResolveOperation` reports its commit timestamp. One whose commit was refused (a conflict, for example) applied nothing and is refused with `TRANSACTION_ABORTED`, `end = IDLE_COMMIT_REFUSED`. A commit answered before it was applied, as a write concern of `acks: 0` or `acks: 1` answers, has not proved it committed either. One whose commit failed, or was answered without proving it applied, is refused with `FAILED_PRECONDITION`, `reason = TRANSACTION_OUTCOME_UNKNOWN`: resolve its operation (with `exclude = true` for a final answer) rather than running it again. The same holds when the leader changes while that commit is in flight: later commands are refused with `UNKNOWN_TRANSACTION`, and the operation, not that answer, says whether the commit applied. A transaction a statement error has aborted is never committed on timeout. The server-wide default is `interactive_txn_timeout_outcome`; a session sets its own with `Configure.timeout_outcome`, and the embedded API with `TransactionOptions::timeout_outcome` or `Database::set_interactive_timeout_outcome`. An ID naming nothing open on the leader, or a transaction of another caller, is refused with `NOT_FOUND`, `reason = UNKNOWN_TRANSACTION`. `SHOW TRANSACTIONS` lists the transactions a member holds, with the session attached to each or none when no stream is, the timeout outcome and the time left before the timeout (`expires_in_ms`).
 
-On the session stream the same receipt is `Committed { commit_ts, position }`: `position` is where the commit's entry is in its group's log, qualified by the deployment and group it counts entries of, and absent outside a replicated group. Pass `commit_ts` as `ReadConcern.at_timestamp` (level `SNAPSHOT`) to read exactly the state this commit produced, or as `ReadConcern.after_ts` to read at or after it (see [Causal reads](#causal-reads)).
+On the session stream the same receipt is `Committed { commit_ts, position }`: `position` is where the commit's entry is in its group's log, qualified by the deployment and group it counts entries of, and absent outside a replicated group. For a transaction that wrote, pass `commit_ts` as `ReadConcern.at_timestamp` (level `SNAPSHOT`) to read exactly the state this commit produced, or as `ReadConcern.after_ts` to read at or after it (see [Causal reads](#causal-reads)).
+
+**A transaction that wrote nothing.** Its commit succeeds and returns, in `commit_ts`, the receipt of what it read: the latest commit its view saw that every member applying the same log can reach. It is a causal lower bound for the session's next operation, like a read's receipt (below): it covers the state the transaction read, but it is not a write's timestamp, it does not name the moment the transaction began, and it creates no change-stream entry. Nothing is proposed and no `position` is returned.
 
 ## Causal Reads
 
-Every statement answers with a causal receipt (`QueryStats.receipt`): its `operation_time` is a write's own commit timestamp, or the timestamp a read's view was taken at, and a write in a replicated group also names its entry's `position`. A client that keeps the largest `operation_time` it has received, from writes and reads alike, and passes it as `ReadConcern.after_ts` on its next read gets read-your-writes and monotonic reads, on the leader or on a follower:
+Every statement answers with a causal receipt (`QueryStats.receipt`), and every commit with one in `Committed.commit_ts`. A write's receipt is its own commit timestamp, and in a replicated group it also names the entry's `position`. The receipt of a read, or of a transaction that wrote nothing, is the latest commit its view saw that every member applying the same log can reach: a causal lower bound for what follows. It covers the state that was read; it need not be any write's timestamp, and it does not name the moment the view was opened, which can be later than any commit.
+
+**One client is one causal session.** The Rust client keeps the largest receipt it has received, from writes, reads and commits alike, and bounds each later statement and transaction of the same client by it, over a new connection too. Sequential calls therefore read their own writes and never read back in time, on the leader or on a follower, with nothing for the application to pass along:
 
 ```rust
-use std::time::Duration;
 use coordinode_client::CoordinodeClient;
 
 let mut client = CoordinodeClient::builder("http://node2:7080")
-    .statement_timeout(Duration::from_secs(5))
+    .namespace("app")
     .build()
     .await?;
-let (_, mut token) = client
-    .execute_causal_write("CREATE (n:Order {id: 1})")
+client.execute_cypher("CREATE (n:Order {id: 1})").await?;
+// Sees the order: the read is bounded by the write's receipt.
+let rows = client
+    .execute_cypher("MATCH (n:Order {id: 1}) RETURN n")
     .await?;
-let (rows, seen) = client
-    .execute_causal_read("MATCH (n:Order) RETURN n", token)
-    .await?;
-token = token.max(seen);
 ```
+
+**Carrying the dependency to another session.** Independent clients are independent sessions. When one must see what another wrote or read (a job handed to another process, a CDC consumer passing work on), the first hands over its bookmark and the second adopts it; the bookmark of a session that only read carries the state it observed, never a later point:
+
+```rust
+// In the session that wrote or read:
+let bookmark = client.causal_bookmark();
+// In the independent session that must see it:
+other.advance_causal_bookmark(bookmark);
+let rows = other.execute_cypher("MATCH (n:Order {id: 1}) RETURN n").await?;
+```
+
+On the wire, a client keeps the largest receipt `operation_time` it has received and passes it as `ReadConcern.after_ts` on its next read or `Begin`; the Rust client's `execute_causal_write` and `execute_causal_read` expose the same tokens explicitly.
 
 A member serves the read only where every commit at or below `after_ts` is applied; a later clock on that member is not enough, so a follower that has not applied a write the session depends on does not answer from before it. `after_position` bounds the read by a log position instead; it must name the serving member's own history, and a position of another deployment or group, or one sent to a standalone server, is refused with `FAILED_PRECONDITION`.
 
@@ -120,7 +133,7 @@ A wait lasts no longer than its statement. Its time counts from when the server 
 
 An interactive transaction takes the session's bound when it begins (`Configure.read_concern.after_ts`, `TransactionOptions::after_ts` embedded, `BeginOptions::after` in the Rust client): its snapshot is pinned no earlier than the bound, or the start is refused as not ready and nothing is opened, under the same wait rule. The start is a command like a read: a `Cancel` naming its `Begin` (or the first statement that carries it), or the session stream closing, ends its wait, and nothing is opened.
 
-Constraints: a causal bound needs level `MAJORITY` or `SNAPSHOT` (`LOCAL` and `LINEARIZABLE` are refused with `FAILED_PRECONDITION`), excludes `at_timestamp`, and a write carrying one must be majority-journaled: a write answered earlier may still be lost and reports `operation_time = 0`, no dependency. The Rust client's `execute_causal_write` and `execute_causal_read` carry the token, `CoordinodeClientBuilder::statement_timeout` (or `no_statement_timeout`) sets the statement time, and `CoordinodeClientBuilder::readiness_probe` asks for a probe instead of the ordinary wait; the embedded API takes the same bounds in `ReadConcern { after_ts, after_position, readiness }` (`Readiness::Await` by default, `Readiness::Probe(allowance)` for a probe) with the statement's time in `StatementOptions::statement_timeout` or `Database::set_statement_timeout`, and reports a read's timestamp in `WriteStats::read_ts`.
+Constraints: a causal bound needs level `MAJORITY` or `SNAPSHOT` (`LOCAL` and `LINEARIZABLE` are refused with `FAILED_PRECONDITION`), excludes `at_timestamp`, and a write carrying one must be majority-journaled: a write answered earlier may still be lost and reports `operation_time = 0`, no dependency. The Rust client's `execute_causal_write` and `execute_causal_read` carry the token, `CoordinodeClientBuilder::statement_timeout` (or `no_statement_timeout`) sets the statement time, and `CoordinodeClientBuilder::readiness_probe` asks for a probe instead of the ordinary wait; the embedded API takes the same bounds in `ReadConcern { after_ts, after_position, readiness }` (`Readiness::Await` by default, `Readiness::Probe(allowance)` for a probe) with the statement's time in `StatementOptions::statement_timeout` or `Database::set_statement_timeout`, and reports a read's receipt in `WriteStats::read_ts`.
 
 ## Time-Travel Queries
 

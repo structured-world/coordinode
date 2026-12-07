@@ -2547,8 +2547,11 @@ impl<'a> Transaction<'a> {
     /// pipeline all live here. Adjacency (`adj:`) keys bypass conflict checking
     /// because posting-list operations are commutative merge operands.
     ///
-    /// Returns the commit timestamp used (or `None` for a read-only / legacy
-    /// transaction) plus the committed Raft index on the pipeline path.
+    /// Returns the commit timestamp used plus the committed Raft index on the
+    /// pipeline path. A transaction that writes nothing returns, in its place,
+    /// the receipt of what its view saw (see
+    /// [`Deployment::view_receipt`](crate::engine::core::Deployment::view_receipt));
+    /// one without a clock returns `None`.
     pub fn commit(&mut self, ctx: &CommitContext<'_>) -> Result<CommitOutcome, CommitError> {
         #[cfg(feature = "stage-timing")]
         let stage_at = std::time::Instant::now();
@@ -2689,8 +2692,15 @@ impl<'a> Transaction<'a> {
             // committed state now, which is where a commit with no writes
             // takes effect.
             self.check_expected_versions()?;
+            // Its receipt is what its view saw, by the rule a statement's
+            // follows. The view is the snapshot it reads, not `read_ts`,
+            // which names the attempt and can lie past both the view and
+            // every commit; without a pinned snapshot it reads at `read_ts`.
+            // A view at 0 saw nothing, and a receipt of 0 bounds nothing.
+            let view = self.snapshot.unwrap_or(self.read_ts.as_raw());
+            let receipt = self.engine.view_receipt(view).unwrap_or(0);
             return Ok(CommitOutcome {
-                commit_ts: Some(self.read_ts),
+                commit_ts: Some(Timestamp::from_raw(receipt)),
                 applied_index: None,
             });
         }

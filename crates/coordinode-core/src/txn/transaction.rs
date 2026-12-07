@@ -68,7 +68,10 @@ pub struct WriteStats {
 /// `None` in embedded / single-node mode, where there is no Raft log to index.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CommitReceipt {
-    /// HLC commit timestamp of the write, equal to its storage seqno.
+    /// HLC commit timestamp of the write, equal to its storage seqno. For a
+    /// transaction that wrote nothing, the latest commit its view saw that
+    /// every member applying the same log can reach: a causal lower bound for
+    /// what follows, not a write's timestamp.
     pub commit_ts: Timestamp,
     /// Committed Raft index (cluster mode) or `None` (embedded, no Raft log).
     pub applied_index: Option<u64>,

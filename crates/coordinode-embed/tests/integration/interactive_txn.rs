@@ -421,10 +421,10 @@ fn commit_receipts_are_monotonic_across_commits() {
 
 #[test]
 fn read_only_commit_reports_its_pinned_snapshot() {
-    // A transaction that wrote nothing still returns a receipt: its pinned
-    // read timestamp, so a host can use it as an "as of this point" anchor.
-    // It must not be later than the engine's current seqno (it was allocated
-    // at begin) and must not be zero.
+    // A transaction that wrote nothing still returns a receipt: the latest
+    // commit its pinned view could see, so a host can use it as an "as of this
+    // point" anchor. It must not be later than the engine's current seqno
+    // (the view was pinned at begin) and must not be zero.
     let mut db = open_db();
     db.execute_cypher("CREATE (n:Anchor {id: 6})")
         .expect("seed");

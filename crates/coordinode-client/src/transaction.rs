@@ -80,7 +80,9 @@ pub struct CommitOptions {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Committed {
     /// The commit timestamp: the version every node the transaction wrote is
-    /// at now, and the causal token of what follows.
+    /// at now, and the causal token of what follows. A transaction that wrote
+    /// nothing reports what its view saw instead, a point every member can
+    /// reach, so the session reads on after it.
     pub commit_ts: u64,
     /// The operation the commit carried out, when it named one.
     pub operation: Option<OperationRef>,

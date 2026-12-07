@@ -10703,6 +10703,22 @@ impl Deployment {
         )
     }
 
+    /// The causal receipt of a read at the exclusive snapshot `view`: the
+    /// view's last timestamp, cut to [`Self::observed_commit_ceiling`] on a
+    /// Raft store. It covers everything the read saw and names no later
+    /// state, and a member applying the same log can be brought to it, so it
+    /// bounds a later read of the session without waiting on a point no
+    /// commit closes. One rule for a statement's receipt and for the commit
+    /// of a transaction that wrote nothing. `None` for a view at 0, which saw
+    /// nothing.
+    pub fn view_receipt(&self, view: u64) -> Option<u64> {
+        let through = view.checked_sub(1)?;
+        Some(
+            self.observed_commit_ceiling(view)
+                .map_or(through, |ceiling| through.min(ceiling)),
+        )
+    }
+
     /// A scheduling hint for the closer: a committed Raft entry reaching
     /// this node may carry a commit the closed bound does not cover yet. A
     /// leader that took over from one lost before it covered its last

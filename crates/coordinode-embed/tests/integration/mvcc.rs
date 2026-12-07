@@ -1032,12 +1032,14 @@ fn executor_pipeline_read_only_no_proposal() {
     // Read-only: just reads, no writes
     let _v = ctx.mvcc_get(Partition::Node, b"node:0:1").expect("read");
 
-    // Flush with empty write buffer → returns read_ts, no proposal created
+    // Flush with empty write buffer → returns what the view saw, its last
+    // timestamp on a store without Raft (the snapshot itself sees only what
+    // is below it); no proposal created
     let result = ctx.mvcc_flush().expect("flush");
     assert_eq!(
         result,
-        Some(read_ts),
-        "read-only flush should return read_ts"
+        Some(Timestamp::from_raw(read_ts.as_raw() - 1)),
+        "read-only flush should return the view's last timestamp"
     );
 
     // Verify proposal ID generator was NOT advanced (no proposal created)

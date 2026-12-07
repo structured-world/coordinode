@@ -3521,10 +3521,8 @@ impl Database {
                 TxnMode::Interactive(state) => state.snapshot().unwrap_or(read_ts.as_raw()),
                 TxnMode::AutoCommit => read_ts.as_raw(),
             };
-            // The view's inclusive timestamp. A causal bound above it is not
-            // met here: the read is refused rather than answered from before
-            // the bound.
-            let view_through = view.checked_sub(1);
+            // A causal bound above what the view holds is not met here: the
+            // read is refused rather than answered from before the bound.
             if let Some(bound) = causal_after_ts {
                 // Below every commit still in flight, whatever the store
                 // keeps in a journal: the bound needs each commit at or below
@@ -3741,9 +3739,7 @@ impl Database {
             // brought to, so it can meet it as a later read's bound. Taken
             // once the statement ran, from the same view, so commits under it
             // that were landing meanwhile count.
-            let ceiling = self.engine.observed_commit_ceiling(view);
-            write_stats.read_ts =
-                view_through.map(|through| ceiling.map_or(through, |c| through.min(c)));
+            write_stats.read_ts = self.engine.view_receipt(view);
             // Hand the executor-updated keyset state (last_key + exhausted) back to
             // the caller through the in/out channel. `None` stays `None` for a
             // non-paged execution; the cursor path reads this to build the next

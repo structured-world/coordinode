@@ -2481,6 +2481,95 @@ fn commit_rejects_writes_under_stop_pressure() {
     );
 }
 
+/// Passes every pause straight through; marks the store as a Raft member.
+struct OpenFence;
+
+impl crate::engine::core::RaftApplyFence for OpenFence {
+    fn with_applies_paused(
+        &self,
+        work: &mut dyn FnMut(
+            &mut crate::engine::core::RaftApplyState,
+            &[u8],
+        ) -> crate::error::StorageResult<()>,
+    ) -> crate::error::StorageResult<()> {
+        work(&mut crate::engine::core::RaftApplyState::new(0), &[])
+    }
+}
+
+/// A commit that writes nothing answers with what its view saw: the snapshot
+/// it reads, not the timestamp that names its attempt, which can lie far past
+/// both the view and every commit. A transaction pinned at 12 saw the commit
+/// at 11; its attempt is stamped 1000 and a commit at 30 lands before it
+/// commits. Its receipt is exactly 11: it covers what it read and claims
+/// nothing it did not. Answering 30 would name a state the view never held;
+/// answering 1000, from the clock, a point an idle group never closes, so a
+/// session carrying it could not read again. A transaction without a pinned
+/// snapshot reads at its attempt timestamp, and that is its view. Without
+/// Raft the clock bounds every commit, and the receipt is the view's last
+/// timestamp.
+#[test]
+fn a_commit_without_writes_answers_with_what_its_view_saw() {
+    use coordinode_core::txn::proposal::{Mutation, PartitionId};
+
+    let wc = WriteConcern::default();
+    let ctx = CommitContext {
+        write_concern: &wc,
+        pipeline: None,
+        id_gen: None,
+    };
+    let put = |key: &[u8]| {
+        crate::engine::scope::store_unit([Mutation::Put {
+            partition: PartitionId::Node,
+            key: key.to_vec(),
+            value: b"v".to_vec(),
+        }])
+    };
+    let receipt_of = |txn: &mut Transaction<'_>| {
+        txn.commit(&ctx)
+            .expect("a commit without writes")
+            .commit_ts
+            .expect("a receipt")
+            .as_raw()
+    };
+
+    let (engine, oracle, _d) = test_engine();
+    engine.register_raft_fence(Arc::new(OpenFence));
+    engine
+        .apply_raft_proposal(&put(b"seen"), 11, 1, 0, |_| false)
+        .expect("apply the commit at 11");
+    let mut pinned = Transaction::new(&engine, Some(&oracle), Timestamp::from_raw(1_000), Some(12));
+    let mut unpinned = Transaction::new(&engine, Some(&oracle), Timestamp::from_raw(1_000), None);
+    engine
+        .apply_raft_proposal(&put(b"later"), 30, 2, 0, |_| false)
+        .expect("apply the commit at 30");
+    assert_eq!(
+        receipt_of(&mut pinned),
+        11,
+        "pinned at 12: exactly the commit it saw"
+    );
+    assert_eq!(
+        engine.view_receipt(12),
+        Some(11),
+        "a statement reading the same snapshot gets the same receipt"
+    );
+    assert_eq!(
+        receipt_of(&mut unpinned),
+        30,
+        "no pin: its attempt timestamp is its view, which holds the commit at 30"
+    );
+
+    let (engine, oracle, _d) = test_engine();
+    let mut txn = mvcc_txn(&engine, &oracle);
+    let view = engine.snapshot();
+    let receipt = txn
+        .commit(&ctx)
+        .expect("a commit without writes")
+        .commit_ts
+        .expect("a receipt")
+        .as_raw();
+    assert_eq!(receipt, view - 1, "without Raft: the view's last timestamp");
+}
+
 /// A pipeline on a member that is not the leader: every proposal is refused.
 struct NotLeaderPipeline;
 

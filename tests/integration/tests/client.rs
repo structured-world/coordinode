@@ -330,6 +330,75 @@ async fn a_transaction_keeps_the_clients_readiness_and_statement_time() {
     assert!(started.elapsed() >= limit, "{:?}", started.elapsed());
 }
 
+/// A transaction that wrote nothing leaves its session readable, for a client
+/// with default settings: the receipt of such a commit is what its view saw,
+/// a point the member closes, so the session bound it raises is met and the
+/// next read is answered at once. Committed with no statements (the caller
+/// whose every write was refused before the commit), with and without a
+/// client operation; and after reading a marker in the transaction, the
+/// session reads the same marker with the same value after the commit.
+#[tokio::test]
+async fn an_empty_commit_leaves_its_session_readable() {
+    let server = CoordinodeProcess::start().await;
+    for (case, reads, bound) in [
+        ("no statements", false, false),
+        ("no statements, an operation", false, true),
+        ("a read", true, false),
+    ] {
+        let mut client = named_client(&server).await;
+        let key = format!("empty-commit-{}", case.replace([' ', ','], "-"));
+        let params =
+            || std::collections::HashMap::from([("key".to_owned(), Value::String(key.clone()))]);
+        let marker = "MATCH (p:EmptyCommitProbe {key: $key}) RETURN p.value AS value";
+        client
+            .execute_cypher_with_params(
+                "CREATE (:EmptyCommitProbe {key: $key, value: $key})",
+                params(),
+            )
+            .await
+            .expect("a write before the commit");
+        let mut options = coordinode_client::BeginOptions::default();
+        if bound {
+            let issuer = client
+                .enroll_issuer(*b"empty-commit-001", None)
+                .await
+                .expect("enroll");
+            options.operation = Some(issuer.allocate().expect("allocate"));
+        }
+        let mut tx = client.begin_with(options).await.expect("begin");
+        let seen = if reads {
+            tx.execute_with_params(marker, params())
+                .await
+                .expect("a read in the transaction")
+        } else {
+            Vec::new()
+        };
+        tx.commit(coordinode_client::CommitOptions::default())
+            .await
+            .expect("a commit without writes succeeds");
+        let after = bounded_call(client.execute_cypher_with_params(marker, params()))
+            .await
+            .unwrap_or_else(|e| panic!("{case}: the session reads after the commit: {e}"));
+        let value = |rows: &[coordinode_client::Row]| {
+            rows.iter()
+                .map(|row| row.get("value").cloned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            value(&after),
+            vec![Some(Value::String(key.clone()))],
+            "{case}: the session reads its own write, once"
+        );
+        if reads {
+            assert_eq!(
+                value(&seen),
+                value(&after),
+                "{case}: the marker read in the transaction"
+            );
+        }
+    }
+}
+
 /// `call`, failed as a client error if it has not ended within ten seconds:
 /// longer than every limit these tests set, shorter than any the server
 /// would apply in their place.

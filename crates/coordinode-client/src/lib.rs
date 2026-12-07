@@ -136,8 +136,12 @@ pub use value::Value;
 ///
 /// Returned by [`CoordinodeClient::execute_causal_write`] and
 /// [`CoordinodeClient::execute_causal_read`], and passed to the next causal
-/// read. It wraps an operation time: a write's commit timestamp, or the
-/// timestamp a read's view was taken at. A read bounded by it is served only
+/// read. It wraps an operation time: a write's commit timestamp, or, for a
+/// read or a transaction that wrote nothing, the latest commit its view saw
+/// that every member applying the same log can reach. That is a causal lower
+/// bound for what follows: it covers the state read, need not be any write's
+/// timestamp, and is not the moment the view was opened. A read bounded by it
+/// is served only
 /// where every commit at or below it is applied, on the leader or a follower
 /// alike, which gives read-your-writes and monotonic reads. A session keeps
 /// the largest token it has received; tokens order by time, so
@@ -324,7 +328,8 @@ impl CoordinodeClient {
     /// received. Every read and transaction this client runs is bounded by
     /// it on its own; hand it to another client
     /// ([`Self::advance_causal_bookmark`]) to carry a dependency between
-    /// independent sessions.
+    /// independent sessions. A bookmark of a session that only read carries
+    /// the state it observed, never a later point a member cannot reach.
     pub fn causal_bookmark(&self) -> CausalToken {
         CausalToken(self.causal.load(core::sync::atomic::Ordering::Acquire))
     }

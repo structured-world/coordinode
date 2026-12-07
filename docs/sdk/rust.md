@@ -85,6 +85,12 @@ after it, without the caller passing anything, and this holds when the client
 replaces its connection to the group. A write is therefore read by the same
 client's next transaction, and a ready schema publication is in force for it.
 
+A read's receipt, and the `Committed::commit_ts` of a transaction that wrote
+nothing, is the latest commit its view saw that every member can reach: a
+lower bound for what follows, not a write's timestamp and not the moment the
+view was opened. Such a commit leaves the session where it was, so the next
+statement is answered at once rather than held for a point no commit closes.
+
 Two clients are independent sessions and do not wait for each other. To carry
 a dependency from one to another, hand over the bookmark:
 
@@ -92,6 +98,9 @@ a dependency from one to another, hand over the bookmark:
 let bookmark = writer.causal_bookmark();     // a CausalToken
 reader.advance_causal_bookmark(bookmark);    // reader now sees writer's writes
 ```
+
+The bookmark of a session that only read carries the state it observed, never
+a later point of the clock.
 
 `execute_causal_write` / `execute_causal_read` return and accept the same
 tokens explicitly.
