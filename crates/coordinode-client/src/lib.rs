@@ -479,6 +479,10 @@ impl CoordinodeClient {
         Transaction::begin(
             link,
             options,
+            transaction::Settings {
+                statement_timeout_ms: self.config.statement_timeout_ms(),
+                readiness_wait_ms: self.readiness_wait_ms(),
+            },
             self.config.debug_source_tracking,
             Arc::clone(&self.causal),
         )
@@ -1074,6 +1078,7 @@ impl CoordinodeClient {
                 Some(named)
             }
         };
+        let statement_timeout_ms = self.config.statement_timeout_ms();
         let (rows, operation_time) = self
             .execute_request_as(
                 query,
@@ -1081,6 +1086,7 @@ impl CoordinodeClient {
                 preference,
                 read_concern,
                 write_concern,
+                statement_timeout_ms,
                 location,
             )
             .await?;
@@ -1095,7 +1101,9 @@ impl CoordinodeClient {
     /// absent `preference` and concern leave the setting to the server. A
     /// read whose preference lets this client choose where it goes, when the
     /// client reaches several endpoints, goes as one unary call there; the
-    /// rest take the client's transport.
+    /// rest take the client's transport. `statement_timeout_ms` is the time
+    /// the statement still has, as the wire names it.
+    #[allow(clippy::too_many_arguments)]
     async fn execute_request_as(
         &mut self,
         query: String,
@@ -1103,6 +1111,7 @@ impl CoordinodeClient {
         preference: Option<ReadPreference>,
         read_concern: Option<ReadConcern>,
         write_concern: Option<WriteConcern>,
+        statement_timeout_ms: Option<u64>,
         location: Option<&'static Location<'static>>,
     ) -> Result<(Vec<Row>, u64), ClientError> {
         let proto_params: HashMap<_, _> = params
@@ -1117,27 +1126,31 @@ impl CoordinodeClient {
                 .and_then(|routes| routes.for_read(preference))
         });
         if let Some((route, direct)) = routed {
+            let started = std::time::Instant::now();
             let request = ExecuteCypherRequest {
                 query: query.clone(),
                 parameters: proto_params.clone(),
                 read_preference,
                 read_concern: read_concern.clone(),
                 write_concern,
+                statement_timeout_ms,
                 ..Default::default()
             };
             let mut cypher = route.cypher;
             match self.unary(&mut cypher, request, location).await {
                 // A leader named on a forwarded answer that no longer
                 // carries the read: it goes on as if none had been named, to
-                // the fastest endpoint or the one the client was built for.
+                // the fastest endpoint or the one the client was built for,
+                // with what is left of the same statement's time.
                 Err(ClientError::Server(status))
                     if direct && status.code() == tonic::Code::Unavailable =>
                 {
                     if let Some(routes) = self.routes.as_mut() {
                         routes.forget_direct();
                     }
+                    let left = statement_timeout_ms.map(|limit| remaining_ms(limit, started));
                     return Box::pin(
-                        self.execute_request(
+                        self.execute_request_as(
                             query,
                             proto_params
                                 .into_iter()
@@ -1146,6 +1159,7 @@ impl CoordinodeClient {
                             preference,
                             read_concern,
                             write_concern,
+                            left,
                             location,
                         ),
                     )
@@ -1170,7 +1184,7 @@ impl CoordinodeClient {
                     source: location.map(source::statement_source),
                     // Unbound: execute_operation names the operation.
                     operation: None,
-                    statement_timeout_ms: self.config.statement_timeout_ms(),
+                    statement_timeout_ms,
                 },
                 STATEMENT_BATCHES,
                 None,
@@ -1193,7 +1207,7 @@ impl CoordinodeClient {
             query_memory_limit_mb: None,
             // Unbound: execute_operation names the operation.
             operation: None,
-            statement_timeout_ms: self.config.statement_timeout_ms(),
+            statement_timeout_ms,
         };
         let mut cypher = self.cypher.clone();
         self.unary(&mut cypher, request, location).await
@@ -1323,6 +1337,21 @@ fn classify_unary(operation: Option<OperationRef>, error: ClientError) -> Client
         };
     }
     transaction::settle(operation, error)
+}
+
+/// What is left of a statement's `limit` (milliseconds, as the wire names
+/// it) since `started`: 0, no limit, stays 0; a spent limit becomes one
+/// millisecond, the shortest the wire can name, rather than 0, which would
+/// lift it.
+fn remaining_ms(limit: u64, started: std::time::Instant) -> u64 {
+    if limit == 0 {
+        return 0;
+    }
+    let spent = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    limit
+        .checked_sub(spent)
+        .filter(|&left| left > 0)
+        .unwrap_or(1)
 }
 
 /// Run `execute` on the session and collect its cursor: the column header,

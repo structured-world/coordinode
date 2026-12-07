@@ -195,6 +195,23 @@ fn operation_time_comes_from_the_receipt() {
     assert_eq!(operation_time(None), 0);
 }
 
+/// A statement passed on keeps what is left of its time: no limit stays no
+/// limit, a limit not spent loses what passed, and a spent one becomes the
+/// shortest the wire names, never 0, which would lift it.
+#[test]
+fn what_is_left_of_a_statements_time() {
+    let now = std::time::Instant::now();
+    assert_eq!(remaining_ms(0, now), 0, "no limit stays no limit");
+    let left = remaining_ms(60_000, now);
+    assert!(left > 0 && left <= 60_000, "{left}");
+    let long_ago = now - std::time::Duration::from_secs(2);
+    assert_eq!(
+        remaining_ms(500, long_ago),
+        1,
+        "a spent limit stays a limit"
+    );
+}
+
 /// CausalToken is Copy: can be used multiple times without moving.
 #[test]
 fn causal_token_is_copy() {

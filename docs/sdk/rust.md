@@ -48,7 +48,11 @@ let rows = client.execute_cypher("MATCH (n:Person) RETURN n.name LIMIT 5").await
 A server serves tenant data only to a client that names its namespace.
 `statement_timeout`, `readiness_probe`, `endpoints` (nearest reads across a
 group) and `transport` (`Session`, the default, or `Unary` where a proxy cannot
-carry a bidirectional stream) are set on the builder.
+carry a bidirectional stream) are set on the builder. They hold on every path
+a statement takes: either transport, a read the client routes to the nearest
+endpoint (one passed on from a leader that no longer serves it keeps what is
+left of its time), and the statements of an interactive transaction, whose
+causal bound is waited for as `readiness_probe` names.
 
 ## Interactive transactions
 

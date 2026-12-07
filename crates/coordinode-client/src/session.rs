@@ -91,21 +91,27 @@ impl SessionLink {
     /// Raise the session's causal bound to `after` (a commit timestamp), if
     /// it is not there yet, by a Configure sent on the stream: every command
     /// sent after it, a Begin included, then reads at or after `after`, at
-    /// MAJORITY, the level a causal bound is honoured at. The answer is not
-    /// awaited; the stream's order is the guarantee.
-    pub(crate) async fn raise_causal_floor(&self, after: u64) -> Result<(), ClientError> {
+    /// MAJORITY, the level a causal bound is honoured at, waiting for it as
+    /// `wait_ms` names (the client's readiness probe; `None` waits within the
+    /// statement's time). The answer is not awaited; the stream's order is
+    /// the guarantee.
+    pub(crate) async fn raise_causal_floor(
+        &self,
+        after: u64,
+        wait_ms: Option<u32>,
+    ) -> Result<(), ClientError> {
         if after <= self.causal_floor.load(Ordering::Acquire) {
             return Ok(());
         }
         let configure = client_frame::Op::Configure(crate::proto::session::Configure {
             read_concern: Some(crate::proto::replication::ReadConcern {
                 // A causal bound is honoured at MAJORITY: a LOCAL read with
-                // one is refused. Zero snapshot pin, absent wait and position
-                // leave the session's own settings as they are.
+                // one is refused. Zero snapshot pin and absent position leave
+                // the session's own settings as they are.
                 level: crate::proto::replication::ReadConcernLevel::Majority as i32,
                 after_ts: after,
                 after_position: None,
-                wait_ms: None,
+                wait_ms,
                 at_timestamp: 0,
             }),
             ..Default::default()

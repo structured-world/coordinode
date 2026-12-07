@@ -170,6 +170,181 @@ async fn a_token_from_another_clock_is_refused_as_not_ready() {
     assert_eq!(status.code(), tonic::Code::DeadlineExceeded, "{status:?}");
 }
 
+/// The unary transport keeps the same readiness contract as the session: a
+/// zero allowance is refused at once, a positive one after waiting it, and an
+/// ordinary read waits out the client's statement time.
+#[tokio::test]
+async fn the_unary_transport_keeps_readiness_and_the_statement_time() {
+    let server = CoordinodeProcess::start().await;
+    let unary = |builder: coordinode_client::CoordinodeClientBuilder| {
+        builder
+            .namespace(coordinode_integration::harness::NAMESPACE)
+            .transport(coordinode_client::Transport::Unary)
+    };
+    let never = CausalToken::from(u64::MAX);
+
+    let mut probing = unary(CoordinodeClient::builder(server.endpoint()))
+        .readiness_probe(std::time::Duration::ZERO)
+        .build()
+        .await
+        .expect("connect");
+    let err = bounded_call(probing.execute_causal_read("MATCH (n) RETURN n LIMIT 1", never))
+        .await
+        .expect_err("a bound never met here");
+    assert_eq!(
+        err.server().and_then(|s| s.reason()),
+        Some(coordinode_client::Reason::ReadNotReady),
+        "{err:?}"
+    );
+
+    let allowance = std::time::Duration::from_millis(400);
+    let mut bounded = unary(CoordinodeClient::builder(server.endpoint()))
+        .readiness_probe(allowance)
+        .build()
+        .await
+        .expect("connect");
+    let started = std::time::Instant::now();
+    let err = bounded_call(bounded.execute_causal_read("MATCH (n) RETURN n LIMIT 1", never))
+        .await
+        .expect_err("a bound never met here");
+    assert_eq!(
+        err.server().and_then(|s| s.reason()),
+        Some(coordinode_client::Reason::ReadNotReady),
+        "{err:?}"
+    );
+    assert!(started.elapsed() >= allowance, "{:?}", started.elapsed());
+
+    let mut ordinary = unary(CoordinodeClient::builder(server.endpoint()))
+        .statement_timeout(std::time::Duration::from_millis(300))
+        .build()
+        .await
+        .expect("connect");
+    let err = bounded_call(ordinary.execute_causal_read("MATCH (n) RETURN n LIMIT 1", never))
+        .await
+        .expect_err("a bound never met here");
+    assert_eq!(
+        err.server().map(|s| s.code()),
+        Some(tonic::Code::DeadlineExceeded),
+        "{err:?}"
+    );
+}
+
+/// A read this client routes itself (a preference that lets a follower
+/// serve it, with endpoints to choose from) carries the client's statement
+/// time like every other call: the server's own limit never replaces it.
+#[tokio::test]
+async fn a_routed_read_keeps_the_clients_statement_time() {
+    let server = CoordinodeProcess::start().await;
+    let limit = std::time::Duration::from_millis(300);
+    let mut client = CoordinodeClient::builder(server.endpoint())
+        .namespace(coordinode_integration::harness::NAMESPACE)
+        .endpoints([server.endpoint()])
+        .statement_timeout(limit)
+        .build()
+        .await
+        .expect("connect");
+    assert!(
+        !client.endpoints_by_latency().is_empty(),
+        "the client routes reads itself"
+    );
+    let started = std::time::Instant::now();
+    let err = bounded_call(client.execute_causal_read_with_preference(
+        "MATCH (n) RETURN n LIMIT 1",
+        std::collections::HashMap::new(),
+        CausalToken::from(u64::MAX),
+        coordinode_client::ReadPreference::Nearest,
+    ))
+    .await
+    .expect_err("a bound never met here");
+    assert_eq!(
+        err.server().map(|s| s.code()),
+        Some(tonic::Code::DeadlineExceeded),
+        "{err:?}"
+    );
+    assert!(started.elapsed() >= limit, "{:?}", started.elapsed());
+}
+
+/// A transaction begun under a causal bound keeps the client's settings: a
+/// probing client's first statement is refused as not ready (at once for a
+/// zero allowance, after waiting a positive one), and an ordinary client's
+/// first statement ends with its statement time, the bound never met.
+#[tokio::test]
+async fn a_transaction_keeps_the_clients_readiness_and_statement_time() {
+    let server = CoordinodeProcess::start().await;
+    let begin_never = coordinode_client::BeginOptions {
+        after: Some(CausalToken::from(u64::MAX)),
+        ..Default::default()
+    };
+    let first = |client: CoordinodeClient| {
+        let options = begin_never.clone();
+        async move {
+            let mut client = client;
+            let mut tx = client.begin_with(options).await.expect("begin");
+            bounded_call(tx.execute("MATCH (n) RETURN n LIMIT 1")).await
+        }
+    };
+
+    let probing = CoordinodeClient::builder(server.endpoint())
+        .namespace(coordinode_integration::harness::NAMESPACE)
+        .readiness_probe(std::time::Duration::ZERO)
+        .build()
+        .await
+        .expect("connect");
+    let err = first(probing).await.expect_err("a bound never met here");
+    assert_eq!(
+        err.server().and_then(|s| s.reason()),
+        Some(coordinode_client::Reason::ReadNotReady),
+        "{err:?}"
+    );
+
+    let allowance = std::time::Duration::from_millis(400);
+    let bounded = CoordinodeClient::builder(server.endpoint())
+        .namespace(coordinode_integration::harness::NAMESPACE)
+        .readiness_probe(allowance)
+        .build()
+        .await
+        .expect("connect");
+    let started = std::time::Instant::now();
+    let err = first(bounded).await.expect_err("a bound never met here");
+    assert_eq!(
+        err.server().and_then(|s| s.reason()),
+        Some(coordinode_client::Reason::ReadNotReady),
+        "{err:?}"
+    );
+    assert!(started.elapsed() >= allowance, "{:?}", started.elapsed());
+
+    let limit = std::time::Duration::from_millis(300);
+    let ordinary = CoordinodeClient::builder(server.endpoint())
+        .namespace(coordinode_integration::harness::NAMESPACE)
+        .statement_timeout(limit)
+        .build()
+        .await
+        .expect("connect");
+    let started = std::time::Instant::now();
+    let err = first(ordinary).await.expect_err("a bound never met here");
+    assert_eq!(
+        err.server().map(|s| s.code()),
+        Some(tonic::Code::DeadlineExceeded),
+        "{err:?}"
+    );
+    assert!(started.elapsed() >= limit, "{:?}", started.elapsed());
+}
+
+/// `call`, failed as a client error if it has not ended within ten seconds:
+/// longer than every limit these tests set, shorter than any the server
+/// would apply in their place.
+async fn bounded_call<T>(
+    call: impl std::future::Future<Output = Result<T, coordinode_client::ClientError>>,
+) -> Result<T, coordinode_client::ClientError> {
+    tokio::time::timeout(std::time::Duration::from_secs(10), call)
+        .await
+        .unwrap_or_else(|_| {
+            Err(coordinode_client::ClientError::InvalidArgument(
+                "no answer within ten seconds: a limit the client set was not applied".into(),
+            ))
+        })
+}
+
 /// A client working in the server's namespace.
 async fn named_client(server: &CoordinodeProcess) -> CoordinodeClient {
     CoordinodeClient::builder(server.endpoint())

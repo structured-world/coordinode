@@ -121,6 +121,18 @@ enum State {
     Ended,
 }
 
+/// The client's settings a transaction's commands carry, as the builder named
+/// them, so they hold there as on an autonomous statement.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Settings {
+    /// Each statement's time, as the wire names it; `None` leaves it to the
+    /// session and the server.
+    pub(crate) statement_timeout_ms: Option<u64>,
+    /// The readiness probe of the transaction's causal bound, as the wire
+    /// names it; `None` waits within the first statement's time.
+    pub(crate) readiness_wait_ms: Option<u32>,
+}
+
 /// One interactive transaction.
 ///
 /// Statements run one at a time in the order sent; a statement that fails
@@ -136,6 +148,7 @@ pub struct Transaction {
     /// The causal session of the client that opened it: the commit's
     /// timestamp joins it.
     causal: Arc<AtomicU64>,
+    settings: Settings,
 }
 
 impl std::fmt::Debug for Transaction {
@@ -157,12 +170,14 @@ impl Transaction {
     pub(crate) async fn begin(
         link: Arc<SessionLink>,
         options: BeginOptions,
+        settings: Settings,
         source_tracking: bool,
         causal: Arc<AtomicU64>,
     ) -> Result<Self, ClientError> {
         let txid = random_txid();
         if let Some(after) = options.after {
-            link.raise_causal_floor(after.as_u64()).await?;
+            link.raise_causal_floor(after.as_u64(), settings.readiness_wait_ms)
+                .await?;
         }
         link.send(
             link.fresh_id(),
@@ -179,6 +194,7 @@ impl Transaction {
             state: State::Open,
             source_tracking,
             causal,
+            settings,
         })
     }
 
@@ -246,13 +262,14 @@ impl Transaction {
                 .collect(),
             txid: self.txid.to_vec(),
             source: location.map(crate::source::statement_source),
-            // A transaction's statements run under the settings it began
-            // with, and carry no operation of their own.
+            // A transaction's statements run under the concerns it began
+            // with, and carry no operation of their own; each has the
+            // client's statement time.
             read_concern: None,
             write_concern: None,
             read_preference: None,
             operation: None,
-            statement_timeout_ms: None,
+            statement_timeout_ms: self.settings.statement_timeout_ms,
         };
         match crate::execute_on_session(&self.link, execute, STATEMENT_BATCHES, None).await {
             Ok((rows, _)) => Ok(rows),
