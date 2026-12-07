@@ -1028,20 +1028,6 @@ impl LocalMultiModalCoordinator {
         &self.sets
     }
 
-    /// The trees a reader or writer of namespace set `set` reaches, by
-    /// partition: the system set's and `set`'s.
-    pub(crate) fn partition_trees(
-        &self,
-        set: &SetTrees,
-    ) -> std::collections::HashMap<Partition, lsm_tree::AnyTree> {
-        self.sets
-            .system()
-            .iter()
-            .chain(set.iter())
-            .map(|(id, tree)| (id.part, tree.clone()))
-            .collect()
-    }
-
     /// Shared block cache reference (DRAM-backed). Single physical
     /// allocation across all partition trees so the cache budget is
     /// cluster-wide, not per-partition. Engine-internal accessor —

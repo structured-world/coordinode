@@ -1757,20 +1757,21 @@ impl Deployment {
             Ok(endpoint) => {
                 let dir = crate::engine::local_journal::LocalJournal::dir(&endpoint.path);
                 if oplog.is_none() || dir.exists() {
-                    // The local records' trees: the deployment's, and those
-                    // of the one namespace a store of one namespace holds.
-                    let mut local_trees = trees.clone();
-                    let mut local_installations = None;
-                    if let [set] = namespace_sets.values().collect::<Vec<_>>()[..] {
-                        local_trees.extend(set.iter().map(|(id, tree)| (id.part, tree.clone())));
-                        local_installations = set.installations();
+                    // The local records' trees: the deployment's and every
+                    // namespace's, each addressed by its own set.
+                    let mut system = SetTrees::new(Scope::System);
+                    for (&part, tree) in &trees {
+                        system.insert(part, tree.clone());
                     }
+                    let sets: Vec<&SetTrees> = std::iter::once(&system)
+                        .chain(namespace_sets.values())
+                        .collect();
                     Some(crate::engine::local_journal::LocalJournal::open(
                         &dir,
                         &OplogJournalConfig::from(config),
-                        &local_trees,
-                        local_installations,
+                        crate::engine::local_journal::Targets::new(&sets),
                         footprints.clone(),
+                        &|| seqno.next(),
                     )?)
                 } else {
                     None
@@ -2390,10 +2391,8 @@ impl Deployment {
         // synced first, so no table takes an entry it could still lose.
         local.sync()?;
         let at = self.next_seqno();
-        let store = self.local_record_set();
-        local.compact(&self.coordinator.partition_trees(&store), at, |tree| {
-            self.flush_memtables(tree)
-        })?;
+        let trees = self.coordinator.sets().list();
+        local.compact(&trees, at, |tree| self.flush_memtables(tree))?;
         // Every tree now covers it durably, so a later open has nothing to
         // replay and no journal to drain again.
         local.retire()
@@ -8021,19 +8020,6 @@ impl Deployment {
         self.flush_memtables(self.system_tree(Partition::Deployment)?)
     }
 
-    /// The set a member-local record of a namespace's tree lands in: the one
-    /// namespace of a store holding one, else the system set alone.
-    fn local_record_set(&self) -> Arc<SetTrees> {
-        match self.coordinator.sets().namespace_ids()[..] {
-            [only] => self
-                .coordinator
-                .sets()
-                .namespace(only)
-                .unwrap_or_else(|| Arc::clone(self.coordinator.sets().system())),
-            _ => Arc::clone(self.coordinator.sets().system()),
-        }
-    }
-
     /// See through the catalog changes `effects`, just applied, make: the
     /// set of a namespace they mark dropping is taken out of the engine and
     /// its trees removed once nothing holds them.
@@ -9185,16 +9171,19 @@ impl Deployment {
             }
             return Ok(());
         };
-        let trees = self.coordinator.partition_trees(&set);
+        let system = Arc::clone(self.coordinator.sets().system());
+        let sets: Vec<&SetTrees> = if set.scope() == Scope::System {
+            vec![&system]
+        } else {
+            vec![&system, &set]
+        };
         let compaction = {
             // The record stays on this member: nothing reaches the log for a
             // closing entry to cover once it is written.
             let (seqno, _held) = self.pending_commits.obligate_local(|| self.next_seqno());
             local.commit(
-                crate::engine::local_journal::Targets {
-                    trees: &trees,
-                    installations: set.installations(),
-                },
+                crate::engine::local_journal::Targets::new(&sets),
+                namespace,
                 writes,
                 sync,
                 seqno,
@@ -9214,6 +9203,9 @@ impl Deployment {
             (Compaction::Due, LocalSync::Deferred) | (Compaction::NotDue, _) => false,
         };
         if compact {
+            // Every tree open now, of every namespace: the journal drops an
+            // entry only once each tree it reached covers it.
+            let trees = self.coordinator.sets().list();
             local.compact(&trees, self.next_seqno(), |tree| self.flush_memtables(tree))?;
         }
         Ok(())

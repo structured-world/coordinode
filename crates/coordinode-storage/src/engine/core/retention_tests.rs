@@ -192,6 +192,13 @@ fn compaction_keeps_no_history_of_the_system_partitions() {
     let base = future_base();
     let (engine, _oracle, _dir) = oracle_engine(base);
     engine.set_retention_window(Duration::from_secs(3_600));
+    // The records a system tree holds from the open on (the Raft tree keeps
+    // this member's own, the member-local journal's among them).
+    let held_at_open = |part| engine.approximate_len(part).expect("len");
+    let opened = [
+        (Partition::Registry, held_at_open(Partition::Registry)),
+        (Partition::Raft, held_at_open(Partition::Raft)),
+    ];
 
     // Replicated partitions are written by applied entries; the Raft
     // partition is this node's own and is written directly.
@@ -225,10 +232,10 @@ fn compaction_keeps_no_history_of_the_system_partitions() {
         10,
         "every data version inside the window is kept"
     );
-    for part in [Partition::Registry, Partition::Raft] {
+    for (part, held) in opened {
         assert_eq!(
             engine.approximate_len(part).expect("len"),
-            1,
+            held + 1,
             "{}: only the live version of a system record is kept",
             part.name()
         );
