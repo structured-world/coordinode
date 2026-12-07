@@ -2,6 +2,20 @@
 
 All notable changes to this crate are documented in this file.
 
+## v0.12.0 - 2026-12-07
+
+### Added
+
+- *(session)* a session commit can wait its turn on its keys
+- *(query)* a command waits for a slot within its time
+- *(query)* a statement runs within its own timeout
+- *(consistency)* ordinary commands wait for the state they need
+
+### Fixed
+
+- *(txn)* spend one deadline across slot and turn waits
+- *(txn)* bound a waiting commit by one allowance and its cancel
+
 ## v0.11.0 - 2026-12-03
 
 ### Added

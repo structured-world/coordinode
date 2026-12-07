@@ -2,6 +2,13 @@
 
 All notable changes to this crate are documented in this file.
 
+## v0.12.0 - 2026-12-07
+
+### Testing
+
+- seed the vector-read memory test in batches
+- *(vector)* race the retire-together case on long-lived threads
+
 ## v0.11.0 - 2026-12-03
 
 ### Documentation

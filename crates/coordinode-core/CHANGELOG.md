@@ -2,6 +2,17 @@
 
 All notable changes to this crate are documented in this file.
 
+## v0.12.0 - 2026-12-07
+
+### Added
+
+- *(query)* a statement runs within its own timeout
+- *(consistency)* ordinary commands wait for the state they need
+
+### Fixed
+
+- *(consistency)* a write's acknowledgement spends its statement time
+
 ## v0.11.0 - 2026-12-03
 
 ### Added

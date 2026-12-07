@@ -2,6 +2,12 @@
 
 All notable changes to this crate are documented in this file.
 
+## v0.12.0 - 2026-12-07
+
+### Added
+
+- *(consistency)* wait for a closed bound before an aligned view
+
 ## v0.11.0 - 2026-12-03
 
 ### Added
