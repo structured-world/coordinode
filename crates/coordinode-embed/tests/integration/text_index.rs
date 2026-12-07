@@ -1230,6 +1230,11 @@ fn the_first_node_of_a_label_is_no_change_to_follow() {
         .expect("create node");
     // Held there while it follows, if it does.
     let followed = prepared.recv_timeout(Duration::from_secs(2));
+    // What the index holds while the worker is held, and what the catalog
+    // holds now: if it followed, the pair names the decision that made it.
+    let held = db.text_index_registry().held_at("Article", "body");
+    let in_force =
+        coordinode_query::index::membership::label_carriers(&db.engine_shared(), "Article");
     let found =
         db.execute_cypher("MATCH (a:Article) WHERE text_match(a.body, 'rust') RETURN a.body");
     let _ = release.send(());
@@ -1237,11 +1242,12 @@ fn the_first_node_of_a_label_is_no_change_to_follow() {
     assert_eq!(
         found.map(|rows| rows.len()).map_err(|e| e.to_string()),
         Ok(1),
-        "the search right after the first node"
+        "the search right after the first node (index held {held:?}, carriers now {in_force:?})"
     );
     assert!(
         followed.is_err(),
-        "the first node of a label was followed as a change of what a type implies"
+        "the first node of a label was followed as a change of what a type implies \
+         (index held {held:?}, carriers now {in_force:?})"
     );
 }
 
