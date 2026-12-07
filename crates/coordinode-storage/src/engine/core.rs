@@ -1771,7 +1771,6 @@ impl Deployment {
                         &OplogJournalConfig::from(config),
                         crate::engine::local_journal::Targets::new(&sets),
                         footprints.clone(),
-                        &|| seqno.next(),
                     )?)
                 } else {
                     None
@@ -2391,8 +2390,11 @@ impl Deployment {
         // synced first, so no table takes an entry it could still lose.
         local.sync()?;
         let at = self.next_seqno();
-        let trees = self.coordinator.sets().list();
-        local.compact(&trees, at, |tree| self.flush_memtables(tree))?;
+        local.compact(
+            || self.coordinator.sets().list(),
+            at,
+            |tree| self.flush_memtables(tree),
+        )?;
         // Every tree now covers it durably, so a later open has nothing to
         // replay and no journal to drain again.
         local.retire()
@@ -9205,8 +9207,11 @@ impl Deployment {
         if compact {
             // Every tree open now, of every namespace: the journal drops an
             // entry only once each tree it reached covers it.
-            let trees = self.coordinator.sets().list();
-            local.compact(&trees, self.next_seqno(), |tree| self.flush_memtables(tree))?;
+            local.compact(
+                || self.coordinator.sets().list(),
+                self.next_seqno(),
+                |tree| self.flush_memtables(tree),
+            )?;
         }
         Ok(())
     }

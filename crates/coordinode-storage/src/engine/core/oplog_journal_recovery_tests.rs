@@ -1815,7 +1815,7 @@ fn a_crash_inside_a_member_local_compaction_keeps_every_record() {
             .as_ref()
             .expect("a member-local journal")
             .compact(
-                &engine.coordinator.sets().list(),
+                || engine.coordinator.sets().list(),
                 engine.next_seqno(),
                 |tree| engine.flush_memtables(tree),
             )
@@ -1983,8 +1983,7 @@ fn a_member_journal_compaction_keeps_another_namespaces_record() {
 }
 
 /// Append to `deployment`'s member-local journal, durably, a record of a
-/// namespace's Schema tree that names no namespace, as journals did before
-/// entries named their records' namespaces; nothing applies it.
+/// namespace's Schema tree that names no namespace; nothing applies it.
 fn append_unaddressed_record(deployment: &Deployment, key: &[u8]) {
     use coordinode_core::txn::write_concern::Journal;
     let seqno = deployment.next_seqno();
@@ -2008,154 +2007,10 @@ fn append_unaddressed_record(deployment: &Deployment, key: &[u8]) {
         .expect("append");
 }
 
-/// Take back the record of the first addressed entry, durably: the journal
-/// reads as one written before entries named their records' namespaces.
-fn forget_addressing(deployment: &Deployment) {
-    deployment
-        .commit_local(
-            vec![LocalWrite::Delete {
-                partition: Partition::Raft,
-                key: crate::engine::local_journal::ADDRESSED_FROM_KEY.to_vec(),
-            }],
-            LocalSync::BeforeUse,
-        )
-        .expect("forget the addressing");
-}
-
-/// Whether namespace `id`'s index copies are taken as unknown until the
-/// index layer checks them.
-fn copies_unknown(deployment: &Deployment, id: NamespaceId) -> bool {
-    deployment
-        .engine(id)
-        .expect("bind")
-        .index_transfer_pending()
-        .expect("read")
-}
-
-/// A journal written before entries named their records' namespaces, with
-/// such a record in its tail, opens: the record lands in no tree, since
-/// which namespace wrote it is not known, and every namespace's index copies
-/// are durably taken as unknown instead, so none answers as checked before
-/// it is checked. The next open finds the journal addressed and changes
-/// nothing more.
+/// A record of a namespace's tree that names no namespace is neither guessed
+/// into a tree nor left out quietly: the open refuses it.
 #[test]
-fn an_unaddressed_record_leaves_every_namespaces_copies_unknown() {
-    let rig = PowerRig::new();
-    let config = rig.config();
-    let deployment = open_group_deployment(&config).expect("open");
-    let a_id = deployment.create_namespace("a").expect("a");
-    let b_id = deployment.create_namespace("b").expect("b");
-    forget_addressing(&deployment);
-    append_unaddressed_record(&deployment, b"unplaced");
-    rig.cut(deployment);
-
-    let deployment = open_group_deployment(&config).expect("reopen");
-    for id in [a_id, b_id] {
-        assert!(
-            copies_unknown(&deployment, id),
-            "{id}: copies taken as unknown"
-        );
-        assert_eq!(
-            deployment
-                .engine(id)
-                .expect("bind")
-                .get(Partition::Schema, b"unplaced")
-                .expect("get"),
-            None,
-            "{id}: the unplaced record lands nowhere"
-        );
-    }
-    assert!(
-        deployment
-            .system_get(
-                Partition::Raft,
-                crate::engine::local_journal::ADDRESSED_FROM_KEY
-            )
-            .expect("get")
-            .is_some(),
-        "the journal is addressed from here on"
-    );
-    rig.cut(deployment);
-    let deployment = open_group_deployment(&config).expect("second reopen");
-    for id in [a_id, b_id] {
-        assert!(
-            copies_unknown(&deployment, id),
-            "{id}: still unknown until checked"
-        );
-    }
-    rig.cut(deployment);
-}
-
-/// The record of a namespace's tree written before entries named their
-/// namespace may be folded into a tree and gone from the journal: an empty
-/// tail proves nothing, and a namespace tree holding local records makes the
-/// open take every namespace's copies as unknown all the same.
-#[test]
-fn a_folded_unaddressed_past_leaves_every_namespaces_copies_unknown() {
-    let rig = PowerRig::new();
-    let mut config = rig.config();
-    config.oplog_segment_max_entries = 4;
-    config.local_journal_compact_entries = 4;
-    let deployment = open_group_deployment(&config).expect("open");
-    let a_id = deployment.create_namespace("a").expect("a");
-    let b_id = deployment.create_namespace("b").expect("b");
-    let a = deployment.engine(a_id).expect("bind a");
-    for i in 0..16u32 {
-        a.commit_local(
-            vec![schema_put(format!("a{i}").as_bytes(), b"x")],
-            LocalSync::BeforeUse,
-        )
-        .expect("commit a");
-    }
-    drop(a);
-    forget_addressing(&deployment);
-    rig.cut(deployment);
-
-    let deployment = open_group_deployment(&config).expect("reopen");
-    for id in [a_id, b_id] {
-        assert!(
-            copies_unknown(&deployment, id),
-            "{id}: copies taken as unknown"
-        );
-    }
-    rig.cut(deployment);
-}
-
-/// A crash part-way through taking the namespaces' copies as unknown (one
-/// namespace protected, the journal not yet addressed) leaves the journal as
-/// it was: the next open protects every namespace again and only then
-/// addresses it.
-#[test]
-fn a_crash_part_way_through_the_protection_protects_again() {
-    let rig = PowerRig::new();
-    let config = rig.config();
-    let deployment = open_group_deployment(&config).expect("open");
-    let a_id = deployment.create_namespace("a").expect("a");
-    let b_id = deployment.create_namespace("b").expect("b");
-    forget_addressing(&deployment);
-    append_unaddressed_record(&deployment, b"unplaced");
-    // What the open writes first, for one namespace only.
-    deployment
-        .engine(a_id)
-        .expect("bind a")
-        .begin_index_transfer()
-        .expect("protect a");
-    rig.cut(deployment);
-
-    let deployment = open_group_deployment(&config).expect("reopen");
-    for id in [a_id, b_id] {
-        assert!(
-            copies_unknown(&deployment, id),
-            "{id}: copies taken as unknown"
-        );
-    }
-    rig.cut(deployment);
-}
-
-/// Past the first addressed entry, a record of a namespace's tree that names
-/// no namespace is not left out quietly: the open refuses it.
-#[test]
-fn an_unaddressed_record_past_the_addressed_ones_is_refused() {
+fn an_unaddressed_member_record_is_refused() {
     let rig = PowerRig::new();
     let config = rig.config();
     let deployment = open_group_deployment(&config).expect("open");
@@ -2169,6 +2024,63 @@ fn an_unaddressed_record_past_the_addressed_ones_is_refused() {
         "{:?}",
         refused.err()
     );
+}
+
+/// A namespace created, and its record written, after a compaction listed the
+/// trees it folds: the compaction drops no entry it did not take as applied
+/// before listing, so that record, in no listed tree, survives a power cut.
+#[test]
+fn a_namespace_written_while_a_compaction_lists_its_trees_keeps_its_record() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+    let rig = PowerRig::new();
+    let mut config = rig.config();
+    config.oplog_segment_max_entries = 2;
+    config.local_journal_compact_entries = 4;
+    let deployment = open_group_deployment(&config).expect("open");
+    let a = deployment
+        .engine(deployment.create_namespace("a").expect("a"))
+        .expect("bind a");
+    let late = Arc::clone(&deployment);
+    let created: Rc<Cell<Option<NamespaceId>>> = Rc::new(Cell::new(None));
+    let seen = Rc::clone(&created);
+    crate::engine::local_journal::AFTER_LISTING.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move || {
+            let id = late.create_namespace("b").expect("b");
+            // Deferred: written inside the compaction, it must not start one.
+            late.engine(id)
+                .expect("bind b")
+                .commit_local(vec![schema_put(b"late", b"of-b")], LocalSync::Deferred)
+                .expect("commit b");
+            seen.set(Some(id));
+        }));
+    });
+    // The fourth record is due a compaction and, written before use, runs it.
+    for i in 0..4u32 {
+        a.commit_local(
+            vec![schema_put(format!("a{i}").as_bytes(), b"x")],
+            LocalSync::BeforeUse,
+        )
+        .expect("commit a");
+    }
+    let b_id = created.get().expect("the compaction ran the hook");
+    // A record written before use syncs every entry before it, B's included.
+    deployment
+        .commit_local(vec![member_put(b"after", b"x")], LocalSync::BeforeUse)
+        .expect("sync");
+    drop(a);
+    rig.cut(deployment);
+    let deployment = open_group_deployment(&config).expect("reopen");
+    assert_eq!(
+        deployment
+            .engine(b_id)
+            .expect("bind b")
+            .get(Partition::Schema, b"late")
+            .expect("get")
+            .as_deref(),
+        Some(b"of-b".as_slice())
+    );
+    rig.cut(deployment);
 }
 
 /// A write of the second copy of the consensus records whose sync failed is
