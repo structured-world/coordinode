@@ -241,6 +241,13 @@ impl QueryBudget {
         self.cancelled.cancel();
     }
 
+    /// Resolves once the query is cancelled: what a wait on the query's
+    /// behalf races the event it waits for against, so the cancellation
+    /// wakes it rather than a timer.
+    pub fn cancelled(&self) -> Thrown<'_> {
+        self.cancelled.thrown()
+    }
+
     /// Reserve `bytes` before allocating them. The returned charge returns
     /// them when dropped, so it is kept as long as the memory is owned.
     ///

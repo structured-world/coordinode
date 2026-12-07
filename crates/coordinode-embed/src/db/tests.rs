@@ -214,6 +214,176 @@ fn standalone_causal_wait_ends_at_its_deadline_or_cancel(
     });
 }
 
+/// An ordinary causal read, one call with default settings, waits on its
+/// events, not on a timer: the commit under its bound landing resumes it,
+/// and its cancellation wakes it while the commit is still held. It wakes
+/// for those events only, a handful of times over a wait of more than half a
+/// second, where a wait polling its budget wakes every few dozen
+/// milliseconds.
+#[test]
+fn an_ordinary_causal_wait_wakes_on_its_events_not_on_a_timer() {
+    use coordinode_core::budget::{BudgetStop, CancelFlag};
+    use coordinode_core::txn::read_concern::{ReadConcern, ReadConcernLevel, Readiness};
+    use std::sync::atomic::Ordering;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = Database::open(dir.path()).expect("open");
+    let held_for = Duration::from_millis(600);
+    for cancelled in [false, true] {
+        let pending = Arc::clone(db.engine().pending_commits());
+        let (in_flight, admission) = pending
+            .admit_allocated(|| db.oracle.next().as_raw(), Vec::new(), Vec::new(), None)
+            .expect("admit the commit in flight");
+        let cancel = CancelFlag::new();
+        let options = StatementOptions {
+            read_concern: Some(ReadConcern {
+                level: ReadConcernLevel::Majority,
+                after_ts: Some(in_flight),
+                after_position: None,
+                at_timestamp: None,
+                readiness: Readiness::Await,
+            }),
+            cancel: Some(cancel.clone()),
+            ..StatementOptions::default()
+        };
+        let turns = super::CAUSAL_WAIT_TURNS.load(Ordering::Relaxed);
+        let (outcome, woke_after) = std::thread::scope(|scope| {
+            let read = scope.spawn(|| {
+                let outcome = db.execute_cypher_shared_with(
+                    "MATCH (n) RETURN count(n) AS c",
+                    None,
+                    None,
+                    &options,
+                );
+                (outcome, Instant::now())
+            });
+            std::thread::sleep(held_for);
+            let event = Instant::now();
+            if cancelled {
+                cancel.cancel();
+            } else {
+                drop(admission);
+            }
+            let (outcome, ended) = read.join().expect("the read thread");
+            (outcome, ended.duration_since(event))
+        });
+        let woke = super::CAUSAL_WAIT_TURNS.load(Ordering::Relaxed) - turns;
+        if cancelled {
+            assert!(
+                matches!(outcome, Err(DatabaseError::Budget(BudgetStop::Cancelled))),
+                "the cancel ends the wait while the commit is held, got {outcome:?}"
+            );
+        } else {
+            assert!(
+                outcome.is_ok(),
+                "the commit landing resumes the read: {outcome:?}"
+            );
+        }
+        assert!(
+            woke_after < Duration::from_millis(200),
+            "cancelled={cancelled}: it ended {woke_after:?} after its event"
+        );
+        assert!(
+            woke <= 4,
+            "cancelled={cancelled}: the wait woke {woke} times in {held_for:?}, not on its events alone"
+        );
+        // A commit held through the cancelled wait was released as the
+        // scope above ended, after the read had returned.
+    }
+}
+
+/// An auto-commit statement refused by a commit in flight on its key waits
+/// for that commit within its own time and runs again once it lands: one
+/// call, with nothing for the caller to retry. Its cancellation and its
+/// deadline end the wait while the commit is still held, at once, and the
+/// statement writes nothing afterwards; the wait never outlives the
+/// statement.
+#[test]
+fn a_refused_statement_waits_for_its_holder_within_its_own_time() {
+    use coordinode_core::budget::{BudgetStop, CancelFlag};
+    use coordinode_core::graph::node::{NodeId, encode_node_key};
+    use coordinode_core::graph::types::Value;
+    use coordinode_storage::engine::partition::Partition;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut db = Database::open(dir.path()).expect("open");
+    let created = db
+        .execute_cypher("CREATE (n:Guarded {v: 0}) RETURN id(n) AS id")
+        .expect("create the node");
+    let Some(Value::Int(id)) = created[0].get("id").cloned() else {
+        panic!("an id: {created:?}");
+    };
+    let key = encode_node_key(db.shard_id, NodeId::from_raw(id as u64));
+    let held_for = Duration::from_millis(600);
+
+    // (how the wait ends, the value the statement writes)
+    for (case, value) in [("landed", 1i64), ("cancelled", 2), ("deadline", 3)] {
+        let pending = Arc::clone(db.engine().pending_commits());
+        let (_, admission) = pending
+            .admit_allocated(
+                || db.oracle.next().as_raw(),
+                vec![(Partition::Node, key.clone())],
+                Vec::new(),
+                None,
+            )
+            .expect("hold the node's key");
+        let cancel = CancelFlag::new();
+        let options = StatementOptions {
+            cancel: Some(cancel.clone()),
+            deadline: (case == "deadline").then(|| Instant::now() + held_for),
+            ..StatementOptions::default()
+        };
+        let query = format!("MATCH (n:Guarded) WHERE id(n) = {id} SET n.v = {value}");
+        let (outcome, ended_after) = std::thread::scope(|scope| {
+            let write = scope.spawn(|| {
+                let outcome = db.execute_cypher_shared_with(&query, None, None, &options);
+                (outcome, Instant::now())
+            });
+            std::thread::sleep(held_for);
+            let event = Instant::now();
+            match case {
+                "landed" => drop(admission),
+                "cancelled" => cancel.cancel(),
+                _ => {}
+            }
+            let (outcome, ended) = write.join().expect("the write thread");
+            (outcome, ended.saturating_duration_since(event))
+        });
+        match case {
+            "landed" => assert!(
+                outcome.is_ok(),
+                "{case}: runs once the holder lands: {outcome:?}"
+            ),
+            "cancelled" => assert!(
+                matches!(outcome, Err(DatabaseError::Budget(BudgetStop::Cancelled))),
+                "{case}: {outcome:?}"
+            ),
+            _ => assert!(
+                matches!(outcome, Err(DatabaseError::Budget(BudgetStop::Deadline))),
+                "{case}: {outcome:?}"
+            ),
+        }
+        assert!(
+            ended_after < Duration::from_millis(200),
+            "{case}: it ended {ended_after:?} after its event"
+        );
+        // A holder still in flight was released as the scope above ended,
+        // after the statement had returned; it must not write after that.
+        std::thread::sleep(Duration::from_millis(50));
+        let rows = db
+            .execute_cypher(&format!(
+                "MATCH (n:Guarded) WHERE id(n) = {id} RETURN n.v AS v"
+            ))
+            .expect("read the node");
+        let expected = if case == "landed" { value } else { 1 };
+        assert_eq!(
+            rows[0].get("v"),
+            Some(&Value::Int(expected)),
+            "{case}: only a statement that ran wrote"
+        );
+    }
+}
+
 /// A statement timeout ends an ordinary read waiting for a commit still in
 /// flight, with no deadline from its caller: the database's timeout for a
 /// statement that names none, and a statement's own over the database's.

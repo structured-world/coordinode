@@ -798,9 +798,71 @@ pub(crate) fn wait_end(wait: Duration, left: Option<Duration>) -> Result<Instant
     })
 }
 
-/// The longest a standalone causal wait goes without asking the statement's
-/// budget whether its deadline passed or it was cancelled.
-const BUDGET_CHECK_SLICE: Duration = Duration::from_millis(50);
+/// How many times waits on this thread woke, for tests telling a wait woken
+/// by its events from one that polls.
+#[cfg(test)]
+pub(crate) static CAUSAL_WAIT_TURNS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// How a wait on this thread ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WaitEnd {
+    /// What it waited for came about.
+    Ready,
+    /// The statement was cancelled first.
+    Cancelled,
+    /// `until` passed first.
+    TimedOut,
+}
+
+/// Wakes the thread waiting in [`wait_on_events`].
+struct ThreadWaker(std::thread::Thread);
+
+impl std::task::Wake for ThreadWaker {
+    fn wake(self: Arc<Self>) {
+        self.0.unpark();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.unpark();
+    }
+}
+
+/// Wait on this thread until `ready` resolves, `budget`'s statement is
+/// cancelled or `until` passes, whichever comes first. The thread sleeps
+/// until one of them: `ready` and the cancellation wake it through their
+/// wakers, and `until` ends the sleep; nothing wakes it to look around. A
+/// wake that lands before the thread parks is kept by the park token, and
+/// each future checks its state again after registering, so none is lost.
+fn wait_on_events(
+    ready: impl Future<Output = ()>,
+    budget: Option<&coordinode_core::budget::QueryBudget>,
+    until: Instant,
+) -> WaitEnd {
+    let waker = std::task::Waker::from(Arc::new(ThreadWaker(std::thread::current())));
+    let mut cx = std::task::Context::from_waker(&waker);
+    let mut ready = std::pin::pin!(ready);
+    let mut cancelled = budget.map(coordinode_core::budget::QueryBudget::cancelled);
+    loop {
+        #[cfg(test)]
+        CAUSAL_WAIT_TURNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if ready.as_mut().poll(&mut cx).is_ready() {
+            return WaitEnd::Ready;
+        }
+        if let Some(thrown) = cancelled.as_mut()
+            && std::pin::Pin::new(thrown).poll(&mut cx).is_ready()
+        {
+            return WaitEnd::Cancelled;
+        }
+        let Some(left) = until
+            .checked_duration_since(Instant::now())
+            .filter(|l| !l.is_zero())
+        else {
+            return WaitEnd::TimedOut;
+        };
+        std::thread::park_timeout(left);
+    }
+}
 
 /// How long an ordinary read of a statement with no time limit may wait for
 /// the state it needs: long enough that only the state arriving or the
@@ -2307,9 +2369,8 @@ impl Database {
         let Some(bound) = causal.after_ts else {
             return Ok(None);
         };
-        // Waited in slices: a commit finishing wakes the wait, and between
-        // slices the budget says whether the statement's deadline passed or
-        // it was cancelled, which nothing else would wake. An ordinary read
+        // Woken by its events alone: a commit under the bound finishing, the
+        // statement's cancellation, or the end of the wait. An ordinary read
         // waits to the deadline; a probe to its allowance, cut at an earlier
         // deadline.
         let left = budget
@@ -2322,35 +2383,34 @@ impl Database {
             coordinode_core::txn::read_concern::Readiness::Probe(allowance) => (allowance, false),
         };
         let until = wait_end(wait, left)?;
-        loop {
-            let slice = until
-                .saturating_duration_since(Instant::now())
-                .min(BUDGET_CHECK_SLICE);
-            let Err(blocking) = self
-                .engine
-                .pending_commits()
-                .await_complete_at(bound, slice)
-            else {
-                break;
-            };
-            if let Some(budget) = budget {
-                budget.check()?;
-            }
-            if Instant::now() >= until {
-                // An ordinary read ends with its statement's lifetime, a
-                // probe as not ready.
+        match wait_on_events(self.causal_bound_met(bound), budget, until) {
+            WaitEnd::Ready => Ok(Some(bound)),
+            WaitEnd::Cancelled => Err(DatabaseError::Budget(
+                coordinode_core::budget::BudgetStop::Cancelled,
+            )),
+            WaitEnd::TimedOut => {
+                // The statement's deadline ends either kind of wait as its
+                // lifetime; otherwise an ordinary read ends with it too, and
+                // a probe as not ready.
+                if let Some(budget) = budget {
+                    budget.check()?;
+                }
                 if ordinary {
                     return Err(DatabaseError::Budget(
                         coordinode_core::budget::BudgetStop::Deadline,
                     ));
                 }
-                return Err(DatabaseError::ReadNotReady {
+                // A commit landing as the allowance ran out leaves the bound
+                // met after all.
+                let Some(blocking) = self.engine.pending_commits().in_flight_at(bound) else {
+                    return Ok(Some(bound));
+                };
+                Err(DatabaseError::ReadNotReady {
                     requested: bound,
                     ready_through: blocking.checked_sub(1),
-                });
+                })
             }
         }
-        Ok(Some(bound))
     }
 
     /// What a read bounded below by `after_ts` waits for on a standalone
@@ -2558,13 +2618,6 @@ impl Database {
     /// Default wait before the second run of a refused auto-commit statement.
     pub const DEFAULT_AUTOCOMMIT_BACKOFF: Duration = Duration::from_millis(2);
 }
-
-/// Longest a refused auto-commit statement waits for the commits in flight
-/// when it was refused before it runs again. A commit holds its keys until
-/// its writes are local state, normally milliseconds; a catalog change synced
-/// through a slow disk can take far longer than the doubling backoff adds up
-/// to.
-const AUTOCOMMIT_SETTLE_WAIT: Duration = Duration::from_secs(5);
 
 impl Database {
     /// Default admission window of a new incarnation: 65 536 operations above
@@ -3768,17 +3821,41 @@ impl Database {
                     tracing::debug!(attempt, %reason, "auto-commit statement refused at commit; running it again");
                     // The holder was admitted before this refusal, so its
                     // timestamp is at or below the clock now: run again once
-                    // it has landed, or the next run meets it too, however
-                    // long the backoff has grown. A holder still in flight
-                    // at the bound is left to the remaining attempts.
-                    if let Err(holder) = self
-                        .engine
-                        .pending_commits()
-                        .await_complete_at(self.oracle.current().as_raw(), AUTOCOMMIT_SETTLE_WAIT)
-                    {
-                        tracing::debug!(attempt, holder, "a commit in flight outlasted the wait");
+                    // it has landed, since a run while it is in flight only
+                    // meets it again. The wait is the statement's: its
+                    // cancellation or deadline ends it, and the statement
+                    // with it, while the holder is still held.
+                    let budget = session.budget.as_ref();
+                    let left = budget.time_left_nanos().map(Duration::from_nanos);
+                    let until = wait_end(left.unwrap_or(UNLIMITED_WAIT), left)?;
+                    let landed = self.causal_bound_met(self.oracle.current().as_raw());
+                    match wait_on_events(landed, Some(budget), until) {
+                        WaitEnd::Ready => {}
+                        WaitEnd::Cancelled => {
+                            return Err(DatabaseError::Budget(
+                                coordinode_core::budget::BudgetStop::Cancelled,
+                            ));
+                        }
+                        WaitEnd::TimedOut => {
+                            budget.check()?;
+                            return Err(DatabaseError::Budget(
+                                coordinode_core::budget::BudgetStop::Deadline,
+                            ));
+                        }
                     }
-                    std::thread::sleep(backoff);
+                    // The pause between runs spreads writers racing for one
+                    // key; the statement's cancellation and deadline end it
+                    // too.
+                    let paused = Instant::now()
+                        .checked_add(backoff)
+                        .map_or(until, |at| at.min(until));
+                    if wait_on_events(std::future::pending(), Some(budget), paused)
+                        == WaitEnd::Cancelled
+                    {
+                        return Err(DatabaseError::Budget(
+                            coordinode_core::budget::BudgetStop::Cancelled,
+                        ));
+                    }
                     #[cfg(feature = "stage-timing")]
                     coordinode_storage::stage_timing::record("embed.retry", retrying);
                     backoff *= 2;
