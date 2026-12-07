@@ -1541,6 +1541,21 @@ fn writes_resume_after_cascade_eviction_frees_hot_endpoint() {
             );
         }
     }
+    // A put returns once its row is in a memtable, and the flush monitor
+    // writes memtables out on its own time: on a slow host most of the rows
+    // can still be in memory here. Flushed, every row is in a table on Hot
+    // or on Cold, and Hot holds at most its limit.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while refused_for_room(&engine.persist()) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the last rows never reached a table (hot_used={}, cold_used={})",
+            engine.capacity().get("ep-hot").unwrap().used(),
+            engine.capacity().get("ep-cold").unwrap().used(),
+        );
+        engine.refresh_capacity();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
     assert!(allocated_under(hot.path()) <= ROOMY);
     assert!(
         allocated_under(cold.path()) > ROOMY,
