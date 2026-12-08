@@ -24,9 +24,9 @@ pub struct ClientConfig {
     /// How statements reach the server.
     pub(crate) transport: Transport,
 
-    /// A causal read's probe allowance on the serving member; `None` waits
-    /// for its bound for as long as the call may run.
-    pub(crate) readiness_probe: Option<std::time::Duration>,
+    /// Whether a causal read whose bound the serving member does not meet is
+    /// refused at once; otherwise it waits for as long as the call may run.
+    pub(crate) immediate_reads: bool,
 
     /// How long each statement may run on the server, in milliseconds from
     /// its receipt, 0 for no limit; `None` takes the server's.
@@ -104,7 +104,7 @@ pub struct CoordinodeClientBuilder {
     pub(crate) app_name: String,
     pub(crate) app_version: String,
     pub(crate) transport: Transport,
-    pub(crate) readiness_probe: Option<std::time::Duration>,
+    pub(crate) immediate_reads: bool,
     pub(crate) statement_timeout_ms: Option<u64>,
     pub(crate) namespace: Option<String>,
     pub(crate) endpoints: Vec<String>,
@@ -119,7 +119,7 @@ impl CoordinodeClientBuilder {
             app_name: String::new(),
             app_version: String::new(),
             transport: Transport::default(),
-            readiness_probe: None,
+            immediate_reads: false,
             statement_timeout_ms: None,
             namespace: None,
             endpoints: Vec::new(),
@@ -171,15 +171,14 @@ impl CoordinodeClientBuilder {
         self
     }
 
-    /// Make causal reads probes: a read whose bound the serving member does
-    /// not meet yet (a follower still applying the write the read depends
-    /// on) waits at most `allowance`, then is refused with `UNAVAILABLE`,
-    /// reason `READ_NOT_READY`, at once for zero, and the caller decides
-    /// whether to retry. Without it such a read waits for its bound for as
-    /// long as its call may run. Either way it is never answered from before
-    /// its bound.
-    pub fn readiness_probe(mut self, allowance: std::time::Duration) -> Self {
-        self.readiness_probe = Some(allowance);
+    /// Make causal reads refuse at once instead of waiting: a read whose
+    /// bound the serving member does not meet yet (a follower still applying
+    /// the write the read depends on) is refused with `UNAVAILABLE`, reason
+    /// `READ_NOT_READY`, and the caller decides whether to retry. Without it
+    /// such a read waits for its bound for as long as its call may run.
+    /// Either way it is never answered from before its bound.
+    pub fn immediate_reads(mut self) -> Self {
+        self.immediate_reads = true;
         self
     }
 
@@ -233,7 +232,7 @@ impl CoordinodeClientBuilder {
             app_name: self.app_name,
             app_version: self.app_version,
             transport: self.transport,
-            readiness_probe: self.readiness_probe,
+            immediate_reads: self.immediate_reads,
             statement_timeout_ms: self.statement_timeout_ms,
             namespace,
             endpoints: self.endpoints,

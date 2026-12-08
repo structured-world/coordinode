@@ -90,23 +90,24 @@ fn a_position_without_a_whole_history_is_refused() {
     assert_eq!(err.code(), tonic::Code::InvalidArgument);
 }
 
-/// An absent wait names no readiness of its own (the session's or the
-/// ordinary wait applies); zero is a probe refusing at once, not an absent
-/// one; a positive value a probe with that allowance. An ordinary wait
-/// travels back as absent.
+/// An unspecified readiness names none of its own (the session's or the
+/// ordinary wait applies); AWAIT and IMMEDIATE name themselves and travel
+/// back as themselves; a value this server does not know is refused, not
+/// read as either.
 #[test]
-fn a_wait_names_a_probe_and_its_absence_none() {
+fn a_readiness_names_itself_and_unspecified_none() {
     use coordinode_core::txn::read_concern::Readiness;
-    assert_eq!(readiness_from_proto(None), None);
-    assert_eq!(readiness_from_proto(Some(0)), Some(Readiness::IMMEDIATE));
+    let wire = |r: replication::Readiness| r as i32;
     assert_eq!(
-        readiness_from_proto(Some(250)),
-        Some(Readiness::Probe(Duration::from_millis(250)))
+        readiness_from_proto(wire(replication::Readiness::Unspecified)).expect("known"),
+        None
     );
-    assert_eq!(readiness_to_proto(Readiness::Await), None);
-    assert_eq!(readiness_to_proto(Readiness::IMMEDIATE), Some(0));
-    assert_eq!(
-        readiness_to_proto(Readiness::Probe(Duration::from_millis(250))),
-        Some(250)
-    );
+    for readiness in [Readiness::Await, Readiness::Immediate] {
+        assert_eq!(
+            readiness_from_proto(wire(readiness_to_proto(readiness))).expect("known"),
+            Some(readiness)
+        );
+    }
+    let err = readiness_from_proto(99).expect_err("unknown");
+    assert_eq!(err.code(), tonic::Code::InvalidArgument);
 }

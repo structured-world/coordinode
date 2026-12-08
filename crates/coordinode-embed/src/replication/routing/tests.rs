@@ -160,7 +160,7 @@ impl CommandExecutor for Scripted {
         // The causal bound and its wait cross as well: the leader pins the
         // transaction's snapshot no earlier than the bound.
         assert_eq!(begin.after_ts, Some(77));
-        assert_eq!(begin.readiness, Readiness::Probe(Duration::from_millis(5)));
+        assert_eq!(begin.readiness, Readiness::Immediate);
         Ok(())
     }
 
@@ -556,7 +556,7 @@ fn statement(transaction: Option<TransactionId>) -> RoutedStatement {
                 },
                 index: 9,
             }),
-            readiness: Readiness::Probe(Duration::from_millis(75)),
+            readiness: Readiness::Immediate,
             at_timestamp: None,
             write_concern: Some(WriteConcern {
                 w: WriteAck::Acks(2),
@@ -598,7 +598,7 @@ fn a_start_crosses_unchanged() {
             timeout_outcome: Some(TimeoutOutcome::Commit),
             operation: Some(operation(7)),
             after_ts: Some(4_242),
-            readiness: Readiness::Probe(Duration::from_millis(30)),
+            readiness: Readiness::Immediate,
         },
     ] {
         let sent = RoutedStatement {
@@ -621,25 +621,17 @@ fn a_start_crosses_unchanged() {
 }
 
 /// A read's readiness crosses the wire as the ingress set it: an ordinary
-/// wait as itself, a probe with its allowance, zero included. A probe never
-/// arrives as an ordinary wait however long its allowance, and an ordinary
-/// wait never as a probe refusing at once.
+/// wait never arrives as an immediate refusal, nor the reverse.
 #[test]
 fn a_reads_readiness_crosses_the_wire_unchanged() {
-    for readiness in [
-        Readiness::Await,
-        Readiness::IMMEDIATE,
-        Readiness::Probe(Duration::from_millis(75)),
-    ] {
-        assert_eq!(readiness_from_wire(readiness_to_wire(readiness)), readiness);
+    for readiness in [Readiness::Await, Readiness::Immediate] {
+        let settings = RoutedSettings {
+            readiness,
+            ..RoutedSettings::default()
+        };
+        let arrived = settings_from_wire(Some(settings_to_wire(settings))).expect("decoded");
+        assert_eq!(arrived.readiness, readiness);
     }
-    let longest = readiness_from_wire(readiness_to_wire(Readiness::Probe(Duration::MAX)));
-    assert!(
-        matches!(longest, Readiness::Probe(_)),
-        "a probe stays a probe: {longest:?}"
-    );
-    assert_eq!(readiness_to_wire(Readiness::Await), None);
-    assert_eq!(readiness_to_wire(Readiness::IMMEDIATE), Some(0));
 }
 
 /// A routed data command names the namespace its session is bound to, which
@@ -1276,7 +1268,8 @@ async fn transaction_commands_cross_both_ways() {
             timeout_outcome: Some(TimeoutOutcome::Commit),
             operation: Some(operation(1)),
             after_ts: Some(77),
-            readiness: Readiness::Probe(Duration::from_millis(5)),
+            readiness: Readiness::Immediate,
+            deadline: None,
         })
         .await
         .expect("begun");
@@ -2272,7 +2265,8 @@ fn a_routed_command_waiting_to_run_holds_no_thread() {
                         timeout_outcome: None,
                         operation: None,
                         after_ts: Some(77),
-                        readiness: Readiness::Probe(Duration::from_secs(60)),
+                        readiness: Readiness::Await,
+                        deadline: None,
                     },
                 ))),
             })

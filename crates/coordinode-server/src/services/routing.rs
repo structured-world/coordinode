@@ -48,6 +48,7 @@ impl ServerCommandExecutor {
     fn await_start_bound(
         &self,
         after_ts: Option<u64>,
+        level: Option<coordinode_core::txn::read_concern::ReadConcernLevel>,
         readiness: Readiness,
         deadline: Option<Instant>,
         cancel: Option<&CancelFlag>,
@@ -59,7 +60,7 @@ impl ServerCommandExecutor {
             .map_err(|e| DatabaseError::Other(format!("no runtime to fence the start on: {e}")))?;
         runtime.block_on(
             self.executor
-                .await_start_bound(after_ts, readiness, deadline, cancel),
+                .await_start_bound(after_ts, level, readiness, deadline, cancel),
         )
     }
 }
@@ -76,7 +77,13 @@ impl CommandExecutor for ServerCommandExecutor {
         let bound = self.bound(&statement.namespace)?;
         if statement.transaction.is_some() {
             if let Some(start) = &statement.start {
-                self.await_start_bound(start.after_ts, start.readiness, deadline, Some(cancel))?;
+                self.await_start_bound(
+                    start.after_ts,
+                    start.read_concern,
+                    start.readiness,
+                    deadline,
+                    Some(cancel),
+                )?;
             }
             return executor::write_in_transaction(
                 bound.database(),
@@ -99,8 +106,16 @@ impl CommandExecutor for ServerCommandExecutor {
 
     fn begin(&self, begin: RoutedBegin) -> Result<(), DatabaseError> {
         let bound = self.bound(&begin.namespace)?;
-        self.await_start_bound(begin.after_ts, begin.readiness, None, None)?;
-        executor::begin(&bound.database().read(), begin, None)
+        // The caller's deadline ends the start's wait and the start itself.
+        let deadline = begin.deadline;
+        self.await_start_bound(
+            begin.after_ts,
+            begin.read_concern,
+            begin.readiness,
+            deadline,
+            None,
+        )?;
+        executor::begin(&bound.database().read(), begin, deadline)
     }
 
     fn commit(
@@ -162,7 +177,13 @@ impl CommandExecutor for ServerCommandExecutor {
             return Some(Box::pin(async move {
                 if let Some(start) = &statement.start {
                     executor
-                        .await_start_bound(start.after_ts, start.readiness, deadline, Some(&cancel))
+                        .await_start_bound(
+                            start.after_ts,
+                            start.read_concern,
+                            start.readiness,
+                            deadline,
+                            Some(&cancel),
+                        )
                         .await?;
                 }
                 Ok(Box::new(Started {
@@ -190,10 +211,11 @@ impl CommandExecutor for ServerCommandExecutor {
             return None;
         }
         let (executor, cancel) = (self.executor.clone(), cancel.clone());
-        let (after_ts, readiness) = (begin.after_ts, begin.readiness);
+        let (after_ts, level, readiness) = (begin.after_ts, begin.read_concern, begin.readiness);
+        let deadline = begin.deadline;
         Some(Box::pin(async move {
             executor
-                .await_start_bound(after_ts, readiness, None, Some(&cancel))
+                .await_start_bound(after_ts, level, readiness, deadline, Some(&cancel))
                 .await
         }))
     }

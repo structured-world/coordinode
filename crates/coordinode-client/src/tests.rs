@@ -11,14 +11,14 @@ fn builder_defaults() {
         app_name: builder.app_name.clone(),
         app_version: builder.app_version.clone(),
         transport: builder.transport,
-        readiness_probe: builder.readiness_probe,
+        immediate_reads: builder.immediate_reads,
         statement_timeout_ms: builder.statement_timeout_ms,
         namespace: None,
         endpoints: builder.endpoints.clone(),
     };
-    assert_eq!(
-        config.readiness_probe, None,
-        "a causal read waits for its bound unless the client asks for a probe"
+    assert!(
+        !config.immediate_reads,
+        "a causal read waits for its bound unless the client asks to refuse at once"
     );
     assert_eq!(builder.namespace, None, "no namespace unless named");
     assert!(
@@ -42,13 +42,10 @@ fn builder_custom() {
         .debug_source_tracking(true)
         .app_name("my-svc")
         .app_version("v2.0")
-        .readiness_probe(std::time::Duration::from_millis(300));
+        .immediate_reads();
 
     assert_eq!(builder.namespace.as_deref(), Some("tenant"));
-    assert_eq!(
-        builder.readiness_probe,
-        Some(std::time::Duration::from_millis(300))
-    );
+    assert!(builder.immediate_reads);
     assert!(builder.debug_source_tracking);
     assert_eq!(builder.app_name, "my-svc");
     assert_eq!(builder.app_version, "v2.0");
@@ -66,7 +63,7 @@ fn source_tracking_flag_reflects_config() {
         app_name: String::new(),
         app_version: String::new(),
         transport: Transport::default(),
-        readiness_probe: None,
+        immediate_reads: false,
         statement_timeout_ms: None,
         namespace: None,
         endpoints: Vec::new(),

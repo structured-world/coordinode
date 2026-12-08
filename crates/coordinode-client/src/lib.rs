@@ -148,12 +148,12 @@ pub use value::Value;
 /// `a.max(b)` combines two.
 ///
 /// A member that does not meet the bound yet waits for it within the call,
-/// or, for a client that probes ([`CoordinodeClientBuilder::readiness_probe`]),
-/// refuses the read with `UNAVAILABLE`, reason `READ_NOT_READY`, once the
-/// probe's allowance runs out. The same holds standalone, where the token is
-/// the write's commit timestamp, never zero.
+/// or, for a client built with
+/// [`CoordinodeClientBuilder::immediate_reads`], refuses the read at once
+/// with `UNAVAILABLE`, reason `READ_NOT_READY`. The same holds standalone,
+/// where the token is the write's commit timestamp, never zero.
 ///
-/// [`CoordinodeClientBuilder::readiness_probe`]: config::CoordinodeClientBuilder::readiness_probe
+/// [`CoordinodeClientBuilder::immediate_reads`]: config::CoordinodeClientBuilder::immediate_reads
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct CausalToken(u64);
 
@@ -220,7 +220,9 @@ use proto::{
         operation_service_client::OperationServiceClient,
     },
     query::{ExecuteCypherRequest, cypher_service_client::CypherServiceClient},
-    replication::{Journal, ReadConcern, ReadConcernLevel, WriteConcern, WriteConcernMode},
+    replication::{
+        Journal, ReadConcern, ReadConcernLevel, Readiness, WriteConcern, WriteConcernMode,
+    },
     session::{Execute, client_frame, server_frame},
 };
 
@@ -354,18 +356,20 @@ impl CoordinodeClient {
             level: ReadConcernLevel::Majority as i32,
             after_ts: after,
             after_position: None,
-            wait_ms: self.readiness_wait_ms(),
+            readiness: self.readiness() as i32,
             at_timestamp: 0,
         })
     }
 
-    /// A causal read's probe allowance in milliseconds, `None` for the
-    /// ordinary wait.
-    fn readiness_wait_ms(&self) -> Option<u32> {
-        // A probe longer than the wire names is the longest it names.
-        self.config
-            .readiness_probe
-            .map(|w| u32::try_from(w.as_millis()).unwrap_or(u32::MAX))
+    /// What a causal read does while its bound is not met where it is
+    /// served: refuse at once for a client that asked to, else the
+    /// session's setting, which waits.
+    fn readiness(&self) -> Readiness {
+        if self.config.immediate_reads {
+            Readiness::Immediate
+        } else {
+            Readiness::Unspecified
+        }
     }
 
     /// The endpoints this client reaches, fastest first, as it measured them
@@ -486,7 +490,7 @@ impl CoordinodeClient {
             options,
             transaction::Settings {
                 statement_timeout_ms: self.config.statement_timeout_ms(),
-                readiness_wait_ms: self.readiness_wait_ms(),
+                readiness: self.readiness(),
             },
             self.config.debug_source_tracking,
             Arc::clone(&self.causal),
@@ -922,13 +926,13 @@ impl CoordinodeClient {
     /// # Errors
     ///
     /// [`ClientError::Server`] with `UNAVAILABLE`, reason [`Reason::ReadNotReady`], when
-    /// a probing client's allowance runs out before the serving member meets
-    /// `after` (see [`CoordinodeClientBuilder::readiness_probe`]); with
-    /// `DEADLINE_EXCEEDED` when the call's deadline does; any other refusal
-    /// of the server.
+    /// the serving member does not meet `after` yet and the client refuses
+    /// at once (see [`CoordinodeClientBuilder::immediate_reads`]); with
+    /// `DEADLINE_EXCEEDED` when the call's deadline ends the wait; any other
+    /// refusal of the server.
     ///
     /// [`execute_causal_write`]: CoordinodeClient::execute_causal_write
-    /// [`CoordinodeClientBuilder::readiness_probe`]: config::CoordinodeClientBuilder::readiness_probe
+    /// [`CoordinodeClientBuilder::immediate_reads`]: config::CoordinodeClientBuilder::immediate_reads
     #[track_caller]
     pub fn execute_causal_read(
         &mut self,
@@ -1048,10 +1052,7 @@ impl CoordinodeClient {
             level: ReadConcernLevel::Majority as i32,
             after_ts: after.as_u64(),
             after_position: None,
-            wait_ms: self
-                .config
-                .readiness_probe
-                .map(|w| u32::try_from(w.as_millis()).unwrap_or(u32::MAX)),
+            readiness: self.readiness() as i32,
             at_timestamp: 0,
         });
         let (rows, operation_time) = self

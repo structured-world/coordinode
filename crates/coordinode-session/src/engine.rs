@@ -195,16 +195,19 @@ pub trait CursorEngine: Send + Sync {
     }
 
     /// Take the start of `transaction` with `settings` and `operation` on the
-    /// runtime, holding no thread, until `cancel` is thrown: whatever of it
-    /// only waits for others (its causal bound, or the whole start where
-    /// another member opens it) waits here. `None` when nothing of it does;
-    /// the session then opens it through [`Self::begin_transaction`], as it
-    /// does after [`BeginStep::Ready`].
+    /// runtime, holding no thread, until `until` (its command's deadline)
+    /// passes or `cancel` is thrown: whatever of it only waits for others
+    /// (its causal bound, or the whole start where another member opens it)
+    /// waits here, and a start that does not finish by then opens nothing,
+    /// on the member that holds it too. `None` when nothing of it does; the
+    /// session then opens it through [`Self::begin_transaction`], as it does
+    /// after [`BeginStep::Ready`].
     fn prepare_begin(
         &self,
         _transaction: TransactionId,
         _settings: &ConnectionSettings,
         _operation: Option<&OperationDescriptor>,
+        _until: Option<std::time::Instant>,
         _cancel: &coordinode_core::budget::CancelFlag,
     ) -> Option<BeginReady> {
         None
@@ -228,13 +231,15 @@ pub trait CursorEngine: Send + Sync {
     /// calls carrying this ID run inside it, reading its pinned snapshot and
     /// buffering writes until `commit_transaction`. A transaction normally
     /// opens with its first statement ([`InTransaction::start`]); this is
-    /// for one whose first command is not a statement. `cancel` is the
-    /// start's: thrown, the start stops at its next check.
+    /// for one whose first command is not a statement. `until` is its
+    /// command's deadline and `cancel` the start's: either ends the start at
+    /// its next check, and it then opens nothing.
     fn begin_transaction(
         &self,
         transaction: TransactionId,
         settings: &ConnectionSettings,
         operation: Option<&OperationDescriptor>,
+        until: Option<std::time::Instant>,
         cancel: &coordinode_core::budget::CancelFlag,
     ) -> Result<(), EngineError>;
 

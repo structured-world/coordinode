@@ -2352,7 +2352,8 @@ impl Database {
     ///
     /// [`DatabaseError::SettingsRefused`] for a position on a standalone store,
     /// or a wait whose end the clock cannot represent;
-    /// [`DatabaseError::ReadNotReady`] after the wait;
+    /// [`DatabaseError::ReadNotReady`] at once for an immediate read whose
+    /// bound is not met;
     /// [`DatabaseError::Budget`] when the budget ends the wait.
     ///
     /// A caller on an async runtime waits first through
@@ -2375,53 +2376,35 @@ impl Database {
         let Some(bound) = causal.after_ts else {
             return Ok(None);
         };
-        // Woken by its events alone: a commit under the bound finishing, the
-        // statement's cancellation, or the end of the wait. An ordinary read
-        // waits to the deadline; a probe to its allowance, cut at an earlier
-        // deadline.
-        let left = budget
-            .and_then(coordinode_core::budget::QueryBudget::time_left_nanos)
-            .map(Duration::from_nanos);
-        let (wait, ordinary) = match causal.readiness {
-            coordinode_core::txn::read_concern::Readiness::Await => {
-                (left.unwrap_or(UNLIMITED_WAIT), true)
-            }
-            coordinode_core::txn::read_concern::Readiness::Probe(allowance) => (allowance, false),
-        };
-        // An allowance the clock cannot end is refused as a setting, met or
-        // not.
-        let until = wait_end(wait, left)?;
         // A bound already met, the usual case, is answered by one look at the
         // commits in flight; the wait is set up only for a real delay.
         if !self.causal_blocked(bound, durable) {
             return Ok(Some(bound));
         }
+        if causal.readiness == coordinode_core::txn::read_concern::Readiness::Immediate {
+            return Err(DatabaseError::ReadNotReady {
+                requested: bound,
+                ready_through: self.causal_ready_through(bound, durable),
+            });
+        }
+        // Woken by its events alone: a commit under the bound finishing, the
+        // statement's cancellation, or its deadline.
+        let left = budget
+            .and_then(coordinode_core::budget::QueryBudget::time_left_nanos)
+            .map(Duration::from_nanos);
+        let until = wait_end(left.unwrap_or(UNLIMITED_WAIT), left)?;
         match wait_on_events(self.causal_bound_met(bound, durable), budget, until) {
             WaitEnd::Ready => Ok(Some(bound)),
             WaitEnd::Cancelled => Err(DatabaseError::Budget(
                 coordinode_core::budget::BudgetStop::Cancelled,
             )),
             WaitEnd::TimedOut => {
-                // The statement's deadline ends either kind of wait as its
-                // lifetime; otherwise an ordinary read ends with it too, and
-                // a probe as not ready.
                 if let Some(budget) = budget {
                     budget.check()?;
                 }
-                if ordinary {
-                    return Err(DatabaseError::Budget(
-                        coordinode_core::budget::BudgetStop::Deadline,
-                    ));
-                }
-                // A commit landing or a sync completing as the allowance ran
-                // out leaves the bound met after all.
-                if !self.causal_blocked(bound, durable) {
-                    return Ok(Some(bound));
-                }
-                Err(DatabaseError::ReadNotReady {
-                    requested: bound,
-                    ready_through: self.causal_ready_through(bound, durable),
-                })
+                Err(DatabaseError::Budget(
+                    coordinode_core::budget::BudgetStop::Deadline,
+                ))
             }
         }
     }

@@ -551,10 +551,11 @@ fn settings_from_proto(c: &Configure) -> Result<ConnectionSettings, Status> {
                 .as_ref()
                 .and_then(|rc| rc.after_position.as_ref()),
         )?,
-        // An absent wait leaves the session's as it is.
+        // An unspecified readiness leaves the session's as it is; AWAIT sets
+        // it back to waiting.
         readiness: super::causal::readiness_from_proto(
-            c.read_concern.as_ref().and_then(|rc| rc.wait_ms),
-        ),
+            c.read_concern.as_ref().map_or(0, |rc| rc.readiness),
+        )?,
         at_timestamp: c
             .read_concern
             .as_ref()
@@ -599,8 +600,8 @@ fn statement_settings(e: &Execute) -> Result<ConnectionSettings, Status> {
             "read_concern.after_position",
             rc.and_then(|rc| rc.after_position.as_ref()),
         )?,
-        // An absent wait inherits the session's.
-        readiness: super::causal::readiness_from_proto(rc.and_then(|rc| rc.wait_ms)),
+        // An unspecified readiness inherits the session's.
+        readiness: super::causal::readiness_from_proto(rc.map_or(0, |rc| rc.readiness))?,
         at_timestamp: rc.and_then(|rc| (rc.at_timestamp != 0).then_some(rc.at_timestamp)),
         write_concern: e
             .write_concern
@@ -690,7 +691,10 @@ fn settings_to_proto(s: &ConnectionSettings) -> Configure {
             level: s.read_concern.map_or(0, i32::from),
             after_ts: s.after_ts.unwrap_or(0),
             after_position: s.after_position.map(super::causal::position_to_proto),
-            wait_ms: s.readiness.and_then(super::causal::readiness_to_proto),
+            readiness: s.readiness.map_or(
+                replication::Readiness::Unspecified,
+                super::causal::readiness_to_proto,
+            ) as i32,
             at_timestamp: s.at_timestamp.unwrap_or(0),
         }),
         write_concern: s.write_concern.as_ref().map(write_concern_to_proto),

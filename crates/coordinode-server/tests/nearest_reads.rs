@@ -29,19 +29,28 @@ async fn client(
         .unwrap()
 }
 
+/// [`fresh_read`]: refuse at once a read whose bound is not met.
+const IMMEDIATE: bool = true;
+/// [`fresh_read`]: wait for the bound within the statement's time.
+const WAITS: bool = false;
+
 fn fresh_read(
     after_ts: u64,
     preference: replication::ReadPreference,
-    wait_ms: u32,
+    immediate: bool,
 ) -> query::ExecuteCypherRequest {
+    let readiness = if immediate {
+        replication::Readiness::Immediate
+    } else {
+        replication::Readiness::Unspecified
+    };
     query::ExecuteCypherRequest {
         query: "MATCH (n:Refreshed) RETURN n.k AS k".to_string(),
         read_preference: preference as i32,
         read_concern: Some(replication::ReadConcern {
             level: replication::ReadConcernLevel::Majority as i32,
             after_ts,
-            // A probe with this allowance, zero refusing at once.
-            wait_ms: Some(wait_ms),
+            readiness: readiness as i32,
             ..Default::default()
         }),
         ..Default::default()
@@ -49,9 +58,9 @@ fn fresh_read(
 }
 
 /// A target with no room for the read did not run it, as one the member could
-/// not reach did not: the member it arrived at waits for it there with what
-/// is left of its wait, and answers as that wait ends, not with the target's
-/// busy refusal.
+/// not reach did not: the member it arrived at waits for it there for what is
+/// left of its statement time, and answers as that time ends, not with the
+/// target's busy refusal.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_read_its_target_has_no_room_for_waits_where_it_arrived() {
     use coordinode_embed::replication::routing::{CommandSlots, SlotCount};
@@ -65,14 +74,15 @@ async fn a_read_its_target_has_no_room_for_waits_where_it_arrived() {
     let mut near = client(members[2].1).await;
     let started = Instant::now();
     let refused = near
-        .execute_cypher(coordinode_test_fixtures::client::named(fresh_read(
-            u64::MAX / 2,
-            replication::ReadPreference::Nearest,
-            700,
-        )))
+        .execute_cypher(coordinode_test_fixtures::client::named(
+            query::ExecuteCypherRequest {
+                statement_timeout_ms: Some(700),
+                ..fresh_read(u64::MAX / 2, replication::ReadPreference::Nearest, WAITS)
+            },
+        ))
         .await
         .expect_err("no member meets the bound");
-    assert_eq!(refused.code(), tonic::Code::Unavailable, "{refused:?}");
+    assert_eq!(refused.code(), tonic::Code::DeadlineExceeded, "{refused:?}");
     assert!(
         started.elapsed() >= Duration::from_millis(600),
         "waited out here: {:?}",
@@ -135,7 +145,6 @@ async fn each_client_refreshes_through_its_own_nearest_member() {
     let mut near_three = CoordinodeClient::builder(url(far_leader))
         .namespace("default")
         .endpoints([url(near_port)])
-        .readiness_probe(Duration::from_secs(5))
         .build()
         .await
         .unwrap();
@@ -238,7 +247,6 @@ async fn a_refresh_then_acknowledge_consumer_publishes_before_it_acknowledges() 
     let mut refresher = CoordinodeClient::builder(url(near_port))
         .namespace("default")
         .endpoints([url(leader_port)])
-        .readiness_probe(Duration::from_secs(10))
         .transport(coordinode_client::Transport::Unary)
         .build()
         .await
@@ -430,7 +438,7 @@ async fn a_refresh_reaching_a_member_behind_it_is_served_in_one_call() {
         .execute_cypher(coordinode_test_fixtures::client::named(fresh_read(
             c,
             replication::ReadPreference::Primary,
-            0,
+            IMMEDIATE,
         )))
         .await
         .is_err()
@@ -444,7 +452,7 @@ async fn a_refresh_reaching_a_member_behind_it_is_served_in_one_call() {
         .execute_cypher(coordinode_test_fixtures::client::named(fresh_read(
             c,
             replication::ReadPreference::Nearest,
-            0,
+            IMMEDIATE,
         )))
         .await
         .expect("served after one hop");
@@ -455,7 +463,7 @@ async fn a_refresh_reaching_a_member_behind_it_is_served_in_one_call() {
         .execute_cypher(coordinode_test_fixtures::client::named(fresh_read(
             c,
             replication::ReadPreference::Secondary,
-            10_000,
+            WAITS,
         )))
         .await
         .expect("served by the other follower");
@@ -476,7 +484,7 @@ async fn a_refresh_reaching_a_member_behind_it_is_served_in_one_call() {
         .execute_cypher(coordinode_test_fixtures::client::named(fresh_read(
             u64::MAX,
             replication::ReadPreference::Secondary,
-            0,
+            IMMEDIATE,
         )))
         .await
         .expect_err("no member meets the bound");
@@ -488,12 +496,12 @@ async fn a_refresh_reaching_a_member_behind_it_is_served_in_one_call() {
     );
     assert_eq!(hops(refused.metadata()).as_deref(), Some("1"));
 
-    // The call's deadline goes with the read: earlier than its wait, it ends
-    // the forwarded read as a deadline, not after the whole wait.
+    // The call's deadline goes with the read: it ends the forwarded read as
+    // a deadline.
     let mut timed = coordinode_test_fixtures::client::named(fresh_read(
         u64::MAX,
         replication::ReadPreference::Secondary,
-        30_000,
+        WAITS,
     ));
     timed.set_timeout(Duration::from_millis(500));
     let started = Instant::now();
@@ -520,7 +528,7 @@ async fn a_refresh_reaching_a_member_behind_it_is_served_in_one_call() {
         .execute_cypher(coordinode_test_fixtures::client::named(fresh_read(
             c,
             replication::ReadPreference::Nearest,
-            0,
+            IMMEDIATE,
         )))
         .await
         .expect("served locally");

@@ -54,10 +54,10 @@ pub(crate) async fn raft() -> (StatementExecutor, Arc<RaftNode>, tempfile::TempD
 
 /// A committed entry held before apply must not turn LOCAL routing (or its
 /// response metadata) into a linearizable wait. A LINEARIZABLE read with its
-/// authority proven waits for that entry as it asks: a probe refusing at
-/// once is refused as not ready, a short probe after its allowance, and a
-/// long probe or an ordinary command stays pending until the entry applies
-/// and then holds it.
+/// authority proven waits for that entry as it asks: an immediate read is
+/// refused as not ready, a fence wait cut short ends as not ready, and a long
+/// wait or an ordinary command stays pending until the entry applies and then
+/// holds it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_linearizable_read_waits_for_apply_only_as_it_asks() {
     let (executor, node, _dir) = raft().await;
@@ -132,7 +132,7 @@ async fn a_linearizable_read_waits_for_apply_only_as_it_asks() {
             &Requested {
                 read_preference: Some(ReadPreference::Nearest),
                 read_concern: Some(ExecutorReadConcernLevel::Linearizable),
-                readiness: coordinode_core::txn::read_concern::Readiness::IMMEDIATE,
+                readiness: coordinode_core::txn::read_concern::Readiness::Immediate,
                 ..Default::default()
             },
             false,
@@ -223,7 +223,7 @@ async fn a_linearizable_read_waits_for_apply_only_as_it_asks() {
                 ..
             }))
         ),
-        "a probe refusing at once refuses as not ready: {admitted_unwaited:?}"
+        "an immediate read refuses as not ready: {admitted_unwaited:?}"
     );
     assert!(pending, "a read asking to wait answered before the apply");
     assert!(

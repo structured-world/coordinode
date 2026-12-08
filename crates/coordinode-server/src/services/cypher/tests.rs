@@ -172,6 +172,7 @@ fn begin_as(svc: &CypherServiceImpl, tx: coordinode_embed::TransactionId) -> Res
             tx,
             &coordinode_session::ConnectionSettings::default(),
             None,
+            None,
             &coordinode_core::budget::CancelFlag::new(),
         )
         .map_err(|e| crate::services::session::status(e.0))
@@ -1684,22 +1685,32 @@ fn timestamp_roundtrip_keeps_type_and_sign() {
 
 // --- Causal consistency tests ---
 
-/// A probe bounded below by `after_ts` / `after_position` at `level`, with
-/// an allowance of `wait_ms` (zero refuses at once).
+/// [`causal_request`]: refuse at once a read whose bound is not met.
+const IMMEDIATE: bool = true;
+/// [`causal_request`]: wait for the bound within the statement's time.
+const WAITS: bool = false;
+
+/// A read bounded below by `after_ts` / `after_position` at `level`, refusing
+/// at once when `immediate`, otherwise waiting for its bound.
 fn causal_request(
     query: &str,
     level: i32,
     after_ts: u64,
     after_position: Option<crate::proto::replication::HistoryPosition>,
-    wait_ms: u32,
+    immediate: bool,
 ) -> Request<query::ExecuteCypherRequest> {
+    let readiness = if immediate {
+        crate::proto::replication::Readiness::Immediate
+    } else {
+        crate::proto::replication::Readiness::Unspecified
+    };
     named(query::ExecuteCypherRequest {
         query: query.to_string(),
         read_concern: Some(crate::proto::replication::ReadConcern {
             level,
             after_ts,
             after_position,
-            wait_ms: Some(wait_ms),
+            readiness: readiness as i32,
             ..Default::default()
         }),
         ..Default::default()
@@ -1714,7 +1725,13 @@ async fn a_causal_bound_with_local_or_linearizable_is_rejected() {
     let (svc, _dir) = test_service();
     for level in [1, 3] {
         let status = svc
-            .execute_cypher(causal_request("MATCH (n) RETURN n", level, 42, None, 0))
+            .execute_cypher(causal_request(
+                "MATCH (n) RETURN n",
+                level,
+                42,
+                None,
+                IMMEDIATE,
+            ))
             .await
             .expect_err("a causal bound needs MAJORITY or SNAPSHOT");
         assert_eq!(status.code(), tonic::Code::FailedPrecondition, "{status:?}");
@@ -1743,7 +1760,7 @@ async fn a_standalone_causal_bound_is_met_refused_or_rejected() {
         2,
         written,
         None,
-        0,
+        IMMEDIATE,
     ))
     .await
     .expect("a bound the store's commits cover is met without waiting");
@@ -1754,7 +1771,7 @@ async fn a_standalone_causal_bound_is_met_refused_or_rejected() {
             2,
             u64::MAX - 1,
             None,
-            50,
+            IMMEDIATE,
         ))
         .await
         .expect_err("a bound past the store's clock");
@@ -1774,7 +1791,7 @@ async fn a_standalone_causal_bound_is_met_refused_or_rejected() {
             2,
             0,
             Some(position),
-            0,
+            IMMEDIATE,
         ))
         .await
         .expect_err("a standalone store has no log");
@@ -1805,7 +1822,7 @@ async fn causal_write_read_roundtrip_standalone() {
             2,
             receipt.operation_time,
             None,
-            0,
+            IMMEDIATE,
         ))
         .await
         .expect("causal read after write")
@@ -1917,7 +1934,7 @@ async fn raft_write_returns_own_receipt() {
                 2,
                 after_ts,
                 after_position,
-                10_000,
+                WAITS,
             ))
             .await
             .expect("causal read after write")
@@ -1939,31 +1956,25 @@ async fn raft_write_returns_own_receipt() {
             2,
             0,
             Some(foreign),
-            0,
+            IMMEDIATE,
         ))
         .await
         .expect_err("another history");
     assert_eq!(status.code(), tonic::Code::FailedPrecondition, "{status:?}");
 
-    // A bound past every closed commit is refused as not ready, at once
-    // without a wait: the ordinary path never waits implicitly.
-    let started = std::time::Instant::now();
+    // A bound past every closed commit is refused as not ready by an
+    // immediate read.
     let status = svc
         .execute_cypher(causal_request(
             "MATCH (n:RaftCausal) RETURN n.v",
             2,
             u64::MAX - 1,
             None,
-            0,
+            IMMEDIATE,
         ))
         .await
         .expect_err("a bound never met");
     assert_eq!(status.code(), tonic::Code::Unavailable, "{status:?}");
-    assert!(
-        started.elapsed() < std::time::Duration::from_secs(2),
-        "refused without waiting, took {:?}",
-        started.elapsed()
-    );
 
     node.shutdown().await.expect("shutdown");
 }
@@ -2005,7 +2016,7 @@ async fn an_aligned_read_is_taken_at_the_closed_bound() {
     );
 
     let seen = svc
-        .execute_cypher(causal_request(aligned, 2, written, None, 10_000))
+        .execute_cypher(causal_request(aligned, 2, written, None, WAITS))
         .await
         .expect("bounded by the write, after the wait")
         .into_inner();
@@ -2108,7 +2119,13 @@ async fn no_read_is_answered_from_a_hole_below_an_applied_commit() {
     // Bounded by H's position only, or linearizable: H must be in the view,
     // so the read is refused rather than answered from below L.
     let by_position = svc
-        .execute_cypher(causal_request(aligned, 2, 0, Some(position.clone()), 0))
+        .execute_cypher(causal_request(
+            aligned,
+            2,
+            0,
+            Some(position.clone()),
+            IMMEDIATE,
+        ))
         .await
         .expect_err("H's position is applied, its commit is not closed");
     assert_eq!(
@@ -2116,20 +2133,24 @@ async fn no_read_is_answered_from_a_hole_below_an_applied_commit() {
         tonic::Code::Unavailable,
         "{by_position:?}"
     );
-    // A linearizable probe: a read whose read point the log has not applied
-    // yet is refused as not ready once its allowance passes, at once for
-    // zero.
-    let linearizable = |wait_ms: u32| {
+    // An immediate linearizable read: a read whose read point the log has
+    // not applied yet is refused as not ready at once.
+    let linearizable = |immediate: bool| {
+        let readiness = if immediate {
+            crate::proto::replication::Readiness::Immediate
+        } else {
+            crate::proto::replication::Readiness::Unspecified
+        };
         let mut request = cypher_request(aligned);
         request.get_mut().read_concern = Some(crate::proto::replication::ReadConcern {
             level: 3, // LINEARIZABLE
-            wait_ms: Some(wait_ms),
+            readiness: readiness as i32,
             ..Default::default()
         });
         request
     };
     let refused = svc
-        .execute_cypher(linearizable(0))
+        .execute_cypher(linearizable(IMMEDIATE))
         .await
         .expect_err("a linearizable read holds the acknowledged H, so not below L");
     assert_eq!(refused.code(), tonic::Code::Unavailable, "{refused:?}");
@@ -2137,7 +2158,7 @@ async fn no_read_is_answered_from_a_hole_below_an_applied_commit() {
     // L released: the closed bound passes H, and the bounds are met.
     drop(held);
     let seen = svc
-        .execute_cypher(causal_request(aligned, 2, 0, Some(position), 10_000))
+        .execute_cypher(causal_request(aligned, 2, 0, Some(position), WAITS))
         .await
         .expect("H's position is met once L is released")
         .into_inner();
@@ -2164,7 +2185,7 @@ async fn no_read_is_answered_from_a_hole_below_an_applied_commit() {
     // L's commit may still be applying when the barrier names its index: the
     // read allows a wait for that, as the causal read above does.
     let after = svc
-        .execute_cypher(linearizable(10_000))
+        .execute_cypher(linearizable(WAITS))
         .await
         .expect("a linearizable read once every commit below H is applied")
         .into_inner();
@@ -2213,7 +2234,7 @@ async fn an_unnamed_read_preference_takes_the_server_default() {
 /// unspecified) is accepted, where the built-in `local` refuses it.
 #[tokio::test]
 async fn an_unnamed_read_concern_takes_the_server_default() {
-    let causal = || causal_request("RETURN 1 AS one", 0, 1, None, 0);
+    let causal = || causal_request("RETURN 1 AS one", 0, 1, None, IMMEDIATE);
 
     let (builtin, _dir) = test_service();
     let refused = builtin
@@ -2248,7 +2269,7 @@ async fn an_unnamed_write_concern_is_checked_as_the_database_default() {
             2,
             1,
             None,
-            0,
+            IMMEDIATE,
         ))
         .await
         .expect_err("a w:1 default is not causal-safe");
@@ -3829,9 +3850,10 @@ fn a_waiting_causal_read_holds_no_thread() {
         let waiting = ConnectionSettings {
             read_concern: Some(2), // MAJORITY
             after_ts: Some(u64::MAX / 2),
-            readiness: Some(coordinode_core::txn::read_concern::Readiness::Probe(
-                std::time::Duration::from_secs(60),
-            )),
+            readiness: Some(coordinode_core::txn::read_concern::Readiness::Await),
+            statement_timeout: Some(
+                coordinode_core::txn::command::StatementTimeout::from_millis(60_000),
+            ),
             ..ConnectionSettings::default()
         };
         op_tx
@@ -3942,9 +3964,10 @@ fn a_standalone_read_waiting_for_its_bound_holds_no_thread() {
         let waiting = ConnectionSettings {
             read_concern: Some(2), // MAJORITY
             after_ts: Some(in_flight),
-            readiness: Some(coordinode_core::txn::read_concern::Readiness::Probe(
-                std::time::Duration::from_secs(60),
-            )),
+            readiness: Some(coordinode_core::txn::read_concern::Readiness::Await),
+            statement_timeout: Some(
+                coordinode_core::txn::command::StatementTimeout::from_millis(60_000),
+            ),
             ..ConnectionSettings::default()
         };
         op_tx
@@ -4029,9 +4052,10 @@ async fn a_waiting_read_whose_stream_closes_gives_its_slot_back() {
     let waiting = ConnectionSettings {
         read_concern: Some(2), // MAJORITY
         after_ts: Some(u64::MAX / 2),
-        readiness: Some(coordinode_core::txn::read_concern::Readiness::Probe(
-            std::time::Duration::from_secs(60),
-        )),
+        readiness: Some(coordinode_core::txn::read_concern::Readiness::Await),
+        statement_timeout: Some(
+            coordinode_core::txn::command::StatementTimeout::from_millis(60_000),
+        ),
         ..ConnectionSettings::default()
     };
     op_tx
@@ -4075,11 +4099,16 @@ async fn a_waiting_read_whose_stream_closes_gives_its_slot_back() {
 }
 
 /// The read concern a heartbeat's guarded update runs under: LINEARIZABLE,
-/// as an ordinary command (`None`) or a probe of `wait_ms`.
-fn heartbeat(wait_ms: Option<u32>) -> crate::proto::replication::ReadConcern {
+/// as an ordinary command (`immediate` false) or an immediate one.
+fn heartbeat(immediate: bool) -> crate::proto::replication::ReadConcern {
+    let readiness = if immediate {
+        crate::proto::replication::Readiness::Immediate
+    } else {
+        crate::proto::replication::Readiness::Unspecified
+    };
     crate::proto::replication::ReadConcern {
         level: 3, // LINEARIZABLE
-        wait_ms,
+        readiness: readiness as i32,
         ..Default::default()
     }
 }
@@ -4105,16 +4134,16 @@ fn heartbeat_params(
 /// A leader one applied entry behind the read point a linearizable command
 /// proved: the entry is committed and its apply held. Over a real gRPC
 /// connection, the unary ExecuteCypher and a Session statement send the same
-/// guarded update with no readiness option and with `wait_ms = 0`.
+/// guarded update with no readiness option and with readiness IMMEDIATE.
 ///
 /// The ordinary command waits while the apply is held (no answer arrives),
 /// then runs once it is released and changes exactly its beat; nothing
-/// retries it. The probe of zero is refused as not ready while the apply is
+/// retries it. The immediate one is refused as not ready while the apply is
 /// still held, the unary call with UNAVAILABLE / READ_NOT_READY and the
 /// Session statement with that error addressed to its own request. Before,
-/// the ordinary command was refused the same way as the probe.
+/// the ordinary command was refused the same way as the immediate one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_ordinary_command_waits_for_apply_and_a_probe_refuses_on_both_rpcs() {
+async fn an_ordinary_command_waits_for_apply_and_an_immediate_one_refuses_on_both_rpcs() {
     use crate::proto::query::cypher_service_client::CypherServiceClient;
     use crate::proto::session::session_service_client::SessionServiceClient;
     use crate::proto::session::{ClientFrame, Execute, client_frame, server_frame};
@@ -4158,19 +4187,19 @@ async fn an_ordinary_command_waits_for_apply_and_a_probe_refuses_on_both_rpcs() 
         );
         request
     }
-    let unary = |wait_ms| query::ExecuteCypherRequest {
+    let unary = |immediate| query::ExecuteCypherRequest {
         query: heartbeat_query("UnaryBeat"),
         parameters: heartbeat_params(1, 2),
         read_preference: 1, // PRIMARY
-        read_concern: Some(heartbeat(wait_ms)),
+        read_concern: Some(heartbeat(immediate)),
         ..Default::default()
     };
-    let statement = |request_id, wait_ms| ClientFrame {
+    let statement = |request_id, immediate| ClientFrame {
         request_id,
         op: Some(client_frame::Op::Execute(Execute {
             query: heartbeat_query("SessionBeat"),
             parameters: heartbeat_params(1, 2),
-            read_concern: Some(heartbeat(wait_ms)),
+            read_concern: Some(heartbeat(immediate)),
             read_preference: Some(1), // PRIMARY
             ..Default::default()
         })),
@@ -4225,10 +4254,10 @@ async fn an_ordinary_command_waits_for_apply_and_a_probe_refuses_on_both_rpcs() 
 
     // The probes, while the apply is held.
     let unary_probe = CypherServiceClient::new(channel.clone())
-        .execute_cypher(namespace(unary(Some(0))))
+        .execute_cypher(namespace(unary(IMMEDIATE)))
         .await;
     frames
-        .send(statement(1, Some(0)))
+        .send(statement(1, IMMEDIATE))
         .await
         .expect("send the probe");
     let session_probe = loop {
@@ -4245,7 +4274,7 @@ async fn an_ordinary_command_waits_for_apply_and_a_probe_refuses_on_both_rpcs() 
     // The ordinary commands, sent while the apply is held: no answer comes.
     let ordinary_unary = tokio::spawn({
         let channel = channel.clone();
-        let request = namespace(unary(None));
+        let request = namespace(unary(WAITS));
         async move {
             CypherServiceClient::new(channel)
                 .execute_cypher(request)
@@ -4253,7 +4282,7 @@ async fn an_ordinary_command_waits_for_apply_and_a_probe_refuses_on_both_rpcs() 
         }
     });
     frames
-        .send(statement(2, None))
+        .send(statement(2, WAITS))
         .await
         .expect("send the ordinary statement");
     let held_back = tokio::time::timeout(Duration::from_millis(500), async {
@@ -4352,7 +4381,7 @@ async fn an_ordinary_command_waits_for_apply_and_a_probe_refuses_on_both_rpcs() 
     // one holding the valid fingerprint changes exactly its beat.
     let beat = |seen, next| query::ExecuteCypherRequest {
         parameters: heartbeat_params(seen, next),
-        ..unary(None)
+        ..unary(WAITS)
     };
     let superseded = CypherServiceClient::new(channel.clone())
         .execute_cypher(namespace(beat(1, 3)))
@@ -4440,7 +4469,7 @@ async fn a_statement_timeout_ends_a_waiting_command_with_no_transport_deadline()
         query: heartbeat_query("TimedBeat"),
         parameters: heartbeat_params(1, 2),
         read_preference: 1, // PRIMARY
-        read_concern: Some(heartbeat(None)),
+        read_concern: Some(heartbeat(WAITS)),
         statement_timeout_ms: timeout_ms,
         ..Default::default()
     };
@@ -4513,7 +4542,7 @@ async fn a_statement_timeout_ends_a_waiting_command_with_no_transport_deadline()
             op: Some(client_frame::Op::Execute(Execute {
                 query: heartbeat_query("TimedBeat"),
                 parameters: heartbeat_params(1, 2),
-                read_concern: Some(heartbeat(None)),
+                read_concern: Some(heartbeat(WAITS)),
                 read_preference: Some(1), // PRIMARY
                 statement_timeout_ms: Some(300),
                 ..Default::default()

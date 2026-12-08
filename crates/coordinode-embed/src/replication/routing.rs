@@ -237,7 +237,7 @@ pub struct RoutedSettings {
     /// Causal position in one history's log.
     pub after_position: Option<HistoryPosition>,
     /// What the read does while the state it needs is not ready: wait within
-    /// the statement's deadline, or probe with what is left of an allowance.
+    /// the statement's deadline, or refuse at once.
     pub readiness: Readiness,
     /// Timestamp a snapshot read is pinned to.
     pub at_timestamp: Option<u64>,
@@ -316,6 +316,17 @@ impl RoutedBegin {
             operation: start.operation,
             after_ts: start.after_ts,
             readiness: start.readiness,
+            deadline: None,
+        }
+    }
+
+    /// The same begin, ending at `until`, its caller's deadline: what is
+    /// left of it travels with the begin.
+    #[must_use]
+    pub fn until(self, until: Option<std::time::Instant>) -> Self {
+        Self {
+            deadline: until,
+            ..self
         }
     }
 
@@ -393,6 +404,10 @@ pub struct RoutedBegin {
     pub after_ts: Option<u64>,
     /// What its start does while that bound is not met yet.
     pub readiness: Readiness,
+    /// The caller's deadline: the start's wait for its bound ends there, and
+    /// the transaction is then not opened. What is left of it crosses the
+    /// wire.
+    pub deadline: Option<std::time::Instant>,
 }
 
 /// Commit an interactive transaction at the leader.
@@ -1756,10 +1771,14 @@ impl CommandRouter {
     ) -> Result<Call, DatabaseError> {
         // A commit dropped before its answer is cancelled too: one still
         // waiting its turn at the member stops before submission; one past it
-        // is not stopped by the Cancel, and its outcome stays resolvable.
+        // is not stopped by the Cancel, and its outcome stays resolvable. A
+        // begin dropped while it waits for its causal bound stops too and
+        // opens nothing.
         let statement = matches!(
             request,
-            wire::routed_request::Request::Execute(_) | wire::routed_request::Request::Commit(_)
+            wire::routed_request::Request::Execute(_)
+                | wire::routed_request::Request::Commit(_)
+                | wire::routed_request::Request::Begin(_)
         );
         let session = {
             let mut slot = self.link.session.lock();
@@ -1895,11 +1914,14 @@ impl CommandRouter {
     /// Why the member did not open it, or how its answer was lost.
     pub async fn begin(&self, begin: RoutedBegin) -> Result<(), DatabaseError> {
         let namespace = begin.namespace.clone();
+        let deadline = begin
+            .deadline
+            .map(|until| until.saturating_duration_since(std::time::Instant::now()));
         match self
             .short(
                 wire::routed_request::Request::Begin(begin_to_wire(begin)),
                 namespace,
-                None,
+                deadline,
             )
             .await?
         {
@@ -2566,24 +2588,6 @@ fn vector_consistency_from_wire(mode: u32) -> Result<Option<VectorConsistencyMod
     })
 }
 
-/// A read's readiness on the wire: a probe's allowance in milliseconds;
-/// absent for an ordinary wait, which the statement's deadline ends.
-fn readiness_to_wire(readiness: Readiness) -> Option<u32> {
-    match readiness {
-        Readiness::Await => None,
-        Readiness::Probe(allowance) => {
-            Some(u32::try_from(allowance.as_millis()).unwrap_or(u32::MAX))
-        }
-    }
-}
-
-/// A read's readiness from the wire, the inverse of [`readiness_to_wire`].
-fn readiness_from_wire(ms: Option<u32>) -> Readiness {
-    ms.map_or(Readiness::Await, |ms| {
-        Readiness::Probe(Duration::from_millis(u64::from(ms)))
-    })
-}
-
 fn settings_to_wire(settings: RoutedSettings) -> wire::RoutedSettings {
     wire::RoutedSettings {
         read_concern_level: read_level_to_wire(settings.read_concern),
@@ -2593,7 +2597,7 @@ fn settings_to_wire(settings: RoutedSettings) -> wire::RoutedSettings {
             group: p.history.group.raw(),
             index: p.index,
         }),
-        causal_wait_ms: readiness_to_wire(settings.readiness),
+        immediate: settings.readiness == Readiness::Immediate,
         at_timestamp: settings.at_timestamp.unwrap_or(0),
         write_concern: settings.write_concern.map(write_concern_to_wire),
         vector_consistency: vector_consistency_to_wire(settings.vector_consistency),
@@ -2633,7 +2637,11 @@ fn settings_from_wire(settings: Option<wire::RoutedSettings>) -> Result<RoutedSe
                 })
             })
             .transpose()?,
-        readiness: readiness_from_wire(settings.causal_wait_ms),
+        readiness: if settings.immediate {
+            Readiness::Immediate
+        } else {
+            Readiness::Await
+        },
         at_timestamp: (settings.at_timestamp > 0).then_some(settings.at_timestamp),
         write_concern: settings
             .write_concern
@@ -2824,6 +2832,11 @@ fn begin_to_wire(begin: RoutedBegin) -> wire::RoutedBegin {
         })),
         timeout_outcome: timeout_outcome_to_wire(begin.timeout_outcome),
         operation: begin.operation.map(|o| o.to_bytes()).unwrap_or_default(),
+        deadline_ms: deadline_to_wire(
+            begin
+                .deadline
+                .map(|until| until.saturating_duration_since(std::time::Instant::now())),
+        ),
     }
 }
 
@@ -2839,6 +2852,10 @@ fn begin_from_wire(begin: wire::RoutedBegin, namespace: String) -> Result<Routed
         operation: operation_from_wire(&begin.operation)?,
         after_ts: settings.after_ts,
         readiness: settings.readiness,
+        // A deadline past what the clock can represent ends no sooner than
+        // none does.
+        deadline: deadline_from_wire(begin.deadline_ms)
+            .and_then(|left| std::time::Instant::now().checked_add(left)),
     })
 }
 

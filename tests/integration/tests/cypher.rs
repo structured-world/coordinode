@@ -19,7 +19,7 @@ use coordinode_integration::harness::CoordinodeProcess;
 use coordinode_integration::proto::common::{PropertyValue, property_value::Value as PvKind};
 use coordinode_integration::proto::query::{ExecuteCypherRequest, Row};
 use coordinode_integration::proto::replication::{
-    Journal, ReadConcern, WriteConcern, WriteConcernMode, write_concern::W,
+    Journal, ReadConcern, Readiness, WriteConcern, WriteConcernMode, write_concern::W,
 };
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
@@ -84,7 +84,6 @@ async fn cypher_q_after(
             read_concern: Some(ReadConcern {
                 level: 2, // MAJORITY
                 after_ts,
-                wait_ms: Some(10_000),
                 ..Default::default()
             }),
             ..Default::default()
@@ -287,13 +286,12 @@ async fn causal_read_without_majority_accepted() {
 }
 
 /// A majority read concern with a causal bound every member meets: a
-/// timestamp no commit precedes, with a wait for the first closed bound the
+/// timestamp no commit precedes, waiting for the first closed bound the
 /// group publishes after it forms.
 fn met_causal_bound() -> ReadConcern {
     ReadConcern {
         level: 2, // MAJORITY
         after_ts: 1,
-        wait_ms: Some(10_000),
         ..Default::default()
     }
 }
@@ -326,7 +324,6 @@ async fn a_causal_read_bounded_by_a_write_receipt_sees_the_write() {
             read_concern: Some(ReadConcern {
                 level: 2,
                 after_ts: written.operation_time,
-                wait_ms: Some(10_000),
                 ..Default::default()
             }),
             ..Default::default()
@@ -347,15 +344,15 @@ async fn a_causal_read_bounded_by_a_write_receipt_sees_the_write() {
     );
     assert!(seen.position.is_none(), "a read names no log position");
 
-    // A bound never met here: a probe is refused as not ready at once, and an
-    // ordinary read waits out its statement time.
+    // A bound never met here: an immediate read is refused as not ready at
+    // once, and an ordinary read waits out its statement time.
     let status = client
         .execute_cypher(ExecuteCypherRequest {
             query: "MATCH (n:Ryw) RETURN n.v AS v".to_string(),
             read_concern: Some(ReadConcern {
                 level: 2,
                 after_ts: u64::MAX,
-                wait_ms: Some(0),
+                readiness: Readiness::Immediate as i32,
                 ..Default::default()
             }),
             ..Default::default()

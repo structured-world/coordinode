@@ -1431,7 +1431,7 @@ fn requested_from_proto(
             "read_concern.after_position",
             rc.and_then(|rc| rc.after_position.as_ref()),
         )?,
-        readiness: super::causal::readiness_from_proto(rc.and_then(|rc| rc.wait_ms))
+        readiness: super::causal::readiness_from_proto(rc.map_or(0, |rc| rc.readiness))?
             .unwrap_or_default(),
         at_timestamp: rc.map_or(0, |rc| rc.at_timestamp),
         read_preference: read_preference("read_preference", req.read_preference)?,

@@ -2151,7 +2151,8 @@ fn begin_of(id: TransactionId) -> RoutedBegin {
         timeout_outcome: None,
         operation: None,
         after_ts: None,
-        readiness: coordinode_core::txn::read_concern::Readiness::IMMEDIATE,
+        readiness: coordinode_core::txn::read_concern::Readiness::Immediate,
+        deadline: None,
     }
 }
 
@@ -2223,9 +2224,7 @@ async fn a_host_works_through_any_member() {
         dependent.requested.read_concern =
             Some(coordinode_core::txn::read_concern::ReadConcernLevel::Majority);
         dependent.requested.after_ts = written.value.stats.commit_ts;
-        dependent.requested.readiness = coordinode_core::txn::read_concern::Readiness::Probe(
-            std::time::Duration::from_secs(10),
-        );
+        dependent.requested.readiness = coordinode_core::txn::read_concern::Readiness::Await;
         let read = members[2]
             .execute(dependent)
             .await
@@ -2888,14 +2887,12 @@ async fn a_read_behind_its_bound_goes_once_to_a_member_that_can_serve_it() {
         wait_until("member 2 applies C", || count(&members[1], "Fresh") == 1).await;
         assert_eq!(count(&members[2], "Fresh"), 0, "member 3 is held below C");
 
-        // Probes: `None` refuses at once, a duration is the allowance.
-        let read = |preference: ReadPreference, wait: Option<Duration>| Statement {
+        // An immediate read refuses at once; an ordinary one waits.
+        let read = |preference: ReadPreference, readiness| Statement {
             requested: Requested {
                 read_concern: Some(ReadConcernLevel::Majority),
                 after_ts: c,
-                readiness: coordinode_core::txn::read_concern::Readiness::Probe(
-                    wait.unwrap_or(Duration::ZERO),
-                ),
+                readiness,
                 read_preference: Some(preference),
                 ..Requested::default()
             },
@@ -2906,7 +2903,10 @@ async fn a_read_behind_its_bound_goes_once_to_a_member_that_can_serve_it() {
         let deadline = Instant::now() + Duration::from_secs(30);
         while members[0]
             .ingress()
-            .execute(read(ReadPreference::Primary, None))
+            .execute(read(
+                ReadPreference::Primary,
+                coordinode_core::txn::read_concern::Readiness::Immediate,
+            ))
             .await
             .is_err()
         {
@@ -2917,7 +2917,10 @@ async fn a_read_behind_its_bound_goes_once_to_a_member_that_can_serve_it() {
         // wait.
         let nearest = members[2]
             .ingress()
-            .execute(read(ReadPreference::Nearest, None))
+            .execute(read(
+                ReadPreference::Nearest,
+                coordinode_core::txn::read_concern::Readiness::Immediate,
+            ))
             .await
             .expect("served after one hop");
         assert_eq!(nearest.forwarded_to, Some(1));
@@ -2928,7 +2931,7 @@ async fn a_read_behind_its_bound_goes_once_to_a_member_that_can_serve_it() {
             .ingress()
             .execute(read(
                 ReadPreference::Secondary,
-                Some(Duration::from_secs(10)),
+                coordinode_core::txn::read_concern::Readiness::Await,
             ))
             .await
             .expect("served by the other follower");
@@ -3902,9 +3905,6 @@ async fn a_read_continues_at_its_timestamp_on_a_replacement_replica() {
             first.requested = Requested {
                 read_concern: Some(ReadConcernLevel::Majority),
                 after_ts: written.value.stats.commit_ts,
-                readiness: coordinode_core::txn::read_concern::Readiness::Probe(
-                    Duration::from_secs(10),
-                ),
                 read_preference: Some(ReadPreference::Nearest),
                 ..Requested::default()
             };
@@ -3984,11 +3984,10 @@ async fn a_read_continues_at_its_timestamp_on_a_replacement_replica() {
     assert!(result.is_ok(), "TIMED OUT");
 }
 
-/// An explicitly requested causal wait lasts no longer than its operation: a
-/// read allowed to wait a minute for a bound no commit here reaches ends with
-/// the deadline's own outcome when its deadline passes, and with the cancel's
-/// when its statement is cancelled while it waits. Neither is answered below
-/// the bound.
+/// A causal wait lasts no longer than its operation: a read waiting for a
+/// bound no commit here reaches ends with the deadline's own outcome when its
+/// deadline passes, and with the cancel's when its statement is cancelled
+/// while it waits. Neither is answered below the bound.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_causal_wait_ends_at_its_deadline_or_cancel() {
     use coordinode_core::budget::BudgetStop;
@@ -4003,9 +4002,7 @@ async fn a_causal_wait_ends_at_its_deadline_or_cancel() {
             requested: Requested {
                 read_concern: Some(ReadConcernLevel::Majority),
                 after_ts: u64::MAX / 2,
-                readiness: coordinode_core::txn::read_concern::Readiness::Probe(
-                    Duration::from_secs(60),
-                ),
+                readiness: coordinode_core::txn::read_concern::Readiness::Await,
                 ..requested
             },
             ..Statement::new("MATCH (n) RETURN count(n) AS c")

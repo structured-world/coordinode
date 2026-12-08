@@ -130,9 +130,10 @@ pub(crate) struct Settings {
     /// Each statement's time, as the wire names it; `None` leaves it to the
     /// session and the server.
     pub(crate) statement_timeout_ms: Option<u64>,
-    /// The readiness probe of the transaction's causal bound, as the wire
-    /// names it; `None` waits within the first statement's time.
-    pub(crate) readiness_wait_ms: Option<u32>,
+    /// What the transaction's start does while its causal bound is not met:
+    /// refuse at once, or (unspecified) wait within the first statement's
+    /// time.
+    pub(crate) readiness: crate::proto::replication::Readiness,
 }
 
 /// One interactive transaction.
@@ -178,7 +179,7 @@ impl Transaction {
     ) -> Result<Self, ClientError> {
         let txid = random_txid();
         if let Some(after) = options.after {
-            link.raise_causal_floor(after.as_u64(), settings.readiness_wait_ms)
+            link.raise_causal_floor(after.as_u64(), settings.readiness)
                 .await?;
         }
         link.send(

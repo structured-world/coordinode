@@ -105,7 +105,8 @@ pub struct TransactionOptions {
     /// the snapshot it would pin is earlier.
     pub after_ts: Option<u64>,
     /// What the start does, standalone, while commits at or below
-    /// `after_ts` are still in flight: wait to its `deadline`, or probe. A
+    /// `after_ts` are still in flight: wait to its `deadline`, or refuse at
+    /// once. A
     /// replicated member waits in its read fence before the start reaches
     /// here.
     pub readiness: Readiness,

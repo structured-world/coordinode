@@ -1,8 +1,6 @@
 //! Causal bounds and receipts on the wire: what a read concern names as its
 //! lower bound, and what a finished statement tells its caller for the next.
 
-use std::time::Duration;
-
 use tonic::Status;
 
 use coordinode_core::group::{DeploymentId, GroupId};
@@ -47,21 +45,29 @@ pub(crate) fn position_to_proto(position: HistoryPosition) -> replication::Histo
     }
 }
 
-/// The readiness a request names with its `wait_ms`: a probe with that
-/// allowance, refusing at once for zero; `None` when it names none, which
-/// leaves it to the session, then to the ordinary wait.
-pub(crate) fn readiness_from_proto(wait_ms: Option<u32>) -> Option<Readiness> {
-    wait_ms.map(|ms| Readiness::Probe(Duration::from_millis(u64::from(ms))))
+/// The readiness a request names; `None` when it names none, which leaves it
+/// to the session, then to the ordinary wait.
+///
+/// # Errors
+///
+/// `INVALID_ARGUMENT` for a value this server does not know: refused rather
+/// than read as a wait or a refusal the caller did not ask for.
+pub(crate) fn readiness_from_proto(readiness: i32) -> Result<Option<Readiness>, Status> {
+    match replication::Readiness::try_from(readiness) {
+        Ok(replication::Readiness::Unspecified) => Ok(None),
+        Ok(replication::Readiness::Await) => Ok(Some(Readiness::Await)),
+        Ok(replication::Readiness::Immediate) => Ok(Some(Readiness::Immediate)),
+        Err(_) => Err(Status::invalid_argument(format!(
+            "readiness {readiness} is not one this server knows"
+        ))),
+    }
 }
 
-/// The `wait_ms` a readiness travels as: a probe's allowance, absent for an
-/// ordinary wait.
-pub(crate) fn readiness_to_proto(readiness: Readiness) -> Option<u32> {
+/// The wire value a readiness travels as.
+pub(crate) fn readiness_to_proto(readiness: Readiness) -> replication::Readiness {
     match readiness {
-        Readiness::Await => None,
-        Readiness::Probe(allowance) => {
-            Some(u32::try_from(allowance.as_millis()).unwrap_or(u32::MAX))
-        }
+        Readiness::Await => replication::Readiness::Await,
+        Readiness::Immediate => replication::Readiness::Immediate,
     }
 }
 

@@ -1,7 +1,7 @@
 //! Readiness waits of the native calls: a causal read, schema readiness and
-//! a rebuild. Zero checks at once, an earlier deadline bounds the wait, and a
-//! wait whose end the monotonic clock cannot represent is refused, typed,
-//! before anything waits.
+//! a rebuild. A read whose state is ready answers at once; schema readiness
+//! and a rebuild refuse, typed, a wait whose end the monotonic clock cannot
+//! represent before anything waits.
 
 use std::time::{Duration, Instant};
 
@@ -46,33 +46,22 @@ fn read_after(
     .map(|result| result.rows.len())
 }
 
-/// A causal probe whose allowance no clock can end is refused as a setting,
-/// even with its bound already met; under a statement deadline the same
-/// allowance is a finite one and the read runs. A probe of zero reads at
-/// once, and so does an ordinary read whose bound is met.
+/// A causal read whose bound is met reads at once, immediate or ordinary,
+/// with a deadline or without one.
 #[test]
-fn a_causal_probe_refuses_an_allowance_the_clock_cannot_end() {
+fn a_causal_read_whose_bound_is_met_reads_at_once() {
     let (db, _dir) = open();
     let ts = write(&db);
-    let refused = read_after(&db, ts, Readiness::Probe(Duration::MAX), None);
-    assert!(
-        matches!(refused, Err(DatabaseError::SettingsRefused(_))),
-        "{refused:?}"
-    );
     let deadline = Instant::now() + Duration::from_secs(30);
-    assert_eq!(
-        read_after(&db, ts, Readiness::Probe(Duration::MAX), Some(deadline))
-            .expect("bounded by the deadline"),
-        1
-    );
-    assert_eq!(
-        read_after(&db, ts, Readiness::IMMEDIATE, None).expect("met at once"),
-        1
-    );
-    assert_eq!(
-        read_after(&db, ts, Readiness::Await, None).expect("an ordinary read, met"),
-        1
-    );
+    for readiness in [Readiness::Immediate, Readiness::Await] {
+        for deadline in [None, Some(deadline)] {
+            assert_eq!(
+                read_after(&db, ts, readiness, deadline).expect("met at once"),
+                1,
+                "{readiness:?} {deadline:?}"
+            );
+        }
+    }
 }
 
 /// Schema readiness refuses a wait the clock cannot end before it waits,

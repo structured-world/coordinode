@@ -92,13 +92,13 @@ impl SessionLink {
     /// it is not there yet, by a Configure sent on the stream: every command
     /// sent after it, a Begin included, then reads at or after `after`, at
     /// MAJORITY, the level a causal bound is honoured at, waiting for it as
-    /// `wait_ms` names (the client's readiness probe; `None` waits within the
-    /// statement's time). The answer is not awaited; the stream's order is
-    /// the guarantee.
+    /// `readiness` names (refusing at once for a client that asked to,
+    /// otherwise waiting within the statement's time). The answer is not
+    /// awaited; the stream's order is the guarantee.
     pub(crate) async fn raise_causal_floor(
         &self,
         after: u64,
-        wait_ms: Option<u32>,
+        readiness: crate::proto::replication::Readiness,
     ) -> Result<(), ClientError> {
         if after <= self.causal_floor.load(Ordering::Acquire) {
             return Ok(());
@@ -111,7 +111,7 @@ impl SessionLink {
                 level: crate::proto::replication::ReadConcernLevel::Majority as i32,
                 after_ts: after,
                 after_position: None,
-                wait_ms,
+                readiness: readiness as i32,
                 at_timestamp: 0,
             }),
             ..Default::default()

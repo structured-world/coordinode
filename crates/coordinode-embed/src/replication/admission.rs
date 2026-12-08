@@ -48,7 +48,7 @@ pub struct Requested {
     /// Causal position in one history's log; `None` is no bound.
     pub after_position: Option<HistoryPosition>,
     /// What the read does while the state it needs is not ready here: wait
-    /// within the statement's lifetime, or probe.
+    /// within the statement's lifetime, or refuse at once.
     pub readiness: Readiness,
     /// Snapshot timestamp the read is pinned to; zero pins none.
     pub at_timestamp: u64,
@@ -163,8 +163,7 @@ pub struct ReadForward {
     /// The members it may be served by, which the target checks against its
     /// own role.
     pub preference: ReadPreference,
-    /// The read's readiness with what is left of a probe's allowance: one
-    /// budget through the hop. An ordinary wait goes on to the statement's
+    /// The read's readiness. A waiting read goes on to the statement's
     /// deadline, which travels with it.
     pub readiness: Readiness,
 }
@@ -407,15 +406,11 @@ impl Admitter {
         let Some(node) = self.node.as_ref() else {
             // A causal bound a read allows a wait for is waited for here,
             // holding no thread, as its level needs it met: a durable read
-            // until the journal has synced it too. The store then finds it met
-            // and is handed what is left of the wait, not the wait again.
-            let mut checked = checked;
+            // until the journal has synced it too. The store then finds it met.
             if let (Some(after_ts), Some(waited)) = (checked.read_concern.after_ts, waited) {
                 let durable = checked.read_concern.level.is_durable();
                 self.await_in_flight_bound(after_ts, durable, waited, checked.cancel.as_ref())
                     .await?;
-                checked.read_concern.readiness =
-                    remaining(checked.read_concern.readiness, Some(waited));
             }
             return Ok(Admission::Run(Box::new(self.admit_standalone(checked))));
         };
@@ -481,7 +476,7 @@ impl Admitter {
                         return Ok(Admission::ForwardRead(ReadForward {
                             to,
                             preference: checked.read_preference,
-                            readiness: remaining(read_concern.readiness, waited),
+                            readiness: read_concern.readiness,
                         }));
                     }
                     Err(e) => return Err(fence_error(e)),
@@ -511,12 +506,11 @@ impl Admitter {
         // moment here, holding no thread, and the store then finds the bound
         // met, within the same wait as every stage before.
         // A durable read waits, besides, until the journal has synced the
-        // bound, and the store is handed what is left of the wait.
+        // bound.
         if let (Some(bound), Some(waited)) = (read_concern.after_ts, waited) {
             let durable = read_concern.level.is_durable();
             self.await_in_flight_bound(bound, durable, waited, checked.cancel.as_ref())
                 .await?;
-            read_concern.readiness = remaining(read_concern.readiness, Some(waited));
         }
         let applied_index = fence.applied_index();
         let history = fence.history();
@@ -575,20 +569,28 @@ impl Admitter {
     pub async fn await_start_bound(
         &self,
         after_ts: Option<u64>,
+        level: Option<ReadConcernLevel>,
         readiness: Readiness,
         deadline: Option<Instant>,
         cancel: Option<&CancelFlag>,
     ) -> Result<(), DatabaseError> {
         let readiness = match (readiness, deadline, cancel) {
-            (Readiness::Await, None, None) => Readiness::IMMEDIATE,
+            (Readiness::Await, None, None) => Readiness::Immediate,
             (readiness, ..) => readiness,
         };
         let waited = WaitEnd::of(readiness, deadline)?;
+        // The start's own level, else this member's default, as the
+        // transaction opens under it: a durable one views only what the
+        // journal has synced, so its bound is met once that is synced too.
+        let durable = match level {
+            Some(level) => level.is_durable(),
+            None => self.database()?.read().read_concern().is_durable(),
+        };
         let Some(node) = self.node.as_ref() else {
             // Standalone, a start waits for its bound here, as a read does.
             return match (after_ts, waited) {
                 (Some(after_ts), Some(waited)) => {
-                    self.await_in_flight_bound(after_ts, false, waited, cancel)
+                    self.await_in_flight_bound(after_ts, durable, waited, cancel)
                         .await
                 }
                 _ => Ok(()),
@@ -601,11 +603,19 @@ impl Admitter {
         let Some(after_ts) = after_ts else {
             return Ok(());
         };
-        within_operation(waited, cancel, |wait| {
+        let bound = within_operation(waited, cancel, |wait| {
             fence.await_causal(Some(after_ts), None, wait)
         })
-        .await
-        .map(|_| ())
+        .await?;
+        // As for a read: the bound's commits withdraw their registration
+        // after they are applied, and a durable start waits for their sync.
+        match (bound, waited) {
+            (Some(bound), Some(waited)) => {
+                self.await_in_flight_bound(bound, durable, waited, cancel)
+                    .await
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Whether a view chosen at this member's closed bound has one to stand
@@ -629,9 +639,7 @@ impl Admitter {
     /// flight here, and for a `durable` read until every journal entry at or
     /// below it is synced: until `waited` ends, and given up once `cancel` is
     /// thrown, each ending with its own outcome (a wait the operation's
-    /// deadline cut ends as the deadline does). A transaction start's read
-    /// concern is not known where it waits, so a durable start's wait for the
-    /// journal to sync its bound is left to the start itself.
+    /// deadline cut ends as the deadline does).
     async fn await_in_flight_bound(
         &self,
         after_ts: u64,
@@ -830,8 +838,8 @@ where
 
 /// Wait, holding no thread, until `fence`'s member has a closed bound, within
 /// `waited` and until `cancel` is thrown. A wait the operation's deadline
-/// cut ends as the deadline does; a probe's allowance running out refuses
-/// nothing here, a view chosen at the bound being refused where it is chosen.
+/// cut ends as the deadline does; an immediate read's end refuses nothing
+/// here, a view chosen at the bound being refused where it is chosen.
 async fn await_closed_bound(
     fence: &mut coordinode_raft::read_fence::ReadFence,
     waited: Option<WaitEnd>,
@@ -874,18 +882,8 @@ fn behind_route(node: &RaftNode, preference: ReadPreference) -> Option<u64> {
     }
 }
 
-/// `readiness` with what is left of a probe's allowance at `waited`, for a
-/// read handed on to another member: one budget through the hop. An
-/// ordinary read stays ordinary; its deadline travels with it.
-fn remaining(readiness: Readiness, waited: Option<WaitEnd>) -> Readiness {
-    match readiness {
-        Readiness::Await => Readiness::Await,
-        Readiness::Probe(_) => Readiness::Probe(waited.map_or(Duration::ZERO, WaitEnd::left)),
-    }
-}
-
 /// When a request's wait ends: fixed once, so every stage of a causal read
-/// waits within the one budget.
+/// waits within the one deadline.
 #[derive(Debug, Clone, Copy)]
 struct WaitEnd {
     at: Instant,
@@ -897,9 +895,9 @@ struct WaitEnd {
 impl WaitEnd {
     /// When a read with `readiness` stops waiting, `deadline` being the
     /// statement's. An ordinary read waits to the deadline, which ends it as
-    /// the deadline does; a probe to its allowance, cut first at an earlier
-    /// deadline. Zero stays zero: readiness is checked at once. Always
-    /// `Some`; the option is what every stage takes.
+    /// the deadline does; an immediate one checks readiness at once and is
+    /// refused as not ready. Always `Some`; the option is what every stage
+    /// takes.
     ///
     /// # Errors
     ///
@@ -907,25 +905,20 @@ impl WaitEnd {
     /// represent the wait's end, before anything waits.
     fn of(readiness: Readiness, deadline: Option<Instant>) -> Result<Option<Self>, DatabaseError> {
         let now = Instant::now();
-        let wait = match readiness {
-            Readiness::Probe(allowance) => allowance,
-            Readiness::Await => match deadline {
-                Some(at) => return Ok(Some(Self { at, cut: true })),
-                // A statement without a time limit: only progress or its
-                // cancellation ends the wait.
-                None => crate::db::UNLIMITED_WAIT,
-            },
+        let (at, cut) = match (readiness, deadline) {
+            (Readiness::Immediate, _) => (now, false),
+            (Readiness::Await, Some(at)) => (at, true),
+            // A statement without a time limit: only progress or its
+            // cancellation ends the wait.
+            (Readiness::Await, None) => (
+                now.checked_add(crate::db::UNLIMITED_WAIT).ok_or_else(|| {
+                    DatabaseError::SettingsRefused(
+                        "an unlimited wait ends past what the clock can represent".to_owned(),
+                    )
+                })?,
+                true,
+            ),
         };
-        // The time left is zero once the deadline has passed: no wait at all.
-        let (effective, cut) = match deadline.map(|d| d.saturating_duration_since(now)) {
-            Some(left) if left < wait => (left, true),
-            _ => (wait, readiness == Readiness::Await),
-        };
-        let at = now.checked_add(effective).ok_or_else(|| {
-            DatabaseError::SettingsRefused(format!(
-                "a wait of {wait:?} ends past what the clock can represent"
-            ))
-        })?;
         Ok(Some(Self { at, cut }))
     }
 

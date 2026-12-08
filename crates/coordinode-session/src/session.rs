@@ -630,10 +630,14 @@ impl Session {
             };
             // What only waits for others waits on the runtime, holding no
             // thread; what is left opens on the blocking pool.
+            // The command's deadline ends the start, its wait included, here
+            // and on the member that holds it: a start that does not finish
+            // by then opens nothing.
             let step = match engine.prepare_begin(
                 transaction,
                 &start.settings,
                 start.operation.as_ref(),
+                until,
                 &cancel,
             ) {
                 Some(ready) => ready.await,
@@ -647,6 +651,7 @@ impl Session {
                             transaction,
                             &start.settings,
                             start.operation.as_ref(),
+                            until,
                             &cancel,
                         )
                     })

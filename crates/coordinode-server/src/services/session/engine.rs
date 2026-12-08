@@ -343,7 +343,7 @@ impl CursorEngine for DatabaseCursorEngine {
             // The transaction's first statement opens it, in the same step.
             if let Some(start) = transaction.start.as_ref() {
                 let start = transaction_start(&start.settings, start.operation.as_ref());
-                self.begin_here(transaction.id, start, Some(cancel))?;
+                self.begin_here(transaction.id, start, deadline, Some(cancel))?;
             }
             let options = StatementOptions {
                 vector_consistency: settings.vector_consistency,
@@ -376,15 +376,15 @@ impl CursorEngine for DatabaseCursorEngine {
 
     fn prepare(&self, slot: &mut Option<StatementCall>) -> Option<Preparing> {
         // Standalone only a causal bound the statement, or the start it
-        // carries, waits for waits on others; a probe refusing at once and
-        // any other statement run as one.
+        // carries, waits for waits on others; an immediate read and any
+        // other statement run as one.
         if !self.executor.needs_fence() {
             let call = slot.as_ref()?;
             let settings = match call.transaction.as_ref() {
                 Some(transaction) => &transaction.start.as_ref()?.settings,
                 None => &call.settings,
             };
-            if settings.after_ts.is_none() || readiness_of(settings) == Readiness::IMMEDIATE {
+            if settings.after_ts.is_none() || readiness_of(settings) == Readiness::Immediate {
                 return None;
             }
         }
@@ -546,6 +546,7 @@ impl CursorEngine for DatabaseCursorEngine {
                 .executor
                 .await_start_bound(
                     start.after_ts,
+                    start.read_concern,
                     start.readiness,
                     deadline,
                     Some(&call.cancel),
@@ -561,24 +562,28 @@ impl CursorEngine for DatabaseCursorEngine {
         transaction: TransactionId,
         settings: &ConnectionSettings,
         operation: Option<&OperationDescriptor>,
+        until: Option<std::time::Instant>,
         cancel: &coordinode_core::budget::CancelFlag,
     ) -> Option<BeginReady> {
         let start = transaction_start(settings, operation);
         let (executor, cancel) = (self.executor.clone(), cancel.clone());
         match self.transaction_leader() {
             // A transaction is held by the leader: the whole start runs
-            // there, its wait included, and this member only waits for its
-            // answer.
+            // there, its wait included and ended by the command's deadline,
+            // and this member only waits for its answer.
             Ok(Some(leader)) => Some(Box::pin(async move {
                 let router = executor.router(leader).map_err(engine_error)?;
                 unless_cancelled(
                     &cancel,
-                    router.begin(RoutedBegin::new(
-                        executor.namespace(),
-                        transaction,
-                        ActingContext::Trusted,
-                        start,
-                    )),
+                    router.begin(
+                        RoutedBegin::new(
+                            executor.namespace(),
+                            transaction,
+                            ActingContext::Trusted,
+                            start,
+                        )
+                        .until(until),
+                    ),
                 )
                 .await?;
                 Ok(BeginStep::Begun)
@@ -586,14 +591,20 @@ impl CursorEngine for DatabaseCursorEngine {
             // This member leads, or stands alone: the start's causal bound, or
             // the closed bound its view stands on, is waited for here, and the
             // start then meets it at once. Standalone there is nothing to
-            // establish for a probe refusing at once.
+            // establish for a start refusing at once.
             Ok(None)
                 if self.executor.start_waits(start.after_ts)
-                    || (start.after_ts.is_some() && start.readiness != Readiness::IMMEDIATE) =>
+                    || (start.after_ts.is_some() && start.readiness != Readiness::Immediate) =>
             {
                 Some(Box::pin(async move {
                     executor
-                        .await_start_bound(start.after_ts, start.readiness, None, Some(&cancel))
+                        .await_start_bound(
+                            start.after_ts,
+                            start.read_concern,
+                            start.readiness,
+                            until,
+                            Some(&cancel),
+                        )
                         .await
                         .map_err(engine_error)?;
                     Ok(BeginStep::Ready)
@@ -608,24 +619,28 @@ impl CursorEngine for DatabaseCursorEngine {
         transaction: TransactionId,
         settings: &ConnectionSettings,
         operation: Option<&OperationDescriptor>,
+        until: Option<std::time::Instant>,
         cancel: &coordinode_core::budget::CancelFlag,
     ) -> Result<(), EngineError> {
         let start = transaction_start(settings, operation);
         // A transaction is held by the leader: on another member it opens
-        // there.
+        // there, within the command's deadline.
         if let Some(leader) = self.transaction_leader()? {
             let router = self.executor.router(leader).map_err(engine_error)?;
             return self.block_on_routed(
                 cancel,
-                router.begin(RoutedBegin::new(
-                    self.executor.namespace(),
-                    transaction,
-                    ActingContext::Trusted,
-                    start,
-                )),
+                router.begin(
+                    RoutedBegin::new(
+                        self.executor.namespace(),
+                        transaction,
+                        ActingContext::Trusted,
+                        start,
+                    )
+                    .until(until),
+                ),
             );
         }
-        self.begin_here(transaction, start, Some(cancel))
+        self.begin_here(transaction, start, until, Some(cancel))
     }
 
     fn commit_transaction(
@@ -847,11 +862,13 @@ impl DatabaseCursorEngine {
     }
 
     /// Open `transaction` on this member, which leads, as `start` says; a
-    /// wait for its causal bound ends with `cancel`.
+    /// wait for its causal bound ends at `until` or with `cancel`, and the
+    /// transaction is then not opened.
     fn begin_here(
         &self,
         transaction: TransactionId,
         start: RoutedStart,
+        until: Option<std::time::Instant>,
         cancel: Option<&coordinode_core::budget::CancelFlag>,
     ) -> Result<(), EngineError> {
         // A causal bound, and the closed bound the view stands on, are
@@ -864,8 +881,9 @@ impl DatabaseCursorEngine {
             runtime
                 .block_on(self.executor.await_start_bound(
                     start.after_ts,
+                    start.read_concern,
                     start.readiness,
-                    None,
+                    until,
                     cancel,
                 ))
                 .map_err(engine_error)?;
@@ -881,6 +899,7 @@ impl DatabaseCursorEngine {
                     operation: start.operation,
                     after_ts: start.after_ts,
                     readiness: start.readiness,
+                    deadline: until,
                     cancel: cancel.cloned(),
                     ..TransactionOptions::trusted()
                 },

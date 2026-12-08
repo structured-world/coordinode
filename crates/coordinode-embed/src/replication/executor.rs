@@ -374,7 +374,7 @@ pub fn begin(
     // out within its deadline; with none it only checks, the fence having
     // waited already, and never holds the thread without an end.
     let readiness = match (begin.readiness, deadline) {
-        (Readiness::Await, None) => Readiness::IMMEDIATE,
+        (Readiness::Await, None) => Readiness::Immediate,
         (readiness, _) => readiness,
     };
     db.begin_transaction_as(
@@ -562,6 +562,7 @@ impl CommandExecutor for MemberCommandExecutor {
             if let Some(start) = &statement.start {
                 self.runtime.block_on(self.admitter.await_start_bound(
                     start.after_ts,
+                    start.read_concern,
                     start.readiness,
                     deadline,
                     Some(cancel),
@@ -605,13 +606,16 @@ impl CommandExecutor for MemberCommandExecutor {
     }
 
     fn begin(&self, call: RoutedBegin) -> Result<(), DatabaseError> {
+        // The caller's deadline ends the start's wait and the start itself.
+        let deadline = call.deadline;
         self.runtime.block_on(self.admitter.await_start_bound(
             call.after_ts,
+            call.read_concern,
             call.readiness,
-            None,
+            deadline,
             None,
         ))?;
-        begin(&self.admitter.database()?.read(), call, None)
+        begin(&self.admitter.database()?.read(), call, deadline)
     }
 
     fn commit(
@@ -659,7 +663,13 @@ impl CommandExecutor for MemberCommandExecutor {
             return Some(Box::pin(async move {
                 if let Some(start) = &statement.start {
                     admitter
-                        .await_start_bound(start.after_ts, start.readiness, deadline, Some(&cancel))
+                        .await_start_bound(
+                            start.after_ts,
+                            start.read_concern,
+                            start.readiness,
+                            deadline,
+                            Some(&cancel),
+                        )
                         .await?;
                 }
                 Ok(Box::new(MemberStarted {
@@ -697,10 +707,11 @@ impl CommandExecutor for MemberCommandExecutor {
             return None;
         }
         let (admitter, cancel) = (self.admitter.clone(), cancel.clone());
-        let (after_ts, readiness) = (begin.after_ts, begin.readiness);
+        let (after_ts, level, readiness) = (begin.after_ts, begin.read_concern, begin.readiness);
+        let deadline = begin.deadline;
         Some(Box::pin(async move {
             admitter
-                .await_start_bound(after_ts, readiness, None, Some(&cancel))
+                .await_start_bound(after_ts, level, readiness, deadline, Some(&cancel))
                 .await
         }))
     }

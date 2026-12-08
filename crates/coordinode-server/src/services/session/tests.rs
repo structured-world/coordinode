@@ -612,6 +612,47 @@ fn event_to_frame_maps_rows_through_value_conversion() {
     }
 }
 
+/// A Configure's readiness: unspecified leaves the session's as it is, AWAIT
+/// sets it back to waiting after IMMEDIATE, and a value this server does not
+/// know is refused. A statement's own readiness is read the same way.
+#[test]
+fn a_configure_sets_readiness_back_to_waiting() {
+    use crate::proto::replication::{ReadConcern, Readiness};
+    use coordinode_core::txn::read_concern::Readiness as Engine;
+
+    let configure = |readiness: i32| Configure {
+        read_concern: Some(ReadConcern {
+            readiness,
+            ..ReadConcern::default()
+        }),
+        ..Configure::default()
+    };
+    let read = |readiness: i32| settings_from_proto(&configure(readiness)).map(|s| s.readiness);
+    assert_eq!(read(Readiness::Unspecified as i32).expect("known"), None);
+    assert_eq!(
+        read(Readiness::Immediate as i32).expect("known"),
+        Some(Engine::Immediate)
+    );
+    assert_eq!(
+        read(Readiness::Await as i32).expect("known"),
+        Some(Engine::Await)
+    );
+    let err = read(42).expect_err("unknown");
+    assert_eq!(err.code(), Code::InvalidArgument);
+
+    let statement = Execute {
+        read_concern: Some(ReadConcern {
+            readiness: Readiness::Immediate as i32,
+            ..ReadConcern::default()
+        }),
+        ..Execute::default()
+    };
+    assert_eq!(
+        statement_settings(&statement).expect("known").readiness,
+        Some(Engine::Immediate)
+    );
+}
+
 /// A session stream to a standalone server over a store whose journal syncs
 /// only when asked, holding one volatile `:Tick` write still unsynced.
 struct HeldSync {
@@ -705,13 +746,12 @@ impl HeldSync {
     }
 
     /// Run `query` as one statement of a fresh session, as a majority read
-    /// bounded at the unsynced write that waits at most `wait` for its bound
-    /// (absent: as long as its statement lasts). Returns its rows or its
-    /// error.
+    /// bounded at the unsynced write, with `readiness` (unspecified: the
+    /// session's, which waits). Returns its rows or its error.
     async fn read(
         &self,
         query: &str,
-        wait: Option<std::time::Duration>,
+        readiness: crate::proto::replication::Readiness,
     ) -> Result<Vec<crate::proto::query::Row>, crate::proto::session::SessionError> {
         use crate::proto::replication::{ReadConcern, ReadConcernLevel};
         use crate::proto::session::{
@@ -733,7 +773,7 @@ impl HeldSync {
         let read_concern = ReadConcern {
             level: ReadConcernLevel::Majority as i32,
             after_ts: self.written,
-            wait_ms: wait.map(|w| u32::try_from(w.as_millis()).expect("millis")),
+            readiness: readiness as i32,
             ..ReadConcern::default()
         };
         send.send(ClientFrame {
@@ -787,10 +827,11 @@ fn is_not_ready(error: &crate::proto::session::SessionError) -> bool {
 /// paged path (a label scan) and on the ordinary one (an aggregate). Before,
 /// the session's admission waited only for commits in flight, so the paged
 /// read opened its cursor on the durable view below the bound and was
-/// refused as not ready at once. A read that asks not to wait is refused as
-/// not ready before the sync.
+/// refused as not ready at once. An immediate read is refused as not ready
+/// before the sync.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_session_read_bounded_at_an_unsynced_write_waits_for_its_sync() {
+    use crate::proto::replication::Readiness;
     use std::time::Duration;
 
     for query in [
@@ -799,7 +840,7 @@ async fn a_session_read_bounded_at_an_unsynced_write_waits_for_its_sync() {
     ] {
         let held = HeldSync::open().await;
 
-        let no_wait = held.read(query, Some(Duration::ZERO)).await;
+        let no_wait = held.read(query, Readiness::Immediate).await;
         assert!(!held.synced(), "{query}: something synced the journal");
         match no_wait {
             Err(error) => assert!(is_not_ready(&error), "{query}: {error:?}"),
@@ -807,7 +848,7 @@ async fn a_session_read_bounded_at_an_unsynced_write_waits_for_its_sync() {
         }
 
         // Hang guard only: the read ends on the sync.
-        let waiting = held.read(query, None);
+        let waiting = held.read(query, Readiness::Unspecified);
         let sync_later = async {
             tokio::time::sleep(Duration::from_millis(300)).await;
             held.sync();
@@ -832,4 +873,155 @@ async fn a_session_read_bounded_at_an_unsynced_write_waits_for_its_sync() {
         );
         assert!(held.synced(), "{query}: answered before the sync");
     }
+}
+
+/// A BEGIN whose causal bound is not met ends with its command's deadline:
+/// on a session with a finite statement time, a BEGIN bounded at a write the
+/// journal has not synced, followed at once by a COMMIT and nothing else,
+/// is answered DEADLINE_EXCEEDED once that time passes, with the stream
+/// still open. The bound met later does not open the transaction behind
+/// the client's back: its ID stays unknown, and the session's next command
+/// runs. Before, the start waited without its deadline, here and at a
+/// leader, and could open the transaction long after its client had been
+/// answered.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_begin_waiting_for_its_bound_ends_with_its_deadline() {
+    use crate::proto::replication::{ReadConcern, ReadConcernLevel};
+    use crate::proto::session::{
+        ClientFrame, Configure, client_frame, server_frame::Event,
+        session_service_client::SessionServiceClient,
+    };
+    use std::time::Duration;
+
+    let held = HeldSync::open().await;
+    let mut client = SessionServiceClient::connect(format!("http://{}", held.addr))
+        .await
+        .expect("connect");
+    let (send, outgoing) = tokio::sync::mpsc::channel(8);
+    let mut frames = client
+        .session(coordinode_test_fixtures::client::named(
+            tokio_stream::wrappers::ReceiverStream::new(outgoing),
+        ))
+        .await
+        .expect("session")
+        .into_inner();
+    let frame = |request_id, op| ClientFrame {
+        request_id,
+        op: Some(op),
+    };
+    let (_, txid) = drawn();
+    send.send(frame(
+        1,
+        client_frame::Op::Configure(Configure {
+            read_concern: Some(ReadConcern {
+                level: ReadConcernLevel::Majority as i32,
+                after_ts: held.written,
+                ..ReadConcern::default()
+            }),
+            statement_timeout_ms: Some(300),
+            ..Configure::default()
+        }),
+    ))
+    .await
+    .expect("send");
+    send.send(frame(
+        2,
+        client_frame::Op::Begin(Begin {
+            txid: txid.clone(),
+            ..Begin::default()
+        }),
+    ))
+    .await
+    .expect("send");
+    send.send(frame(
+        3,
+        client_frame::Op::Commit(Commit {
+            txid: txid.clone(),
+            ..Commit::default()
+        }),
+    ))
+    .await
+    .expect("send");
+
+    // The answers to `ids`, in any order, each the request's final event;
+    // a hang guard only, the deadline ends the begin.
+    type Answers = std::collections::HashMap<u64, Result<(), crate::proto::session::SessionError>>;
+    async fn wait_for(
+        frames: &mut tonic::Streaming<crate::proto::session::ServerFrame>,
+        answers: &mut Answers,
+        ids: &[u64],
+    ) {
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while !ids.iter().all(|id| answers.contains_key(id)) {
+                let frame = frames
+                    .message()
+                    .await
+                    .expect("a frame")
+                    .expect("the stream stays open");
+                match frame.event {
+                    Some(Event::Error(error)) => {
+                        answers.insert(frame.request_id, Err(error));
+                    }
+                    Some(Event::CursorEnd(_) | Event::Committed(_)) => {
+                        answers.insert(frame.request_id, Ok(()));
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("each answer arrives");
+    }
+    let mut answers = Answers::new();
+    wait_for(&mut frames, &mut answers, &[2]).await;
+    assert!(!held.synced(), "something synced the journal");
+    match answers.get(&2) {
+        Some(Err(error)) => assert_eq!(
+            error.code,
+            Code::DeadlineExceeded as u32,
+            "the begin ends with its deadline: {error:?}"
+        ),
+        other => panic!("the begin was not refused: {other:?}"),
+    }
+
+    // The bound is met only now: the transaction must not open.
+    held.sync();
+    wait_for(&mut frames, &mut answers, &[3]).await;
+    assert!(
+        matches!(answers.get(&3), Some(Err(_))),
+        "the commit of a transaction that never opened: {:?}",
+        answers.get(&3)
+    );
+    send.send(frame(
+        4,
+        client_frame::Op::Commit(Commit {
+            txid,
+            ..Commit::default()
+        }),
+    ))
+    .await
+    .expect("send");
+    send.send(frame(
+        5,
+        client_frame::Op::Execute(Execute {
+            query: "RETURN 1 AS one".to_owned(),
+            ..Execute::default()
+        }),
+    ))
+    .await
+    .expect("send");
+    wait_for(&mut frames, &mut answers, &[4, 5]).await;
+    match answers.get(&4) {
+        Some(Err(error)) => assert_eq!(
+            error.code,
+            Code::NotFound as u32,
+            "the transaction stays unknown after its bound is met: {error:?}"
+        ),
+        other => panic!("a transaction opened after its begin was refused: {other:?}"),
+    }
+    assert!(
+        matches!(answers.get(&5), Some(Ok(()))),
+        "the session's next command runs: {:?}",
+        answers.get(&5)
+    );
 }

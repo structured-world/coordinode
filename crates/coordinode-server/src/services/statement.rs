@@ -198,12 +198,13 @@ impl StatementExecutor {
     pub(crate) async fn await_start_bound(
         &self,
         after_ts: Option<u64>,
+        level: Option<coordinode_core::txn::read_concern::ReadConcernLevel>,
         readiness: coordinode_core::txn::read_concern::Readiness,
         deadline: Option<Instant>,
         cancel: Option<&coordinode_core::budget::CancelFlag>,
     ) -> Result<(), DatabaseError> {
         self.admitter
-            .await_start_bound(after_ts, readiness, deadline, cancel)
+            .await_start_bound(after_ts, level, readiness, deadline, cancel)
             .await
     }
 

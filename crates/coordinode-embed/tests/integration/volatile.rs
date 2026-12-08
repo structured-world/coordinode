@@ -318,14 +318,13 @@ fn a_durable_causal_read_waits_for_its_bound_to_sync() {
     );
 }
 
-/// A durable causal probe whose bound is an unsynced write is refused as not
-/// ready when its allowance runs out, naming a readable timestamp below the
+/// An immediate durable causal read whose bound is an unsynced write is
+/// refused as not ready at once, naming a readable timestamp below the
 /// write; a `local` read with the same bound sees the write at once.
 #[test]
-fn a_durable_causal_probe_over_an_unsynced_write_is_not_ready() {
+fn an_immediate_durable_causal_read_over_an_unsynced_write_is_not_ready() {
     use coordinode_core::txn::read_concern::Readiness;
     use coordinode_embed::db::StatementOptions;
-    use std::time::Duration;
 
     let dir = tempdir().unwrap();
     let mut db = open_flusher_held(dir.path());
@@ -335,7 +334,7 @@ fn a_durable_causal_probe_over_an_unsynced_write_is_not_ready() {
         read_concern: Some(ReadConcern {
             level,
             after_ts: Some(written),
-            readiness: Readiness::Probe(Duration::from_millis(50)),
+            readiness: Readiness::Immediate,
             ..ReadConcern::default()
         }),
         ..StatementOptions::default()

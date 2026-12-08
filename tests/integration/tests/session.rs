@@ -84,7 +84,6 @@ fn execute_after_ts(request_id: u64, query: &str, after_ts: u64) -> ClientFrame 
             read_concern: Some(ReadConcern {
                 level: 2, // MAJORITY
                 after_ts,
-                wait_ms: Some(10_000),
                 ..Default::default()
             }),
             ..Default::default()
