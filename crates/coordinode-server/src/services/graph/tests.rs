@@ -398,20 +398,21 @@ async fn get_node_reads_its_version_where_a_durable_read_chose_its_snapshot() {
         .into_inner();
 
     // An unsynced commit after it: a durable read now chooses a snapshot
-    // below the present.
-    let unsynced = {
-        let mut db = database.write();
-        db.set_write_concern(WriteConcern::memory());
-        db.execute_cypher_full("CREATE (:Traffic)", None, None, None, None)
+    // below the present. Anything else syncing the journal in between (a
+    // background writer may) leaves the commit synced, which the store is
+    // free to do; the setup then writes another.
+    let engine = database.read().engine_shared();
+    database.write().set_write_concern(WriteConcern::memory());
+    let unsynced = (0..20).find_map(|_| {
+        let ts = database
+            .write()
+            .execute_cypher_full("CREATE (:Traffic)", None, None, None, None)
             .expect("unsynced write")
             .commit_ts()
-            .expect("committed")
-    };
-    let engine = database.read().engine_shared();
-    assert!(
-        engine.pending_commits().durable_ceiling() <= unsynced,
-        "the traffic commit is still unsynced"
-    );
+            .expect("committed");
+        (engine.pending_commits().durable_ceiling() <= ts).then_some(ts)
+    });
+    assert!(unsynced.is_some(), "a traffic commit stays unsynced");
 
     // The journal syncs once the read has pinned its snapshot.
     let synced = Arc::new(std::sync::atomic::AtomicBool::new(false));
