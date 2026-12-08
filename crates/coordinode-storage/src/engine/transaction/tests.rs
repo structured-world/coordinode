@@ -3047,3 +3047,75 @@ mod overlap_wait {
         );
     }
 }
+
+/// A label's schema belongs to its namespace, so a candidate published for a
+/// label in one namespace keeps out the writers of that label there and
+/// nowhere else: a label of the same name in another namespace is another
+/// schema. Before, the claim named the label alone, and a commit writing
+/// under it in one namespace was refused while another namespace published a
+/// first schema of its own label of that name.
+#[test]
+fn a_schema_publication_keeps_out_writers_of_its_own_namespace_only() {
+    use coordinode_core::txn::invariant::{Claim, ClaimPredicate};
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = StorageConfig::with_endpoints(vec![EndpointConfig::new(
+        "default",
+        dir.path().to_string_lossy().as_ref(),
+        Media::Hdd,
+        Durability::Durable,
+        Tier::Warm,
+    )]);
+    let oracle = Arc::new(TimestampOracle::new());
+    let deployment =
+        crate::engine::core::Deployment::open_with_oracle(&config, oracle.clone()).unwrap();
+    let a = deployment
+        .engine(deployment.create_namespace("a").unwrap())
+        .unwrap();
+    let b = deployment
+        .engine(deployment.create_namespace("b").unwrap())
+        .unwrap();
+    let wc = WriteConcern::default();
+    let ctx = CommitContext {
+        write_concern: &wc,
+        pipeline: None,
+        id_gen: None,
+    };
+
+    // Namespace b publishes a candidate schema of `Doc`, its commit in
+    // flight: its claim is reserved.
+    let publisher = mvcc_txn(&b, &oracle);
+    let mut publication = ClaimSet::new();
+    publication.insert(Claim::new(
+        publisher.label_schema_scope("Doc"),
+        ClaimPredicate::CandidatePublished { revision: 1 },
+        publisher.schema_generation(),
+    ));
+    let held = deployment
+        .claim_registry()
+        .reserve_attempt(&publication)
+        .expect("the publication holds its claim");
+
+    let writer = |engine| {
+        let mut txn = mvcc_txn(engine, &oracle);
+        txn.note_label_schema_read("Doc", 0);
+        txn.put(Partition::Node, b"doc-1", b"v").unwrap();
+        txn
+    };
+    writer(&a)
+        .commit(&ctx)
+        .expect("a publication in another namespace does not hold this label");
+    let err = writer(&b)
+        .commit(&ctx)
+        .expect_err("the publication keeps writers of its own namespace out");
+    assert!(
+        matches!(err, CommitError::InvariantRefused { .. }),
+        "{err:?}"
+    );
+    drop(held);
+    assert_eq!(
+        a.get(Partition::Node, b"doc-1").unwrap().as_deref(),
+        Some(&b"v"[..])
+    );
+    assert_eq!(b.get(Partition::Node, b"doc-1").unwrap(), None);
+}

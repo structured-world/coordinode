@@ -27,6 +27,7 @@ use alloc::vec::Vec;
 use crate::graph::node::NodeId;
 use crate::index::derive::IndexInterpretation;
 use crate::index::identity::GenerationId;
+use crate::namespace::NamespaceId;
 
 /// Which direction of an edge type a scope covers.
 #[derive(
@@ -151,8 +152,14 @@ pub enum ClaimScope {
     /// particular row rather than a graph shape.
     Record(Vec<u8>),
     /// The schema of one node label: what a node whose primary label it is
-    /// must satisfy.
-    LabelSchema(String),
+    /// must satisfy. A label's schema belongs to its namespace's catalog, so
+    /// labels of one name in two namespaces are two schemas.
+    LabelSchema {
+        /// The namespace whose catalog holds the schema.
+        namespace: NamespaceId,
+        /// The label.
+        label: String,
+    },
     /// One value of a unique index generation, as its entries encode it.
     /// Every attempt that gives a node this value claims it, whatever
     /// representation or maintenance epoch it writes through.
@@ -586,7 +593,16 @@ impl ClaimScope {
                 },
             ) => s1 == s2 && g1 == g2 && t1 == t2,
             (Record(a), Record(b)) => a == b,
-            (LabelSchema(a), LabelSchema(b)) => a == b,
+            (
+                LabelSchema {
+                    namespace: n1,
+                    label: l1,
+                },
+                LabelSchema {
+                    namespace: n2,
+                    label: l2,
+                },
+            ) => n1 == n2 && l1 == l2,
             (
                 UniqueValue {
                     generation: g1,

@@ -659,7 +659,16 @@ fn store_label_schema(
 }
 
 fn schema_claim(label: &str, predicate: ClaimPredicate) -> Claim {
-    Claim::new(ClaimScope::LabelSchema(label.to_string()), predicate, GEN)
+    // Evaluation reads the schema in the evaluating engine's own namespace,
+    // whatever namespace the scope names.
+    Claim::new(
+        ClaimScope::LabelSchema {
+            namespace: coordinode_core::namespace::NamespaceId::from_raw(1),
+            label: label.to_string(),
+        },
+        predicate,
+        GEN,
+    )
 }
 
 /// A write validated under the schema it read stays admissible only while

@@ -738,10 +738,11 @@ impl<'a> LocalSchemaStore<'a> {
 
 /// State that `txn` makes `revision` the schema of `label` (`0` removes it).
 fn claim_activation(txn: &mut Transaction, label: &str, revision: u64) {
-    use coordinode_core::txn::invariant::{Claim, ClaimPredicate, ClaimScope};
+    use coordinode_core::txn::invariant::{Claim, ClaimPredicate};
     let generation = txn.schema_generation();
+    let scope = txn.label_schema_scope(label);
     txn.claim(Claim::new(
-        ClaimScope::LabelSchema(label.to_string()),
+        scope,
         ClaimPredicate::SchemaActivated { revision },
         generation,
     ));
@@ -1234,11 +1235,12 @@ impl SchemaStore for LocalSchemaStore<'_> {
         txn: &mut Transaction,
         schema: &LabelSchema,
     ) -> StoreResult<()> {
-        use coordinode_core::txn::invariant::{Claim, ClaimPredicate, ClaimScope};
+        use coordinode_core::txn::invariant::{Claim, ClaimPredicate};
         self.save_label_admitting_txn(txn, schema)?;
         let generation = txn.schema_generation();
+        let scope = txn.label_schema_scope(&schema.name);
         txn.claim(Claim::new(
-            ClaimScope::LabelSchema(schema.name.clone()),
+            scope,
             ClaimPredicate::CandidatePublished {
                 revision: schema.schema_revision,
             },

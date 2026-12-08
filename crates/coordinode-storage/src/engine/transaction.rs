@@ -1826,9 +1826,9 @@ impl<'a> Transaction<'a> {
                 }
                 Verdict::Violates(violation) => {
                     let label = match &claim.scope {
-                        coordinode_core::txn::invariant::ClaimScope::LabelSchema(label) => {
-                            label.clone()
-                        }
+                        coordinode_core::txn::invariant::ClaimScope::LabelSchema {
+                            label, ..
+                        } => label.clone(),
                         other => format!("{other:?}"),
                     };
                     return Err(CommitError::CandidateViolation {
@@ -1981,7 +1981,7 @@ impl<'a> Transaction<'a> {
     /// schema still being the one in force; if it only reads, on nothing.
     pub fn note_label_schema_read(&mut self, label: &str, revision: u64) {
         self.schema_reads.insert(Claim::new(
-            coordinode_core::txn::invariant::ClaimScope::LabelSchema(label.to_string()),
+            self.label_schema_scope(label),
             coordinode_core::txn::invariant::ClaimPredicate::SchemaRead { revision },
             self.schema_generation,
         ));
@@ -1992,10 +1992,20 @@ impl<'a> Transaction<'a> {
     /// it writes under the label must satisfy the candidate too.
     pub fn note_label_candidate_read(&mut self, label: &str, revision: u64) {
         self.schema_reads.insert(Claim::new(
-            coordinode_core::txn::invariant::ClaimScope::LabelSchema(label.to_string()),
+            self.label_schema_scope(label),
             coordinode_core::txn::invariant::ClaimPredicate::CandidateAdmits { revision },
             self.schema_generation,
         ));
+    }
+
+    /// The claim scope of `label`'s schema in the namespace this attempt
+    /// reads and writes.
+    #[must_use]
+    pub fn label_schema_scope(&self, label: &str) -> coordinode_core::txn::invariant::ClaimScope {
+        coordinode_core::txn::invariant::ClaimScope::LabelSchema {
+            namespace: self.engine.namespace(),
+            label: label.to_string(),
+        }
     }
 
     /// Replace the trend each bound claim was stated with by the one this

@@ -356,7 +356,7 @@ impl<'a> Evaluation<'a> {
             // write to its pointer or to the revision it named since then is a
             // different schema, including a property edited in place at the
             // same revision.
-            (ClaimScope::LabelSchema(label), ClaimPredicate::SchemaRead { revision }) => {
+            (ClaimScope::LabelSchema { label, .. }, ClaimPredicate::SchemaRead { revision }) => {
                 label_schema_unchanged(engine, label, *revision, unseen_from)
             }
 
@@ -364,29 +364,31 @@ impl<'a> Evaluation<'a> {
             // them must satisfy it. The registry keeps writers validated under
             // the old schema out while this runs, and those that committed
             // before are in the state read here.
-            (ClaimScope::LabelSchema(label), ClaimPredicate::SchemaActivated { revision }) => {
-                label_schema_admits_stored_nodes(engine, label, *revision, staged_points)
-            }
+            (
+                ClaimScope::LabelSchema { label, .. },
+                ClaimPredicate::SchemaActivated { revision },
+            ) => label_schema_admits_stored_nodes(engine, label, *revision, staged_points),
 
             // Publishing a candidate decides nothing over the data: its proof
             // does, after the commit. The registry is what keeps writers
             // under the previous revision out while it lands.
-            (ClaimScope::LabelSchema(_), ClaimPredicate::CandidatePublished { .. }) => {
+            (ClaimScope::LabelSchema { .. }, ClaimPredicate::CandidatePublished { .. }) => {
                 Ok(Verdict::Holds)
             }
 
             // The proof of a candidate covers what was stored when it began;
             // a node written after it is held to the candidate here, so the
             // records read are only the attempt's own.
-            (ClaimScope::LabelSchema(label), ClaimPredicate::CandidateAdmits { revision }) => {
-                candidate_admits_written_nodes(
-                    engine,
-                    label,
-                    *revision,
-                    staged_points,
-                    self.node_deltas,
-                )
-            }
+            (
+                ClaimScope::LabelSchema { label, .. },
+                ClaimPredicate::CandidateAdmits { revision },
+            ) => candidate_admits_written_nodes(
+                engine,
+                label,
+                *revision,
+                staged_points,
+                self.node_deltas,
+            ),
 
             // A published index answers for the value through its entries,
             // one per owner, as they stand committed now and as the attempt

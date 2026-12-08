@@ -1153,7 +1153,10 @@ fn a_schema_change_waits_for_a_conflicting_commit_in_flight() {
     // release of its claims.
     let mut claims = ClaimSet::new();
     claims.insert(Claim::new(
-        ClaimScope::LabelSchema("User".to_string()),
+        ClaimScope::LabelSchema {
+            namespace: db.engine().namespace(),
+            label: "User".to_string(),
+        },
         ClaimPredicate::SchemaActivated { revision: 1 },
         0,
     ));

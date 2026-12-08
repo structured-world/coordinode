@@ -564,11 +564,33 @@ fn an_attempt_with_no_claims_blocks_nothing() {
 }
 
 fn label_schema(name: &str, predicate: ClaimPredicate) -> ClaimSet {
+    label_schema_in(1, name, predicate)
+}
+
+fn label_schema_in(namespace: u64, name: &str, predicate: ClaimPredicate) -> ClaimSet {
     set(vec![Claim::new(
-        ClaimScope::LabelSchema(name.to_string()),
+        ClaimScope::LabelSchema {
+            namespace: crate::namespace::NamespaceId::from_raw(namespace),
+            label: name.to_string(),
+        },
         predicate,
         GEN,
     )])
+}
+
+/// A label's schema belongs to its namespace: a publication or activation
+/// of a label in one namespace excludes the writers of that label there and
+/// coexists with writers of a label of the same name in another.
+#[test]
+fn label_schemas_of_one_name_in_two_namespaces_are_apart() {
+    let publication = label_schema_in(2, "Doc", ClaimPredicate::CandidatePublished { revision: 1 });
+    let activation = label_schema_in(2, "Doc", ClaimPredicate::SchemaActivated { revision: 1 });
+    let other = label_schema_in(1, "Doc", ClaimPredicate::SchemaRead { revision: 3 });
+    let same = label_schema_in(2, "Doc", ClaimPredicate::SchemaRead { revision: 0 });
+    assert!(publication.compatible_with(&other));
+    assert!(other.compatible_with(&activation));
+    assert!(!publication.compatible_with(&same));
+    assert!(!same.compatible_with(&activation));
 }
 
 /// Two attempts taking one unique value, or two values, are not kept apart
