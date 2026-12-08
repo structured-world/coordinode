@@ -9,7 +9,10 @@
 //   its README and guide;
 // - a standalone workspace that builds the workspace crates by path (the
 //   benchmarks, built `--locked`) has its lockfile record their new versions,
-//   every other locked package kept as it was.
+//   every other locked package kept as it was;
+// - so does the client example, whose lockfile CI builds `--locked` with the
+//   client source patched in over the registry package: it is refreshed under
+//   the same patch.
 //
 // The changes are committed and pushed to that branch, so the PR carries them.
 import { execFileSync } from "node:child_process";
@@ -26,6 +29,11 @@ const CLIENT_DOCS = ["crates/coordinode-client/README.md", "docs/sdk/rust.md"];
 // Standalone workspaces with a committed lockfile that depend on workspace
 // crates by path.
 const PATH_LOCKED = ["benches/vector-ann"];
+// Standalone workspaces with a committed lockfile that CI builds with a
+// workspace crate patched in over its registry package.
+const PATCH_LOCKED: { workspace: string; patch: Patch }[] = [
+  { workspace: "examples/rust-client", patch: { name: "coordinode-client", path: "crates/coordinode-client" } },
+];
 const REPOSITORY = "structured-world/coordinode";
 
 /** The caret requirement admitting `version` and its compatible releases: `0.10.0` gives `0.10`. */
@@ -70,19 +78,23 @@ export function updateClientSnippet(text: string, version: string, path: string)
   return text.replace(line, `$1"${requirementFor(version)}"`);
 }
 
+/** A registry package replaced by the crate at `path` under the checkout root. */
+export type Patch = { name: string; path: string };
+
 /**
  * Bring the lockfile of the standalone `workspace` under `root` to the versions
- * of the path crates it builds; true when it changed. Resolving without
- * `--locked` rewrites only the entries that no longer match their manifests, so
- * registry packages keep their locked versions.
+ * of the path crates it builds, with `patch` applied as CI applies it; true when
+ * it changed. Resolving without `--locked` rewrites only the entries that no
+ * longer match their manifests, so registry packages keep their locked versions.
  */
-export function refreshLock(root: string, workspace: string): boolean {
+export function refreshLock(root: string, workspace: string, patch?: Patch): boolean {
   const lock = join(root, workspace, "Cargo.lock");
   const before = readFileSync(lock);
-  execFileSync("cargo", ["tree", "--quiet", "--depth", "0", "--manifest-path", join(root, workspace, "Cargo.toml")], {
-    cwd: root,
-    stdio: ["ignore", "ignore", "inherit"],
-  });
+  const args = ["tree", "--quiet", "--depth", "0", "--manifest-path", join(root, workspace, "Cargo.toml")];
+  if (patch !== undefined) {
+    args.push("--config", `patch.crates-io.${patch.name}.path='${join(root, patch.path)}'`);
+  }
+  execFileSync("cargo", args, { cwd: root, stdio: ["ignore", "ignore", "inherit"] });
   return !readFileSync(lock).equals(before);
 }
 
@@ -129,6 +141,9 @@ function main(): void {
   for (const doc of CLIENT_DOCS) rewrite(doc, (text) => updateClientSnippet(text, version, doc));
   for (const workspace of PATH_LOCKED) {
     if (refreshLock(root, workspace)) changed.push(`${workspace}/Cargo.lock`);
+  }
+  for (const { workspace, patch } of PATCH_LOCKED) {
+    if (refreshLock(root, workspace, patch)) changed.push(`${workspace}/Cargo.lock`);
   }
   if (changed.length === 0) {
     console.log(`the builds outside the workspace already take ${version}`);

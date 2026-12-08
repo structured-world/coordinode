@@ -97,6 +97,69 @@ describe("path lock", () => {
       rmSync(root, { recursive: true, force: true });
     }
   });
+
+  test("a crate patched in over its registry package is recorded under the patch", () => {
+    // The client example takes the client by registry version and CI builds it
+    // `--locked` with the source patched in. The release bumps both the crate
+    // and the example's requirement; a lock left on the previous version
+    // refuses the build, as it did on a release PR.
+    const root = mkdtempSync(join(tmpdir(), "coordinode-release-test-"));
+    const offline = process.env.CARGO_NET_OFFLINE;
+    process.env.CARGO_NET_OFFLINE = "true";
+    try {
+      const crate = (version: string) => `[package]\nname = "lib"\nversion = "${version}"\nedition = "2024"\n`;
+      const example = (requirement: string) =>
+        '[workspace]\n\n[package]\nname = "example"\nversion = "0.1.0"\n' +
+        `edition = "2024"\n\n[dependencies]\nlib = "${requirement}"\n`;
+      const patch = { name: "lib", path: "lib" };
+      const patchConfig = `patch.crates-io.lib.path='${join(root, "lib")}'`;
+      const lockedBuild = () =>
+        spawnSync(
+          "cargo",
+          [
+            "tree",
+            "--quiet",
+            "--locked",
+            "--offline",
+            "--depth",
+            "0",
+            "--manifest-path",
+            join(root, "example/Cargo.toml"),
+            "--config",
+            patchConfig,
+          ],
+          { encoding: "utf8" },
+        ).status;
+      write(root, "lib/Cargo.toml", crate("0.1.0"));
+      write(root, "lib/src/lib.rs", "");
+      write(root, "example/Cargo.toml", example("0.1"));
+      write(root, "example/src/main.rs", "fn main() {}\n");
+      execFileSync("cargo", [
+        "generate-lockfile",
+        "--offline",
+        "--manifest-path",
+        join(root, "example/Cargo.toml"),
+        "--config",
+        patchConfig,
+      ]);
+      assert.equal(lockedBuild(), 0);
+      assert.equal(refreshLock(root, "example", patch), false, "a lock that matches stays");
+
+      // The release: the crate and the example's requirement move together.
+      write(root, "lib/Cargo.toml", crate("0.2.0"));
+      write(root, "example/Cargo.toml", example("0.2"));
+      assert.notEqual(lockedBuild(), 0);
+
+      assert.equal(refreshLock(root, "example", patch), true);
+      assert.ok(readFileSync(join(root, "example/Cargo.lock"), "utf8").includes('name = "lib"\nversion = "0.2.0"'));
+      assert.equal(lockedBuild(), 0);
+      assert.equal(refreshLock(root, "example", patch), false, "nothing left to bring");
+    } finally {
+      if (offline === undefined) delete process.env.CARGO_NET_OFFLINE;
+      else process.env.CARGO_NET_OFFLINE = offline;
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("release PR", () => {
