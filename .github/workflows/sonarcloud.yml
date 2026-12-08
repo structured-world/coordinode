@@ -34,13 +34,15 @@ jobs:
           ref: ${{ github.event.workflow_run.head_sha }}
           # New-code detection compares against the history of main.
           fetch-depth: 0
-      - name: Take the coverage report of the CI run
-        # A CI run whose tests failed may have kept none; the analysis then
-        # runs without coverage and its quality gate reports that.
+      - name: Take the coverage reports of the CI run
+        # One report per part of the test run. A CI run whose tests failed
+        # may have kept none; the analysis then runs without coverage and its
+        # quality gate reports that.
         uses: actions/download-artifact@v4
         continue-on-error: true
         with:
-          name: coverage-lcov
+          pattern: coverage-lcov-*
+          merge-multiple: true
           run-id: ${{ github.event.workflow_run.id }}
           github-token: ${{ github.token }}
       # Right before the scan: the token it issues lives thirty minutes.
@@ -51,7 +53,7 @@ jobs:
         uses: SonarSource/sonarqube-scan-action@v8
         with:
           args: >
-            -Dsonar.rust.lcov.reportPaths=lcov.info
+            -Dsonar.rust.lcov.reportPaths=lcov-1.info,lcov-2.info,lcov-3.info
             -Dsonar.scm.revision=${{ github.event.workflow_run.head_sha }}
             -Dsonar.pullrequest.key=${{ github.event.workflow_run.pull_requests[0].number }}
             -Dsonar.pullrequest.branch=${{ github.event.workflow_run.pull_requests[0].head.ref }}
@@ -61,6 +63,6 @@ jobs:
         uses: SonarSource/sonarqube-scan-action@v8
         with:
           args: >
-            -Dsonar.rust.lcov.reportPaths=lcov.info
+            -Dsonar.rust.lcov.reportPaths=lcov-1.info,lcov-2.info,lcov-3.info
             -Dsonar.scm.revision=${{ github.event.workflow_run.head_sha }}
             -Dsonar.branch.name=${{ github.event.workflow_run.head_branch }}

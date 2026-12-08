@@ -102,8 +102,15 @@ jobs:
         run: cargo doc --no-deps --workspace --all-features
 
   test:
-    name: Test
+    name: Test (${{ matrix.shard }}/3)
+    # The suite runs in three parts on three runners, each building the
+    # workspace and running every third test: one runner took twenty
+    # minutes, most of it running tests on its few cores.
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
     env:
       # The workflow's RUSTFLAGS replaces the project's cargo config, which
       # links with mold on Linux; the linker flags are repeated here.
@@ -159,20 +166,23 @@ jobs:
         # binary beside the test binaries, where the harness finds it.
         env:
           COORDINODE_TEST_RAFT_GENEROUS_TIMEOUTS: "1"
-        run: cargo nextest run --locked --all-features --workspace
+        run: cargo nextest run --locked --all-features --workspace --partition count:${{ matrix.shard }}/3
       - name: Run doc tests
-        # The doc tests link the instrumented libraries, so they carry the
-        # profiling runtime too.
+        # Once, in the first part. The doc tests link the instrumented
+        # libraries, so they carry the profiling runtime too.
+        if: matrix.shard == 1
         env:
           RUSTDOCFLAGS: "-C instrument-coverage"
         run: cargo test --locked --doc --all-features
       - name: Write the coverage report
-        run: cargo llvm-cov report --lcov --output-path lcov.info
+        # Each part reports what its tests covered; the code analysis reads
+        # the three reports together.
+        run: cargo llvm-cov report --lcov --output-path lcov-${{ matrix.shard }}.info
       - name: Keep the coverage report for the code analysis
         uses: actions/upload-artifact@v4
         with:
-          name: coverage-lcov
-          path: lcov.info
+          name: coverage-lcov-${{ matrix.shard }}
+          path: lcov-${{ matrix.shard }}.info
           retention-days: 7
           if-no-files-found: error
 
@@ -215,10 +225,16 @@ jobs:
         run: cargo nextest run --locked -P slow --all-features --workspace
 
   test-windows:
-    name: Test (Windows)
+    name: Test (Windows ${{ matrix.shard }}/5)
     # File locking, path handling and socket teardown differ on Windows, and a
-    # divergence there shows up only when the suite runs on it.
+    # divergence there shows up only when the suite runs on it. A test that
+    # opens a store costs several times its Linux time there, so the suite
+    # runs in five parts on five runners.
     runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5]
     env:
       # A product embedding the library links the C runtime statically; build
       # and test the same way.
@@ -251,12 +267,13 @@ jobs:
         # cargo build the binary beside the test binaries.
         env:
           COORDINODE_TEST_RAFT_GENEROUS_TIMEOUTS: "1"
-        run: cargo nextest run --locked --all-features --workspace
+        run: cargo nextest run --locked --all-features --workspace --partition count:${{ matrix.shard }}/5
       - name: Run doc tests
+        if: matrix.shard == 1
         run: cargo test --locked --doc --all-features
 
   test-macos:
-    name: Test (macOS ${{ matrix.target }})
+    name: Test (macOS ${{ matrix.target }} ${{ matrix.shard }}/2)
     # The crates a product embedding the database or talking to it links, on
     # both Mac architectures: the engine, replication, the session core and
     # the driver. The runner is Arm; the Intel build runs its tests under
@@ -267,6 +284,8 @@ jobs:
       fail-fast: false
       matrix:
         target: [aarch64-apple-darwin, x86_64-apple-darwin]
+        # Two parts per target: the Intel build's tests run translated.
+        shard: [1, 2]
     env:
       CRATES: -p coordinode-embed -p coordinode-storage -p coordinode-raft -p coordinode-query -p coordinode-replicate -p coordinode-session -p coordinode-client
     steps:
@@ -291,8 +310,9 @@ jobs:
         # other test jobs.
         env:
           COORDINODE_TEST_RAFT_GENEROUS_TIMEOUTS: "1"
-        run: cargo nextest run --all-features --target ${{ matrix.target }} $CRATES
+        run: cargo nextest run --all-features --target ${{ matrix.target }} $CRATES --partition count:${{ matrix.shard }}/2
       - name: Run doc tests
+        if: matrix.shard == 1
         run: cargo test --doc --all-features --target ${{ matrix.target }} $CRATES
 
   embedded-without-replication:
@@ -370,7 +390,9 @@ jobs:
   build:
     name: Build
     runs-on: ubuntu-latest
-    needs: [fmt, clippy, test]
+    # Beside the tests, not after them: the release build depends on no test
+    # result, and waiting for them put its sixteen minutes after theirs.
+    needs: [fmt, clippy]
     env:
       # See the `test` job: linked with mold.
       RUSTFLAGS: "-D warnings -C linker-features=-lld -C link-arg=-fuse-ld=mold"
