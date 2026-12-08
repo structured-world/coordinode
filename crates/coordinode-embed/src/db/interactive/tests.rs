@@ -1633,13 +1633,12 @@ fn a_host_commit_waits_no_longer_than_its_command_time() {
     drop(held);
 }
 
-/// A start cancelled while it waits to publish its transaction opens
-/// nothing: with the registry's lock held, a begin whose bound is already
-/// met reaches the lock and waits there; cancelled meanwhile and then let
-/// through, it is refused as cancelled and the same ID stays unknown. A
-/// start past its deadline there is refused the same way. Before, the start
-/// decided only before it took the lock and published the transaction once
-/// it had it.
+/// A start cancelled before it publishes its transaction opens nothing:
+/// with the registry's lock held, a begin whose bound is already met cannot
+/// get past it; cancelled before the lock is let go, it is refused as
+/// cancelled and the same ID stays unknown. A start whose deadline passes
+/// while the lock is held is refused the same way. Before, the start decided
+/// only on its way in and published the transaction once it had the lock.
 #[test]
 fn a_start_cancelled_while_it_waits_to_publish_opens_nothing() {
     use coordinode_core::budget::{BudgetStop, CancelFlag};
@@ -1659,8 +1658,7 @@ fn a_start_cancelled_while_it_waits_to_publish_opens_nothing() {
                 },
             )
         });
-        // Let the start reach the lock before it is cancelled.
-        std::thread::sleep(Duration::from_millis(200));
+        // Cancelled while the lock it needs is held, wherever it has got.
         cancel.cancel();
         drop(held);
         start.join().expect("the start's thread")
@@ -1674,19 +1672,23 @@ fn a_start_cancelled_while_it_waits_to_publish_opens_nothing() {
     db.rollback_transaction(id).expect("rollback");
 
     let late = crate::db::draw_transaction_id();
+    // Fixed before the start exists, so the lock is let go only once it has
+    // passed, however late the start's thread runs.
+    let deadline = Instant::now() + Duration::from_millis(100);
     let begun = std::thread::scope(|scope| {
         let held = db.interactive.contexts.lock();
         let start = scope.spawn(|| {
             db.begin_transaction_as(
                 late,
                 &TransactionOptions {
-                    deadline: Some(Instant::now() + Duration::from_millis(100)),
+                    deadline: Some(deadline),
                     ..TransactionOptions::trusted()
                 },
             )
         });
-        // Past the start's deadline before it gets the lock.
-        std::thread::sleep(Duration::from_millis(300));
+        while Instant::now() <= deadline {
+            std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+        }
         drop(held);
         start.join().expect("the start's thread")
     });
