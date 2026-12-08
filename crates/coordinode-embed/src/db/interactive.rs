@@ -779,6 +779,12 @@ impl Database {
             if contexts.contains_key(&id) || self.interactive.ended_with(&id).is_some() {
                 return Err(DatabaseError::TransactionIdInUse(id));
             }
+            // The start's last decision, where it publishes the transaction:
+            // cancelled or past its deadline by now, even while it waited for
+            // this lock, it opens nothing, its caller having been answered.
+            if let Some(budget) = &budget {
+                budget.check()?;
+            }
             contexts.insert(id, context);
         }
         if let Some(begun) = &self.interactive_begun {

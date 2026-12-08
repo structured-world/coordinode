@@ -370,18 +370,6 @@ pub fn begin(
     deadline: Option<std::time::Instant>,
     cancel: Option<&CancelFlag>,
 ) -> Result<(), DatabaseError> {
-    // A start cancelled, or past its deadline, by the time it would open
-    // opens nothing: its caller has been answered already.
-    if cancel.is_some_and(CancelFlag::is_cancelled) {
-        return Err(DatabaseError::Budget(
-            coordinode_core::budget::BudgetStop::Cancelled,
-        ));
-    }
-    if deadline.is_some_and(|until| std::time::Instant::now() >= until) {
-        return Err(DatabaseError::Budget(
-            coordinode_core::budget::BudgetStop::Deadline,
-        ));
-    }
     // A routed start reaches a replicated member, whose wait ran in its read
     // fence; what is left is the moment a commit of the bound's prefix is
     // applied before its writer withdraws it. An ordinary start waits that

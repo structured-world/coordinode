@@ -1632,3 +1632,68 @@ fn a_host_commit_waits_no_longer_than_its_command_time() {
     );
     drop(held);
 }
+
+/// A start cancelled while it waits to publish its transaction opens
+/// nothing: with the registry's lock held, a begin whose bound is already
+/// met reaches the lock and waits there; cancelled meanwhile and then let
+/// through, it is refused as cancelled and the same ID stays unknown. A
+/// start past its deadline there is refused the same way. Before, the start
+/// decided only before it took the lock and published the transaction once
+/// it had it.
+#[test]
+fn a_start_cancelled_while_it_waits_to_publish_opens_nothing() {
+    use coordinode_core::budget::{BudgetStop, CancelFlag};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = Database::open(dir.path()).expect("open");
+    let id = crate::db::draw_transaction_id();
+    let cancel = CancelFlag::new();
+    let begun = std::thread::scope(|scope| {
+        let held = db.interactive.contexts.lock();
+        let start = scope.spawn(|| {
+            db.begin_transaction_as(
+                id,
+                &TransactionOptions {
+                    cancel: Some(cancel.clone()),
+                    ..TransactionOptions::trusted()
+                },
+            )
+        });
+        // Let the start reach the lock before it is cancelled.
+        std::thread::sleep(Duration::from_millis(200));
+        cancel.cancel();
+        drop(held);
+        start.join().expect("the start's thread")
+    });
+    assert!(
+        matches!(begun, Err(DatabaseError::Budget(BudgetStop::Cancelled))),
+        "a start cancelled before it published its transaction opened it: {begun:?}"
+    );
+    db.begin_transaction_as(id, &TransactionOptions::trusted())
+        .expect("the same ID begins afresh: it stayed unknown");
+    db.rollback_transaction(id).expect("rollback");
+
+    let late = crate::db::draw_transaction_id();
+    let begun = std::thread::scope(|scope| {
+        let held = db.interactive.contexts.lock();
+        let start = scope.spawn(|| {
+            db.begin_transaction_as(
+                late,
+                &TransactionOptions {
+                    deadline: Some(Instant::now() + Duration::from_millis(100)),
+                    ..TransactionOptions::trusted()
+                },
+            )
+        });
+        // Past the start's deadline before it gets the lock.
+        std::thread::sleep(Duration::from_millis(300));
+        drop(held);
+        start.join().expect("the start's thread")
+    });
+    assert!(
+        matches!(begun, Err(DatabaseError::Budget(BudgetStop::Deadline))),
+        "a start past its deadline before it published its transaction opened it: {begun:?}"
+    );
+    db.begin_transaction_as(late, &TransactionOptions::trusted())
+        .expect("the same ID begins afresh: it stayed unknown");
+}
