@@ -15,7 +15,9 @@ use std::time::Duration;
 
 use coordinode_core::txn::timestamp::TimestampOracle;
 use coordinode_embed::Database;
-use coordinode_storage::engine::config::{Durability, EndpointConfig, Media, StorageConfig, Tier};
+use coordinode_storage::engine::config::{
+    Durability, EndpointConfig, FlushPolicy, Media, StorageConfig, Tier,
+};
 use coordinode_storage::engine::core::StorageEngine;
 use coordinode_storage::engine::local_pipeline::OwnedLocalProposalPipeline;
 use coordinode_storage::error::StorageError;
@@ -25,16 +27,22 @@ use coordinode_storage::error::StorageError;
 /// the step lets it go on once it passes.
 const PAUSE: Duration = Duration::from_secs(1);
 
-/// A database at `dir` over a store with no journal of its own.
+/// A database at `dir` over a store with no journal of its own. Its commits
+/// are not synced one by one: without a journal each would flush and sync
+/// every tree, which on a loaded host held a paused step's tail for half a
+/// minute, past the bound a backup waits for it. What these races check is
+/// held by the set of trees until the step commits, synced or not, and a
+/// backup takes the memtables with the tables.
 fn journal_less(dir: &Path) -> Arc<Database> {
     let oracle = Arc::new(TimestampOracle::new());
-    let config = StorageConfig::with_endpoints(vec![EndpointConfig::new(
+    let mut config = StorageConfig::with_endpoints(vec![EndpointConfig::new(
         "default",
         dir,
         Media::Hdd,
         Durability::Durable,
         Tier::Warm,
     )]);
+    config.flush_policy = FlushPolicy::Manual;
     let engine = Arc::new(
         StorageEngine::open_with_oracle(&config, Arc::clone(&oracle)).expect("open the store"),
     );
