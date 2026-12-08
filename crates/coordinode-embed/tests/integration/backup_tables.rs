@@ -111,13 +111,23 @@ fn a_backup_waits_for_a_drop_between_its_tree_and_its_catalog() {
 
     let (paused, started) = mpsc::channel();
     let (finished, backup_done) = mpsc::channel::<()>();
-    db.engine().set_table_dropped_hook(Some(Box::new(move || {
-        let _told = paused.send(()).is_ok();
-        let _done = backup_done.recv_timeout(PAUSE).is_ok();
+    let resumed = Arc::new(std::sync::Mutex::new(None));
+    db.engine().set_table_dropped_hook(Some(Box::new({
+        let resumed = Arc::clone(&resumed);
+        move || {
+            let _told = paused.send(()).is_ok();
+            let _done = backup_done.recv_timeout(PAUSE).is_ok();
+            *resumed.lock().unwrap() = Some(std::time::Instant::now());
+        }
     })));
     let backup = backup_racing(&db, backups.path().join("b"), started, finished);
     run(&db, "DROP TABLE Trade").expect("dropped");
-    let target = backup.join().expect("backup").expect("taken");
+    // How long the drop held the set of trees after its pause.
+    let tail = resumed.lock().unwrap().map(|at| at.elapsed());
+    let target = match backup.join().expect("backup") {
+        Ok(target) => target,
+        Err(e) => panic!("taken: {e:?}; the drop went on for {tail:?} after its pause"),
+    };
     db.engine().set_table_dropped_hook(None);
 
     open_consistent(&target, "Trade");
