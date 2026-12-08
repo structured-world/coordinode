@@ -131,6 +131,9 @@ jobs:
             echo "${CARGO_HOME:-$HOME/.cargo}/bin" >> "$GITHUB_PATH"
           fi
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          # The coverage run reads its profiles with llvm-profdata and llvm-cov.
+          components: llvm-tools-preview
       - name: Check protobuf compiler, well-known types and mold
         # The self-hosted runner gets its packages from
         # scripts/linux/provision.sh; the job cannot install them (dnf, and
@@ -159,17 +162,33 @@ jobs:
           cache-bin: "false"
       - name: Install cargo-nextest
         uses: taiki-e/install-action@nextest
+      - name: Install cargo-llvm-cov
+        uses: taiki-e/install-action@cargo-llvm-cov
       - name: Build coordinode binary (required by integration tests)
         run: cargo build --locked -p coordinode-server --all-features
-      - name: Run unit + integration tests (nextest)
+      - name: Run unit + integration tests (nextest, with coverage)
         # The self-hosted runner is shared (CI, bench, and HNSW workflows can
         # run concurrently), so CPU oversubscription can starve Raft heartbeats
         # and trigger spurious elections in the election-timing-sensitive cluster
         # tests. Give those tests generous election timeouts; production timeouts
         # (300-600ms) are unchanged.
+        # The run records line coverage, which the code analysis reads for the
+        # new-code coverage condition of its quality gate. Its build lives in a
+        # target directory of its own, so the server the integration tests
+        # start is named outright.
         env:
           COORDINODE_TEST_RAFT_GENEROUS_TIMEOUTS: "1"
-        run: cargo nextest run --all-features --workspace
+          COORDINODE_BIN: ${{ github.workspace }}/target/debug/coordinode
+        # Source paths are written relative to the workspace root, since the
+        # analysis reads the report from a checkout in another directory.
+        run: cargo llvm-cov nextest --locked --all-features --workspace --remap-path-prefix --lcov --output-path lcov.info
+      - name: Keep the coverage report for the code analysis
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-lcov
+          path: lcov.info
+          retention-days: 7
+          if-no-files-found: error
       - name: Run doc tests
         run: cargo test --doc --all-features
       - name: Clean the build output

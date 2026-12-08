@@ -179,12 +179,14 @@ jobs:
         # action puts cargo / rustc on PATH for the rest of the job.
         # The workspace builds on current stable; no minor is pinned.
 
-      - name: Cache cargo registry + target
+      - name: Cache target
+        # Only the job's own build tree. The runner's cargo home is shared by
+        # every job running on the machine at once and keeps its registry
+        # between runs; unpacking a cached registry over it replaced source
+        # files another job was compiling at that moment.
         uses: actions/cache@v4
         with:
           path: |
-            ~/.cargo/registry
-            ~/.cargo/git
             target
           key: bench-${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
