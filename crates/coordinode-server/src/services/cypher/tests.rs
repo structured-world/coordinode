@@ -3454,9 +3454,24 @@ async fn capacity_exhausted_surfaces_as_resource_exhausted_through_grpc_handler(
     // more rows, with large rows first and then rows of one byte: room too
     // small for a large row still takes a small write, as the CREATE below
     // is.
+    //
+    // Every round adds rows that stay, so the fill ends; it is bounded in
+    // time all the same, so a fill that keeps finding room fails with what
+    // it saw instead of running until the host stops it.
     fn fill(engine: &StorageEngine, next: &mut u32) {
+        let started = std::time::Instant::now();
+        let mut rounds = 0u32;
+        let mut recent: std::collections::VecDeque<(usize, u32)> =
+            std::collections::VecDeque::new();
         for words in [32usize, 0] {
             loop {
+                rounds += 1;
+                assert!(
+                    started.elapsed() < std::time::Duration::from_secs(120),
+                    "the fill kept finding room for {:?}: {rounds} rounds, \
+                     {next} rows, last rounds (row words, rows taken): {recent:?}",
+                    started.elapsed(),
+                );
                 let from = *next;
                 loop {
                     let key = format!("node:0:{next:010}");
@@ -3482,6 +3497,10 @@ async fn capacity_exhausted_surfaces_as_resource_exhausted_through_grpc_handler(
                     }
                     assert!(*next < 4_000_000, "the endpoint never filled");
                 }
+                if recent.len() == 8 {
+                    recent.pop_front();
+                }
+                recent.push_back((words, *next - from));
                 if *next == from {
                     break;
                 }

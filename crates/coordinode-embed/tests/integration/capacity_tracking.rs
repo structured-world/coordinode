@@ -1546,10 +1546,15 @@ fn writes_resume_after_cascade_eviction_frees_hot_endpoint() {
     // can still be in memory here. Flushed, every row is in a table on Hot
     // or on Cold, and Hot holds at most its limit.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-    while refused_for_room(&engine.persist()) {
+    loop {
+        let persisted = engine.persist();
+        if !refused_for_room(&persisted) {
+            break;
+        }
         assert!(
             std::time::Instant::now() < deadline,
-            "the last rows never reached a table (hot_used={}, cold_used={})",
+            "the last rows never reached a table: {persisted:?} \
+             (hot_used={}, cold_used={})",
             engine.capacity().get("ep-hot").unwrap().used(),
             engine.capacity().get("ep-cold").unwrap().used(),
         );

@@ -301,6 +301,13 @@ fn an_ordinary_causal_wait_wakes_on_its_events_not_on_a_timer() {
 /// deadline end the wait while the commit is still held, at once, and the
 /// statement writes nothing afterwards; the wait never outlives the
 /// statement.
+///
+/// The landed case is given a deadline long after the release: a wait that
+/// missed the release and ended on its timer would fail with that deadline,
+/// so success before it shows the release ended the wait. The time from the
+/// release to the return is not bounded tighter, since it holds the
+/// statement's own run again and its durable commit, which a loaded host
+/// stretches to seconds. The storage tests count the wait's wake-ups.
 #[test]
 fn a_refused_statement_waits_for_its_holder_within_its_own_time() {
     use coordinode_core::budget::{BudgetStop, CancelFlag};
@@ -318,6 +325,7 @@ fn a_refused_statement_waits_for_its_holder_within_its_own_time() {
     };
     let key = encode_node_key(db.shard_id, NodeId::from_raw(id as u64));
     let held_for = Duration::from_millis(600);
+    let landed_allowance = Duration::from_secs(60);
 
     // (how the wait ends, the value the statement writes)
     for (case, value) in [("landed", 1i64), ("cancelled", 2), ("deadline", 3)] {
@@ -333,7 +341,11 @@ fn a_refused_statement_waits_for_its_holder_within_its_own_time() {
         let cancel = CancelFlag::new();
         let options = StatementOptions {
             cancel: Some(cancel.clone()),
-            deadline: (case == "deadline").then(|| Instant::now() + held_for),
+            deadline: match case {
+                "landed" => Some(Instant::now() + held_for + landed_allowance),
+                "deadline" => Some(Instant::now() + held_for),
+                _ => None,
+            },
             ..StatementOptions::default()
         };
         let query = format!("MATCH (n:Guarded) WHERE id(n) = {id} SET n.v = {value}");
@@ -366,8 +378,13 @@ fn a_refused_statement_waits_for_its_holder_within_its_own_time() {
                 "{case}: {outcome:?}"
             ),
         }
+        let bound = if case == "landed" {
+            landed_allowance
+        } else {
+            Duration::from_millis(200)
+        };
         assert!(
-            ended_after < Duration::from_millis(200),
+            ended_after < bound,
             "{case}: it ended {ended_after:?} after its event"
         );
         // A holder still in flight was released as the scope above ended,
