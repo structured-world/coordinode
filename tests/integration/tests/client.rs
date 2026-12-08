@@ -493,3 +493,29 @@ async fn zero_token_causal_read_is_accepted() {
     assert!(rows.is_empty(), "LIMIT 0 must return no rows");
     assert!(token.as_u64() > 0, "the read reports the time it read at");
 }
+
+/// Creating a namespace that exists is refused with a typed reason the
+/// caller branches on, naming the namespace; before, the client handed the
+/// server's reason back as an unnamed string.
+#[tokio::test]
+async fn creating_a_namespace_that_exists_is_refused_typed() {
+    let server = CoordinodeProcess::start().await;
+    let mut client = named_client(&server).await;
+    client
+        .execute_cypher("CREATE NAMESPACE twice_created")
+        .await
+        .expect("the first creation");
+    let err = client
+        .execute_cypher("CREATE NAMESPACE twice_created")
+        .await
+        .expect_err("the second creation is refused");
+    assert_eq!(
+        err.reason(),
+        Some(coordinode_client::Reason::NamespaceExists),
+        "{err}"
+    );
+    assert_eq!(
+        err.server().and_then(|e| e.meta("namespace")),
+        Some("twice_created")
+    );
+}

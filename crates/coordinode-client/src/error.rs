@@ -277,9 +277,8 @@ impl ServerError {
 
 /// A reason the server names in a refusal's `ErrorInfo`.
 ///
-/// The reasons a client acts on are named; any other arrives as
-/// [`Reason::Other`] with the string the server sent, so a reason added to the
-/// server later is never lost.
+/// Every reason the server names is a variant. One added to a later server
+/// arrives as [`Reason::Other`] with the string it sent, so it is never lost.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Reason {
@@ -357,7 +356,100 @@ pub enum Reason {
     QuerySyntax,
     /// The query parses but means nothing valid.
     QuerySemantics,
-    /// A reason this client does not name.
+    /// A call to a function the server does not implement; `function`
+    /// metadata names it.
+    UnknownFunction,
+    /// A `CALL` of a procedure the server does not have; `procedure`
+    /// metadata names it.
+    UnknownProcedure,
+    /// A `CALL` that does not match the procedure's signature. Nothing ran.
+    ProcedureCall,
+    /// Division or modulo by an integer zero.
+    DivideByZero,
+    /// An integer result outside the 64-bit range.
+    LongOverflow,
+    /// Vectors their metric cannot evaluate; `problem` metadata says why.
+    VectorDomain,
+    /// A write would give a vector index a vector it cannot take. Nothing was
+    /// written.
+    VectorRefused,
+    /// A transaction buffered more than it may; split the work.
+    TransactionTooLarge,
+    /// The write would exceed the endpoint's storage quota.
+    CapacityExhausted,
+    /// The data directory's disk is below its free-space reserve; writes are
+    /// refused, reads go on. Retry once space is freed.
+    StorageFull,
+    /// A schema rule refused the write.
+    SchemaViolation,
+    /// A write would give an unordered list one member twice.
+    DuplicateMember,
+    /// A write below a property names a place it cannot reach; `path`
+    /// metadata names it.
+    PathNotTraversable,
+    /// A write below a property ends at a value of another kind than it works
+    /// on; `path` metadata names it.
+    PathTypeMismatch,
+    /// The member or the session runs as many commands as it takes. Nothing
+    /// ran; retry after the advised delay.
+    MemberBusy,
+    /// A namespace creation named a name a live namespace holds; `namespace`
+    /// metadata names it. Nothing was created.
+    NamespaceExists,
+    /// A namespace creation named a name no namespace may have. Nothing was
+    /// created.
+    NamespaceRefused,
+    /// A namespace is dropped from a session working in it; drop it from a
+    /// session of another.
+    NamespaceInUse,
+    /// The call acts for a principal bound to another namespace than its
+    /// session's. Nothing ran.
+    NamespaceMismatch,
+    /// The member has not caught up with its group and serves no data.
+    /// Nothing ran; the call succeeds at a member that serves.
+    NotServing,
+    /// The member does not run its group's version and is read-only. Nothing
+    /// was applied; `leader_addr` metadata names where to write when known.
+    MemberReadOnly,
+    /// A time-travel read older than the retention horizon;
+    /// `oldest_readable_ts` metadata is the earliest that reads.
+    OutsideRetention,
+    /// A time-travel read asked for history that was never kept.
+    HistoryUncovered,
+    /// A write concern the server cannot honour.
+    InvalidWriteConcern,
+    /// A statement tried to change a key column of an existing row.
+    KeyImmutable,
+    /// A change stream's position is no longer covered by the retained log.
+    RetentionLost,
+    /// A change-stream consumer's registration has ended.
+    ConsumerTerminated,
+    /// A change stream reached a change it cannot project into events.
+    ChangeFeedUnsupported,
+    /// A request field has a value the server refuses; `field` metadata
+    /// names it. Nothing changed.
+    InvalidField,
+    /// A catalog change the catalog's current state refuses. Nothing changed.
+    CatalogChangeRefused,
+    /// The statement needed more memory than its limit allows. Nothing was
+    /// returned or written.
+    ExceedsMemoryBudget,
+    /// An index the statement reads is not proved complete. Nothing was read;
+    /// retry once it is verified or rebuilt.
+    IndexUnresolved,
+    /// A text index the statement reads cannot answer yet. Retry after the
+    /// advised delay.
+    TextIndexNotReady,
+    /// An index cannot hold the values a write would give it. Nothing took
+    /// effect.
+    IndexEntryRefused,
+    /// The member the command had to run at could not be reached or refused
+    /// it unread: it did not run, and may be sent again.
+    MemberUnreachable,
+    /// A blob write on a member of a group with other members. Nothing was
+    /// written.
+    BlobNotReplicated,
+    /// A reason this client does not name: one a later server added.
     Other(String),
 }
 
@@ -398,6 +490,42 @@ impl Reason {
             "ACCESS_REFUSED" => Self::AccessRefused,
             "QUERY_SYNTAX" => Self::QuerySyntax,
             "QUERY_SEMANTICS" => Self::QuerySemantics,
+            "UNKNOWN_FUNCTION" => Self::UnknownFunction,
+            "UNKNOWN_PROCEDURE" => Self::UnknownProcedure,
+            "PROCEDURE_CALL" => Self::ProcedureCall,
+            "DIVIDE_BY_ZERO" => Self::DivideByZero,
+            "LONG_OVERFLOW" => Self::LongOverflow,
+            "VECTOR_DOMAIN" => Self::VectorDomain,
+            "VECTOR_REFUSED" => Self::VectorRefused,
+            "TRANSACTION_TOO_LARGE" => Self::TransactionTooLarge,
+            "CAPACITY_EXHAUSTED" => Self::CapacityExhausted,
+            "STORAGE_FULL" => Self::StorageFull,
+            "SCHEMA_VIOLATION" => Self::SchemaViolation,
+            "DUPLICATE_MEMBER" => Self::DuplicateMember,
+            "PATH_NOT_TRAVERSABLE" => Self::PathNotTraversable,
+            "PATH_TYPE_MISMATCH" => Self::PathTypeMismatch,
+            "MEMBER_BUSY" => Self::MemberBusy,
+            "NAMESPACE_EXISTS" => Self::NamespaceExists,
+            "NAMESPACE_REFUSED" => Self::NamespaceRefused,
+            "NAMESPACE_IN_USE" => Self::NamespaceInUse,
+            "NAMESPACE_MISMATCH" => Self::NamespaceMismatch,
+            "NOT_SERVING" => Self::NotServing,
+            "MEMBER_READ_ONLY" => Self::MemberReadOnly,
+            "OUTSIDE_RETENTION" => Self::OutsideRetention,
+            "HISTORY_UNCOVERED" => Self::HistoryUncovered,
+            "INVALID_WRITE_CONCERN" => Self::InvalidWriteConcern,
+            "KEY_IMMUTABLE" => Self::KeyImmutable,
+            "RETENTION_LOST" => Self::RetentionLost,
+            "CONSUMER_TERMINATED" => Self::ConsumerTerminated,
+            "CHANGE_FEED_UNSUPPORTED" => Self::ChangeFeedUnsupported,
+            "INVALID_FIELD" => Self::InvalidField,
+            "CATALOG_CHANGE_REFUSED" => Self::CatalogChangeRefused,
+            "EXCEEDS_MEMORY_BUDGET" => Self::ExceedsMemoryBudget,
+            "INDEX_UNRESOLVED" => Self::IndexUnresolved,
+            "TEXT_INDEX_NOT_READY" => Self::TextIndexNotReady,
+            "INDEX_ENTRY_REFUSED" => Self::IndexEntryRefused,
+            "MEMBER_UNREACHABLE" => Self::MemberUnreachable,
+            "BLOB_NOT_REPLICATED" => Self::BlobNotReplicated,
             other => Self::Other(other.to_owned()),
         }
     }

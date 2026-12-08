@@ -232,7 +232,7 @@ Every refusal, from a unary call or a session frame, is a
 
 | Accessor | Meaning |
 |---|---|
-| `reason()` | `Reason::DuplicateKey`, `ConstraintViolation`, `RevisionMismatch`, `TransactionConflict`, `UnknownTransaction`, `ReadNotReady`, `OperationSettled`, ...; any other as `Reason::Other` |
+| `reason()` | one variant per reason the server names (`Reason::DuplicateKey`, `RevisionMismatch`, `TransactionConflict`, `NamespaceExists`, `OperationSettled`, ...); a reason only a later server names arrives as `Reason::Other` with its string |
 | `index()`, `constraint()` | the unique index a duplicate collided in, the constraint a write broke |
 | `expected_version()`, `current_version()` | the versions of a revision mismatch |
 | `settled_outcome()` | how a settled operation settled |
