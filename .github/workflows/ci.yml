@@ -153,35 +153,45 @@ jobs:
           fi
           echo "protoc: $(protoc --version)"
           echo "$(mold --version)"
-      - uses: Swatinem/rust-cache@v2
-        with:
-          # The runner's $CARGO_HOME/bin is its own and outlives the job:
-          # caching it lets the save step prune what `cargo install` did not
-          # put there, rustup included, and the next job builds with the
-          # system cargo instead of the toolchain rust-toolchain.toml names.
-          cache-bin: "false"
+      # No cache action on a self-hosted runner: its cargo home and compilation
+      # cache persist and are shared by every job on the machine, so a restore
+      # would unpack over files another job is reading, and a restored build
+      # tree would carry artifacts built without this run's instrumentation.
       - name: Install cargo-nextest
         uses: taiki-e/install-action@nextest
       - name: Install cargo-llvm-cov
         uses: taiki-e/install-action@cargo-llvm-cov
-      - name: Build coordinode binary (required by integration tests)
-        run: cargo build --locked -p coordinode-server --all-features
-      - name: Run unit + integration tests (nextest, with coverage)
+      - name: Instrument the build for coverage
+        # Every later cargo step builds into the one target directory with
+        # coverage instrumentation, so the workspace compiles once and the
+        # tests, the server they start and the doc tests share it. Source
+        # paths are recorded relative to the workspace root, since the
+        # analysis reads the report from a checkout in another directory.
+        run: |
+          env_lines="$(cargo llvm-cov show-env --remap-path-prefix)"
+          eval "$(cargo llvm-cov show-env --sh --remap-path-prefix)"
+          while IFS='=' read -r name _; do
+            printf '%s=%s\n' "$name" "${!name}" >> "$GITHUB_ENV"
+          done <<< "$env_lines"
+      - name: Run unit + integration tests (nextest)
         # The self-hosted runner is shared (CI, bench, and HNSW workflows can
         # run concurrently), so CPU oversubscription can starve Raft heartbeats
         # and trigger spurious elections in the election-timing-sensitive cluster
         # tests. Give those tests generous election timeouts; production timeouts
         # (300-600ms) are unchanged.
-        # The run records line coverage, which the code analysis reads for the
-        # new-code coverage condition of its quality gate. Its build lives in a
-        # target directory of its own, so the server the integration tests
-        # start is named outright.
+        # The server's integration tests make cargo build the `coordinode`
+        # binary beside the test binaries, where the harness finds it.
         env:
           COORDINODE_TEST_RAFT_GENEROUS_TIMEOUTS: "1"
-          COORDINODE_BIN: ${{ github.workspace }}/target/debug/coordinode
-        # Source paths are written relative to the workspace root, since the
-        # analysis reads the report from a checkout in another directory.
-        run: cargo llvm-cov nextest --locked --all-features --workspace --remap-path-prefix --lcov --output-path lcov.info
+        run: cargo nextest run --locked --all-features --workspace
+      - name: Run doc tests
+        # The doc tests link the instrumented libraries, so they carry the
+        # profiling runtime too.
+        env:
+          RUSTDOCFLAGS: "-C instrument-coverage"
+        run: cargo test --locked --doc --all-features
+      - name: Write the coverage report
+        run: cargo llvm-cov report --lcov --output-path lcov.info
       - name: Keep the coverage report for the code analysis
         uses: actions/upload-artifact@v4
         with:
@@ -189,8 +199,6 @@ jobs:
           path: lcov.info
           retention-days: 7
           if-no-files-found: error
-      - name: Run doc tests
-        run: cargo test --doc --all-features
       - name: Clean the build output
         # The self-hosted runner is shared by several repositories and keeps
         # whatever a job leaves behind, so the build tree goes at the end of
@@ -236,23 +244,19 @@ jobs:
             exit 1
           fi
           echo "protoc: $(protoc --version)"
-      - uses: Swatinem/rust-cache@v2
-        with:
-          # See the `test` job: the runner's own bin directory stays out.
-          cache-bin: "false"
+      # No cache action on a self-hosted runner (see the `test` job).
       - name: Install cargo-nextest
         uses: taiki-e/install-action@nextest
-      - name: Build coordinode binary (required by integration tests)
-        # The committed lockfile, never a fresh resolution.
-        run: cargo build --locked -p coordinode-server --all-features
+      # No separate server build: the server's integration tests make cargo
+      # build the binary beside the test binaries (see the `test` job).
       - name: Run the cluster schemes (nextest)
         # Shared runner: generous election timeouts, as in the `test` job.
         env:
           COORDINODE_TEST_RAFT_GENEROUS_TIMEOUTS: "1"
-        run: cargo nextest run -P cluster --all-features --workspace
+        run: cargo nextest run --locked -P cluster --all-features --workspace
       - name: Run the power-cut sweeps (nextest)
         # Minutes each, so outside the default profile as well.
-        run: cargo nextest run -P slow --all-features --workspace
+        run: cargo nextest run --locked -P slow --all-features --workspace
       - name: Clean the build output
         if: always()
         run: cargo clean
@@ -317,15 +321,14 @@ jobs:
         with:
           # See the `test` job: the runner's own bin directory stays out.
           cache-bin: "false"
-      - name: Build coordinode binary (required by integration tests)
-        run: cargo build --locked -p coordinode-server --all-features
       - name: Run unit + integration tests (nextest)
         # Same reason as the `test` job: the machine is shared with other
         # runners, so the election-timing-sensitive cluster tests get
-        # generous election timeouts.
+        # generous election timeouts. The server's integration tests make
+        # cargo build the binary beside the test binaries.
         env:
           COORDINODE_TEST_RAFT_GENEROUS_TIMEOUTS: "1"
-        run: cargo nextest run --all-features --workspace
+        run: cargo nextest run --locked --all-features --workspace
       - name: Run doc tests
         run: cargo test --doc --all-features
       - name: Clean the build output
@@ -486,10 +489,7 @@ jobs:
             exit 1
           fi
           echo "protoc: $(protoc --version)"
-      - uses: Swatinem/rust-cache@v2
-        with:
-          # See the `test` job: the runner's own bin directory stays out.
-          cache-bin: "false"
+      # No cache action on a self-hosted runner (see the `test` job).
       # The benchmarks are a standalone workspace built `--locked` against the
       # workspace crates by path: a change to those crates' versions or
       # dependencies has to bring the benchmark lockfile along with it.

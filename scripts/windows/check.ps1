@@ -93,9 +93,8 @@ if ($Nextest) {
 
 cargo clippy --workspace --all-targets --all-features -- -D warnings *> (Join-Path $Root 'clippy.log')
 "clippy=$LASTEXITCODE" | Out-File -Append $status
-# The integration tests run the server binary.
-cargo build --all-features -p coordinode-server *> (Join-Path $Root 'build.log')
-"build=$LASTEXITCODE" | Out-File -Append $status
+# The integration tests run the server binary; cargo builds it beside the
+# test binaries for the server's own integration tests.
 cargo nextest run --all-features --workspace --no-fail-fast --status-level fail --final-status-level fail --failure-output final *> (Join-Path $Root 'test.log')
 "nextest=$LASTEXITCODE" | Out-File -Append $status
 cargo test --doc --all-features *> (Join-Path $Root 'doctest.log')

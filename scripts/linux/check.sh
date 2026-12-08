@@ -313,8 +313,8 @@ $checkout
 export RUSTFLAGS='$rustflags' COORDINODE_TEST_RAFT_GENEROUS_TIMEOUTS=1 CARGO_TARGET_DIR='$remote_root/target'
 cargo clippy --workspace --all-targets --all-features -- -D warnings > ../clippy.log 2>&1
 echo clippy=\$? >> ../status.txt
-cargo build --all-features -p coordinode-server > ../build.log 2>&1
-echo build=\$? >> ../status.txt
+# No separate server build: the server's integration tests make cargo build
+# the binary beside the test binaries.
 cargo nextest run --all-features --workspace --no-fail-fast --status-level fail --final-status-level fail --failure-output final > ../test.log 2>&1
 echo nextest=\$? >> ../status.txt
 cargo test --doc --all-features > ../doctest.log 2>&1
@@ -328,7 +328,7 @@ echo done >> ../status.txt" || true
 # The run takes long enough for a local `cargo clean` to remove this
 # directory meanwhile; recreate it so the results are not lost.
 mkdir -p "$out"
-for f in status.txt clippy.log build.log test.log doctest.log doc.log embedded.log; do
+for f in status.txt clippy.log test.log doctest.log doc.log embedded.log; do
   ssh "$host" "cat '$remote_root/$f'" > "$out/$f" 2>/dev/null || true
 done
 

@@ -132,7 +132,7 @@ while IFS= read -r line <&4; do
   esac
 done
 # A nextest-only run writes no other logs.
-logs='status.txt clippy.log build.log test.log doctest.log'
+logs='status.txt clippy.log test.log doctest.log'
 if [ -n "${COORDINODE_CHECK_NEXTEST:-}" ]; then
   logs='status.txt test.log'
 fi
