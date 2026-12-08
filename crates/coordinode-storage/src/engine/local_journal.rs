@@ -110,9 +110,8 @@ impl LocalJournal {
         targets: Targets<'_>,
         footprints: crate::engine::footprint::Footprints,
     ) -> StorageResult<Self> {
-        // Its own ceiling, never read: local records do not bound a read view.
-        let mut log =
-            EmbeddedOplog::open(dir, 0, cfg, Arc::new(AtomicU64::new(u64::MAX)), footprints)?;
+        // No durable ceiling: local records do not bound a read view.
+        let mut log = EmbeddedOplog::open(dir, 0, cfg, None, footprints)?;
         let entries = log.read_all()?;
         let mut covered: HashMap<TreeId, TreeCoverage> = HashMap::new();
         for (id, tree) in targets.iter() {

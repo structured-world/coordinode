@@ -267,6 +267,113 @@ fn a_read_at_an_unsynced_timestamp_is_not_ready() {
     assert_eq!(after.len(), 1, "{after:?}");
 }
 
+/// A durable causal read bounded at a volatile write's receipt waits for the
+/// journal to sync that write and is then answered with it, instead of being
+/// refused as not ready from a view stepped back below its own bound. The
+/// sync here comes from a journaled write made while the read waits; the
+/// read ends on that event, well inside its deadline.
+#[test]
+fn a_durable_causal_read_waits_for_its_bound_to_sync() {
+    use coordinode_core::txn::read_concern::Readiness;
+    use coordinode_embed::db::StatementOptions;
+    use std::time::{Duration, Instant};
+
+    let dir = tempdir().unwrap();
+    let mut db = open_flusher_held(dir.path());
+    db.set_write_concern(WriteConcern::memory());
+    let written = write_volatile(&mut db, "CREATE (n:Tick {k: 1})");
+    let held_for = Duration::from_millis(300);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let read = StatementOptions {
+        read_concern: Some(ReadConcern {
+            level: ReadConcernLevel::Majority,
+            after_ts: Some(written),
+            readiness: Readiness::Await,
+            ..ReadConcern::default()
+        }),
+        deadline: Some(deadline),
+        ..StatementOptions::default()
+    };
+    let journaled = StatementOptions {
+        write_concern: Some(WriteConcern::majority()),
+        ..StatementOptions::default()
+    };
+    let (outcome, ended) = std::thread::scope(|scope| {
+        let reader = scope.spawn(|| {
+            let outcome =
+                db.execute_cypher_shared_with("MATCH (n:Tick) RETURN n.k", None, None, &read);
+            (outcome, Instant::now())
+        });
+        std::thread::sleep(held_for);
+        db.execute_cypher_shared_with("CREATE (n:Other {k: 1})", None, None, &journaled)
+            .expect("a journaled write syncs the journal");
+        reader.join().expect("the read thread")
+    });
+    let rows = outcome.expect("the read waits for its bound to sync, then answers");
+    assert_eq!(rows.rows.len(), 1, "{:?}", rows.rows);
+    assert!(synced(&db, written), "answered over an unsynced write");
+    assert!(
+        ended < deadline,
+        "the read ended on its deadline, not on the sync"
+    );
+}
+
+/// A durable causal probe whose bound is an unsynced write is refused as not
+/// ready when its allowance runs out, naming a readable timestamp below the
+/// write; a `local` read with the same bound sees the write at once.
+#[test]
+fn a_durable_causal_probe_over_an_unsynced_write_is_not_ready() {
+    use coordinode_core::txn::read_concern::Readiness;
+    use coordinode_embed::db::StatementOptions;
+    use std::time::Duration;
+
+    let dir = tempdir().unwrap();
+    let mut db = open_flusher_held(dir.path());
+    db.set_write_concern(WriteConcern::memory());
+    let written = write_volatile(&mut db, "CREATE (n:Tick {k: 1})");
+    let bounded = |level| StatementOptions {
+        read_concern: Some(ReadConcern {
+            level,
+            after_ts: Some(written),
+            readiness: Readiness::Probe(Duration::from_millis(50)),
+            ..ReadConcern::default()
+        }),
+        ..StatementOptions::default()
+    };
+    let local = db
+        .execute_cypher_shared_with(
+            "MATCH (n:Tick) RETURN n.k",
+            None,
+            None,
+            &bounded(ReadConcernLevel::Local),
+        )
+        .expect("a local read sees the volatile write");
+    assert_eq!(local.rows.len(), 1, "{:?}", local.rows);
+    match db.execute_cypher_shared_with(
+        "MATCH (n:Tick) RETURN n.k",
+        None,
+        None,
+        &bounded(ReadConcernLevel::Majority),
+    ) {
+        // Answered only when something synced the journal first.
+        Ok(rows) => {
+            assert!(synced(&db, written), "answered over an unsynced write");
+            assert_eq!(rows.rows.len(), 1, "{:?}", rows.rows);
+        }
+        Err(DatabaseError::ReadNotReady {
+            requested,
+            ready_through,
+        }) => {
+            assert_eq!(requested, written);
+            assert!(
+                ready_through.is_some_and(|ready| ready < written),
+                "{ready_through:?}"
+            );
+        }
+        Err(other) => panic!("not a not-ready refusal: {other:?}"),
+    }
+}
+
 /// A cursor's first page chooses an eligible view, the latest durable one,
 /// rather than naming a fresh timestamp: an unsynced write does not refuse
 /// it, and every page reads that one view.

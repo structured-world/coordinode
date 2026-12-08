@@ -119,12 +119,13 @@ pub(crate) struct DeferredState {
     /// Set when the unsynced tail passed the flush size: sync without waiting
     /// out the interval.
     urgent: AtomicBool,
-    /// The lowest commit timestamp an appended, not yet durable entry carries;
+    /// The pending-commit table whose durable ceiling this journal keeps: the
+    /// lowest commit timestamp an appended, not yet durable entry carries,
     /// `u64::MAX` when every entry is durable. A view below it holds only
     /// durable effects. Lowered under the journal lock before the entry is
-    /// applied, raised only by a completed sync. The cell belongs to the
-    /// engine's pending-commit table, where views and the GC watermark read it.
-    durable_ceiling: Arc<AtomicU64>,
+    /// applied, raised only by a completed sync, which wakes the reads
+    /// waiting for it. `None` for a journal no view is chosen against.
+    durable_ceiling: Option<Arc<crate::engine::pending::PendingCommits>>,
     /// Device flushes the journal completed, for operators and for tests
     /// that bound how many a workload costs.
     syncs: AtomicU64,
@@ -211,13 +212,13 @@ pub(crate) struct EmbeddedOplog {
 
 impl EmbeddedOplog {
     /// Open (or create) the journal directory and recover the next index.
-    /// `durable_ceiling` is where it publishes its unsynced tail's lowest
-    /// commit timestamp.
+    /// `durable_ceiling` is the table it publishes its unsynced tail's lowest
+    /// commit timestamp to, if views are chosen against it.
     pub(crate) fn open(
         dir: &Path,
         shard: ShardId,
         cfg: &OplogJournalConfig,
-        durable_ceiling: Arc<AtomicU64>,
+        durable_ceiling: Option<Arc<crate::engine::pending::PendingCommits>>,
         footprints: crate::engine::footprint::Footprints,
     ) -> StorageResult<Self> {
         let manager = OplogManager::open(
@@ -358,9 +359,9 @@ impl EmbeddedOplog {
                 bytes,
             });
             self.unsynced_bytes += bytes;
-            self.deferred
-                .durable_ceiling
-                .fetch_min(commit_ts, Ordering::AcqRel);
+            if let Some(pending) = &self.deferred.durable_ceiling {
+                pending.lower_durable_ceiling(commit_ts);
+            }
             metrics::gauge!("coordinode_journal_unsynced_bytes").set(self.unsynced_bytes as f64);
         }
         // A flush size so large its multiple overflows means no appender cap.
@@ -514,9 +515,9 @@ impl EmbeddedOplog {
                     .map(|u| u.commit_ts)
                     .min()
                     .unwrap_or(u64::MAX);
-                self.deferred
-                    .durable_ceiling
-                    .store(ceiling, Ordering::Release);
+                if let Some(pending) = &self.deferred.durable_ceiling {
+                    pending.raise_durable_ceiling(ceiling);
+                }
                 metrics::gauge!("coordinode_journal_unsynced_bytes")
                     .set(self.unsynced_bytes as f64);
                 Ok(())

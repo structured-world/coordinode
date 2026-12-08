@@ -617,7 +617,9 @@ impl Admitter {
     /// Wait, holding no thread, until no commit at or below `after_ts` is in
     /// flight here: until `waited` ends, and given up once `cancel` is
     /// thrown, each ending with its own outcome (a wait the operation's
-    /// deadline cut ends as the deadline does).
+    /// deadline cut ends as the deadline does). The start's read concern is
+    /// not known here, so a durable start's wait for the journal to sync its
+    /// bound, rarely owed, is left to the start itself.
     async fn await_in_flight_bound(
         &self,
         after_ts: u64,
@@ -625,7 +627,7 @@ impl Admitter {
         cancel: Option<&CancelFlag>,
     ) -> Result<(), DatabaseError> {
         let database = self.database()?;
-        let met = database.read().causal_bound_met(after_ts);
+        let met = database.read().causal_bound_met(after_ts, false);
         let outcome = within_deadline_and_cancel(
             None,
             cancel,
@@ -637,7 +639,7 @@ impl Admitter {
             Err(_elapsed) if waited.cut => Err(DatabaseError::Budget(BudgetStop::Deadline)),
             Err(_elapsed) => Err(DatabaseError::ReadNotReady {
                 requested: after_ts,
-                ready_through: database.read().causal_ready_through(after_ts),
+                ready_through: database.read().causal_ready_through(after_ts, false),
             }),
         }
     }

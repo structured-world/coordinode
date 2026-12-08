@@ -2338,6 +2338,11 @@ impl Database {
     /// here: a commit is applied through the log before its writer withdraws
     /// its registration, so a member that applied the bound's prefix can still
     /// hold one of its commits in flight for that moment.
+    /// A `durable` read (`majority`, `snapshot`, `linearizable`) views only
+    /// what a crash cannot take back, so its bound is met once, besides, every
+    /// journal entry at or below it is synced: a volatile write under the
+    /// bound is waited for until the journal syncs it, not answered as not
+    /// ready from a view stepped back below it.
     /// The clock is not advanced to the bound: a bound this store's clock has
     /// not reached was not issued here, and moving the clock would not apply
     /// what was committed under another. The wait ends with the statement's
@@ -2357,6 +2362,7 @@ impl Database {
         &self,
         causal: &CausalBound,
         budget: Option<&coordinode_core::budget::QueryBudget>,
+        durable: bool,
     ) -> Result<Option<u64>, DatabaseError> {
         let replicated = self.engine.raft_fence().is_some();
         if causal.after_position.is_some() && !replicated {
@@ -2387,10 +2393,10 @@ impl Database {
         let until = wait_end(wait, left)?;
         // A bound already met, the usual case, is answered by one look at the
         // commits in flight; the wait is set up only for a real delay.
-        if self.engine.pending_commits().in_flight_at(bound).is_none() {
+        if !self.causal_blocked(bound, durable) {
             return Ok(Some(bound));
         }
-        match wait_on_events(self.causal_bound_met(bound), budget, until) {
+        match wait_on_events(self.causal_bound_met(bound, durable), budget, until) {
             WaitEnd::Ready => Ok(Some(bound)),
             WaitEnd::Cancelled => Err(DatabaseError::Budget(
                 coordinode_core::budget::BudgetStop::Cancelled,
@@ -2407,32 +2413,58 @@ impl Database {
                         coordinode_core::budget::BudgetStop::Deadline,
                     ));
                 }
-                // A commit landing as the allowance ran out leaves the bound
-                // met after all.
-                let Some(blocking) = self.engine.pending_commits().in_flight_at(bound) else {
+                // A commit landing or a sync completing as the allowance ran
+                // out leaves the bound met after all.
+                if !self.causal_blocked(bound, durable) {
                     return Ok(Some(bound));
-                };
+                }
                 Err(DatabaseError::ReadNotReady {
                     requested: bound,
-                    ready_through: blocking.checked_sub(1),
+                    ready_through: self.causal_ready_through(bound, durable),
                 })
             }
         }
     }
 
+    /// Whether a read bounded below by `bound` is held back here now: by a
+    /// commit at or below it in flight, or for a `durable` read by a journal
+    /// entry at or below it not yet synced.
+    fn causal_blocked(&self, bound: u64, durable: bool) -> bool {
+        let pending = self.engine.pending_commits();
+        if durable {
+            pending.durable_blocked_at(bound)
+        } else {
+            pending.in_flight_at(bound).is_some()
+        }
+    }
+
     /// What a read bounded below by `after_ts` waits for on a standalone
-    /// store: no commit at or below it in flight. The wait holds no thread
+    /// store: no commit at or below it in flight, and for a `durable` read
+    /// every journal entry at or below it synced. The wait holds no thread
     /// and no lock of the database; the caller bounds it.
-    pub fn causal_bound_met(&self, after_ts: u64) -> impl Future<Output = ()> + Send + 'static {
-        self.engine.pending_commits().complete_at(after_ts)
+    pub fn causal_bound_met(
+        &self,
+        after_ts: u64,
+        durable: bool,
+    ) -> impl Future<Output = ()> + Send + 'static {
+        if durable {
+            self.engine.pending_commits().durable_at(after_ts)
+        } else {
+            self.engine.pending_commits().complete_at(after_ts)
+        }
     }
 
     /// How far a read bounded below by `after_ts` is complete here now: just
-    /// below the first commit at or below it still in flight; `None` when
-    /// none is, or when that commit is the first there is.
-    pub fn causal_ready_through(&self, after_ts: u64) -> Option<u64> {
-        self.engine
-            .pending_commits()
+    /// below the first commit at or below it still in flight, or for a
+    /// `durable` read below the first journal entry not yet synced; `None`
+    /// when the bound is met, or when what holds it back is the first
+    /// timestamp there is.
+    pub fn causal_ready_through(&self, after_ts: u64, durable: bool) -> Option<u64> {
+        let pending = self.engine.pending_commits();
+        if durable {
+            return pending.durable_ready_through(after_ts);
+        }
+        pending
             .in_flight_at(after_ts)
             .and_then(|blocking| blocking.checked_sub(1))
     }
@@ -3473,7 +3505,11 @@ impl Database {
             && session.snapshot_read_ts.is_none()
             && scan_paging.is_none();
         let interactive = matches!(txn_mode, TxnMode::Interactive(_));
-        let causal_after_ts = self.prepare_causal_read(&session.causal, Some(&session.budget))?;
+        let causal_after_ts = self.prepare_causal_read(
+            &session.causal,
+            Some(&session.budget),
+            session.read_concern.is_durable(),
+        )?;
         let mut txn_mode = Some(txn_mode);
         let mut attempt_once = |txn_mode: TxnMode| -> Result<
             (
@@ -3584,14 +3620,18 @@ impl Database {
             // A causal bound above what the view holds is not met here: the
             // read is refused rather than answered from before the bound.
             if let Some(bound) = causal_after_ts {
-                // Below every commit still in flight, whatever the store
-                // keeps in a journal: the bound needs each commit at or below
-                // it in the view, and one in flight under the view is not.
-                let ready_through = self
-                    .engine
-                    .pending_commits()
-                    .durable_floor(view)
-                    .checked_sub(1);
+                // Below every commit still in flight: the bound needs each
+                // commit at or below it in the view, and one in flight under
+                // the view is not. A durable read's view also stops below
+                // every journal entry not yet synced; a `local` read's holds
+                // those, so they do not hold its bound back.
+                let pending = self.engine.pending_commits();
+                let complete = if session.read_concern.is_durable() {
+                    pending.durable_floor(view)
+                } else {
+                    pending.snapshot_floor(|| view)
+                };
+                let ready_through = complete.checked_sub(1);
                 if ready_through.is_none_or(|through| through < bound) {
                     return Err(DatabaseError::ReadNotReady {
                         requested: bound,

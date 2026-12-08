@@ -177,7 +177,7 @@ pub struct PendingCommits {
     /// store's own journal; `u64::MAX` when everything applied is durable. A
     /// durable view and the GC watermark stay below it. The journal lowers it
     /// before an entry is applied and raises it after a sync.
-    durable_ceiling: Arc<std::sync::atomic::AtomicU64>,
+    durable_ceiling: std::sync::atomic::AtomicU64,
 }
 
 /// Why an admission was refused.
@@ -222,7 +222,7 @@ impl PendingCommits {
             next_id: std::sync::atomic::AtomicU64::new(0),
             finished: Condvar::new(),
             max_in_flight,
-            durable_ceiling: Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX)),
+            durable_ceiling: std::sync::atomic::AtomicU64::new(u64::MAX),
         }
     }
 
@@ -232,9 +232,51 @@ impl PendingCommits {
             .load(std::sync::atomic::Ordering::Acquire)
     }
 
-    /// The cell the journal keeps [`Self::durable_ceiling`] in.
-    pub(crate) fn durable_ceiling_cell(&self) -> Arc<std::sync::atomic::AtomicU64> {
-        Arc::clone(&self.durable_ceiling)
+    /// Lower [`Self::durable_ceiling`] to `commit_ts`: a journal entry
+    /// stamped there is appended and not yet durable.
+    pub(crate) fn lower_durable_ceiling(&self, commit_ts: u64) {
+        self.durable_ceiling
+            .fetch_min(commit_ts, std::sync::atomic::Ordering::AcqRel);
+    }
+
+    /// Set [`Self::durable_ceiling`] after a sync made the journal durable
+    /// below `ceiling`, and wake the waits for a durable bound
+    /// ([`Self::durable_at`]). Stored before the table is locked to take the
+    /// wakers, so a wait that checks the ceiling under that lock and then
+    /// registers either sees the new value or is woken by it.
+    pub(crate) fn raise_durable_ceiling(&self, ceiling: u64) {
+        self.durable_ceiling
+            .store(ceiling, std::sync::atomic::Ordering::Release);
+        self.wake_all(self.inner.lock());
+    }
+
+    /// Whether a durable view at a bound of `ts` is ready now: no commit at
+    /// or below it in flight, and every journal entry at or below it synced.
+    fn durable_met(&self, table: &Table, ts: u64) -> bool {
+        Self::first_at(table, ts).is_none() && self.durable_ceiling() > ts
+    }
+
+    /// How far a durable view bounded below by `ts` is complete now: just
+    /// below the first commit at or below it in flight, or below the first
+    /// entry not yet synced; `None` when the bound is met, or when what holds
+    /// it back is the first timestamp there is.
+    pub fn durable_ready_through(&self, ts: u64) -> Option<u64> {
+        let table = self.inner.lock();
+        if self.durable_met(&table, ts) {
+            return None;
+        }
+        let ceiling = self.durable_ceiling();
+        let blocking = match Self::first_at(&table, ts) {
+            Some(in_flight) => in_flight.min(ceiling),
+            None => ceiling,
+        };
+        blocking.checked_sub(1)
+    }
+
+    /// Whether a durable view bounded below by `ts` would be held back now,
+    /// by a commit in flight or a journal entry not yet synced at or below it.
+    pub fn durable_blocked_at(&self, ts: u64) -> bool {
+        !self.durable_met(&self.inner.lock(), ts)
     }
 
     /// The highest snapshot at or below `view` holding only durable effects:
@@ -279,6 +321,19 @@ impl PendingCommits {
         CompleteAt {
             pending: Arc::clone(self),
             ts,
+            durable: false,
+            registered: None,
+        }
+    }
+
+    /// [`Self::complete_at`] for a view that holds only durable effects:
+    /// ready once, besides, every journal entry at or below `ts` is synced.
+    /// Woken by the commits that finish and by the journal's syncs.
+    pub fn durable_at(self: &Arc<Self>, ts: u64) -> CompleteAt {
+        CompleteAt {
+            pending: Arc::clone(self),
+            ts,
+            durable: true,
             registered: None,
         }
     }
@@ -904,12 +959,15 @@ impl PendingCommits {
     }
 }
 
-/// [`PendingCommits::complete_at`]'s wait. Its waker is registered under its
-/// own number while it waits, and withdrawn when it is met or dropped.
+/// The wait of [`PendingCommits::complete_at`] and
+/// [`PendingCommits::durable_at`]. Its waker is registered under its own
+/// number while it waits, and withdrawn when it is met or dropped.
 #[derive(Debug)]
 pub struct CompleteAt {
     pending: Arc<PendingCommits>,
     ts: u64,
+    /// Whether the entries at or below `ts` must be synced too.
+    durable: bool,
     /// The number this wait's waker is registered under, once it was.
     registered: Option<u64>,
 }
@@ -920,14 +978,20 @@ impl Future for CompleteAt {
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
         let this = self.get_mut();
         let mut table = this.pending.inner.lock();
-        if PendingCommits::first_at(&table, this.ts).is_none() {
+        let met = if this.durable {
+            this.pending.durable_met(&table, this.ts)
+        } else {
+            PendingCommits::first_at(&table, this.ts).is_none()
+        };
+        if met {
             if let Some(id) = this.registered.take() {
                 table.wakers.remove(&id);
             }
             return Poll::Ready(());
         }
-        // Registered under the lock the finishing commit takes, so its wake
-        // cannot fall between this check and the registration. A wake takes
+        // Registered under the lock the finishing commit and a raised
+        // durable ceiling take, so their wake cannot fall between this check
+        // and the registration. A wake takes
         // every registration out, so one may be gone: it is made again.
         let id = *this.registered.get_or_insert_with(|| {
             this.pending

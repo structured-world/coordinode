@@ -1519,7 +1519,7 @@ impl Deployment {
                         &dir,
                         0,
                         &jcfg,
-                        pending_commits.durable_ceiling_cell(),
+                        Some(Arc::clone(&pending_commits)),
                         footprints.clone(),
                     )?;
                     let entries = journal.read_all()?;

@@ -686,6 +686,7 @@ impl Database {
                 readiness: options.readiness,
             },
             budget.as_deref(),
+            read_concern.is_durable(),
         )?;
         let read_ts = self.oracle.next();
         // The view is the engine's complete snapshot, not the timestamp just
