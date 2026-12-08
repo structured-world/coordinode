@@ -377,11 +377,10 @@ async fn a_causal_read_bounded_by_a_write_receipt_sees_the_write() {
 }
 
 /// The HTTP surface of ExecuteCypher keeps the readiness contract of the
-/// gRPC call it serves. With a causal bound never met here: an explicit
-/// zero allowance is refused as not ready at once (503, READ_NOT_READY); a
-/// positive one waits that long, then is refused the same way; an omitted
-/// one is an ordinary read, which waits out its statement time and ends with
-/// 504, QUERY_DEADLINE_EXCEEDED. A bound that is met is served.
+/// gRPC call it serves. With a causal bound never met here: an immediate
+/// read is refused as not ready at once (503, READ_NOT_READY); a read naming
+/// no readiness is an ordinary one, which waits out its statement time and
+/// ends with 504, QUERY_DEADLINE_EXCEEDED. A bound that is met is served.
 #[tokio::test]
 async fn the_http_surface_keeps_readiness_and_the_statement_time() {
     let server = CoordinodeProcess::start().await;
@@ -402,31 +401,16 @@ async fn the_http_surface_keeps_readiness_and_the_statement_time() {
     let (status, body) = server.rest_request(
         "POST",
         "/v1/query/cypher",
-        Some(&read(&format!(r#"{{{never},"waitMs":0}}"#), "")),
-    );
-    assert_eq!(status, 503, "{body}");
-    assert!(body.contains("READ_NOT_READY"), "{body}");
-    assert!(
-        started.elapsed() < std::time::Duration::from_secs(5),
-        "a zero allowance is refused at once"
-    );
-
-    let allowance = std::time::Duration::from_millis(400);
-    let started = std::time::Instant::now();
-    let (status, body) = server.rest_request(
-        "POST",
-        "/v1/query/cypher",
         Some(&read(
-            &format!(r#"{{{never},"waitMs":{}}}"#, allowance.as_millis()),
+            &format!(r#"{{{never},"readiness":"READINESS_IMMEDIATE"}}"#),
             "",
         )),
     );
     assert_eq!(status, 503, "{body}");
     assert!(body.contains("READ_NOT_READY"), "{body}");
     assert!(
-        started.elapsed() >= allowance,
-        "a positive allowance waits that long first: {:?}",
-        started.elapsed()
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "an immediate read is refused at once"
     );
 
     let started = std::time::Instant::now();
@@ -446,7 +430,7 @@ async fn the_http_surface_keeps_readiness_and_the_statement_time() {
         "POST",
         "/v1/query/cypher",
         Some(&read(
-            r#"{"level":"READ_CONCERN_LEVEL_MAJORITY","afterTs":"1","waitMs":10000}"#,
+            r#"{"level":"READ_CONCERN_LEVEL_MAJORITY","afterTs":"1","readiness":"READINESS_AWAIT"}"#,
             "",
         )),
     );

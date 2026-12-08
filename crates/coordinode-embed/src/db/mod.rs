@@ -4227,7 +4227,7 @@ impl Database {
 
     /// The clock this database stamps its commits with, for a test that
     /// registers a commit of its own.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "replication"))]
     pub(crate) fn oracle(&self) -> &Arc<TimestampOracle> {
         &self.oracle
     }
