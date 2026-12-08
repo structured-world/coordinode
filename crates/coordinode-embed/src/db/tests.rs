@@ -407,8 +407,13 @@ fn a_refused_statement_waits_for_its_holder_within_its_own_time() {
 /// An auto-commit statement waiting for the commit holding its key resumes
 /// when that commit lands, not when every older commit in flight does: an
 /// unrelated commit admitted before it (B) is still held when the call on the
-/// released key (A) returns, and the statement pays no pause for the conflict
-/// already resolved. One call, default settings.
+/// released key (A) returns. One call, default settings.
+///
+/// B stays held until the call returns or the hang guard expires, so a wait
+/// that resumed only once every older commit landed fails here. The time from
+/// the release to the return is not bounded, since it holds the statement's
+/// own run again and its durable commit, which a loaded host stretches; the
+/// storage tests count the wait's wake-ups.
 #[test]
 fn a_refused_statement_resumes_on_its_own_holder_not_an_older_unrelated_one() {
     use coordinode_core::graph::node::{NodeId, encode_node_key};
@@ -445,7 +450,7 @@ fn a_refused_statement_resumes_on_its_own_holder_not_an_older_unrelated_one() {
         .expect("hold the node's key");
     assert!(older < holder, "B is older than A");
     let query = format!("MATCH (n:Guarded) WHERE id(n) = {id} SET n.v = 7");
-    let (outcome, ended_after, unrelated_held) = std::thread::scope(|scope| {
+    let (outcome, unrelated_held) = std::thread::scope(|scope| {
         let write = scope.spawn(|| {
             let outcome =
                 db.execute_cypher_shared_with(&query, None, None, &StatementOptions::default());
@@ -453,30 +458,21 @@ fn a_refused_statement_resumes_on_its_own_holder_not_an_older_unrelated_one() {
         });
         std::thread::sleep(Duration::from_millis(300));
         assert!(!write.is_finished(), "the statement waits for A");
-        let event = Instant::now();
         drop(conflicting);
-        // A guard against a hang only: the statement is expected back at once.
-        let deadline = Instant::now() + Duration::from_secs(10);
+        // A guard against a hang only: B is released after it either way.
+        let deadline = Instant::now() + Duration::from_secs(60);
         while !write.is_finished() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(5));
         }
         let unrelated_held = pending.in_flight_at(older) == Some(older);
         let finished = write.is_finished();
         drop(unrelated);
-        let (outcome, ended) = write.join().expect("the write thread");
+        let (outcome, _) = write.join().expect("the write thread");
         assert!(finished, "the call on A returned while B was held");
-        (
-            outcome,
-            ended.saturating_duration_since(event),
-            unrelated_held,
-        )
+        (outcome, unrelated_held)
     });
     assert!(outcome.is_ok(), "runs once A lands: {outcome:?}");
     assert!(unrelated_held, "B was still held when the call returned");
-    assert!(
-        ended_after < Duration::from_millis(200),
-        "it ended {ended_after:?} after A landed"
-    );
     let rows = db
         .execute_cypher(&format!(
             "MATCH (n:Guarded) WHERE id(n) = {id} RETURN n.v AS v"
