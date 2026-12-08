@@ -3659,16 +3659,25 @@ async fn a_linearizable_read_waits_out_a_commit_of_its_prefix_in_flight() {
             .unwrap();
         let pending = Arc::clone(leader.database().read().engine().pending_commits());
         let held = Duration::from_millis(100);
+        // Set just before the commit lands: a read answered while it is still
+        // unset was answered with the commit in flight. Judged by this rather
+        // than by the time the read took, which a late wakeup of this thread
+        // after the registration shortens below `held`.
+        let landing = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (registered, is_registered) = std::sync::mpsc::channel();
-        let release = std::thread::spawn(move || {
-            // At the bottom of the clock, so within every bound a barrier
-            // gives.
-            let (_, admission) = pending
-                .admit_allocated(|| 1, Vec::new(), Vec::new(), None)
-                .expect("register a commit in flight");
-            registered.send(()).unwrap();
-            std::thread::sleep(held);
-            drop(admission);
+        let release = std::thread::spawn({
+            let landing = Arc::clone(&landing);
+            move || {
+                // At the bottom of the clock, so within every bound a barrier
+                // gives.
+                let (_, admission) = pending
+                    .admit_allocated(|| 1, Vec::new(), Vec::new(), None)
+                    .expect("register a commit in flight");
+                registered.send(()).unwrap();
+                std::thread::sleep(held);
+                landing.store(true, std::sync::atomic::Ordering::Release);
+                drop(admission);
+            }
         });
         is_registered.recv().unwrap();
         let linearizable = Requested {
@@ -3676,7 +3685,6 @@ async fn a_linearizable_read_waits_out_a_commit_of_its_prefix_in_flight() {
             read_preference: Some(ReadPreference::Primary),
             ..Requested::default()
         };
-        let started = Instant::now();
         let admitted = match leader
             .ingress()
             .admitter()
@@ -3700,9 +3708,8 @@ async fn a_linearizable_read_waits_out_a_commit_of_its_prefix_in_flight() {
             .expect("answered at the bound once its commit landed");
         assert_eq!(rows.rows.len(), 1);
         assert!(
-            started.elapsed() >= held,
-            "admitted after {:?}, before the commit landed",
-            started.elapsed()
+            landing.load(std::sync::atomic::Ordering::Acquire),
+            "answered before the commit landed"
         );
         release.join().unwrap();
 
