@@ -5958,10 +5958,11 @@ fn mvcc_flush_idempotent_under_second_call() {
 }
 
 #[test]
-fn mvcc_flush_read_only_returns_read_ts_without_commit() {
-    // Read-only transaction → flush takes the early-return path
-    // (no oracle.next() allocation, no engine writes). Returns
-    // the read_ts itself.
+fn mvcc_flush_read_only_returns_what_its_view_saw_without_commit() {
+    // Read-only transaction → flush takes the early-return path (no
+    // oracle.next() allocation, no engine writes). Its receipt is what its
+    // view saw, the last timestamp below the read, not the read's own
+    // timestamp, which no commit may ever close.
     let dir = tempfile::tempdir().expect("tempdir");
     let oracle = std::sync::Arc::new(TimestampOracle::resume_from(Timestamp::from_raw(100)));
     let engine = StorageEngine::open_with_oracle(
@@ -5989,8 +5990,14 @@ fn mvcc_flush_read_only_returns_read_ts_without_commit() {
     let result = ctx.mvcc_flush().expect("flush ok");
     assert_eq!(
         result,
-        Some(read_ts),
-        "read-only flush returns the original read_ts unchanged",
+        engine
+            .view_receipt(read_ts.as_raw())
+            .map(Timestamp::from_raw),
+        "read-only flush returns the receipt of its view",
+    );
+    assert!(
+        result < Some(read_ts),
+        "a receipt never names the read's own timestamp"
     );
 }
 
