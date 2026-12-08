@@ -244,10 +244,15 @@ impl PendingCommits {
     /// ([`Self::durable_at`]). Stored before the table is locked to take the
     /// wakers, so a wait that checks the ceiling under that lock and then
     /// registers either sees the new value or is woken by it.
+    /// A sync that leaves the ceiling where it was (a journaled write found
+    /// nothing unsynced) unblocks no wait and wakes none.
     pub(crate) fn raise_durable_ceiling(&self, ceiling: u64) {
-        self.durable_ceiling
-            .store(ceiling, std::sync::atomic::Ordering::Release);
-        self.wake_all(self.inner.lock());
+        let before = self
+            .durable_ceiling
+            .swap(ceiling, std::sync::atomic::Ordering::AcqRel);
+        if ceiling > before {
+            self.wake_all(self.inner.lock());
+        }
     }
 
     /// Whether a durable view at a bound of `ts` is ready now: no commit at
@@ -262,15 +267,22 @@ impl PendingCommits {
     /// it back is the first timestamp there is.
     pub fn durable_ready_through(&self, ts: u64) -> Option<u64> {
         let table = self.inner.lock();
-        if self.durable_met(&table, ts) {
-            return None;
-        }
-        let ceiling = self.durable_ceiling();
-        let blocking = match Self::first_at(&table, ts) {
-            Some(in_flight) => in_flight.min(ceiling),
-            None => ceiling,
-        };
+        // One position decides and is reported: a sync raises the ceiling
+        // without the table lock, so a second read could find the bound met
+        // and report a position above it.
+        let blocking = Self::durable_blocking(&table, self.durable_ceiling(), ts)?;
         blocking.checked_sub(1)
+    }
+
+    /// The first timestamp holding a durable view bounded below by `ts` back:
+    /// the first commit at or below it in flight, or the ceiling when it is at
+    /// or below `ts`, whichever is lower; `None` when neither holds it.
+    fn durable_blocking(table: &Table, ceiling: u64, ts: u64) -> Option<u64> {
+        let unsynced = (ceiling <= ts).then_some(ceiling);
+        match (Self::first_at(table, ts), unsynced) {
+            (Some(in_flight), Some(unsynced)) => Some(in_flight.min(unsynced)),
+            (in_flight, unsynced) => in_flight.or(unsynced),
+        }
     }
 
     /// Whether a durable view bounded below by `ts` would be held back now,

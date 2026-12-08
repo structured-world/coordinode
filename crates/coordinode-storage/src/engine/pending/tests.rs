@@ -457,6 +457,51 @@ fn a_wait_dropped_as_its_commit_finishes_leaves_nothing_behind() {
     }
 }
 
+/// A sync that leaves the durable ceiling where it was wakes no durable wait:
+/// nothing it waits for changed. One that raises it wakes the wait, which is
+/// then met.
+#[test]
+fn a_sync_that_leaves_the_ceiling_wakes_no_wait() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::Wake;
+
+    struct Count(AtomicUsize);
+    impl Wake for Count {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    let pending = Arc::new(table());
+    pending.lower_durable_ceiling(5);
+    let by = Arc::new(Count(AtomicUsize::new(0)));
+    let waker = Waker::from(Arc::clone(&by));
+    let mut wait = pending.durable_at(10);
+    assert!(
+        Pin::new(&mut wait)
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending(),
+        "an unsynced entry under the bound holds the wait"
+    );
+    pending.raise_durable_ceiling(5);
+    assert_eq!(
+        by.0.load(Ordering::SeqCst),
+        0,
+        "an unchanged ceiling woke it"
+    );
+    pending.raise_durable_ceiling(u64::MAX);
+    assert_eq!(
+        by.0.load(Ordering::SeqCst),
+        1,
+        "the raised ceiling wakes it"
+    );
+    assert!(
+        Pin::new(&mut wait)
+            .poll(&mut Context::from_waker(&waker))
+            .is_ready()
+    );
+}
+
 /// At the ceiling a commit is refused rather than admitted, and refused
 /// before its timestamp is taken: a number allocated and then thrown away is
 /// a hole in the clock that nobody closes.

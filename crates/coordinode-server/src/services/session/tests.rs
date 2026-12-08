@@ -611,3 +611,225 @@ fn event_to_frame_maps_rows_through_value_conversion() {
         other => panic!("expected Rows, got {other:?}"),
     }
 }
+
+/// A session stream to a standalone server over a store whose journal syncs
+/// only when asked, holding one volatile `:Tick` write still unsynced.
+struct HeldSync {
+    database: Arc<parking_lot::RwLock<coordinode_embed::Database>>,
+    addr: std::net::SocketAddr,
+    /// The unsynced write's commit timestamp.
+    written: u64,
+    _dir: tempfile::TempDir,
+}
+
+impl HeldSync {
+    async fn open() -> Self {
+        use coordinode_core::txn::write_concern::WriteConcern;
+        use coordinode_storage::engine::config::{
+            Durability, EndpointConfig, Media, StorageConfig, Tier,
+        };
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut config = StorageConfig::with_endpoints(vec![EndpointConfig::new(
+            "default",
+            dir.path().join("data"),
+            Media::Hdd,
+            Durability::Durable,
+            Tier::Warm,
+        )]);
+        // The journal syncs only when something asks it to.
+        config.volatile_flush_interval_ms = 600_000;
+        let database = Arc::new(parking_lot::RwLock::new(
+            coordinode_embed::Database::open_with_config(config).expect("open database"),
+        ));
+        database.write().set_write_concern(WriteConcern::memory());
+        let engine = database.read().engine_shared();
+        // Anything else syncing the journal in between (a background writer
+        // may) leaves the write synced, which the store is free to do; the
+        // setup then writes another.
+        let written = (0..20)
+            .find_map(|_| {
+                let ts = database
+                    .write()
+                    .execute_cypher_full("CREATE (n:Tick {k: 1})", None, None, None, None)
+                    .expect("volatile write")
+                    .commit_ts()
+                    .expect("committed");
+                (engine.pending_commits().durable_ceiling() <= ts).then_some(ts)
+            })
+            .expect("a write stays unsynced");
+
+        let executor = crate::services::statement::StatementExecutor::new(Arc::clone(&database));
+        let sessions = SessionSvc::new(
+            executor,
+            Arc::new(coordinode_session::SessionRegistry::new()),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(
+                    crate::proto::session::session_service_server::SessionServiceServer::new(
+                        sessions,
+                    ),
+                )
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
+                .await
+                .expect("serve");
+        });
+        Self {
+            database,
+            addr,
+            written,
+            _dir: dir,
+        }
+    }
+
+    fn synced(&self) -> bool {
+        self.database
+            .read()
+            .engine()
+            .pending_commits()
+            .durable_ceiling()
+            > self.written
+    }
+
+    fn sync(&self) {
+        self.database
+            .read()
+            .engine()
+            .sync_applied()
+            .expect("sync the journal");
+    }
+
+    /// Run `query` as one statement of a fresh session, as a majority read
+    /// bounded at the unsynced write that waits at most `wait` for its bound
+    /// (absent: as long as its statement lasts). Returns its rows or its
+    /// error.
+    async fn read(
+        &self,
+        query: &str,
+        wait: Option<std::time::Duration>,
+    ) -> Result<Vec<crate::proto::query::Row>, crate::proto::session::SessionError> {
+        use crate::proto::replication::{ReadConcern, ReadConcernLevel};
+        use crate::proto::session::{
+            ClientFrame, client_frame, server_frame::Event,
+            session_service_client::SessionServiceClient,
+        };
+
+        let mut client = SessionServiceClient::connect(format!("http://{}", self.addr))
+            .await
+            .expect("connect");
+        let (send, outgoing) = tokio::sync::mpsc::channel(4);
+        let mut frames = client
+            .session(coordinode_test_fixtures::client::named(
+                tokio_stream::wrappers::ReceiverStream::new(outgoing),
+            ))
+            .await
+            .expect("session")
+            .into_inner();
+        let read_concern = ReadConcern {
+            level: ReadConcernLevel::Majority as i32,
+            after_ts: self.written,
+            wait_ms: wait.map(|w| u32::try_from(w.as_millis()).expect("millis")),
+            ..ReadConcern::default()
+        };
+        send.send(ClientFrame {
+            request_id: 1,
+            op: Some(client_frame::Op::Execute(Execute {
+                query: query.to_owned(),
+                read_concern: Some(read_concern),
+                ..Execute::default()
+            })),
+        })
+        .await
+        .expect("send");
+        let mut rows = Vec::new();
+        loop {
+            let frame = frames
+                .message()
+                .await
+                .expect("a frame")
+                .expect("the stream stays open");
+            if frame.request_id != 1 {
+                continue;
+            }
+            match frame.event {
+                Some(Event::CursorOpen(_)) => {}
+                Some(Event::Rows(batch)) => rows.extend(batch.rows),
+                Some(Event::CursorEnd(_)) => return Ok(rows),
+                Some(Event::Error(error)) => return Err(error),
+                other => panic!("an unexpected answer: {other:?}"),
+            }
+        }
+    }
+}
+
+/// Whether a session error is the not-ready refusal, by its code and reason.
+fn is_not_ready(error: &crate::proto::session::SessionError) -> bool {
+    let reason = crate::services::error_details::Reason::ReadNotReady.as_str();
+    error.code == Code::Unavailable as u32
+        && error.status.as_ref().is_some_and(|status| {
+            status.details.iter().any(|detail| {
+                detail.type_url.ends_with("google.rpc.ErrorInfo")
+                    && detail
+                        .value
+                        .windows(reason.len())
+                        .any(|bytes| bytes == reason.as_bytes())
+            })
+        })
+}
+
+/// A session's majority read bounded at a write the journal has applied but
+/// not synced waits for the sync and is then answered with the write, on the
+/// paged path (a label scan) and on the ordinary one (an aggregate). Before,
+/// the session's admission waited only for commits in flight, so the paged
+/// read opened its cursor on the durable view below the bound and was
+/// refused as not ready at once. A read that asks not to wait is refused as
+/// not ready before the sync.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_read_bounded_at_an_unsynced_write_waits_for_its_sync() {
+    use std::time::Duration;
+
+    for query in [
+        "MATCH (n:Tick) RETURN n.k",
+        "MATCH (n:Tick) RETURN count(n) AS c",
+    ] {
+        let held = HeldSync::open().await;
+
+        let no_wait = held.read(query, Some(Duration::ZERO)).await;
+        assert!(!held.synced(), "{query}: something synced the journal");
+        match no_wait {
+            Err(error) => assert!(is_not_ready(&error), "{query}: {error:?}"),
+            Ok(rows) => panic!("{query}: answered over an unsynced write: {rows:?}"),
+        }
+
+        // Hang guard only: the read ends on the sync.
+        let waiting = held.read(query, None);
+        let sync_later = async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            held.sync();
+        };
+        let (answer, ()) = tokio::time::timeout(Duration::from_secs(60), async {
+            tokio::join!(waiting, sync_later)
+        })
+        .await
+        .expect("the read ends once the journal syncs");
+        let rows = answer.unwrap_or_else(|error| panic!("{query}: refused {error:?}"));
+        // One row either way, `count` = 0 included: the value tells the write
+        // was seen. `n.k` is the written 1, `count(n)` the one node.
+        assert_eq!(rows.len(), 1, "{query}: {rows:?}");
+        assert_eq!(
+            rows[0]
+                .values
+                .iter()
+                .map(proto_to_value_pub)
+                .collect::<Vec<_>>(),
+            vec![coordinode_core::graph::types::Value::Int(1)],
+            "{query}"
+        );
+        assert!(held.synced(), "{query}: answered before the sync");
+    }
+}

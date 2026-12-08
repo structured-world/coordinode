@@ -406,10 +406,16 @@ impl Admitter {
         let waited = WaitEnd::of(checked.read_concern.readiness, checked.deadline)?;
         let Some(node) = self.node.as_ref() else {
             // A causal bound a read allows a wait for is waited for here,
-            // holding no thread; the store then finds it met.
+            // holding no thread, as its level needs it met: a durable read
+            // until the journal has synced it too. The store then finds it met
+            // and is handed what is left of the wait, not the wait again.
+            let mut checked = checked;
             if let (Some(after_ts), Some(waited)) = (checked.read_concern.after_ts, waited) {
-                self.await_in_flight_bound(after_ts, waited, checked.cancel.as_ref())
+                let durable = checked.read_concern.level.is_durable();
+                self.await_in_flight_bound(after_ts, durable, waited, checked.cancel.as_ref())
                     .await?;
+                checked.read_concern.readiness =
+                    remaining(checked.read_concern.readiness, Some(waited));
             }
             return Ok(Admission::Run(Box::new(self.admit_standalone(checked))));
         };
@@ -504,9 +510,13 @@ impl Admitter {
         // its writer withdraws its registration: the read waits out that
         // moment here, holding no thread, and the store then finds the bound
         // met, within the same wait as every stage before.
+        // A durable read waits, besides, until the journal has synced the
+        // bound, and the store is handed what is left of the wait.
         if let (Some(bound), Some(waited)) = (read_concern.after_ts, waited) {
-            self.await_in_flight_bound(bound, waited, checked.cancel.as_ref())
+            let durable = read_concern.level.is_durable();
+            self.await_in_flight_bound(bound, durable, waited, checked.cancel.as_ref())
                 .await?;
+            read_concern.readiness = remaining(read_concern.readiness, Some(waited));
         }
         let applied_index = fence.applied_index();
         let history = fence.history();
@@ -578,7 +588,8 @@ impl Admitter {
             // Standalone, a start waits for its bound here, as a read does.
             return match (after_ts, waited) {
                 (Some(after_ts), Some(waited)) => {
-                    self.await_in_flight_bound(after_ts, waited, cancel).await
+                    self.await_in_flight_bound(after_ts, false, waited, cancel)
+                        .await
                 }
                 _ => Ok(()),
             };
@@ -615,19 +626,21 @@ impl Admitter {
     }
 
     /// Wait, holding no thread, until no commit at or below `after_ts` is in
-    /// flight here: until `waited` ends, and given up once `cancel` is
+    /// flight here, and for a `durable` read until every journal entry at or
+    /// below it is synced: until `waited` ends, and given up once `cancel` is
     /// thrown, each ending with its own outcome (a wait the operation's
-    /// deadline cut ends as the deadline does). The start's read concern is
-    /// not known here, so a durable start's wait for the journal to sync its
-    /// bound, rarely owed, is left to the start itself.
+    /// deadline cut ends as the deadline does). A transaction start's read
+    /// concern is not known where it waits, so a durable start's wait for the
+    /// journal to sync its bound is left to the start itself.
     async fn await_in_flight_bound(
         &self,
         after_ts: u64,
+        durable: bool,
         waited: WaitEnd,
         cancel: Option<&CancelFlag>,
     ) -> Result<(), DatabaseError> {
         let database = self.database()?;
-        let met = database.read().causal_bound_met(after_ts, false);
+        let met = database.read().causal_bound_met(after_ts, durable);
         let outcome = within_deadline_and_cancel(
             None,
             cancel,
@@ -639,7 +652,7 @@ impl Admitter {
             Err(_elapsed) if waited.cut => Err(DatabaseError::Budget(BudgetStop::Deadline)),
             Err(_elapsed) => Err(DatabaseError::ReadNotReady {
                 requested: after_ts,
-                ready_through: database.read().causal_ready_through(after_ts, false),
+                ready_through: database.read().causal_ready_through(after_ts, durable),
             }),
         }
     }
