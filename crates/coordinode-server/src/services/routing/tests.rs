@@ -194,7 +194,12 @@ async fn transaction_control_fails_the_same_way_on_both_paths() {
     let local = {
         let executor = Arc::clone(&executor);
         let begin = begin();
-        blocking(Box::new(move || executor.begin(begin).expect_err("taken"))).await
+        blocking(Box::new(move || {
+            executor
+                .begin(begin, &CancelFlag::new())
+                .expect_err("taken")
+        }))
+        .await
     };
     let routed = router.begin(begin()).await.expect_err("taken");
     assert!(matches!(routed, DatabaseError::TransactionIdInUse(t) if t == id));

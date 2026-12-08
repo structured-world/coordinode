@@ -4225,6 +4225,13 @@ impl Database {
         Arc::clone(&self.engine)
     }
 
+    /// The clock this database stamps its commits with, for a test that
+    /// registers a commit of its own.
+    #[cfg(test)]
+    pub(crate) fn oracle(&self) -> &Arc<TimestampOracle> {
+        &self.oracle
+    }
+
     /// Commit the catalog change `stage` makes in a transaction of its own,
     /// through the write pipeline, so the conditions it states (record
     /// versions, names that must be free) are decided at its commit.

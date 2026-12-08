@@ -106,9 +106,8 @@ pub struct TransactionOptions {
     pub after_ts: Option<u64>,
     /// What the start does, standalone, while commits at or below
     /// `after_ts` are still in flight: wait to its `deadline`, or refuse at
-    /// once. A
-    /// replicated member waits in its read fence before the start reaches
-    /// here.
+    /// once. A replicated member waits in its read fence before the start
+    /// reaches here.
     pub readiness: Readiness,
     /// When the start must have finished: what is left of its command's
     /// lifetime. An ordinary wait ends there, as a statement's does.

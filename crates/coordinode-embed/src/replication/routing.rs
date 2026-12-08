@@ -521,12 +521,13 @@ pub trait CommandExecutor: Send + Sync + 'static {
         deadline: Option<std::time::Instant>,
     ) -> Result<RoutedStats, DatabaseError>;
 
-    /// Open a transaction under the ID the client drew.
+    /// Open a transaction under the ID the client drew, unless `cancel` is
+    /// thrown or the begin's deadline passes first: then it opens nothing.
     ///
     /// # Errors
     ///
     /// Why the transaction was not opened.
-    fn begin(&self, begin: RoutedBegin) -> Result<(), DatabaseError>;
+    fn begin(&self, begin: RoutedBegin, cancel: &CancelFlag) -> Result<(), DatabaseError>;
 
     /// Commit a transaction this member holds, ending its waits by
     /// `deadline`, the end this member fixed when the commit arrived.
@@ -1029,7 +1030,10 @@ impl Command {
         match self {
             Self::Execute(statement) => statement.deadline,
             Self::Commit(commit) => commit.deadline,
-            Self::Begin(_) | Self::Operation(..) => None,
+            Self::Begin(begin) => begin
+                .deadline
+                .map(|until| until.saturating_duration_since(std::time::Instant::now())),
+            Self::Operation(..) => None,
         }
     }
 }
@@ -1241,10 +1245,15 @@ impl<E: CommandExecutor> SessionCommands<E> {
         registered: Option<(CancelFlag, Arc<Credit>)>,
         until: Option<std::time::Instant>,
     ) {
-        // A statement and a commit stay registered while they run, so a
-        // Cancel stops a commit still waiting its turn before it is
-        // submitted; the other short commands are not stopped once they run.
-        if !matches!(command, Command::Execute(_) | Command::Commit(_)) && registered.is_some() {
+        // A statement, a begin and a commit stay registered while they run,
+        // so a Cancel stops a commit still waiting its turn before it is
+        // submitted and a begin before its transaction opens; the other
+        // short commands are not stopped once they run.
+        if !matches!(
+            command,
+            Command::Execute(_) | Command::Begin(_) | Command::Commit(_)
+        ) && registered.is_some()
+        {
             self.running.lock().remove(&call);
         }
         match command {
@@ -1258,19 +1267,38 @@ impl<E: CommandExecutor> SessionCommands<E> {
                 self.execute(call, *statement, slot, registered, until);
             }
             Command::Begin(begin) => {
-                let cancel = CancelFlag::new();
-                let waiting = self
-                    .executor
-                    .prepare_begin(&begin, &cancel)
-                    .map(|wait| (wait, cancel));
-                self.answer_after(call, slot, waiting, move |e, waited| {
-                    wire::routed_reply::Reply::Begun(wire::RoutedBegun {
-                        error: waited
-                            .and_then(|()| e.begin(begin))
-                            .err()
-                            .map(errors::encode)
-                            .unwrap_or_default(),
+                // One registration from its arrival until its transaction
+                // opens or it is refused: a Cancel, the session's end and
+                // the deadline the begin carries stop it at any point before
+                // the transaction opens, its wait for its bound included.
+                let Some((cancel, _)) = registered.or_else(|| self.register(call)) else {
+                    return;
+                };
+                let waiting = self.executor.prepare_begin(&begin, &cancel);
+                let executor = Arc::clone(&self.executor);
+                let replies = self.replies.clone();
+                let running = Arc::clone(&self.running);
+                tokio::spawn(async move {
+                    let waited = match waiting {
+                        Some(wait) => wait.await,
+                        None => Ok(()),
+                    };
+                    let ran = tokio::task::spawn_blocking(move || {
+                        let begun = waited.and_then(|()| executor.begin(begin, &cancel));
+                        drop(slot);
+                        running.lock().remove(&call);
+                        queue(
+                            &replies,
+                            call,
+                            wire::routed_reply::Reply::Begun(wire::RoutedBegun {
+                                error: begun.err().map(errors::encode).unwrap_or_default(),
+                            }),
+                        );
                     })
+                    .await;
+                    if let Err(lost) = ran {
+                        tracing::error!(%lost, "a routed begin's run was lost");
+                    }
                 });
             }
             Command::Commit(commit) => {
@@ -1326,60 +1354,6 @@ impl<E: CommandExecutor> SessionCommands<E> {
             // the next command at once, and finds the slot free.
             drop(slot);
             queue(&replies, call, answer);
-        });
-    }
-
-    /// Run a short command whose start may first wait on the runtime, holding
-    /// no thread: `waiting`, until its cancel is thrown by a Cancel or the
-    /// session's end. Then `run` takes what the wait came to on the blocking
-    /// pool, and its one reply is queued. The command holds `slot` until it
-    /// is done.
-    fn answer_after(
-        &self,
-        call: u64,
-        slot: CommandSlot,
-        waiting: Option<(RoutedWait, CancelFlag)>,
-        run: impl FnOnce(&E, Result<(), DatabaseError>) -> wire::routed_reply::Reply + Send + 'static,
-    ) {
-        let Some((wait, cancel)) = waiting else {
-            return self.answer(call, slot, move |e| run(e, Ok(())));
-        };
-        {
-            let mut running = self.running.lock();
-            if running.contains_key(&call) {
-                drop(running);
-                self.refuse(
-                    call,
-                    "duplicate",
-                    format!("command {call} is already running on this session"),
-                );
-                return;
-            }
-            // The wait's own cancel, so a Cancel or the session's end stops
-            // it where it waits.
-            running.insert(
-                call,
-                Running {
-                    cancel,
-                    credit: Arc::new(Credit::new(self.limits.frames_ahead)),
-                },
-            );
-        }
-        let executor = Arc::clone(&self.executor);
-        let replies = self.replies.clone();
-        let running = Arc::clone(&self.running);
-        tokio::spawn(async move {
-            let waited = wait.await;
-            let ran = tokio::task::spawn_blocking(move || {
-                let answer = run(&executor, waited);
-                drop(slot);
-                running.lock().remove(&call);
-                queue(&replies, call, answer);
-            })
-            .await;
-            if let Err(lost) = ran {
-                tracing::error!(%lost, "a routed command's run was lost");
-            }
         });
     }
 

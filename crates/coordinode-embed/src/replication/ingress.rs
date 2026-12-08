@@ -370,9 +370,10 @@ impl Ingress {
         let ran_at = match self.leader_for(placement)? {
             None => {
                 let db = self.database(&begin.namespace)?;
-                // The host's begin has no deadline of its own: an ordinary
-                // start only checks its bound here.
-                blocking(move || executor::begin(&db.read(), begin, None)).await?;
+                // The host's begin ends at the deadline it carries, if any;
+                // with none an ordinary start only checks its bound here.
+                let deadline = begin.deadline;
+                blocking(move || executor::begin(&db.read(), begin, deadline, None)).await?;
                 None
             }
             Some(leader) => {

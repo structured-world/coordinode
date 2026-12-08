@@ -104,18 +104,19 @@ impl CommandExecutor for ServerCommandExecutor {
         run_fenced(&bound, statement, &fenced, answer)
     }
 
-    fn begin(&self, begin: RoutedBegin) -> Result<(), DatabaseError> {
+    fn begin(&self, begin: RoutedBegin, cancel: &CancelFlag) -> Result<(), DatabaseError> {
         let bound = self.bound(&begin.namespace)?;
-        // The caller's deadline ends the start's wait and the start itself.
+        // The caller's deadline and cancel end the start's wait and the start
+        // itself.
         let deadline = begin.deadline;
         self.await_start_bound(
             begin.after_ts,
             begin.read_concern,
             begin.readiness,
             deadline,
-            None,
+            Some(cancel),
         )?;
-        executor::begin(&bound.database().read(), begin, deadline)
+        executor::begin(&bound.database().read(), begin, deadline, Some(cancel))
     }
 
     fn commit(

@@ -148,7 +148,7 @@ impl CommandExecutor for Scripted {
         }
     }
 
-    fn begin(&self, begin: RoutedBegin) -> Result<(), DatabaseError> {
+    fn begin(&self, begin: RoutedBegin, _cancel: &CancelFlag) -> Result<(), DatabaseError> {
         assert_eq!(begin.transaction, txid());
         assert_eq!(begin.actor, principal());
         // The concerns the ingress chose cross as chosen; one left unset is
@@ -2360,4 +2360,132 @@ async fn the_last_frame_of_an_answer_waits_for_no_credit() {
         matches!(&last, wire::routed_reply::Reply::Frame(f) if f.events.iter().any(|e| matches!(e.event, Some(Event::End(_))))),
         "{last:?}"
     );
+}
+
+/// A routed begin the member's slots leave waiting ends with the deadline it
+/// carries, at the member itself: with its stream open and no Cancel sent,
+/// the member refuses it as out of time and gives its waiting place back,
+/// and it never runs. Before, a begin waited for its slot without a time.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_routed_begin_waiting_for_a_slot_ends_with_its_deadline() {
+    let executor = Arc::new(Scripted::default());
+    let one = SlotCount::new(1).expect("one slot");
+    let slots = CommandSlots::new(one, one, 1);
+    let router =
+        serve_handler(CommandRoutingHandler::new(Arc::clone(&executor)).sharing(slots.clone()))
+            .await;
+    let _local = slots
+        .take()
+        .expect("a local command holds the member's one slot");
+    let (requests, mut replies) = open_session(&router, ERROR_CODEC_VERSION)
+        .await
+        .expect("opened");
+    let begin = RoutedBegin {
+        namespace: NAMESPACE.to_owned(),
+        transaction: txid(),
+        actor: principal(),
+        read_concern: None,
+        write_concern: None,
+        timeout_outcome: None,
+        operation: None,
+        after_ts: None,
+        readiness: Readiness::Await,
+        deadline: Some(std::time::Instant::now() + Duration::from_millis(200)),
+    };
+    requests
+        .send(wire::RoutedRequest {
+            call: 1,
+            namespace: NAMESPACE.to_owned(),
+            request: Some(wire::routed_request::Request::Begin(begin_to_wire(begin))),
+        })
+        .expect("sent");
+    // A hang guard only: the member's own deadline answers.
+    let refused = tokio::time::timeout(Duration::from_secs(20), reply_to(&mut replies, 1))
+        .await
+        .expect("the member ends the begin's wait by its deadline");
+    assert!(
+        matches!(&refused, wire::routed_reply::Reply::Refused(r) if r.reason == REFUSED_DEADLINE),
+        "{refused:?}"
+    );
+    assert!(
+        matches!(slots.claim(), Some(Claim::Waiting(_))),
+        "the waiting place came back"
+    );
+    drop(requests);
+}
+
+/// A routed begin cancelled at the member while it waits for its causal
+/// bound opens nothing, even once the bound is met: the Cancel reaches the
+/// start through to the moment its transaction would open, so the same ID
+/// stays unknown there and can be begun afresh. Before, a begin that did not
+/// first wait on the runtime was unregistered once it had its slot, a Cancel
+/// found nothing to stop, and the start opened the transaction as soon as
+/// its bound was met.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_routed_begin_cancelled_before_it_opens_opens_nothing() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let database = Arc::new(parking_lot::RwLock::new(
+        crate::db::Database::open(dir.path()).expect("open"),
+    ));
+    // A commit in flight that the begin's bound covers, held by the test: no
+    // background work of the store can land it.
+    let pending = Arc::clone(database.read().engine().pending_commits());
+    let oracle = Arc::clone(database.read().oracle());
+    let (in_flight, held) = pending
+        .admit_allocated(|| oracle.next().as_raw(), Vec::new(), Vec::new(), None)
+        .expect("admit a commit in flight");
+    let executor = Arc::new(crate::replication::executor::MemberCommandExecutor::new(
+        crate::replication::admission::Admitter::new(Arc::clone(&database)),
+        tokio::runtime::Handle::current(),
+    ));
+    let router = serve_handler(CommandRoutingHandler::new(executor)).await;
+    let (requests, mut replies) = open_session(&router, ERROR_CODEC_VERSION)
+        .await
+        .expect("opened");
+    let id = crate::db::draw_transaction_id();
+    let begin = |after_ts, readiness| RoutedBegin {
+        namespace: coordinode_core::namespace::DEFAULT_NAMESPACE.to_owned(),
+        transaction: id,
+        actor: ActingContext::Trusted,
+        read_concern: Some(ReadConcernLevel::Majority),
+        write_concern: None,
+        timeout_outcome: None,
+        operation: None,
+        after_ts,
+        readiness,
+        deadline: Some(std::time::Instant::now() + Duration::from_secs(60)),
+    };
+    requests
+        .send(wire::RoutedRequest {
+            call: 1,
+            namespace: coordinode_core::namespace::DEFAULT_NAMESPACE.to_owned(),
+            request: Some(wire::routed_request::Request::Begin(begin_to_wire(begin(
+                Some(in_flight),
+                Readiness::Await,
+            )))),
+        })
+        .expect("sent");
+    // Let the begin reach its wait for the bound before it is cancelled.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    requests
+        .send(wire::RoutedRequest {
+            call: 1,
+            request: Some(wire::routed_request::Request::Cancel(wire::RoutedCancel {})),
+            namespace: String::new(),
+        })
+        .expect("cancel sent");
+    let begun = tokio::time::timeout(Duration::from_secs(20), reply_to(&mut replies, 1))
+        .await
+        .expect("the cancel ends the begin");
+    assert!(
+        matches!(&begun, wire::routed_reply::Reply::Begun(b) if !b.error.is_empty()),
+        "the cancelled begin opened its transaction: {begun:?}"
+    );
+
+    // The bound is met only now; the ID was never opened.
+    drop(held);
+    router
+        .begin(begin(None, Readiness::Immediate))
+        .await
+        .expect("the same ID begins afresh: it stayed unknown");
 }

@@ -340,6 +340,7 @@ fn rows_in_transaction(
             db,
             RoutedBegin::new(namespace, id, actor.clone(), start),
             deadline,
+            Some(cancel),
         )?;
     }
     let options = StatementOptions {
@@ -367,7 +368,20 @@ pub fn begin(
     db: &Database,
     begin: RoutedBegin,
     deadline: Option<std::time::Instant>,
+    cancel: Option<&CancelFlag>,
 ) -> Result<(), DatabaseError> {
+    // A start cancelled, or past its deadline, by the time it would open
+    // opens nothing: its caller has been answered already.
+    if cancel.is_some_and(CancelFlag::is_cancelled) {
+        return Err(DatabaseError::Budget(
+            coordinode_core::budget::BudgetStop::Cancelled,
+        ));
+    }
+    if deadline.is_some_and(|until| std::time::Instant::now() >= until) {
+        return Err(DatabaseError::Budget(
+            coordinode_core::budget::BudgetStop::Deadline,
+        ));
+    }
     // A routed start reaches a replicated member, whose wait ran in its read
     // fence; what is left is the moment a commit of the bound's prefix is
     // applied before its writer withdraws it. An ordinary start waits that
@@ -388,7 +402,7 @@ pub fn begin(
             after_ts: begin.after_ts,
             readiness,
             deadline,
-            cancel: None,
+            cancel: cancel.cloned(),
         },
     )
 }
@@ -605,17 +619,23 @@ impl CommandExecutor for MemberCommandExecutor {
         )
     }
 
-    fn begin(&self, call: RoutedBegin) -> Result<(), DatabaseError> {
-        // The caller's deadline ends the start's wait and the start itself.
+    fn begin(&self, call: RoutedBegin, cancel: &CancelFlag) -> Result<(), DatabaseError> {
+        // The caller's deadline and cancel end the start's wait and the start
+        // itself.
         let deadline = call.deadline;
         self.runtime.block_on(self.admitter.await_start_bound(
             call.after_ts,
             call.read_concern,
             call.readiness,
             deadline,
-            None,
+            Some(cancel),
         ))?;
-        begin(&self.admitter.database()?.read(), call, deadline)
+        begin(
+            &self.admitter.database()?.read(),
+            call,
+            deadline,
+            Some(cancel),
+        )
     }
 
     fn commit(
