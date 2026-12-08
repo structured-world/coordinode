@@ -455,14 +455,16 @@ jobs:
       # commit under test, which generates the bindings from the proto
       # submodule; the registry-package qualification builds the same example
       # from the prepared archive with no protoc and no overrides.
+      # The committed lockfile, never a fresh resolution: a change to the
+      # client's dependencies brings the example's lockfile along with it.
       - name: Build the consumer
         run: >-
-          cargo build --manifest-path examples/rust-client/Cargo.toml
+          cargo build --locked --manifest-path examples/rust-client/Cargo.toml
           --config "patch.crates-io.coordinode-client.path='$GITHUB_WORKSPACE/crates/coordinode-client'"
       - name: The consumer links no database engine
         run: |
           patch="patch.crates-io.coordinode-client.path='$GITHUB_WORKSPACE/crates/coordinode-client'"
-          if cargo tree --manifest-path examples/rust-client/Cargo.toml --config "$patch" --prefix none | grep -E '^coordinode-(embed|storage|query) '; then
+          if cargo tree --locked --manifest-path examples/rust-client/Cargo.toml --config "$patch" --prefix none | grep -E '^coordinode-(embed|storage|query) '; then
             echo "::error::the client pulls in the database engine"
             exit 1
           fi

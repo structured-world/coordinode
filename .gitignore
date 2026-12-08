@@ -107,10 +107,10 @@ benches/gold/Cargo.lock
 # Parser generator build output (its lockfile is committed: the generated
 # parser depends on the generator's version)
 tools/pest-codegen/target/
-# Example applications build on their own; the client example resolves the
-# client to the revision under test, so its lockfile is not committed.
+# Example applications build on their own. The client example's lockfile is
+# committed: CI builds it with --locked against the client source patched in,
+# which a lockfile records with no version of its own.
 examples/*/target/
-examples/rust-client/Cargo.lock
 # Vendored openraft workspace: built only to package it for publication
 vendor/target/
 vendor/Cargo.lock
