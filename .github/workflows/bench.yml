@@ -111,7 +111,9 @@ jobs:
       # The steps are Linux shell; the Windows bench host gets a job of its
       # own when there is one, since its numbers are not comparable.
       - Linux
-    timeout-minutes: 30
+    # The private host serves only these steady benchmarks, and their whole
+    # run is held to fifteen minutes.
+    timeout-minutes: 15
     # Benches need the reference machine, so when it is down this job cannot
     # run and there is nothing to fix in the code. Let it time out and report
     # without turning the commit red: a missing bench is a gap in measurement,

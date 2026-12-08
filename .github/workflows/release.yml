@@ -420,7 +420,6 @@ jobs:
   # This avoids QEMU emulation (~90 min for arm64) — each platform builds natively (~15 min).
   docker-build:
     name: Build Docker image (${{ matrix.platform }})
-    # One leg runs on a self-hosted runner, which a fork never reaches.
     if: github.repository_owner == 'structured-world'
     runs-on: ${{ matrix.runs-on }}
     permissions:
@@ -430,16 +429,18 @@ jobs:
       matrix:
         include:
           - platform: linux/amd64
-            # amd64 Docker build runs on a self-hosted runner: GH-hosted
-            # ubuntu-latest disk is too small for the full workspace cargo
-            # build that the image's multi-stage Dockerfile performs.
-            runs-on:
-              - self-hosted
-              - coordinode
+            runs-on: ubuntu-latest
           - platform: linux/arm64
-            # arm64 stays on GH-hosted; we don't have an arm self-hosted runner.
             runs-on: ubuntu-24.04-arm
     steps:
+      - name: Make room for the image build
+        # The image's multi-stage build compiles the whole workspace; the
+        # runner's preinstalled SDKs, none of them used here, leave too little
+        # disk for it.
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          sudo docker image prune --all --force > /dev/null
+          df -h /
       - uses: actions/checkout@v6
         with:
           submodules: recursive

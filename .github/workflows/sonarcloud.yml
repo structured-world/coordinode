@@ -12,9 +12,8 @@ jobs:
     name: SonarCloud
     # A release pull request carries versions and changelogs only: there is
     # no code in it to analyse, and it is not reviewed. A run of a pull
-    # request from a fork names no pull request here and gets no coverage
-    # (the test job does not run for it); its code is analysed once it
-    # reaches main. A manual CI run is analysed like a push.
+    # request from a fork names no pull request here; its code is analysed
+    # once it reaches main. A manual CI run is analysed like a push.
     if: >-
       ${{ !startsWith(github.event.workflow_run.head_branch, 'release-plz-')
       && github.event.workflow_run.head_repository.full_name == github.repository
