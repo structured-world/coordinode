@@ -838,14 +838,25 @@ async fn a_session_read_bounded_at_an_unsynced_write_waits_for_its_sync() {
         "MATCH (n:Tick) RETURN n.k",
         "MATCH (n:Tick) RETURN count(n) AS c",
     ] {
-        let held = HeldSync::open().await;
-
-        let no_wait = held.read(query, Readiness::Immediate).await;
-        assert!(!held.synced(), "{query}: something synced the journal");
-        match no_wait {
-            Err(error) => assert!(is_not_ready(&error), "{query}: {error:?}"),
-            Ok(rows) => panic!("{query}: answered over an unsynced write: {rows:?}"),
-        }
+        // The store may sync the journal before it is asked (a journaled
+        // commit or a table flush of its own does), which takes away the
+        // unsynced write this checks: the case then runs again on a fresh
+        // store.
+        let held = 'unsynced: {
+            for _ in 0..10 {
+                let held = HeldSync::open().await;
+                let no_wait = held.read(query, Readiness::Immediate).await;
+                if held.synced() {
+                    continue;
+                }
+                match no_wait {
+                    Err(error) => assert!(is_not_ready(&error), "{query}: {error:?}"),
+                    Ok(rows) => panic!("{query}: answered over an unsynced write: {rows:?}"),
+                }
+                break 'unsynced held;
+            }
+            panic!("{query}: the journal synced on its own in every attempt");
+        };
 
         // Hang guard only: the read ends on the sync.
         let waiting = held.read(query, Readiness::Unspecified);
@@ -886,6 +897,21 @@ async fn a_session_read_bounded_at_an_unsynced_write_waits_for_its_sync() {
 /// answered.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_begin_waiting_for_its_bound_ends_with_its_deadline() {
+    // The store may sync the journal before it is asked (a journaled commit
+    // or a table flush of its own does), which meets the bound this checks
+    // before the deadline: the case then runs again on a fresh store.
+    for _ in 0..10 {
+        if begin_past_its_deadline(HeldSync::open().await).await {
+            return;
+        }
+    }
+    panic!("the journal synced on its own in every attempt");
+}
+
+/// The case of [`a_begin_waiting_for_its_bound_ends_with_its_deadline`] on
+/// `held`; false when the journal synced on its own before the begin was
+/// answered, which leaves nothing checked.
+async fn begin_past_its_deadline(held: HeldSync) -> bool {
     use crate::proto::replication::{ReadConcern, ReadConcernLevel};
     use crate::proto::session::{
         ClientFrame, Configure, client_frame, server_frame::Event,
@@ -893,7 +919,6 @@ async fn a_begin_waiting_for_its_bound_ends_with_its_deadline() {
     };
     use std::time::Duration;
 
-    let held = HeldSync::open().await;
     let mut client = SessionServiceClient::connect(format!("http://{}", held.addr))
         .await
         .expect("connect");
@@ -974,7 +999,9 @@ async fn a_begin_waiting_for_its_bound_ends_with_its_deadline() {
     }
     let mut answers = Answers::new();
     wait_for(&mut frames, &mut answers, &[2]).await;
-    assert!(!held.synced(), "something synced the journal");
+    if held.synced() {
+        return false;
+    }
     match answers.get(&2) {
         Some(Err(error)) => assert_eq!(
             error.code,
@@ -1024,4 +1051,5 @@ async fn a_begin_waiting_for_its_bound_ends_with_its_deadline() {
         "the session's next command runs: {:?}",
         answers.get(&5)
     );
+    true
 }
