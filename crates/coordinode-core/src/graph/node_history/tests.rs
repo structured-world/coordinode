@@ -1,0 +1,313 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use super::*;
+use crate::graph::node::{NodeId, NodeRecord, PropertyValue, VersionBounds};
+use crate::schema::label_id::LabelId;
+
+fn label(raw: u32) -> LabelId {
+    LabelId::new(raw).unwrap()
+}
+
+fn record(rate: i64, office: &str) -> NodeRecord {
+    let mut r = NodeRecord::new(label(7));
+    r.set(1, PropertyValue::Int(rate));
+    r.set(2, PropertyValue::String(office.into()));
+    r
+}
+
+const OPEN: VersionBounds = VersionBounds {
+    valid_to: None,
+    deleted: false,
+};
+
+fn ends(at: i64) -> VersionBounds {
+    VersionBounds {
+        valid_to: Some(at),
+        deleted: false,
+    }
+}
+
+/// The states of a block come back exactly as they went in, whether stored
+/// whole or as a change from an earlier entry of the same block: equal
+/// records, equal bounds, and the record's canonical bytes unchanged.
+#[test]
+fn a_block_reconstructs_every_state_it_holds() {
+    let states = [
+        (0, record(100, "A"), ends(10)),
+        (10, record(150, "A"), ends(20)),
+        (20, record(150, "B"), OPEN),
+    ];
+    let mut builder = BlockBuilder::new(BlockLimits::DEFAULT);
+    for (valid_from, rec, bounds) in &states {
+        builder
+            .push_state(*valid_from, None, rec, *bounds)
+            .expect("fits");
+    }
+    let bytes = builder.encode().unwrap();
+    let block = HistoryBlock::decode(&bytes).unwrap();
+    assert_eq!(block.len(), 3);
+    for (i, (valid_from, rec, bounds)) in states.iter().enumerate() {
+        let entry = u16::try_from(i).unwrap();
+        let state = block.state(entry, BlockLimits::DEFAULT).unwrap();
+        assert_eq!(block.valid_from(entry).unwrap(), *valid_from);
+        match state {
+            EntryState::State {
+                bounds: got,
+                record: got_record,
+            } => {
+                assert_eq!(got, *bounds);
+                assert_eq!(&got_record, rec);
+                assert_eq!(got_record.to_msgpack().unwrap(), rec.to_msgpack().unwrap());
+            }
+            EntryState::Removed => panic!("entry {i} came back removed"),
+        }
+    }
+}
+
+/// A later state that differs from an earlier one in one property is stored
+/// as a change, not a second whole record: the block is smaller than one
+/// holding every state whole.
+#[test]
+fn a_small_change_is_stored_as_a_delta() {
+    let mut big = NodeRecord::new(label(7));
+    big.set(1, PropertyValue::String("x".repeat(4096)));
+    let mut next = big.clone();
+    next.set(2, PropertyValue::Int(1));
+
+    let mut deltas = BlockBuilder::new(BlockLimits::DEFAULT);
+    deltas.push_state(0, None, &big, ends(10)).unwrap();
+    deltas.push_state(10, None, &next, OPEN).unwrap();
+    let with_delta = deltas.encode().unwrap();
+
+    let mut whole = BlockBuilder::new(BlockLimits::DEFAULT);
+    whole.push_anchor(0, None, &big, ends(10)).unwrap();
+    whole.push_anchor(10, None, &next, OPEN).unwrap();
+    let all_whole = whole.encode().unwrap();
+
+    assert!(
+        with_delta.len() < all_whole.len() / 2 + 512,
+        "{} bytes with a delta against {} whole",
+        with_delta.len(),
+        all_whole.len()
+    );
+    let block = HistoryBlock::decode(&with_delta).unwrap();
+    assert!(matches!(
+        block.kind(1).unwrap(),
+        EntryKind::Delta { base: 0 }
+    ));
+}
+
+/// A removal and a deletion state are distinct entries: a removal has no
+/// state at all, a deletion is a state flagged as such.
+#[test]
+fn a_removal_and_a_deletion_stay_distinct() {
+    let mut builder = BlockBuilder::new(BlockLimits::DEFAULT);
+    let deleted = VersionBounds {
+        valid_to: None,
+        deleted: true,
+    };
+    builder
+        .push_state(5, None, &record(1, "A"), deleted)
+        .unwrap();
+    builder.push_removed(9, None).unwrap();
+    let bytes = builder.encode().unwrap();
+    let block = HistoryBlock::decode(&bytes).unwrap();
+    assert!(matches!(
+        block.state(0, BlockLimits::DEFAULT).unwrap(),
+        EntryState::State { bounds, .. } if bounds.deleted
+    ));
+    assert!(matches!(
+        block.state(1, BlockLimits::DEFAULT).unwrap(),
+        EntryState::Removed
+    ));
+}
+
+/// An entry carries the commit that asserted it, or none when the block's
+/// own commit asserted it.
+#[test]
+fn an_entry_names_its_commit_or_the_blocks_own() {
+    let mut builder = BlockBuilder::new(BlockLimits::DEFAULT);
+    builder
+        .push_state(0, Some(42), &record(1, "A"), OPEN)
+        .unwrap();
+    builder.push_state(1, None, &record(2, "A"), OPEN).unwrap();
+    let bytes = builder.encode().unwrap();
+    let block = HistoryBlock::decode(&bytes).unwrap();
+    assert_eq!(block.commit(0).unwrap(), Some(42));
+    assert_eq!(block.commit(1).unwrap(), None);
+}
+
+/// A chain of changes never grows past the limit: the builder starts a new
+/// whole entry before it would.
+#[test]
+fn the_builder_bounds_the_chain_of_changes() {
+    let limits = BlockLimits {
+        max_chain: 2,
+        ..BlockLimits::DEFAULT
+    };
+    let mut builder = BlockBuilder::new(limits);
+    for i in 0..7 {
+        builder.push_state(i, None, &record(i, "A"), OPEN).unwrap();
+    }
+    let bytes = builder.encode().unwrap();
+    let block = HistoryBlock::decode(&bytes).unwrap();
+    for i in 0..7 {
+        assert!(block.chain_len(i).unwrap() <= 2, "entry {i}");
+        block.state(i, limits).unwrap();
+    }
+}
+
+/// A block full by entry count or by bytes refuses the next entry instead of
+/// growing past its bound; the caller starts another block.
+#[test]
+fn a_full_block_refuses_the_next_entry() {
+    let limits = BlockLimits {
+        max_entries: 2,
+        ..BlockLimits::DEFAULT
+    };
+    let mut builder = BlockBuilder::new(limits);
+    builder.push_state(0, None, &record(1, "A"), OPEN).unwrap();
+    builder.push_state(1, None, &record(2, "A"), OPEN).unwrap();
+    assert_eq!(
+        builder.push_state(2, None, &record(3, "A"), OPEN),
+        Err(BlockError::Full)
+    );
+
+    let limits = BlockLimits {
+        max_bytes: 64,
+        ..BlockLimits::DEFAULT
+    };
+    let mut builder = BlockBuilder::new(limits);
+    let mut big = NodeRecord::new(label(7));
+    big.set(1, PropertyValue::String("y".repeat(200)));
+    assert_eq!(
+        builder.push_anchor(0, None, &big, OPEN),
+        Err(BlockError::Full)
+    );
+}
+
+/// Bytes that are no block, a delta whose base is not earlier in the block,
+/// and a chain deeper than the reader allows are refused, never decoded into
+/// some other state.
+#[test]
+fn a_malformed_block_is_refused() {
+    assert!(HistoryBlock::decode(&[]).is_err());
+    assert!(HistoryBlock::decode(&[0xff, 0, 0]).is_err());
+
+    let mut builder = BlockBuilder::new(BlockLimits::DEFAULT);
+    builder.push_state(0, None, &record(1, "A"), OPEN).unwrap();
+    builder.push_state(1, None, &record(2, "A"), OPEN).unwrap();
+    let mut bytes = builder.encode().unwrap();
+    // Cut the block short: the last entry no longer decodes.
+    bytes.truncate(bytes.len() - 3);
+    assert!(HistoryBlock::decode(&bytes).is_err());
+
+    let limits = BlockLimits {
+        max_chain: 3,
+        ..BlockLimits::DEFAULT
+    };
+    let mut builder = BlockBuilder::new(limits);
+    for i in 0..4 {
+        builder.push_state(i, None, &record(i, "A"), OPEN).unwrap();
+    }
+    let bytes = builder.encode().unwrap();
+    let block = HistoryBlock::decode(&bytes).unwrap();
+    let strict = BlockLimits {
+        max_chain: 1,
+        ..BlockLimits::DEFAULT
+    };
+    assert_eq!(block.state(3, strict), Err(BlockError::ChainTooLong));
+}
+
+/// The delta between two records applied to the first gives the second, for
+/// changed, added and removed properties, undeclared ones and labels.
+#[test]
+fn a_record_delta_round_trips() {
+    let mut a = NodeRecord::with_labels(vec![label(1), label(4)]);
+    a.set(1, PropertyValue::Int(1));
+    a.set(2, PropertyValue::String("keep".into()));
+    a.set(3, PropertyValue::Bool(true));
+    a.set_extra("loose", PropertyValue::Int(5));
+
+    let mut b = NodeRecord::with_labels(vec![label(1), label(9)]);
+    b.set(1, PropertyValue::Int(2));
+    b.set(2, PropertyValue::String("keep".into()));
+    b.set(4, PropertyValue::Float(0.5));
+    b.set_extra("other", PropertyValue::Int(6));
+
+    let delta = RecordDelta::between(&a, &b);
+    let encoded = delta.encode().unwrap();
+    let decoded = RecordDelta::decode(&encoded).unwrap();
+    assert_eq!(decoded.apply(a.clone()), b);
+    // Identical records give an empty delta.
+    assert!(RecordDelta::between(&a, &a).is_empty());
+    // Removing the last undeclared property leaves none, as the record
+    // encodes when it never had one.
+    let mut c = a.clone();
+    c.extra = None;
+    let back = RecordDelta::between(&a, &c).apply(a.clone());
+    assert_eq!(back.extra, None);
+}
+
+/// The directory value names a block entry of its own commit's block or of
+/// an explicit generation, or the time record; each round-trips, and the
+/// tags of the released inline assertions are not directory values.
+#[test]
+fn a_directory_value_round_trips() {
+    for value in [
+        DirectoryValue::Block {
+            generation: Generation::Own,
+            entry: 3,
+        },
+        DirectoryValue::Block {
+            generation: Generation::Of(77),
+            entry: 0,
+        },
+        DirectoryValue::Time,
+    ] {
+        assert_eq!(DirectoryValue::decode(&value.encode()).unwrap(), value);
+    }
+    assert!(DirectoryValue::decode(&[0]).is_err());
+    assert!(DirectoryValue::decode(&[1, 0]).is_err());
+    assert!(DirectoryValue::decode(&[]).is_err());
+}
+
+/// Block keys sort by node and then generation; the time record and the time
+/// index sort by valid start, then node, then commit, signed starts included.
+#[test]
+fn history_keys_round_trip_and_sort() {
+    let node = NodeId::from_raw(9);
+    let prefix = block_key_prefix(3, node);
+    let mut key = prefix.clone();
+    key.extend_from_slice(&5u64.to_be_bytes());
+    assert_eq!(decode_block_key(&key), Some((3, node, 5)));
+    assert_eq!(block_key(3, node, 5), key);
+
+    let early = time_record_key(3, -10, node, 1);
+    let late = time_record_key(3, 10, NodeId::from_raw(1), 1);
+    assert!(early < late);
+    assert_eq!(decode_time_record_key(&early), Some((3, -10, node, 1)));
+    assert_eq!(
+        time_record_prefix(3, -10, node),
+        early[..early.len() - 8].to_vec()
+    );
+
+    let index = time_index_key(3, 4, node, 2);
+    assert_eq!(decode_time_index_key(&index), Some((3, 4, node, 2)));
+    assert_ne!(index, time_record_key(3, 4, node, 2));
+}
+
+/// Each layout parses from its name and gives it back; another name is
+/// refused.
+#[test]
+fn a_layout_parses_from_its_name() {
+    for layout in [
+        HistoryLayout::Entity,
+        HistoryLayout::Time,
+        HistoryLayout::Both,
+    ] {
+        assert_eq!(HistoryLayout::parse(layout.name()), Some(layout));
+    }
+    assert_eq!(HistoryLayout::parse("Entity"), None);
+    assert_eq!(HistoryLayout::default(), HistoryLayout::Entity);
+}

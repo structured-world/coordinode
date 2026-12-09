@@ -8,5 +8,6 @@ pub mod document;
 pub mod edge;
 pub mod intern;
 pub mod node;
+pub mod node_history;
 pub mod stats;
 pub mod types;
