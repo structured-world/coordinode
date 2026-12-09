@@ -81,7 +81,7 @@ serde = { workspace = true }
 # The /version report on the ops port.
 serde_json = { workspace = true }
 # The config file: a YAML parser in safe Rust.
-serde-saphyr = "2.0"
+serde-saphyr = "3"
 metrics = { workspace = true }
 metrics-exporter-prometheus = { workspace = true }
 tracing = { workspace = true }
