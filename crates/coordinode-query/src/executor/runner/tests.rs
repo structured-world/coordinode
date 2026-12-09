@@ -4745,7 +4745,7 @@ fn mvcc_get_node_temporal_decode_error_surfaces() {
     let id = NodeId::from_raw(66);
     let key = coordinode_core::graph::node::encode_temporal_node_key(0, id, 4242);
     engine
-        .put(Partition::Node, &key, b"definitely-not-msgpack")
+        .put(Partition::NodeHistory, &key, b"definitely-not-msgpack")
         .expect("seed");
     let mut interner = FieldInterner::new();
     let allocator = NodeIdAllocator::new(0);

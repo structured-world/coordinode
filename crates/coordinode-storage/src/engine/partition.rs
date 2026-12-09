@@ -61,10 +61,11 @@ pub enum Partition {
     /// checkpoint over the keyspace is the shard's retention floor.
     Registry,
 
-    /// `nodehist:`: the canonical history of temporal nodes, one
-    /// independent full record per assertion, keyed by the version it states
-    /// and the commit that stated it. Application data, kept past the
-    /// time-travel window.
+    /// The canonical timeline of temporal nodes: one entry per version of a
+    /// node at its version key `node:<shard>:<id>:<valid_from>`, holding the
+    /// state as currently known, and the history of what each commit stated
+    /// of a version (assertions naming entries of per-commit blocks).
+    /// Application data, kept past the time-travel window.
     NodeHistory,
 
     /// The system set's Schema tree: the records that hold for the whole
@@ -98,6 +99,18 @@ impl From<coordinode_core::txn::proposal::PartitionId> for Partition {
 }
 
 impl Partition {
+    /// Where the node row keyed `key` lives: a version of a temporal node
+    /// in the canonical timeline, anything else (a node's own record) in
+    /// [`Self::Node`].
+    #[must_use]
+    pub fn of_node_row(key: &[u8]) -> Self {
+        if coordinode_core::graph::node::decode_temporal_node_key(key).is_some() {
+            Self::NodeHistory
+        } else {
+            Self::Node
+        }
+    }
+
     /// The proposal partition a mutation of this partition names, or `None`
     /// for the Raft partition, which no proposal writes.
     pub fn proposal_id(self) -> Option<coordinode_core::txn::proposal::PartitionId> {

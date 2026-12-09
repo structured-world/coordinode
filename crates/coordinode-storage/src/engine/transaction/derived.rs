@@ -125,8 +125,10 @@ impl DerivedLedger {
         let mut records: FxHashMap<EntryOwner, Option<u32>> = FxHashMap::default();
         for (at, mutation) in mutations.iter().enumerate() {
             match mutation {
+                // A node's own record, or a version of a temporal node in
+                // its timeline; `owner_of` tells them apart by key.
                 Mutation::Put {
-                    partition: PartitionId::Node,
+                    partition: PartitionId::Node | PartitionId::NodeHistory,
                     key,
                     ..
                 } => {

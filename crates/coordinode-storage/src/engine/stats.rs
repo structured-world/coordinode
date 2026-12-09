@@ -242,10 +242,20 @@ pub fn rebuild_node_counters(txn: &mut Transaction<'_>) -> StorageResult<()> {
     let engine = txn.engine();
     let mut closures = crate::engine::claims::evaluate::Closures::new(engine, &nothing_staged);
 
-    for guard in engine.prefix_scan(Partition::Node, NODE_KEY_PREFIX)? {
+    // Node rows: nodes' own records and the versions of temporal nodes.
+    let rows = [Partition::Node, Partition::NodeHistory]
+        .into_iter()
+        .map(|part| Ok((part, engine.prefix_scan(part, NODE_KEY_PREFIX)?)))
+        .collect::<StorageResult<Vec<_>>>()?
+        .into_iter()
+        .flat_map(|(part, scan)| scan.map(move |guard| (part, guard)));
+    for (part, guard) in rows {
         let (key, value) = guard.into_inner()?;
-        let record = decode_node_record(&value)
-            .map_err(|_| corrupt(Partition::Node, &key, "not a node record"))?;
+        if Partition::of_node_row(&key) != part {
+            continue;
+        }
+        let record =
+            decode_node_record(&value).map_err(|_| corrupt(part, &key, "not a node record"))?;
         total += 1;
         // Every label the node carries counts it, its type's implied ones
         // included.

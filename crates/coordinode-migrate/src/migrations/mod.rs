@@ -9,6 +9,8 @@
 
 use crate::Migration;
 
+mod v0_13;
+
 /// The migrations from one release to the next.
 pub struct ReleaseStep {
     /// The release whose data directories the step reads.
@@ -18,7 +20,10 @@ pub struct ReleaseStep {
 }
 
 /// The release steps, oldest first.
-pub static RELEASE_STEPS: &[ReleaseStep] = &[];
+pub static RELEASE_STEPS: &[ReleaseStep] = &[ReleaseStep {
+    from: "0.13",
+    migrations: v0_13::MIGRATIONS,
+}];
 
 /// Every migration of every step, in the order a run applies them.
 pub fn migrations() -> impl Iterator<Item = &'static Migration> {

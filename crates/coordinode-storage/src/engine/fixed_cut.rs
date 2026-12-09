@@ -116,6 +116,16 @@ impl CutScope {
         Partition::from(partition) == self.partition
     }
 
+    /// Whether the row `key` of `partition` is in this scope: a node scope
+    /// holds the versions of temporal nodes under its prefix too, which live
+    /// in their timeline rather than beside nodes' own records.
+    pub(crate) fn holds_row(&self, partition: PartitionId, key: &[u8]) -> bool {
+        let part = Partition::from(partition);
+        let ours = part == self.partition
+            || (self.partition == Partition::Node && Partition::of_node_row(key) == part);
+        ours && self.holds_key(key)
+    }
+
     /// Whether `key` of this scope's partition is in it.
     pub(crate) fn holds_key(&self, key: &[u8]) -> bool {
         key.starts_with(&self.prefix)
@@ -191,6 +201,41 @@ pub(crate) fn prefix_successor(prefix: &[u8]) -> Option<Vec<u8>> {
         }
     }
     None
+}
+
+/// Two key-ordered fallible row streams as one, in key order; an error is
+/// handed on as soon as it is met.
+pub(crate) struct OrderedMerge<A: Iterator, B: Iterator> {
+    a: core::iter::Peekable<A>,
+    b: core::iter::Peekable<B>,
+}
+
+impl<A: Iterator, B: Iterator> OrderedMerge<A, B> {
+    pub(crate) fn new(a: A, b: B) -> Self {
+        Self {
+            a: a.peekable(),
+            b: b.peekable(),
+        }
+    }
+}
+
+impl<K, V, E, A, B> Iterator for OrderedMerge<A, B>
+where
+    K: AsRef<[u8]>,
+    A: Iterator<Item = Result<(K, V), E>>,
+    B: Iterator<Item = Result<(K, V), E>>,
+{
+    type Item = Result<(K, V), E>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let take_a = match (self.a.peek(), self.b.peek()) {
+            (Some(Ok((ka, _))), Some(Ok((kb, _)))) => ka.as_ref() <= kb.as_ref(),
+            (Some(Err(_)), _) | (Some(_), None) => true,
+            (_, Some(Err(_))) | (None, Some(_)) => false,
+            (None, None) => return None,
+        };
+        if take_a { self.a.next() } else { self.b.next() }
+    }
 }
 
 /// Bytes of a block a page's rows are copied into, unless one row is longer.

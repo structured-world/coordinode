@@ -580,14 +580,20 @@ pub fn resolve_unit(
         let new: Option<&[Value]> = match &work.new {
             DerivedSource::Values(values) => values.as_deref(),
             DerivedSource::UnitRecord(ordinal) => {
+                // A node's own record, or a version in the temporal timeline.
                 let Some(Mutation::Put {
-                    partition: PartitionId::Node,
+                    partition: partition @ (PartitionId::Node | PartitionId::NodeHistory),
+                    key,
                     value,
-                    ..
                 }) = mutations.get(*ordinal as usize)
                 else {
                     return Err(DeriveError::BadSource(*ordinal));
                 };
+                if *partition == PartitionId::NodeHistory
+                    && crate::graph::node::decode_temporal_node_key(key).is_none()
+                {
+                    return Err(DeriveError::BadSource(*ordinal));
+                }
                 let record = NodeRecord::from_msgpack(value).map_err(|e| DeriveError::Record {
                     ordinal: *ordinal,
                     message: e.to_string(),

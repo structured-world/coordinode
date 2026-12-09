@@ -13371,7 +13371,9 @@ fn own_written_nodes(ctx: &ExecutionContext<'_>) -> Vec<NodeId> {
         .txn
         .write_buffer()
         .keys()
-        .filter(|(partition, _)| *partition == Partition::Node)
+        .filter(|(partition, key)| {
+            coordinode_modality::LocalNodeStore::is_row_write(*partition, key)
+        })
         .map(|(_, key)| key.as_slice());
     let merged = ctx.txn.node_deltas().iter().map(|(key, _)| key.as_slice());
     buffered

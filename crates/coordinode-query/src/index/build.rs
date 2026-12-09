@@ -274,9 +274,7 @@ impl<'a> Backfill<'a> {
                 continue;
             };
             // A row of unknown commit was written before the build began.
-            if txn
-                .record_condition(coordinode_storage::engine::partition::Partition::Node, key)
-                .map_err(StoreError::from)?
+            if coordinode_modality::LocalNodeStore::row_condition(txn, key)?
                 .is_some_and(|version| version > maintained_after)
             {
                 continue;

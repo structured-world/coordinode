@@ -181,7 +181,7 @@ impl OccScope {
         valid_from_ms: i64,
     ) -> bool {
         let key = coordinode_core::graph::node::encode_temporal_node_key(shard, id, valid_from_ms);
-        self.contains(Partition::Node, &key)
+        self.contains(Partition::NodeHistory, &key)
     }
 
     /// Typed variant of [`Self::contains`] for the non-temporal

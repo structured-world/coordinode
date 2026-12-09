@@ -1416,7 +1416,7 @@ impl<'a> Transaction<'a> {
         }
         let staged = self
             .write_buffer
-            .contains_key(&(Partition::Node, key.to_vec()));
+            .contains_key(&(Partition::of_node_row(key), key.to_vec()));
         let labels = match stored {
             Some(labels) if !staged => labels.to_vec(),
             _ => self.labels_before(key)?,
@@ -1508,11 +1508,10 @@ impl<'a> Transaction<'a> {
                     .map_err(|e| StorageError::Serialization(format!("node record labels: {e}")))
             })
         };
+        let part = Partition::of_node_row(key);
         match self.snapshot {
-            Some(snap) => self
-                .engine
-                .with_snapshot_value(&snap, Partition::Node, key, decode)?,
-            None => decode(self.engine.get(Partition::Node, key)?.as_deref()),
+            Some(snap) => self.engine.with_snapshot_value(&snap, part, key, decode)?,
+            None => decode(self.engine.get(part, key)?.as_deref()),
         }
     }
 
@@ -3583,6 +3582,69 @@ impl<'a> Transaction<'a> {
         Ok(())
     }
 
+    /// [`Self::prefix_for_each`] over every partition of `parts` at once:
+    /// their rows under `prefix`, as this transaction sees them, handed to
+    /// `visit` in one key order. For a key family split over partitions
+    /// whose readers group consecutive keys (a node's own record and the
+    /// versions of a temporal node).
+    ///
+    /// # Errors
+    ///
+    /// A storage failure, the budget's refusal, or the first error of `visit`.
+    pub fn prefix_for_each_merged<E>(
+        &self,
+        parts: &[Partition],
+        prefix: &[u8],
+        budget: &coordinode_core::budget::QueryBudget,
+        mut visit: impl FnMut(&[u8], &[u8]) -> Result<(), E>,
+    ) -> Result<(), E>
+    where
+        E: From<StorageError> + From<coordinode_core::budget::BudgetStop>,
+    {
+        let mut sources = Vec::with_capacity(parts.len());
+        for &part in parts {
+            let stored = match self.snapshot {
+                Some(snap) => self.engine.snapshot_prefix_iter(&snap, part, prefix)?,
+                None => self.engine.prefix_scan(part, prefix)?,
+            };
+            let own: OwnWrites<'_> = Box::new(self.buffered_with_prefix(part, prefix));
+            sources.push(MergeSource {
+                stored,
+                pending: None,
+                own: own.peekable(),
+                head: None,
+            });
+        }
+        loop {
+            let mut next: Option<usize> = None;
+            for at in 0..sources.len() {
+                if sources[at].head.is_none() {
+                    sources[at].head = sources[at].advance(budget)?;
+                }
+                let Some(row) = &sources[at].head else {
+                    continue;
+                };
+                if next.is_none_or(|n| {
+                    sources[n]
+                        .head
+                        .as_ref()
+                        .is_some_and(|best| row.key() < best.key())
+                }) {
+                    next = Some(at);
+                }
+            }
+            let Some(at) = next else {
+                return Ok(());
+            };
+            let Some(row) = sources[at].head.take() else {
+                return Ok(());
+            };
+            budget.work(1)?;
+            let _row = budget.reserve(row_bytes(row.key(), row.value()))?;
+            visit(row.key(), row.value())?;
+        }
+    }
+
     /// The rows of `part` with keys in `[start, end)`, in key order, as this
     /// transaction sees them (its snapshot overlaid with its own writes,
     /// which [`Self::prefix_for_each`] gives for a prefix), handed to `visit`
@@ -3832,6 +3894,102 @@ impl<'a> Transaction<'a> {
             last_key,
             exhausted,
         })
+    }
+}
+
+/// One row of a [`MergeSource`]: as stored, or this transaction's own.
+enum MergeRow<'s> {
+    Stored(lsm_tree::UserKey, crate::engine::Payload),
+    Own(&'s [u8], &'s [u8]),
+}
+
+impl MergeRow<'_> {
+    fn key(&self) -> &[u8] {
+        match self {
+            Self::Stored(key, _) => key,
+            Self::Own(key, _) => key,
+        }
+    }
+
+    fn value(&self) -> &[u8] {
+        match self {
+            Self::Stored(_, value) => value,
+            Self::Own(_, value) => value,
+        }
+    }
+}
+
+/// A transaction's own writes under a prefix: each key with its value, or
+/// `None` for a removal.
+type OwnWrites<'s> = Box<dyn Iterator<Item = (&'s [u8], Option<&'s [u8]>)> + 's>;
+
+/// One partition's rows under a prefix in
+/// [`Transaction::prefix_for_each_merged`]: its stored rows overlaid with the
+/// transaction's own writes, the next row held while the others are compared.
+struct MergeSource<'s> {
+    stored: crate::engine::StorageIter,
+    /// The stored row read and not yet handed on.
+    pending: Option<(lsm_tree::UserKey, crate::engine::Payload)>,
+    own: core::iter::Peekable<OwnWrites<'s>>,
+    head: Option<MergeRow<'s>>,
+}
+
+impl<'s> MergeSource<'s> {
+    /// The partition's next row as the transaction sees it: an own write
+    /// replaces the stored row of its key, and an own removal hides it.
+    fn advance(
+        &mut self,
+        budget: &coordinode_core::budget::QueryBudget,
+    ) -> StorageResult<Option<MergeRow<'s>>> {
+        let Self {
+            stored,
+            pending,
+            own,
+            ..
+        } = self;
+        loop {
+            if pending.is_none() {
+                *pending = match stored.next() {
+                    Some(guard) => Some(guard.into_inner()?),
+                    None => None,
+                };
+            }
+            let Some((key, _)) = pending.as_ref() else {
+                // Only own writes are left.
+                for (own_key, own_value) in own.by_ref() {
+                    match own_value {
+                        Some(own_value) => return Ok(Some(MergeRow::Own(own_key, own_value))),
+                        None => budget.work(1)?,
+                    }
+                }
+                return Ok(None);
+            };
+            let key: &[u8] = key;
+            // Own writes before the stored row come first; one of the same
+            // key replaces it, or removes it.
+            let own_row = match own.next_if(|(k, _)| *k < key) {
+                Some(row) => Some(row),
+                None => {
+                    let same = own.next_if(|(k, _)| *k == key);
+                    if same.is_some() {
+                        *pending = None;
+                    }
+                    same
+                }
+            };
+            match own_row {
+                Some((own_key, Some(own_value))) => {
+                    return Ok(Some(MergeRow::Own(own_key, own_value)));
+                }
+                Some((_, None)) => budget.work(1)?,
+                None => {
+                    let Some((key, value)) = pending.take() else {
+                        continue;
+                    };
+                    return Ok(Some(MergeRow::Stored(key, value)));
+                }
+            }
+        }
     }
 }
 

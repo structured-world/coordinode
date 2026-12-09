@@ -519,6 +519,23 @@ struct Projector<'u, 'r, R, F> {
     count: u32,
 }
 
+/// Whether `key` of `partition` is a version of a temporal node in its
+/// timeline: a node change to the feed, like a node's own record.
+fn is_node_version(partition: PartitionId, key: &[u8]) -> bool {
+    partition == PartitionId::NodeHistory
+        && coordinode_core::graph::node::decode_temporal_node_key(key).is_some()
+}
+
+/// The partition the feed reads a change of `key` in `partition` as: a
+/// version in the temporal timeline is a node change.
+fn feed_partition(partition: PartitionId, key: &[u8]) -> PartitionId {
+    if is_node_version(partition, key) {
+        PartitionId::Node
+    } else {
+        partition
+    }
+}
+
 /// Hand `each` every operation of `mutations` with its place and whether
 /// it is one of the `runs` of point deletes.
 fn for_each_operation<'u>(
@@ -634,6 +651,13 @@ impl<'u, 'r, R: Room, F: FnMut(LogicalEvent<'u>, &mut R) -> Take> Projector<'u, 
                     partition: PartitionId::Node,
                     ..
                 } => nodes += 1,
+                Mutation::Put { partition, key, .. }
+                | Mutation::Delete { partition, key }
+                | Mutation::Merge { partition, key, .. }
+                    if is_node_version(*partition, key) =>
+                {
+                    nodes += 1;
+                }
                 Mutation::RemoveRange {
                     partition: PartitionId::Node,
                     ..
@@ -671,6 +695,13 @@ impl<'u, 'r, R: Room, F: FnMut(LogicalEvent<'u>, &mut R) -> Take> Projector<'u, 
                     key,
                     ..
                 } => self.nodes.push((key, at)),
+                Mutation::Put { partition, key, .. }
+                | Mutation::Delete { partition, key }
+                | Mutation::Merge { partition, key, .. }
+                    if is_node_version(*partition, key) =>
+                {
+                    self.nodes.push((key, at));
+                }
                 Mutation::RemoveRange {
                     partition: PartitionId::Node,
                     start,
@@ -748,6 +779,11 @@ impl<'u, 'r, R: Room, F: FnMut(LogicalEvent<'u>, &mut R) -> Take> Projector<'u, 
                     value,
                     ..
                 } => Some(value.len()),
+                Mutation::Put {
+                    partition,
+                    key,
+                    value,
+                } if is_node_version(*partition, key) => Some(value.len()),
                 _ => None,
             })
             .chain(self.effects.nodes.iter().map(|basis| basis.labels.len()))
@@ -947,13 +983,15 @@ impl<'u, 'r, R: Room, F: FnMut(LogicalEvent<'u>, &mut R) -> Take> Projector<'u, 
                     partition,
                     key,
                     value,
-                } => self.put(*partition, key, value),
-                Mutation::Delete { partition, key } => self.delete(*partition, key, Some(key)),
+                } => self.put(feed_partition(*partition, key), key, value),
+                Mutation::Delete { partition, key } => {
+                    self.delete(feed_partition(*partition, key), key, Some(key))
+                }
                 Mutation::Merge {
                     partition,
                     key,
                     operand,
-                } => self.merge(*partition, key, operand),
+                } => self.merge(feed_partition(*partition, key), key, operand),
                 Mutation::RemoveRange {
                     partition,
                     start,

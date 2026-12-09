@@ -421,13 +421,19 @@ fn refuse_unbound_properties(engine: &StorageEngine) -> Result<(), StorageError>
     use coordinode_core::graph::node::NodeRecord;
     use coordinode_storage::engine::partition::Partition;
 
-    for guard in engine.prefix_scan(Partition::Node, b"node:")? {
-        let (_, value) = guard.into_inner()?;
-        let Ok(record) = NodeRecord::from_msgpack(&value) else {
-            continue;
-        };
-        if let Some(&id) = record.props.keys().next() {
-            return Err(DictionaryError::Unbound(id).into());
+    // Nodes' own records and versions of temporal nodes.
+    for part in [Partition::Node, Partition::NodeHistory] {
+        for guard in engine.prefix_scan(part, b"node:")? {
+            let (key, value) = guard.into_inner()?;
+            if Partition::of_node_row(&key) != part {
+                continue;
+            }
+            let Ok(record) = NodeRecord::from_msgpack(&value) else {
+                continue;
+            };
+            if let Some(&id) = record.props.keys().next() {
+                return Err(DictionaryError::Unbound(id).into());
+            }
         }
     }
     if engine

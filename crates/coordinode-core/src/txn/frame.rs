@@ -793,16 +793,22 @@ fn check_runs(runs: &[u32], earlier: &[Mutation]) -> Result<(), FrameError> {
     }
 }
 
-/// Whether the operation at `ordinal` of `earlier` puts a node record,
-/// counted in the unit's body after its acting principal.
+/// Whether the operation at `ordinal` of `earlier` puts a node record (a
+/// node's own, or a version of a temporal node in its timeline), counted in
+/// the unit's body after its acting principal.
 fn names_record(earlier: &[Mutation], ordinal: u32) -> bool {
-    matches!(
-        super::proposal::unit_body(earlier).get(ordinal as usize),
+    match super::proposal::unit_body(earlier).get(ordinal as usize) {
         Some(Mutation::Put {
             partition: PartitionId::Node,
             ..
-        })
-    )
+        }) => true,
+        Some(Mutation::Put {
+            partition: PartitionId::NodeHistory,
+            key,
+            ..
+        }) => crate::graph::node::decode_temporal_node_key(key).is_some(),
+        _ => false,
+    }
 }
 
 fn to_msgpack<T: serde::Serialize>(value: &T) -> Result<Vec<u8>, FrameError> {

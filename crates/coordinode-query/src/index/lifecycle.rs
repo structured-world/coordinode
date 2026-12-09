@@ -1761,21 +1761,7 @@ fn text(e: StoreError) -> String {
 
 /// Whether the shard `env` indexes stores any node row at seqno `at`.
 fn holds_nodes_at(env: &dyn BuildEnvironment, at: u64) -> Result<bool, StoreError> {
-    use coordinode_modality::{LocalNodeStore, NodeStore as _};
-    let prefix = LocalNodeStore.shard_scan_prefix(env.shard_id());
-    let mut rows = env.engine().snapshot_prefix_iter(
-        &at,
-        coordinode_storage::engine::partition::Partition::Node,
-        &prefix,
-    )?;
-    match rows.next() {
-        Some(row) => {
-            row.into_inner()
-                .map_err(coordinode_storage::error::StorageError::from)?;
-            Ok(true)
-        }
-        None => Ok(false),
-    }
+    coordinode_modality::LocalNodeStore::holds_rows_at(env.engine(), env.shard_id(), at)
 }
 
 #[cfg(test)]

@@ -452,14 +452,19 @@ struct Survey {
 impl Survey {
     fn new(engine: &StorageEngine, ceiling: u64) -> Result<Self, RestoreError> {
         let storage = |e: &dyn std::fmt::Display| RestoreError::Storage(e.to_string());
-        let holds_nodes = match engine
-            .prefix_scan(Partition::Node, NODE_KEY_PREFIX)
-            .map_err(|e| storage(&e))?
-            .next()
-        {
-            None => false,
-            Some(record) => record.into_inner().map(|_| true).map_err(|e| storage(&e))?,
-        };
+        // Nodes' own records, or versions of temporal nodes.
+        let mut holds_nodes = false;
+        for part in [Partition::Node, Partition::NodeHistory] {
+            if let Some(record) = engine
+                .prefix_scan(part, NODE_KEY_PREFIX)
+                .map_err(|e| storage(&e))?
+                .next()
+            {
+                record.into_inner().map_err(|e| storage(&e))?;
+                holds_nodes = true;
+                break;
+            }
+        }
         Ok(Self {
             ceiling,
             max_sequence: 0,
@@ -566,13 +571,17 @@ impl<'t, 'a> Load<'t, 'a> {
                 return Ok(false);
             }
             let storage = |e: &dyn std::fmt::Display| RestoreError::Storage(e.to_string());
-            let mut records = engine
-                .prefix_scan(Partition::Node, &encode_node_key(shard_id, id))
-                .map_err(|e| storage(&e))?;
-            match records.next() {
-                None => Ok(false),
-                Some(record) => record.into_inner().map(|_| true).map_err(|e| storage(&e)),
+            // The node's own record, or a version of it in the timeline.
+            for part in [Partition::Node, Partition::NodeHistory] {
+                let mut records = engine
+                    .prefix_scan(part, &encode_node_key(shard_id, id))
+                    .map_err(|e| storage(&e))?;
+                if let Some(record) = records.next() {
+                    record.into_inner().map_err(|e| storage(&e))?;
+                    return Ok(true);
+                }
             }
+            Ok(false)
         };
         let issued = if id.origin_shard_hint() == 0 {
             let sequence = id.sequence();
@@ -718,7 +727,12 @@ fn restore_binary<R: Read>(
             }
             BackupEntry::Node { key, value } => {
                 if load.writes() {
-                    load.stage(|_, txn| txn.put(Partition::Node, &key, &value).map_err(storage))?;
+                    // A node's own record, or a version of a temporal node
+                    // into its timeline.
+                    load.stage(|_, txn| {
+                        txn.put(Partition::of_node_row(&key), &key, &value)
+                            .map_err(storage)
+                    })?;
                     load.stats.nodes += 1;
                 } else {
                     let (shard, id) = decode_node_key(&key)

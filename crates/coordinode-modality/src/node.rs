@@ -519,6 +519,99 @@ pub struct RowPage {
     pub exhausted: bool,
 }
 
+/// The partitions holding the node rows under `prefix`: a prefix naming one
+/// node's versions holds only entries of the temporal timeline; a shorter
+/// one spans nodes' own records and versions of temporal nodes.
+fn row_partitions(prefix: &[u8]) -> &'static [Partition] {
+    if prefix.len() > coordinode_core::graph::node::NODE_KEY_LEN {
+        &[Partition::NodeHistory]
+    } else {
+        &[Partition::Node, Partition::NodeHistory]
+    }
+}
+
+/// Two key-ordered row lists as one, in key order. Node keys and version
+/// keys never coincide, so no row replaces another.
+fn merge_rows<V>(a: Vec<(Vec<u8>, V)>, b: Vec<(Vec<u8>, V)>) -> Vec<(Vec<u8>, V)> {
+    if b.is_empty() {
+        return a;
+    }
+    if a.is_empty() {
+        return b;
+    }
+    let mut out = Vec::with_capacity(a.len() + b.len());
+    let (mut a, mut b) = (a.into_iter().peekable(), b.into_iter().peekable());
+    loop {
+        let next = match (a.peek(), b.peek()) {
+            (Some((ka, _)), Some((kb, _))) => {
+                if ka <= kb {
+                    a.next()
+                } else {
+                    b.next()
+                }
+            }
+            (Some(_), None) => a.next(),
+            (None, Some(_)) => b.next(),
+            (None, None) => break,
+        };
+        out.extend(next);
+    }
+    out
+}
+
+/// Pages of node rows from each of `parts`, read with `page` from the same
+/// resume point, as one page of at most `limit` in key order: the rows past
+/// the `limit` smallest are left for the page after it.
+fn merge_pages(
+    parts: &[Partition],
+    limit: usize,
+    mut page: impl FnMut(Partition) -> StoreResult<PagedScan>,
+) -> StoreResult<PagedScan> {
+    let mut rows = Vec::new();
+    let mut exhausted = true;
+    for &part in parts {
+        let read = page(part)?;
+        exhausted &= read.exhausted;
+        rows = merge_rows(rows, read.rows);
+    }
+    if rows.len() > limit {
+        rows.truncate(limit);
+        exhausted = false;
+    }
+    let last_key = rows.last().map(|(k, _)| k.clone());
+    Ok(PagedScan {
+        rows,
+        last_key,
+        exhausted,
+    })
+}
+
+/// Two key-ordered fallible row streams as one, in key order.
+struct MergedRows<A: Iterator, B: Iterator> {
+    a: core::iter::Peekable<A>,
+    b: core::iter::Peekable<B>,
+}
+
+impl<K, V, A, B> Iterator for MergedRows<A, B>
+where
+    K: AsRef<[u8]>,
+    A: Iterator<Item = StoreResult<(K, V)>>,
+    B: Iterator<Item = StoreResult<(K, V)>>,
+{
+    type Item = StoreResult<(K, V)>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        // An error is handed on as soon as it is met.
+        let take_a = match (self.a.peek(), self.b.peek()) {
+            (Some(Ok((ka, _))), Some(Ok((kb, _)))) => ka.as_ref() <= kb.as_ref(),
+            (Some(Err(_)), _) | (Some(_), None) => true,
+            (_, Some(Err(_))) | (None, Some(_)) => false,
+            (None, None) => return None,
+        };
+        if take_a { self.a.next() } else { self.b.next() }
+    }
+}
+
 /// The key of the row of `owner`.
 fn row_key(shard_id: u16, owner: EntryOwner) -> Vec<u8> {
     let node = NodeId::from_raw(owner.node_id);
@@ -847,11 +940,20 @@ impl LocalNodeStore {
         + use<>,
     > {
         let prefix = LocalNodeStore.shard_scan_prefix(shard_id);
-        let rows = engine.snapshot_prefix_iter(&snapshot, Partition::Node, &prefix)?;
-        Ok(rows.filter_map(move |guard| {
-            let (key, value) = match guard.into_inner() {
+        // Nodes' own records and versions of temporal nodes, in one order.
+        let rows = |part| -> StoreResult<_> {
+            Ok(engine
+                .snapshot_prefix_iter(&snapshot, part, &prefix)?
+                .map(|guard| guard.into_inner().map_err(StoreError::from)))
+        };
+        let rows = MergedRows {
+            a: rows(Partition::Node)?.peekable(),
+            b: rows(Partition::NodeHistory)?.peekable(),
+        };
+        Ok(rows.filter_map(move |row| {
+            let (key, value) = match row {
                 Ok(pair) => pair,
-                Err(e) => return Some(Err(e.into())),
+                Err(e) => return Some(Err(e)),
             };
             let owner = match decode_node_key(&key) {
                 Some((shard, id)) if shard == shard_id => EntryOwner::node(id.as_raw()),
@@ -865,6 +967,41 @@ impl LocalNodeStore {
             };
             Some(Ok((owner, value)))
         }))
+    }
+
+    /// Whether a staged write of `key` in `partition` writes a node row: a
+    /// node's own record, or a version of a temporal node in its timeline.
+    pub fn is_row_write(partition: Partition, key: &[u8]) -> bool {
+        matches!(partition, Partition::Node | Partition::NodeHistory)
+            && Partition::of_node_row(key) == partition
+    }
+
+    /// The version of the commit that last wrote the node row `key`, as
+    /// `txn` conditions on it (`Transaction::record_condition`).
+    ///
+    /// # Errors
+    ///
+    /// A storage failure.
+    pub fn row_condition(txn: &mut Transaction, key: &[u8]) -> StoreResult<Option<u64>> {
+        Ok(txn.record_condition(Partition::of_node_row(key), key)?)
+    }
+
+    /// Whether shard `shard_id` stores any node row at seqno `at`: a node's
+    /// own record or a version of a temporal node.
+    ///
+    /// # Errors
+    ///
+    /// The view is no longer retained, or a read fails.
+    pub fn holds_rows_at(engine: &StorageEngine, shard_id: u16, at: u64) -> StoreResult<bool> {
+        let prefix = LocalNodeStore.shard_scan_prefix(shard_id);
+        for part in [Partition::Node, Partition::NodeHistory] {
+            if let Some(row) = engine.snapshot_prefix_iter(&at, part, &prefix)?.next() {
+                row.into_inner()
+                    .map_err(coordinode_storage::error::StorageError::from)?;
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// The storage key of `node_id`'s record on `shard_id`: what a writer
@@ -909,7 +1046,7 @@ impl LocalNodeStore {
     ///
     /// A storage failure, or a record or delta that does not decode.
     pub fn post_state(txn: &Transaction, node_key: &[u8]) -> StoreResult<Option<NodeRecord>> {
-        let base = txn.read_untracked(Partition::Node, node_key)?;
+        let base = txn.read_untracked(Partition::of_node_row(node_key), node_key)?;
         Self::fold_pending(txn, node_key, base)
     }
 
@@ -930,7 +1067,7 @@ impl LocalNodeStore {
         txn: &mut Transaction,
         node_key: &[u8],
     ) -> StoreResult<Option<(NodeRecord, usize)>> {
-        let base = txn.get(Partition::Node, node_key)?;
+        let base = txn.get(Partition::of_node_row(node_key), node_key)?;
         let size = base.as_ref().map_or(0, Vec::len);
         Ok(Self::fold_pending(txn, node_key, base)?.map(|record| (record, size)))
     }
@@ -1061,7 +1198,7 @@ impl NodeStore for LocalNodeStore {
         valid_from_ms: i64,
     ) -> StoreResult<Option<Vec<u8>>> {
         let key = encode_temporal_node_key(shard_id, node_id, valid_from_ms);
-        Ok(txn.get(Partition::Node, &key)?)
+        Ok(txn.get(Partition::NodeHistory, &key)?)
     }
 
     fn delete_temporal(
@@ -1073,7 +1210,7 @@ impl NodeStore for LocalNodeStore {
     ) -> StoreResult<()> {
         let key = encode_temporal_node_key(shard_id, node_id, valid_from_ms);
         txn.note_node_basis(&key, None)?;
-        txn.delete(Partition::Node, &key)?;
+        txn.delete(Partition::NodeHistory, &key)?;
         // The canonical history keeps that this commit removed the version.
         history::stage(
             txn,
@@ -1150,7 +1287,11 @@ impl NodeStore for LocalNodeStore {
         txn: &mut Transaction,
         prefix: &[u8],
     ) -> StoreResult<Vec<(Vec<u8>, Vec<u8>)>> {
-        Ok(txn.prefix_scan(Partition::Node, prefix)?)
+        let mut rows = Vec::new();
+        for &part in row_partitions(prefix) {
+            rows = merge_rows(rows, txn.prefix_scan(part, prefix)?);
+        }
+        Ok(rows)
     }
 
     fn prefix_for_each<E>(
@@ -1164,7 +1305,7 @@ impl NodeStore for LocalNodeStore {
         E: From<coordinode_storage::error::StorageError>
             + From<coordinode_core::budget::BudgetStop>,
     {
-        txn.prefix_for_each(Partition::Node, prefix, budget, visit)
+        txn.prefix_for_each_merged(row_partitions(prefix), prefix, budget, visit)
     }
 
     fn prefix_scan_paged_tracked(
@@ -1174,7 +1315,9 @@ impl NodeStore for LocalNodeStore {
         start_after: Option<&[u8]>,
         limit: usize,
     ) -> StoreResult<PagedScan> {
-        Ok(txn.prefix_scan_paged(Partition::Node, prefix, start_after, limit)?)
+        merge_pages(row_partitions(prefix), limit, |part| {
+            Ok(txn.prefix_scan_paged(part, prefix, start_after, limit)?)
+        })
     }
 
     fn prefix_scan_paged_charged(
@@ -1185,7 +1328,9 @@ impl NodeStore for LocalNodeStore {
         limit: usize,
         budget: &coordinode_core::budget::QueryBudget,
     ) -> StoreResult<PagedScan> {
-        Ok(txn.prefix_scan_paged_charged(Partition::Node, prefix, start_after, limit, budget)?)
+        merge_pages(row_partitions(prefix), limit, |part| {
+            Ok(txn.prefix_scan_paged_charged(part, prefix, start_after, limit, budget)?)
+        })
     }
 
     fn condition_unchanged(&self, txn: &mut Transaction, keys: &[Vec<u8>]) -> StoreResult<bool> {
@@ -1194,11 +1339,12 @@ impl NodeStore for LocalNodeStore {
         // of unknown commit was written before any snapshot.
         let seen_below = txn.snapshot();
         for key in keys {
-            let version = txn.record_condition(Partition::Node, key)?;
+            let part = Partition::of_node_row(key);
+            let version = txn.record_condition(part, key)?;
             if seen_below.is_some_and(|s| version.is_some_and(|v| v >= s)) {
                 return Ok(false);
             }
-            txn.expect_condition(Partition::Node, key, version)?;
+            txn.expect_condition(part, key, version)?;
         }
         Ok(true)
     }
@@ -1216,7 +1362,7 @@ impl NodeStore for LocalNodeStore {
         // avoids a reverse-seek API on the engine.
         let prefix = temporal_node_id_prefix(shard_id, node_id);
         let mut best: Option<(i64, Vec<u8>)> = None;
-        for (key, value) in txn.base_prefix_scan(Partition::Node, &prefix)? {
+        for (key, value) in txn.base_prefix_scan(Partition::NodeHistory, &prefix)? {
             let Some((_, _, vf)) = decode_temporal_node_key(&key) else {
                 continue;
             };
@@ -1255,9 +1401,10 @@ impl NodeStore for LocalNodeStore {
             valid_from_ms,
             history::Asserted::State(bounds, record.clone()),
         )?;
-        // As for a non-temporal record: the version's labels before.
+        // As for a non-temporal record: the version's labels before. The
+        // version's entry in the timeline holds its state as now known.
         txn.note_node_basis(&key, None)?;
-        txn.put(Partition::Node, &key, &body)?;
+        txn.put(Partition::NodeHistory, &key, &body)?;
         Ok(())
     }
 
@@ -1269,7 +1416,7 @@ impl NodeStore for LocalNodeStore {
     ) -> StoreResult<Vec<(i64, NodeRecord)>> {
         let prefix = temporal_node_id_prefix(shard_id, node_id);
         let mut out = Vec::new();
-        for (key, value) in txn.base_prefix_scan(Partition::Node, &prefix)? {
+        for (key, value) in txn.base_prefix_scan(Partition::NodeHistory, &prefix)? {
             let Some((_, _, vf)) = decode_temporal_node_key(&key) else {
                 continue;
             };
@@ -1397,7 +1544,11 @@ impl NodeStore for LocalNodeStore {
     }
 
     fn approximate_count(&self, engine: &StorageEngine) -> StoreResult<usize> {
-        Ok(engine.approximate_len(Partition::Node)?)
+        // The timeline's own records count too: an upper bound either way.
+        // Two counts of stored entries, each below the address space, sum
+        // within usize on 64-bit targets.
+        Ok(engine.approximate_len(Partition::Node)?
+            + engine.approximate_len(Partition::NodeHistory)?)
     }
 
     fn tap_writes(
@@ -1415,13 +1566,17 @@ impl NodeStore for LocalNodeStore {
     ) -> StoreResult<Vec<NodeId>> {
         // A temporal node's versions each have a key of their own: a write to
         // any of them changes the node.
-        let mut nodes: Vec<NodeId> = engine
-            .changed_keys_since(Partition::Node, since)?
-            .iter()
-            .filter_map(|key| coordinode_core::graph::node::decode_written_node(key))
-            .filter(|(shard, _)| *shard == shard_id)
-            .map(|(_, id)| id)
-            .collect();
+        let mut nodes: Vec<NodeId> = Vec::new();
+        for part in [Partition::Node, Partition::NodeHistory] {
+            nodes.extend(
+                engine
+                    .changed_keys_since(part, since)?
+                    .iter()
+                    .filter_map(|key| coordinode_core::graph::node::decode_written_node(key))
+                    .filter(|(shard, _)| *shard == shard_id)
+                    .map(|(_, id)| id),
+            );
+        }
         nodes.sort_unstable();
         nodes.dedup();
         Ok(nodes)
@@ -1433,7 +1588,10 @@ impl NodeStore for LocalNodeStore {
         shard_id: u16,
         node_id: NodeId,
     ) -> StoreResult<Vec<(i64, NodeRecord)>> {
-        let rows = txn.prefix_scan(Partition::Node, &temporal_node_id_prefix(shard_id, node_id))?;
+        let rows = txn.prefix_scan(
+            Partition::NodeHistory,
+            &temporal_node_id_prefix(shard_id, node_id),
+        )?;
         let mut versions = Vec::with_capacity(rows.len());
         for (key, value) in rows {
             if let Some((_, _, valid_from)) =
@@ -1451,8 +1609,18 @@ impl NodeStore for LocalNodeStore {
         shard_id: u16,
         visit: &mut RowVisitor<'_>,
     ) -> StoreResult<()> {
-        for guard in engine.prefix_scan(Partition::Node, &self.shard_scan_prefix(shard_id))? {
-            let (key, value) = guard.into_inner()?;
+        let prefix = self.shard_scan_prefix(shard_id);
+        let rows = |part| -> StoreResult<_> {
+            Ok(engine
+                .prefix_scan(part, &prefix)?
+                .map(|guard| guard.into_inner().map_err(StoreError::from)))
+        };
+        let merged = MergedRows {
+            a: rows(Partition::Node)?.peekable(),
+            b: rows(Partition::NodeHistory)?.peekable(),
+        };
+        for row in merged {
+            let (key, value) = row?;
             if visit(&key, &value)?.is_break() {
                 break;
             }
@@ -1461,7 +1629,11 @@ impl NodeStore for LocalNodeStore {
     }
 
     fn shard_rows(&self, txn: &Transaction, shard_id: u16) -> StoreResult<Vec<(Vec<u8>, Vec<u8>)>> {
-        Ok(txn.prefix_scan(Partition::Node, &self.shard_scan_prefix(shard_id))?)
+        let prefix = self.shard_scan_prefix(shard_id);
+        Ok(merge_rows(
+            txn.prefix_scan(Partition::Node, &prefix)?,
+            txn.prefix_scan(Partition::NodeHistory, &prefix)?,
+        ))
     }
 
     fn for_each_in_shard(
@@ -1516,7 +1688,9 @@ impl NodeStore for LocalNodeStore {
         // most 25 bytes, the prefix 8.
         let mut end = start.clone();
         end.extend_from_slice(&[0xFF; 32]);
-        let page = txn.range_scan_paged(Partition::Node, &start, &end, after, limit)?;
+        let page = merge_pages(&[Partition::Node, Partition::NodeHistory], limit, |part| {
+            Ok(txn.range_scan_paged(part, &start, &end, after, limit)?)
+        })?;
         let mut rows = Vec::with_capacity(page.rows.len());
         for (key, value) in &page.rows {
             let owner = match decode_node_key(key) {
@@ -1544,7 +1718,8 @@ impl NodeStore for LocalNodeStore {
         shard_id: u16,
         owner: EntryOwner,
     ) -> StoreResult<Option<NodeRecord>> {
-        txn.read_untracked(Partition::Node, &row_key(shard_id, owner))?
+        let key = row_key(shard_id, owner);
+        txn.read_untracked(Partition::of_node_row(&key), &key)?
             .map(|bytes| Self::decode_record(&bytes))
             .transpose()
     }
@@ -1555,8 +1730,9 @@ impl NodeStore for LocalNodeStore {
         shard_id: u16,
         owner: EntryOwner,
     ) -> StoreResult<Option<(NodeRecord, u64)>> {
+        let key = row_key(shard_id, owner);
         engine
-            .get_conditioned(Partition::Node, &row_key(shard_id, owner))?
+            .get_conditioned(Partition::of_node_row(&key), &key)?
             .map(|(bytes, version)| Ok((Self::decode_record(&bytes)?, version)))
             .transpose()
     }
@@ -1568,7 +1744,8 @@ impl NodeStore for LocalNodeStore {
         owner: EntryOwner,
         version: Option<u64>,
     ) -> StoreResult<()> {
-        Ok(txn.expect_version(Partition::Node, &row_key(shard_id, owner), version)?)
+        let key = row_key(shard_id, owner);
+        Ok(txn.expect_version(Partition::of_node_row(&key), &key, version)?)
     }
 
     fn expect_row_condition_txn(
@@ -1578,7 +1755,8 @@ impl NodeStore for LocalNodeStore {
         owner: EntryOwner,
         condition: Option<u64>,
     ) -> StoreResult<()> {
-        Ok(txn.expect_condition(Partition::Node, &row_key(shard_id, owner), condition)?)
+        let key = row_key(shard_id, owner);
+        Ok(txn.expect_condition(Partition::of_node_row(&key), &key, condition)?)
     }
 }
 

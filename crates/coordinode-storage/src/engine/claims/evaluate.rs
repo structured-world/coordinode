@@ -338,7 +338,11 @@ impl<'a> Evaluation<'a> {
             // any later write to it is a renewal that invalidates the condition,
             // whatever it wrote.
             (ClaimScope::Record(key), ClaimPredicate::CleanupCondition { observed_version }) => Ok(
-                if engine.written_since_snapshot(Partition::Node, key, *observed_version)? {
+                if engine.written_since_snapshot(
+                    Partition::of_node_row(key),
+                    key,
+                    *observed_version,
+                )? {
                     Verdict::Broken
                 } else {
                     Verdict::Holds
@@ -526,13 +530,13 @@ fn entry_holders(
         };
         // The version as the attempt leaves it: staged whole, or the stored
         // record under the document deltas the attempt adds to it, in order.
-        let record = match staged_points.get(&(Partition::Node, key.clone())) {
+        let record = match staged_points.get(&(Partition::NodeHistory, key.clone())) {
             Some(Some(staged)) => Some(
                 coordinode_core::graph::node::NodeRecord::from_msgpack(staged)
                     .map_err(|e| serialization(&e))?,
             ),
             Some(None) => None,
-            None => match engine.get(Partition::Node, &key)? {
+            None => match engine.get(Partition::NodeHistory, &key)? {
                 Some(stored) => {
                     let mut record = crate::engine::merge::decode_node_record(&stored)
                         .map_err(|e| serialization(&e))?;
@@ -651,7 +655,7 @@ pub fn uncovered_holders(
     let mut taken: rustc_hash::FxHashMap<(NodeId, Vec<u8>), Vec<ValidSpan>> =
         rustc_hash::FxHashMap::default();
     for ((part, key), value) in staged_points.iter() {
-        let (Partition::Node, Some(bytes)) = (*part, value) else {
+        let (Partition::Node | Partition::NodeHistory, Some(bytes)) = (*part, value) else {
             continue;
         };
         let (taker, valid_from) = match decode_node_key(key) {
@@ -731,7 +735,7 @@ pub fn uncovered_holders(
     // not at all; looked up per stored row, so collected once.
     let touched: rustc_hash::FxHashSet<&[u8]> = staged_points
         .keys()
-        .filter(|(part, _)| *part == Partition::Node)
+        .filter(|(part, key)| Partition::of_node_row(key) == *part)
         .map(|(_, key)| key.as_slice())
         .chain(node_deltas.iter().map(|(key, _)| key.as_slice()))
         .collect();
@@ -751,23 +755,30 @@ pub fn uncovered_holders(
     let mut end = prefix.clone();
     end.extend_from_slice(&[0xFF; 32]);
     let mut read = 0u64;
-    for guard in engine.range_scan(Partition::Node, &start, &end)? {
-        let (key, value) = guard.into_inner()?;
-        if !key.starts_with(&prefix) || touched.contains(&*key) {
-            continue;
-        }
-        read += 1;
-        if read > source.read_limit {
-            return Ok(Verdict::OverLimit {
-                limit: source.read_limit,
-            });
-        }
-        if let Some(held) = holder(&key, &value)? {
-            return Ok(held);
+    // Nodes' own records and versions of temporal nodes, each past the
+    // covered key in their one key order.
+    for part in [Partition::Node, Partition::NodeHistory] {
+        for guard in engine.range_scan(part, &start, &end)? {
+            let (key, value) = guard.into_inner()?;
+            if !key.starts_with(&prefix)
+                || Partition::of_node_row(&key) != part
+                || touched.contains(&*key)
+            {
+                continue;
+            }
+            read += 1;
+            if read > source.read_limit {
+                return Ok(Verdict::OverLimit {
+                    limit: source.read_limit,
+                });
+            }
+            if let Some(held) = holder(&key, &value)? {
+                return Ok(held);
+            }
         }
     }
     for ((part, key), value) in staged_points.iter() {
-        if *part != Partition::Node || !key.starts_with(&prefix) {
+        if Partition::of_node_row(key) != *part || !key.starts_with(&prefix) {
             continue;
         }
         if let Some(bytes) = value
@@ -1270,10 +1281,10 @@ fn candidate_admits_written_nodes(
     };
 
     for ((part, key), value) in staged_points.iter() {
-        let (Partition::Node, Some(bytes)) = (*part, value) else {
+        let Some(bytes) = value else {
             continue;
         };
-        if !is_node_record_key(key) {
+        if !is_node_row(*part, key) {
             continue;
         }
         let record =
@@ -1296,7 +1307,7 @@ fn candidate_admits_written_nodes(
         if !is_node_record_key(key) {
             continue;
         }
-        let Some(stored) = engine.get(Partition::Node, key)? else {
+        let Some(stored) = engine.get(Partition::of_node_row(key), key)? else {
             continue;
         };
         let mut record = crate::engine::merge::decode_node_record(&stored)
@@ -1371,18 +1382,19 @@ pub fn first_label_schema_violation(
         }))
     };
 
-    for guard in engine.prefix_scan(Partition::Node, NODE_KEY_PREFIX)? {
-        let (key, value) = guard.into_inner()?;
-        if !is_node_record_key(&key) || staged_points.contains_key(&(Partition::Node, key.to_vec()))
-        {
-            continue;
-        }
-        if let Some(violation) = check(&key, &value)? {
-            return Ok(Some(violation));
+    for part in NODE_ROW_PARTITIONS {
+        for guard in engine.prefix_scan(part, NODE_KEY_PREFIX)? {
+            let (key, value) = guard.into_inner()?;
+            if !is_node_row(part, &key) || staged_points.contains_key(&(part, key.to_vec())) {
+                continue;
+            }
+            if let Some(violation) = check(&key, &value)? {
+                return Ok(Some(violation));
+            }
         }
     }
     for ((part, key), value) in staged_points.iter() {
-        if *part != Partition::Node || !is_node_record_key(key) {
+        if !is_node_row(*part, key) {
             continue;
         }
         if let Some(bytes) = value
@@ -1418,18 +1430,19 @@ pub fn first_node_typed_by(
         Ok(labels.first() == Some(&label))
     };
 
-    for guard in engine.prefix_scan(Partition::Node, NODE_KEY_PREFIX)? {
-        let (key, value) = guard.into_inner()?;
-        if !is_node_record_key(&key) || staged_points.contains_key(&(Partition::Node, key.to_vec()))
-        {
-            continue;
-        }
-        if breaks(&value)? {
-            return Ok(Some(node_of_record_key(&key)));
+    for part in NODE_ROW_PARTITIONS {
+        for guard in engine.prefix_scan(part, NODE_KEY_PREFIX)? {
+            let (key, value) = guard.into_inner()?;
+            if !is_node_row(part, &key) || staged_points.contains_key(&(part, key.to_vec())) {
+                continue;
+            }
+            if breaks(&value)? {
+                return Ok(Some(node_of_record_key(&key)));
+            }
         }
     }
     for ((part, key), value) in staged_points.iter() {
-        if *part != Partition::Node || !is_node_record_key(key) {
+        if !is_node_row(*part, key) {
             continue;
         }
         if let Some(bytes) = value
@@ -1477,9 +1490,15 @@ pub fn label_schema_violations(
         .iter()
         .map(|(name, id)| (id, name.to_string()))
         .collect();
-    for guard in engine.prefix_scan(Partition::Node, NODE_KEY_PREFIX)? {
+    let rows = NODE_ROW_PARTITIONS
+        .iter()
+        .map(|&part| Ok((part, engine.prefix_scan(part, NODE_KEY_PREFIX)?)))
+        .collect::<StorageResult<Vec<_>>>()?
+        .into_iter()
+        .flat_map(|(part, scan)| scan.map(move |guard| (part, guard)));
+    for (part, guard) in rows {
         let (key, value) = guard.into_inner()?;
-        if !is_node_record_key(&key) {
+        if !is_node_row(part, &key) {
             continue;
         }
         let record = NodeRecord::from_msgpack(&value)
@@ -1562,9 +1581,15 @@ pub fn implication_violations(
         .iter()
         .map(|(name, id)| (id, name.to_string()))
         .collect();
-    for guard in engine.prefix_scan(Partition::Node, NODE_KEY_PREFIX)? {
+    let rows = NODE_ROW_PARTITIONS
+        .iter()
+        .map(|&part| Ok((part, engine.prefix_scan(part, NODE_KEY_PREFIX)?)))
+        .collect::<StorageResult<Vec<_>>>()?
+        .into_iter()
+        .flat_map(|(part, scan)| scan.map(move |guard| (part, guard)));
+    for (part, guard) in rows {
         let (key, value) = guard.into_inner()?;
-        if !is_node_record_key(&key) {
+        if !is_node_row(part, &key) {
             continue;
         }
         let record = NodeRecord::from_msgpack(&value)
@@ -1611,6 +1636,15 @@ const NODE_KEY_PREFIX: &[u8] = b"node:";
 fn is_node_record_key(key: &[u8]) -> bool {
     key.starts_with(NODE_KEY_PREFIX) && (key.len() == 16 || key.len() == 25)
 }
+
+/// Whether `key` of `part` is a node row: a node's own record in
+/// [`Partition::Node`] or a version of a temporal node in its timeline.
+fn is_node_row(part: Partition, key: &[u8]) -> bool {
+    is_node_record_key(key) && Partition::of_node_row(key) == part
+}
+
+/// The partitions holding node rows, read one after the other.
+const NODE_ROW_PARTITIONS: [Partition; 2] = [Partition::Node, Partition::NodeHistory];
 
 /// What `record` breaks in `schema`: the whole definition when the label is
 /// the node's type (`typed`), only the explicit constraints declared on the
@@ -1846,11 +1880,11 @@ fn endpoint_alive(
     // exists.
     let prefix = coordinode_core::graph::node::temporal_node_id_prefix(shard, node);
     if staged_points.iter().any(|((part, k), value)| {
-        *part == Partition::Node && k.starts_with(&prefix) && value.is_some()
+        *part == Partition::NodeHistory && k.starts_with(&prefix) && value.is_some()
     }) {
         return Ok(Verdict::Holds);
     }
-    for guard in engine.prefix_scan(Partition::Node, &prefix)? {
+    for guard in engine.prefix_scan(Partition::NodeHistory, &prefix)? {
         if guard.into_inner().is_ok() {
             return Ok(Verdict::Holds);
         }

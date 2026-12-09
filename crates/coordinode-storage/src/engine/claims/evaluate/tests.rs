@@ -490,7 +490,7 @@ fn an_endpoint_claim_sees_a_node_stored_as_versions() {
     let versioned =
         coordinode_core::graph::node::encode_temporal_node_key(engine.node_shard(), node(8), 1_700);
     engine
-        .put(Partition::Node, &versioned, b"record")
+        .put(Partition::NodeHistory, &versioned, b"record")
         .expect("put");
     assert_eq!(
         decide(&engine, &claim, &[]),
@@ -1473,14 +1473,14 @@ mod unique_while_building {
         };
         engine
             .put(
-                Partition::Node,
+                Partition::NodeHistory,
                 &encode_temporal_node_key(SHARD, node(1), 10),
                 &version(email("a@x"), Some(20), false),
             )
             .expect("held over [10, 20)");
         engine
             .put(
-                Partition::Node,
+                Partition::NodeHistory,
                 &encode_temporal_node_key(SHARD, node(3), 10),
                 &version(email("gone@x"), None, true),
             )
@@ -1500,7 +1500,7 @@ mod unique_while_building {
             let mut points = BTreeMap::new();
             points.insert(
                 (
-                    Partition::Node,
+                    Partition::NodeHistory,
                     encode_temporal_node_key(SHARD, node(2), valid_from),
                 ),
                 Some(version(value, None, false)),
@@ -1599,7 +1599,7 @@ mod unique_while_building {
         for (valid_from, value) in [(100, "old@x"), (200, "new@x")] {
             engine
                 .put(
-                    Partition::Node,
+                    Partition::NodeHistory,
                     &encode_temporal_node_key(SHARD, node(4), valid_from),
                     &record(&engine, "User", email(value)),
                 )

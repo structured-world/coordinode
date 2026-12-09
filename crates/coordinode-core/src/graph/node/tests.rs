@@ -768,45 +768,6 @@ fn assertion_keys_identify_and_order_assertions() {
     );
 }
 
-/// An assertion decodes to what was encoded, its bounds included, and bytes
-/// of no assertion are refused rather than read as one.
-#[test]
-fn assertions_decode_to_what_was_encoded() {
-    let record = [0x90u8, 1, 2];
-    for bounds in [
-        VersionBounds::default(),
-        VersionBounds {
-            valid_to: Some(-3),
-            deleted: false,
-        },
-        VersionBounds {
-            valid_to: Some(i64::MAX),
-            deleted: true,
-        },
-        VersionBounds {
-            valid_to: None,
-            deleted: true,
-        },
-    ] {
-        let state = NodeAssertion::State {
-            bounds,
-            record: &record,
-        };
-        assert_eq!(NodeAssertion::decode(&state.encode()), Ok(state));
-    }
-    assert_eq!(
-        NodeAssertion::decode(&NodeAssertion::Removed.encode()),
-        Ok(NodeAssertion::Removed)
-    );
-    for bytes in [&[][..], &[0, 0], &[2], &[1], &[1, 4], &[1, 2, 0, 0, 0]] {
-        assert_eq!(
-            NodeAssertion::decode(bytes),
-            Err(UnknownAssertion),
-            "{bytes:?}"
-        );
-    }
-}
-
 /// The bounds a record carries come from the fields named for them: an
 /// integer or timestamp end, and a deletion mark only when it is `true`.
 #[test]

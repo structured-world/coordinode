@@ -23,6 +23,33 @@ fn node_shard_prefix(shard_id: u16) -> Vec<u8> {
     prefix
 }
 
+/// A stored row: its key and value.
+type Row = (Vec<u8>, Vec<u8>);
+
+/// The node rows of a shard at `snapshot`, in key order: nodes' own records
+/// and the versions of temporal nodes, which their timeline holds.
+fn node_rows(
+    engine: &StorageEngine,
+    snapshot: &StorageSnapshot,
+    shard_id: u16,
+) -> Result<Vec<Row>, ExportError> {
+    let prefix = node_shard_prefix(shard_id);
+    let mut rows: Vec<Row> = Vec::new();
+    for part in [Partition::Node, Partition::NodeHistory] {
+        rows.extend(
+            engine
+                .snapshot_prefix_scan(snapshot, part, &prefix)
+                .map_err(|e| ExportError::Storage(e.to_string()))?
+                .into_iter()
+                .filter(|(k, _)| Partition::of_node_row(k) == part)
+                .map(|(k, v)| (k, v.to_vec())),
+        );
+    }
+    // Node keys and version keys never coincide: a stable sort orders them.
+    rows.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(rows)
+}
+
 /// Wire-format version of the binary backup dump. Bump on any
 /// incompatible change to [`BackupEntry`] layout or to the value
 /// encodings stored inside it. Restore refuses dumps of any other version
@@ -141,13 +168,7 @@ pub fn export_json<W: Write>(
     let label_names = label_names(engine)?;
 
     // Export nodes (snapshot prefix_scan returns point-in-time consistent keys)
-    let node_prefix = node_shard_prefix(shard_id);
-    let entries: Vec<(Vec<u8>, Vec<u8>)> = engine
-        .snapshot_prefix_scan(snapshot, Partition::Node, &node_prefix)
-        .map_err(|e| ExportError::Storage(e.to_string()))?
-        .into_iter()
-        .map(|(k, v)| (k, v.to_vec()))
-        .collect();
+    let entries = node_rows(engine, snapshot, shard_id)?;
 
     for (key_bytes, value_bytes) in &entries {
         let Some((node_id, valid_from)) = decode_node_version(key_bytes) else {
@@ -346,13 +367,7 @@ pub fn export_cypher<W: Write>(
     let label_names = label_names(engine)?;
 
     // Export nodes
-    let node_prefix = node_shard_prefix(shard_id);
-    let entries: Vec<(Vec<u8>, Vec<u8>)> = engine
-        .snapshot_prefix_scan(snapshot, Partition::Node, &node_prefix)
-        .map_err(|e| ExportError::Storage(e.to_string()))?
-        .into_iter()
-        .map(|(k, v)| (k, v.to_vec()))
-        .collect();
+    let entries = node_rows(engine, snapshot, shard_id)?;
 
     for (key_bytes, value_bytes) in &entries {
         let Some((node_id, valid_from)) = decode_node_version(key_bytes) else {
@@ -459,13 +474,7 @@ pub fn export_binary<W: Write>(
     writer.write_all(&encoded)?;
 
     // Export nodes (snapshot-consistent user keys)
-    let node_prefix = node_shard_prefix(shard_id);
-    let entries: Vec<(Vec<u8>, Vec<u8>)> = engine
-        .snapshot_prefix_scan(snapshot, Partition::Node, &node_prefix)
-        .map_err(|e| ExportError::Storage(e.to_string()))?
-        .into_iter()
-        .map(|(k, v)| (k, v.to_vec()))
-        .collect();
+    let entries = node_rows(engine, snapshot, shard_id)?;
 
     for (key_bytes, value_bytes) in &entries {
         let entry = BackupEntry::Node {

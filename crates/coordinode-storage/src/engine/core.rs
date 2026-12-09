@@ -6437,8 +6437,8 @@ impl StorageEngine {
         // The last row read, kept or not: shared with the block it was read
         // from until it is handed back. `read` counts the rows before it.
         let mut last = None;
-        for (read, guard) in self
-            .scan_range_at(cut.scope.partition(), lo, hi, cut.bound)?
+        for (read, row) in self
+            .cut_rows_at(cut.scope.partition(), lo, hi, cut.bound)?
             .enumerate()
         {
             if read >= max_rows {
@@ -6446,7 +6446,7 @@ impl StorageEngine {
             }
             // Shared with the block they were read from: nothing is copied
             // until the row is known to fit.
-            let (key, value) = guard.into_inner()?;
+            let (key, value) = row?;
             // Slices of memory that exists: their lengths fit in u64.
             let row = (key.len() + value.len()) as u64;
             // A row longer than the scan was given room for is not taken.
@@ -6483,6 +6483,36 @@ impl StorageEngine {
             None => None,
         };
         Ok((page, last, charge))
+    }
+
+    /// The rows of `partition` in `(lo, hi)` at `bound`, in key order, as a
+    /// cut reads them: a cut of node rows reads the versions of temporal
+    /// nodes too, which their timeline holds.
+    fn cut_rows_at<'s>(
+        &'s self,
+        partition: Partition,
+        lo: std::ops::Bound<&[u8]>,
+        hi: std::ops::Bound<&[u8]>,
+        bound: lsm_tree::SeqNo,
+    ) -> StorageResult<Box<dyn Iterator<Item = StoredRow> + 's>> {
+        let own = self
+            .scan_range_at(partition, lo, hi, bound)?
+            .map(|guard| guard.into_inner().map_err(StorageError::from));
+        if partition != Partition::Node {
+            return Ok(Box::new(own));
+        }
+        self.check_snapshot_retained(Partition::NodeHistory, bound)?;
+        let versions = self
+            .scan_range_at(Partition::NodeHistory, lo, hi, bound)?
+            .map(|guard| guard.into_inner().map_err(StorageError::from))
+            .filter(|row| {
+                row.as_ref().map_or(true, |(key, _)| {
+                    Partition::of_node_row(key) == Partition::NodeHistory
+                })
+            });
+        Ok(Box::new(crate::engine::fixed_cut::OrderedMerge::new(
+            own, versions,
+        )))
     }
 
     /// Refuse `cut` once its scope's tree no longer holds the view: a repair
@@ -6743,9 +6773,7 @@ impl Deployment {
             mutations.retain_mut(|m| match m {
                 Mutation::Put { partition, key, .. }
                 | Mutation::Delete { partition, key }
-                | Mutation::Merge { partition, key, .. } => {
-                    scope.holds_partition(*partition) && scope.holds_key(key)
-                }
+                | Mutation::Merge { partition, key, .. } => scope.holds_row(*partition, key),
                 // Only the part inside the scope: the rest deletes rows the
                 // consumer does not hold. Bounds that change are copied once
                 // their room is taken from the pool: a clipped bound can be
@@ -11526,7 +11554,9 @@ impl StorageEngine {
     /// Resolve cache eviction weight for a value in a given partition: a
     /// node record weighs what its type label's name is configured to.
     fn resolve_cache_weight(&self, cache: &TieredCache, part: Partition, value: &[u8]) -> f32 {
-        if part != Partition::Node {
+        // Node rows: a node's own record or a version of a temporal node;
+        // the timeline's other records carry no labels to weigh by.
+        if part != Partition::Node && part != Partition::NodeHistory {
             return 1.0;
         }
         if cache.label_weights_empty() {
@@ -11545,6 +11575,9 @@ impl StorageEngine {
         })
     }
 }
+
+/// One row read from a tree: its key and value, or the read's failure.
+type StoredRow = StorageResult<(lsm_tree::UserKey, crate::engine::Payload)>;
 
 /// Free function form of `StorageEngine::cascade_evict_endpoint` —
 /// shared between the engine method and the background scanner's

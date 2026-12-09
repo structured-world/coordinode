@@ -445,7 +445,13 @@ impl AppliedFeed {
                     Mutation::Put { partition, key, .. }
                     | Mutation::Delete { partition, key }
                     | Mutation::Merge { partition, key, .. } => {
-                        if follows(Partition::from(*partition), namespace)
+                        let part = Partition::from(*partition);
+                        // A follower of node rows follows the versions of
+                        // temporal nodes too, kept in their timeline.
+                        let node_row = part == Partition::NodeHistory
+                            && Partition::of_node_row(key) == part
+                            && follows(Partition::Node, namespace);
+                        if (follows(part, namespace) || node_row)
                             && !crate::engine::coverage::is_reserved(key)
                         {
                             keys.push(key.clone());
