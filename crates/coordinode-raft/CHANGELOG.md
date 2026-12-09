@@ -2,6 +2,12 @@
 
 All notable changes to this crate are documented in this file.
 
+## v0.13.0 - 2026-12-09
+
+### Fixed
+
+- *(raft)* learn the membership when a voter is taken for a learner
+
 ## v0.12.0 - 2026-12-07
 
 ### Added

@@ -1,5 +1,48 @@
 # Changelog
 
+## v0.13.0 - 2026-12-09
+
+### Added
+
+- *(consistency)* [**breaking**] a read waits within its deadline or refuses at once
+
+### Fixed
+
+- *(routing)* a routed begin keeps its deadline and cancel to the open
+- *(embed)* admit a durable causal read once its bound is synced
+- *(client)* name every reason the server sends
+- *(storage)* a commit without writes answers with what its view saw
+- *(client)* refuse a passed-on read whose time already ran out
+- *(storage)* scope label schema claims by namespace
+- *(embed)* wait on events, within the statement's own time
+- *(embed)* a start decides to open where it publishes its transaction
+- *(embed)* wait for a durable causal bound to sync
+- *(storage)* auto-commit waits for its own holder, in turn
+- *(raft)* learn the membership when a voter is taken for a learner
+- *(storage)* bound a local journal purge before listing trees
+- *(storage)* address member-local records by tree
+- *(test-fixtures)* keep a late event out of the next trace
+
+### Testing
+
+- *(server)* count every write the unsynced-read setup made
+- *(server)* give per-statement timers room on a loaded host
+- *(server)* tell a begin that opened from one refused
+- *(storage)* stall a shared disk for a time, not an amount
+- *(server)* rerun the unsynced-write cases when the journal syncs early
+- *(embed)* tell a missed release from a slow commit
+- *(server)* keep a commit unsynced before the durable read
+- *(integration)* say why the group did not write again
+- *(integration)* cause the disk stall once the group writes again
+- name readiness on the HTTP surface, keep a test accessor to its feature
+- *(client)* an ordinary transaction runs once its bound is met
+- *(embed)* race backups against a store that syncs on demand
+- *(embed)* say how long the drop went on when the backup is refused
+- *(embed)* judge a waited read by the commit landing, not its time
+- *(embed)* fix the start-publish test's deadline to its own clock
+- *(embed)* drop the run-time bound from the own-holder resume test
+- *(query)* a read-only flush answers with what its view saw
+
 ## v0.12.0 - 2026-12-07
 
 ### Added

@@ -2,6 +2,22 @@
 
 All notable changes to this crate are documented in this file.
 
+## v0.13.0 - 2026-12-09
+
+### Fixed
+
+- *(embed)* admit a durable causal read once its bound is synced
+- *(embed)* wait for a durable causal bound to sync
+- *(storage)* scope label schema claims by namespace
+- *(storage)* bound a local journal purge before listing trees
+- *(storage)* address member-local records by tree
+- *(storage)* auto-commit waits for its own holder, in turn
+- *(storage)* a commit without writes answers with what its view saw
+
+### Testing
+
+- *(storage)* stall a shared disk for a time, not an amount
+
 ## v0.12.0 - 2026-12-07
 
 ### Fixed

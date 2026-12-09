@@ -2,6 +2,18 @@
 
 All notable changes to this crate are documented in this file.
 
+## v0.13.0 - 2026-12-09
+
+### Added
+
+- *(consistency)* [**breaking**] a read waits within its deadline or refuses at once
+
+### Fixed
+
+- *(storage)* scope label schema claims by namespace
+- *(embed)* wait on events, within the statement's own time
+- *(storage)* a commit without writes answers with what its view saw
+
 ## v0.12.0 - 2026-12-07
 
 ### Added
