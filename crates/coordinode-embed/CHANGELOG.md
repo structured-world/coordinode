@@ -2,6 +2,33 @@
 
 All notable changes to this crate are documented in this file.
 
+## v0.13.0 - 2026-12-09
+
+### Added
+
+- *(consistency)* [**breaking**] a read waits within its deadline or refuses at once
+
+### Fixed
+
+- *(embed)* a start decides to open where it publishes its transaction
+- *(routing)* a routed begin keeps its deadline and cancel to the open
+- *(embed)* admit a durable causal read once its bound is synced
+- *(embed)* wait for a durable causal bound to sync
+- *(storage)* scope label schema claims by namespace
+- *(storage)* auto-commit waits for its own holder, in turn
+- *(embed)* wait on events, within the statement's own time
+- *(storage)* a commit without writes answers with what its view saw
+
+### Testing
+
+- *(embed)* race backups against a store that syncs on demand
+- *(embed)* say how long the drop went on when the backup is refused
+- *(embed)* judge a waited read by the commit landing, not its time
+- name readiness on the HTTP surface, keep a test accessor to its feature
+- *(embed)* fix the start-publish test's deadline to its own clock
+- *(embed)* drop the run-time bound from the own-holder resume test
+- *(embed)* tell a missed release from a slow commit
+
 ## v0.12.0 - 2026-12-07
 
 ### Added

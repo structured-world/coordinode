@@ -2,6 +2,16 @@
 
 All notable changes to this crate are documented in this file.
 
+## v0.13.0 - 2026-12-09
+
+### Fixed
+
+- *(storage)* a commit without writes answers with what its view saw
+
+### Testing
+
+- *(query)* a read-only flush answers with what its view saw
+
 ## v0.12.0 - 2026-12-07
 
 ### Fixed

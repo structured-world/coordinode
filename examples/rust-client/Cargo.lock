@@ -114,7 +114,7 @@ dependencies = [
 
 [[package]]
 name = "coordinode-client"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "parking_lot 0.13.0",
  "prost",

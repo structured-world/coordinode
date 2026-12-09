@@ -2,6 +2,18 @@
 
 All notable changes to this crate are documented in this file.
 
+## v0.13.0 - 2026-12-09
+
+### Added
+
+- *(consistency)* [**breaking**] a read waits within its deadline or refuses at once
+
+### Fixed
+
+- *(client)* name every reason the server sends
+- *(storage)* a commit without writes answers with what its view saw
+- *(client)* refuse a passed-on read whose time already ran out
+
 ## v0.12.0 - 2026-12-07
 
 ### Added

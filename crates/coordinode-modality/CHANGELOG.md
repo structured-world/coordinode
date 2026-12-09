@@ -2,6 +2,12 @@
 
 All notable changes to this crate are documented in this file.
 
+## v0.13.0 - 2026-12-09
+
+### Fixed
+
+- *(storage)* scope label schema claims by namespace
+
 ## v0.11.0 - 2026-12-03
 
 ### Added

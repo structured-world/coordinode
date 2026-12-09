@@ -2,6 +2,12 @@
 
 All notable changes to this crate are documented in this file.
 
+## v0.13.0 - 2026-12-09
+
+### Added
+
+- *(consistency)* [**breaking**] a read waits within its deadline or refuses at once
+
 ## v0.12.0 - 2026-12-07
 
 ### Added
