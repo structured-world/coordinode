@@ -257,10 +257,17 @@ fn a_directory_value_round_trips() {
     for value in [
         DirectoryValue::Block {
             generation: Generation::Own,
+            part: 0,
             entry: 3,
         },
         DirectoryValue::Block {
+            generation: Generation::Own,
+            part: 2,
+            entry: 65535,
+        },
+        DirectoryValue::Block {
             generation: Generation::Of(77),
+            part: 1,
             entry: 0,
         },
         DirectoryValue::Time,
@@ -277,11 +284,15 @@ fn a_directory_value_round_trips() {
 #[test]
 fn history_keys_round_trip_and_sort() {
     let node = NodeId::from_raw(9);
-    let prefix = block_key_prefix(3, node);
-    let mut key = prefix.clone();
+    let mut key = block_part_prefix(3, node, 1);
+    assert!(key.starts_with(&block_key_prefix(3, node)));
     key.extend_from_slice(&5u64.to_be_bytes());
-    assert_eq!(decode_block_key(&key), Some((3, node, 5)));
-    assert_eq!(block_key(3, node, 5), key);
+    assert_eq!(decode_block_key(&key), Some((3, node, 1, 5)));
+    assert_eq!(block_key(3, node, 1, 5), key);
+    // Parts of one generation sort before the next part, whatever the
+    // generation; the node's blocks sort together.
+    assert!(block_key(3, node, 0, u64::MAX) < block_key(3, node, 1, 0));
+    assert!(block_key(3, node, 9, u64::MAX) < block_key(3, NodeId::from_raw(10), 0, 0));
 
     let early = time_record_key(3, -10, node, 1);
     let late = time_record_key(3, 10, NodeId::from_raw(1), 1);

@@ -696,8 +696,11 @@ pub enum Generation {
 pub enum DirectoryValue {
     /// An entry of a history block of the node.
     Block {
-        /// The block.
+        /// The generation of the block.
         generation: Generation,
+        /// Which of the generation's blocks: one commit writing more of a
+        /// node than one block holds writes several.
+        part: u16,
         /// The entry in it.
         entry: u16,
     },
@@ -723,19 +726,24 @@ impl DirectoryValue {
         match *self {
             Self::Block {
                 generation: Generation::Own,
+                part,
                 entry,
             } => {
-                let mut out = vec![DIR_BLOCK_OWN];
+                let mut out = Vec::with_capacity(1 + 2 + 2);
+                out.push(DIR_BLOCK_OWN);
+                out.extend_from_slice(&part.to_be_bytes());
                 out.extend_from_slice(&entry.to_be_bytes());
                 out
             }
             Self::Block {
                 generation: Generation::Of(generation),
+                part,
                 entry,
             } => {
-                let mut out = Vec::with_capacity(1 + 8 + 2);
+                let mut out = Vec::with_capacity(1 + 8 + 2 + 2);
                 out.push(DIR_BLOCK_OF);
                 out.extend_from_slice(&generation.to_be_bytes());
+                out.extend_from_slice(&part.to_be_bytes());
                 out.extend_from_slice(&entry.to_be_bytes());
                 out
             }
@@ -751,19 +759,18 @@ impl DirectoryValue {
     /// assertions included.
     pub fn decode(bytes: &[u8]) -> Result<Self, UnknownDirectoryValue> {
         match bytes {
-            [DIR_BLOCK_OWN, a, b] => Ok(Self::Block {
+            [DIR_BLOCK_OWN, p0, p1, e0, e1] => Ok(Self::Block {
                 generation: Generation::Own,
-                entry: u16::from_be_bytes([*a, *b]),
+                part: u16::from_be_bytes([*p0, *p1]),
+                entry: u16::from_be_bytes([*e0, *e1]),
             }),
-            [DIR_BLOCK_OF, rest @ ..] if rest.len() == 10 => {
-                let (generation, entry) = rest.split_at(8);
-                Ok(Self::Block {
-                    generation: Generation::Of(u64::from_be_bytes(
-                        generation.try_into().map_err(|_| UnknownDirectoryValue)?,
-                    )),
-                    entry: u16::from_be_bytes(entry.try_into().map_err(|_| UnknownDirectoryValue)?),
-                })
-            }
+            [DIR_BLOCK_OF, g @ .., p0, p1, e0, e1] if g.len() == 8 => Ok(Self::Block {
+                generation: Generation::Of(u64::from_be_bytes(
+                    g.try_into().map_err(|_| UnknownDirectoryValue)?,
+                )),
+                part: u16::from_be_bytes([*p0, *p1]),
+                entry: u16::from_be_bytes([*e0, *e1]),
+            }),
             [DIR_TIME] => Ok(Self::Time),
             _ => Err(UnknownDirectoryValue),
         }
@@ -777,10 +784,13 @@ pub const TIME_RECORD_PREFIX: &[u8] = b"nhtim:";
 /// Prefix of the time-ordered index of the `both` layout.
 pub const TIME_INDEX_PREFIX: &[u8] = b"nhtix:";
 
-/// The key of a node's history blocks without the generation, which the
-/// commit appends to a block of its own: `nhblk:<shard>:<node>:`.
+/// Bytes of a block key: the prefix, shard (2), `:`, node (8), `:`, part
+/// (2) and generation (8).
+const BLOCK_KEY_LEN: usize = BLOCK_PREFIX.len() + 2 + 1 + 8 + 1 + 2 + 8;
+
+/// Prefix of every history block of one node: `nhblk:<shard>:<node>:`.
 pub fn block_key_prefix(shard_id: u16, node_id: NodeId) -> Vec<u8> {
-    let mut key = Vec::with_capacity(BLOCK_PREFIX.len() + 2 + 1 + 8 + 1 + 8);
+    let mut key = Vec::with_capacity(BLOCK_KEY_LEN);
     key.extend_from_slice(BLOCK_PREFIX);
     key.extend_from_slice(&shard_id.to_be_bytes());
     key.push(b':');
@@ -789,17 +799,26 @@ pub fn block_key_prefix(shard_id: u16, node_id: NodeId) -> Vec<u8> {
     key
 }
 
-/// The key of block `generation` of a node.
-pub fn block_key(shard_id: u16, node_id: NodeId, generation: u64) -> Vec<u8> {
+/// The key of block `part` of a node without the generation, which a
+/// commit appends to a block of its own.
+pub fn block_part_prefix(shard_id: u16, node_id: NodeId, part: u16) -> Vec<u8> {
     let mut key = block_key_prefix(shard_id, node_id);
+    key.extend_from_slice(&part.to_be_bytes());
+    key
+}
+
+/// The key of block `part` of generation `generation` of a node.
+pub fn block_key(shard_id: u16, node_id: NodeId, part: u16, generation: u64) -> Vec<u8> {
+    let mut key = block_part_prefix(shard_id, node_id, part);
     key.extend_from_slice(&generation.to_be_bytes());
     key
 }
 
-/// The `(shard, node, generation)` of a block key; `None` for any other key.
-pub fn decode_block_key(key: &[u8]) -> Option<(u16, NodeId, u64)> {
+/// The `(shard, node, part, generation)` of a block key; `None` for any
+/// other key.
+pub fn decode_block_key(key: &[u8]) -> Option<(u16, NodeId, u16, u64)> {
     let p = BLOCK_PREFIX.len();
-    if key.len() != p + 2 + 1 + 8 + 1 + 8
+    if key.len() != BLOCK_KEY_LEN
         || &key[..p] != BLOCK_PREFIX
         || key[p + 2] != b':'
         || key[p + 11] != b':'
@@ -809,7 +828,8 @@ pub fn decode_block_key(key: &[u8]) -> Option<(u16, NodeId, u64)> {
     Some((
         u16::from_be_bytes(key[p..p + 2].try_into().ok()?),
         NodeId::from_raw(u64::from_be_bytes(key[p + 3..p + 11].try_into().ok()?)),
-        u64::from_be_bytes(key[p + 12..p + 20].try_into().ok()?),
+        u16::from_be_bytes(key[p + 12..p + 14].try_into().ok()?),
+        u64::from_be_bytes(key[p + 14..p + 22].try_into().ok()?),
     ))
 }
 
