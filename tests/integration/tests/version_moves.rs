@@ -787,10 +787,39 @@ async fn writes_resume(observed: &Mutex<Observed>, since: Instant) {
         {
             return;
         }
-        assert!(
-            Instant::now() < deadline,
-            "the group wrote nothing for a minute"
-        );
+        if Instant::now() >= deadline {
+            // What the members answered meanwhile, and whom they followed,
+            // says why: each distinct outcome per member with its count.
+            let observed = observed.lock().unwrap();
+            let mut outcomes = std::collections::BTreeMap::<(u16, String), usize>::new();
+            for (port, at, _, written) in &observed.slow_writes {
+                if *at >= since {
+                    let outcome = match written {
+                        Ok(()) => "acked slowly".to_string(),
+                        Err(why) => why.clone(),
+                    };
+                    *outcomes.entry((*port, outcome)).or_default() += 1;
+                }
+            }
+            let leadership: Vec<String> = observed
+                .leadership
+                .iter()
+                .filter(|seen| seen.at >= since)
+                .map(|seen| {
+                    format!(
+                        "{} at {:?} sees leader {:?} term {}",
+                        seen.port,
+                        seen.at.duration_since(since),
+                        seen.leader,
+                        seen.term
+                    )
+                })
+                .collect();
+            panic!(
+                "the group wrote nothing for a minute; attempts meanwhile {outcomes:?}; \
+                 leadership changes {leadership:?}"
+            );
+        }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
