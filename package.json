@@ -2,7 +2,7 @@
   "name": "coordinode-docs",
   "private": true,
   "type": "module",
-  "packageManager": "yarn@4.18.1",
+  "packageManager": "yarn@4.19.0",
   "scripts": {
     "gen-api-docs": "node scripts/gen-api-docs.ts",
     "build-bench-manifest": "node scripts/build-bench-manifest.ts",
