@@ -571,9 +571,10 @@ pub(crate) async fn serve(
             }
         });
         // SIGUSR2 starts, and the next one stops, a stalling disk under the
-        // Raft log. By default each of its syncs first writes and syncs
-        // 64 MiB, so the node waits on real block I/O as a disk shared with
-        // other writers makes it, and slows every process on that disk. A
+        // Raft log. By default each of its syncs first writes to the disk for
+        // a second, so the node waits on real block I/O as a disk shared with
+        // other writers makes it, and slows every process on that disk; a
+        // duration, not an amount, so a fast disk stalls as long. A
         // process started with COORDINODE_TEST_DISK_STALL_OWN_MS instead
         // holds each of its own syncs that long, as its own slow disk does,
         // and leaves the disk to the others.
@@ -584,11 +585,11 @@ pub(crate) async fn serve(
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::user_defined2())
                 .map_err(|e| format!("failed to install SIGUSR2 handler: {e}"))?;
         tokio::spawn(async move {
-            use coordinode_storage::oplog::segment::{SYNC_STALL_BYTES, SYNC_STALL_MS};
+            use coordinode_storage::oplog::segment::{SYNC_STALL_IO_MS, SYNC_STALL_MS};
             use std::sync::atomic::Ordering;
             let (switch, on) = match own_ms {
                 Some(ms) => (&SYNC_STALL_MS, ms),
-                None => (&SYNC_STALL_BYTES, 64 << 20),
+                None => (&SYNC_STALL_IO_MS, 1_000),
             };
             while stall.recv().await.is_some() {
                 let stalled = switch.load(Ordering::Relaxed) == 0;

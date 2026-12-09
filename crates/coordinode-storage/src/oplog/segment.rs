@@ -908,32 +908,43 @@ impl SyncHandle {
 #[cfg(any(test, feature = "test-faults"))]
 pub static SYNC_STALL_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Bytes every segment sync of this process first writes and syncs to a
-/// scratch file next to the system's temporary directory, as a disk the
-/// process shares with other writers makes it wait on real I/O; zero writes
-/// nothing. Unlike [`SYNC_STALL_MS`], the wait is block I/O the kernel
-/// accounts as such.
+/// Milliseconds every segment sync of this process first spends writing to a
+/// scratch file in the system's temporary directory, as a disk the process
+/// shares with other writers makes it wait on real I/O; zero writes nothing.
+/// Unlike [`SYNC_STALL_MS`], the wait is block I/O the kernel accounts as
+/// such. It is a duration rather than an amount of I/O, so the stall lasts
+/// as long on a fast disk as on a slow one.
 #[cfg(any(test, feature = "test-faults"))]
-pub static SYNC_STALL_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static SYNC_STALL_IO_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Write `bytes` (rounded up to whole MiB) of incompressible bytes to this
-/// process's scratch file and sync them, so the caller waits on the disk.
+/// [`stall_on_disk_in`] the system's temporary directory.
+#[cfg(any(test, feature = "test-faults"))]
+fn stall_on_disk(stall: std::time::Duration) -> std::io::Result<()> {
+    stall_on_disk_in(&std::env::temp_dir(), stall)
+}
+
+/// Write incompressible bytes to a scratch file of this process in `dir` for
+/// `stall`, then sync them, so the caller waits on the disk that long.
 ///
 /// The writes bypass the page cache where the file system allows it: a
 /// buffered write is mostly a copy into memory on a fast disk, which keeps
 /// the caller on a CPU rather than waiting on the device, and the stall it
-/// makes then reads as work inside the process instead of a slow disk.
+/// makes then reads as work inside the process instead of a slow disk. They
+/// cycle over the file's first 64 MiB, so a fast disk keeps writing for the
+/// whole stall without filling up.
 #[cfg(any(test, feature = "test-faults"))]
-fn stall_on_disk(bytes: u64) -> std::io::Result<()> {
+fn stall_on_disk_in(dir: &std::path::Path, stall: std::time::Duration) -> std::io::Result<()> {
+    use std::io::Seek;
     const CHUNK: usize = 1 << 20;
+    const WINDOW: u64 = 64 << 20;
     // Direct I/O needs the buffer, length and offset aligned to the
     // device's logical block; 4 KiB covers every common one.
     const ALIGN: usize = 4096;
     // One file per call: syncs of several segments may stall at once.
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let path =
-        std::env::temp_dir().join(format!("coordinode-sync-stall-{}-{n}", std::process::id()));
+    let path = dir.join(format!("coordinode-sync-stall-{}-{n}", std::process::id()));
+    let until = std::time::Instant::now() + stall;
     let mut scratch = open_scratch(&path)?;
     // Incompressible, so a compressing file system writes all of it.
     let mut state = 0x9E37_79B9_7F4A_7C15_u64 ^ u64::from(std::process::id());
@@ -946,8 +957,14 @@ fn stall_on_disk(bytes: u64) -> std::io::Result<()> {
         state ^= state << 17;
         *word = state.to_le_bytes();
     }
-    for _ in 0..bytes.div_ceil(CHUNK as u64) {
+    let mut offset = 0_u64;
+    while std::time::Instant::now() < until {
+        if offset == WINDOW {
+            scratch.rewind()?;
+            offset = 0;
+        }
         scratch.write_all(chunk)?;
+        offset += CHUNK as u64;
     }
     scratch.sync_data()?;
     drop(scratch);
@@ -982,16 +999,16 @@ fn sync_file(file: &std::fs::File, sync: SyncMethod) -> std::io::Result<()> {
     #[cfg(any(test, feature = "test-faults"))]
     {
         let stall = SYNC_STALL_MS.load(std::sync::atomic::Ordering::Relaxed);
-        let bytes = SYNC_STALL_BYTES.load(std::sync::atomic::Ordering::Relaxed);
-        if stall > 0 || bytes > 0 {
+        let io_ms = SYNC_STALL_IO_MS.load(std::sync::atomic::Ordering::Relaxed);
+        if stall > 0 || io_ms > 0 {
             // Counted, so a test sees the stall reach a sync and stop.
             metrics::counter!("coordinode_test_stalled_syncs_total").increment(1);
         }
         if stall > 0 {
             std::thread::sleep(std::time::Duration::from_millis(stall));
         }
-        if bytes > 0 {
-            stall_on_disk(bytes)?;
+        if io_ms > 0 {
+            stall_on_disk(std::time::Duration::from_millis(io_ms))?;
         }
     }
     match sync {

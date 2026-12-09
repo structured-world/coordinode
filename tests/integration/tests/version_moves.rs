@@ -741,8 +741,9 @@ enum Stall {
     #[cfg(target_os = "linux")]
     LeaderOnLoadedHost(Duration),
     /// The disk under every member's Raft log stalls for this long: each of
-    /// its syncs first writes and syncs 64 MiB (the server's test fault), so
-    /// the members wait on real block I/O; nothing of the group is stopped.
+    /// its syncs first writes to the disk for a second (the server's test
+    /// fault), so the members wait on real block I/O however fast the disk
+    /// is; nothing of the group is stopped.
     #[cfg(target_os = "linux")]
     StalledDisk(Duration),
 }
@@ -1366,10 +1367,10 @@ async fn a_stall_inside_the_group_on_a_loaded_host_is_not_retried_away() {
     panic!("the host stalled the frozen span of every control attempt of {ATTEMPTS}");
 }
 
-/// Its positive control: threads of the test fill the file system the
-/// members' data is on with synced writes for 3 s, nothing of the group
-/// stopped. The group's own processes wait on that disk through the pause
-/// it causes over the stall's span, which is reported as the host's.
+/// Its positive control: for 3 s each Raft log sync of every member first
+/// writes to the disk for a second, nothing of the group stopped. The
+/// group's own processes wait on that disk through the pause it causes over
+/// the stall's span, which is reported as the host's.
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_stalled_disk_is_told_from_a_stall_inside_the_group() {

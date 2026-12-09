@@ -253,6 +253,25 @@ fn every_sync_method_round_trips_a_segment() {
     }
 }
 
+/// A sync held by the shared-disk stall waits on the disk for the stall's
+/// whole duration, however fast the disk is: a fixed amount of I/O finishes
+/// early on a fast device, and the stall it makes then depends on the host.
+/// Its scratch file is removed once the stall ends.
+#[test]
+fn a_stalled_sync_waits_on_the_disk_for_the_whole_stall() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let stall = std::time::Duration::from_millis(300);
+    let started = std::time::Instant::now();
+    stall_on_disk_in(dir.path(), stall).expect("stall");
+    assert!(
+        started.elapsed() >= stall,
+        "the stall ended after {:?}",
+        started.elapsed()
+    );
+    let left: Vec<_> = std::fs::read_dir(dir.path()).expect("read dir").collect();
+    assert!(left.is_empty(), "scratch files left: {left:?}");
+}
+
 /// `open_datasync` opens the segment with O_DSYNC, so each write is durable
 /// without a flush call; the other methods leave the flag off and flush.
 #[cfg(unix)]
