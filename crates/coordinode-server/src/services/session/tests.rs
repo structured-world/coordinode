@@ -660,6 +660,9 @@ struct HeldSync {
     addr: std::net::SocketAddr,
     /// The unsynced write's commit timestamp.
     written: u64,
+    /// `Tick` nodes the setup wrote: the unsynced one and every one before
+    /// it, synced or not.
+    ticks: i64,
     _dir: tempfile::TempDir,
 }
 
@@ -685,17 +688,26 @@ impl HeldSync {
         ));
         database.write().set_write_concern(WriteConcern::memory());
         let engine = database.read().engine_shared();
+        let mut ticks = 0i64;
+        let mut tick = || {
+            ticks += 1;
+            database
+                .write()
+                .execute_cypher_full("CREATE (n:Tick {k: 1})", None, None, None, None)
+                .expect("volatile write")
+                .commit_ts()
+                .expect("committed")
+        };
+        // A write synced before the one the reads are bounded at: what a
+        // background sync between the setup's writes leaves.
+        tick();
+        engine.sync_applied().expect("sync the first write");
         // Anything else syncing the journal in between (a background writer
         // may) leaves the write synced, which the store is free to do; the
         // setup then writes another.
         let written = (0..20)
             .find_map(|_| {
-                let ts = database
-                    .write()
-                    .execute_cypher_full("CREATE (n:Tick {k: 1})", None, None, None, None)
-                    .expect("volatile write")
-                    .commit_ts()
-                    .expect("committed");
+                let ts = tick();
                 (engine.pending_commits().durable_ceiling() <= ts).then_some(ts)
             })
             .expect("a write stays unsynced");
@@ -724,6 +736,7 @@ impl HeldSync {
             database,
             addr,
             written,
+            ticks,
             _dir: dir,
         }
     }
@@ -870,18 +883,20 @@ async fn a_session_read_bounded_at_an_unsynced_write_waits_for_its_sync() {
         .await
         .expect("the read ends once the journal syncs");
         let rows = answer.unwrap_or_else(|error| panic!("{query}: refused {error:?}"));
-        // One row either way, `count` = 0 included: the value tells the write
-        // was seen. `n.k` is the written 1, `count(n)` the one node.
-        assert_eq!(rows.len(), 1, "{query}: {rows:?}");
-        assert_eq!(
-            rows[0]
-                .values
-                .iter()
-                .map(proto_to_value_pub)
-                .collect::<Vec<_>>(),
-            vec![coordinode_core::graph::types::Value::Int(1)],
-            "{query}"
-        );
+        // Every node the setup wrote, the unsynced one included; a read below
+        // the bound sees one fewer. `n.k` gives a row of the written 1 per
+        // node, `count(n)` one row of their number.
+        let values: Vec<Vec<coordinode_core::graph::types::Value>> = rows
+            .iter()
+            .map(|row| row.values.iter().map(proto_to_value_pub).collect())
+            .collect();
+        let expected: Vec<Vec<coordinode_core::graph::types::Value>> = if query.contains("count") {
+            vec![vec![coordinode_core::graph::types::Value::Int(held.ticks)]]
+        } else {
+            let count = usize::try_from(held.ticks).expect("a small count");
+            vec![vec![coordinode_core::graph::types::Value::Int(1)]; count]
+        };
+        assert_eq!(values, expected, "{query}");
         assert!(held.synced(), "{query}: answered before the sync");
     }
 }
