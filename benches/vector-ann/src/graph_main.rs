@@ -104,9 +104,25 @@ struct Args {
     /// workers' reads locally instead of rejecting them.
     #[arg(long, default_value = "primary")]
     read_preference: String,
+
+    /// Namespace to load into and read from (a fresh server creates
+    /// `default`); every call names it.
+    #[arg(long, default_value = "default")]
+    namespace: String,
 }
 
 impl Args {
+    /// A client of `endpoint` working in `--namespace`.
+    async fn connect(
+        &self,
+        endpoint: &str,
+    ) -> Result<CoordinodeClient, coordinode_client::ClientError> {
+        CoordinodeClient::builder(endpoint)
+            .namespace(self.namespace.as_str())
+            .build()
+            .await
+    }
+
     /// Parse `--endpoint` into the list of server endpoints (comma-separated).
     /// Always returns at least one entry.
     fn endpoints(&self) -> Vec<String> {
@@ -267,7 +283,7 @@ async fn run(
     let endpoints = args.endpoints();
     // Load and sanity always target the first endpoint; replication makes the
     // data visible on the others.
-    let mut client = CoordinodeClient::connect(endpoints[0].clone()).await?;
+    let mut client = args.connect(&endpoints[0]).await?;
 
     if !args.no_load {
         load_graph(&mut client, args, edges).await?;
@@ -305,7 +321,7 @@ async fn run(
         );
         let read_pref = args.read_pref();
         for ep in &endpoints {
-            let mut wc = CoordinodeClient::connect(ep.clone()).await?;
+            let mut wc = args.connect(ep).await?;
             for k in 0..args.warmup_queries {
                 let pid = queries[k % queries.len()];
                 let mut params = HashMap::new();
@@ -473,8 +489,11 @@ async fn run_cell(
         let endpoint = endpoints[w % endpoints.len()].clone();
         let sources = Arc::clone(sources);
         let next = Arc::clone(&next);
+        let namespace = args.namespace.clone();
         workers.push(tokio::spawn(async move {
-            let mut client = CoordinodeClient::connect(endpoint)
+            let mut client = CoordinodeClient::builder(endpoint)
+                .namespace(namespace)
+                .build()
                 .await
                 .map_err(|e| e.to_string())?;
             let mut lats: Vec<f64> = Vec::new();

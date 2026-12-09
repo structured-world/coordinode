@@ -169,6 +169,22 @@ pub fn write_ivecs(path: impl AsRef<Path>, k: usize, rows: &[i32]) -> Result<(),
     Ok(())
 }
 
+/// Write a row-major f32 matrix as an `.fvecs` file (the inverse of
+/// [`read_fvecs`]). Used by the dataset generator.
+#[allow(dead_code)]
+pub fn write_fvecs(path: impl AsRef<Path>, dim: usize, rows: &[f32]) -> Result<(), FvecsError> {
+    use std::io::Write as _;
+    let mut writer = std::io::BufWriter::new(File::create(path)?);
+    for row in rows.chunks_exact(dim) {
+        writer.write_all(&(dim as u32).to_le_bytes())?;
+        for v in row {
+            writer.write_all(&v.to_le_bytes())?;
+        }
+    }
+    writer.flush()?;
+    Ok(())
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -220,6 +236,17 @@ mod tests {
         let (dim, flat) = read_ivecs(&path).unwrap();
         assert_eq!(dim, 4);
         assert_eq!(flat, vec![10, 20, 30, 40, 50, 60, 70, 80]);
+    }
+
+    #[test]
+    fn write_fvecs_round_trips_through_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("out.fvecs");
+        let rows = [0.5_f32, -1.0, 2.25, 3.0, 4.0, -0.125];
+        super::write_fvecs(&path, 3, &rows).unwrap();
+        let (dim, flat) = read_fvecs(&path).unwrap();
+        assert_eq!(dim, 3);
+        assert_eq!(flat, rows);
     }
 
     #[test]

@@ -109,6 +109,11 @@ struct Args {
     /// This loader's shard index in `0..n_shards`.
     #[arg(long, default_value_t = 0)]
     shard_idx: usize,
+
+    /// Namespace to load into (a fresh server creates `default`); every
+    /// call names it.
+    #[arg(long, default_value = "default")]
+    namespace: String,
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -164,7 +169,10 @@ async fn load(
     dim: usize,
     n_train: usize,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let mut client = CoordinodeClient::connect(args.endpoint.clone()).await?;
+    let mut client = CoordinodeClient::builder(args.endpoint.as_str())
+        .namespace(args.namespace.as_str())
+        .build()
+        .await?;
 
     let insert_cypher = format!(
         "UNWIND $batch AS row \

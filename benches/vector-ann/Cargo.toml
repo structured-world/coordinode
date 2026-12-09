@@ -65,6 +65,10 @@ name = "bench-vector-load"
 path = "src/load_main.rs"
 
 [[bin]]
+name = "bench-vector-dataset"
+path = "src/dataset_main.rs"
+
+[[bin]]
 name = "bench-graph"
 path = "src/graph_main.rs"
 

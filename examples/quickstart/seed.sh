@@ -9,7 +9,7 @@
 #   docker compose up -d
 #   ./examples/quickstart/seed.sh
 #
-# Requires: curl, python3
+# Requires: curl, jq
 
 set -euo pipefail
 
@@ -62,49 +62,28 @@ done
 echo ""
 echo "--- Inserting concepts ---"
 
-# Generate cypher queries with inline vectors using python3
-python3 -c "
-import json, sys
-
-data = json.load(open('$DATA_FILE'))
-
-for c in data['concepts']:
-    vec_str = '[' + ','.join(str(v) for v in c['embedding']) + ']'
-    # Escape for JSON string
-    name_escaped = c['name'].replace('\"', '\\\\\"')
-    query = f'CREATE (c:Concept {{name: \"{name_escaped}\", embedding: {vec_str}}})'
-    payload = json.dumps({'query': query})
-    print(payload)
-    print(c['name'], file=sys.stderr)
-" 2>/tmp/coordinode-seed-names.txt | while IFS= read -r payload; do
+# One CREATE per record, the embedding inline as a list literal. `tojson`
+# writes each string as a quoted, escaped literal Cypher reads as is.
+jq -c '.concepts[]
+    | {query: "CREATE (c:Concept {name: \(.name | tojson), embedding: \(.embedding | tojson)})"}' \
+    "$DATA_FILE" | while IFS= read -r payload; do
     cypher "$payload" >/dev/null
 done
-while IFS= read -r name; do
+jq -r '.concepts[].name' "$DATA_FILE" | while IFS= read -r name; do
     echo "  Created concept: $name"
-done < /tmp/coordinode-seed-names.txt
+done
 
 echo ""
 echo "--- Inserting documents ---"
 
-python3 -c "
-import json, sys
-
-data = json.load(open('$DATA_FILE'))
-
-for d in data['documents']:
-    vec_str = '[' + ','.join(str(v) for v in d['embedding']) + ']'
-    title_escaped = d['title'].replace('\"', '\\\\\"')
-    body_escaped = d['body'].replace('\"', '\\\\\"')
-    query = f'CREATE (d:Document {{title: \"{title_escaped}\", body: \"{body_escaped}\", embedding: {vec_str}}})'
-    payload = json.dumps({'query': query})
-    print(payload)
-    print(d['title'], file=sys.stderr)
-" 2>/tmp/coordinode-seed-names.txt | while IFS= read -r payload; do
+jq -c '.documents[]
+    | {query: "CREATE (d:Document {title: \(.title | tojson), body: \(.body | tojson), embedding: \(.embedding | tojson)})"}' \
+    "$DATA_FILE" | while IFS= read -r payload; do
     cypher "$payload" >/dev/null
 done
-while IFS= read -r name; do
+jq -r '.documents[].title' "$DATA_FILE" | while IFS= read -r name; do
     echo "  Created document: $name"
-done < /tmp/coordinode-seed-names.txt
+done
 
 # --- Edges ---
 echo ""
@@ -136,4 +115,4 @@ echo "Try the hybrid query:"
 echo "  curl -s -X POST $CYPHER_URL \\"
 echo "    -H 'Content-Type: application/json' \\"
 echo "    -H 'X-CoordiNode-Namespace: $NAMESPACE' \\"
-echo "    -d @examples/quickstart/hybrid-query.json | python3 -m json.tool"
+echo "    -d @examples/quickstart/hybrid-query.json | jq ."

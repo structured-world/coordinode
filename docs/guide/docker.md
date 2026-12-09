@@ -10,6 +10,7 @@ The fastest way to run CoordiNode — no build tools required.
 
 - [Docker](https://docs.docker.com/get-docker/) 24+
 - [Docker Compose](https://docs.docker.com/compose/install/) v2
+- `curl` and [`jq`](https://jqlang.org/) for the sample data and queries below
 
 ## Get the Compose File
 
@@ -179,7 +180,8 @@ Run a hybrid query combining graph traversal + vector similarity:
 ```bash
 curl -s -X POST http://localhost:7081/v1/query/cypher \
   -H "Content-Type: application/json" \
-  -d @examples/quickstart/hybrid-query.json | python3 -m json.tool
+  -H "X-CoordiNode-Namespace: default" \
+  -d @examples/quickstart/hybrid-query.json | jq .
 ```
 
 See [Quick Start](../QUICKSTART) for the full walkthrough.

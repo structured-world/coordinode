@@ -104,7 +104,7 @@ This single query combines **graph traversal** + **vector similarity**:
 curl -s -X POST http://localhost:7081/v1/query/cypher \
   -H "Content-Type: application/json" \
   -H "X-CoordiNode-Namespace: default" \
-  -d @examples/quickstart/hybrid-query.json | python3 -m json.tool
+  -d @examples/quickstart/hybrid-query.json | jq .
 ```
 
 Every call that reads or writes data names the namespace it works in, here
@@ -196,7 +196,7 @@ curl -s -X POST http://localhost:7081/v1/query/cypher/explain \
   -H "Content-Type: application/json" \
   -H "X-CoordiNode-Namespace: default" \
   -d '{"query": "MATCH (u:User) WHERE u.email = $email RETURN u", "parameters": {}}' \
-  | python3 -m json.tool
+  | jq .
 ```
 
 Response (suggestions are in `plan.details.suggestions`, logical plan in `plan.details.explain`):

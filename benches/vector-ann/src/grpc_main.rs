@@ -16,10 +16,11 @@
 //! `ext_id` and the distance instead of full nodes, so the response
 //! does not haul every result's embedding back over the wire.
 //!
-//! `ef_search` is whatever the server-side index was created with
-//! (engine default 200); the request path exposes no per-query
-//! override, so this bench emits a single sweep point rather than an
-//! ef curve. Overlay pricing only needs matched configs on both sides.
+//! `ef_search` is index configuration, not a per-query argument. Without
+//! `--ef-sweep` the bench measures the index as loaded (engine default
+//! 200) and emits a single point. With `--ef-sweep 40,80,...` it recreates
+//! the index once per value, waits for the build through the first query,
+//! and emits one point per value: the recall/QPS curve of the server tier.
 
 #![forbid(unsafe_code)]
 #![warn(clippy::unwrap_used, clippy::expect_used)]
@@ -118,10 +119,51 @@ struct Args {
     /// this flag multiple endpoints mean replica round-robin instead.
     #[arg(long, default_value_t = false)]
     shard_mode: bool,
+
+    /// Comma-separated `ef_search` values. Each recreates the index named
+    /// by `--index-name` with that value and measures one point.
+    #[arg(long)]
+    ef_sweep: Option<String>,
+
+    /// Name of the vector index the loader created (recreated by
+    /// `--ef-sweep`).
+    #[arg(long, default_value = "bench_emb_idx")]
+    index_name: String,
+
+    /// HNSW M of the recreated index; match the loader's `--m`.
+    #[arg(long, default_value_t = 16)]
+    m: usize,
+
+    /// HNSW ef_construction of the recreated index; match the loader's
+    /// `--ef-construction`.
+    #[arg(long, default_value_t = 200)]
+    ef_construction: usize,
+
+    /// Namespace the data was loaded into (a fresh server creates
+    /// `default`); every call names it.
+    #[arg(long, default_value = "default")]
+    namespace: String,
 }
+
+/// A client of `endpoint` working in `namespace`.
+async fn connect(
+    endpoint: &str,
+    namespace: &str,
+) -> Result<CoordinodeClient, coordinode_client::ClientError> {
+    CoordinodeClient::builder(endpoint)
+        .namespace(namespace)
+        .build()
+        .await
+}
+
+/// Upper bound on the wait for an index build before the first query of a
+/// sweep point is answered.
+const BUILD_WAIT: &str = "30m";
 
 #[derive(Debug, Clone, Serialize)]
 struct GrpcSweepPoint {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ef_search: Option<usize>,
     recall_at_k: f64,
     qps: f64,
     latency_us_mean: f64,
@@ -190,27 +232,63 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
-    let point = runtime.block_on(run_rounds(&args, &cypher, &query_flat, dim, n_test))?;
 
-    // Recall against groundtruth is accumulated inside run_rounds via
-    // the shared counters; recompute here from the returned point.
-    info!(
-        recall = point.recall_at_k,
-        qps = point.qps,
-        p99_us = point.latency_us_p99,
-        "server-mode sweep point"
-    );
+    let ef_values = parse_ef_sweep(args.ef_sweep.as_deref())?;
+    if !ef_values.is_empty() && args.shard_mode {
+        return Err("--ef-sweep recreates one index; it does not combine with --shard-mode".into());
+    }
+    let mut sweep: Vec<GrpcSweepPoint> = Vec::new();
+    let mut build_secs: Option<f64> = None;
+    if ef_values.is_empty() {
+        sweep.push(runtime.block_on(run_rounds(&args, &cypher, &query_flat, dim, n_test))?);
+    } else {
+        let metric = if order_dir == "ASC" {
+            "euclidean"
+        } else {
+            "cosine"
+        };
+        for (i, &ef) in ef_values.iter().enumerate() {
+            let secs = runtime.block_on(recreate_index(
+                &args,
+                &cypher,
+                metric,
+                dim,
+                ef,
+                &query_flat[..dim],
+            ))?;
+            info!(ef, build_secs = secs, "index rebuilt");
+            if i == 0 {
+                build_secs = Some(secs);
+            }
+            let mut point =
+                runtime.block_on(run_rounds(&args, &cypher, &query_flat, dim, n_test))?;
+            point.ef_search = Some(ef);
+            sweep.push(point);
+        }
+    }
+    for point in &sweep {
+        info!(
+            ef = point.ef_search,
+            recall = point.recall_at_k,
+            qps = point.qps,
+            p99_us = point.latency_us_p99,
+            "server-mode sweep point"
+        );
+    }
 
     // gt arrays only feed recall (already folded in); silence the
     // unused warning if compiled without the check below.
     let _ = (&gt_flat, gt_k);
 
+    // The server tier is reported under its own subject: a QPS answered
+    // over the wire is comparable only to other server-tier engines, never
+    // to the in-process `coordinode` figure.
     let version = env!("CARGO_PKG_VERSION").to_string();
     let mut report = BenchReport::new(
         "vector",
         "ann-benchmarks",
         &args.dataset_name,
-        "coordinode",
+        "coordinode-grpc",
         "none",
         version,
     )?;
@@ -227,12 +305,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     report.record("dataset_n_test", n_test)?;
     report.record("dataset_dim", dim)?;
     report.record("k", args.k)?;
-    report.record("sweep", vec![point.clone()])?;
-    report.record("recall_at_k_peak", point.recall_at_k)?;
-    report.record("qps_at_recall_peak", point.qps)?;
-    if point.recall_at_k >= 0.95 {
+    if !ef_values.is_empty() {
+        report.record("hnsw_m", args.m)?;
+        report.record("hnsw_ef_construction", args.ef_construction)?;
+    }
+    if let Some(secs) = build_secs {
+        report.record("build_secs", secs)?;
+    }
+    // Peak: the highest recall, and the fastest point reaching it.
+    let peak = sweep
+        .iter()
+        .max_by(|a, b| {
+            a.recall_at_k
+                .total_cmp(&b.recall_at_k)
+                .then(a.qps.total_cmp(&b.qps))
+        })
+        .ok_or("no sweep point measured")?;
+    report.record("recall_at_k_peak", peak.recall_at_k)?;
+    report.record("qps_at_recall_peak", peak.qps)?;
+    // The first point reaching recall 0.95, as the in-process bench reports
+    // the dashboard cell.
+    if let Some(point) = sweep.iter().find(|p| p.recall_at_k >= 0.95) {
         report.record("qps_at_recall_0_95", point.qps)?;
     }
+    report.record("sweep", &sweep)?;
     // Filename tag keeps cluster cells (L2/L3) from overwriting the
     // single-node GRPC cell for the same dataset.
     let tag = match args.topology {
@@ -242,6 +338,79 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let path = report.write_json(&args.output, Some(&tag))?;
     info!(path = ?path, "report written");
     Ok(())
+}
+
+/// The `ef_search` values of `--ef-sweep`, in the given order; empty when
+/// the flag is absent.
+fn parse_ef_sweep(raw: Option<&str>) -> Result<Vec<usize>, Box<dyn std::error::Error>> {
+    let Some(raw) = raw else {
+        return Ok(Vec::new());
+    };
+    let mut values = Vec::new();
+    for part in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let ef: usize = part
+            .parse()
+            .map_err(|e| format!("--ef-sweep value '{part}': {e}"))?;
+        if ef == 0 {
+            return Err("--ef-sweep values must be positive".into());
+        }
+        values.push(ef);
+    }
+    if values.is_empty() {
+        return Err("--ef-sweep names no value".into());
+    }
+    Ok(values)
+}
+
+/// Recreate the bench index with `ef_search = ef` and wait for its build:
+/// the first search under the default `block` policy is answered once the
+/// index holds every loaded vector. Returns the seconds from the create to
+/// that answer.
+async fn recreate_index(
+    args: &Args,
+    cypher: &str,
+    metric: &str,
+    dim: usize,
+    ef: usize,
+    probe: &[f32],
+) -> Result<f64, Box<dyn std::error::Error>> {
+    let endpoint = args
+        .endpoint
+        .split(',')
+        .map(str::trim)
+        .find(|s| !s.is_empty())
+        .ok_or("--endpoint resolved to an empty list")?;
+    let mut client = connect(endpoint, &args.namespace).await?;
+    // The previous point's index (or the loader's) is replaced; when none
+    // is there the drop is refused and the create below still runs.
+    if let Err(e) = client
+        .execute_cypher(&format!("DROP VECTOR INDEX {}", args.index_name))
+        .await
+    {
+        info!(error = %e, "no index to drop");
+    }
+    let started = Instant::now();
+    client
+        .execute_cypher(&format!(
+            "CREATE VECTOR INDEX {name} ON :{label}({prop}) \
+             OPTIONS {{m: {m}, ef_construction: {efc}, ef_search: {ef}, \
+             metric: \"{metric}\", dimensions: {dim}}}",
+            name = args.index_name,
+            label = args.label,
+            prop = args.property,
+            m = args.m,
+            efc = args.ef_construction,
+        ))
+        .await?;
+    let mut params = std::collections::HashMap::new();
+    params.insert("qv".to_string(), Value::Vector(probe.to_vec()));
+    client
+        .execute_cypher_with_params(
+            &format!("{cypher} /*+ vector_build_wait('{BUILD_WAIT}') */"),
+            params,
+        )
+        .await?;
+    Ok(started.elapsed().as_secs_f64())
 }
 
 /// Run REPLAY_ROUNDS over the (possibly capped) query set with the
@@ -301,14 +470,11 @@ async fn run_rounds(
             let queries = Arc::clone(&queries);
             let gt = Arc::clone(&gt);
             let next = Arc::clone(&next);
+            let namespace = args.namespace.clone();
             workers.push(tokio::spawn(async move {
                 let mut clients = Vec::with_capacity(endpoints.len());
                 for ep in &endpoints {
-                    clients.push(
-                        CoordinodeClient::connect(ep.clone())
-                            .await
-                            .map_err(|e| e.to_string())?,
-                    );
+                    clients.push(connect(ep, &namespace).await.map_err(|e| e.to_string())?);
                 }
                 let mut lats: Vec<f64> = Vec::new();
                 let mut hits = 0u64;
@@ -388,6 +554,7 @@ async fn run_rounds(
             latencies[idx.min(latencies.len() - 1)]
         };
         return Ok(GrpcSweepPoint {
+            ef_search: None,
             recall_at_k: hits as f64 / denom.max(1) as f64,
             qps: total as f64 / wall_s,
             latency_us_mean: mean,
@@ -404,9 +571,10 @@ async fn run_rounds(
         let gt = Arc::clone(&gt);
         let next = Arc::clone(&next);
         let k = args.k;
+        let namespace = args.namespace.clone();
         workers.push(tokio::spawn(async move {
             let mut ep_idx = w % endpoints.len();
-            let mut client = CoordinodeClient::connect(endpoints[ep_idx].clone())
+            let mut client = connect(&endpoints[ep_idx], &namespace)
                 .await
                 .map_err(|e| e.to_string())?;
             let mut lats: Vec<f64> = Vec::new();
@@ -452,7 +620,7 @@ async fn run_rounds(
                             if attempts.is_multiple_of(endpoints.len()) {
                                 tokio::time::sleep(std::time::Duration::from_millis(200)).await;
                             }
-                            client = CoordinodeClient::connect(endpoints[ep_idx].clone())
+                            client = connect(&endpoints[ep_idx], &namespace)
                                 .await
                                 .map_err(|e| e.to_string())?;
                         }
@@ -498,6 +666,7 @@ async fn run_rounds(
         latencies[idx.min(latencies.len() - 1)]
     };
     Ok(GrpcSweepPoint {
+        ef_search: None,
         recall_at_k: hits as f64 / denom.max(1) as f64,
         qps: total as f64 / wall_s,
         latency_us_mean: mean,

@@ -136,7 +136,7 @@ echo "===> converting VDBBench results"
 mkdir -p "$OUT_DIR"
 # Filter to only THIS run's JSONs by mtime > start_of_script
 SRC_DIR="$VDBBENCH_REPO/vectordb_bench/results/CoordiNode"
-"$VDBBENCH_REPO/.venv/bin/python3" "$COORDINODE_REPO/scripts/vdbbench-to-json.py" \
+node "$COORDINODE_REPO/scripts/vdbbench-to-json.ts" \
   --src "$SRC_DIR" \
   --sha "$SHA" \
   --coordinode-repo "$COORDINODE_REPO" \

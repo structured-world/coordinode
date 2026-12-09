@@ -6,8 +6,10 @@ on:
     paths:
       - 'docs/**'
       - 'proto/**'
-      - 'scripts/gen-api-docs.py'
-      - 'scripts/build-bench-manifest.py'
+      - 'scripts/*.ts'
+      - 'scripts/lib/**'
+      - 'benches/vector-ann/scripts/*.ts'
+      - 'tsconfig.scripts.json'
       - 'package.json'
       - 'yarn.lock'
       - '.yarnrc.yml'
@@ -58,15 +60,17 @@ jobs:
         with:
           node-version: 24
 
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-
       - name: Enable Corepack
         run: corepack enable
 
       - name: Install dependencies
         run: yarn install --immutable
+
+      - name: Typecheck the tooling scripts
+        run: yarn typecheck:scripts
+
+      - name: Test the tooling scripts
+        run: yarn test:scripts
 
       - name: Build documentation
         run: yarn docs:build

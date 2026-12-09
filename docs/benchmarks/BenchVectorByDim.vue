@@ -96,7 +96,7 @@ interface BenchReport {
 // without us drawing numbers we don't have.
 //
 // Names MUST match the lowercase `subject` field of bench-results JSONs
-// produced by ``scripts/ann-benchmarks-to-json.py`` — otherwise the
+// produced by `scripts/ann-benchmarks-to-json.ts`, otherwise the
 // "already measured, hide from pending" filter sees "Qdrant" ≠ "qdrant"
 // and shows the engine in BOTH measured + pending lists.
 const PENDING_ENGINES: { name: string; suite: string }[] = [

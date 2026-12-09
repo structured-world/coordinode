@@ -14,7 +14,7 @@
 //! in parallel, gather and dedup) is identical.
 
 use clap::Parser;
-use coordinode_core::graph::edge::{encode_adj_key_forward, PostingList};
+use coordinode_core::graph::edge::{PostingList, encode_adj_key_forward};
 use coordinode_core::graph::node::NodeId;
 use coordinode_storage::engine::config::{Durability, EndpointConfig, Media, StorageConfig, Tier};
 use coordinode_storage::engine::core::StorageEngine;

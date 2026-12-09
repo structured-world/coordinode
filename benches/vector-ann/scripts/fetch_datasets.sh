@@ -8,10 +8,10 @@
 #
 # Both come from ann-benchmarks.com as HDF5 over HTTPS (the original
 # Texmex SIFT archive is served over FTP, which a CI network may not pass)
-# and are converted with hdf5_to_fvecs.py; the numbers are the same.
+# and are converted with hdf5-to-fvecs.ts; the numbers are the same.
 #
-# Needs curl and python3 with h5py and numpy (Fedora: dnf install
-# python3-h5py python3-numpy). Downloads about 1 GB once.
+# Needs curl, Node.js and the repository's node packages (`yarn install` at
+# the repository root). Downloads about 1 GB once.
 #
 # Usage:
 #
@@ -38,7 +38,7 @@ fetch() {
   local hdf5="$dir/$name.hdf5"
   curl -fL --retry 3 -o "$hdf5.part" "https://ann-benchmarks.com/$name.hdf5"
   mv "$hdf5.part" "$hdf5"
-  python3 "$SCRIPT_DIR/hdf5_to_fvecs.py" --hdf5 "$hdf5" --out-dir "$dir" --prefix "$prefix"
+  node "$SCRIPT_DIR/hdf5-to-fvecs.ts" --hdf5 "$hdf5" --out-dir "$dir" --prefix "$prefix"
   rm -f "$hdf5"
 }
 
