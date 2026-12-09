@@ -186,6 +186,22 @@ jobs:
           retention-days: 7
           if-no-files-found: error
 
+  test-result:
+    name: Test
+    # The required check on the default branch: one verdict over every part of
+    # the suite, so the number of parts can change without touching the rules.
+    if: always()
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Every part passed
+        env:
+          RESULT: ${{ needs.test.result }}
+        run: |
+          echo "test parts: $RESULT"
+          test "$RESULT" = success
+
   test-cluster:
     name: Test (cluster schemes)
     # The multi-node cluster tests bring up real Raft groups and run one at a
@@ -272,6 +288,22 @@ jobs:
         if: matrix.shard == 1
         run: cargo test --locked --doc --all-features
 
+  test-windows-result:
+    name: Test (Windows)
+    # The required check on the default branch, over every Windows part; see
+    # the `test-result` job.
+    if: always()
+    needs: test-windows
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Every part passed
+        env:
+          RESULT: ${{ needs.test-windows.result }}
+        run: |
+          echo "Windows test parts: $RESULT"
+          test "$RESULT" = success
+
   test-macos:
     name: Test (macOS ${{ matrix.target }} ${{ matrix.shard }}/2)
     # The crates a product embedding the database or talking to it links, on
@@ -310,10 +342,14 @@ jobs:
         # other test jobs.
         env:
           COORDINODE_TEST_RAFT_GENEROUS_TIMEOUTS: "1"
-        run: cargo nextest run --all-features --target ${{ matrix.target }} $CRATES --partition count:${{ matrix.shard }}/2
+        run: |
+          read -ra crates <<< "$CRATES"
+          cargo nextest run --all-features --target ${{ matrix.target }} "${crates[@]}" --partition count:${{ matrix.shard }}/2
       - name: Run doc tests
         if: matrix.shard == 1
-        run: cargo test --doc --all-features --target ${{ matrix.target }} $CRATES
+        run: |
+          read -ra crates <<< "$CRATES"
+          cargo test --doc --all-features --target ${{ matrix.target }} "${crates[@]}"
 
   embedded-without-replication:
     name: Embedded library without replication
@@ -332,14 +368,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Install protobuf compiler and mold (skip if present)
         run: |
-          missing=''
-          command -v protoc >/dev/null 2>&1 || missing="$missing protobuf-compiler libprotobuf-dev"
-          command -v mold >/dev/null 2>&1 || missing="$missing mold"
-          if [ -n "$missing" ]; then
-            sudo apt-get update && sudo apt-get install -y $missing
+          missing=()
+          command -v protoc >/dev/null 2>&1 || missing+=(protobuf-compiler libprotobuf-dev)
+          command -v mold >/dev/null 2>&1 || missing+=(mold)
+          if [ "${#missing[@]}" -gt 0 ]; then
+            sudo apt-get update && sudo apt-get install -y "${missing[@]}"
           fi
           echo "protoc: $(protoc --version)"
-          echo "$(mold --version)"
+          mold --version
       - uses: Swatinem/rust-cache@v2
       - name: Install cargo-nextest
         uses: taiki-e/install-action@nextest
@@ -367,14 +403,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Install protobuf compiler and mold (skip if present)
         run: |
-          missing=''
-          command -v protoc >/dev/null 2>&1 || missing="$missing protobuf-compiler libprotobuf-dev"
-          command -v mold >/dev/null 2>&1 || missing="$missing mold"
-          if [ -n "$missing" ]; then
-            sudo apt-get update && sudo apt-get install -y $missing
+          missing=()
+          command -v protoc >/dev/null 2>&1 || missing+=(protobuf-compiler libprotobuf-dev)
+          command -v mold >/dev/null 2>&1 || missing+=(mold)
+          if [ "${#missing[@]}" -gt 0 ]; then
+            sudo apt-get update && sudo apt-get install -y "${missing[@]}"
           fi
           echo "protoc: $(protoc --version)"
-          echo "$(mold --version)"
+          mold --version
       - uses: Swatinem/rust-cache@v2
       - name: Install cargo-nextest
         uses: taiki-e/install-action@nextest
