@@ -1,22 +1,17 @@
-# Benchmark suite — all modalities, sequential, single self-hosted runner.
-#
-# CoordiNode benches ONE host at a time: a Linux runner labelled `bench`, from
-# the organisation's runner group for the bench workflows of coordinode,
+# Benchmark suite on the self-hosted Linux runners labelled `bench`, from the
+# organisation's runner group for the bench workflows of coordinode,
 # coordinode-lsm-tree and structured-zstd. The label names the purpose, not a
-# machine, and every result records the host it ran on. Splitting per modality
-# into separate workflows is pointless: they share the box, the
-# datasets directory, the CPU cores, and the build cache. Running
-# them in one job means:
+# machine, and every result records the host it ran on.
 #
-# - One `cargo build --release` for the whole workspace, reused
-#   across every modality step
-# - Sequential order — no contention for CPU/IO
-# - Single commit at the end with the full batch of new JSONs
-# - One concurrency lock — no two bench batches race
+# Each per-commit cell (one dataset at one thread count and shard count) is a
+# job of its own, held to fifteen minutes, so the cells run side by side on as
+# many bench runners as are free. The manual opt-in probes share one job. Every
+# job uploads its JSONs as an artifact; one publishing job then writes the
+# whole batch to the bench-data branch, which is replaced on every push and so
+# takes a single writer. One concurrency lock keeps two batches apart.
 #
-# Triggered ONLY by push to main. Competitor benches are NOT in
-# this workflow — they run manually on the same runner per release
-# (see benches/vector-ann/README.md).
+# Competitor benches are NOT in this workflow: they run manually on the same
+# runners per release (see benches/vector-ann/README.md).
 
 name: bench
 
@@ -96,23 +91,59 @@ permissions:
   contents: write  # post-bench JSON commit to bench-results/
 
 jobs:
-  bench:
-    name: All modalities (sequential)
+  plan:
+    name: Plan the cells
     # Skip guard: commits whose message carries `[skip bench]` do not
     # queue a bench run. Use for yml-only / docs-only / non-perf edits
-    # so the single self-hosted runner's queue is not serialised behind
-    # benches that would measure identical engine code. The guard only
-    # applies to push triggers; workflow_dispatch always runs. A fork has no
-    # access to the self-hosted runner, so its runs would only wait in a queue.
+    # so the bench runners' queue is not serialised behind benches that
+    # would measure identical engine code. The guard only applies to push
+    # triggers; workflow_dispatch always runs. A fork has no access to the
+    # self-hosted runners, so its runs would only wait in a queue.
     if: ${{ github.repository_owner == 'structured-world' && (github.event_name != 'push' || !contains(github.event.head_commit.message, '[skip bench]')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      threads: ${{ steps.plan.outputs.threads }}
+      shards: ${{ steps.plan.outputs.shards }}
+    steps:
+      - id: plan
+        env:
+          THREAD_SWEEP: ${{ inputs.thread_sweep }}
+          SHARD_SWEEP: ${{ inputs.shard_sweep }}
+        run: |
+          set -euo pipefail
+          # Empty or "default" thread sweep covers both the ST baseline
+          # (matches hnswlib default) and the MT4 budget (matches qdrant /
+          # hnswlib `set_num_threads(4)`), the minimum for the parallel
+          # efficiency E_core(4) = QPS_MT4 / (4 * QPS_ST). Empty or "default"
+          # shard sweep is the single-index control path; multi-shard cells
+          # are opt-in so the per-commit budget is unaffected.
+          threads="${THREAD_SWEEP// /}"
+          if [ -z "$threads" ] || [ "$threads" = "default" ]; then threads="1,4"; fi
+          shards="${SHARD_SWEEP// /}"
+          if [ -z "$shards" ] || [ "$shards" = "default" ]; then shards="1"; fi
+          echo "threads=$(jq -cn --arg s "$threads" '$s | split(",")')" >> "$GITHUB_OUTPUT"
+          echo "shards=$(jq -cn --arg s "$shards" '$s | split(",")')" >> "$GITHUB_OUTPUT"
+
+  vector:
+    name: Vector ${{ matrix.dataset }} threads=${{ matrix.threads }} shards=${{ matrix.shards }}
+    needs: plan
+    if: ${{ contains(inputs.modalities || 'vector,graph,spatial,timeseries,search,document', 'vector') && inputs.high_d_dimensions == '' }}
+    strategy:
+      # One cell's failure says nothing about the others.
+      fail-fast: false
+      matrix:
+        dataset: [sift, glove]
+        threads: ${{ fromJSON(needs.plan.outputs.threads) }}
+        shards: ${{ fromJSON(needs.plan.outputs.shards) }}
     runs-on:
       - self-hosted
       - bench
       # The steps are Linux shell; the Windows bench host gets a job of its
       # own when there is one, since its numbers are not comparable.
       - Linux
-    # The private host serves only these steady benchmarks, and their whole
-    # run is held to fifteen minutes.
+    # The private host serves only these steady benchmarks, and each cell is
+    # held to fifteen minutes.
     timeout-minutes: 15
     # Benches need the reference machine, so when it is down this job cannot
     # run and there is nothing to fix in the code. Let it time out and report
@@ -204,13 +235,13 @@ jobs:
           mkdir -p target/release
           cp benches/vector-ann/target/release/bench-vector-ann target/release/bench-vector-ann
 
-      # ── Vector (per-commit smoke; budget ≤ 20 min total) ──────
+      # ── Vector (per-commit smoke; one cell per job) ──────────
       #
-      # Selection per commit:
-      #   1. SIFT-128-L2 M=16  codec=none   — f32 regression detector.
-      #   2. glove-100-ang M=16 codec=none   — real cosine f32 baseline.
-      #   3. glove-100-ang M=16 codec=rabitq — RaBitQ popcount kernel
-      #      side-by-side on the same dataset.
+      # Selection per commit, each at the cell's thread and shard count:
+      #   sift:  SIFT-128-L2 M=16 and M=24, codec=none (f32 regression
+      #          detector and M-scaling probe).
+      #   glove: glove-100-ang M=16 codec=none (real cosine f32 baseline);
+      #          full_sweep adds the RaBitQ rows.
       #
       # glove dim=100 used to fail the RaBitQ multiple-of-64 guard. The
       # codec now rounds dim up to the next multiple of 64 internally
@@ -220,25 +251,16 @@ jobs:
       # synthetic data hits the concentration-of-measure trap (no
       # margin between top-K), making the QPS@recall comparison
       # uninformative.
-      - name: Vector — per-commit smoke (SIFT + glove)
-        id: vector
-        if: ${{ contains(inputs.modalities || 'vector,graph,spatial,timeseries,search,document', 'vector') && inputs.high_d_dimensions == '' }}
+      - name: Vector cell
         env:
-          # If the workflow_dispatch input `thread_sweep` is set
-          # (e.g. "1,4"), iterate the whole smoke set for each value
-          # and tag the JSON output with the effective rayon thread
-          # count. Empty / default = ST + MT4 sweep so each push
-          # produces both single-thread and 4-thread numbers, which
-          # is the minimum needed to compute parallel efficiency
-          # E_core(4) = QPS_MT4 / (4 * QPS_ST) against competitors.
-          THREAD_SWEEP: ${{ inputs.thread_sweep }}
-          # Comma-separated n_shards values. Empty / "default" = single
-          # shard (today's control path; the bench harness collapses to
-          # a single HnswIndex when n_shards=1). Non-default opts the
-          # outer loop into multi-shard cells; bench-data carries the
-          # n_shards field on every JSON so the analysis can compute
+          DATASET: ${{ matrix.dataset }}
+          # Rayon thread count of the cell; the JSON output is tagged with it.
+          T: ${{ matrix.threads }}
+          # n_shards of the cell; the bench harness collapses to a single
+          # HnswIndex when it is 1. bench-data carries the n_shards field on
+          # every JSON so the analysis can compute
           # E_node(K) = QPS(n_shards=K) / (K * QPS(n_shards=1)).
-          SHARD_SWEEP: ${{ inputs.shard_sweep }}
+          S: ${{ matrix.shards }}
           # Partitioning + routing for multi-shard cells. modulo =
           # scatter-all floor; centroid = k-means partitions + top-m
           # routed fan-out (the distributed design's IVF model).
@@ -265,46 +287,26 @@ jobs:
           # (glove angular); without it qps_at_recall_0_95 falls back
           # to the ef=200 point and underreports the tuned build by ~45%.
           EF_SWEEP="40,80,135,200,400"
-          echo "::notice::vector mode = $( [ "$FULL_SWEEP" = "true" ] && echo full-sweep || echo lean ), ef sweep = $EF_SWEEP, subset = $SUBSET_SIZE"
+          echo "::notice::vector $DATASET threads=$T shards=$S, mode = $( [ "$FULL_SWEEP" = "true" ] && echo full-sweep || echo lean ), ef sweep = $EF_SWEEP, subset = $SUBSET_SIZE"
 
-          # Build the list of `--threads` values to sweep. Empty input
-          # defaults to "1 4" so per-commit numbers cover both the
-          # ST baseline (matches hnswlib default) and the MT4 budget
-          # (matches qdrant / hnswlib `set_num_threads(4)`). A non-
-          # empty input is parsed as a comma list.
-          if [ -z "${THREAD_SWEEP// /}" ] || [ "$THREAD_SWEEP" = "default" ]; then
-            THREAD_LIST="1 4"
-          else
-            THREAD_LIST="$(echo "$THREAD_SWEEP" | tr ',' ' ')"
-          fi
-          echo "::notice::vector thread sweep = ${THREAD_LIST}"
-
-          # Build the list of `--n-shards` values to sweep. Empty / default
-          # collapses to "1" (single-index control path, bit-identical to
-          # legacy harness). Multi-shard cells are opt-in via the
-          # workflow_dispatch input so the per-commit lean budget is
-          # unaffected.
-          if [ -z "${SHARD_SWEEP// /}" ] || [ "$SHARD_SWEEP" = "default" ]; then
-            SHARD_LIST="1"
-          else
-            SHARD_LIST="$(echo "$SHARD_SWEEP" | tr ',' ' ')"
-          fi
-          echo "::notice::vector shard sweep = ${SHARD_LIST}"
-
-          # SIFT (L2 regression detector)
           DS_DIR="$DATASET_ROOT/sift"
-          for f in sift_base.fvecs sift_query.fvecs sift_groundtruth.ivecs; do
-            test -f "$DS_DIR/$f" || { echo "::error::missing $DS_DIR/$f"; exit 1; }
-          done
-
-          # glove (cosine f32 + RaBitQ)
           GLOVE_DIR="$DATASET_ROOT/glove-100-angular"
-          for f in glove_base.fvecs glove_query.fvecs glove_groundtruth.ivecs; do
-            test -f "$GLOVE_DIR/$f" || { echo "::error::missing $GLOVE_DIR/$f"; exit 1; }
-          done
+          case "$DATASET" in
+            sift)
+              for f in sift_base.fvecs sift_query.fvecs sift_groundtruth.ivecs; do
+                test -f "$DS_DIR/$f" || { echo "::error::missing $DS_DIR/$f"; exit 1; }
+              done
+              ;;
+            glove)
+              for f in glove_base.fvecs glove_query.fvecs glove_groundtruth.ivecs; do
+                test -f "$GLOVE_DIR/$f" || { echo "::error::missing $GLOVE_DIR/$f"; exit 1; }
+              done
+              ;;
+            *)
+              echo "::error::unknown dataset $DATASET"; exit 1
+              ;;
+          esac
 
-          for T in $THREAD_LIST; do
-           for S in $SHARD_LIST; do
             # Rayon pool budget = T x S. `--threads` pins the GLOBAL rayon
             # pool, which the shard scatter's par_iter also runs on; with
             # the pool capped at T the (T=2, S=2) cell would execute its
@@ -315,6 +317,8 @@ jobs:
             #   T x S = total core budget for the cell
             # S=1 collapses to POOL=T, bit-identical to the legacy shape.
             POOL=$((T * S))
+
+          if [ "$DATASET" = "sift" ]; then
             echo "::group::SIFT-128-L2 M=16 codec=none threads=$T shards=$S pool=$POOL"
             ./target/release/bench-vector-ann \
               --train       "$DS_DIR/sift_base.fvecs" \
@@ -335,8 +339,6 @@ jobs:
             # previous bug had the engine getting SLOWER as M grew
             # past 16 (sift M16 4064 vs M24 3676 vs M32 3434 QPS) and
             # the lean push needs to catch that drift on every commit.
-            # One extra cell per thread config (~30s ST, ~10s MT4) at
-            # 50k subset, fits inside the 20-min budget with room.
             echo "::group::SIFT-128-L2 M=24 codec=none threads=$T shards=$S"
             ./target/release/bench-vector-ann \
               --train       "$DS_DIR/sift_base.fvecs" \
@@ -373,9 +375,11 @@ jobs:
                 --output bench-results
               echo "::endgroup::"
             fi
+          fi
 
+          if [ "$DATASET" = "glove" ]; then
             # Push gate: glove f32 only. RaBitQ pipeline lives behind
-            # FULL_SWEEP so the push job stays inside the 20-min budget.
+            # FULL_SWEEP so the push cell stays inside its budget.
             if [ "$FULL_SWEEP" = "true" ]; then
               QUANT_LIST="none rabitq"
             else
@@ -402,40 +406,40 @@ jobs:
                 --output bench-results
               echo "::endgroup::"
             done
+          fi
 
             # Exact recall=1.0 baseline cells live behind FULL_SWEEP.
-            # Initial attempt to run them on every push pushed the lean
-            # job past the 20-min wall, so they migrate to the manual
-            # full-matrix workflow instead. The `--search-mode exact`
-            # CLI flag stays available for ad-hoc runs.
+            # Running them on every push took the lean run past its
+            # budget, so they belong to the manual full matrix. The
+            # `--search-mode exact` CLI flag stays available for ad-hoc runs.
             if [ "$FULL_SWEEP" = "true" ]; then
-              for DSET in "sift-128-euclidean:$DS_DIR/sift" "glove-100-angular:$GLOVE_DIR/glove"; do
-                DSNAME="${DSET%%:*}"
-                DSPATH="${DSET##*:}"
-                echo "::group::$DSNAME M=16 search-mode=exact threads=$T shards=$S"
-                ./target/release/bench-vector-ann \
-                  --train       "${DSPATH}_base.fvecs" \
-                  --query       "${DSPATH}_query.fvecs" \
-                  --groundtruth "${DSPATH}_groundtruth.ivecs" \
-                  --dataset-name "$DSNAME" \
-                  --m 16 --ef-construction 200 \
-                  --codec none --search-mode exact \
-                  --threads "$POOL" \
-                  --search-threads "$T" \
-                  --n-shards "$S" \
-                  --shard-routing "$SHARD_ROUTING" --route-top-m "$ROUTE_TOP_M" \
-                  --subset-size "$SUBSET_SIZE" \
-                  --output bench-results
-                echo "::endgroup::"
-              done
+              case "$DATASET" in
+                sift)  DSET="sift-128-euclidean:$DS_DIR/sift" ;;
+                glove) DSET="glove-100-angular:$GLOVE_DIR/glove" ;;
+              esac
+              DSNAME="${DSET%%:*}"
+              DSPATH="${DSET##*:}"
+              echo "::group::$DSNAME M=16 search-mode=exact threads=$T shards=$S"
+              ./target/release/bench-vector-ann \
+                --train       "${DSPATH}_base.fvecs" \
+                --query       "${DSPATH}_query.fvecs" \
+                --groundtruth "${DSPATH}_groundtruth.ivecs" \
+                --dataset-name "$DSNAME" \
+                --m 16 --ef-construction 200 \
+                --codec none --search-mode exact \
+                --threads "$POOL" \
+                --search-threads "$T" \
+                --n-shards "$S" \
+                --shard-routing "$SHARD_ROUTING" --route-top-m "$ROUTE_TOP_M" \
+                --subset-size "$SUBSET_SIZE" \
+                --output bench-results
+              echo "::endgroup::"
             fi
 
-            # RerankMode + oversample sweep on glove RaBitQ.
-            # Manual-only: this matrix is for marketing recall/QPS curves,
-            # not regression detection, so it's gated behind FULL_SWEEP.
-            if [ "$FULL_SWEEP" != "true" ]; then
-              continue
-            fi
+          # RerankMode + oversample sweep on glove RaBitQ.
+          # Manual-only: this matrix is for marketing recall/QPS curves,
+          # not regression detection, so it's gated behind FULL_SWEEP.
+          if [ "$FULL_SWEEP" = "true" ] && [ "$DATASET" = "glove" ]; then
             # The previous CI bench accumulated 7 RaBitQ sweeps over time
             # and started exceeding the GitHub Actions 5h timeout (d67fc2d
             # cancelled at 3h, c953a05 cancelled at 5h6m). Trimmed to the
@@ -474,8 +478,77 @@ jobs:
                 --output bench-results
               echo "::endgroup::"
             done
-           done
+          fi
+
+      - name: Upload the cell's results
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bench-${{ github.sha }}-vector-${{ matrix.dataset }}-t${{ matrix.threads }}-s${{ matrix.shards }}
+          path: bench-results/**/*.json
+          retention-days: 90
+          if-no-files-found: warn
+
+      - name: Clean the build output
+        # The self-hosted runner is shared by several repositories and keeps
+        # whatever a job leaves behind. The bench binary is built in its own
+        # workspace and copied into the root target/, so both trees go, at
+        # the end of every run, a failed one included.
+        if: always()
+        run: |
+          cargo clean --manifest-path benches/vector-ann/Cargo.toml
+          cargo clean
+
+  probes:
+    name: Vector manual probes
+    # Opt-in workflow_dispatch probes; a push sets none of these inputs.
+    if: ${{ github.repository_owner == 'structured-world' && (inputs.high_d_probe || inputs.high_d_dimensions != '' || inputs.server_mode || inputs.cluster_mode) }}
+    runs-on:
+      - self-hosted
+      - bench
+      - Linux
+    timeout-minutes: 15
+    continue-on-error: true
+    env:
+      DATASET_ROOT: ${{ vars.BENCH_DATASET_ROOT }}
+      RAYON_NUM_THREADS: "4"
+    steps:
+      - name: Reclaim leaked bench work dirs
+        run: |
+          rm -rf /tmp/cn-server-bench-* /tmp/cn-cluster-bench-* || true
+
+      - name: Drop stale submodule credentials
+        run: |
+          for cfg in "$GITHUB_WORKSPACE"/.git/modules/*/config; do
+            [ -f "$cfg" ] || continue
+            git config --file "$cfg" --unset-all 'http.https://github.com/.extraheader' || true
           done
+
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: true
+          submodules: recursive
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache target
+        uses: actions/cache@v4
+        with:
+          path: |
+            target
+          key: bench-${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            bench-${{ runner.os }}-cargo-
+
+      - name: Build all bench binaries
+        run: |
+          cargo build --release --locked --bin bench-vector-ann \
+            --manifest-path benches/vector-ann/Cargo.toml
+          mkdir -p target/release
+          cp benches/vector-ann/target/release/bench-vector-ann target/release/bench-vector-ann
 
       # ── High-D probe: gist-960-euclidean (manual opt-in) ─────
       #
@@ -626,6 +699,41 @@ jobs:
       # - name: Document — YCSB A/C
       #   ...
 
+      - name: Upload the probes' results
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bench-${{ github.sha }}-probes
+          path: bench-results/**/*.json
+          retention-days: 90
+          if-no-files-found: warn
+
+      - name: Clean the build output
+        if: always()
+        run: |
+          cargo clean --manifest-path benches/vector-ann/Cargo.toml
+          cargo clean
+
+  publish:
+    name: Publish results
+    needs: [vector, probes]
+    # A cell that failed or ran out of time still leaves the others' results.
+    if: ${{ always() && (needs.vector.result != 'skipped' || needs.probes.result != 'skipped') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Collect the jobs' results
+        uses: actions/download-artifact@v4
+        with:
+          pattern: bench-${{ github.sha }}-*
+          path: bench-results
+          merge-multiple: true
+
       - name: Push results to bench-data branch
         # Bench JSONs land on a dedicated orphan branch (`bench-data`)
         # — NOT on `main`. `main` is branch-protected; auto-bot commits
@@ -640,14 +748,10 @@ jobs:
         # reproducibility, not in git).
         #
         # The commit is built out of a scratch index and pushed by object
-        # id, so the working tree is never switched to bench-data. On this
-        # persistent runner a switch would outlive the run: the workdir
-        # would sit on a branch that carries no submodules, where the next
-        # checkout cannot reach the credentials it persisted into them.
+        # id, so the working tree is never switched to bench-data.
         run: |
           set -euo pipefail
-          NEW_FILES=$(git status --porcelain bench-results/ | awk '{print $2}')
-          if [ -z "$NEW_FILES" ]; then
+          if [ -z "$(find bench-results -name '*.json' -print -quit 2>/dev/null)" ]; then
             echo "no new bench-results files produced — skipping push"
             exit 0
           fi
@@ -697,22 +801,3 @@ jobs:
           # Force-push by object id — overwrites history every run, which
           # is the intended pattern for this branch.
           git push --force origin "$COMMIT:refs/heads/bench-data"
-
-      - name: Upload workflow artifact (90-day retention)
-        uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: bench-${{ github.sha }}
-          path: bench-results/**/*.json
-          retention-days: 90
-          if-no-files-found: warn
-
-      - name: Clean the build output
-        # The self-hosted runner is shared by several repositories and keeps
-        # whatever a job leaves behind. The bench binary is built in its own
-        # workspace and copied into the root target/, so both trees go, at
-        # the end of every run, a failed one included.
-        if: always()
-        run: |
-          cargo clean --manifest-path benches/vector-ann/Cargo.toml
-          cargo clean
