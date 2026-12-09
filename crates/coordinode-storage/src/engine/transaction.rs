@@ -447,7 +447,9 @@ pub struct Transaction<'a> {
     /// Writes keyed by this attempt's commit timestamp, by partition and key
     /// prefix: the commit appends its timestamp to each key
     /// ([`Self::put_stamped`]). A prefix written twice keeps its last value.
-    stamped: HashMap<(Partition, Vec<u8>), Vec<u8>>,
+    /// Ordered, so a writer reads back what it staged under one prefix
+    /// ([`Self::staged_stamped`]) without walking the rest.
+    stamped: BTreeMap<(Partition, Vec<u8>), Vec<u8>>,
     /// Node keys whose state as this attempt leaves them its writer checks
     /// before the commit ([`Self::note_post_state_check`]).
     post_state_checks: Vec<Vec<u8>>,
@@ -603,7 +605,7 @@ pub struct TransactionState {
     /// Parked with the write buffer: the removals commit with its writes.
     range_removals: Vec<(Partition, Vec<u8>, Vec<u8>)>,
     /// Parked with the write buffer: they commit with its writes.
-    stamped: HashMap<(Partition, Vec<u8>), Vec<u8>>,
+    stamped: BTreeMap<(Partition, Vec<u8>), Vec<u8>>,
     /// Parked: a node one statement wrote is checked as the last one leaves
     /// it.
     post_state_checks: Vec<Vec<u8>>,
@@ -809,7 +811,7 @@ impl<'a> Transaction<'a> {
             created_tables: Vec::new(),
             derived: derived::DerivedLedger::default(),
             range_removals: Vec::new(),
-            stamped: HashMap::new(),
+            stamped: BTreeMap::new(),
             post_state_checks: Vec::new(),
             pressure_exempt: false,
             overlap_wait: None,
@@ -1272,6 +1274,29 @@ impl<'a> Transaction<'a> {
         self.admit_staged(STAGED_WRITE + prefix.len() + size_of::<u64>() + value.len())?;
         self.stamped.insert((part, prefix.to_vec()), value.to_vec());
         Ok(())
+    }
+
+    /// What this attempt staged with [`Self::put_stamped`] under key
+    /// prefixes of `part` starting with `prefix`, as `(staged prefix,
+    /// value)` in key order: the records it will write, before its commit
+    /// gives them their timestamp. How a writer composes its own earlier
+    /// staging, which a read of the store does not show it.
+    pub fn staged_stamped<'s>(
+        &'s self,
+        part: Partition,
+        prefix: &'s [u8],
+    ) -> impl Iterator<Item = (&'s [u8], &'s [u8])> + 's {
+        self.stamped
+            .range((part, prefix.to_vec())..)
+            .take_while(move |((p, key), _)| *p == part && key.starts_with(prefix))
+            .map(|((_, key), value)| (key.as_slice(), value.as_slice()))
+    }
+
+    /// Withdraw what this attempt staged under `prefix` of `part` with
+    /// [`Self::put_stamped`]: the commit writes nothing there. Returns
+    /// whether something was staged.
+    pub fn unstage_stamped(&mut self, part: Partition, prefix: &[u8]) -> bool {
+        self.stamped.remove(&(part, prefix.to_vec())).is_some()
     }
 
     /// MVCC-aware delete: buffers a tombstone for atomic flush. Legacy mode

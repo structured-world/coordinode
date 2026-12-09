@@ -1698,6 +1698,58 @@ fn stamped_writes_of_one_prefix_keep_each_commit() {
     assert_eq!(value_at(b), Some(b"b".to_vec()));
 }
 
+/// An attempt reads back what it staged keyed by its commit under one
+/// prefix, in key order and nothing outside it, though a read of the store
+/// does not show it; a withdrawn record is neither read back nor committed.
+#[test]
+fn an_attempt_reads_back_and_withdraws_its_stamped_writes() {
+    let (engine, oracle, _d) = test_engine();
+    let wc = WriteConcern::default();
+    let ctx = CommitContext {
+        write_concern: &wc,
+        pipeline: None,
+        id_gen: None,
+    };
+    let mut txn = mvcc_txn(&engine, &oracle);
+    txn.put_stamped(Partition::NodeHistory, b"h:1:b", b"b")
+        .unwrap();
+    txn.put_stamped(Partition::NodeHistory, b"h:1:a", b"a")
+        .unwrap();
+    txn.put_stamped(Partition::NodeHistory, b"h:2:a", b"other")
+        .unwrap();
+    txn.put_stamped(Partition::Schema, b"h:1:c", b"elsewhere")
+        .unwrap();
+    let staged: Vec<_> = txn
+        .staged_stamped(Partition::NodeHistory, b"h:1:")
+        .map(|(k, v)| (k.to_vec(), v.to_vec()))
+        .collect();
+    assert_eq!(
+        staged,
+        [
+            (b"h:1:a".to_vec(), b"a".to_vec()),
+            (b"h:1:b".to_vec(), b"b".to_vec()),
+        ]
+    );
+
+    assert!(txn.unstage_stamped(Partition::NodeHistory, b"h:1:a"));
+    assert!(!txn.unstage_stamped(Partition::NodeHistory, b"h:1:a"));
+    assert_eq!(
+        txn.staged_stamped(Partition::NodeHistory, b"h:1:").count(),
+        1
+    );
+    let committed = txn
+        .commit(&ctx)
+        .expect("commit")
+        .commit_ts
+        .expect("a commit timestamp")
+        .as_raw()
+        .to_be_bytes();
+    assert_eq!(
+        stored_under(&engine, Partition::NodeHistory, b"h:1:"),
+        [([&b"h:1:b"[..], &committed[..]].concat(), b"b".to_vec())]
+    );
+}
+
 /// A transaction writing straight to the engine commits at no timestamp,
 /// so a write keyed by its commit is refused and nothing is written.
 #[test]
