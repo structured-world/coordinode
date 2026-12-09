@@ -771,6 +771,29 @@ async fn with_loaded_host<T>(per_core: usize, during: impl std::future::Future<O
     out
 }
 
+/// Wait until the workload has a write acknowledged after `since`: the group
+/// writes again, and any pause it was in has ended.
+async fn writes_resume(observed: &Mutex<Observed>, since: Instant) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        if observed
+            .lock()
+            .unwrap()
+            .acked
+            .iter()
+            .rev()
+            .any(|(_, at)| *at > since)
+        {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the group wrote nothing for a minute"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 /// Move a group of three from format bump 0 to 1, member 3 first, member 2
 /// completing the majority (killed when `kill_completing`), member 1 last,
 /// under a continuous workload, with `stall` caused after the first update;
@@ -949,9 +972,15 @@ async fn move_under_workload(kill_completing: bool, stall: Stall) -> Attempted {
         base + 1,
         "the server honours the format bump"
     );
+    let injected = !matches!(stall, Stall::None);
+    // A stall is caused in a quiet stretch: once the group writes again after
+    // the first update, so the update's own pause ends before the stall's
+    // span begins and is not judged as the stall's.
+    if injected {
+        writes_resume(&observed, Instant::now()).await;
+    }
     // The span the injected stall ran over, from the first update's start.
     let injected_from = started.elapsed();
-    let injected = !matches!(stall, Stall::None);
     match stall {
         Stall::None => {}
         #[cfg(target_os = "linux")]
@@ -977,6 +1006,11 @@ async fn move_under_workload(kill_completing: bool, stall: Stall) -> Attempted {
         }
     }
     let injected_span = injected.then(|| (injected_from, started.elapsed()));
+    // And the stall's pause ends before the completing update begins, so the
+    // move's own pause does not run over the stall's span either.
+    if injected {
+        writes_resume(&observed, Instant::now()).await;
+    }
     tokio::time::sleep(Duration::from_secs(2)).await;
 
     let completing = Instant::now();
