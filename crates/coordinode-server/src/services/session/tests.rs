@@ -908,6 +908,18 @@ async fn a_begin_waiting_for_its_bound_ends_with_its_deadline() {
     panic!("the journal synced on its own in every attempt");
 }
 
+/// A journal that synced before the begin was answered meets its bound: the
+/// begin opens, which no frame of its own answers, and the commit after it
+/// answers instead. The case says it checked nothing, so the test runs it
+/// again on a fresh store, rather than waiting for an answer to the begin
+/// that never comes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_begin_whose_bound_is_already_met_leaves_the_case_unchecked() {
+    let held = HeldSync::open().await;
+    held.sync();
+    assert!(!begin_past_its_deadline(held).await);
+}
+
 /// The case of [`a_begin_waiting_for_its_bound_ends_with_its_deadline`] on
 /// `held`; false when the journal synced on its own before the begin was
 /// answered, which leaves nothing checked.
@@ -968,16 +980,16 @@ async fn begin_past_its_deadline(held: HeldSync) -> bool {
     .await
     .expect("send");
 
-    // The answers to `ids`, in any order, each the request's final event;
+    // Answers, each the request's final event, until `done` holds of them;
     // a hang guard only, the deadline ends the begin.
     type Answers = std::collections::HashMap<u64, Result<(), crate::proto::session::SessionError>>;
-    async fn wait_for(
+    async fn wait_until(
         frames: &mut tonic::Streaming<crate::proto::session::ServerFrame>,
         answers: &mut Answers,
-        ids: &[u64],
+        done: impl Fn(&Answers) -> bool,
     ) {
         tokio::time::timeout(Duration::from_secs(60), async {
-            while !ids.iter().all(|id| answers.contains_key(id)) {
+            while !done(answers) {
                 let frame = frames
                     .message()
                     .await
@@ -997,8 +1009,25 @@ async fn begin_past_its_deadline(held: HeldSync) -> bool {
         .await
         .expect("each answer arrives");
     }
+    // The answers to `ids`, in any order.
+    async fn wait_for(
+        frames: &mut tonic::Streaming<crate::proto::session::ServerFrame>,
+        answers: &mut Answers,
+        ids: &[u64],
+    ) {
+        wait_until(frames, answers, |answers| {
+            ids.iter().all(|id| answers.contains_key(id))
+        })
+        .await;
+    }
     let mut answers = Answers::new();
-    wait_for(&mut frames, &mut answers, &[2]).await;
+    // A refused begin answers on its own request, and the commit after it
+    // may be refused first; one that opened is answered by nothing of its
+    // own, and only the commit's success tells it.
+    wait_until(&mut frames, &mut answers, |answers| {
+        answers.contains_key(&2) || matches!(answers.get(&3), Some(Ok(())))
+    })
+    .await;
     if held.synced() {
         return false;
     }
