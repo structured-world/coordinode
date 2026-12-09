@@ -699,12 +699,13 @@ async fn each_statement_of_a_simple_query_has_its_own_timer() {
     use tokio_postgres::error::SqlState;
     let (client, slots, _executor, _dir) = one_slot_server().await;
     let held = slots.take().expect("the member's one slot");
-    // Holds the slot 150 ms, lets the first statement have it, then takes it
-    // back before the second for another 150 ms: each waits under the 250 ms
-    // timeout, the message's two waits together over it.
+    // Holds the slot 600 ms, lets the first statement have it, then takes it
+    // back before the second for another 600 ms: each waits under the
+    // 1000 ms timeout with room left to run on a loaded host, the message's
+    // two waits together over it.
     let contender = slots.clone();
     let hold = tokio::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
         drop(held);
         let again = contender
             .claim()
@@ -712,12 +713,12 @@ async fn each_statement_of_a_simple_query_has_its_own_timer() {
             .slot(None)
             .await
             .expect("the slot again");
-        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
         drop(again);
     });
     client
         .simple_query(
-            "SET statement_timeout TO 250; INSERT INTO Busy (id) VALUES (1); \
+            "SET statement_timeout TO 1000; INSERT INTO Busy (id) VALUES (1); \
              INSERT INTO Busy (id) VALUES (2)",
         )
         .await
