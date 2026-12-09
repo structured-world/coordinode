@@ -496,6 +496,8 @@ fn open_ended() -> VersionBounds {
 /// Every assertion the canonical history holds of `id`, in valid start then
 /// commit order: its identity and the state it states (`None`: removed).
 fn assertions_of(db: &TestDb, id: NodeId) -> Vec<(AssertionId, Option<NodeRecord>)> {
+    let budget = coordinode_core::budget::QueryBudget::new(u64::MAX);
+    let mut blocks = super::history::BlockReader::new(&db.engine, db.engine.snapshot(), &budget);
     db.engine
         .prefix_scan(
             Partition::NodeHistory,
@@ -505,15 +507,66 @@ fn assertions_of(db: &TestDb, id: NodeId) -> Vec<(AssertionId, Option<NodeRecord
         .map(|guard| {
             let (key, value) = guard.into_inner().expect("row");
             let assertion = decode_node_history_key(&key).expect("an assertion key");
-            let state = match NodeAssertion::decode(&value).expect("an assertion") {
-                NodeAssertion::State { record, .. } => {
-                    Some(NodeRecord::from_msgpack(record).expect("a record"))
-                }
-                NodeAssertion::Removed => None,
+            let state = match blocks
+                .resolve(
+                    assertion.shard_id,
+                    assertion.node_id,
+                    assertion.valid_from,
+                    assertion.commit,
+                    &value,
+                )
+                .expect("an assertion")
+            {
+                super::history::Asserted::State(_, record) => Some(record),
+                super::history::Asserted::Removed => None,
             };
             (assertion, state)
         })
         .collect()
+}
+
+/// A commit writes the states it asserts of one node into blocks of its
+/// own, one directory entry per version naming its entry: a node written
+/// at many valid starts in one commit is spread over as many blocks as the
+/// block bounds need, and every version still resolves to the state the
+/// commit gave it.
+#[test]
+fn a_commit_writes_its_states_of_a_node_into_its_own_blocks() {
+    use coordinode_core::graph::node_history::{BlockLimits, decode_block_key};
+    let db = open();
+    let id = NodeId::from_raw(46);
+    let versions = i64::from(BlockLimits::DEFAULT.max_entries) * 2 + 3;
+    db.write(|s, t| {
+        for i in 0..versions {
+            s.put_temporal(t, 0, id, i * 10, &rec(&format!("v{i}")), open_ended())
+                .expect("put");
+        }
+    });
+    let blocks: Vec<_> = db
+        .engine
+        .prefix_scan(
+            Partition::NodeHistory,
+            &coordinode_core::graph::node_history::block_key_prefix(0, id),
+        )
+        .expect("scan")
+        .map(|guard| decode_block_key(&guard.into_inner().expect("row").0).expect("a block key"))
+        .collect();
+    assert_eq!(blocks.len(), 3, "{blocks:?}");
+    let generation = blocks[0].3;
+    assert!(
+        blocks.iter().all(|b| b.3 == generation),
+        "one generation, the commit's"
+    );
+    let asserted = assertions_of(&db, id);
+    assert_eq!(asserted.len(), usize::try_from(versions).unwrap());
+    for (i, (assertion, state)) in asserted.iter().enumerate() {
+        assert_eq!(assertion.valid_from, i64::try_from(i).unwrap() * 10);
+        assert_eq!(assertion.commit, generation);
+        assert_eq!(
+            state.as_ref().and_then(NodeRecord::primary_label),
+            Some(mark(&format!("v{i}")))
+        );
+    }
 }
 
 /// The versions of node `id` known at `known_at`, read from its history:

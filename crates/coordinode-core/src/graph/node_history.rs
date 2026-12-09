@@ -418,7 +418,10 @@ impl BlockBuilder {
             .checked_add(ENTRY_OVERHEAD)
             .and_then(|b| b.checked_add(payload))
             .ok_or(BlockError::Full)?;
-        if grown > self.limits.max_bytes as usize {
+        // A block's first entry fits whatever its size: a block holding one
+        // whole state is bounded by that state, and a state larger than a
+        // block still needs a home.
+        if index > 0 && grown > self.limits.max_bytes as usize {
             return Err(BlockError::Full);
         }
         u32::try_from(payload).map_err(|_| BlockError::Full)?;

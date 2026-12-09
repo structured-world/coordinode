@@ -984,6 +984,7 @@ dependencies = [
 name = "coordinode-modality"
 version = "0.13.0"
 dependencies = [
+ "bytes",
  "coordinode-core",
  "coordinode-lsm-tree",
  "coordinode-storage",

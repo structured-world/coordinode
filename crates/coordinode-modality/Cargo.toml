@@ -10,6 +10,9 @@ readme.workspace = true
 documentation = "https://docs.rs/coordinode-modality"
 
 [dependencies]
+# History blocks read once per resolution and shared by the entries naming
+# them, as the store hands them out.
+bytes = { workspace = true }
 coordinode-core = { workspace = true }
 coordinode-storage = { workspace = true }
 coordinode-vector = { workspace = true }

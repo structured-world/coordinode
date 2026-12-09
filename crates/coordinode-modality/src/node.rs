@@ -29,8 +29,8 @@
 //! [`NodeStore::get_at`] so callers don't reimplement the seek-and-pick.
 
 use coordinode_core::graph::node::{
-    NodeAssertion, NodeId, NodeRecord, VersionBounds, decode_node_key, decode_temporal_node_key,
-    encode_node_history_prefix, encode_node_key, encode_temporal_node_key, temporal_node_id_prefix,
+    NodeId, NodeRecord, VersionBounds, decode_node_key, decode_temporal_node_key, encode_node_key,
+    encode_temporal_node_key, temporal_node_id_prefix,
 };
 use coordinode_core::index::derive::EntryOwner;
 use coordinode_core::txn::invariant::{Claim, ClaimPredicate, ClaimScope};
@@ -39,6 +39,8 @@ use coordinode_storage::engine::partition::Partition;
 use coordinode_storage::engine::transaction::{PagedScan, Transaction};
 
 use crate::error::{StoreError, StoreResult};
+
+mod history;
 
 /// Visitor for [`NodeStore::for_each_in_shard_at_snapshot`]: receives each
 /// node's id, raw storage key, and decoded record, returning
@@ -769,17 +771,33 @@ impl LocalNodeStore {
             message: message.to_owned(),
         };
         // The last assertion known at `known_at` of the version being read:
-        // its node, valid start and encoded assertion.
-        let mut latest: Option<(NodeId, i64)> = None;
-        let mut held_assertion: Vec<u8> = Vec::new();
-        let mut held = budget.empty_charge();
-        let mut flush = |(node, valid_from): (NodeId, i64), assertion: &[u8]| -> Result<(), E> {
-            match NodeAssertion::decode(assertion).map_err(|e| undecodable(&e.to_string()))? {
-                NodeAssertion::State { bounds, record } => visit(node, valid_from, bounds, record),
-                NodeAssertion::Removed => Ok(()),
-            }
-        };
+        // its identity and its directory value.
+        let mut latest: Option<coordinode_core::graph::node::AssertionId> = None;
+        let mut held_value: Vec<u8> = Vec::new();
         let view = engine.snapshot();
+        let mut blocks = history::BlockReader::new(engine, view, budget);
+        let mut flush =
+            |assertion: coordinode_core::graph::node::AssertionId, value: &[u8]| -> Result<(), E> {
+                match blocks.resolve(
+                    assertion.shard_id,
+                    assertion.node_id,
+                    assertion.valid_from,
+                    assertion.commit,
+                    value,
+                )? {
+                    history::Asserted::State(bounds, record) => {
+                        // A state is handed on encoded, as stored.
+                        budget.work(1)?;
+                        visit(
+                            assertion.node_id,
+                            assertion.valid_from,
+                            bounds,
+                            &Self::encode_record(&record)?,
+                        )
+                    }
+                    history::Asserted::Removed => Ok(()),
+                }
+            };
         for guard in engine.snapshot_prefix_iter(&view, Partition::NodeHistory, prefix)? {
             budget.work(1)?;
             let (key, value) = guard
@@ -790,28 +808,22 @@ impl LocalNodeStore {
                 .ok_or_else(|| undecodable("a key under a history names no assertion of it"))?;
             // The previous version ends where another starts: what was known
             // of it is settled.
-            let version = (assertion.node_id, assertion.valid_from);
-            if let Some(previous) = latest.take_if(|v| *v != version) {
-                flush(previous, &held_assertion)?;
+            if let Some(previous) = latest
+                .take_if(|a| (a.node_id, a.valid_from) != (assertion.node_id, assertion.valid_from))
+            {
+                flush(previous, &held_value)?;
             }
             // Assertions of one version come in commit order: those committed
             // after `known_at` were not known then, and neither is any later.
             if assertion.commit > known_at.as_raw() {
                 continue;
             }
-            // The buffer only grows: a smaller assertion reuses what it holds.
-            if let Some(grown) = value.len().checked_sub(held_assertion.capacity())
-                && grown > 0
-            {
-                held.grow(grown as u64)?;
-                held_assertion.reserve_exact(value.len() - held_assertion.len());
-            }
-            held_assertion.clear();
-            held_assertion.extend_from_slice(&value);
-            latest = Some(version);
+            held_value.clear();
+            held_value.extend_from_slice(&value);
+            latest = Some(assertion);
         }
         match latest {
-            Some(version) => flush(version, &held_assertion),
+            Some(assertion) => flush(assertion, &held_value),
             None => Ok(()),
         }
     }
@@ -1063,12 +1075,13 @@ impl NodeStore for LocalNodeStore {
         txn.note_node_basis(&key, None)?;
         txn.delete(Partition::Node, &key)?;
         // The canonical history keeps that this commit removed the version.
-        txn.put_stamped(
-            Partition::NodeHistory,
-            &encode_node_history_prefix(shard_id, node_id, valid_from_ms),
-            &NodeAssertion::Removed.encode(),
-        )?;
-        Ok(())
+        history::stage(
+            txn,
+            shard_id,
+            node_id,
+            valid_from_ms,
+            history::Asserted::Removed,
+        )
     }
 
     fn put(
@@ -1235,14 +1248,12 @@ impl NodeStore for LocalNodeStore {
         // The canonical history keeps the version's whole state as this
         // commit leaves it, under the commit: a later commit stating the same
         // version adds its own assertion beside this one.
-        txn.put_stamped(
-            Partition::NodeHistory,
-            &encode_node_history_prefix(shard_id, node_id, valid_from_ms),
-            &NodeAssertion::State {
-                bounds,
-                record: &body,
-            }
-            .encode(),
+        history::stage(
+            txn,
+            shard_id,
+            node_id,
+            valid_from_ms,
+            history::Asserted::State(bounds, record.clone()),
         )?;
         // As for a non-temporal record: the version's labels before.
         txn.note_node_basis(&key, None)?;

@@ -835,6 +835,21 @@ impl<'u, 'r, R: Room, F: FnMut(LogicalEvent<'u>, &mut R) -> Take> Projector<'u, 
             })
     }
 
+    /// Whether the unit writes or removes any version of the node whose
+    /// version keys start with `prefix`.
+    fn writes_any_version(&self, prefix: &[u8]) -> bool {
+        let from = self.nodes.partition_point(|&(k, _)| k < prefix);
+        self.nodes[from..]
+            .iter()
+            .take_while(|&&(k, _)| k.starts_with(prefix))
+            .any(|&(_, at)| {
+                matches!(
+                    self.mutations.get(at as usize),
+                    Some(Mutation::Put { .. } | Mutation::Delete { .. })
+                )
+            })
+    }
+
     /// Whether a forward adjacency change of the unit names `pair`: a
     /// removal the context also names is already an event.
     fn named(&self, pair: Pair<'_>) -> bool {
@@ -1229,6 +1244,24 @@ impl<'u, 'r, R: Room, F: FnMut(LogicalEvent<'u>, &mut R) -> Take> Projector<'u, 
             PartitionId::Blob => Ok(Component::Internal),
             // A temporal version's history assertion is written with the
             // version itself, whose change is the event.
+            // A block holds the states the directory entries beside it
+            // name, of versions of its node the unit writes.
+            PartitionId::NodeHistory
+                if key.starts_with(coordinode_core::graph::node_history::BLOCK_PREFIX) =>
+            {
+                let (shard, node, _, _) =
+                    coordinode_core::graph::node_history::decode_block_key(key)
+                        .ok_or_else(|| ProjectionError::Malformed("a history block key".into()))?;
+                let versions = coordinode_core::graph::node::temporal_node_id_prefix(shard, node);
+                if self.writes_any_version(&versions) {
+                    Ok(Component::Internal)
+                } else {
+                    Err(ProjectionError::Unsupported(
+                        "it writes a history block of a node whose versions it does not change"
+                            .into(),
+                    ))
+                }
+            }
             PartitionId::NodeHistory => {
                 let id = coordinode_core::graph::node::decode_node_history_key(key)
                     .ok_or_else(|| ProjectionError::Malformed("a history assertion key".into()))?;

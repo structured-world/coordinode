@@ -180,8 +180,11 @@ fn a_full_block_refuses_the_next_entry() {
     let mut builder = BlockBuilder::new(limits);
     let mut big = NodeRecord::new(label(7));
     big.set(1, PropertyValue::String("y".repeat(200)));
+    // A state larger than a block still gets a block of its own, but
+    // nothing more fits beside it.
+    builder.push_anchor(0, None, &big, OPEN).unwrap();
     assert_eq!(
-        builder.push_anchor(0, None, &big, OPEN),
+        builder.push_anchor(1, None, &record(1, "A"), OPEN),
         Err(BlockError::Full)
     );
 }
