@@ -396,6 +396,93 @@ async fn a_group_moves_by_majority_one_member_at_a_time() {
     assert!(result.is_ok(), "TIMED OUT");
 }
 
+/// A member stopped before the change that made a peer a voter reached it
+/// still takes that peer for a learner. Updated, it can receive nothing from
+/// the old side, so it learns the change from a member it knows: the peer,
+/// updated next, gets its vote and the new side records its pair.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_member_that_missed_a_peer_becoming_a_voter_still_votes_for_it() {
+    use openraft::async_runtime::watch::WatchReceiver as _;
+    let result = tokio::time::timeout(TEST_TIMEOUT, async {
+        let dirs = [
+            tempfile::tempdir().expect("d1"),
+            tempfile::tempdir().expect("d2"),
+            tempfile::tempdir().expect("d3"),
+        ];
+        let [p1, p2, p3] = [alloc_port(), alloc_port(), alloc_port()];
+        let e1 = open_engine(dirs[0].path());
+        let e2 = member_engine_at(dirs[1].path());
+        let e3 = member_engine_at(dirs[2].path());
+        let n1 = RaftNode::open_cluster_with_options(
+            1,
+            Arc::clone(&e1),
+            format!("127.0.0.1:{p1}").parse().expect("addr"),
+            format!("http://127.0.0.1:{p1}"),
+            options(1, 0),
+        )
+        .await
+        .expect("open 1");
+        let n2 = RaftNode::open_joining_with_options(
+            2,
+            Arc::clone(&e2),
+            format!("127.0.0.1:{p2}").parse().expect("addr"),
+            joining(2, 0, &n1, p1),
+        )
+        .await
+        .expect("open 2");
+        let n3 = RaftNode::open_joining_with_options(
+            3,
+            Arc::clone(&e3),
+            format!("127.0.0.1:{p3}").parse().expect("addr"),
+            joining(3, 0, &n1, p1),
+        )
+        .await
+        .expect("open 3");
+        eventually("member 1 records its pair", || {
+            n1.version().group_pair().map(|r| r.pair) == Some(pair(0))
+        })
+        .await;
+        n1.add_node(2, format!("http://127.0.0.1:{p2}"), PKI.identity(2))
+            .await
+            .expect("add 2");
+        n1.add_node(3, format!("http://127.0.0.1:{p3}"), PKI.identity(3))
+            .await
+            .expect("add 3");
+        eventually("member 3 knows member 2 as a learner", || {
+            let metrics = n3.raft().metrics().borrow_watched().clone();
+            let membership = metrics.membership_config.membership();
+            membership.nodes().any(|(&id, _)| id == 2)
+                && !membership
+                    .get_joint_config()
+                    .iter()
+                    .any(|config| config.contains(&2))
+        })
+        .await;
+        // Member 3 stops before members 2 and 3 become voters.
+        n3.shutdown().await.expect("stop 3");
+        n1.change_membership(vec![1, 2, 3])
+            .await
+            .expect("three voters");
+
+        let n3 = reopen(3, &e3, p3, 1).await;
+        learns_it_runs_ahead(&n3).await;
+        n2.shutdown().await.expect("stop 2");
+        let n2 = reopen(2, &e2, p2, 1).await;
+        eventually("the new side records its pair", || {
+            [&n2, &n3]
+                .iter()
+                .any(|n| n.version().group_pair().map(|r| r.pair) == Some(pair(1)))
+        })
+        .await;
+
+        for node in [n1, n2, n3] {
+            node.shutdown().await.expect("shutdown");
+        }
+    })
+    .await;
+    assert!(result.is_ok(), "TIMED OUT");
+}
+
 /// A member enrolled into a group and stopped before the group's log reached
 /// it holds no record of the deployment yet. Reopened, it is still that
 /// group's member: it founds no group of its own, waits for no election of a

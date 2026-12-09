@@ -9,7 +9,8 @@
 //! the deployment as its applied state records it.
 //!
 //! A member that missed a membership change, or has none yet because it is
-//! joining, cannot place a peer it was never told about. It then asks a
+//! joining, cannot place a peer it was never told about, or takes a peer
+//! made a voter since for the learner it was. It then asks a
 //! member it already knows (one of its voters, or for a joining member one
 //! of the authorities it was provisioned with) who the members are, and
 //! admits the peer once a newer membership from that member binds it. No
@@ -260,6 +261,10 @@ impl Admission {
             ));
         };
         if op.needs_voter() && !voter {
+            // This member may have missed the change that made the caller a
+            // voter, and a member running ahead of its group receives no log
+            // that would bring it: it asks a member it knows.
+            self.learn();
             return Err(refuse(
                 Code::PermissionDenied,
                 ROLE,
