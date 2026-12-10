@@ -212,7 +212,7 @@ pub fn fill(
         return Ok(false);
     };
     if *book.counting() != coordinode_storage::engine::copy_book::Counting::Done {
-        engine.request_copy_count();
+        engine.request_copy_count()?;
         return Ok(false);
     }
     let Some(revision) = latest_revision(engine, Some(view), shard_id, node_id)? else {

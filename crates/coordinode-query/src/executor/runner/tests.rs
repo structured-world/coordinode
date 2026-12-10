@@ -4380,7 +4380,7 @@ fn a_temporal_state_comes_with_its_records_charge() {
 fn wait_copies_counted(engine: &StorageEngine) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {
-        engine.request_copy_count();
+        engine.request_copy_count().expect("bound");
         let done = engine.try_copy_book().expect("bound").is_some_and(|book| {
             *book.counting() == coordinode_storage::engine::copy_book::Counting::Done
         });

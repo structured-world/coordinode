@@ -1,15 +1,23 @@
 //! Counting the copies of temporal node states a namespace stored before
-//! this process opened it into its [`CopyBook`], a bounded portion at a
-//! time, by the compaction monitor's pass: never on a read.
+//! this process opened it into its [`CopyBook`], by the compaction
+//! monitor's pass, for the namespaces whose fills asked for it: never on a
+//! read, and no work at all where nobody asked.
 //!
 //! The copies are found from the timeline revision marks, one seek per
-//! temporal node, with no walk of ordinary node records; each copy's weight
-//! is its key and stored bytes, its tag the revision its header names. A
-//! count resumes where the last portion stopped. Until it is done no new
-//! copy is added, so none is written over a zeroed count.
+//! temporal node, with no walk of ordinary node records, read straight from
+//! the namespace's open trees, so the pass holds nothing that owns the
+//! monitor running it. Each copy's weight is its key and stored payload,
+//! its tag the revision its header names, read in place. A count resumes
+//! where the last portion stopped; one pass counts a bounded number of
+//! nodes across every namespace that asked. Until a namespace's count is
+//! done no new copy is added to it, so none is written over a zeroed count.
+
+use std::ops::Bound;
+
+use lsm_tree::AbstractTree as _;
 
 use crate::engine::copy_book::{CopyBook, Counting};
-use crate::engine::core::StorageEngine;
+use crate::engine::open_sets::{OpenSets, SetTrees};
 use crate::engine::partition::Partition;
 use crate::error::{StorageError, StorageResult};
 use coordinode_core::graph::node::encode_node_key;
@@ -17,27 +25,60 @@ use coordinode_core::graph::node_history::{
     NodeCopyHeader, REVISION_PREFIX, decode_revision_key, is_node_copy, revision_prefix,
 };
 
-/// Temporal nodes one portion checks for a stored copy.
+/// Temporal nodes one pass checks for a stored copy, across every
+/// namespace that asked.
 const COUNT_PORTION: usize = 64;
 
-/// Count the next portion of `engine`'s namespace's stored copies into its
-/// book, unless the count is done or another caller holds the book. Returns
-/// whether more is left to count.
+/// Count the next portion of the stored copies of every namespace whose
+/// fills asked, as `seqno` sees the trees. Returns whether any count asked
+/// for is left: the monitor then passes again without waiting for a write.
 ///
 /// # Errors
 ///
 /// A storage failure, or a stored copy whose header does not decode.
-pub(crate) fn count_portion(engine: &StorageEngine) -> StorageResult<bool> {
-    let Some(mut book) = engine.try_copy_book()? else {
-        return Ok(true);
-    };
-    step(engine, &mut book)?;
-    Ok(*book.counting() != Counting::Done)
+pub(crate) fn count_requested(sets: &OpenSets, seqno: lsm_tree::SeqNo) -> StorageResult<bool> {
+    let mut left = COUNT_PORTION;
+    let mut more = false;
+    for set in sets.namespace_sets() {
+        if !set.copy_count_wanted() {
+            continue;
+        }
+        if left == 0 {
+            more = true;
+            break;
+        }
+        // Held by a fill now: counted at a later pass.
+        let Some(mut book) = set.copy_book().try_lock() else {
+            more = true;
+            continue;
+        };
+        left -= step(&set, &mut book, seqno, left)?;
+        if *book.counting() == Counting::Done {
+            set.copy_count_served();
+        } else {
+            more = true;
+        }
+    }
+    Ok(more)
 }
 
-fn step(engine: &StorageEngine, book: &mut CopyBook) -> StorageResult<()> {
+/// Count up to `nodes` temporal nodes of `set` into `book`, resuming where
+/// the last portion stopped. Returns how many nodes it looked at.
+fn step(
+    set: &SetTrees,
+    book: &mut CopyBook,
+    seqno: lsm_tree::SeqNo,
+    nodes: usize,
+) -> StorageResult<usize> {
     let Counting::From(resume) = book.counting() else {
-        return Ok(());
+        return Ok(0);
+    };
+    // A namespace with no history tree or no node tree holds no copy.
+    let (Some(history), Some(node_tree)) =
+        (set.get(Partition::NodeHistory), set.get(Partition::Node))
+    else {
+        book.set_counting(Counting::Done);
+        return Ok(0);
     };
     let mut start = if resume.is_empty() {
         REVISION_PREFIX.to_vec()
@@ -48,30 +89,40 @@ fn step(engine: &StorageEngine, book: &mut CopyBook) -> StorageResult<()> {
     if let Some(last) = end.last_mut() {
         *last += 1;
     }
-    let view = engine.snapshot();
-    for _ in 0..COUNT_PORTION {
-        let Some(row) = engine
-            .snapshot_range_iter(&view, Partition::NodeHistory, &start, &end)?
-            .next()
-        else {
+    for looked in 0..nodes {
+        let first = history
+            .range(
+                (Bound::Included(start.clone()), Bound::Excluded(end.clone())),
+                seqno,
+                None,
+            )
+            .next();
+        let Some(row) = first else {
             book.set_counting(Counting::Done);
-            return Ok(());
+            return Ok(looked);
         };
-        let (key, _) = row.into_inner()?;
+        let (key, _) =
+            crate::engine::StorageGuard::raw(Partition::NodeHistory, row).into_inner()?;
         let (shard_id, node_id, _) = decode_revision_key(&key).ok_or_else(|| {
             StorageError::Serialization("a key under the revisions names no revision".into())
         })?;
         let node_key = encode_node_key(shard_id, node_id);
-        if let Some(bytes) = engine.get(Partition::Node, &node_key)?
-            && is_node_copy(&bytes)
-        {
-            let (header, _) = NodeCopyHeader::read(&bytes)
-                .map_err(|e| StorageError::Serialization(e.to_string()))?;
-            book.record(
-                &node_key,
-                (node_key.len() + bytes.len()) as u64,
-                header.revision,
-            );
+        if let Some(value) = node_tree.get(&node_key, seqno)? {
+            // Read in place: the stamp after the payload is not the copy's.
+            let payload = if crate::engine::revision::stamped(Partition::Node, &node_key) {
+                crate::engine::revision::payload_of(&value)?
+            } else {
+                &value
+            };
+            if is_node_copy(payload) {
+                let (header, _) = NodeCopyHeader::read(payload)
+                    .map_err(|e| StorageError::Serialization(e.to_string()))?;
+                book.record(
+                    &node_key,
+                    (node_key.len() + payload.len()) as u64,
+                    header.revision,
+                );
+            }
         }
         // Past every revision of this node: its prefix with the closing `:`
         // raised.
@@ -81,5 +132,5 @@ fn step(engine: &StorageEngine, book: &mut CopyBook) -> StorageResult<()> {
         }
     }
     book.set_counting(Counting::From(start));
-    Ok(())
+    Ok(nodes)
 }

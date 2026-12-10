@@ -38,6 +38,9 @@ pub struct SetTrees {
     /// The working set of the namespace's derived copies. Kept per set: the
     /// copies lie in the set's own trees. no-std: spin::Mutex
     copy_book: parking_lot::Mutex<crate::engine::copy_book::CopyBook>,
+    /// Set while a fill waits for the copies stored before the open to be
+    /// counted: the storage maintenance counts only namespaces that asked.
+    copy_count_wanted: std::sync::atomic::AtomicBool,
     /// Set when the set's namespace was dropped: the directories its trees
     /// lie in, removed once the set itself goes. no-std: spin::Mutex
     retire: parking_lot::Mutex<Option<Retire>>,
@@ -104,6 +107,7 @@ impl SetTrees {
             installations: None,
             node_delta_runs: parking_lot::Mutex::new(rustc_hash::FxHashMap::default()),
             copy_book: parking_lot::Mutex::new(crate::engine::copy_book::CopyBook::default()),
+            copy_count_wanted: std::sync::atomic::AtomicBool::new(false),
             retire: parking_lot::Mutex::new(None),
             #[cfg(feature = "columnar")]
             columnar: None,
@@ -216,6 +220,24 @@ impl SetTrees {
     /// The working set of the namespace's derived copies.
     pub(crate) fn copy_book(&self) -> &parking_lot::Mutex<crate::engine::copy_book::CopyBook> {
         &self.copy_book
+    }
+
+    /// Ask for the copies stored before the open to be counted.
+    pub(crate) fn request_copy_count(&self) {
+        self.copy_count_wanted
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Whether a fill asked for the stored copies to be counted.
+    pub(crate) fn copy_count_wanted(&self) -> bool {
+        self.copy_count_wanted
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// The count asked for is done.
+    pub(crate) fn copy_count_served(&self) {
+        self.copy_count_wanted
+            .store(false, std::sync::atomic::Ordering::Release);
     }
 
     /// The namespace's table repairs still owed.

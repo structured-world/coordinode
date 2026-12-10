@@ -1559,7 +1559,7 @@ fn fill_within(txn: &Transaction<'_>, id: NodeId, at: i64, budget: u64) -> bool 
 fn wait_counted(db: &TestDb) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {
-        db.engine.request_copy_count();
+        db.engine.request_copy_count().expect("bound");
         let done = db
             .engine
             .try_copy_book()
@@ -1678,6 +1678,46 @@ fn copies_stay_within_their_budget_across_working_sets_and_a_reopen() {
             .expect("read")
             .and_then(|r| r.primary_label()),
         Some(mark("state"))
+    );
+}
+
+/// A store closed while the storage maintenance is counting its stored
+/// copies closes normally and opens again: the count holds nothing that
+/// keeps the store, or its maintenance, alive.
+#[test]
+fn a_store_closed_while_its_copies_are_counted_closes_and_reopens() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let ids: Vec<NodeId> = (1000..4000).map(NodeId::from_raw).collect();
+    {
+        let db = open_at(dir.path());
+        db.write(|s, t| {
+            for id in &ids {
+                s.put_temporal(t, 0, *id, 1000, &rec("state"), open_ended(), ENTITY)
+                    .expect("version");
+            }
+        });
+        wait_counted(&db);
+        for id in &ids {
+            fill_within(&db.read(), *id, 1500, super::copy::COPY_BUDGET);
+        }
+    }
+    for _ in 0..5 {
+        // Reopened, asked to count thousands of stored copies, and closed
+        // at once, while the count runs.
+        let db = open_at(dir.path());
+        db.engine.request_copy_count().expect("bound");
+        drop(db);
+    }
+    let db = open_at(dir.path());
+    wait_counted(&db);
+    assert_eq!(
+        db.engine
+            .try_copy_book()
+            .expect("bound")
+            .expect("free")
+            .bytes(),
+        stored_copy_bytes(&db),
+        "every stored copy counted after the reopens"
     );
 }
 
