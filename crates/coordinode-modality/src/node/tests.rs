@@ -1066,6 +1066,56 @@ fn a_timeline_plan_is_applied_in_one_commit() {
     }
 }
 
+/// A plan the transaction's memory cannot hold is refused partway, and none
+/// of it is published: the steps staged before the refusal go with the
+/// abandoned transaction, in every layout.
+#[test]
+fn a_plan_refused_for_memory_publishes_nothing() {
+    use super::timeline::{PlanChange, PlanStep, TimelinePlan};
+    use coordinode_core::graph::types::Value;
+    for layout in [
+        HistoryLayout::Entity,
+        HistoryLayout::Time,
+        HistoryLayout::Both,
+    ] {
+        let db = open();
+        let id = NodeId::from_raw(51);
+        // States large enough that a few fill the transaction's allowance.
+        let steps = (0..64)
+            .map(|i| {
+                let mut record = rec("P");
+                record.set_extra("payload", Value::String("x".repeat(4096)));
+                PlanStep {
+                    valid_from: i * 10,
+                    change: PlanChange::Put {
+                        record,
+                        bounds: open_ended(),
+                    },
+                }
+            })
+            .collect();
+        let plan = TimelinePlan { steps };
+        let mut txn = db.read();
+        txn.charge_writes_to(Some(std::sync::Arc::new(
+            coordinode_core::budget::QueryBudget::new(64 * 1024),
+        )));
+        let applied = LocalNodeStore.apply_timeline_plan(&mut txn, 0, id, &plan, layout);
+        assert!(applied.is_err(), "{layout:?}: refused for memory");
+        drop(txn);
+        assert!(
+            assertions_of(&db, id).is_empty(),
+            "{layout:?}: nothing of the plan published"
+        );
+        assert!(
+            LocalNodeStore
+                .scan_versions(&db.read(), 0, id)
+                .expect("scan")
+                .is_empty(),
+            "{layout:?}: no version written"
+        );
+    }
+}
+
 /// A plan naming one version twice, or writing states of two types, is
 /// refused before anything of it is staged: the transaction commits nothing
 /// of it.
