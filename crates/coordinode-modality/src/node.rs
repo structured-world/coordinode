@@ -845,6 +845,86 @@ impl LocalNodeStore {
         history::relayout(txn, shard_id, node_id, target)
     }
 
+    /// Up to `limit` temporal nodes of type `label` in shard `shard_id` with
+    /// a history, after `after` in id order, as the store view `view` holds
+    /// the histories, and whether none is left past them. A node is of the
+    /// type its states name (a temporal node never changes type); one whose
+    /// every assertion is a removal names none and is passed over. Each
+    /// assertion read counts one unit of `budget`'s work.
+    ///
+    /// # Errors
+    ///
+    /// A storage failure, the budget's refusal or a history that does not
+    /// decode.
+    pub fn temporal_nodes_of(
+        engine: &StorageEngine,
+        view: lsm_tree::SeqNo,
+        shard_id: u16,
+        label: coordinode_core::schema::label_id::LabelId,
+        after: Option<NodeId>,
+        limit: usize,
+        budget: &coordinode_core::budget::QueryBudget,
+    ) -> StoreResult<(Vec<NodeId>, bool)> {
+        let undecodable = |message: &str| StoreError::Decode {
+            kind: "node history",
+            message: message.to_owned(),
+        };
+        let shard = coordinode_core::graph::node::node_history_shard_prefix(shard_id);
+        let start = match after {
+            // Past every assertion of `after`: its prefix with the last byte
+            // raised (`:` is below 0xFF).
+            Some(node) => {
+                let mut start =
+                    coordinode_core::graph::node::node_history_id_prefix(shard_id, node);
+                if let Some(last) = start.last_mut() {
+                    *last = last.wrapping_add(1);
+                }
+                start
+            }
+            None => shard.clone(),
+        };
+        let mut end = shard.clone();
+        if let Some(last) = end.last_mut() {
+            *last = last.wrapping_add(1);
+        }
+        let mut reader = history::BlockReader::new(engine, view, budget);
+        let mut found = Vec::new();
+        // The node being read and whether its type is settled.
+        let mut current: Option<(NodeId, bool)> = None;
+        for guard in engine.snapshot_range_iter(&view, Partition::NodeHistory, &start, &end)? {
+            budget.work(1)?;
+            let (key, value) = guard
+                .into_inner()
+                .map_err(coordinode_storage::error::StorageError::from)?;
+            let id = coordinode_core::graph::node::decode_node_history_key(&key)
+                .ok_or_else(|| undecodable("a key under the histories names no assertion"))?;
+            match current {
+                Some((node, _)) if node == id.node_id => {}
+                _ => {
+                    if found.len() >= limit {
+                        return Ok((found, false));
+                    }
+                    current = Some((id.node_id, false));
+                    // Blocks are shared within one node's history only: what
+                    // the last node's reads held goes with it.
+                    reader = history::BlockReader::new(engine, view, budget);
+                }
+            }
+            if current.is_some_and(|(_, settled)| settled) {
+                continue;
+            }
+            if let history::Asserted::State(_, record) =
+                reader.resolve(shard_id, id.node_id, id.valid_from, id.commit, &value)?
+            {
+                if record.primary_label() == Some(label) {
+                    found.push(id.node_id);
+                }
+                current = Some((id.node_id, true));
+            }
+        }
+        Ok((found, true))
+    }
+
     /// The versions of temporal node `node_id` as the database knew them at
     /// system time `known_at`: for every valid start, the state the last
     /// assertion committed at or before `known_at` states, unless that

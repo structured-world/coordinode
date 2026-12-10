@@ -22552,7 +22552,10 @@ fn execute_alter_label_history(
     layout: coordinode_core::graph::node_history::HistoryLayout,
     ctx: &mut ExecutionContext<'_>,
 ) -> Result<Vec<Row>, ExecutionError> {
-    let Some(mut schema) = ctx.load_label_schema_for_update(label)? else {
+    use coordinode_modality::{LocalNodeStore, LocalSchemaStore, SchemaStore as _, StoreError};
+    // Read, not held: the catalog commit below checks the revision read is
+    // still the one in force.
+    let Some(mut schema) = ctx.load_current_label_schema(label)? else {
         return Err(ExecutionError::CatalogRefused(format!(
             "label '{label}' has no definition: only a TEMPORAL node type has a history layout"
         )));
@@ -22562,11 +22565,73 @@ fn execute_alter_label_history(
             "label '{label}' is not a TEMPORAL node type: only one has a history layout"
         )));
     }
+    let engine = ctx.engine;
     if schema.history_layout() != layout {
+        // Published in a commit of its own before any history moves: every
+        // writer from then on writes the new layout, so the move below leaves
+        // nothing behind it in the old one.
+        let read_revision = schema.schema_revision;
         schema.set_history_layout(layout);
         schema.schema_revision = next_revision(&schema)?;
-        ctx.save_current_label_schema(&schema)?;
+        let committed = ctx.commit_catalog_change_at(CatalogSync::AtAnswer, |txn| {
+            let store = LocalSchemaStore::new(engine);
+            let in_force = store.load_label_for_update_txn(txn, label)?;
+            if in_force.map(|s| s.schema_revision) != Some(read_revision) {
+                return Err(StoreError::Invariant(format!(
+                    "the schema of :{label} changed while its history layout was being changed; \
+                     retry the statement"
+                )));
+            }
+            store.save_label_txn(txn, &schema)
+        });
+        ctx.forget_label_schema(label);
+        committed?;
     }
+
+    // The stored history moves node by node, a page of nodes per commit.
+    // Each move reads its nodes afresh and repeats to the same bytes, so a
+    // statement stopped partway leaves a history that reads the same, and
+    // issuing it again completes the move. A later change of the layout
+    // ends this one: it moves the history on itself.
+    let label_id = ctx.label_id(label)?;
+    let mut moved = 0usize;
+    if let Some(label_id) = label_id {
+        let shard = ctx.shard_id;
+        let mut after = None;
+        loop {
+            // The layout as last published, past the statement's snapshot,
+            // which predates the publication above.
+            let still_target = LocalSchemaStore::new(engine)
+                .load_label(label)?
+                .is_some_and(|s| s.history_layout() == layout);
+            if !still_target {
+                break;
+            }
+            let (snapshot, _pin) = engine.pin_latest_snapshot();
+            let (nodes, exhausted) = LocalNodeStore::temporal_nodes_of(
+                engine,
+                snapshot,
+                shard,
+                label_id,
+                after,
+                HISTORY_RELAYOUT_PAGE,
+                &ctx.budget,
+            )?;
+            after = nodes.last().copied().or(after);
+            if !nodes.is_empty() {
+                ctx.commit_catalog_change_at(CatalogSync::AtAnswer, |txn| {
+                    for node in &nodes {
+                        moved += LocalNodeStore::relayout_history(txn, shard, *node, layout)?;
+                    }
+                    Ok::<(), StoreError>(())
+                })?;
+            }
+            if exhausted {
+                break;
+            }
+        }
+    }
+    ctx.sync_for_answer()?;
     let mut row = Row::new();
     row.insert("label".to_string(), Value::String(label.to_string()));
     row.insert(
@@ -22577,8 +22642,14 @@ fn execute_alter_label_history(
         "version".to_string(),
         Value::Int(schema.schema_revision as i64),
     );
+    row.insert("moved".to_string(), Value::Int(moved as i64));
     Ok(vec![row])
 }
+
+/// Temporal nodes whose history one commit of a layout change moves: what
+/// one commit carries, and how long the catalog admission it waits on holds
+/// writers of the type back.
+const HISTORY_RELAYOUT_PAGE: usize = 256;
 
 /// Execute `ALTER NODE TYPE <label> SET IMPLIES (...)`: the new implication
 /// is published as the label's candidate with a certification of the label

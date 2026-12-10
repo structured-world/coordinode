@@ -11321,6 +11321,26 @@ impl StorageEngine {
         self.scan_prefix_at(part, prefix, *snapshot)
     }
 
+    /// The entries of `part` in `[start, end)` at `snapshot`, read as the
+    /// caller pulls them: a paged walk resumes where it stopped rather than
+    /// reading past what it already took.
+    pub fn snapshot_range_iter(
+        &self,
+        snapshot: &lsm_tree::SeqNo,
+        part: Partition,
+        start: &[u8],
+        end: &[u8],
+    ) -> StorageResult<StorageIter> {
+        use std::ops::Bound;
+        self.check_snapshot_retained(part, *snapshot)?;
+        self.scan_range_at(
+            part,
+            Bound::Included(start),
+            Bound::Excluded(end),
+            *snapshot,
+        )
+    }
+
     /// The version of a record: the timestamp of the commit that last wrote
     /// it, or `None` when no live row is there.
     ///
