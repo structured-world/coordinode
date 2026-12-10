@@ -731,8 +731,19 @@ fn a_schema_record_without_constraints_decodes_with_none() {
         .as_array()
         .cloned()
         .expect("a label schema is stored as an array of its fields");
-    // The trailing fields: the implied labels and the kind, which default to
-    // a type label implying nothing.
+    // The last field: the history layout, which defaults to entity.
+    fields.pop();
+    let mut without_layout = Vec::new();
+    rmpv::encode::write_value(&mut without_layout, &rmpv::Value::Array(fields.clone()))
+        .expect("re-encode");
+    let restored = LabelSchema::from_msgpack(&without_layout).expect("decode");
+    assert_eq!(
+        restored.history_layout(),
+        crate::graph::node_history::HistoryLayout::Entity
+    );
+    assert_eq!(restored.constraints(), schema.constraints());
+    // Then the implied labels and the kind, which default to a type label
+    // implying nothing.
     fields.pop();
     fields.pop();
     let mut without_kind = Vec::new();
@@ -860,9 +871,13 @@ fn the_implication_facts_read_alone_match_the_full_definition() {
     changing.set_candidate(candidate(Some(vec!["Work".into(), "Thing".into()])));
     let mut auxiliary = LabelSchema::new_node_id("Tag");
     auxiliary.kind = LabelKind::Auxiliary;
+    // Every field the definition holds is read past, its last one included.
+    let mut timed = changing.clone();
+    timed.set_history_layout(crate::graph::node_history::HistoryLayout::Time);
 
-    for schema in [base, leaving, changing, auxiliary] {
+    for schema in [base, leaving, changing, auxiliary, timed] {
         let bytes = schema.to_msgpack().expect("encode");
+        LabelSchema::implication_facts_bound(&bytes).expect("bound");
         for candidate in [false, true] {
             let full = match candidate {
                 true => schema.candidate_schema().unwrap_or_else(|| schema.clone()),

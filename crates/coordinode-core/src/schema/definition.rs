@@ -1030,6 +1030,8 @@ struct ImplicationView {
     kind: LabelKind,
     #[serde(default)]
     implies: Vec<String>,
+    #[serde(rename = "history_layout", default)]
+    _history_layout: serde::de::IgnoredAny,
 }
 
 /// [`LabelSchema`] as encoded, its implied names measured and nothing kept.
@@ -1063,6 +1065,8 @@ struct ImplicationSizeView {
     _kind: serde::de::IgnoredAny,
     #[serde(default)]
     implies: NamesSize,
+    #[serde(rename = "history_layout", default)]
+    _history_layout: serde::de::IgnoredAny,
 }
 
 /// [`LabelCandidate`] as encoded, its implied names measured.
