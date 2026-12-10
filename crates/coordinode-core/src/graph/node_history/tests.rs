@@ -396,6 +396,30 @@ fn revision_keys_order_by_commit() {
 /// reservation refuses, is not encoded; the reservations together cover the
 /// buffer's capacity; and the header reads back in place.
 #[test]
+fn a_value_is_a_copy_only_when_its_header_reads() {
+    let copy = NodeCopy {
+        from: Some(10),
+        until: None,
+        base: 10,
+        revision: 3,
+        record: record(5, "x").to_msgpack().unwrap(),
+    }
+    .encode();
+    assert!(is_node_copy(&copy));
+    // The copy tag alone, as damage may leave it: no copy, so a reader
+    // refuses it as an undecodable record instead of passing it over.
+    for damaged in [
+        &[NODE_COPY_TAG][..],
+        &[NODE_COPY_TAG, 0xFF],
+        b"\xc1 not msgpack",
+        &copy[..copy.len().min(10)],
+    ] {
+        assert!(!is_node_copy(damaged), "{damaged:?}");
+    }
+    assert!(!is_node_copy(&record(5, "x").to_msgpack().unwrap()));
+}
+
+#[test]
 fn a_bounded_copy_encoding_matches_and_stops_at_its_bounds() {
     let header = NodeCopyHeader {
         from: Some(10),

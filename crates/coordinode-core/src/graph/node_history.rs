@@ -947,10 +947,13 @@ pub const NODE_COPY_TAG: u8 = 0xC1;
 const NODE_COPY_VERSION: u8 = 1;
 
 /// Whether `value`, stored under a node key, is a copy of a temporal node's
-/// state rather than an ordinary node's record.
+/// state rather than an ordinary node's record: its tag and a header that
+/// reads. A value with the tag whose header does not read is no copy but a
+/// damaged value, which every reader refuses as it refuses any record that
+/// does not decode, rather than passing it over as a copy.
 #[must_use]
 pub fn is_node_copy(value: &[u8]) -> bool {
-    value.first() == Some(&NODE_COPY_TAG)
+    value.first() == Some(&NODE_COPY_TAG) && NodeCopyHeader::read(value).is_ok()
 }
 
 /// A verified full copy of one state of a temporal node, kept under the
