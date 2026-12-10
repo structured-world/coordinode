@@ -4409,10 +4409,20 @@ fn a_copy_answers_only_for_the_version_it_was_read_from() {
     seed_node_temporal(&engine, ctx.shard_id, id, 10, &first);
     seed_node_temporal(&engine, ctx.shard_id, id, 20, &second);
     ctx.mvcc_oracle = Some(&oracle);
-    ctx.mvcc_read_ts = oracle.next();
     assert!(engine.temporal_node_copies(), "copies are on by default");
+    let copy_key = coordinode_core::graph::node::encode_node_key(ctx.shard_id, id);
+    let stored_copy = || {
+        let bytes = engine
+            .get(Partition::Node, &copy_key)
+            .expect("get")
+            .expect("a copy is kept");
+        coordinode_core::graph::node_history::NodeCopy::decode(&bytes).expect("a copy")
+    };
 
+    // Each read is its own command with its own snapshot, so a copy one
+    // leaves is visible to the next.
     let budget = coordinode_core::budget::QueryBudget::new(1 << 30);
+    ctx.refresh_read_snapshot();
     let (at_15, _) = ctx
         .temporal_node_state_charged(id, 15, &budget)
         .expect("state at 15");
@@ -4421,9 +4431,21 @@ fn a_copy_answers_only_for_the_version_it_was_read_from() {
         Some((10, first.clone())),
         "the first version holds at 15"
     );
-    // Twice at 25: once with the copy the read at 15 left, once with the
-    // copy the first read at 25 left.
+    let copy = stored_copy();
+    assert_eq!(
+        (copy.from, copy.until, copy.base),
+        (Some(10), Some(20), 10),
+        "the copy covers the first version only"
+    );
+    assert_eq!(
+        NodeRecord::from_msgpack(&copy.record).expect("record"),
+        first
+    );
+
+    // Twice at 25: once past the copy the read at 15 left, once served by
+    // the copy the first read at 25 left.
     for round in 0..2 {
+        ctx.refresh_read_snapshot();
         let (at_25, _) = ctx
             .temporal_node_state_charged(id, 25, &budget)
             .expect("state at 25");
@@ -4432,7 +4454,25 @@ fn a_copy_answers_only_for_the_version_it_was_read_from() {
             Some((20, second.clone())),
             "round {round}: the second version's start and record hold at 25"
         );
+        let copy = stored_copy();
+        assert_eq!(
+            (copy.from, copy.until, copy.base),
+            (Some(20), Some(30), 20),
+            "round {round}: the copy now covers the second version"
+        );
     }
+    let reader = coordinode_storage::engine::transaction::Transaction::begin(
+        &engine,
+        Some(&oracle),
+        oracle.next(),
+    );
+    assert!(
+        matches!(
+            coordinode_modality::node::copy::read(&reader, ctx.shard_id, id, 25).expect("read"),
+            coordinode_modality::node::copy::CopyRead::Hit { base: 20, .. }
+        ),
+        "a later read at 25 is served by the copy"
+    );
 }
 
 /// Reopened with copies off, a store answers temporal reads from the
@@ -4473,7 +4513,8 @@ fn with_copies_off_a_reopened_store_reads_the_timeline_and_leaves_copies_alone()
             &NodeRecord::new(bind(&engine, "Old")),
         );
         ctx.mvcc_oracle = Some(&oracle);
-        ctx.mvcc_read_ts = oracle.next();
+        // A read command with its own snapshot: a copy needs one.
+        ctx.refresh_read_snapshot();
         ctx.temporal_node_state_charged(id, 15, &budget)
             .expect("read fills a copy");
         copy_key = coordinode_core::graph::node::encode_node_key(shard, id);
@@ -4527,7 +4568,8 @@ fn with_copies_off_a_reopened_store_reads_the_timeline_and_leaves_copies_alone()
     let allocator = NodeIdAllocator::new(0);
     let mut ctx = make_ctx(&engine, &mut interner, &allocator);
     ctx.mvcc_oracle = Some(&oracle);
-    ctx.mvcc_read_ts = oracle.next();
+    // With a snapshot, as a copy would need: none is still read or built.
+    ctx.refresh_read_snapshot();
     let (state, _) = ctx
         .temporal_node_state_charged(id, 15, &budget)
         .expect("state");
