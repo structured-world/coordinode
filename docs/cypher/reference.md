@@ -1067,6 +1067,41 @@ nodes of a label under one mode and commits after the label's schema changed
 is refused and can be retried under the new mode; a transaction that only
 read the label is unaffected.
 
+#### ALTER LABEL ... SET history.layout ✅ 🔷
+
+Change how the history of a `TEMPORAL` node type is stored. Every commit
+that writes a version of a temporal node keeps what it asserted in the type's
+history, which answers `AS OF TIMESTAMP` reads and keeps corrections apart
+from what they corrected. The layout decides how that history lies on disk:
+
+```cypher
+ALTER LABEL Person SET history.layout = 'entity'   -- the default
+ALTER LABEL Person SET history.layout = 'time'
+ALTER LABEL Person SET history.layout = 'both'
+```
+
+| Layout | How the history lies | Suits |
+|--------|----------------------|-------|
+| `entity` | One node's history together: each commit's states of a node in compact blocks, later states stored as changes from earlier ones | Reading one node's history or its state at a past time; the smallest history |
+| `time` | Each state stored whole on its own, ordered by when it becomes valid | Reading many nodes over one stretch of valid time |
+| `both` | `entity`, plus an index ordered by valid time | Both kinds of reads, for the space of the index |
+
+The layout changes storage only: every query returns the same rows before,
+during and after the change, at every valid instant and every `AS OF`
+timestamp. The new layout is published first, so every write from then on
+uses it; the statement then moves the stored history in batches of nodes, each
+its own commit, while reads and writes go on. It returns `label`,
+`history_layout`, `version` (the schema revision) and `moved`, the number of
+stored states it moved. A statement stopped partway leaves a history that
+still reads the same; running it again completes the move and moves only what
+is left. Running it with the layout already in force moves nothing.
+
+Only a `TEMPORAL` node type has a history layout: a label without a
+definition, a type that is not temporal and a layout of another name are
+refused. A new type starts in `entity`; to start it in another layout, run the
+statement right after `CREATE NODE TYPE`, before any node is written. A JSON
+backup carries the layout with the type's schema.
+
 ---
 
 ### Time-Travel Clause
