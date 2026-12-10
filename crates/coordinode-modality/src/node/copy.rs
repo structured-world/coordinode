@@ -104,13 +104,12 @@ pub fn read(txn: &Transaction, shard_id: u16, node_id: NodeId, at: i64) -> Store
         return Ok(CopyRead::Miss);
     }
     let copy = NodeCopy::decode(&bytes).map_err(|e| undecodable(&e.to_string()))?;
-    let view = txn.snapshot();
-    // The reader's snapshot holds the revision the copy was built from, and
-    // nothing newer: then the copy holds what the timeline holds for it.
-    if view.is_some_and(|view| copy.revision >= view) {
-        return Ok(CopyRead::Miss);
-    }
-    match latest_revision(txn.engine(), view, shard_id, node_id)? {
+    // The copy serves only when the newest revision the reader's snapshot
+    // holds is the one it was built from: then the copy holds what the
+    // timeline holds for this reader. Revisions are commit timestamps, so
+    // they are compared with the revisions the snapshot holds, never with
+    // the snapshot's storage sequence number.
+    match latest_revision(txn.engine(), txn.snapshot(), shard_id, node_id)? {
         Some(newest) if newest == copy.revision => {}
         Some(newest) if newest > copy.revision => return Ok(CopyRead::Stale),
         // Older than the copy's, or none: the reader sees a timeline the
