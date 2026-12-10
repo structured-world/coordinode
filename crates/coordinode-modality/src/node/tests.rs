@@ -12,7 +12,9 @@ use coordinode_storage::engine::transaction::CommitContext;
 /// A standalone oracle over the shared logic engine is sufficient —
 /// reads pin `engine.snapshot()` (latest committed), not `read_ts`.
 struct TestDb {
-    _fx: coordinode_test_fixtures::EngineFixture,
+    /// The fixture owning the store, or none for a store in a directory the
+    /// test owns.
+    _fx: Option<coordinode_test_fixtures::EngineFixture>,
     engine: Arc<StorageEngine>,
     oracle: Arc<TimestampOracle>,
 }
@@ -21,9 +23,29 @@ fn open() -> TestDb {
     let fx = coordinode_test_fixtures::engine_for_logic();
     let engine = Arc::clone(&fx.engine);
     TestDb {
-        _fx: fx,
+        _fx: Some(fx),
         engine,
         oracle: Arc::new(TimestampOracle::resume_from(Timestamp::from_raw(1))),
+    }
+}
+
+/// A durable store in `dir`, opened again by every call: what survives a
+/// reopen. Its clock resumes far past anything an earlier open committed.
+fn open_at(dir: &std::path::Path) -> TestDb {
+    use coordinode_storage::engine::config::{
+        Durability, EndpointConfig, Media, StorageConfig, Tier,
+    };
+    let config = StorageConfig::with_endpoints(vec![EndpointConfig::new(
+        "default",
+        dir,
+        Media::Hdd,
+        Durability::Durable,
+        Tier::Warm,
+    )]);
+    TestDb {
+        _fx: None,
+        engine: Arc::new(StorageEngine::open(&config).expect("open the store")),
+        oracle: Arc::new(TimestampOracle::resume_from(Timestamp::from_raw(1 << 40))),
     }
 }
 
@@ -1506,6 +1528,11 @@ fn copy_read(db: &TestDb, id: NodeId, at: i64) -> Result<Option<NodeRecord>, &'s
 /// test versions hold until the next one starts). Returns whether one was
 /// kept; `false` too when no version holds at `at`.
 fn fill_from(txn: &Transaction<'_>, id: NodeId, at: i64) -> bool {
+    fill_within(txn, id, at, super::copy::COPY_BUDGET)
+}
+
+/// [`fill_from`] with the namespace's copies held within `budget` bytes.
+fn fill_within(txn: &Transaction<'_>, id: NodeId, at: i64, budget: u64) -> bool {
     let versions = super::timeline::versions(txn, 0, id).expect("versions");
     let Some(held) = versions.iter().rposition(|(vf, _)| *vf <= at) else {
         return false;
@@ -1516,7 +1543,84 @@ fn fill_from(txn: &Transaction<'_>, id: NodeId, at: i64) -> bool {
         until: versions.get(held + 1).map(|(vf, _)| *vf),
         base: *base,
     };
-    super::copy::fill(txn, 0, id, coverage, record).expect("fill")
+    super::copy::fill(txn, 0, id, coverage, record, budget).expect("fill")
+}
+
+/// The bytes the namespace's stored copies take, read from the store: each
+/// copy's key and encoded value, as the budget counts them.
+fn stored_copy_bytes(db: &TestDb) -> u64 {
+    db.engine
+        .prefix_scan(
+            Partition::Node,
+            coordinode_core::graph::node::NODE_KEY_PREFIX,
+        )
+        .expect("scan")
+        .map(|guard| guard.into_inner().expect("row"))
+        .filter(|(_, value)| coordinode_core::graph::node_history::is_node_copy(value))
+        .map(|(key, value)| (key.len() + value.len()) as u64)
+        .sum()
+}
+
+/// The namespace's copies stay within their budget while the working set
+/// changes: two disjoint sets of nodes read one after the other, with the
+/// store reopened between them, never leave more copy bytes than the budget,
+/// the second set's reads push the first set's copies out though nobody
+/// reads those again, and after the reopen the copies already stored count
+/// against the budget rather than being written over a zeroed count.
+#[test]
+fn copies_stay_within_their_budget_across_working_sets_and_a_reopen() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let ids = |range: core::ops::Range<u64>| range.map(NodeId::from_raw).collect::<Vec<_>>();
+    let (first, second) = (ids(100..140), ids(200..240));
+    let budget;
+    {
+        let db = open_at(dir.path());
+        db.write(|s, t| {
+            for id in first.iter().chain(&second) {
+                s.put_temporal(t, 0, *id, 1000, &rec("state"), open_ended(), ENTITY)
+                    .expect("version");
+            }
+        });
+        // Room for about ten copies.
+        assert!(fill_within(&db.read(), first[0], 1500, u64::MAX));
+        budget = stored_copy_bytes(&db) * 10;
+        super::copy::evict(&db.engine, 0, first[0]).expect("evict");
+        for id in &first {
+            assert!(
+                fill_within(&db.read(), *id, 1500, budget),
+                "fits after making room"
+            );
+            assert!(stored_copy_bytes(&db) <= budget, "within the budget");
+        }
+    }
+    let db = open_at(dir.path());
+    let carried = stored_copy_bytes(&db);
+    assert!(
+        carried > 0 && carried <= budget,
+        "the first set's copies are still stored"
+    );
+    for id in &second {
+        assert!(fill_within(&db.read(), *id, 1500, budget));
+        assert!(
+            stored_copy_bytes(&db) <= budget,
+            "within the budget after the reopen"
+        );
+    }
+    let first_left = first
+        .iter()
+        .filter(|id| copy_read(&db, **id, 1500).is_ok_and(|r| r.is_some()))
+        .count();
+    assert_eq!(first_left, 0, "the second set pushed the first one out");
+    // A copy larger than the whole budget is not kept, and the read it
+    // would have sped up answers from the history all the same.
+    assert!(!fill_within(&db.read(), second[0], 1500, 1));
+    assert_eq!(
+        LocalNodeStore
+            .get_at(&db.read(), 0, second[0], 1500)
+            .expect("read")
+            .and_then(|r| r.primary_label()),
+        Some(mark("state"))
+    );
 }
 
 /// A filled copy serves the state valid at an instant it covers and
@@ -1639,7 +1743,15 @@ fn a_copy_is_no_ordinary_record() {
         base: 0,
     };
     assert!(
-        !super::copy::fill(&db.read(), 0, plain, coverage, &rec("other")).expect("fill"),
+        !super::copy::fill(
+            &db.read(),
+            0,
+            plain,
+            coverage,
+            &rec("other"),
+            super::copy::COPY_BUDGET
+        )
+        .expect("fill"),
         "no revision of a plain node: nothing to copy"
     );
     assert_eq!(

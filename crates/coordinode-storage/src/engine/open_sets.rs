@@ -35,6 +35,9 @@ pub struct SetTrees {
     /// whole write. Kept per set: the same key in two namespaces is two
     /// records. no-std: spin::Mutex
     node_delta_runs: parking_lot::Mutex<rustc_hash::FxHashMap<Vec<u8>, u32>>,
+    /// The working set of the namespace's derived copies. Kept per set: the
+    /// copies lie in the set's own trees. no-std: spin::Mutex
+    copy_book: parking_lot::Mutex<crate::engine::copy_book::CopyBook>,
     /// Set when the set's namespace was dropped: the directories its trees
     /// lie in, removed once the set itself goes. no-std: spin::Mutex
     retire: parking_lot::Mutex<Option<Retire>>,
@@ -100,6 +103,7 @@ impl SetTrees {
             trees: Default::default(),
             installations: None,
             node_delta_runs: parking_lot::Mutex::new(rustc_hash::FxHashMap::default()),
+            copy_book: parking_lot::Mutex::new(crate::engine::copy_book::CopyBook::default()),
             retire: parking_lot::Mutex::new(None),
             #[cfg(feature = "columnar")]
             columnar: None,
@@ -207,6 +211,11 @@ impl SetTrees {
     #[must_use]
     pub(crate) fn columnar(&self) -> Option<&Arc<crate::columnar::ColumnarTableRegistry>> {
         self.columnar.as_ref()
+    }
+
+    /// The working set of the namespace's derived copies.
+    pub(crate) fn copy_book(&self) -> &parking_lot::Mutex<crate::engine::copy_book::CopyBook> {
+        &self.copy_book
     }
 
     /// The namespace's table repairs still owed.

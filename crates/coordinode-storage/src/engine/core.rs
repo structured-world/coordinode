@@ -8487,6 +8487,49 @@ impl StorageEngine {
             [part],
             crate::engine::footprint::footprint_of((key.len() + value.len()) as u64, 1),
         )?;
+        self.write_point(part, key, value)
+    }
+
+    /// Write an optional record (a derived copy nothing depends on) at `key`
+    /// of `part`, unless the owned footprint has no room for it now: then
+    /// nothing is written and `false` is answered, before any reclamation
+    /// the write would otherwise wait for. Writes that must land keep their
+    /// own admission.
+    ///
+    /// # Errors
+    ///
+    /// The write itself fails.
+    pub fn put_optional(&self, part: Partition, key: &[u8], value: &[u8]) -> StorageResult<bool> {
+        use crate::engine::footprint::Admit;
+        let _admitted = if self.footprints.is_empty() {
+            crate::engine::footprint::Admitted::default()
+        } else {
+            if self.space.admit_free_space().is_err() {
+                return Ok(false);
+            }
+            let bytes = crate::engine::footprint::footprint_of((key.len() + value.len()) as u64, 1);
+            match self.footprints.admit(bytes, Admit::Client.on_this_thread()) {
+                Ok(admitted) => admitted,
+                Err(_) => return Ok(false),
+            }
+        };
+        self.write_point(part, key, value)?;
+        Ok(true)
+    }
+
+    /// The working set of the bound namespace's derived copies, locked.
+    ///
+    /// # Errors
+    ///
+    /// The engine is bound to no namespace.
+    pub fn copy_book(
+        &self,
+    ) -> StorageResult<parking_lot::MutexGuard<'_, crate::engine::copy_book::CopyBook>> {
+        Ok(self.bound()?.set.copy_book().lock())
+    }
+
+    /// Write `value` at `key` of `part`, its admission already granted.
+    fn write_point(&self, part: Partition, key: &[u8], value: &[u8]) -> StorageResult<()> {
         let mut addressing = self.addressing(part)?;
         let point = addressing.point(key)?.to_vec();
         let staging = addressing.staging_point(key).map(<[u8]>::to_vec);

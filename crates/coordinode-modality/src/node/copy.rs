@@ -127,6 +127,72 @@ pub fn read(txn: &Transaction, shard_id: u16, node_id: NodeId, at: i64) -> Store
     })
 }
 
+/// The bytes the copies of one namespace may take together, counted by the
+/// encoded size of each copy and its key. A copy only spares a read of the
+/// node's history, so what bounds it is the disk and compaction work stored
+/// copies cost, not memory: the working set of recently read temporal states
+/// fits, and a read past it is answered from the history as it would be with
+/// no copy at all. Not an operator setting: the store's own footprint limits
+/// stay the physical bound, and a copy that does not fit them is not written.
+pub const COPY_BUDGET: u64 = 64 << 20;
+
+/// Count the copies stored before this process opened the namespace into
+/// `book`: one per temporal node at most, found from the timeline revision
+/// marks, one seek per node, with no walk of ordinary node records.
+fn count_stored(
+    engine: &StorageEngine,
+    book: &mut coordinode_storage::engine::copy_book::CopyBook,
+) -> StoreResult<()> {
+    let view = engine.snapshot();
+    let mut end = coordinode_core::graph::node_history::REVISION_PREFIX.to_vec();
+    if let Some(last) = end.last_mut() {
+        *last += 1;
+    }
+    let mut start = coordinode_core::graph::node_history::REVISION_PREFIX.to_vec();
+    loop {
+        let Some(row) = engine
+            .snapshot_range_iter(&view, Partition::NodeHistory, &start, &end)?
+            .next()
+        else {
+            return Ok(());
+        };
+        let (key, _) = row
+            .into_inner()
+            .map_err(coordinode_storage::error::StorageError::from)?;
+        let (shard_id, node_id, _) = decode_revision_key(&key)
+            .ok_or_else(|| undecodable("a key under the revisions names no revision"))?;
+        let node_key = encode_node_key(shard_id, node_id);
+        if let Some(bytes) = engine.get(Partition::Node, &node_key)?
+            && is_node_copy(&bytes)
+        {
+            let copy = NodeCopy::decode(&bytes).map_err(|e| undecodable(&e.to_string()))?;
+            book.record(
+                &node_key,
+                (node_key.len() + bytes.len()) as u64,
+                copy.revision,
+            );
+        }
+        // Past every revision of this node: its prefix with the closing `:`
+        // raised.
+        start = revision_prefix(shard_id, node_id);
+        if let Some(last) = start.last_mut() {
+            *last += 1;
+        }
+    }
+}
+
+/// Drop the copy at `key` if it is still the one recorded with `revision`:
+/// a newer copy of the key, or a record that is no copy, stays.
+fn drop_recorded(engine: &StorageEngine, key: &[u8], revision: u64) -> StoreResult<()> {
+    if let Some(bytes) = engine.get(Partition::Node, key)?
+        && is_node_copy(&bytes)
+        && NodeCopy::decode(&bytes).is_ok_and(|copy| copy.revision == revision)
+    {
+        engine.delete(Partition::Node, key)?;
+    }
+    Ok(())
+}
+
 /// Whether `txn` itself staged a change of `node_id`'s timeline: then what it
 /// reads of the node is its own, not yet committed, and no copy shared with
 /// other readers is read or built from it.
@@ -143,10 +209,13 @@ pub fn writes_timeline(txn: &Transaction, shard_id: u16, node_id: NodeId) -> boo
 /// reads of the latest data, which a commit between them could make
 /// disagree), when `txn` wrote the node's timeline itself, when the snapshot
 /// holds no revision, when the key holds an ordinary record, or when it holds
-/// a copy of a newer revision. Returns whether a copy was kept. A correction
-/// committed after the snapshot leaves the copy stale, never wrong; two fills
-/// racing may leave either copy, and a copy whose revision is not the newest
-/// serves no reader.
+/// a copy of a newer revision. The namespace's copies stay within `budget`
+/// bytes: the oldest filled are dropped first, by key, to make room, and a
+/// copy larger than the budget, or one the store's footprint has no room for
+/// now, is not kept. Returns whether a copy was kept. A correction committed
+/// after the snapshot leaves the copy stale, never wrong; two fills racing
+/// may leave either copy, and a copy whose revision is not the newest serves
+/// no reader.
 ///
 /// # Errors
 ///
@@ -157,6 +226,7 @@ pub fn fill(
     node_id: NodeId,
     coverage: Coverage,
     record: &NodeRecord,
+    budget: u64,
 ) -> StoreResult<bool> {
     let Some(view) = txn.snapshot() else {
         return Ok(false);
@@ -169,6 +239,28 @@ pub fn fill(
         return Ok(false);
     };
     let key = encode_node_key(shard_id, node_id);
+    let record = record
+        .to_msgpack()
+        .map_err(|e| undecodable(&e.to_string()))?;
+    let encoded = NodeCopy {
+        from: coverage.from,
+        until: coverage.until,
+        base: coverage.base,
+        revision,
+        record,
+    }
+    .encode();
+    let weight = (key.len() + encoded.len()) as u64;
+    if weight > budget {
+        return Ok(false);
+    }
+    // The working set changes under the book's lock: the key's current
+    // record is judged, room made and the copy written as one step.
+    let mut book = engine.copy_book()?;
+    if !book.counted() {
+        count_stored(engine, &mut book)?;
+        book.mark_counted();
+    }
     if let Some(current) = engine.get(Partition::Node, &key)? {
         if !is_node_copy(&current) {
             return Ok(false);
@@ -178,17 +270,17 @@ pub fn fill(
             return Ok(false);
         }
     }
-    let record = record
-        .to_msgpack()
-        .map_err(|e| undecodable(&e.to_string()))?;
-    let copy = NodeCopy {
-        from: coverage.from,
-        until: coverage.until,
-        base: coverage.base,
-        revision,
-        record,
-    };
-    engine.put(Partition::Node, &key, &copy.encode())?;
+    // The key's own copy is replaced, so its bytes count as freed.
+    while book.bytes() - book.weight_of(&key) + weight > budget {
+        let Some((oldest, tag)) = book.take_oldest() else {
+            break;
+        };
+        drop_recorded(engine, &oldest, tag)?;
+    }
+    if !engine.put_optional(Partition::Node, &key, &encoded)? {
+        return Ok(false);
+    }
+    book.record(&key, weight, revision);
     Ok(true)
 }
 
@@ -200,11 +292,14 @@ pub fn fill(
 /// A storage failure.
 pub fn evict(engine: &StorageEngine, shard_id: u16, node_id: NodeId) -> StoreResult<bool> {
     let key = encode_node_key(shard_id, node_id);
-    match engine.get(Partition::Node, &key)? {
+    let mut book = engine.copy_book()?;
+    let dropped = match engine.get(Partition::Node, &key)? {
         Some(current) if is_node_copy(&current) => {
             engine.delete(Partition::Node, &key)?;
-            Ok(true)
+            true
         }
-        _ => Ok(false),
-    }
+        _ => false,
+    };
+    book.forget(&key);
+    Ok(dropped)
 }
