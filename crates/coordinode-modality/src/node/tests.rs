@@ -1214,8 +1214,12 @@ fn a_relayout_moves_where_states_live_and_nothing_else() {
                 .expect("old scan")
             {
                 let a = decode_node_history_key(&key).expect("an assertion key");
-                old.resolve(0, id, a.valid_from, a.commit, &value)
-                    .unwrap_or_else(|e| panic!("{from:?} -> {to:?}: old view reads: {e}"));
+                let read = old.resolve(0, id, a.valid_from, a.commit, &value);
+                assert!(
+                    read.is_ok(),
+                    "{from:?} -> {to:?}: old view reads: {:?}",
+                    read.err()
+                );
             }
         }
     }

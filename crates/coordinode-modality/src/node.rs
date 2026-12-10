@@ -321,6 +321,11 @@ pub trait NodeStore {
     /// `bounds` is the valid time `record` states besides its start, which
     /// the node's history keeps with the state, in `layout`, the history
     /// layout of the node's type.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each argument is a distinct coordinate of the version written: \
+                  where (shard, node, valid start), what (record, bounds) and how (layout)"
+    )]
     fn put_temporal(
         &self,
         txn: &mut Transaction,

@@ -187,16 +187,17 @@ pub(crate) fn relayout(
     }
     drop(reader);
 
-    let in_target = |value: &DirectoryValue| match (target.uses_blocks(), value) {
-        (
-            true,
-            DirectoryValue::Block {
-                generation: Generation::Own,
-                ..
-            },
-        ) => true,
-        (false, DirectoryValue::Time) => true,
-        _ => false,
+    let in_target = |value: &DirectoryValue| {
+        matches!(
+            (target.uses_blocks(), value),
+            (
+                true,
+                DirectoryValue::Block {
+                    generation: Generation::Own,
+                    ..
+                },
+            ) | (false, DirectoryValue::Time)
+        )
     };
     // The assertions, by valid start and commit, whose placement changed.
     let mut moved: std::collections::BTreeSet<(i64, u64)> = std::collections::BTreeSet::new();
