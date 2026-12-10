@@ -369,6 +369,9 @@ impl SetTrees {
 pub struct OpenSets {
     system: Arc<SetTrees>,
     namespaces: RwLock<BTreeMap<NamespaceId, Arc<SetTrees>>>,
+    /// Set while some namespace asked for its stored copies to be counted:
+    /// with none asking, the maintenance's copy work is one load.
+    copy_demand: std::sync::atomic::AtomicBool,
 }
 
 impl OpenSets {
@@ -388,6 +391,7 @@ impl OpenSets {
         Self {
             system: Arc::new(system),
             namespaces: RwLock::new(namespaces),
+            copy_demand: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -461,10 +465,29 @@ impl OpenSets {
     }
 
     /// Every open namespace's set now, in id order.
-    #[cfg(feature = "columnar")]
     #[must_use]
     pub(crate) fn namespace_sets(&self) -> Vec<Arc<SetTrees>> {
         self.namespaces.read().values().cloned().collect()
+    }
+
+    /// Note that a namespace asked for its stored copies to be counted.
+    /// Returns whether no count was asked for before: the maintenance then
+    /// needs waking.
+    pub(crate) fn request_copy_counts(&self) -> bool {
+        !self
+            .copy_demand
+            .swap(true, std::sync::atomic::Ordering::AcqRel)
+    }
+
+    /// Whether some namespace asked for its stored copies to be counted.
+    pub(crate) fn copy_counts_wanted(&self) -> bool {
+        self.copy_demand.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// No namespace has a count of its stored copies left to do.
+    pub(crate) fn copy_counts_served(&self) {
+        self.copy_demand
+            .store(false, std::sync::atomic::Ordering::Release);
     }
 
     /// Every open tree now: the system set's first, then each namespace's in

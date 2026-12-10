@@ -53,6 +53,13 @@ impl Wake {
         }
     }
 
+    /// Whether a notification is waiting for the loop's next wait: work the
+    /// loop does between waits can yield to it.
+    #[must_use]
+    pub fn is_pending(&self) -> bool {
+        self.pending.load(Ordering::Acquire)
+    }
+
     /// Sleep until notified, or until `timeout` passes when one is given.
     ///
     /// A notification that arrived since the last wait returns at once: the

@@ -8532,7 +8532,11 @@ impl StorageEngine {
     /// The engine is bound to no namespace.
     pub fn request_copy_count(&self) -> StorageResult<()> {
         self.bound()?.set.request_copy_count();
-        self.compaction_wake.notify();
+        // A count already asked for is running: the maintenance goes on with
+        // it unwoken.
+        if self.coordinator.sets().request_copy_counts() {
+            self.compaction_wake.notify();
+        }
         Ok(())
     }
 

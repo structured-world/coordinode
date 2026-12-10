@@ -37,6 +37,10 @@ const COUNT_PORTION: usize = 64;
 ///
 /// A storage failure, or a stored copy whose header does not decode.
 pub(crate) fn count_requested(sets: &OpenSets, seqno: lsm_tree::SeqNo) -> StorageResult<bool> {
+    // Nobody asked: one load, no list of the namespaces.
+    if !sets.copy_counts_wanted() {
+        return Ok(false);
+    }
     let mut left = COUNT_PORTION;
     let mut more = false;
     for set in sets.namespace_sets() {
@@ -47,17 +51,18 @@ pub(crate) fn count_requested(sets: &OpenSets, seqno: lsm_tree::SeqNo) -> Storag
             more = true;
             break;
         }
-        // Held by a fill now: counted at a later pass.
-        let Some(mut book) = set.copy_book().try_lock() else {
-            more = true;
-            continue;
-        };
+        // Waited for: a fill holds the book only to look at its count and
+        // ask for it, never through a fill of its own while the count runs.
+        let mut book = set.copy_book().lock();
         left -= step(&set, &mut book, seqno, left)?;
         if *book.counting() == Counting::Done {
             set.copy_count_served();
         } else {
             more = true;
         }
+    }
+    if !more {
+        sets.copy_counts_served();
     }
     Ok(more)
 }

@@ -1697,9 +1697,15 @@ fn a_store_closed_while_its_copies_are_counted_closes_and_reopens() {
             }
         });
         wait_counted(&db);
-        for id in &ids {
-            fill_within(&db.read(), *id, 1500, super::copy::COPY_BUDGET);
-        }
+        let kept = ids
+            .iter()
+            .filter(|id| fill_within(&db.read(), **id, 1500, super::copy::COPY_BUDGET))
+            .count();
+        assert_eq!(kept, ids.len(), "every copy kept");
+        assert!(
+            stored_copy_bytes(&db) > 0,
+            "the store holds copies to count"
+        );
     }
     for _ in 0..5 {
         // Reopened, asked to count thousands of stored copies, and closed
@@ -1710,13 +1716,15 @@ fn a_store_closed_while_its_copies_are_counted_closes_and_reopens() {
     }
     let db = open_at(dir.path());
     wait_counted(&db);
+    let stored = stored_copy_bytes(&db);
+    assert!(stored > 0, "the copies survived the reopens");
     assert_eq!(
         db.engine
             .try_copy_book()
             .expect("bound")
             .expect("free")
             .bytes(),
-        stored_copy_bytes(&db),
+        stored,
         "every stored copy counted after the reopens"
     );
 }
