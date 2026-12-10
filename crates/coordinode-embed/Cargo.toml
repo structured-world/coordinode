@@ -249,5 +249,10 @@ name = "routing"
 harness = false
 required-features = ["replication"]
 
+[[bench]]
+name = "replicated_read"
+harness = false
+required-features = ["replication"]
+
 [lints]
 workspace = true
