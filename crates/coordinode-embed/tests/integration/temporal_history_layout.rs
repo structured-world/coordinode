@@ -148,6 +148,48 @@ fn a_history_layout_change_moves_storage_and_keeps_every_answer() {
     );
 }
 
+/// A layout change survives a reopen: the type keeps its layout, the moved
+/// history answers as before, a write after the reopen goes to the layout in
+/// force, and the statement repeated after the reopen finds nothing to move.
+#[test]
+fn a_history_layout_survives_a_reopen() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let now = now_us();
+    let before;
+    {
+        let mut db = Database::open(dir.path()).expect("open");
+        db.execute_cypher(
+            "CREATE NODE TYPE Emp TEMPORAL WITH (name: STRING, valid_from: INT, valid_to: INT)",
+        )
+        .expect("temporal label");
+        db.execute_cypher(&format!(
+            "CREATE (:Emp {{name: 'ada', valid_from: {}}})",
+            now - YEAR
+        ))
+        .expect("create");
+        before = held_at(&mut db, now, None);
+        let (_, moved) = alter(&mut db, "time");
+        assert!(moved > 0);
+    }
+    let mut db = Database::open(dir.path()).expect("reopen");
+    assert_eq!(
+        held_at(&mut db, now, None),
+        before,
+        "the same answer after reopen"
+    );
+    db.execute_cypher(&format!(
+        "CREATE (:Emp {{name: 'bob', valid_from: {}}})",
+        now - YEAR / 2
+    ))
+    .expect("create after reopen");
+    assert_eq!(held_at(&mut db, now, None), ["ada", "bob"]);
+    assert_eq!(
+        alter(&mut db, "time"),
+        ("time".to_string(), 0),
+        "the layout held through the reopen, and so did the move"
+    );
+}
+
 /// Only a TEMPORAL node type has a history layout: a label without a
 /// definition and a type that is not temporal are refused, and so is a
 /// layout of no known name, with the catalog left as it was.
