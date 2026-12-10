@@ -1744,20 +1744,23 @@ fn try_index_rewrite(
     value_expr: &crate::plan::expr::Expr,
     registry: &crate::index::IndexRegistry,
 ) -> Option<LogicalOp> {
-    let idx = registry
-        .indexes_for_property(label, property)
-        .into_iter()
-        .filter(|idx| {
-            idx.index_type == crate::index::IndexType::BTree
-                && idx.properties.len() == 1
-                && idx.filter.is_none()
-        })
-        .min_by_key(|idx| idx.id)?;
+    // Chosen among the registry's own definitions: only the chosen one's
+    // identity and name are copied out.
+    let (index, index_name) = registry.look_at_property(label, property, |covering| {
+        covering
+            .filter(|idx| {
+                idx.index_type == crate::index::IndexType::BTree
+                    && idx.properties.len() == 1
+                    && idx.filter.is_none()
+            })
+            .min_by_key(|idx| idx.id)
+            .map(|idx| (idx.id, idx.to_string()))
+    })?;
     Some(LogicalOp::IndexScan {
         variable: variable.to_string(),
         label: label.to_string(),
-        index: idx.id,
-        index_name: idx.to_string(),
+        index,
+        index_name,
         property: property.to_string(),
         value_expr: value_expr.clone(),
     })

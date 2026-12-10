@@ -250,6 +250,10 @@ harness = false
 required-features = ["replication"]
 
 [[bench]]
+name = "statement_alloc_sites"
+harness = false
+
+[[bench]]
 name = "replicated_read"
 harness = false
 required-features = ["replication"]

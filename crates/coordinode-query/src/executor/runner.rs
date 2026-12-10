@@ -3601,6 +3601,9 @@ impl<'a> ExecutionContext<'a> {
                 std::slice::from_ref(value),
                 &self.budget,
             )? {
+                // The steady state, one scope: its list is the answer, kept
+                // as the scan made it rather than copied into another.
+                Some(ids) if found.is_empty() => found = ids,
                 Some(ids) => found.extend(ids),
                 None => return Ok(Err(IndexUnanswered::NotServing)),
             }

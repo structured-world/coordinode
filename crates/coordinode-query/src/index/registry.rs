@@ -1278,6 +1278,24 @@ impl IndexRegistry {
         self.defs_where(|idx| idx.label == label && idx.properties.iter().any(|p| p == property))
     }
 
+    /// What `look` makes of the indexes covering `property` of `label`,
+    /// borrowed under the catalog's read lock: no definition is copied for
+    /// a reader that keeps only a few of their fields.
+    pub fn look_at_property<R>(
+        &self,
+        label: &str,
+        property: &str,
+        look: impl FnOnce(&mut dyn Iterator<Item = &IndexDefinition>) -> R,
+    ) -> R {
+        let catalog = self.indexes.read();
+        let mut covering = catalog
+            .by_id
+            .values()
+            .map(|r| &*r.def)
+            .filter(|idx| idx.label == label && idx.properties.iter().any(|p| p == property));
+        look(&mut covering)
+    }
+
     /// The index the name `name` binds (owned clone).
     pub fn get(&self, name: &str) -> Option<IndexDefinition> {
         let catalog = self.indexes.read();
