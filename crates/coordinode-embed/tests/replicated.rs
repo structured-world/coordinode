@@ -1438,6 +1438,50 @@ async fn a_schema_package_is_published_through_the_group() {
     assert!(result.is_ok(), "TIMED OUT");
 }
 
+/// A lone writer's first catalog change in a namespace it just created is
+/// never refused: the namespace's own catalog work (its label lookup, whose
+/// identities come from the allocator a STRICT label's proof takes from too)
+/// is done before the namespace serves the change, not beside it. Each round
+/// creates a fresh namespace and publishes two STRICT labels into it at once.
+#[cfg(feature = "tenancy")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lone_writers_first_publication_in_a_fresh_namespace_is_not_refused() {
+    use coordinode_core::schema::definition::{LabelSchema, PropertyDef, PropertyType, SchemaMode};
+    use coordinode_embed::{Intent, LabelDeclaration, SchemaPackage};
+
+    let strict = |name: &str, property: &str| {
+        let mut schema = LabelSchema::new_node_id(name);
+        schema.set_mode(SchemaMode::Strict);
+        schema.add_property(PropertyDef::new(property, PropertyType::String));
+        LabelDeclaration {
+            schema,
+            intent: Intent::Ensure,
+        }
+    };
+    let result = tokio::time::timeout(TEST_TIMEOUT, async {
+        let dir = tempfile::tempdir().unwrap();
+        let host = ReplicatedDatabase::open(&storage(dir.path()), MemberOptions::new(1), None)
+            .await
+            .unwrap();
+        for round in 0..20 {
+            let name = format!("fresh{round}");
+            host.database().read().create_namespace(&name).unwrap();
+            let session = host.member().served_database().in_namespace(&name).unwrap();
+            let published = session
+                .read()
+                .publish_schema(SchemaPackage {
+                    labels: vec![strict("SwEvent", "event_id"), strict("SwNode", "state")],
+                    ..SchemaPackage::default()
+                })
+                .unwrap_or_else(|e| panic!("round {round}: {e}"));
+            assert!(published.committed, "round {round}");
+        }
+        host.shutdown().await.unwrap();
+    })
+    .await;
+    assert!(result.is_ok(), "TIMED OUT");
+}
+
 /// A namespace created on the leader is in every member's catalog once the
 /// group applies it: a session of it opens on a follower and reads what was
 /// written in it on the leader, and nothing of the members' own namespace.

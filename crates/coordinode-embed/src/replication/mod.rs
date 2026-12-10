@@ -580,6 +580,20 @@ fn serve_beside(
     (database, tasks)
 }
 
+/// Give `database`'s namespace its label lookup before it serves a command,
+/// when this member leads: a lookup provisioned by the background work
+/// instead would take its identities from the index allocator beside a
+/// client's catalog change and refuse it. A member that does not lead, or a
+/// provisioning that fails, leaves it to that background work, which retries.
+fn ensure_label_lookup_while_leading(node: &Arc<RaftNode>, database: &Arc<RwLock<Database>>) {
+    if node.current_leader() != Some(node.node_id()) {
+        return;
+    }
+    if let Err(e) = database.read().ensure_label_lookup() {
+        tracing::warn!(%e, "the namespace's label lookup was not provisioned at open");
+    }
+}
+
 /// Start what `database` does while its member leads (finishing interrupted
 /// index builds, dispatching AFTER COMMIT triggers when the member has
 /// peers) and the follower bringing its index definitions live.
@@ -816,6 +830,7 @@ impl Member {
         tracing::debug!(target: "coordinode::startup", ?leader, term, "leadership known");
         database.set_execution_tenure(node.node_id(), leader, term);
         let (database, tasks) = serve_beside(node, database, &self.stop.subscribe());
+        ensure_label_lookup_while_leading(node, &database);
         self.background.extend(tasks);
         // The namespaces it serves close their trees once idle, on the
         // session bound's own idle time.
@@ -844,6 +859,7 @@ impl Member {
                 // stop closes every session.
                 let (stop_tx, stop) = tokio::sync::watch::channel(false);
                 let (session, mut tasks) = serve_beside(&node, session, &stop);
+                ensure_label_lookup_while_leading(&node, &session);
                 let mut followers = Vec::new();
                 if let Some(interval) = work.trigger_interval.get() {
                     let (more, follower) =

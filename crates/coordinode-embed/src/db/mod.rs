@@ -4402,6 +4402,23 @@ impl Database {
         }
     }
 
+    /// Give the namespace its label lookup now, if its catalog has none:
+    /// the catalog work a namespace's first open does, done before the
+    /// namespace serves its first command, so it is never a concurrent change
+    /// that refuses one. The lookup's build runs on as
+    /// [`Self::resume_interrupted_index_builds`] would run it.
+    ///
+    /// # Errors
+    ///
+    /// The catalog could not be read or written, this member takes no writes,
+    /// or the build could not start.
+    pub fn ensure_label_lookup(&self) -> Result<(), DatabaseError> {
+        self.index_builds
+            .provision_label_lookup()
+            .map(|_| ())
+            .map_err(DatabaseError::Other)
+    }
+
     /// Take up every index build an earlier process left without an
     /// outcome, on this process's executor, and wait for them: a build of a
     /// new index whose statement never returned is filled and published, its
