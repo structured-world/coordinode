@@ -4620,6 +4620,12 @@ impl<'a> ExecutionContext<'a> {
         // `at` is chosen from it.
         let mut held = budget.empty_charge();
         let mut versions: Vec<(i64, NodeRecord)> = Vec::new();
+        // Copies serve a reader of the current knowledge whose transaction
+        // has not written the node itself; with copies off none is read,
+        // dropped or built.
+        let copies = self.history_at.is_none()
+            && self.engine.temporal_node_copies()
+            && !coordinode_modality::node::copy::writes_timeline(&self.txn, self.shard_id, node_id);
         if let Some(known_at) = self.history_at {
             LocalNodeStore::versions_known_at(
                 self.engine,
@@ -4633,22 +4639,28 @@ impl<'a> ExecutionContext<'a> {
             use coordinode_modality::node::copy::{self, CopyRead};
             // The node's copy answers when its evidence holds for this
             // reader; a stale one is dropped, and the timeline answers.
-            match copy::read(&self.txn, self.shard_id, node_id, at)? {
-                CopyRead::Hit { base, record } => {
-                    let mut chosen = budget.empty_charge();
-                    chosen.grow(record.held_bytes())?;
-                    return Ok((
-                        crate::executor::temporal_read::StateAt::Positive {
-                            valid_from: base,
-                            record,
-                        },
-                        chosen,
-                    ));
+            if copies {
+                match copy::read(&self.txn, self.shard_id, node_id, at)? {
+                    CopyRead::Hit { base, record } => {
+                        let mut chosen = budget.empty_charge();
+                        chosen.grow(record.held_bytes())?;
+                        return Ok((
+                            crate::executor::temporal_read::StateAt::Positive {
+                                valid_from: base,
+                                record,
+                            },
+                            chosen,
+                        ));
+                    }
+                    CopyRead::Stale => {
+                        // Dropping it is housekeeping: the timeline answers
+                        // whether or not the drop lands.
+                        if let Err(e) = copy::evict(self.engine, self.shard_id, node_id) {
+                            tracing::debug!(%e, node = node_id.as_raw(), "a stale temporal node copy was not dropped");
+                        }
+                    }
+                    CopyRead::Miss => {}
                 }
-                CopyRead::Stale => {
-                    copy::evict(self.engine, self.shard_id, node_id)?;
-                }
-                CopyRead::Miss => {}
             }
             let prefix = LocalNodeStore.version_prefix(self.shard_id, node_id);
             LocalNodeStore.prefix_for_each(&self.txn, &prefix, &self.budget, |key, value| {
@@ -4658,26 +4670,37 @@ impl<'a> ExecutionContext<'a> {
                 push_version(&mut versions, &mut held, valid_from, value)
             })?;
         }
+        // What a copy of the state at `at` covers, from the versions just
+        // read on this snapshot, before choosing the state consumes them.
+        let coverage = copies
+            .then(|| {
+                coordinode_modality::node::timeline::covering(
+                    &versions,
+                    at,
+                    coordinode_modality::node::timeline::TimelineFields {
+                        valid_to: fields.valid_to,
+                        deleted: fields.deleted,
+                    },
+                )
+            })
+            .flatten();
         let state = crate::executor::temporal_read::state_at(versions, at, fields);
         let mut chosen = budget.empty_charge();
-        if let crate::executor::temporal_read::StateAt::Positive { record, .. } = &state {
+        if let crate::executor::temporal_read::StateAt::Positive { record, valid_from } = &state {
             held.transfer(record.held_bytes(), &mut chosen)?;
-            // The next read of this state takes it from a copy. A fill that
-            // fails or finds nothing to copy changes nothing logical.
-            if self.history_at.is_none() && self.engine.temporal_node_copies() {
-                let copy_fields = coordinode_modality::node::timeline::TimelineFields {
-                    valid_to: fields.valid_to,
-                    deleted: fields.deleted,
-                };
-                if let Err(e) = coordinode_modality::node::copy::fill(
-                    self.engine,
+            // The next read of this state takes it from a copy, built from
+            // this very read. A fill that fails changes nothing logical.
+            if let Some(coverage) = coverage
+                && coverage.base == *valid_from
+                && let Err(e) = coordinode_modality::node::copy::fill(
+                    &self.txn,
                     self.shard_id,
                     node_id,
-                    at,
-                    copy_fields,
-                ) {
-                    tracing::debug!(%e, node = node_id.as_raw(), "a temporal node copy was not filled");
-                }
+                    coverage,
+                    record,
+                )
+            {
+                tracing::debug!(%e, node = node_id.as_raw(), "a temporal node copy was not filled");
             }
         }
         Ok((state, chosen))

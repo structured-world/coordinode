@@ -18,7 +18,7 @@ use coordinode_storage::engine::core::StorageEngine;
 use coordinode_storage::engine::partition::Partition;
 use coordinode_storage::engine::transaction::Transaction;
 
-use super::timeline::{self, PieceState, TimelineFields};
+use super::timeline::Coverage;
 use crate::error::{StoreError, StoreResult};
 
 fn undecodable(message: &str) -> StoreError {
@@ -81,11 +81,7 @@ pub enum CopyRead {
 ///
 /// A storage failure, or a copy that does not decode.
 pub fn read(txn: &Transaction, shard_id: u16, node_id: NodeId, at: i64) -> StoreResult<CopyRead> {
-    if txn
-        .staged_stamped(Partition::NodeHistory, &revision_prefix(shard_id, node_id))
-        .next()
-        .is_some()
-    {
+    if writes_timeline(txn, shard_id, node_id) {
         return Ok(CopyRead::Miss);
     }
     let Some(bytes) = txn.read_untracked(Partition::Node, &encode_node_key(shard_id, node_id))?
@@ -119,52 +115,57 @@ pub fn read(txn: &Transaction, shard_id: u16, node_id: NodeId, at: i64) -> Store
     })
 }
 
-/// Build the copy of `node_id`'s state valid at `at` from its timeline as
-/// it stands now and keep it under the node's key, unless that key holds an
-/// ordinary record. Returns whether a copy was kept: none is for an instant
-/// with no positive state. A correction committed while the copy was built
-/// leaves it stale, never wrong.
+/// Whether `txn` itself staged a change of `node_id`'s timeline: then what it
+/// reads of the node is its own, not yet committed, and no copy shared with
+/// other readers is read or built from it.
+pub fn writes_timeline(txn: &Transaction, shard_id: u16, node_id: NodeId) -> bool {
+    txn.staged_stamped(Partition::NodeHistory, &revision_prefix(shard_id, node_id))
+        .next()
+        .is_some()
+}
+
+/// Keep under `node_id`'s key a copy of `record`, the state `txn` resolved
+/// from the node's timeline over `coverage`, stating the newest revision of
+/// the timeline `txn`'s snapshot holds. Nothing is kept when `txn` wrote the
+/// node's timeline itself, when the snapshot holds no revision, when the key
+/// holds an ordinary record, or when it holds a copy of a newer revision.
+/// Returns whether a copy was kept. A correction committed after the
+/// snapshot leaves the copy stale, never wrong.
 ///
 /// # Errors
 ///
-/// A storage failure or a version that does not decode.
+/// A storage failure, or a record that does not encode.
 pub fn fill(
-    engine: &StorageEngine,
+    txn: &Transaction,
     shard_id: u16,
     node_id: NodeId,
-    at: i64,
-    fields: TimelineFields,
+    coverage: Coverage,
+    record: &NodeRecord,
 ) -> StoreResult<bool> {
-    let key = encode_node_key(shard_id, node_id);
-    if let Some(current) = engine.get(Partition::Node, &key)?
-        && !is_node_copy(&current)
-    {
+    if writes_timeline(txn, shard_id, node_id) {
         return Ok(false);
     }
-    let view = engine.snapshot();
-    // The revision first, then the timeline at the same view: the copy
-    // states the revision it was built from.
-    let Some(revision) = latest_revision(engine, Some(view), shard_id, node_id)? else {
+    let engine = txn.engine();
+    let Some(revision) = latest_revision(engine, txn.snapshot(), shard_id, node_id)? else {
         return Ok(false);
     };
-    let versions = timeline::versions_at(engine, view, shard_id, node_id)?;
-    let pieces = timeline::pieces_of(versions, fields);
-    let Some(piece) = pieces
-        .into_iter()
-        .find(|p| p.from.is_none_or(|f| f <= at) && p.until.is_none_or(|u| at < u))
-    else {
-        return Ok(false);
-    };
-    let (PieceState::Positive(record), Some(base)) = (piece.state, piece.base) else {
-        return Ok(false);
-    };
+    let key = encode_node_key(shard_id, node_id);
+    if let Some(current) = engine.get(Partition::Node, &key)? {
+        if !is_node_copy(&current) {
+            return Ok(false);
+        }
+        // A copy of a newer revision serves more readers than this one would.
+        if NodeCopy::decode(&current).is_ok_and(|held| held.revision > revision) {
+            return Ok(false);
+        }
+    }
     let record = record
         .to_msgpack()
         .map_err(|e| undecodable(&e.to_string()))?;
     let copy = NodeCopy {
-        from: piece.from,
-        until: piece.until,
-        base,
+        from: coverage.from,
+        until: coverage.until,
+        base: coverage.base,
         revision,
         record,
     };

@@ -1142,6 +1142,22 @@ fn copy_read(db: &TestDb, id: NodeId, at: i64) -> Result<Option<NodeRecord>, &'s
     }
 }
 
+/// Fill `id`'s copy for the state at `at` the way a reader does: from the
+/// versions `txn` reads on its own snapshot. Returns whether one was kept;
+/// `false` too when the state at `at` is not positive.
+fn fill_from(txn: &Transaction<'_>, id: NodeId, at: i64) -> bool {
+    let fields = super::timeline::TimelineFields::default();
+    let versions = super::timeline::versions(txn, 0, id).expect("versions");
+    let Some(coverage) = super::timeline::covering(&versions, at, fields) else {
+        return false;
+    };
+    let (_, record) = versions
+        .iter()
+        .find(|(vf, _)| *vf == coverage.base)
+        .expect("the covering version");
+    super::copy::fill(txn, 0, id, coverage, record).expect("fill")
+}
+
 /// A filled copy serves the state valid at an instant it covers and
 /// nothing outside it; a correction committed after the fill makes it stale
 /// on the spot, a refill serves the corrected state, and with every copy
@@ -1159,7 +1175,7 @@ fn a_copy_serves_while_its_revision_is_the_newest() {
             .expect("v2");
     });
     assert_eq!(copy_read(&db, id, 1500), Ok(None), "nothing filled yet");
-    assert!(super::copy::fill(&db.engine, 0, id, 1500, fields).expect("fill"));
+    assert!(fill_from(&db.read(), id, 1500));
     assert_eq!(
         copy_read(&db, id, 1500).map(|r| r.and_then(|r| r.primary_label())),
         Ok(Some(mark("old")))
@@ -1180,7 +1196,7 @@ fn a_copy_serves_while_its_revision_is_the_newest() {
         StateEnd::Ends(2000),
         "the timeline answers with every copy gone"
     );
-    assert!(super::copy::fill(&db.engine, 0, id, 1500, fields).expect("refill"));
+    assert!(fill_from(&db.read(), id, 1500), "refill");
     assert_eq!(
         copy_read(&db, id, 1500).map(|r| r.and_then(|r| r.primary_label())),
         Ok(Some(mark("corrected")))
@@ -1188,10 +1204,12 @@ fn a_copy_serves_while_its_revision_is_the_newest() {
 }
 
 /// A reader whose snapshot predates the copy's revision, and a transaction
-/// that writes the node's timeline itself, read the timeline, not the copy.
+/// that writes the node's timeline itself, read the timeline, not the copy;
+/// that transaction builds no copy from its own uncommitted state either,
+/// and a fill from an older snapshot does not replace a copy of a newer
+/// revision.
 #[test]
 fn a_copy_does_not_serve_a_reader_it_was_not_built_for() {
-    use super::timeline::TimelineFields;
     let db = open();
     let id = NodeId::from_raw(61);
     db.write(|s, t| {
@@ -1203,11 +1221,20 @@ fn a_copy_does_not_serve_a_reader_it_was_not_built_for() {
         s.put_temporal(t, 0, id, 3000, &rec("b"), open_ended())
             .expect("v2");
     });
-    assert!(super::copy::fill(&db.engine, 0, id, 1500, TimelineFields::default()).expect("fill"));
+    assert!(fill_from(&db.read(), id, 1500));
     assert!(matches!(
         super::copy::read(&older, 0, id, 1500).expect("read"),
         super::copy::CopyRead::Miss
     ));
+    assert!(
+        !fill_from(&older, id, 1500),
+        "an older snapshot does not replace the newer copy"
+    );
+    assert_eq!(
+        copy_read(&db, id, 1500).map(|r| r.and_then(|r| r.primary_label())),
+        Ok(Some(mark("a"))),
+        "the newer copy still serves"
+    );
     let mut writer = db.read();
     LocalNodeStore
         .put_temporal(&mut writer, 0, id, 1200, &rec("c"), open_ended())
@@ -1216,25 +1243,47 @@ fn a_copy_does_not_serve_a_reader_it_was_not_built_for() {
         super::copy::read(&writer, 0, id, 1500).expect("read"),
         super::copy::CopyRead::Miss
     ));
+    assert!(
+        !fill_from(&writer, id, 1300),
+        "no copy is built from a transaction's own uncommitted state"
+    );
+    assert_eq!(
+        copy_read(&db, id, 1300).map(|r| r.and_then(|r| r.primary_label())),
+        Ok(Some(mark("a"))),
+        "the committed copy is untouched"
+    );
 }
 
 /// A fill never writes over an ordinary node's record, and a copy is no
 /// ordinary record to the node store's readers.
 #[test]
 fn a_copy_is_no_ordinary_record() {
-    use super::timeline::TimelineFields;
     let db = open();
     let plain = NodeId::from_raw(62);
     db.write(|s, t| s.put(t, 0, plain, &rec("plain")).expect("put"));
-    assert!(!super::copy::fill(&db.engine, 0, plain, 0, TimelineFields::default()).expect("fill"));
+    let coverage = super::timeline::Coverage {
+        from: None,
+        until: None,
+        base: 0,
+    };
+    assert!(
+        !super::copy::fill(&db.read(), 0, plain, coverage, &rec("other")).expect("fill"),
+        "no revision of a plain node: nothing to copy"
+    );
+    assert_eq!(
+        LocalNodeStore
+            .get(&db.read(), 0, plain)
+            .expect("get")
+            .and_then(|r| r.primary_label()),
+        Some(mark("plain")),
+        "the ordinary record is untouched"
+    );
     let temporal = NodeId::from_raw(63);
     db.write(|s, t| {
         s.put_temporal(t, 0, temporal, 0, &rec("t"), open_ended())
             .expect("v1");
     });
-    assert!(
-        super::copy::fill(&db.engine, 0, temporal, 5, TimelineFields::default()).expect("fill")
-    );
+    assert!(fill_from(&db.read(), temporal, 5));
     let read = db.read();
     assert!(
         LocalNodeStore
