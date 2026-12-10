@@ -49,10 +49,16 @@ fn open_limited(dir: &std::path::Path, hard_limit: u64) -> TestDb {
             .with_hard_limit_bytes(hard_limit)
             .with_recovery_reserve_bytes(0),
     ]);
+    let engine = Arc::new(StorageEngine::open(&config).expect("open the store"));
+    // The clock goes on from what the store already committed: a commit
+    // after a reopen is never ordered before one made before it.
+    let committed = engine.coordinator().current_seqno();
     TestDb {
         _fx: None,
-        engine: Arc::new(StorageEngine::open(&config).expect("open the store")),
-        oracle: Arc::new(TimestampOracle::resume_from(Timestamp::from_raw(1 << 40))),
+        engine,
+        oracle: Arc::new(TimestampOracle::resume_from(Timestamp::from_raw(
+            committed.max(1 << 40),
+        ))),
     }
 }
 
@@ -1182,6 +1188,58 @@ fn an_invalid_timeline_plan_stages_nothing() {
             "{plan:?}: nothing staged"
         );
     }
+}
+
+/// A history move is published whole or not at all, across a stop on either
+/// side of its commit: staged and never committed, the reopened store holds
+/// the history as it was, in its old layout; committed, the reopened store
+/// holds the same assertions in the new layout, with nothing left to move.
+#[test]
+fn a_relayout_survives_a_stop_before_and_after_its_commit() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let id = NodeId::from_raw(52);
+    let before;
+    {
+        let db = open_at(dir.path());
+        db.write(|s, t| {
+            s.put_temporal(t, 0, id, 1000, &rec("a"), open_ended(), ENTITY)
+                .expect("v1");
+            s.put_temporal(t, 0, id, 2000, &rec("b"), open_ended(), ENTITY)
+                .expect("v2");
+        });
+        db.write(|s, t| s.delete_temporal(t, 0, id, 2000, ENTITY).expect("removal"));
+        before = assertions_of(&db, id);
+        // Staged, then the store stops with the move never committed.
+        let mut txn = db.read();
+        let moved =
+            LocalNodeStore::relayout_history(&mut txn, 0, id, HistoryLayout::Time).expect("stage");
+        assert_eq!(moved, before.len());
+        drop(txn);
+    }
+    {
+        let db = open_at(dir.path());
+        assert_eq!(assertions_of(&db, id), before, "nothing of the move landed");
+        let (blocks, records, _) = physical_form(&db, id);
+        assert!(blocks > 0 && records == 0, "still in the old layout");
+        assert_eq!(relayout(&db, id, HistoryLayout::Time), before.len());
+        // The store stops right after the move's commit.
+    }
+    let db = open_at(dir.path());
+    assert_eq!(
+        assertions_of(&db, id),
+        before,
+        "the same assertions after the stop"
+    );
+    assert_eq!(
+        physical_form(&db, id),
+        (0, before.len(), 0),
+        "the committed move is all there"
+    );
+    assert_eq!(
+        relayout(&db, id, HistoryLayout::Time),
+        0,
+        "nothing left to move"
+    );
 }
 
 /// A transaction's timeline of a node holds the versions it stages over
