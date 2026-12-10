@@ -1672,6 +1672,11 @@ impl<'a> Transaction<'a> {
     /// OCC tracking). `Some(&Some(v))` = buffered put, `Some(&None)` =
     /// buffered tombstone, `None` = not buffered.
     pub fn buffered(&self, part: Partition, key: &[u8]) -> Option<&Option<Vec<u8>>> {
+        // The probe key is an owned copy; a statement that wrote nothing
+        // answers without making one.
+        if self.write_buffer.is_empty() {
+            return None;
+        }
         self.write_buffer.get(&(part, key.to_vec()))
     }
 
@@ -1701,8 +1706,12 @@ impl<'a> Transaction<'a> {
         part: Partition,
         prefix: &'s [u8],
     ) -> impl Iterator<Item = (&'s [u8], Option<&'s [u8]>)> + 's {
-        self.write_buffer
-            .range((part, prefix.to_vec())..)
+        // The range bound is an owned copy of the prefix; an empty buffer
+        // has no range to find and makes none.
+        let start = (!self.write_buffer.is_empty()).then(|| (part, prefix.to_vec()));
+        start
+            .into_iter()
+            .flat_map(move |start| self.write_buffer.range(start..))
             .take_while(move |((p, k), _)| *p == part && k.starts_with(prefix))
             .map(|((_, k), v)| (k.as_slice(), v.as_deref()))
     }

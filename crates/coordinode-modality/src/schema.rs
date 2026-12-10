@@ -782,12 +782,19 @@ fn encode_label_body(schema: &LabelSchema) -> StoreResult<Vec<u8>> {
 
 /// The binding of `name` as `txn` sees it.
 fn binding_txn(txn: &mut Transaction, name: &str) -> StoreResult<Option<LabelBinding>> {
+    binding_at_key(txn, name, &encode_label_current_revision_key(name))
+}
+
+/// [`binding_txn`] for a caller that already holds the binding's key.
+fn binding_at_key(
+    txn: &mut Transaction,
+    name: &str,
+    key: &[u8],
+) -> StoreResult<Option<LabelBinding>> {
     // Decoded where the stored value is held: no copy of it is made.
-    txn.read_with(
-        Partition::Schema,
-        &encode_label_current_revision_key(name),
-        |bytes| bytes.map(|bytes| decode_binding(name, bytes)).transpose(),
-    )?
+    txn.read_with(Partition::Schema, key, |bytes| {
+        bytes.map(|bytes| decode_binding(name, bytes)).transpose()
+    })?
 }
 
 /// Allocate a new identity for `name` on `txn`, a catalog transaction: the
@@ -1131,7 +1138,7 @@ impl SchemaStore for LocalSchemaStore<'_> {
         // A binding this attempt allocated itself conflicts with any other
         // writer of it, a declaration included.
         let own_pointer = txn.buffered(Partition::Schema, &pointer_key).is_some();
-        let binding = binding_txn(txn, name)?;
+        let binding = binding_at_key(txn, name, &pointer_key)?;
         let revision = binding.map_or(0, |b| b.declared_revision());
         let Some(binding) = binding.filter(|_| revision != 0) else {
             if !own_pointer {
