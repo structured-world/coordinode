@@ -8500,32 +8500,25 @@ impl StorageEngine {
     ///
     /// The write itself fails.
     pub fn put_optional(&self, part: Partition, key: &[u8], value: &[u8]) -> StorageResult<bool> {
-        use crate::engine::footprint::Admit;
-        let _admitted = if self.footprints.is_empty() {
-            crate::engine::footprint::Admitted::default()
-        } else {
-            if self.space.admit_free_space().is_err() {
-                return Ok(false);
-            }
-            let bytes = crate::engine::footprint::footprint_of((key.len() + value.len()) as u64, 1);
-            match self.footprints.admit(bytes, Admit::Client.on_this_thread()) {
-                Ok(admitted) => admitted,
-                Err(_) => return Ok(false),
-            }
+        let Some(_admitted) = self.admit_optional((key.len() + value.len()) as u64)? else {
+            return Ok(false);
         };
         self.write_point(part, key, value)?;
         Ok(true)
     }
 
-    /// The working set of the bound namespace's derived copies, locked.
+    /// The working set of the bound namespace's derived copies, locked, or
+    /// `None` while another caller holds it: work on optional copies is
+    /// skipped rather than waited for.
     ///
     /// # Errors
     ///
     /// The engine is bound to no namespace.
-    pub fn copy_book(
+    pub fn try_copy_book(
         &self,
-    ) -> StorageResult<parking_lot::MutexGuard<'_, crate::engine::copy_book::CopyBook>> {
-        Ok(self.bound()?.set.copy_book().lock())
+    ) -> StorageResult<Option<parking_lot::MutexGuard<'_, crate::engine::copy_book::CopyBook>>>
+    {
+        Ok(self.bound()?.set.copy_book().try_lock())
     }
 
     /// Write `value` at `key` of `part`, its admission already granted.
@@ -8647,6 +8640,47 @@ impl StorageEngine {
             [part],
             crate::engine::footprint::footprint_of(key.len() as u64, 1),
         )?;
+        self.delete_point(part, key)
+    }
+
+    /// Delete an optional record (a derived copy nothing depends on) at
+    /// `key` of `part`, unless the owned footprint has no room for the
+    /// tombstone now: then nothing is written and `false` is answered,
+    /// before any reclamation the delete would otherwise wait for.
+    ///
+    /// # Errors
+    ///
+    /// The delete itself fails.
+    pub fn delete_optional(&self, part: Partition, key: &[u8]) -> StorageResult<bool> {
+        let Some(_admitted) = self.admit_optional(key.len() as u64)? else {
+            return Ok(false);
+        };
+        self.delete_point(part, key)?;
+        Ok(true)
+    }
+
+    /// Admit an optional write of about `bytes` on the owned footprint with
+    /// no reclamation: `None` when it does not fit now.
+    fn admit_optional(
+        &self,
+        bytes: u64,
+    ) -> StorageResult<Option<crate::engine::footprint::Admitted>> {
+        use crate::engine::footprint::Admit;
+        if self.footprints.is_empty() {
+            return Ok(Some(crate::engine::footprint::Admitted::default()));
+        }
+        if self.space.admit_free_space().is_err() {
+            return Ok(None);
+        }
+        let bytes = crate::engine::footprint::footprint_of(bytes, 1);
+        Ok(self
+            .footprints
+            .admit(bytes, Admit::Client.on_this_thread())
+            .ok())
+    }
+
+    /// Delete `key` of `part`, its admission already granted.
+    fn delete_point(&self, part: Partition, key: &[u8]) -> StorageResult<()> {
         let mut buf = Vec::new();
         // A generation with no installation here holds nothing to delete.
         if let Some(stored) = self.stored_key(part, key, &mut buf) {

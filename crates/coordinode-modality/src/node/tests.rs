@@ -32,16 +32,19 @@ fn open() -> TestDb {
 /// A durable store in `dir`, opened again by every call: what survives a
 /// reopen. Its clock resumes far past anything an earlier open committed.
 fn open_at(dir: &std::path::Path) -> TestDb {
+    open_limited(dir, 0)
+}
+
+/// [`open_at`] with its endpoint held to `hard_limit` bytes (0: none).
+fn open_limited(dir: &std::path::Path, hard_limit: u64) -> TestDb {
     use coordinode_storage::engine::config::{
         Durability, EndpointConfig, Media, StorageConfig, Tier,
     };
-    let config = StorageConfig::with_endpoints(vec![EndpointConfig::new(
-        "default",
-        dir,
-        Media::Hdd,
-        Durability::Durable,
-        Tier::Warm,
-    )]);
+    let config = StorageConfig::with_endpoints(vec![
+        EndpointConfig::new("default", dir, Media::Hdd, Durability::Durable, Tier::Warm)
+            .with_hard_limit_bytes(hard_limit)
+            .with_recovery_reserve_bytes(0),
+    ]);
     TestDb {
         _fx: None,
         engine: Arc::new(StorageEngine::open(&config).expect("open the store")),
@@ -1561,12 +1564,20 @@ fn stored_copy_bytes(db: &TestDb) -> u64 {
         .sum()
 }
 
+/// Fill `id`'s copy within `budget` once the copies stored before the open
+/// are counted: while the count runs (a portion per fill) fills are skipped,
+/// and a few fills finish it for the small stores of these tests.
+fn fill_once_counted(db: &TestDb, id: NodeId, at: i64, budget: u64) -> bool {
+    (0..8).any(|_| fill_within(&db.read(), id, at, budget))
+}
+
 /// The namespace's copies stay within their budget while the working set
 /// changes: two disjoint sets of nodes read one after the other, with the
 /// store reopened between them, never leave more copy bytes than the budget,
 /// the second set's reads push the first set's copies out though nobody
 /// reads those again, and after the reopen the copies already stored count
-/// against the budget rather than being written over a zeroed count.
+/// against the budget rather than being written over a zeroed count: until
+/// they are counted, no new copy is added and reads answer from the history.
 #[test]
 fn copies_stay_within_their_budget_across_working_sets_and_a_reopen() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -1581,10 +1592,9 @@ fn copies_stay_within_their_budget_across_working_sets_and_a_reopen() {
                     .expect("version");
             }
         });
-        // Room for about ten copies.
-        assert!(fill_within(&db.read(), first[0], 1500, u64::MAX));
+        // Room for about ten copies, measured on the first one kept.
+        assert!(fill_once_counted(&db, first[0], 1500, u64::MAX));
         budget = stored_copy_bytes(&db) * 10;
-        super::copy::evict(&db.engine, 0, first[0]).expect("evict");
         for id in &first {
             assert!(
                 fill_within(&db.read(), *id, 1500, budget),
@@ -1599,6 +1609,15 @@ fn copies_stay_within_their_budget_across_working_sets_and_a_reopen() {
         carried > 0 && carried <= budget,
         "the first set's copies are still stored"
     );
+    // The count after the open runs a portion per fill: the first fill only
+    // counts, adds nothing, and the read it follows answers from the history.
+    assert!(!fill_within(&db.read(), second[0], 1500, budget));
+    assert_eq!(
+        stored_copy_bytes(&db),
+        carried,
+        "nothing added while counting"
+    );
+    assert!(fill_once_counted(&db, second[0], 1500, budget));
     for id in &second {
         assert!(fill_within(&db.read(), *id, 1500, budget));
         assert!(
@@ -1623,10 +1642,91 @@ fn copies_stay_within_their_budget_across_working_sets_and_a_reopen() {
     );
 }
 
+/// One node read again and again over two valid intervals of one revision
+/// is refilled each time, and its copy holds one place: the working set
+/// stays one copy, its bytes those of the last fill.
+#[test]
+fn refilling_one_key_keeps_one_copy() {
+    let db = open();
+    let id = NodeId::from_raw(70);
+    db.write(|s, t| {
+        s.put_temporal(t, 0, id, 1000, &rec("one"), open_ended(), ENTITY)
+            .expect("v1");
+        s.put_temporal(t, 0, id, 2000, &rec("two"), open_ended(), ENTITY)
+            .expect("v2");
+    });
+    assert!(fill_once_counted(&db, id, 1500, super::copy::COPY_BUDGET));
+    for round in 0..200 {
+        let at = if round % 2 == 0 { 2500 } else { 1500 };
+        assert!(fill_within(&db.read(), id, at, super::copy::COPY_BUDGET));
+        let book = db.engine.try_copy_book().expect("bound").expect("free");
+        assert_eq!(book.len(), 1, "round {round}: one copy");
+        assert_eq!(book.bytes(), stored_copy_bytes(&db), "round {round}");
+    }
+}
+
+/// A fill that must drop an older copy to make room, when the store has no
+/// room for the drop's tombstone, is skipped: the older copy stays, still
+/// counted, nothing passes the budget, and the read answers from the
+/// history. Once room is back the fill makes its room and keeps its copy.
+#[test]
+fn a_fill_whose_drop_finds_no_room_is_skipped() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = open_limited(dir.path(), 64 << 20);
+    let (a, b) = (NodeId::from_raw(80), NodeId::from_raw(81));
+    db.write(|s, t| {
+        for id in [a, b] {
+            s.put_temporal(t, 0, id, 1000, &rec("state"), open_ended(), ENTITY)
+                .expect("version");
+        }
+    });
+    assert!(fill_once_counted(&db, a, 1500, u64::MAX));
+    // Room for one copy: `b`'s fill must drop `a`'s.
+    let budget = stored_copy_bytes(&db);
+    let footprint = std::sync::Arc::clone(
+        db.engine
+            .footprints()
+            .get("default")
+            .expect("the limited endpoint"),
+    );
+    let mut held = Vec::new();
+    while let Ok(admission) =
+        footprint.admit(4096, coordinode_storage::engine::footprint::Admit::Client)
+    {
+        held.push(admission);
+    }
+    assert!(
+        !fill_within(&db.read(), b, 1500, budget),
+        "skipped: the drop it needs has no room"
+    );
+    assert_eq!(
+        stored_copy_bytes(&db),
+        budget,
+        "a's copy stays, within the budget"
+    );
+    assert_eq!(
+        copy_read(&db, a, 1500).map(|r| r.and_then(|r| r.primary_label())),
+        Ok(Some(mark("state"))),
+        "a's copy still serves"
+    );
+    assert_eq!(
+        LocalNodeStore
+            .get_at(&db.read(), 0, b, 1500)
+            .expect("read")
+            .and_then(|r| r.primary_label()),
+        Some(mark("state")),
+        "b answers from the history"
+    );
+    drop(held);
+    assert!(fill_within(&db.read(), b, 1500, budget), "room is back");
+    assert!(stored_copy_bytes(&db) <= budget);
+    assert_eq!(copy_read(&db, a, 1500), Ok(None), "a's copy made room");
+}
+
 /// A filled copy serves the state valid at an instant it covers and
 /// nothing outside it; a correction committed after the fill makes it stale
 /// on the spot, a refill serves the corrected state, and with every copy
-/// evicted the timeline still answers the same state. The same in every
+/// stale the timeline answers the same state. The same in every
 /// history layout: each one marks the commit as a new revision.
 #[test]
 fn a_copy_serves_while_its_revision_is_the_newest() {
@@ -1663,16 +1763,14 @@ fn a_copy_serves_while_its_revision_is_the_newest_in(layout: HistoryLayout) {
             .expect("correction");
     });
     assert_eq!(copy_read(&db, id, 1500), Err("stale"), "{layout:?}");
-    assert!(super::copy::evict(&db.engine, 0, id).expect("evict"));
-    assert_eq!(copy_read(&db, id, 1500), Ok(None));
     assert_eq!(
         LocalNodeStore
             .state_end_at(&db.read(), 0, id, 1500, fields)
             .expect("timeline"),
         StateEnd::Ends(2000),
-        "the timeline answers with every copy gone"
+        "the timeline answers past the stale copy"
     );
-    assert!(fill_from(&db.read(), id, 1500), "refill");
+    assert!(fill_from(&db.read(), id, 1500), "a refill replaces it");
     assert_eq!(
         copy_read(&db, id, 1500).map(|r| r.and_then(|r| r.primary_label())),
         Ok(Some(mark("corrected")))

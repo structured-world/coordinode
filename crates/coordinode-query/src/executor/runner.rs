@@ -4672,14 +4672,10 @@ impl<'a> ExecutionContext<'a> {
                             chosen,
                         ));
                     }
-                    CopyRead::Stale => {
-                        // Dropping it is housekeeping: the timeline answers
-                        // whether or not the drop lands.
-                        if let Err(e) = copy::evict(self.engine, self.shard_id, node_id) {
-                            tracing::debug!(%e, node = node_id.as_raw(), "a stale temporal node copy was not dropped");
-                        }
-                    }
-                    CopyRead::Miss => {}
+                    // A stale copy is not dropped here: by the time a drop
+                    // landed a fresh copy may hold the key. The fill after
+                    // this read replaces it.
+                    CopyRead::Stale | CopyRead::Miss => {}
                 }
             }
             let prefix = LocalNodeStore.version_prefix(self.shard_id, node_id);

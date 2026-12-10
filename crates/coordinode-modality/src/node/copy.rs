@@ -136,24 +136,44 @@ pub fn read(txn: &Transaction, shard_id: u16, node_id: NodeId, at: i64) -> Store
 /// stay the physical bound, and a copy that does not fit them is not written.
 pub const COPY_BUDGET: u64 = 64 << 20;
 
-/// Count the copies stored before this process opened the namespace into
-/// `book`: one per temporal node at most, found from the timeline revision
-/// marks, one seek per node, with no walk of ordinary node records.
-fn count_stored(
+/// Temporal nodes one fill checks for a stored copy while the copies stored
+/// before the open are still being counted: a bounded step on the read that
+/// carries it, the count going on with later fills.
+const COUNT_PORTION: usize = 64;
+
+/// Copies one fill drops at most to make room: a fill that would need more
+/// is skipped, the room made so far kept for the next one.
+const DROPS_PER_FILL: usize = 8;
+
+/// Count the next portion of the copies stored before this process opened
+/// the namespace into `book`: one per temporal node at most, found from the
+/// timeline revision marks, one seek per node, with no walk of ordinary node
+/// records. Resumes where the last portion stopped.
+fn count_portion(
     engine: &StorageEngine,
     book: &mut coordinode_storage::engine::copy_book::CopyBook,
 ) -> StoreResult<()> {
-    let view = engine.snapshot();
-    let mut end = coordinode_core::graph::node_history::REVISION_PREFIX.to_vec();
+    use coordinode_core::graph::node_history::REVISION_PREFIX;
+    use coordinode_storage::engine::copy_book::Counting;
+    let Counting::From(resume) = book.counting() else {
+        return Ok(());
+    };
+    let mut start = if resume.is_empty() {
+        REVISION_PREFIX.to_vec()
+    } else {
+        resume.clone()
+    };
+    let mut end = REVISION_PREFIX.to_vec();
     if let Some(last) = end.last_mut() {
         *last += 1;
     }
-    let mut start = coordinode_core::graph::node_history::REVISION_PREFIX.to_vec();
-    loop {
+    let view = engine.snapshot();
+    for _ in 0..COUNT_PORTION {
         let Some(row) = engine
             .snapshot_range_iter(&view, Partition::NodeHistory, &start, &end)?
             .next()
         else {
+            book.set_counting(Counting::Done);
             return Ok(());
         };
         let (key, _) = row
@@ -179,18 +199,25 @@ fn count_stored(
             *last += 1;
         }
     }
+    book.set_counting(Counting::From(start));
+    Ok(())
 }
 
-/// Drop the copy at `key` if it is still the one recorded with `revision`:
-/// a newer copy of the key, or a record that is no copy, stays.
-fn drop_recorded(engine: &StorageEngine, key: &[u8], revision: u64) -> StoreResult<()> {
-    if let Some(bytes) = engine.get(Partition::Node, key)?
-        && is_node_copy(&bytes)
-        && NodeCopy::decode(&bytes).is_ok_and(|copy| copy.revision == revision)
-    {
-        engine.delete(Partition::Node, key)?;
+/// Drop the copy at `key` if it is still the one recorded with `revision`,
+/// without waiting for the store to reclaim room for the tombstone. Returns
+/// whether the recorded copy is gone (dropped now, or no longer there: a
+/// newer copy of the key, or a record that is no copy, stays); `false` when
+/// the drop could not be written now, the copy still there.
+fn drop_recorded(engine: &StorageEngine, key: &[u8], revision: u64) -> StoreResult<bool> {
+    match engine.get(Partition::Node, key)? {
+        Some(bytes)
+            if is_node_copy(&bytes)
+                && NodeCopy::decode(&bytes).is_ok_and(|copy| copy.revision == revision) =>
+        {
+            Ok(engine.delete_optional(Partition::Node, key)?)
+        }
+        _ => Ok(true),
     }
-    Ok(())
 }
 
 /// Whether `txn` itself staged a change of `node_id`'s timeline: then what it
@@ -209,13 +236,20 @@ pub fn writes_timeline(txn: &Transaction, shard_id: u16, node_id: NodeId) -> boo
 /// reads of the latest data, which a commit between them could make
 /// disagree), when `txn` wrote the node's timeline itself, when the snapshot
 /// holds no revision, when the key holds an ordinary record, or when it holds
-/// a copy of a newer revision. The namespace's copies stay within `budget`
-/// bytes: the oldest filled are dropped first, by key, to make room, and a
-/// copy larger than the budget, or one the store's footprint has no room for
-/// now, is not kept. Returns whether a copy was kept. A correction committed
-/// after the snapshot leaves the copy stale, never wrong; two fills racing
-/// may leave either copy, and a copy whose revision is not the newest serves
-/// no reader.
+/// a copy of a newer revision. A stale copy at the key is replaced.
+///
+/// The namespace's copies stay within `budget` bytes: the oldest filled are
+/// dropped first, by key, to make room, at most a few per fill. Every step
+/// is optional and never waits: a fill is skipped while another caller
+/// changes the working set, while the copies stored before the open are
+/// still being counted (a bounded portion of that count is done here), when
+/// the state is larger than the budget (judged before it is encoded), when
+/// room would take more drops than one fill makes or a drop cannot be
+/// written now, and when the store's footprint has no room for the copy.
+/// The read the fill follows is answered all the same. Returns whether a
+/// copy was kept. A correction committed after the snapshot leaves the copy
+/// stale, never wrong; two fills racing may leave either copy, and a copy
+/// whose revision is not the newest serves no reader.
 ///
 /// # Errors
 ///
@@ -234,33 +268,25 @@ pub fn fill(
     if writes_timeline(txn, shard_id, node_id) {
         return Ok(false);
     }
+    // A state whose decoded size passes the budget is not encoded at all:
+    // its encoding is no smaller than the budget allows either way.
+    if record.held_bytes() > budget {
+        return Ok(false);
+    }
     let engine = txn.engine();
+    let Some(mut book) = engine.try_copy_book()? else {
+        return Ok(false);
+    };
+    if *book.counting() != coordinode_storage::engine::copy_book::Counting::Done {
+        count_portion(engine, &mut book)?;
+        if *book.counting() != coordinode_storage::engine::copy_book::Counting::Done {
+            return Ok(false);
+        }
+    }
     let Some(revision) = latest_revision(engine, Some(view), shard_id, node_id)? else {
         return Ok(false);
     };
     let key = encode_node_key(shard_id, node_id);
-    let record = record
-        .to_msgpack()
-        .map_err(|e| undecodable(&e.to_string()))?;
-    let encoded = NodeCopy {
-        from: coverage.from,
-        until: coverage.until,
-        base: coverage.base,
-        revision,
-        record,
-    }
-    .encode();
-    let weight = (key.len() + encoded.len()) as u64;
-    if weight > budget {
-        return Ok(false);
-    }
-    // The working set changes under the book's lock: the key's current
-    // record is judged, room made and the copy written as one step.
-    let mut book = engine.copy_book()?;
-    if !book.counted() {
-        count_stored(engine, &mut book)?;
-        book.mark_counted();
-    }
     if let Some(current) = engine.get(Partition::Node, &key)? {
         if !is_node_copy(&current) {
             return Ok(false);
@@ -270,36 +296,35 @@ pub fn fill(
             return Ok(false);
         }
     }
+    let encoded = NodeCopy {
+        from: coverage.from,
+        until: coverage.until,
+        base: coverage.base,
+        revision,
+        record: record
+            .to_msgpack()
+            .map_err(|e| undecodable(&e.to_string()))?,
+    }
+    .encode();
+    let weight = (key.len() + encoded.len()) as u64;
+    if weight > budget {
+        return Ok(false);
+    }
     // The key's own copy is replaced, so its bytes count as freed.
+    let mut drops = 0;
     while book.bytes() - book.weight_of(&key) + weight > budget {
-        let Some((oldest, tag)) = book.take_oldest() else {
+        let Some((oldest, tag)) = book.oldest().map(|(k, t)| (k.to_vec(), t)) else {
             break;
         };
-        drop_recorded(engine, &oldest, tag)?;
+        if drops == DROPS_PER_FILL || !drop_recorded(engine, &oldest, tag)? {
+            return Ok(false);
+        }
+        book.forget(&oldest);
+        drops += 1;
     }
     if !engine.put_optional(Partition::Node, &key, &encoded)? {
         return Ok(false);
     }
     book.record(&key, weight, revision);
     Ok(true)
-}
-
-/// Drop `node_id`'s copy, if its key holds one: the timeline keeps every
-/// state, so nothing logical is lost.
-///
-/// # Errors
-///
-/// A storage failure.
-pub fn evict(engine: &StorageEngine, shard_id: u16, node_id: NodeId) -> StoreResult<bool> {
-    let key = encode_node_key(shard_id, node_id);
-    let mut book = engine.copy_book()?;
-    let dropped = match engine.get(Partition::Node, &key)? {
-        Some(current) if is_node_copy(&current) => {
-            engine.delete(Partition::Node, &key)?;
-            true
-        }
-        _ => false,
-    };
-    book.forget(&key);
-    Ok(dropped)
 }
