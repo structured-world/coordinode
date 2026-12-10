@@ -22,11 +22,15 @@ struct TestDb {
 fn open() -> TestDb {
     let fx = coordinode_test_fixtures::engine_for_logic();
     let engine = Arc::clone(&fx.engine);
-    TestDb {
+    let db = TestDb {
         _fx: Some(fx),
         engine,
         oracle: Arc::new(TimestampOracle::resume_from(Timestamp::from_raw(1))),
-    }
+    };
+    // A fresh store's copies are counted at once: fills keep copies from
+    // the first read on.
+    wait_counted(&db);
+    db
 }
 
 /// A durable store in `dir`, opened again by every call: what survives a
@@ -1546,7 +1550,32 @@ fn fill_within(txn: &Transaction<'_>, id: NodeId, at: i64, budget: u64) -> bool 
         until: versions.get(held + 1).map(|(vf, _)| *vf),
         base: *base,
     };
-    super::copy::fill(txn, 0, id, coverage, record, budget).expect("fill")
+    let memory = coordinode_core::budget::QueryBudget::new(1 << 30);
+    super::copy::fill(txn, 0, id, coverage, record, budget, &memory).expect("fill")
+}
+
+/// Wait until the storage maintenance has counted the copies the store
+/// held at its open: fills add no copy before that.
+fn wait_counted(db: &TestDb) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        db.engine.request_copy_count();
+        let done = db
+            .engine
+            .try_copy_book()
+            .expect("bound")
+            .is_some_and(|book| {
+                *book.counting() == coordinode_storage::engine::copy_book::Counting::Done
+            });
+        if done {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the stored copies were never counted"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
 }
 
 /// The bytes the namespace's stored copies take, read from the store: each
@@ -1564,11 +1593,11 @@ fn stored_copy_bytes(db: &TestDb) -> u64 {
         .sum()
 }
 
-/// Fill `id`'s copy within `budget` once the copies stored before the open
-/// are counted: while the count runs (a portion per fill) fills are skipped,
-/// and a few fills finish it for the small stores of these tests.
+/// Fill `id`'s copy within `budget` once the storage maintenance has
+/// counted the copies stored before the open.
 fn fill_once_counted(db: &TestDb, id: NodeId, at: i64, budget: u64) -> bool {
-    (0..8).any(|_| fill_within(&db.read(), id, at, budget))
+    wait_counted(db);
+    fill_within(&db.read(), id, at, budget)
 }
 
 /// The namespace's copies stay within their budget while the working set
@@ -1576,8 +1605,9 @@ fn fill_once_counted(db: &TestDb, id: NodeId, at: i64, budget: u64) -> bool {
 /// store reopened between them, never leave more copy bytes than the budget,
 /// the second set's reads push the first set's copies out though nobody
 /// reads those again, and after the reopen the copies already stored count
-/// against the budget rather than being written over a zeroed count: until
-/// they are counted, no new copy is added and reads answer from the history.
+/// against the budget rather than being written over a zeroed count: the
+/// storage maintenance counts them in, and until it has no new copy is
+/// added.
 #[test]
 fn copies_stay_within_their_budget_across_working_sets_and_a_reopen() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -1609,15 +1639,24 @@ fn copies_stay_within_their_budget_across_working_sets_and_a_reopen() {
         carried > 0 && carried <= budget,
         "the first set's copies are still stored"
     );
-    // The count after the open runs a portion per fill: the first fill only
-    // counts, adds nothing, and the read it follows answers from the history.
-    assert!(!fill_within(&db.read(), second[0], 1500, budget));
+    // A fill before the count is done adds nothing.
+    if !fill_within(&db.read(), second[0], 1500, budget) {
+        assert_eq!(
+            stored_copy_bytes(&db),
+            carried,
+            "nothing added while counting"
+        );
+    }
+    wait_counted(&db);
     assert_eq!(
+        db.engine
+            .try_copy_book()
+            .expect("bound")
+            .expect("free")
+            .bytes(),
         stored_copy_bytes(&db),
-        carried,
-        "nothing added while counting"
+        "the stored copies are counted in, not a zeroed count"
     );
-    assert!(fill_once_counted(&db, second[0], 1500, budget));
     for id in &second {
         assert!(fill_within(&db.read(), *id, 1500, budget));
         assert!(
@@ -1683,21 +1722,67 @@ fn a_fill_whose_drop_finds_no_room_is_skipped() {
     assert!(fill_once_counted(&db, a, 1500, u64::MAX));
     // Room for one copy: `b`'s fill must drop `a`'s.
     let budget = stored_copy_bytes(&db);
+    // `b`'s copy fits that budget on its own (the same state under a key of
+    // the same length): what stops its fill can only be the drop.
+    {
+        let txn = db.read();
+        let versions = super::timeline::versions(&txn, 0, b).expect("versions");
+        let (base, record) = &versions[0];
+        let revision = db
+            .engine
+            .prefix_scan(
+                Partition::NodeHistory,
+                &coordinode_core::graph::node_history::revision_prefix(0, b),
+            )
+            .expect("scan")
+            .last()
+            .and_then(|g| g.into_inner().ok())
+            .and_then(|(k, _)| coordinode_core::graph::node_history::decode_revision_key(&k))
+            .map(|(_, _, c)| c)
+            .expect("b's revision");
+        let candidate = coordinode_core::graph::node_history::NodeCopyHeader {
+            from: Some(*base),
+            until: None,
+            base: *base,
+            revision,
+        }
+        .encode_bounded(record, usize::MAX, &mut |_| true)
+        .expect("encode")
+        .expect("unbounded");
+        let key = coordinode_core::graph::node::encode_node_key(0, b);
+        assert!(
+            (key.len() + candidate.len()) as u64 <= budget,
+            "b fits the budget"
+        );
+    }
+    let a_key = coordinode_core::graph::node::encode_node_key(0, a);
     let footprint = std::sync::Arc::clone(
         db.engine
             .footprints()
             .get("default")
             .expect("the limited endpoint"),
     );
+    // Taken to the last byte: less is left than any tombstone costs.
     let mut held = Vec::new();
-    while let Ok(admission) =
-        footprint.admit(4096, coordinode_storage::engine::footprint::Admit::Client)
-    {
-        held.push(admission);
+    for step in [4096, 64, 1] {
+        while let Ok(admission) =
+            footprint.admit(step, coordinode_storage::engine::footprint::Admit::Client)
+        {
+            held.push(admission);
+        }
     }
     assert!(
         !fill_within(&db.read(), b, 1500, budget),
         "skipped: the drop it needs has no room"
+    );
+    assert_eq!(
+        db.engine
+            .try_copy_book()
+            .expect("bound")
+            .expect("free")
+            .weight_of(&a_key),
+        budget,
+        "a's copy is still counted right after the refused drop"
     );
     assert_eq!(
         stored_copy_bytes(&db),
@@ -1847,7 +1932,8 @@ fn a_copy_is_no_ordinary_record() {
             plain,
             coverage,
             &rec("other"),
-            super::copy::COPY_BUDGET
+            super::copy::COPY_BUDGET,
+            &coordinode_core::budget::QueryBudget::new(1 << 30),
         )
         .expect("fill"),
         "no revision of a plain node: nothing to copy"

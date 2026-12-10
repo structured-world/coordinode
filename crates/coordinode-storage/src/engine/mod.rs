@@ -32,6 +32,7 @@ pub mod local_pipeline;
 pub mod merge;
 pub mod metadata;
 pub mod metered_fs;
+pub(crate) mod node_copies;
 pub mod open_sets;
 pub mod open_txns;
 pub mod operations;

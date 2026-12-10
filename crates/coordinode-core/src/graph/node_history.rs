@@ -978,11 +978,23 @@ pub struct NodeCopy {
 #[error("a node copy does not decode")]
 pub struct UnknownNodeCopy;
 
-impl NodeCopy {
-    /// The copy as stored.
-    #[must_use]
-    pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(2 + 1 + 16 + 8 + 8 + self.record.len());
+/// The fixed part of a copy before its record: where its state starts and
+/// ends, its base and the revision it was built from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NodeCopyHeader {
+    /// Where the copied state starts; `None` from the beginning of time.
+    pub from: Option<i64>,
+    /// Where it ends, exclusive; `None` for good.
+    pub until: Option<i64>,
+    /// The version the state is read from, by its valid start.
+    pub base: i64,
+    /// The newest timeline revision of the node when the copy was built.
+    pub revision: u64,
+}
+
+impl NodeCopyHeader {
+    /// Write the header as stored into `out`.
+    fn write(&self, out: &mut Vec<u8>) {
         out.push(NODE_COPY_TAG);
         out.push(NODE_COPY_VERSION);
         let flags = u8::from(self.from.is_some()) | (u8::from(self.until.is_some()) << 1);
@@ -995,16 +1007,15 @@ impl NodeCopy {
         }
         out.extend_from_slice(&self.base.to_be_bytes());
         out.extend_from_slice(&self.revision.to_be_bytes());
-        out.extend_from_slice(&self.record);
-        out
     }
 
-    /// An encoded copy.
+    /// The header of an encoded copy and the record bytes after it, read in
+    /// place.
     ///
     /// # Errors
     ///
     /// The bytes are no copy of this encoding.
-    pub fn decode(bytes: &[u8]) -> Result<Self, UnknownNodeCopy> {
+    pub fn read(bytes: &[u8]) -> Result<(Self, &[u8]), UnknownNodeCopy> {
         let [NODE_COPY_TAG, NODE_COPY_VERSION, flags, rest @ ..] = bytes else {
             return Err(UnknownNodeCopy);
         };
@@ -1021,12 +1032,118 @@ impl NodeCopy {
         let until = if flags & 2 != 0 { Some(take()?) } else { None };
         let base = take()?;
         let revision = take()?.cast_unsigned();
+        Ok((
+            Self {
+                from,
+                until,
+                base,
+                revision,
+            },
+            rest,
+        ))
+    }
+
+    /// The copy of `record` under this header, encoded straight into one
+    /// buffer of at most `limit` bytes; each growth of the buffer is first
+    /// granted by `reserve`, given the bytes it adds. `None` when the copy
+    /// would pass `limit` or `reserve` refuses a growth: nothing more is
+    /// encoded then.
+    ///
+    /// # Errors
+    ///
+    /// The record does not encode.
+    pub fn encode_bounded(
+        &self,
+        record: &NodeRecord,
+        limit: usize,
+        reserve: &mut dyn FnMut(u64) -> bool,
+    ) -> Result<Option<Vec<u8>>, rmp_serde::encode::Error> {
+        /// A writer into one buffer that stops at its limit and at a growth
+        /// its reservation refuses.
+        struct Bounded<'a> {
+            out: Vec<u8>,
+            limit: usize,
+            reserve: &'a mut dyn FnMut(u64) -> bool,
+            stopped: bool,
+        }
+        impl std::io::Write for Bounded<'_> {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                let needed = self.out.len() + bytes.len();
+                if needed > self.limit {
+                    self.stopped = true;
+                    return Err(std::io::ErrorKind::OutOfMemory.into());
+                }
+                if needed > self.out.capacity() {
+                    // Doubling, within the limit: what the buffer would
+                    // reach is reserved before it is allocated.
+                    let grown = needed.max(self.out.capacity() * 2).min(self.limit);
+                    if !(self.reserve)((grown - self.out.capacity()) as u64) {
+                        self.stopped = true;
+                        return Err(std::io::ErrorKind::OutOfMemory.into());
+                    }
+                    self.out.reserve_exact(grown - self.out.len());
+                }
+                self.out.extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        const HEADER_MAX: usize = 3 + 8 + 8 + 8 + 8;
+        if limit < HEADER_MAX || !reserve(HEADER_MAX as u64) {
+            return Ok(None);
+        }
+        let mut out = Vec::with_capacity(HEADER_MAX);
+        self.write(&mut out);
+        let mut writer = Bounded {
+            out,
+            limit,
+            reserve,
+            stopped: false,
+        };
+        match rmp_serde::encode::write(&mut writer, record) {
+            Ok(()) => Ok(Some(writer.out)),
+            Err(_) if writer.stopped => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+impl NodeCopy {
+    /// The copy as stored.
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(2 + 1 + 16 + 8 + 8 + self.record.len());
+        self.header().write(&mut out);
+        out.extend_from_slice(&self.record);
+        out
+    }
+
+    /// The copy's fixed part.
+    #[must_use]
+    pub fn header(&self) -> NodeCopyHeader {
+        NodeCopyHeader {
+            from: self.from,
+            until: self.until,
+            base: self.base,
+            revision: self.revision,
+        }
+    }
+
+    /// An encoded copy.
+    ///
+    /// # Errors
+    ///
+    /// The bytes are no copy of this encoding.
+    pub fn decode(bytes: &[u8]) -> Result<Self, UnknownNodeCopy> {
+        let (header, record) = NodeCopyHeader::read(bytes)?;
         Ok(Self {
-            from,
-            until,
-            base,
-            revision,
-            record: rest.to_vec(),
+            from: header.from,
+            until: header.until,
+            base: header.base,
+            revision: header.revision,
+            record: record.to_vec(),
         })
     }
 

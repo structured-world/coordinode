@@ -4709,6 +4709,7 @@ impl<'a> ExecutionContext<'a> {
                     },
                     record,
                     coordinode_modality::node::copy::COPY_BUDGET,
+                    budget,
                 )
             {
                 tracing::debug!(%e, node = node_id.as_raw(), "a temporal node copy was not filled");

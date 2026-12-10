@@ -28,6 +28,12 @@ fn make_test_trees() -> (Arc<OpenSets>, lsm_tree::AnyTree, tempfile::TempDir) {
     (Arc::new(sets), tree, dir)
 }
 
+/// The monitor's copy count for these trees, which hold no namespace's
+/// copies: nothing to count.
+fn no_copies() -> CopyUpkeep {
+    Box::new(|| false)
+}
+
 #[test]
 fn compaction_scheduler_starts_and_stops() {
     let (trees, _tree, _dir) = make_test_trees();
@@ -43,6 +49,7 @@ fn compaction_scheduler_starts_and_stops() {
         Arc::new(Wake::default()),
         CompactionStrategyKind::Leveled,
         None,
+        no_copies(),
     )
     .expect("start CompactionScheduler");
 
@@ -261,6 +268,7 @@ fn compaction_scheduler_no_panic_with_l0_data() {
         Arc::new(Wake::default()),
         CompactionStrategyKind::Leveled,
         None,
+        no_copies(),
     )
     .expect("start CompactionScheduler");
 
@@ -294,6 +302,7 @@ fn the_planned_strategy_compacts_a_tree() {
         Arc::new(Wake::default()),
         CompactionStrategyKind::Planned,
         None,
+        no_copies(),
     )
     .expect("start CompactionScheduler");
 
@@ -423,6 +432,7 @@ fn the_monitor_judges_each_table_into_its_own_verdict_and_one_series() {
             shutdown: Arc::clone(&shutdown),
             strategy: CompactionStrategyKind::Leveled,
             tables: Some(Box::new(move || tables.clone())),
+            copies: no_copies(),
         };
         let wake = Arc::clone(&wake);
         std::thread::spawn(move || {
@@ -563,6 +573,7 @@ fn a_pass_finding_the_queue_full_still_hands_the_table_over() {
                     vec![listed.clone()]
                 }
             })),
+            copies: no_copies(),
         };
         let wake = Arc::clone(&wake);
         std::thread::spawn(move || compaction_monitor_loop(&trees, cfg, &wake))
@@ -621,6 +632,7 @@ fn passes_while_the_workers_are_busy_queue_each_tree_once() {
                     Vec::new()
                 }
             })),
+            copies: no_copies(),
         };
         let wake = Arc::clone(&wake);
         std::thread::spawn(move || compaction_monitor_loop(&trees, cfg, &wake))
@@ -669,6 +681,7 @@ fn compaction_scheduler_multiple_workers_no_panic() {
         Arc::new(Wake::default()),
         CompactionStrategyKind::Leveled,
         None,
+        no_copies(),
     )
     .expect("start CompactionScheduler");
 

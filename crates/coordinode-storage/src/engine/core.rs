@@ -439,7 +439,9 @@ pub struct Deployment {
     /// This deployment as shared, set once when the open hands it out: what
     /// a [`StorageEngine`] bound to one of its namespaces holds.
     // no-std: once_cell::race::OnceBox
-    me: std::sync::OnceLock<std::sync::Weak<Deployment>>,
+    // Shared with the compaction monitor, which reaches the deployment
+    // through it once it is handed out.
+    me: Arc<std::sync::OnceLock<std::sync::Weak<Deployment>>>,
     /// What opening a namespace's set takes, for one created after the open.
     opener: namespace_open::TreeOpener,
     /// Held while a namespace's set is opened or closed, so two first uses
@@ -933,6 +935,41 @@ impl Deployment {
             .and_then(std::sync::Weak::upgrade)
             .ok_or_else(|| StorageError::Io("the deployment is closing".into()))?;
         StorageEngine::bind(me, namespace)
+    }
+
+    /// Count the next portion of the copies each open namespace stored
+    /// before this open, for the compaction monitor's pass. Returns whether
+    /// any namespace has more to count. A namespace closed meanwhile is not
+    /// opened for it.
+    pub(crate) fn count_stored_copies(&self) -> bool {
+        let Some(me) = self.me.get().and_then(std::sync::Weak::upgrade) else {
+            return false;
+        };
+        let mut more = false;
+        for namespace in self.coordinator.sets().namespace_ids() {
+            let Some(set) = self.coordinator.sets().namespace(namespace) else {
+                continue;
+            };
+            let engine = StorageEngine {
+                deployment: Arc::clone(&me),
+                bound: std::sync::OnceLock::from(Bound { namespace, set }),
+            };
+            match crate::engine::node_copies::count_portion(&engine) {
+                Ok(left) => more |= left,
+                Err(e) => tracing::debug!(
+                    %e,
+                    namespace = namespace.as_raw(),
+                    "the stored copies were not counted this pass"
+                ),
+            }
+        }
+        more
+    }
+
+    /// Wake the compaction monitor to count stored copies: a fill found the
+    /// count not done.
+    pub fn request_copy_count(&self) {
+        self.compaction_wake.notify();
     }
 
     /// Hand the opened deployment out shared.
@@ -1982,6 +2019,16 @@ impl Deployment {
         // per-partition backpressure verdict into `write_pressure` each poll
         // cycle; the commit path reads it as a single atomic load.
         let write_pressure = Arc::new(AtomicU8::new(0));
+        // The deployment once handed out, for the monitor's count of the
+        // copies each namespace stored before this open.
+        let me: Arc<std::sync::OnceLock<std::sync::Weak<Deployment>>> = Arc::default();
+        let counted_by = Arc::clone(&me);
+        let copy_upkeep: crate::engine::compaction::CopyUpkeep = Box::new(move || {
+            counted_by
+                .get()
+                .and_then(std::sync::Weak::upgrade)
+                .is_some_and(|deployment| deployment.count_stored_copies())
+        });
         let compaction_scheduler = CompactionScheduler::start(
             Arc::clone(&sets),
             gc_controller.watermarks(),
@@ -1992,6 +2039,7 @@ impl Deployment {
             Arc::clone(&compaction_wake),
             config.compaction_strategy,
             table_source(),
+            copy_upkeep,
         )?;
         // The rate client writes are held to while a partition is past its
         // slowdown threshold.
@@ -2289,7 +2337,7 @@ impl Deployment {
                 crate::engine::decoded_log::DEFAULT_DECODED_BYTES,
             ),
             group_history,
-            me: std::sync::OnceLock::new(),
+            me,
             opener,
             namespace_opening: parking_lot::Mutex::new(rustc_hash::FxHashMap::default()),
             _directory_locks: directory_locks,

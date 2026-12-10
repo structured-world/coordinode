@@ -153,6 +153,7 @@ impl CompactionScheduler {
         wake: Arc<Wake>,
         strategy: CompactionStrategyKind,
         tables: Option<TableSource>,
+        copies: CopyUpkeep,
     ) -> StorageResult<Self> {
         let shutdown = Arc::new(AtomicBool::new(false));
         let (sender, receiver) = request_queue();
@@ -188,6 +189,7 @@ impl CompactionScheduler {
                         shutdown: shutdown_m,
                         strategy,
                         tables,
+                        copies,
                     },
                     &wake_m,
                 );
@@ -289,7 +291,17 @@ struct MonitorConfig {
     shutdown: Arc<AtomicBool>,
     strategy: CompactionStrategyKind,
     tables: Option<TableSource>,
+    copies: CopyUpkeep,
 }
+
+/// The monitor's step of counting the derived copies the namespaces stored
+/// before the open: one bounded portion per pass, answering whether more is
+/// left.
+pub(crate) type CopyUpkeep = Box<dyn Fn() -> bool + Send>;
+
+/// How long the monitor rests between portions of a count still running,
+/// with nothing else waking it.
+const COUNT_STEP_PAUSE: std::time::Duration = std::time::Duration::from_millis(1);
 
 /// Monitor loop: polls all trees, assigns priorities, submits requests, and
 /// latches the backpressure verdicts (0/1/2 = none/slowdown/stop): the worst
@@ -453,7 +465,10 @@ fn compaction_monitor_loop(sets: &OpenSets, cfg: MonitorConfig, wake: &Wake) {
             let _ = cfg.sender.send(req);
         }
 
-        wake.wait(None);
+        // A count of stored copies still running goes on at the next pass
+        // without waiting for a write to wake it.
+        let counting = (cfg.copies)();
+        wake.wait(counting.then_some(COUNT_STEP_PAUSE));
     }
 }
 

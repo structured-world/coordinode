@@ -4375,6 +4375,26 @@ fn a_temporal_state_comes_with_its_records_charge() {
     assert_eq!(budget.memory_used(), 0);
 }
 
+/// Wait until the storage maintenance has counted the copies `engine`'s
+/// namespace held at its open: no copy is kept before that.
+fn wait_copies_counted(engine: &StorageEngine) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        engine.request_copy_count();
+        let done = engine.try_copy_book().expect("bound").is_some_and(|book| {
+            *book.counting() == coordinode_storage::engine::copy_book::Counting::Done
+        });
+        if done {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the stored copies were never counted"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
 /// A copy of a temporal state covers only the version it was read from. Two
 /// adjacent versions holding the same observable state (they differ only in
 /// their valid end) are one logical piece, but a read inside the second must
@@ -4421,7 +4441,9 @@ fn a_copy_answers_only_for_the_version_it_was_read_from() {
     };
 
     // Each read is its own command with its own snapshot, so a copy one
-    // leaves is visible to the next.
+    // leaves is visible to the next. Copies are kept once the store's own
+    // copies are counted.
+    wait_copies_counted(&engine);
     let budget = coordinode_core::budget::QueryBudget::new(1 << 30);
     ctx.refresh_read_snapshot();
     let (at_15, _) = ctx
@@ -4514,6 +4536,7 @@ fn with_copies_off_a_reopened_store_reads_the_timeline_and_leaves_copies_alone()
             &NodeRecord::new(bind(&engine, "Old")),
         );
         ctx.mvcc_oracle = Some(&oracle);
+        wait_copies_counted(&engine);
         // A read command with its own snapshot: a copy needs one.
         ctx.refresh_read_snapshot();
         ctx.temporal_node_state_charged(id, 15, &budget)

@@ -34,6 +34,11 @@ fn a_key_filled_again_holds_one_place() {
         book.record(b"key", 7, fill);
     }
     assert_eq!(book.len(), 2);
+    assert_eq!(
+        book.order.len(),
+        2,
+        "the fill order holds one place per key"
+    );
     assert_eq!(book.bytes(), 12);
     assert_eq!(book.oldest(), Some((&b"other"[..], 0)));
 }

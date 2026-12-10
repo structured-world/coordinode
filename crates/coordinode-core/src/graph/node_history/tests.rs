@@ -390,3 +390,56 @@ fn revision_keys_order_by_commit() {
     assert_eq!(decode_revision_key(&key(7)), Some((2, node, 7)));
     assert_eq!(decode_revision_key(&revision_prefix(2, node)), None);
 }
+
+/// A copy encoded straight into one bounded buffer is byte for byte the
+/// copy encoded the plain way; one past its limit, or whose growth the
+/// reservation refuses, is not encoded; the reservations together cover the
+/// buffer's capacity; and the header reads back in place.
+#[test]
+fn a_bounded_copy_encoding_matches_and_stops_at_its_bounds() {
+    let header = NodeCopyHeader {
+        from: Some(10),
+        until: None,
+        base: 10,
+        revision: 3,
+    };
+    let state = record(5, &"x".repeat(1000));
+    let plain = NodeCopy {
+        from: header.from,
+        until: header.until,
+        base: header.base,
+        revision: header.revision,
+        record: state.to_msgpack().unwrap(),
+    }
+    .encode();
+    let mut reserved = 0u64;
+    let bounded = header
+        .encode_bounded(&state, plain.len(), &mut |bytes| {
+            reserved += bytes;
+            true
+        })
+        .unwrap()
+        .expect("fits its exact size");
+    assert_eq!(bounded, plain);
+    assert!(
+        reserved >= bounded.capacity() as u64,
+        "the buffer was reserved"
+    );
+    assert_eq!(
+        header
+            .encode_bounded(&state, plain.len() - 1, &mut |_| true)
+            .unwrap(),
+        None,
+        "one byte short"
+    );
+    assert_eq!(
+        header
+            .encode_bounded(&state, plain.len(), &mut |bytes| bytes < 64)
+            .unwrap(),
+        None,
+        "a refused growth"
+    );
+    let (read, rest) = NodeCopyHeader::read(&plain).unwrap();
+    assert_eq!(read, header);
+    assert_eq!(rest, state.to_msgpack().unwrap().as_slice());
+}
