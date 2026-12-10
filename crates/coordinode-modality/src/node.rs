@@ -39,7 +39,7 @@ use coordinode_storage::engine::partition::Partition;
 use coordinode_storage::engine::transaction::{PagedScan, Transaction};
 
 use crate::error::{StoreError, StoreResult};
-use coordinode_core::graph::node_history::is_node_copy;
+use coordinode_core::graph::node_history::{HistoryLayout, is_node_copy};
 
 pub mod copy;
 mod history;
@@ -133,12 +133,15 @@ pub trait NodeStore {
     ) -> StoreResult<Option<Vec<u8>>>;
 
     /// Tombstone an exact temporal node version (25-byte key at `valid_from_ms`).
+    /// The node's history keeps the removal in `layout`, the history layout
+    /// of the node's type.
     fn delete_temporal(
         &self,
         txn: &mut Transaction,
         shard_id: u16,
         node_id: NodeId,
         valid_from_ms: i64,
+        layout: HistoryLayout,
     ) -> StoreResult<()>;
 
     /// Untracked raw read (RYOW write-buffer → snapshot → engine): encode the
@@ -276,7 +279,8 @@ pub trait NodeStore {
     /// gets its own key — versions accumulate, prior versions remain
     /// readable through [`Self::get_at`] and [`Self::scan_versions`].
     /// `bounds` is the valid time `record` states besides its start, which
-    /// the node's history keeps with the state.
+    /// the node's history keeps with the state, in `layout`, the history
+    /// layout of the node's type.
     fn put_temporal(
         &self,
         txn: &mut Transaction,
@@ -285,6 +289,7 @@ pub trait NodeStore {
         valid_from_ms: i64,
         record: &NodeRecord,
         bounds: VersionBounds,
+        layout: HistoryLayout,
     ) -> StoreResult<()>;
 
     /// The timeline of temporal node `node_id` within valid time `[from,
@@ -1261,6 +1266,7 @@ impl NodeStore for LocalNodeStore {
         shard_id: u16,
         node_id: NodeId,
         valid_from_ms: i64,
+        layout: HistoryLayout,
     ) -> StoreResult<()> {
         let key = encode_temporal_node_key(shard_id, node_id, valid_from_ms);
         txn.note_node_basis(&key, None)?;
@@ -1272,6 +1278,7 @@ impl NodeStore for LocalNodeStore {
             node_id,
             valid_from_ms,
             history::Asserted::Removed,
+            layout,
         )
     }
 
@@ -1450,6 +1457,7 @@ impl NodeStore for LocalNodeStore {
         valid_from_ms: i64,
         record: &NodeRecord,
         bounds: VersionBounds,
+        layout: HistoryLayout,
     ) -> StoreResult<()> {
         let key = encode_temporal_node_key(shard_id, node_id, valid_from_ms);
         let body = Self::encode_record(record)?;
@@ -1462,6 +1470,7 @@ impl NodeStore for LocalNodeStore {
             node_id,
             valid_from_ms,
             history::Asserted::State(bounds, record.clone()),
+            layout,
         )?;
         // As for a non-temporal record: the version's labels before. The
         // version's entry in the timeline holds its state as now known.

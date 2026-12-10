@@ -354,11 +354,11 @@ fn temporal_versions_round_trip() {
     let db = open();
     let id = NodeId::from_raw(11);
     db.write(|s, t| {
-        s.put_temporal(t, 0, id, 100, &rec("V1"), open_ended())
+        s.put_temporal(t, 0, id, 100, &rec("V1"), open_ended(), ENTITY)
             .expect("put v1");
-        s.put_temporal(t, 0, id, 200, &rec("V2"), open_ended())
+        s.put_temporal(t, 0, id, 200, &rec("V2"), open_ended(), ENTITY)
             .expect("put v2");
-        s.put_temporal(t, 0, id, 300, &rec("V3"), open_ended())
+        s.put_temporal(t, 0, id, 300, &rec("V3"), open_ended(), ENTITY)
             .expect("put v3");
     });
     let versions = LocalNodeStore
@@ -384,11 +384,11 @@ fn get_at_returns_largest_valid_from_le_query() {
     let db = open();
     let id = NodeId::from_raw(11);
     db.write(|s, t| {
-        s.put_temporal(t, 0, id, 100, &rec("V1"), open_ended())
+        s.put_temporal(t, 0, id, 100, &rec("V1"), open_ended(), ENTITY)
             .expect("v1");
-        s.put_temporal(t, 0, id, 200, &rec("V2"), open_ended())
+        s.put_temporal(t, 0, id, 200, &rec("V2"), open_ended(), ENTITY)
             .expect("v2");
-        s.put_temporal(t, 0, id, 300, &rec("V3"), open_ended())
+        s.put_temporal(t, 0, id, 300, &rec("V3"), open_ended(), ENTITY)
             .expect("v3");
     });
     let store = LocalNodeStore;
@@ -437,9 +437,9 @@ fn get_at_isolated_per_node_id() {
     let a = NodeId::from_raw(1);
     let b = NodeId::from_raw(2);
     db.write(|s, t| {
-        s.put_temporal(t, 0, a, 50, &rec("A50"), open_ended())
+        s.put_temporal(t, 0, a, 50, &rec("A50"), open_ended(), ENTITY)
             .expect("a");
-        s.put_temporal(t, 0, b, 70, &rec("B70"), open_ended())
+        s.put_temporal(t, 0, b, 70, &rec("B70"), open_ended(), ENTITY)
             .expect("b");
     });
     let store = LocalNodeStore;
@@ -473,9 +473,9 @@ fn put_temporal_same_valid_from_overwrites_body() {
     let mut rec_v2 = rec("A");
     rec_v2.set_extra("v", coordinode_core::graph::types::Value::Int(2));
     db.write(|s, t| {
-        s.put_temporal(t, 0, id, 1000, &rec_v1, open_ended())
+        s.put_temporal(t, 0, id, 1000, &rec_v1, open_ended(), ENTITY)
             .expect("v1");
-        s.put_temporal(t, 0, id, 1000, &rec_v2, open_ended())
+        s.put_temporal(t, 0, id, 1000, &rec_v2, open_ended(), ENTITY)
             .expect("v2");
     });
     let versions = LocalNodeStore
@@ -493,6 +493,11 @@ fn put_temporal_same_valid_from_overwrites_body() {
 fn open_ended() -> VersionBounds {
     VersionBounds::default()
 }
+
+/// The history layout the tests of version reads write in: they check what
+/// the versions hold, which no layout changes. The layouts themselves are
+/// checked by the tests that name each one.
+const ENTITY: HistoryLayout = HistoryLayout::Entity;
 
 /// Every assertion the canonical history holds of `id`, in valid start then
 /// commit order: its identity and the state it states (`None`: removed).
@@ -539,8 +544,16 @@ fn a_commit_writes_its_states_of_a_node_into_its_own_blocks() {
     let versions = i64::from(BlockLimits::DEFAULT.max_entries) * 2 + 3;
     db.write(|s, t| {
         for i in 0..versions {
-            s.put_temporal(t, 0, id, i * 10, &rec(&format!("v{i}")), open_ended())
-                .expect("put");
+            s.put_temporal(
+                t,
+                0,
+                id,
+                i * 10,
+                &rec(&format!("v{i}")),
+                open_ended(),
+                ENTITY,
+            )
+            .expect("put");
         }
     });
     let blocks: Vec<_> = db
@@ -610,9 +623,27 @@ fn last_commit(db: &TestDb) -> u64 {
 /// correction with the same valid start replaces what was known only from its
 /// own commit on, a removal hides the version from then on, and the bounds an
 /// assertion states come back with it. Nothing at a later commit changes what
-/// an earlier system time knew.
+/// an earlier system time knew. The same in every history layout.
 #[test]
-fn versions_known_at_answer_each_system_time() {
+fn versions_known_at_answer_each_system_time_in_entity_layout() {
+    versions_known_at_answer_each_system_time(HistoryLayout::Entity);
+}
+
+/// [`versions_known_at_answer_each_system_time_in_entity_layout`], with
+/// every assertion an independent time-ordered record.
+#[test]
+fn versions_known_at_answer_each_system_time_in_time_layout() {
+    versions_known_at_answer_each_system_time(HistoryLayout::Time);
+}
+
+/// [`versions_known_at_answer_each_system_time_in_entity_layout`], with
+/// blocks and the time-ordered index beside them.
+#[test]
+fn versions_known_at_answer_each_system_time_in_both_layout() {
+    versions_known_at_answer_each_system_time(HistoryLayout::Both);
+}
+
+fn versions_known_at_answer_each_system_time(layout: HistoryLayout) {
     let db = open();
     let id = NodeId::from_raw(43);
     let ended = VersionBounds {
@@ -620,18 +651,18 @@ fn versions_known_at_answer_each_system_time() {
         deleted: false,
     };
     db.write(|s, t| {
-        s.put_temporal(t, 0, id, 1000, &rec("a"), ended)
+        s.put_temporal(t, 0, id, 1000, &rec("a"), ended, layout)
             .expect("v1");
-        s.put_temporal(t, 0, id, 5000, &rec("b"), open_ended())
+        s.put_temporal(t, 0, id, 5000, &rec("b"), open_ended(), layout)
             .expect("v2");
     });
     let first = last_commit(&db);
     db.write(|s, t| {
-        s.put_temporal(t, 0, id, 1000, &rec("a2"), ended)
+        s.put_temporal(t, 0, id, 1000, &rec("a2"), ended, layout)
             .expect("correction");
     });
     let corrected = last_commit(&db);
-    db.write(|s, t| s.delete_temporal(t, 0, id, 5000).expect("removal"));
+    db.write(|s, t| s.delete_temporal(t, 0, id, 5000, layout).expect("removal"));
     let removed = last_commit(&db);
     assert!(first < corrected && corrected < removed);
 
@@ -671,14 +702,14 @@ fn versions_known_at_survive_collection_of_older_row_versions() {
     let db = open();
     let id = NodeId::from_raw(44);
     db.write(|s, t| {
-        s.put_temporal(t, 0, id, 1000, &rec("old"), open_ended())
+        s.put_temporal(t, 0, id, 1000, &rec("old"), open_ended(), ENTITY)
             .expect("v1");
     });
     let before = last_commit(&db);
     // The storage view that still holds the row as `before` knew it.
     let row_view = db.engine.snapshot();
     db.write(|s, t| {
-        s.put_temporal(t, 0, id, 1000, &rec("new"), open_ended())
+        s.put_temporal(t, 0, id, 1000, &rec("new"), open_ended(), ENTITY)
             .expect("rewrite");
     });
     // Every row version below now is collectable, and is collected.
@@ -743,20 +774,31 @@ fn versions_known_at_refuse_an_undecodable_assertion() {
 /// the commit, beside those of the commits before it: a correction with the
 /// same valid start does not overwrite the assertion it corrects. A version
 /// written twice in one commit is asserted once, as the commit leaves it.
+/// The same in every history layout.
 #[test]
 fn each_commit_writing_a_version_asserts_it() {
+    for layout in [
+        HistoryLayout::Entity,
+        HistoryLayout::Time,
+        HistoryLayout::Both,
+    ] {
+        each_commit_writing_a_version_asserts_it_in(layout);
+    }
+}
+
+fn each_commit_writing_a_version_asserts_it_in(layout: HistoryLayout) {
     let db = open();
     let id = NodeId::from_raw(41);
     db.write(|s, t| {
-        s.put_temporal(t, 0, id, 1000, &rec("first"), open_ended())
+        s.put_temporal(t, 0, id, 1000, &rec("first"), open_ended(), layout)
             .expect("v1");
-        s.put_temporal(t, 0, id, 1000, &rec("second"), open_ended())
+        s.put_temporal(t, 0, id, 1000, &rec("second"), open_ended(), layout)
             .expect("v1 again");
-        s.put_temporal(t, 0, id, 2000, &rec("later"), open_ended())
+        s.put_temporal(t, 0, id, 2000, &rec("later"), open_ended(), layout)
             .expect("v2");
     });
     db.write(|s, t| {
-        s.put_temporal(t, 0, id, 1000, &rec("corrected"), open_ended())
+        s.put_temporal(t, 0, id, 1000, &rec("corrected"), open_ended(), layout)
             .expect("correction");
     });
 
@@ -769,33 +811,44 @@ fn each_commit_writing_a_version_asserts_it() {
             .collect()
     };
     let first = at(1000);
-    assert_eq!(first.len(), 2, "{asserted:?}");
+    assert_eq!(first.len(), 2, "{layout:?}: {asserted:?}");
     assert!(first[0].0 < first[1].0, "in commit order");
     assert_eq!(
         first[0].1,
         Some(mark("second")),
-        "as the first commit left it"
+        "{layout:?}: as the first commit left it"
     );
-    assert_eq!(first[1].1, Some(mark("corrected")));
-    assert_eq!(at(2000).len(), 1);
+    assert_eq!(first[1].1, Some(mark("corrected")), "{layout:?}");
+    assert_eq!(at(2000).len(), 1, "{layout:?}");
     assert_eq!(at(2000)[0].0, first[0].0, "one commit, one timestamp");
 }
 
 /// Removing a version is an assertion too: the history keeps that the
-/// commit removed it, after what it stated before.
+/// commit removed it, after what it stated before. The same in every
+/// history layout.
 #[test]
 fn removing_a_version_asserts_its_removal() {
+    for layout in [
+        HistoryLayout::Entity,
+        HistoryLayout::Time,
+        HistoryLayout::Both,
+    ] {
+        removing_a_version_asserts_its_removal_in(layout);
+    }
+}
+
+fn removing_a_version_asserts_its_removal_in(layout: HistoryLayout) {
     let db = open();
     let id = NodeId::from_raw(42);
     db.write(|s, t| {
-        s.put_temporal(t, 0, id, 1000, &rec("kept"), open_ended())
+        s.put_temporal(t, 0, id, 1000, &rec("kept"), open_ended(), layout)
             .expect("put");
     });
     db.write(|s, t| {
-        s.delete_temporal(t, 0, id, 1000).expect("delete");
+        s.delete_temporal(t, 0, id, 1000, layout).expect("delete");
     });
     let asserted = assertions_of(&db, id);
-    assert_eq!(asserted.len(), 2, "{asserted:?}");
+    assert_eq!(asserted.len(), 2, "{layout:?}: {asserted:?}");
     assert_eq!(
         asserted[0].1.as_ref().and_then(NodeRecord::primary_label),
         Some(mark("kept"))
@@ -814,7 +867,7 @@ fn the_timeline_holds_the_transactions_own_versions() {
     let db = open();
     let id = NodeId::from_raw(47);
     db.write(|s, t| {
-        s.put_temporal(t, 0, id, 1000, &rec("first"), open_ended())
+        s.put_temporal(t, 0, id, 1000, &rec("first"), open_ended(), ENTITY)
             .expect("v1");
     });
     let fields = TimelineFields::default();
@@ -823,7 +876,7 @@ fn the_timeline_holds_the_transactions_own_versions() {
             s.state_end_at(t, 0, id, 1500, fields).expect("end"),
             StateEnd::Unbounded
         );
-        s.put_temporal(t, 0, id, 2000, &rec("second"), open_ended())
+        s.put_temporal(t, 0, id, 2000, &rec("second"), open_ended(), ENTITY)
             .expect("v2");
         assert_eq!(
             s.state_end_at(t, 0, id, 1500, fields).expect("end"),
@@ -873,9 +926,9 @@ fn get_at_boundary_i64_min_max() {
     let db = open();
     let id = NodeId::from_raw(41);
     db.write(|s, t| {
-        s.put_temporal(t, 0, id, i64::MIN, &rec("min"), open_ended())
+        s.put_temporal(t, 0, id, i64::MIN, &rec("min"), open_ended(), ENTITY)
             .expect("min");
-        s.put_temporal(t, 0, id, i64::MAX, &rec("max"), open_ended())
+        s.put_temporal(t, 0, id, i64::MAX, &rec("max"), open_ended(), ENTITY)
             .expect("max");
     });
     let store = LocalNodeStore;
@@ -959,8 +1012,16 @@ fn scan_shard_skips_temporal_versions() {
     let db = open();
     db.write(|s, t| {
         s.put(t, 0, NodeId::from_raw(1), &rec("nt")).unwrap();
-        s.put_temporal(t, 0, NodeId::from_raw(2), 1000, &rec("t"), open_ended())
-            .unwrap();
+        s.put_temporal(
+            t,
+            0,
+            NodeId::from_raw(2),
+            1000,
+            &rec("t"),
+            open_ended(),
+            ENTITY,
+        )
+        .unwrap();
     });
     let all = LocalNodeStore.scan_shard(&db.read(), 0).unwrap();
     assert_eq!(all.len(), 1);
@@ -1163,17 +1224,28 @@ fn fill_from(txn: &Transaction<'_>, id: NodeId, at: i64) -> bool {
 /// A filled copy serves the state valid at an instant it covers and
 /// nothing outside it; a correction committed after the fill makes it stale
 /// on the spot, a refill serves the corrected state, and with every copy
-/// evicted the timeline still answers the same state.
+/// evicted the timeline still answers the same state. The same in every
+/// history layout: each one marks the commit as a new revision.
 #[test]
 fn a_copy_serves_while_its_revision_is_the_newest() {
+    for layout in [
+        HistoryLayout::Entity,
+        HistoryLayout::Time,
+        HistoryLayout::Both,
+    ] {
+        a_copy_serves_while_its_revision_is_the_newest_in(layout);
+    }
+}
+
+fn a_copy_serves_while_its_revision_is_the_newest_in(layout: HistoryLayout) {
     use super::timeline::{StateEnd, TimelineFields};
     let db = open();
     let id = NodeId::from_raw(60);
     let fields = TimelineFields::default();
     db.write(|s, t| {
-        s.put_temporal(t, 0, id, 1000, &rec("old"), open_ended())
+        s.put_temporal(t, 0, id, 1000, &rec("old"), open_ended(), layout)
             .expect("v1");
-        s.put_temporal(t, 0, id, 2000, &rec("new"), open_ended())
+        s.put_temporal(t, 0, id, 2000, &rec("new"), open_ended(), layout)
             .expect("v2");
     });
     assert_eq!(copy_read(&db, id, 1500), Ok(None), "nothing filled yet");
@@ -1185,10 +1257,10 @@ fn a_copy_serves_while_its_revision_is_the_newest() {
     assert_eq!(copy_read(&db, id, 2500), Ok(None), "outside what it covers");
 
     db.write(|s, t| {
-        s.put_temporal(t, 0, id, 1000, &rec("corrected"), open_ended())
+        s.put_temporal(t, 0, id, 1000, &rec("corrected"), open_ended(), layout)
             .expect("correction");
     });
-    assert_eq!(copy_read(&db, id, 1500), Err("stale"));
+    assert_eq!(copy_read(&db, id, 1500), Err("stale"), "{layout:?}");
     assert!(super::copy::evict(&db.engine, 0, id).expect("evict"));
     assert_eq!(copy_read(&db, id, 1500), Ok(None));
     assert_eq!(
@@ -1215,12 +1287,12 @@ fn a_copy_does_not_serve_a_reader_it_was_not_built_for() {
     let db = open();
     let id = NodeId::from_raw(61);
     db.write(|s, t| {
-        s.put_temporal(t, 0, id, 1000, &rec("a"), open_ended())
+        s.put_temporal(t, 0, id, 1000, &rec("a"), open_ended(), ENTITY)
             .expect("v1");
     });
     let older = db.read();
     db.write(|s, t| {
-        s.put_temporal(t, 0, id, 3000, &rec("b"), open_ended())
+        s.put_temporal(t, 0, id, 3000, &rec("b"), open_ended(), ENTITY)
             .expect("v2");
     });
     assert!(fill_from(&db.read(), id, 1500));
@@ -1239,7 +1311,7 @@ fn a_copy_does_not_serve_a_reader_it_was_not_built_for() {
     );
     let mut writer = db.read();
     LocalNodeStore
-        .put_temporal(&mut writer, 0, id, 1200, &rec("c"), open_ended())
+        .put_temporal(&mut writer, 0, id, 1200, &rec("c"), open_ended(), ENTITY)
         .expect("staged");
     assert!(matches!(
         super::copy::read(&writer, 0, id, 1500).expect("read"),
@@ -1282,7 +1354,7 @@ fn a_copy_is_no_ordinary_record() {
     );
     let temporal = NodeId::from_raw(63);
     db.write(|s, t| {
-        s.put_temporal(t, 0, temporal, 0, &rec("t"), open_ended())
+        s.put_temporal(t, 0, temporal, 0, &rec("t"), open_ended(), ENTITY)
             .expect("v1");
     });
     assert!(fill_from(&db.read(), temporal, 5));

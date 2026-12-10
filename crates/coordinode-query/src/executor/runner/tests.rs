@@ -359,6 +359,7 @@ fn seed_node_temporal(
             valid_from_ms,
             record,
             Default::default(),
+            coordinode_core::graph::node_history::HistoryLayout::Entity,
         )
         .expect("put temporal node");
     let wc = WriteConcern::majority();
@@ -4540,6 +4541,7 @@ fn with_copies_off_a_reopened_store_reads_the_timeline_and_leaves_copies_alone()
                     10,
                     &NodeRecord::new(bind(&engine, "New")),
                     Default::default(),
+                    coordinode_core::graph::node_history::HistoryLayout::Entity,
                 )
                 .expect("correction");
             let wc = WriteConcern::majority();

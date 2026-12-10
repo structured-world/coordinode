@@ -2203,6 +2203,26 @@ impl<'a> ExecutionContext<'a> {
         Ok(self.shared_label_schema(&name)?.cloned())
     }
 
+    /// The history layout of type `label`: where its temporal writes put
+    /// their assertions. A label without a definition has the default
+    /// layout, as its description would.
+    ///
+    /// # Errors
+    ///
+    /// A catalog read failure.
+    pub fn history_layout_of(
+        &mut self,
+        label: Option<LabelId>,
+    ) -> Result<coordinode_core::graph::node_history::HistoryLayout, ExecutionError> {
+        let Some(label) = label else {
+            return Ok(Default::default());
+        };
+        Ok(self
+            .label_schema_of(label)?
+            .map(|schema| schema.history_layout())
+            .unwrap_or_default())
+    }
+
     /// The name of `record`'s type and the type's schema: what a write that
     /// checks and reports against the node's type reads. A record without
     /// labels has neither.
@@ -4754,6 +4774,7 @@ impl<'a> ExecutionContext<'a> {
             fields.valid_to,
             fields.deleted,
         );
+        let layout = self.history_layout_of(record.primary_label())?;
         LocalNodeStore.put_temporal(
             &mut self.txn,
             shard_id,
@@ -4761,6 +4782,7 @@ impl<'a> ExecutionContext<'a> {
             valid_from_ms,
             record,
             bounds,
+            layout,
         )?;
         self.route_node_change(
             &coordinode_core::graph::node::encode_temporal_node_key(
@@ -4825,7 +4847,13 @@ impl<'a> ExecutionContext<'a> {
     ) -> Result<(), ExecutionError> {
         use coordinode_modality::{LocalNodeStore, NodeStore as _};
         self.sync_txn_state();
-        LocalNodeStore.delete_temporal(&mut self.txn, shard_id, node_id, valid_from_ms)?;
+        // The removal goes to the history layout of the type of the version
+        // it removes.
+        let label = self
+            .mvcc_get_node_temporal(shard_id, node_id, valid_from_ms)?
+            .and_then(|record| record.primary_label());
+        let layout = self.history_layout_of(label)?;
+        LocalNodeStore.delete_temporal(&mut self.txn, shard_id, node_id, valid_from_ms, layout)?;
         self.route_node_change(
             &coordinode_core::graph::node::encode_temporal_node_key(
                 shard_id,

@@ -1312,6 +1312,35 @@ impl<'u, 'r, R: Room, F: FnMut(LogicalEvent<'u>, &mut R) -> Take> Projector<'u, 
                     ))
                 }
             }
+            // An assertion's independent record (the `time` layout) or its
+            // entry in the time-ordered index (the `both` layout), written
+            // with the version it asserts, whose change is the event.
+            PartitionId::NodeHistory
+                if key.starts_with(coordinode_core::graph::node_history::TIME_RECORD_PREFIX)
+                    || key.starts_with(coordinode_core::graph::node_history::TIME_INDEX_PREFIX) =>
+            {
+                use coordinode_core::graph::node_history::{
+                    TIME_RECORD_PREFIX, decode_time_index_key, decode_time_record_key,
+                };
+                let decoded = if key.starts_with(TIME_RECORD_PREFIX) {
+                    decode_time_record_key(key)
+                } else {
+                    decode_time_index_key(key)
+                };
+                let (shard, valid_from, node, _) = decoded.ok_or_else(|| {
+                    ProjectionError::Malformed("a time-ordered history key".into())
+                })?;
+                let version =
+                    coordinode_core::graph::node::encode_temporal_node_key(shard, node, valid_from);
+                if self.writes_version(&version) {
+                    Ok(Component::Internal)
+                } else {
+                    Err(ProjectionError::Unsupported(
+                        "it writes a time-ordered history record of a version it does not change"
+                            .into(),
+                    ))
+                }
+            }
             PartitionId::NodeHistory => {
                 let id = coordinode_core::graph::node::decode_node_history_key(key)
                     .ok_or_else(|| ProjectionError::Malformed("a history assertion key".into()))?;

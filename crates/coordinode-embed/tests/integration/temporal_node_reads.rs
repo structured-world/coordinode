@@ -76,6 +76,7 @@ fn seed_version(db: &Database, id: u64, name: &str, valid_from: i64, valid_to: O
                 valid_to,
                 deleted: false,
             },
+            coordinode_core::graph::node_history::HistoryLayout::Entity,
         )
         .expect("put version");
     let wc = WriteConcern::majority();

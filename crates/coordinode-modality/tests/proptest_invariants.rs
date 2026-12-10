@@ -96,6 +96,7 @@ proptest! {
                         vf,
                         &NodeRecord::new(coordinode_core::schema::label_id::FIRST_LABEL_ID),
                         Default::default(),
+                        coordinode_core::graph::node_history::HistoryLayout::Entity,
                     )
                     .unwrap();
             }

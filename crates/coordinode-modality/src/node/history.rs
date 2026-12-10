@@ -12,7 +12,8 @@ use std::collections::BTreeMap;
 use coordinode_core::graph::node::{NodeId, NodeRecord, VersionBounds, encode_node_history_prefix};
 use coordinode_core::graph::node_history::{
     BlockBuilder, BlockError, BlockLimits, DirectoryValue, EntryState, Generation, HistoryBlock,
-    block_key, block_key_prefix, block_part_prefix,
+    HistoryLayout, block_key, block_key_prefix, block_part_prefix, time_index_prefix,
+    time_record_key, time_record_prefix,
 };
 use coordinode_storage::engine::core::StorageEngine;
 use coordinode_storage::engine::partition::Partition;
@@ -64,12 +65,69 @@ fn staged_states(
     Ok(states)
 }
 
+/// One assertion encoded on its own: a block holding it as its only entry,
+/// a whole state with no base, so it reconstructs from its own bytes.
+fn encode_alone(valid_from: i64, state: &Asserted) -> StoreResult<Vec<u8>> {
+    let mut builder = BlockBuilder::new(BlockLimits::DEFAULT);
+    match state {
+        Asserted::State(bounds, record) => builder.push_anchor(valid_from, None, record, *bounds),
+        Asserted::Removed => builder.push_removed(valid_from, None),
+    }
+    .map_err(block_failure)?;
+    builder.encode().map_err(block_failure)
+}
+
 /// Stage in `txn` that it asserts `state` of the version of `node_id`
-/// starting at `valid_from`: the states it asserts of the node so far, this
-/// one replacing an earlier one at the same start, rewritten into the blocks
-/// of its own commit, with a directory entry per assertion naming its entry.
-/// One commit asserts one state per version, the last one staged.
+/// starting at `valid_from`, in the history layout `layout` of the node's
+/// type. One commit asserts one state per version, the last one staged.
+///
+/// - `entity` and `both`: the states it asserts of the node so far, this one
+///   replacing an earlier one at the same start, rewritten into the blocks of
+///   its own commit, with a directory entry per assertion naming its entry;
+///   `both` adds a time-ordered index entry per assertion.
+/// - `time`: the assertion as an independent record under its time-ordered
+///   key, and a directory entry saying so.
 pub(crate) fn stage(
+    txn: &mut Transaction,
+    shard_id: u16,
+    node_id: NodeId,
+    valid_from: i64,
+    state: Asserted,
+    layout: HistoryLayout,
+) -> StoreResult<()> {
+    if layout.uses_blocks() {
+        stage_in_blocks(txn, shard_id, node_id, valid_from, state)?;
+        if layout == HistoryLayout::Both {
+            txn.put_stamped(
+                Partition::NodeHistory,
+                &time_index_prefix(shard_id, valid_from, node_id),
+                &[],
+            )?;
+        }
+    } else {
+        txn.put_stamped(
+            Partition::NodeHistory,
+            &time_record_prefix(shard_id, valid_from, node_id),
+            &encode_alone(valid_from, &state)?,
+        )?;
+        txn.put_stamped(
+            Partition::NodeHistory,
+            &encode_node_history_prefix(shard_id, node_id, valid_from),
+            &DirectoryValue::Time.encode(),
+        )?;
+    }
+    // The commit is a new revision of the node's timeline: every copy built
+    // from an older one is stale from it on, on every member applying it.
+    txn.put_stamped(
+        Partition::NodeHistory,
+        &coordinode_core::graph::node_history::revision_prefix(shard_id, node_id),
+        &[],
+    )?;
+    Ok(())
+}
+
+/// [`stage`] for the layouts that keep states in blocks.
+fn stage_in_blocks(
     txn: &mut Transaction,
     shard_id: u16,
     node_id: NodeId,
@@ -135,13 +193,6 @@ pub(crate) fn stage(
             &value.encode(),
         )?;
     }
-    // The commit is a new revision of the node's timeline: every copy built
-    // from an older one is stale from it on, on every member applying it.
-    txn.put_stamped(
-        Partition::NodeHistory,
-        &coordinode_core::graph::node_history::revision_prefix(shard_id, node_id),
-        &[],
-    )?;
     Ok(())
 }
 
@@ -204,9 +255,7 @@ impl<'e, 'b> BlockReader<'e, 'b> {
                     entry,
                 ),
                 DirectoryValue::Time => {
-                    return Err(undecodable(
-                        "a directory entry names a time record, which this history does not hold",
-                    ));
+                    return self.resolve_time_record(shard_id, node_id, valid_from, commit);
                 }
             };
         let slot = (shard_id, node_id, part, generation);
@@ -245,5 +294,48 @@ impl<'e, 'b> BlockReader<'e, 'b> {
                 EntryState::Removed => Asserted::Removed,
             },
         )
+    }
+
+    /// The state of the assertion by `commit` of the version of `node_id` at
+    /// `valid_from` from its independent record (the `time` layout). Read
+    /// and decoded on its own: no other assertion shares its bytes.
+    fn resolve_time_record(
+        &mut self,
+        shard_id: u16,
+        node_id: NodeId,
+        valid_from: i64,
+        commit: u64,
+    ) -> StoreResult<Asserted> {
+        let undecodable = |message: &str| StoreError::Decode {
+            kind: "node history",
+            message: message.to_owned(),
+        };
+        let bytes = self
+            .engine
+            .snapshot_get(
+                &self.view,
+                Partition::NodeHistory,
+                &time_record_key(shard_id, valid_from, node_id, commit),
+            )?
+            .ok_or_else(|| {
+                undecodable("a directory entry names a time record that is not there")
+            })?;
+        self.charge.grow(bytes.len() as u64)?;
+        let block = HistoryBlock::decode(&bytes).map_err(block_failure)?;
+        if block.len() != 1 || block.valid_from(0).map_err(block_failure)? != valid_from {
+            return Err(undecodable(
+                "a time record holds another version, or more than one",
+            ));
+        }
+        let state = match block
+            .state(0, BlockLimits::DEFAULT)
+            .map_err(block_failure)?
+        {
+            EntryState::State { bounds, record } => Asserted::State(bounds, record),
+            EntryState::Removed => Asserted::Removed,
+        };
+        // The record is not kept: the charge for its bytes goes with them.
+        self.charge.shrink(bytes.len() as u64);
+        Ok(state)
     }
 }

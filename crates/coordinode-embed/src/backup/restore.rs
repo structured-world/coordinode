@@ -1321,8 +1321,18 @@ fn write_node(
         Some(valid_from) => {
             let bounds =
                 coordinode_core::graph::node::VersionBounds::of(&record, valid_to, deleted);
+            // The version's history goes to the layout of its type, as the
+            // restored catalog declares it.
+            let layout = match labels.first() {
+                Some(type_name) => store
+                    .load_label_txn(txn, type_name)
+                    .map_err(|e| RestoreError::Storage(e.to_string()))?
+                    .map(|schema| schema.history_layout())
+                    .unwrap_or_default(),
+                None => Default::default(),
+            };
             LocalNodeStore
-                .put_temporal(txn, shard_id, node_id, valid_from, &record, bounds)
+                .put_temporal(txn, shard_id, node_id, valid_from, &record, bounds, layout)
                 .map_err(|e| RestoreError::Storage(e.to_string()))?;
             coordinode_core::graph::node::encode_temporal_node_key(shard_id, node_id, valid_from)
         }

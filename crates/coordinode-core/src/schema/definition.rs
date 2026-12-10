@@ -474,6 +474,14 @@ pub struct LabelSchema {
     /// empty for an auxiliary label. Read through [`LabelSchema::implies`].
     #[serde(default)]
     implies: Vec<String>,
+
+    /// How the canonical history of a temporal type is laid out: where new
+    /// assertions are written, and the target an online rewrite moves the
+    /// stored history to. Where a given snapshot reads is decided by the
+    /// history's own published directory, never by this field. Read through
+    /// [`LabelSchema::history_layout`].
+    #[serde(default)]
+    history_layout: crate::graph::node_history::HistoryLayout,
 }
 
 /// What a label is to the nodes carrying it.
@@ -644,7 +652,21 @@ impl LabelSchema {
             candidate: None,
             kind: LabelKind::Type,
             implies: Vec::new(),
+            history_layout: crate::graph::node_history::HistoryLayout::Entity,
         }
+    }
+
+    /// The layout new history assertions of this temporal type are written
+    /// in, and the target of an online rewrite of its stored history.
+    pub fn history_layout(&self) -> crate::graph::node_history::HistoryLayout {
+        self.history_layout
+    }
+
+    /// Set the layout of this temporal type's history. Only for a definition
+    /// being published by the statement that changes it; the stored history
+    /// moves to it online.
+    pub fn set_history_layout(&mut self, layout: crate::graph::node_history::HistoryLayout) {
+        self.history_layout = layout;
     }
 
     /// Whether this label is a type or an auxiliary label.
