@@ -31,15 +31,17 @@ const COUNT_PORTION: usize = 64;
 
 /// Count the next portion of the stored copies of every namespace whose
 /// fills asked, as `seqno` sees the trees. Returns whether any count asked
-/// for is left: the monitor then passes again without waiting for a write.
+/// for is left: the monitor then goes on with the next portion.
 ///
-/// # Errors
-///
-/// A storage failure, or a stored copy whose header does not decode.
-pub(crate) fn count_requested(sets: &OpenSets, seqno: lsm_tree::SeqNo) -> StorageResult<bool> {
-    // Nobody asked: one load, no list of the namespaces.
-    if !sets.copy_counts_wanted() {
-        return Ok(false);
+/// The demand is taken at the start, so a namespace asking while the
+/// portion runs marks it again and wakes the monitor: no request is lost to
+/// a portion that already passed its namespace. A namespace whose count
+/// fails is logged and set aside, its flag cleared: the other namespaces
+/// are still counted, and its next fill asks again.
+pub(crate) fn count_requested(sets: &OpenSets, seqno: lsm_tree::SeqNo) -> bool {
+    // Nobody asked: one atomic swap, no list of the namespaces.
+    if !sets.take_copy_counts() {
+        return false;
     }
     let mut left = COUNT_PORTION;
     let mut more = false;
@@ -54,17 +56,24 @@ pub(crate) fn count_requested(sets: &OpenSets, seqno: lsm_tree::SeqNo) -> Storag
         // Waited for: a fill holds the book only to look at its count and
         // ask for it, never through a fill of its own while the count runs.
         let mut book = set.copy_book().lock();
-        left -= step(&set, &mut book, seqno, left)?;
+        match step(&set, &mut book, seqno, left) {
+            Ok(looked) => left -= looked,
+            Err(e) => {
+                tracing::debug!(%e, "the stored copies of a namespace were not counted");
+                set.copy_count_served();
+                continue;
+            }
+        }
         if *book.counting() == Counting::Done {
             set.copy_count_served();
         } else {
             more = true;
         }
     }
-    if !more {
-        sets.copy_counts_served();
+    if more {
+        sets.keep_copy_counts();
     }
-    Ok(more)
+    more
 }
 
 /// Count up to `nodes` temporal nodes of `set` into `book`, resuming where
@@ -139,3 +148,6 @@ fn step(
     book.set_counting(Counting::From(start));
     Ok(nodes)
 }
+
+#[cfg(test)]
+mod tests;

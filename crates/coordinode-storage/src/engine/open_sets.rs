@@ -479,15 +479,20 @@ impl OpenSets {
             .swap(true, std::sync::atomic::Ordering::AcqRel)
     }
 
-    /// Whether some namespace asked for its stored copies to be counted.
-    pub(crate) fn copy_counts_wanted(&self) -> bool {
-        self.copy_demand.load(std::sync::atomic::Ordering::Acquire)
+    /// Take the demand for counts: whether some namespace asked since the
+    /// last take. A request made after the take marks the demand again and
+    /// wakes the maintenance, so none is lost to a portion that started
+    /// before it.
+    pub(crate) fn take_copy_counts(&self) -> bool {
+        self.copy_demand
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
     }
 
-    /// No namespace has a count of its stored copies left to do.
-    pub(crate) fn copy_counts_served(&self) {
+    /// Mark the demand again: a portion left counts asked for undone, which
+    /// the maintenance goes on with.
+    pub(crate) fn keep_copy_counts(&self) {
         self.copy_demand
-            .store(false, std::sync::atomic::Ordering::Release);
+            .store(true, std::sync::atomic::Ordering::Release);
     }
 
     /// Every open tree now: the system set's first, then each namespace's in

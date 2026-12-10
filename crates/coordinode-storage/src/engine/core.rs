@@ -1988,14 +1988,7 @@ impl Deployment {
         let copy_upkeep: crate::engine::compaction::CopyUpkeep = {
             let sets = Arc::clone(&sets);
             let seqno = seqno.clone();
-            Box::new(move || {
-                crate::engine::node_copies::count_requested(&sets, seqno.get()).unwrap_or_else(
-                    |e| {
-                        tracing::debug!(%e, "the stored copies were not counted this pass");
-                        false
-                    },
-                )
-            })
+            Box::new(move || crate::engine::node_copies::count_requested(&sets, seqno.get()))
         };
         let compaction_scheduler = CompactionScheduler::start(
             Arc::clone(&sets),
