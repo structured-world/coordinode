@@ -779,6 +779,10 @@ fn apply_clause(current: Option<LogicalOp>, clause: &Clause) -> Result<LogicalOp
             label: ac.label.clone(),
             mode: ac.mode.clone(),
         }),
+        Clause::AlterLabelHistory(c) => Ok(LogicalOp::AlterLabelHistory {
+            label: c.label.clone(),
+            layout: c.layout,
+        }),
         Clause::AlterNodeTypeImplies(c) => Ok(LogicalOp::AlterNodeTypeImplies {
             label: c.label.clone(),
             implies: c.implies.clone(),

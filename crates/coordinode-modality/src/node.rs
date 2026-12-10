@@ -827,6 +827,24 @@ impl LocalNodeStore {
         })
     }
 
+    /// Stage in `txn` moving the history of temporal node `node_id` to the
+    /// layout `target`, as `txn`'s snapshot holds it: what the history
+    /// asserts is unchanged, only where each state lives. Returns how many
+    /// assertions moved; none once the history is in `target`.
+    ///
+    /// # Errors
+    ///
+    /// A storage failure, a history that does not decode, or `txn` without
+    /// a snapshot.
+    pub fn relayout_history(
+        txn: &mut Transaction,
+        shard_id: u16,
+        node_id: NodeId,
+        target: HistoryLayout,
+    ) -> StoreResult<usize> {
+        history::relayout(txn, shard_id, node_id, target)
+    }
+
     /// The versions of temporal node `node_id` as the database knew them at
     /// system time `known_at`: for every valid start, the state the last
     /// assertion committed at or before `known_at` states, unless that

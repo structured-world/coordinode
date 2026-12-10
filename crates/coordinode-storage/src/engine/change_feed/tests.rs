@@ -636,8 +636,10 @@ fn ordinals_follow_the_units_order() {
 
 /// Records outside nodes and relationships: a blob owner's record is a put
 /// and a removal of that owner; the catalog, staging and payload records
-/// add nothing; a history assertion goes with the version it states and is
-/// refused without it; a blob record of no known kind, a vector index copy
+/// add nothing; a history assertion goes with the version it states, a
+/// relayout of an existing one marking no revision adds nothing, and a new
+/// revision with no version changed is refused; a blob record of no known
+/// kind, a vector index copy
 /// and a range over owners are refused, never passed over.
 #[test]
 fn components_are_projected_or_refused_never_passed_over() {
@@ -693,8 +695,26 @@ fn components_are_projected_or_refused_never_passed_over() {
     ];
     assert_eq!(project_unit(&with_version).expect("project").len(), 1);
 
+    // Moving an existing assertion's state to another layout marks no
+    // revision of the node's timeline: no change to project.
+    let relayout = vec![
+        put(PartitionId::NodeHistory, history.clone(), vec![1]),
+        context(Vec::new(), Vec::new(), Vec::new()),
+    ];
+    assert!(
+        project_unit(&relayout).expect("project").is_empty(),
+        "a relayout projects nothing"
+    );
+    let mut revision =
+        coordinode_core::graph::node_history::revision_prefix(0, NodeId::from_raw(4));
+    revision.extend_from_slice(&9u64.to_be_bytes());
+
     for refused in [
-        vec![put(PartitionId::NodeHistory, history, vec![1])],
+        // A new revision of the timeline with no version changed.
+        vec![
+            put(PartitionId::NodeHistory, history, vec![1]),
+            put(PartitionId::NodeHistory, revision, Vec::new()),
+        ],
         vec![put(PartitionId::BlobRef, b"blobnew:x".to_vec(), vec![1])],
         vec![put(PartitionId::VectorF32, b"vec:x".to_vec(), vec![1])],
         vec![Mutation::RemoveRange {

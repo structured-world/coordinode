@@ -60,6 +60,7 @@ impl Query {
                 | Clause::RedirectEdges(_)
                 | Clause::RetypeNode(_)
                 | Clause::AlterLabel(_)
+                | Clause::AlterLabelHistory(_)
                 | Clause::AlterNodeTypeImplies(_)
                 | Clause::CreateTextIndex(_)
                 | Clause::DropTextIndex(_)
@@ -140,6 +141,7 @@ pub enum Clause {
 
     // DDL clauses
     AlterLabel(AlterLabelClause),
+    AlterLabelHistory(AlterLabelHistoryClause),
     AlterNodeTypeImplies(AlterNodeTypeImpliesClause),
     CreateTextIndex(CreateTextIndexClause),
     DropTextIndex(DropTextIndexClause),
@@ -299,6 +301,18 @@ pub struct AlterLabelClause {
     pub label: String,
     /// New schema mode.
     pub mode: String,
+}
+
+/// ALTER LABEL ... SET history.layout clause: change how the canonical
+/// history of a temporal type is laid out.
+///
+/// Syntax: `ALTER LABEL Person SET history.layout = 'time'`
+#[derive(Debug, Clone, PartialEq)]
+pub struct AlterLabelHistoryClause {
+    /// The temporal type whose history layout changes.
+    pub label: String,
+    /// The layout its history is to have.
+    pub layout: coordinode_core::graph::node_history::HistoryLayout,
 }
 
 /// ALTER NODE TYPE ... SET IMPLIES clause: change the labels every node of a

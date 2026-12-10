@@ -325,6 +325,13 @@ fn write_clause(buf: &mut String, clause: &Clause) {
             buf.push_str(" SET SCHEMA ");
             buf.push_str(&ac.mode);
         }
+        Clause::AlterLabelHistory(c) => {
+            buf.push_str("ALTER LABEL ");
+            buf.push_str(&c.label);
+            buf.push_str(" SET history.layout = '");
+            buf.push_str(c.layout.name());
+            buf.push('\'');
+        }
         Clause::AlterNodeTypeImplies(c) => {
             buf.push_str("ALTER NODE TYPE ");
             buf.push_str(&c.label);

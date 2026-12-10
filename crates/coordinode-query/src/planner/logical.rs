@@ -492,6 +492,13 @@ pub enum LogicalOp {
     /// DDL operation — modifies schema metadata, not graph data.
     AlterLabel { label: String, mode: String },
 
+    /// ALTER LABEL ... SET history.layout: publish the layout a temporal
+    /// type's history is written in; its stored history moves online.
+    AlterLabelHistory {
+        label: String,
+        layout: coordinode_core::graph::node_history::HistoryLayout,
+    },
+
     /// ALTER NODE TYPE ... SET IMPLIES: publish the labels a type is to
     /// imply as a candidate, reconciled into the label lookup and every
     /// affected index before it is put in force.
@@ -1124,6 +1131,7 @@ impl LogicalOp {
             Self::Merge { .. } => "Merge",
             Self::Upsert { .. } => "Upsert",
             Self::AlterLabel { .. } => "AlterLabel",
+            Self::AlterLabelHistory { .. } => "AlterLabelHistory",
             Self::AlterNodeTypeImplies { .. } => "AlterNodeTypeImplies",
             Self::CreateTextIndex { .. } => "CreateTextIndex",
             Self::DropTextIndex { .. } => "DropTextIndex",
@@ -1239,6 +1247,7 @@ impl LogicalOp {
             | LogicalOp::TextIndexScan { .. }
             | LogicalOp::Empty
             | LogicalOp::AlterLabel { .. }
+            | LogicalOp::AlterLabelHistory { .. }
             | LogicalOp::AlterNodeTypeImplies { .. }
             | LogicalOp::CreateTextIndex { .. }
             | LogicalOp::DropTextIndex { .. }
@@ -1570,6 +1579,7 @@ impl LogicalOp {
                 }
             }
             LogicalOp::AlterLabel { .. }
+            | LogicalOp::AlterLabelHistory { .. }
             | LogicalOp::AlterNodeTypeImplies { .. }
             | LogicalOp::CreateTextIndex { .. }
             | LogicalOp::DropTextIndex { .. }
@@ -2228,6 +2238,7 @@ fn estimate_op_cost(
             (input_cost + input_rows, input_rows * 10.0)
         }
         LogicalOp::AlterLabel { .. }
+        | LogicalOp::AlterLabelHistory { .. }
         | LogicalOp::AlterNodeTypeImplies { .. }
         | LogicalOp::CreateTextIndex { .. }
         | LogicalOp::DropTextIndex { .. }
@@ -2910,6 +2921,12 @@ fn explain_op(op: &LogicalOp, indent: usize, output: &mut String) {
         }
         LogicalOp::AlterLabel { label, mode } => {
             output.push_str(&format!("{prefix}AlterLabel({label}, SET SCHEMA {mode})\n"));
+        }
+        LogicalOp::AlterLabelHistory { label, layout } => {
+            output.push_str(&format!(
+                "{prefix}AlterLabelHistory({label}, SET history.layout = '{}')\n",
+                layout.name()
+            ));
         }
         LogicalOp::AlterNodeTypeImplies { label, implies } => {
             output.push_str(&format!(

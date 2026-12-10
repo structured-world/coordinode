@@ -62,6 +62,7 @@ pub enum Rule {
     r#yield_item,
     r#alter_label_clause,
     r#schema_mode,
+    r#alter_label_history_clause,
     r#alter_node_type_implies_clause,
     r#create_text_index_clause,
     r#text_index_single_field,
@@ -381,6 +382,8 @@ pub enum Rule {
     r#kw_discriminated,
     r#kw_implies,
     r#kw_auxiliary,
+    r#kw_history,
+    r#kw_layout,
     r#kw_node,
     r#kw_table,
     r#kw_storage,
@@ -498,6 +501,7 @@ impl Rule {
             Rule::r#yield_item,
             Rule::r#alter_label_clause,
             Rule::r#schema_mode,
+            Rule::r#alter_label_history_clause,
             Rule::r#alter_node_type_implies_clause,
             Rule::r#create_text_index_clause,
             Rule::r#text_index_single_field,
@@ -817,6 +821,8 @@ impl Rule {
             Rule::r#kw_discriminated,
             Rule::r#kw_implies,
             Rule::r#kw_auxiliary,
+            Rule::r#kw_history,
+            Rule::r#kw_layout,
             Rule::r#kw_node,
             Rule::r#kw_table,
             Rule::r#kw_storage,
@@ -1128,6 +1134,9 @@ impl ::pest::Parser<Rule> for CypherParser {
                                     .or_else(|state| { self::r#as_of_timestamp_clause(state) })
                                     .or_else(|state| { self::r#call_subquery_clause(state) })
                                     .or_else(|state| { self::r#call_clause(state) })
+                                    .or_else(|state| {
+                                        self::r#alter_label_history_clause(state)
+                                    })
                                     .or_else(|state| { self::r#alter_label_clause(state) })
                                     .or_else(|state| {
                                         self::r#alter_node_type_implies_clause(state)
@@ -2668,6 +2677,40 @@ impl ::pest::Parser<Rule> for CypherParser {
                                                 .or_else(|state| { state.match_insensitive("flexible") })
                                         },
                                     )
+                            },
+                        )
+                }
+                #[inline]
+                #[allow(non_snake_case, unused_variables)]
+                pub fn r#alter_label_history_clause(
+                    state: ::std::boxed::Box<::pest::ParserState<'_, Rule>>,
+                ) -> ::pest::ParseResult<
+                    ::std::boxed::Box<::pest::ParserState<'_, Rule>>,
+                > {
+                    state
+                        .rule(
+                            Rule::r#alter_label_history_clause,
+                            |state| {
+                                state
+                                    .sequence(|state| {
+                                        self::r#kw_alter(state)
+                                            .and_then(|state| { super::hidden::skip(state) })
+                                            .and_then(|state| { self::r#kw_label(state) })
+                                            .and_then(|state| { super::hidden::skip(state) })
+                                            .and_then(|state| { self::r#identifier(state) })
+                                            .and_then(|state| { super::hidden::skip(state) })
+                                            .and_then(|state| { self::r#kw_set(state) })
+                                            .and_then(|state| { super::hidden::skip(state) })
+                                            .and_then(|state| { self::r#kw_history(state) })
+                                            .and_then(|state| { super::hidden::skip(state) })
+                                            .and_then(|state| { state.match_string(".") })
+                                            .and_then(|state| { super::hidden::skip(state) })
+                                            .and_then(|state| { self::r#kw_layout(state) })
+                                            .and_then(|state| { super::hidden::skip(state) })
+                                            .and_then(|state| { state.match_string("=") })
+                                            .and_then(|state| { super::hidden::skip(state) })
+                                            .and_then(|state| { self::r#string_literal(state) })
+                                    })
                             },
                         )
                 }
@@ -13174,6 +13217,76 @@ impl ::pest::Parser<Rule> for CypherParser {
                 }
                 #[inline]
                 #[allow(non_snake_case, unused_variables)]
+                pub fn r#kw_history(
+                    state: ::std::boxed::Box<::pest::ParserState<'_, Rule>>,
+                ) -> ::pest::ParseResult<
+                    ::std::boxed::Box<::pest::ParserState<'_, Rule>>,
+                > {
+                    state
+                        .rule(
+                            Rule::r#kw_history,
+                            |state| {
+                                state
+                                    .atomic(
+                                        ::pest::Atomicity::Atomic,
+                                        |state| {
+                                            state
+                                                .sequence(|state| {
+                                                    state
+                                                        .match_insensitive("history")
+                                                        .and_then(|state| {
+                                                            state
+                                                                .lookahead(
+                                                                    false,
+                                                                    |state| {
+                                                                        self::r#ASCII_ALPHANUMERIC(state)
+                                                                            .or_else(|state| { state.match_string("_") })
+                                                                    },
+                                                                )
+                                                        })
+                                                })
+                                        },
+                                    )
+                            },
+                        )
+                }
+                #[inline]
+                #[allow(non_snake_case, unused_variables)]
+                pub fn r#kw_layout(
+                    state: ::std::boxed::Box<::pest::ParserState<'_, Rule>>,
+                ) -> ::pest::ParseResult<
+                    ::std::boxed::Box<::pest::ParserState<'_, Rule>>,
+                > {
+                    state
+                        .rule(
+                            Rule::r#kw_layout,
+                            |state| {
+                                state
+                                    .atomic(
+                                        ::pest::Atomicity::Atomic,
+                                        |state| {
+                                            state
+                                                .sequence(|state| {
+                                                    state
+                                                        .match_insensitive("layout")
+                                                        .and_then(|state| {
+                                                            state
+                                                                .lookahead(
+                                                                    false,
+                                                                    |state| {
+                                                                        self::r#ASCII_ALPHANUMERIC(state)
+                                                                            .or_else(|state| { state.match_string("_") })
+                                                                    },
+                                                                )
+                                                        })
+                                                })
+                                        },
+                                    )
+                            },
+                        )
+                }
+                #[inline]
+                #[allow(non_snake_case, unused_variables)]
                 pub fn r#kw_node(
                     state: ::std::boxed::Box<::pest::ParserState<'_, Rule>>,
                 ) -> ::pest::ParseResult<
@@ -15580,6 +15693,9 @@ impl ::pest::Parser<Rule> for CypherParser {
                     Rule::r#yield_item => rules::r#yield_item(state),
                     Rule::r#alter_label_clause => rules::r#alter_label_clause(state),
                     Rule::r#schema_mode => rules::r#schema_mode(state),
+                    Rule::r#alter_label_history_clause => {
+                        rules::r#alter_label_history_clause(state)
+                    }
                     Rule::r#alter_node_type_implies_clause => {
                         rules::r#alter_node_type_implies_clause(state)
                     }
@@ -16007,6 +16123,8 @@ impl ::pest::Parser<Rule> for CypherParser {
                     Rule::r#kw_discriminated => rules::r#kw_discriminated(state),
                     Rule::r#kw_implies => rules::r#kw_implies(state),
                     Rule::r#kw_auxiliary => rules::r#kw_auxiliary(state),
+                    Rule::r#kw_history => rules::r#kw_history(state),
+                    Rule::r#kw_layout => rules::r#kw_layout(state),
                     Rule::r#kw_node => rules::r#kw_node(state),
                     Rule::r#kw_table => rules::r#kw_table(state),
                     Rule::r#kw_storage => rules::r#kw_storage(state),

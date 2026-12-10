@@ -493,6 +493,10 @@ struct Projector<'u, 'r, R, F> {
     /// with that operation's place, by key and then place: whether a node
     /// changes again later, and which versions the unit writes.
     nodes: Vec<(&'u [u8], u32)>,
+    /// The timeline revision marks the unit writes, by key: a unit marking
+    /// no revision of a node changes nothing of its history, only where it
+    /// lives.
+    revisions: Vec<&'u [u8]>,
     /// The unit's runs of node deletes, by start.
     runs: Vec<NodeRun<'u>>,
     /// What each node changed again later carries after its change so far:
@@ -581,6 +585,7 @@ impl<'u, 'r, R: Room, F: FnMut(LogicalEvent<'u>, &mut R) -> Take> Projector<'u, 
             effects,
             pairs: Vec::new(),
             nodes: Vec::new(),
+            revisions: Vec::new(),
             runs: Vec::new(),
             left: Left::default(),
             table: 0,
@@ -602,13 +607,14 @@ impl<'u, 'r, R: Room, F: FnMut(LogicalEvent<'u>, &mut R) -> Take> Projector<'u, 
         let Self {
             pairs,
             nodes,
+            revisions,
             runs,
             left,
             held,
             room,
             ..
         } = self;
-        drop((pairs, nodes, runs, left));
+        drop((pairs, nodes, revisions, runs, left));
         room.give(held);
         walked.map(|()| count)
     }
@@ -635,10 +641,17 @@ impl<'u, 'r, R: Room, F: FnMut(LogicalEvent<'u>, &mut R) -> Take> Projector<'u, 
     /// that size.
     fn prepare(&mut self) -> Result<(), ProjectStop> {
         let (mutations, run_rows) = (self.mutations, self.effects.runs.as_slice());
-        let (mut nodes, mut runs) = (0usize, 0usize);
+        let (mut nodes, mut runs, mut revisions) = (0usize, 0usize, 0usize);
         let mut pairs = self.effects.removed_edges.len();
         for_each_operation(mutations, run_rows, |_, mutation, is_run| {
             match mutation {
+                Mutation::Put {
+                    partition: PartitionId::NodeHistory,
+                    key,
+                    ..
+                } if key.starts_with(coordinode_core::graph::node_history::REVISION_PREFIX) => {
+                    revisions += 1;
+                }
                 Mutation::Put {
                     partition: PartitionId::Node,
                     ..
@@ -672,15 +685,24 @@ impl<'u, 'r, R: Room, F: FnMut(LogicalEvent<'u>, &mut R) -> Take> Projector<'u, 
             Ok(())
         })?;
         let bytes = nodes * core::mem::size_of::<(&[u8], u32)>()
+            + revisions * core::mem::size_of::<&[u8]>()
             + runs * core::mem::size_of::<NodeRun<'_>>()
             + pairs * core::mem::size_of::<PairChange<'_>>();
         self.lend(bytes as u64)?;
         self.nodes = Vec::with_capacity(nodes);
+        self.revisions = Vec::with_capacity(revisions);
         self.runs = Vec::with_capacity(runs);
         self.pairs = Vec::with_capacity(pairs);
         let mut seq = 0u32;
         for_each_operation(mutations, run_rows, |at, mutation, is_run| {
             match mutation {
+                Mutation::Put {
+                    partition: PartitionId::NodeHistory,
+                    key,
+                    ..
+                } if key.starts_with(coordinode_core::graph::node_history::REVISION_PREFIX) => {
+                    self.revisions.push(key);
+                }
                 Mutation::Put {
                     partition: PartitionId::Node,
                     key,
@@ -748,6 +770,7 @@ impl<'u, 'r, R: Room, F: FnMut(LogicalEvent<'u>, &mut R) -> Take> Projector<'u, 
         }
         self.pairs.sort_unstable();
         self.nodes.sort_unstable();
+        self.revisions.sort_unstable();
         self.runs.sort_unstable_by(|a, b| a.start.cmp(b.start));
         let mut reach: &[u8] = &[];
         for run in &mut self.runs {
@@ -873,6 +896,38 @@ impl<'u, 'r, R: Room, F: FnMut(LogicalEvent<'u>, &mut R) -> Take> Projector<'u, 
 
     /// Whether the unit writes or removes any version of the node whose
     /// version keys start with `prefix`.
+    /// Whether the unit marks a new revision of the timeline of `node` of
+    /// `shard`: every commit changing what the node's history asserts does.
+    fn marks_revision(&self, shard: u16, node: coordinode_core::graph::node::NodeId) -> bool {
+        let prefix = coordinode_core::graph::node_history::revision_prefix(shard, node);
+        let from = self.revisions.partition_point(|k| *k < prefix.as_slice());
+        self.revisions
+            .get(from)
+            .is_some_and(|k| k.starts_with(&prefix))
+    }
+
+    /// The component of a write of `node`'s history in another layout,
+    /// rewriting where its existing assertions live: written with a change of
+    /// the node's versions it is part of that change; with no version and no
+    /// revision mark it is a physical move of what the history already
+    /// asserts, no change to project. A revision marked without a version
+    /// changed is a history no version change carries.
+    fn history_component(
+        &self,
+        shard: u16,
+        node: coordinode_core::graph::node::NodeId,
+        changed_versions: bool,
+        what: &str,
+    ) -> Result<Component, ProjectionError> {
+        if changed_versions || !self.marks_revision(shard, node) {
+            Ok(Component::Internal)
+        } else {
+            Err(ProjectionError::Unsupported(format!(
+                "it writes {what} of a node whose versions it does not change"
+            )))
+        }
+    }
+
     fn writes_any_version(&self, prefix: &[u8]) -> bool {
         let from = self.nodes.partition_point(|&(k, _)| k < prefix);
         self.nodes[from..]
@@ -1280,41 +1335,45 @@ impl<'u, 'r, R: Room, F: FnMut(LogicalEvent<'u>, &mut R) -> Take> Projector<'u, 
             // and resolved through the catalog: their owners' records are the
             // changes.
             PartitionId::Blob => Ok(Component::Internal),
-            // A temporal version's history assertion is written with the
-            // version itself, whose change is the event.
-            // A block holds the states the directory entries beside it
-            // name, of versions of its node the unit writes.
+            // The revision mark of a node's timeline is written with the
+            // change of its versions that makes the revision.
             PartitionId::NodeHistory
-                if key.starts_with(coordinode_core::graph::node_history::BLOCK_PREFIX)
-                    || key.starts_with(coordinode_core::graph::node_history::REVISION_PREFIX) =>
+                if key.starts_with(coordinode_core::graph::node_history::REVISION_PREFIX) =>
             {
-                use coordinode_core::graph::node_history::{
-                    REVISION_PREFIX, decode_block_key, decode_revision_key,
-                };
-                // A block, or the revision mark of the node's timeline.
-                let (shard, node) = if key.starts_with(REVISION_PREFIX) {
-                    let (shard, node, _) = decode_revision_key(key).ok_or_else(|| {
-                        ProjectionError::Malformed("a timeline revision key".into())
-                    })?;
-                    (shard, node)
-                } else {
-                    let (shard, node, _, _) = decode_block_key(key)
-                        .ok_or_else(|| ProjectionError::Malformed("a history block key".into()))?;
-                    (shard, node)
-                };
+                let (shard, node, _) = coordinode_core::graph::node_history::decode_revision_key(
+                    key,
+                )
+                .ok_or_else(|| ProjectionError::Malformed("a timeline revision key".into()))?;
                 let versions = coordinode_core::graph::node::temporal_node_id_prefix(shard, node);
                 if self.writes_any_version(&versions) {
                     Ok(Component::Internal)
                 } else {
                     Err(ProjectionError::Unsupported(
-                        "it writes a history block of a node whose versions it does not change"
+                        "it marks a timeline revision of a node whose versions it does not change"
                             .into(),
                     ))
                 }
             }
+            // A block holds the states the directory entries beside it name,
+            // of versions of its node the unit writes, or of assertions a
+            // relayout moves.
+            PartitionId::NodeHistory
+                if key.starts_with(coordinode_core::graph::node_history::BLOCK_PREFIX) =>
+            {
+                let (shard, node, _, _) =
+                    coordinode_core::graph::node_history::decode_block_key(key)
+                        .ok_or_else(|| ProjectionError::Malformed("a history block key".into()))?;
+                let versions = coordinode_core::graph::node::temporal_node_id_prefix(shard, node);
+                self.history_component(
+                    shard,
+                    node,
+                    self.writes_any_version(&versions),
+                    "a history block",
+                )
+            }
             // An assertion's independent record (the `time` layout) or its
             // entry in the time-ordered index (the `both` layout), written
-            // with the version it asserts, whose change is the event.
+            // with the version it asserts, or moved by a relayout.
             PartitionId::NodeHistory
                 if key.starts_with(coordinode_core::graph::node_history::TIME_RECORD_PREFIX)
                     || key.starts_with(coordinode_core::graph::node_history::TIME_INDEX_PREFIX) =>
@@ -1332,15 +1391,16 @@ impl<'u, 'r, R: Room, F: FnMut(LogicalEvent<'u>, &mut R) -> Take> Projector<'u, 
                 })?;
                 let version =
                     coordinode_core::graph::node::encode_temporal_node_key(shard, node, valid_from);
-                if self.writes_version(&version) {
-                    Ok(Component::Internal)
-                } else {
-                    Err(ProjectionError::Unsupported(
-                        "it writes a time-ordered history record of a version it does not change"
-                            .into(),
-                    ))
-                }
+                self.history_component(
+                    shard,
+                    node,
+                    self.writes_version(&version),
+                    "a time-ordered history record",
+                )
             }
+            // A temporal version's history assertion is written with the
+            // version itself, whose change is the event; a relayout rewrites
+            // where an existing assertion's state lives.
             PartitionId::NodeHistory => {
                 let id = coordinode_core::graph::node::decode_node_history_key(key)
                     .ok_or_else(|| ProjectionError::Malformed("a history assertion key".into()))?;
@@ -1349,13 +1409,12 @@ impl<'u, 'r, R: Room, F: FnMut(LogicalEvent<'u>, &mut R) -> Take> Projector<'u, 
                     id.node_id,
                     id.valid_from,
                 );
-                if self.writes_version(&version) {
-                    Ok(Component::Internal)
-                } else {
-                    Err(ProjectionError::Unsupported(
-                        "it asserts history of a version it does not change".into(),
-                    ))
-                }
+                self.history_component(
+                    id.shard_id,
+                    id.node_id,
+                    self.writes_version(&version),
+                    "a history assertion",
+                )
             }
             // The f32 copy a vector index keeps beside the node's record is
             // written outside transactions; one written in a unit is not a

@@ -27,6 +27,7 @@ clause = {
   | as_of_timestamp_clause
   | call_subquery_clause
   | call_clause
+  | alter_label_history_clause
   | alter_label_clause
   | alter_node_type_implies_clause
   | alter_index_clause
@@ -188,6 +189,13 @@ yield_item = { symbolic_name ~ alias? }
 
 alter_label_clause = { kw_alter ~ kw_label ~ identifier ~ kw_set ~ kw_schema ~ schema_mode }
 schema_mode = @{ ^"strict" | ^"validated" | ^"flexible" }
+
+// ALTER LABEL <type> SET history.layout = '<entity|time|both>': how the
+// canonical history of a temporal type is laid out. The stored history moves
+// to the new layout online; no logical version is created.
+alter_label_history_clause = {
+    kw_alter ~ kw_label ~ identifier ~ kw_set ~ kw_history ~ "." ~ kw_layout ~ "=" ~ string_literal
+}
 
 // ALTER NODE TYPE <name> SET IMPLIES (<label>, ...): change the labels every
 // node of the type carries with it. An empty list removes them all. The new
@@ -1096,6 +1104,9 @@ kw_discriminated = @{ ^"discriminated" ~ !(ASCII_ALPHANUMERIC | "_") }
 // Label kinds: context keywords, valid identifiers elsewhere.
 kw_implies    = @{ ^"implies" ~ !(ASCII_ALPHANUMERIC | "_") }
 kw_auxiliary  = @{ ^"auxiliary" ~ !(ASCII_ALPHANUMERIC | "_") }
+// History layout setting: context keywords, valid identifiers elsewhere.
+kw_history    = @{ ^"history" ~ !(ASCII_ALPHANUMERIC | "_") }
+kw_layout     = @{ ^"layout" ~ !(ASCII_ALPHANUMERIC | "_") }
 // CREATE NODE TYPE — bitemporal node-label DDL.
 // Context keyword: `node` remains a valid identifier elsewhere.
 kw_node       = @{ ^"node" ~ !(ASCII_ALPHANUMERIC | "_") }

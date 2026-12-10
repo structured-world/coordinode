@@ -7459,6 +7459,9 @@ fn execute_op(op: &LogicalOp, ctx: &mut ExecutionContext<'_>) -> Result<Vec<Row>
         ),
 
         LogicalOp::AlterLabel { label, mode } => execute_alter_label(label, mode, ctx),
+        LogicalOp::AlterLabelHistory { label, layout } => {
+            execute_alter_label_history(label, *layout, ctx)
+        }
 
         LogicalOp::AlterNodeTypeImplies { label, implies } => {
             execute_alter_node_type_implies(label, implies, ctx)
@@ -22532,6 +22535,44 @@ fn execute_alter_label(
     let mut row = Row::new();
     row.insert("label".to_string(), Value::String(label.to_string()));
     row.insert("mode".to_string(), Value::String(format!("{mode}")));
+    row.insert(
+        "version".to_string(),
+        Value::Int(schema.schema_revision as i64),
+    );
+    Ok(vec![row])
+}
+
+/// Execute `ALTER LABEL <label> SET history.layout = '<layout>'`: publish
+/// the layout the type's history is written in from this commit on. Only a
+/// TEMPORAL node type has a history to lay out. Where any snapshot reads an
+/// assertion stays what the history's own directory says; the stored history
+/// moves to the new layout online, with no logical version created.
+fn execute_alter_label_history(
+    label: &str,
+    layout: coordinode_core::graph::node_history::HistoryLayout,
+    ctx: &mut ExecutionContext<'_>,
+) -> Result<Vec<Row>, ExecutionError> {
+    let Some(mut schema) = ctx.load_label_schema_for_update(label)? else {
+        return Err(ExecutionError::CatalogRefused(format!(
+            "label '{label}' has no definition: only a TEMPORAL node type has a history layout"
+        )));
+    };
+    if !schema.temporal || schema.is_auxiliary() {
+        return Err(ExecutionError::CatalogRefused(format!(
+            "label '{label}' is not a TEMPORAL node type: only one has a history layout"
+        )));
+    }
+    if schema.history_layout() != layout {
+        schema.set_history_layout(layout);
+        schema.schema_revision = next_revision(&schema)?;
+        ctx.save_current_label_schema(&schema)?;
+    }
+    let mut row = Row::new();
+    row.insert("label".to_string(), Value::String(label.to_string()));
+    row.insert(
+        "history_layout".to_string(),
+        Value::String(layout.name().to_string()),
+    );
     row.insert(
         "version".to_string(),
         Value::Int(schema.schema_revision as i64),

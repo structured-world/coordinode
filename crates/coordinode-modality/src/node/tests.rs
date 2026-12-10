@@ -857,6 +857,132 @@ fn removing_a_version_asserts_its_removal_in(layout: HistoryLayout) {
     assert!(asserted[0].0.commit < asserted[1].0.commit);
 }
 
+/// How the history of `id` lies: how many history blocks, time records and
+/// time index entries of it the store holds.
+fn physical_form(db: &TestDb, id: NodeId) -> (usize, usize, usize) {
+    use coordinode_core::graph::node_history::{
+        TIME_INDEX_PREFIX, TIME_RECORD_PREFIX, block_key_prefix, decode_time_index_key,
+        decode_time_record_key,
+    };
+    let count = |prefix: &[u8], of_node: &dyn Fn(&[u8]) -> bool| {
+        db.engine
+            .prefix_scan(Partition::NodeHistory, prefix)
+            .expect("scan")
+            .map(|guard| guard.into_inner().expect("row").0)
+            .filter(|key| of_node(key))
+            .count()
+    };
+    (
+        count(&block_key_prefix(0, id), &|_| true),
+        count(TIME_RECORD_PREFIX, &|k| {
+            decode_time_record_key(k).is_some_and(|(_, _, node, _)| node == id)
+        }),
+        count(TIME_INDEX_PREFIX, &|k| {
+            decode_time_index_key(k).is_some_and(|(_, _, node, _)| node == id)
+        }),
+    )
+}
+
+/// Move `id`'s history to `target` in one commit; how many assertions moved.
+fn relayout(db: &TestDb, id: NodeId, target: HistoryLayout) -> usize {
+    let mut moved = 0;
+    db.write(|_, t| {
+        moved = LocalNodeStore::relayout_history(t, 0, id, target).expect("relayout");
+    });
+    moved
+}
+
+/// A history moved between layouts asserts exactly what it did before, in
+/// every system time, whichever layout it started in and moves to: its
+/// states lie in the target form only (blocks, independent records, blocks
+/// and the time index), a second move finds nothing to move, and a snapshot
+/// taken before a move still reads the history as it lay then.
+#[test]
+fn a_relayout_moves_where_states_live_and_nothing_else() {
+    let layouts = [
+        HistoryLayout::Entity,
+        HistoryLayout::Time,
+        HistoryLayout::Both,
+    ];
+    for from in layouts {
+        for to in layouts {
+            if from == to {
+                continue;
+            }
+            let db = open();
+            let id = NodeId::from_raw(48);
+            let ended = VersionBounds {
+                valid_to: Some(2000),
+                deleted: false,
+            };
+            db.write(|s, t| {
+                s.put_temporal(t, 0, id, 1000, &rec("a"), ended, from)
+                    .expect("v1");
+                s.put_temporal(t, 0, id, 2000, &rec("b"), open_ended(), from)
+                    .expect("v2");
+            });
+            let first = last_commit(&db);
+            db.write(|s, t| {
+                s.put_temporal(t, 0, id, 1000, &rec("a2"), ended, from)
+                    .expect("correction");
+            });
+            db.write(|s, t| s.delete_temporal(t, 0, id, 2000, from).expect("removal"));
+            let removed = last_commit(&db);
+            let before = assertions_of(&db, id);
+            let known = [first, removed].map(|at| known_at(&db, id, at));
+            let old_view = db.engine.snapshot();
+
+            let moved = relayout(&db, id, to);
+            assert_eq!(
+                moved,
+                before.len(),
+                "{from:?} -> {to:?}: every assertion moves"
+            );
+            assert_eq!(
+                assertions_of(&db, id),
+                before,
+                "{from:?} -> {to:?}: the same assertions"
+            );
+            assert_eq!(
+                [first, removed].map(|at| known_at(&db, id, at)),
+                known,
+                "{from:?} -> {to:?}: the same answers"
+            );
+            let (blocks, records, index) = physical_form(&db, id);
+            match to {
+                HistoryLayout::Entity => assert_eq!((records, index), (0, 0), "{from:?}"),
+                HistoryLayout::Time => {
+                    assert_eq!((blocks, records, index), (0, before.len(), 0), "{from:?}")
+                }
+                HistoryLayout::Both => {
+                    assert_eq!((records, index), (0, before.len()), "{from:?}")
+                }
+            }
+            if to.uses_blocks() {
+                assert!(blocks > 0, "{from:?} -> {to:?}: states in blocks");
+            }
+            assert_eq!(relayout(&db, id, to), 0, "{from:?} -> {to:?}: nothing left");
+
+            // The view before the move reads the history as it lay then.
+            let budget = coordinode_core::budget::QueryBudget::new(u64::MAX);
+            let mut old = super::history::BlockReader::new(&db.engine, old_view, &budget);
+            for (key, value) in db
+                .engine
+                .snapshot_prefix_scan(
+                    &old_view,
+                    Partition::NodeHistory,
+                    &coordinode_core::graph::node::node_history_id_prefix(0, id),
+                )
+                .expect("old scan")
+            {
+                let a = decode_node_history_key(&key).expect("an assertion key");
+                old.resolve(0, id, a.valid_from, a.commit, &value)
+                    .unwrap_or_else(|e| panic!("{from:?} -> {to:?}: old view reads: {e}"));
+            }
+        }
+    }
+}
+
 /// A transaction's timeline of a node holds the versions it stages over
 /// those committed before it, and the end of the state at an instant is read
 /// from that same view: a version it adds after the committed one cuts the

@@ -252,6 +252,10 @@ fn build_clause(pair: Pair<'_, Rule>, clauses: &mut Vec<Clause>) -> Result<(), P
             let ac = build_alter_label_clause(pair)?;
             clauses.push(Clause::AlterLabel(ac));
         }
+        Rule::alter_label_history_clause => {
+            let c = build_alter_label_history_clause(pair)?;
+            clauses.push(Clause::AlterLabelHistory(c));
+        }
         Rule::alter_node_type_implies_clause => {
             let c = build_alter_node_type_implies_clause(pair)?;
             clauses.push(Clause::AlterNodeTypeImplies(c));
@@ -995,6 +999,38 @@ fn build_alter_label_clause(pair: Pair<'_, Rule>) -> Result<AlterLabelClause, Pa
     }
 
     Ok(AlterLabelClause { label, mode })
+}
+
+/// `ALTER LABEL <type> SET history.layout = '<layout>'`: the type and the
+/// layout named, one of `entity`, `time` and `both` in any letter case.
+fn build_alter_label_history_clause(
+    pair: Pair<'_, Rule>,
+) -> Result<crate::cypher::ast::AlterLabelHistoryClause, ParseError> {
+    use coordinode_core::graph::node_history::HistoryLayout;
+    let mut label = None;
+    let mut layout = None;
+    for inner in pair.into_inner() {
+        match inner.as_rule() {
+            Rule::identifier => label = Some(unquoted(inner.as_str())),
+            Rule::string_literal => {
+                let raw = inner.as_str();
+                let name = raw[1..raw.len() - 1].to_ascii_lowercase();
+                layout = Some(HistoryLayout::parse(&name).ok_or_else(|| {
+                    ParseError::Invalid(format!(
+                        "unknown history layout {raw}: expected 'entity', 'time' or 'both'"
+                    ))
+                })?);
+            }
+            _ => {}
+        }
+    }
+    Ok(crate::cypher::ast::AlterLabelHistoryClause {
+        label: label
+            .ok_or_else(|| ParseError::Invalid("ALTER LABEL requires label name".into()))?,
+        layout: layout.ok_or_else(|| {
+            ParseError::Invalid("ALTER LABEL SET history.layout requires a layout".into())
+        })?,
+    })
 }
 
 /// `ALTER NODE TYPE <name> SET IMPLIES (<label>, ...)`: the first identifier
