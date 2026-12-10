@@ -1482,6 +1482,83 @@ async fn a_lone_writers_first_publication_in_a_fresh_namespace_is_not_refused() 
     assert!(result.is_ok(), "TIMED OUT");
 }
 
+/// In a group the namespace's label lookup is given by the member that
+/// leads: a session opened on a follower provisions nothing and fails
+/// nothing, the leader's first publication in the fresh namespace is not
+/// refused, and every member ends with the one lookup the leader made.
+#[cfg(feature = "tenancy")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fresh_namespaces_label_lookup_comes_from_the_leader_alone() {
+    use coordinode_core::schema::definition::{LabelSchema, PropertyDef, PropertyType, SchemaMode};
+    use coordinode_embed::{Intent, LabelDeclaration, SchemaPackage};
+    use coordinode_modality::index::{IndexStore as _, LocalIndexStore};
+
+    let result = tokio::time::timeout(TEST_TIMEOUT, async {
+        let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+        let (members, _ports) = group(&dirs, None).await;
+        members[0]
+            .database()
+            .read()
+            .create_namespace("fresh")
+            .unwrap();
+        // Opened on a follower first: it does not lead, so it leaves the
+        // lookup to the leader.
+        wait_until("the namespace serves on the follower", || {
+            members[1]
+                .member()
+                .served_database()
+                .in_namespace("fresh")
+                .is_ok()
+        })
+        .await;
+        let leader = members[0]
+            .member()
+            .served_database()
+            .in_namespace("fresh")
+            .unwrap();
+        let mut schema = LabelSchema::new_node_id("SwEvent");
+        schema.set_mode(SchemaMode::Strict);
+        schema.add_property(PropertyDef::new("event_id", PropertyType::String));
+        let published = leader
+            .read()
+            .publish_schema(SchemaPackage {
+                labels: vec![LabelDeclaration {
+                    schema,
+                    intent: Intent::Ensure,
+                }],
+                ..SchemaPackage::default()
+            })
+            .expect("the leader's first publication");
+        assert!(published.committed);
+        let made = LocalIndexStore::new(leader.read().engine())
+            .label_lookup()
+            .unwrap()
+            .map(|def| (def.id, def.generation))
+            .expect("the leader made the lookup");
+        for m in &members {
+            wait_until("the member holds the leader's lookup", || {
+                m.member()
+                    .served_database()
+                    .in_namespace("fresh")
+                    .ok()
+                    .and_then(|db| {
+                        LocalIndexStore::new(db.read().engine())
+                            .label_lookup()
+                            .ok()
+                            .flatten()
+                    })
+                    .is_some_and(|def| (def.id, def.generation) == made)
+            })
+            .await;
+        }
+        for m in members.into_iter().rev() {
+            m.shutdown().await.unwrap();
+        }
+    })
+    .await;
+    assert!(result.is_ok(), "TIMED OUT");
+}
+
 /// A namespace created on the leader is in every member's catalog once the
 /// group applies it: a session of it opens on a follower and reads what was
 /// written in it on the leader, and nothing of the members' own namespace.

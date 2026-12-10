@@ -945,3 +945,27 @@ fn a_write_moves_one_index_entry_per_label_changed() {
         );
     }
 }
+
+/// Giving a namespace its label lookup before it serves is idempotent: a
+/// store that has its lookup keeps that one, the same definition at the same
+/// generation, however often the open-time provisioning runs, and a catalog
+/// change after it is not refused by it.
+#[test]
+fn the_open_time_label_lookup_provisioning_is_idempotent() {
+    let (mut db, _dir) = open_db();
+    let lookup = |db: &Database| {
+        let def = LocalIndexStore::new(db.engine())
+            .label_lookup()
+            .expect("read")
+            .expect("every store has its label lookup");
+        (def.id, def.generation)
+    };
+    let first = lookup(&db);
+    for _ in 0..3 {
+        db.ensure_label_lookup().expect("provision again");
+        assert_eq!(lookup(&db), first, "the same lookup, no new generation");
+    }
+    db.execute_cypher("CREATE NODE TYPE Later WITH (name: STRING)")
+        .expect("a catalog change after it");
+    assert_eq!(lookup(&db), first);
+}
