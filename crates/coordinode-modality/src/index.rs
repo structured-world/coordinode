@@ -1650,15 +1650,22 @@ impl IndexStore for LocalIndexStore<'_> {
         label: coordinode_core::schema::label_id::LabelId,
         interpretation: crate::index_def::Interpretation,
     ) -> StoreResult<Option<(GenerationId, smallvec::SmallVec<[GenerationId; 2]>)>> {
-        txn.get(Partition::Schema, &IndexDefinition::schema_key_of(id))?
-            .map(|bytes| {
-                IndexDefinition::eligible_scopes_from_msgpack(&bytes, label, interpretation)
-                    .map_err(|e| StoreError::Decode {
-                        kind: "index definition",
-                        message: e.to_string(),
+        // Read where the stored definition is held: no copy of it is made.
+        txn.read_with(
+            Partition::Schema,
+            &IndexDefinition::schema_key_of(id),
+            |bytes| {
+                bytes
+                    .map(|bytes| {
+                        IndexDefinition::eligible_scopes_from_msgpack(bytes, label, interpretation)
+                            .map_err(|e| StoreError::Decode {
+                                kind: "index definition",
+                                message: e.to_string(),
+                            })
                     })
-            })
-            .transpose()
+                    .transpose()
+            },
+        )?
     }
 
     fn resolve_name(&self, name: &str) -> StoreResult<Option<IndexId>> {

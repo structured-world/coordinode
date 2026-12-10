@@ -1214,24 +1214,44 @@ impl<'a> Transaction<'a> {
     /// MVCC-aware read: write buffer (read-your-own-writes, not OCC-tracked) →
     /// snapshot read (OCC-tracked) → legacy direct read.
     pub fn get(&mut self, part: Partition, key: &[u8]) -> StorageResult<Option<Vec<u8>>> {
-        // Read-your-own-writes: a value this transaction wrote shadows storage
-        // and is deliberately NOT added to the OCC read-set (you cannot
-        // conflict with yourself).
-        if let Some(buffered) = self.write_buffer.get(&(part, key.to_vec())) {
-            return Ok(buffered.clone());
-        }
         // Reads are NOT tracked for conflict detection: the default level
         // conflicts on writes only (write-set first-committer-wins at commit),
         // so recording every read here would be a per-read allocation into a
         // mutex-guarded set that commit never consults. Read-dependency
         // conflicts are the opt-in serializable level's and FOR UPDATE's job,
         // which re-introduce tracking selectively through `ensure_occ_scope`.
+        // One copy, straight from where the value is held into the result.
+        self.read_with(part, key, |v| v.map(<[u8]>::to_vec))
+    }
+
+    /// The value of `key` in `part` as this transaction sees it, handed to
+    /// `read` where it is held instead of copied out: a value this
+    /// transaction wrote (`None` for one it deleted), else the snapshot's,
+    /// else the latest one. Untracked, as [`Self::get`] and
+    /// [`Self::read_untracked`] are. What decodes a stored value reads it
+    /// here, with no copy of it made only to be dropped.
+    ///
+    /// # Errors
+    ///
+    /// A storage failure.
+    pub fn read_with<R>(
+        &self,
+        part: Partition,
+        key: &[u8],
+        read: impl FnOnce(Option<&[u8]>) -> R,
+    ) -> StorageResult<R> {
+        // Read-your-own-writes: a value this transaction wrote shadows storage
+        // and is deliberately NOT added to the OCC read-set (you cannot
+        // conflict with yourself). A statement that wrote nothing, every read,
+        // looks nothing up there and builds no key to look it up by.
+        if !self.write_buffer.is_empty()
+            && let Some(buffered) = self.write_buffer.get(&(part, key.to_vec()))
+        {
+            return Ok(read(buffered.as_deref()));
+        }
         match self.snapshot {
-            // One copy, straight from the tree's value into the owned result.
-            Some(snap) => self
-                .engine
-                .with_snapshot_value(&snap, part, key, |v| v.map(<[u8]>::to_vec)),
-            None => Ok(self.engine.get(part, key)?.map(|b| b.to_vec())),
+            Some(snap) => self.engine.with_snapshot_value(&snap, part, key, read),
+            None => Ok(read(self.engine.get(part, key)?.as_deref())),
         }
     }
 
@@ -1481,16 +1501,8 @@ impl<'a> Transaction<'a> {
     /// modality-internal read which must NOT participate in conflict detection
     /// (e.g. read-modify-write materialisation of a merge delta).
     pub fn read_untracked(&self, part: Partition, key: &[u8]) -> StorageResult<Option<Vec<u8>>> {
-        if let Some(buffered) = self.write_buffer.get(&(part, key.to_vec())) {
-            return Ok(buffered.clone());
-        }
-        match self.snapshot {
-            // One copy, straight from the tree's value into the owned result.
-            Some(snap) => self
-                .engine
-                .with_snapshot_value(&snap, part, key, |v| v.map(<[u8]>::to_vec)),
-            None => Ok(self.engine.get(part, key)?.map(|b| b.to_vec())),
-        }
+        // One copy, straight from where the value is held into the result.
+        self.read_with(part, key, |v| v.map(<[u8]>::to_vec))
     }
 
     /// Batch counterpart of [`Self::read_untracked`]: resolve many keys at once,

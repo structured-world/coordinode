@@ -9025,7 +9025,12 @@ fn insert_label_columns(
     ctx: &mut ExecutionContext<'_>,
 ) -> Result<String, ExecutionError> {
     ctx.bind_membership(&record.labels)?;
-    Ok(write_label_columns(row, var, record, &ctx.labels))
+    write_label_columns(row, var, record, &ctx.labels);
+    Ok(record
+        .primary_label()
+        .and_then(|id| ctx.labels.name(id))
+        .unwrap_or_default()
+        .to_string())
 }
 
 /// [`insert_label_columns`] under `view`, which holds the compiled
@@ -9037,14 +9042,11 @@ fn write_label_columns(
     var: &str,
     record: &NodeRecord,
     view: &coordinode_core::schema::labels::LabelView,
-) -> String {
+) {
     use crate::executor::row::column_name;
     let name_of = |id: LabelId| view.name(id).unwrap_or_default();
-    let primary = record.primary_label().map_or("", name_of).to_string();
-    row.insert(
-        column_name(var, "__label__"),
-        Value::String(primary.clone()),
-    );
+    // Borrowed from the view: each column below owns the one copy it holds.
+    let primary = record.primary_label().map_or("", name_of);
     let membership = bound_membership(view.implied(), record);
     if membership.len() > 1 {
         let mut others: Vec<&str> = membership.iter().skip(1).map(name_of).collect();
@@ -9052,14 +9054,17 @@ fn write_label_columns(
         row.insert(
             column_name(var, "__labels__"),
             Value::Array(
-                core::iter::once(primary.as_str())
+                core::iter::once(primary)
                     .chain(others)
                     .map(|l| Value::String(l.to_string()))
                     .collect(),
             ),
         );
     }
-    primary
+    row.insert(
+        column_name(var, "__label__"),
+        Value::String(primary.to_string()),
+    );
 }
 
 /// What [`write_label_columns`] makes for `record` under `view`, known

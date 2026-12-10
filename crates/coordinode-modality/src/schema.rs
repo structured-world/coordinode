@@ -782,9 +782,12 @@ fn encode_label_body(schema: &LabelSchema) -> StoreResult<Vec<u8>> {
 
 /// The binding of `name` as `txn` sees it.
 fn binding_txn(txn: &mut Transaction, name: &str) -> StoreResult<Option<LabelBinding>> {
-    txn.get(Partition::Schema, &encode_label_current_revision_key(name))?
-        .map(|bytes| decode_binding(name, &bytes))
-        .transpose()
+    // Decoded where the stored value is held: no copy of it is made.
+    txn.read_with(
+        Partition::Schema,
+        &encode_label_current_revision_key(name),
+        |bytes| bytes.map(|bytes| decode_binding(name, bytes)).transpose(),
+    )?
 }
 
 /// Allocate a new identity for `name` on `txn`, a catalog transaction: the
