@@ -18,8 +18,20 @@ use coordinode_storage::engine::core::StorageEngine;
 use coordinode_storage::engine::partition::Partition;
 use coordinode_storage::engine::transaction::Transaction;
 
-use super::timeline::Coverage;
 use crate::error::{StoreError, StoreResult};
+
+/// The valid time a copy covers and the version its state is read from: the
+/// interval over which that one version holds the state, cut at its own
+/// bounds and at the next version's start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Coverage {
+    /// Where the version's state starts; `None` from the beginning of time.
+    pub from: Option<i64>,
+    /// Where it ends, exclusive; `None` for good.
+    pub until: Option<i64>,
+    /// The valid start of the version.
+    pub base: i64,
+}
 
 fn undecodable(message: &str) -> StoreError {
     StoreError::Decode {
@@ -126,11 +138,15 @@ pub fn writes_timeline(txn: &Transaction, shard_id: u16, node_id: NodeId) -> boo
 
 /// Keep under `node_id`'s key a copy of `record`, the state `txn` resolved
 /// from the node's timeline over `coverage`, stating the newest revision of
-/// the timeline `txn`'s snapshot holds. Nothing is kept when `txn` wrote the
-/// node's timeline itself, when the snapshot holds no revision, when the key
-/// holds an ordinary record, or when it holds a copy of a newer revision.
-/// Returns whether a copy was kept. A correction committed after the
-/// snapshot leaves the copy stale, never wrong.
+/// the timeline `txn`'s snapshot holds. Nothing is kept when `txn` has no
+/// snapshot (the state and the revision would then come from two separate
+/// reads of the latest data, which a commit between them could make
+/// disagree), when `txn` wrote the node's timeline itself, when the snapshot
+/// holds no revision, when the key holds an ordinary record, or when it holds
+/// a copy of a newer revision. Returns whether a copy was kept. A correction
+/// committed after the snapshot leaves the copy stale, never wrong; two fills
+/// racing may leave either copy, and a copy whose revision is not the newest
+/// serves no reader.
 ///
 /// # Errors
 ///
@@ -142,11 +158,14 @@ pub fn fill(
     coverage: Coverage,
     record: &NodeRecord,
 ) -> StoreResult<bool> {
+    let Some(view) = txn.snapshot() else {
+        return Ok(false);
+    };
     if writes_timeline(txn, shard_id, node_id) {
         return Ok(false);
     }
     let engine = txn.engine();
-    let Some(revision) = latest_revision(engine, txn.snapshot(), shard_id, node_id)? else {
+    let Some(revision) = latest_revision(engine, Some(view), shard_id, node_id)? else {
         return Ok(false);
     };
     let key = encode_node_key(shard_id, node_id);

@@ -4374,6 +4374,180 @@ fn a_temporal_state_comes_with_its_records_charge() {
     assert_eq!(budget.memory_used(), 0);
 }
 
+/// A copy of a temporal state covers only the version it was read from. Two
+/// adjacent versions holding the same observable state (they differ only in
+/// their valid end) are one logical piece, but a read inside the second must
+/// still answer the second version: its start and its whole record, as the
+/// timeline gives them with no copy at all. A copy filled by a read inside
+/// the first version must not answer for the second.
+#[test]
+fn a_copy_answers_only_for_the_version_it_was_read_from() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let oracle = std::sync::Arc::new(TimestampOracle::resume_from(Timestamp::from_raw(100)));
+    let engine = StorageEngine::open_with_oracle(
+        &coordinode_storage::engine::config::StorageConfig::with_endpoints(vec![
+            EndpointConfig::new(
+                "default",
+                dir.path(),
+                Media::Hdd,
+                Durability::Durable,
+                Tier::Warm,
+            ),
+        ]),
+        oracle.clone(),
+    )
+    .expect("open");
+    let id = NodeId::from_raw(78);
+    let mut interner = FieldInterner::new();
+    let valid_to = interner.intern("valid_to");
+    let mut first = NodeRecord::new(bind(&engine, "E"));
+    first.set(valid_to, Value::Int(20));
+    let mut second = NodeRecord::new(bind(&engine, "E"));
+    second.set(valid_to, Value::Int(30));
+    let allocator = NodeIdAllocator::new(0);
+    let mut ctx = make_ctx(&engine, &mut interner, &allocator);
+    seed_node_temporal(&engine, ctx.shard_id, id, 10, &first);
+    seed_node_temporal(&engine, ctx.shard_id, id, 20, &second);
+    ctx.mvcc_oracle = Some(&oracle);
+    ctx.mvcc_read_ts = oracle.next();
+    assert!(engine.temporal_node_copies(), "copies are on by default");
+
+    let budget = coordinode_core::budget::QueryBudget::new(1 << 30);
+    let (at_15, _) = ctx
+        .temporal_node_state_charged(id, 15, &budget)
+        .expect("state at 15");
+    assert_eq!(
+        at_15.positive(),
+        Some((10, first.clone())),
+        "the first version holds at 15"
+    );
+    // Twice at 25: once with the copy the read at 15 left, once with the
+    // copy the first read at 25 left.
+    for round in 0..2 {
+        let (at_25, _) = ctx
+            .temporal_node_state_charged(id, 25, &budget)
+            .expect("state at 25");
+        assert_eq!(
+            at_25.positive(),
+            Some((20, second.clone())),
+            "round {round}: the second version's start and record hold at 25"
+        );
+    }
+}
+
+/// Reopened with copies off, a store answers temporal reads from the
+/// timeline alone: a copy kept while copies were on, even one a later
+/// correction made stale, is neither served, dropped nor rewritten.
+#[test]
+fn with_copies_off_a_reopened_store_reads_the_timeline_and_leaves_copies_alone() {
+    use coordinode_storage::engine::config::StorageConfig;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let config = |copies: bool| {
+        let mut config = StorageConfig::with_endpoints(vec![EndpointConfig::new(
+            "default",
+            dir.path(),
+            Media::Hdd,
+            Durability::Durable,
+            Tier::Warm,
+        )]);
+        config.temporal_node_copies = copies;
+        config
+    };
+    let id = NodeId::from_raw(79);
+    let budget = coordinode_core::budget::QueryBudget::new(1 << 30);
+    let copy_key;
+    let copy_bytes;
+    let shard;
+    {
+        let oracle = std::sync::Arc::new(TimestampOracle::resume_from(Timestamp::from_raw(100)));
+        let engine = StorageEngine::open_with_oracle(&config(true), oracle.clone()).expect("open");
+        let mut interner = FieldInterner::new();
+        let allocator = NodeIdAllocator::new(0);
+        let mut ctx = make_ctx(&engine, &mut interner, &allocator);
+        shard = ctx.shard_id;
+        seed_node_temporal(
+            &engine,
+            shard,
+            id,
+            10,
+            &NodeRecord::new(bind(&engine, "Old")),
+        );
+        ctx.mvcc_oracle = Some(&oracle);
+        ctx.mvcc_read_ts = oracle.next();
+        ctx.temporal_node_state_charged(id, 15, &budget)
+            .expect("read fills a copy");
+        copy_key = coordinode_core::graph::node::encode_node_key(shard, id);
+        copy_bytes = engine
+            .get(Partition::Node, &copy_key)
+            .expect("get")
+            .expect("a copy was kept");
+        assert!(coordinode_core::graph::node_history::is_node_copy(
+            &copy_bytes
+        ));
+        // A correction of the same version, committed after the fill: the
+        // copy is stale from here on.
+        {
+            use coordinode_core::txn::write_concern::WriteConcern;
+            use coordinode_modality::{LocalNodeStore, NodeStore as _};
+            use coordinode_storage::engine::transaction::{CommitContext, Transaction};
+            let mut txn = Transaction::begin(&engine, Some(&oracle), oracle.next());
+            LocalNodeStore
+                .put_temporal(
+                    &mut txn,
+                    shard,
+                    id,
+                    10,
+                    &NodeRecord::new(bind(&engine, "New")),
+                    Default::default(),
+                )
+                .expect("correction");
+            let wc = WriteConcern::majority();
+            txn.commit(&CommitContext {
+                write_concern: &wc,
+                pipeline: None,
+                id_gen: None,
+            })
+            .expect("commit correction");
+            let reader = Transaction::begin(&engine, Some(&oracle), oracle.next());
+            assert!(
+                matches!(
+                    coordinode_modality::node::copy::read(&reader, shard, id, 15)
+                        .expect("copy read"),
+                    coordinode_modality::node::copy::CopyRead::Stale
+                ),
+                "the correction made the copy stale"
+            );
+        }
+    }
+
+    let oracle = std::sync::Arc::new(TimestampOracle::resume_from(Timestamp::from_raw(1_000)));
+    let engine = StorageEngine::open_with_oracle(&config(false), oracle.clone()).expect("reopen");
+    assert!(!engine.temporal_node_copies());
+    let mut interner = FieldInterner::new();
+    let allocator = NodeIdAllocator::new(0);
+    let mut ctx = make_ctx(&engine, &mut interner, &allocator);
+    ctx.mvcc_oracle = Some(&oracle);
+    ctx.mvcc_read_ts = oracle.next();
+    let (state, _) = ctx
+        .temporal_node_state_charged(id, 15, &budget)
+        .expect("state");
+    let (base, record) = state.positive().expect("a live state at 15");
+    assert_eq!(base, 10);
+    assert_eq!(
+        record.primary_label(),
+        Some(bind(&engine, "New")),
+        "the corrected state, from the timeline"
+    );
+    assert_eq!(
+        engine
+            .get(Partition::Node, &copy_key)
+            .expect("get")
+            .as_deref(),
+        Some(&copy_bytes[..]),
+        "the stale copy is left as it was"
+    );
+}
+
 /// The row a read by node id builds is charged entry by entry before each
 /// copy is made: a budget the copy of a large property does not fit refuses
 /// that copy itself (the refusal asks for exactly that column), not the

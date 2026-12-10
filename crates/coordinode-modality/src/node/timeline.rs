@@ -69,31 +69,12 @@ fn bounds_of(record: &NodeRecord, fields: TimelineFields) -> VersionBounds {
     VersionBounds::of(record, fields.valid_to, fields.deleted)
 }
 
-/// A piece's state over records held either by value or by reference.
-enum RawState<R> {
-    Positive(R),
-    Deleted,
-    Absent,
-}
-
-/// A piece over records held either by value or by reference.
-struct RawPiece<R> {
-    from: Option<i64>,
-    until: Option<i64>,
-    base: Option<i64>,
-    state: RawState<R>,
-}
-
 /// Whether two pieces hold one observable state: the same kind, and for a
 /// positive state the same record apart from the properties that bound the
 /// version's valid time, which describe the piece rather than the state.
-fn same_state<R: core::borrow::Borrow<NodeRecord>>(
-    a: &RawState<R>,
-    b: &RawState<R>,
-    fields: TimelineFields,
-) -> bool {
+fn same_state(a: &PieceState, b: &PieceState, fields: TimelineFields) -> bool {
     match (a, b) {
-        (RawState::Positive(a), RawState::Positive(b)) => {
+        (PieceState::Positive(a), PieceState::Positive(b)) => {
             let observable = |record: &NodeRecord| {
                 let mut record = record.clone();
                 for field in [fields.valid_to, fields.deleted].into_iter().flatten() {
@@ -101,9 +82,11 @@ fn same_state<R: core::borrow::Borrow<NodeRecord>>(
                 }
                 record
             };
-            observable(a.borrow()) == observable(b.borrow())
+            observable(a) == observable(b)
         }
-        (RawState::Deleted, RawState::Deleted) | (RawState::Absent, RawState::Absent) => true,
+        (PieceState::Deleted, PieceState::Deleted) | (PieceState::Absent, PieceState::Absent) => {
+            true
+        }
         _ => false,
     }
 }
@@ -112,61 +95,8 @@ fn same_state<R: core::borrow::Borrow<NodeRecord>>(
 /// ascending valid start order) over all of valid time, adjacent pieces of
 /// one observable state merged.
 pub fn pieces_of(versions: Vec<(i64, NodeRecord)>, fields: TimelineFields) -> Vec<TimelinePiece> {
-    raw_pieces(versions, fields)
-        .into_iter()
-        .map(|p| TimelinePiece {
-            from: p.from,
-            until: p.until,
-            base: p.base,
-            state: match p.state {
-                RawState::Positive(record) => PieceState::Positive(record),
-                RawState::Deleted => PieceState::Deleted,
-                RawState::Absent => PieceState::Absent,
-            },
-        })
-        .collect()
-}
-
-/// The valid time a positive logical piece covers, and the version its state
-/// is read from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Coverage {
-    /// Where the piece starts; `None` from the beginning of time.
-    pub from: Option<i64>,
-    /// Where it ends, exclusive; `None` for good.
-    pub until: Option<i64>,
-    /// The valid start of the version the state is read from.
-    pub base: i64,
-}
-
-/// The coverage of the positive piece of `versions` holding `at`, read from
-/// the versions in place; `None` when the state at `at` is a deletion or
-/// nothing.
-pub fn covering(
-    versions: &[(i64, NodeRecord)],
-    at: i64,
-    fields: TimelineFields,
-) -> Option<Coverage> {
-    let by_ref = versions.iter().map(|(vf, record)| (*vf, record)).collect();
-    raw_pieces(by_ref, fields)
-        .into_iter()
-        .find(|p| p.from.is_none_or(|f| f <= at) && p.until.is_none_or(|u| at < u))
-        .and_then(|p| match (p.state, p.base) {
-            (RawState::Positive(_), Some(base)) => Some(Coverage {
-                from: p.from,
-                until: p.until,
-                base,
-            }),
-            _ => None,
-        })
-}
-
-fn raw_pieces<R: core::borrow::Borrow<NodeRecord>>(
-    versions: Vec<(i64, R)>,
-    fields: TimelineFields,
-) -> Vec<RawPiece<R>> {
-    let mut pieces: Vec<RawPiece<R>> = Vec::with_capacity(versions.len() * 2 + 1);
-    let mut push = |piece: RawPiece<R>| {
+    let mut pieces: Vec<TimelinePiece> = Vec::with_capacity(versions.len() * 2 + 1);
+    let mut push = |piece: TimelinePiece| {
         // An empty interval holds no instant.
         if let (Some(from), Some(until)) = (piece.from, piece.until)
             && from >= until
@@ -186,26 +116,26 @@ fn raw_pieces<R: core::borrow::Borrow<NodeRecord>>(
     let mut cursor: Option<i64> = None;
     for (at, (valid_from, record)) in versions.into_iter().enumerate() {
         // Absence before this version, from where the timeline last ended.
-        push(RawPiece {
+        push(TimelinePiece {
             from: cursor,
             until: Some(valid_from),
             base: None,
-            state: RawState::Absent,
+            state: PieceState::Absent,
         });
         let next = starts.get(at + 1).copied();
-        let bounds = bounds_of(record.borrow(), fields);
+        let bounds = bounds_of(&record, fields);
         let until = match (bounds.valid_to, next) {
             (Some(end), Some(next)) => Some(end.min(next)),
             (end, next) => end.or(next),
         };
-        push(RawPiece {
+        push(TimelinePiece {
             from: Some(valid_from),
             until,
             base: Some(valid_from),
             state: if bounds.deleted {
-                RawState::Deleted
+                PieceState::Deleted
             } else {
-                RawState::Positive(record)
+                PieceState::Positive(record)
             },
         });
         // A version ending at or before its own start holds nothing; the
@@ -215,11 +145,11 @@ fn raw_pieces<R: core::borrow::Borrow<NodeRecord>>(
         };
         cursor = Some(until.max(valid_from));
     }
-    push(RawPiece {
+    push(TimelinePiece {
         from: cursor,
         until: None,
         base: None,
-        state: RawState::Absent,
+        state: PieceState::Absent,
     });
     pieces
 }

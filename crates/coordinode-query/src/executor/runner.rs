@@ -4670,33 +4670,27 @@ impl<'a> ExecutionContext<'a> {
                 push_version(&mut versions, &mut held, valid_from, value)
             })?;
         }
-        // What a copy of the state at `at` covers, from the versions just
-        // read on this snapshot, before choosing the state consumes them.
-        let coverage = copies
-            .then(|| {
-                coordinode_modality::node::timeline::covering(
-                    &versions,
-                    at,
-                    coordinode_modality::node::timeline::TimelineFields {
-                        valid_to: fields.valid_to,
-                        deleted: fields.deleted,
-                    },
-                )
-            })
-            .flatten();
-        let state = crate::executor::temporal_read::state_at(versions, at, fields);
+        // The state and the interval over which this very version holds it,
+        // cut at the version's own bounds: a copy covers exactly what the
+        // timeline would answer from that version, never a neighbour with an
+        // equal state.
+        let span = crate::executor::temporal_read::state_span(versions, at, fields);
+        let state = span.state;
         let mut chosen = budget.empty_charge();
         if let crate::executor::temporal_read::StateAt::Positive { record, valid_from } = &state {
             held.transfer(record.held_bytes(), &mut chosen)?;
             // The next read of this state takes it from a copy, built from
             // this very read. A fill that fails changes nothing logical.
-            if let Some(coverage) = coverage
-                && coverage.base == *valid_from
+            if copies
                 && let Err(e) = coordinode_modality::node::copy::fill(
                     &self.txn,
                     self.shard_id,
                     node_id,
-                    coverage,
+                    coordinode_modality::node::copy::Coverage {
+                        from: span.from,
+                        until: span.until,
+                        base: *valid_from,
+                    },
                     record,
                 )
             {

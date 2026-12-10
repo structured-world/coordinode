@@ -1143,18 +1143,20 @@ fn copy_read(db: &TestDb, id: NodeId, at: i64) -> Result<Option<NodeRecord>, &'s
 }
 
 /// Fill `id`'s copy for the state at `at` the way a reader does: from the
-/// versions `txn` reads on its own snapshot. Returns whether one was kept;
-/// `false` too when the state at `at` is not positive.
+/// version `txn` reads on its own snapshot as holding at `at` (the open-ended
+/// test versions hold until the next one starts). Returns whether one was
+/// kept; `false` too when no version holds at `at`.
 fn fill_from(txn: &Transaction<'_>, id: NodeId, at: i64) -> bool {
-    let fields = super::timeline::TimelineFields::default();
     let versions = super::timeline::versions(txn, 0, id).expect("versions");
-    let Some(coverage) = super::timeline::covering(&versions, at, fields) else {
+    let Some(held) = versions.iter().rposition(|(vf, _)| *vf <= at) else {
         return false;
     };
-    let (_, record) = versions
-        .iter()
-        .find(|(vf, _)| *vf == coverage.base)
-        .expect("the covering version");
+    let (base, record) = &versions[held];
+    let coverage = super::copy::Coverage {
+        from: Some(*base),
+        until: versions.get(held + 1).map(|(vf, _)| *vf),
+        base: *base,
+    };
     super::copy::fill(txn, 0, id, coverage, record).expect("fill")
 }
 
@@ -1261,7 +1263,7 @@ fn a_copy_is_no_ordinary_record() {
     let db = open();
     let plain = NodeId::from_raw(62);
     db.write(|s, t| s.put(t, 0, plain, &rec("plain")).expect("put"));
-    let coverage = super::timeline::Coverage {
+    let coverage = super::copy::Coverage {
         from: None,
         until: None,
         base: 0,

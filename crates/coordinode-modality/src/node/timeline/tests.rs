@@ -43,12 +43,7 @@ fn model(versions: &[(i64, NodeRecord)], t: i64) -> PieceState {
 
 /// Whether two piece states are one observable state.
 fn same(a: &PieceState, b: &PieceState) -> bool {
-    let raw = |s: &PieceState| match s {
-        PieceState::Positive(r) => RawState::Positive(r.clone()),
-        PieceState::Deleted => RawState::Deleted,
-        PieceState::Absent => RawState::Absent,
-    };
-    same_state(&raw(a), &raw(b), FIELDS)
+    same_state(a, b, FIELDS)
 }
 
 fn state_at(pieces: &[TimelinePiece], t: i64) -> PieceState {
@@ -86,38 +81,6 @@ fn pieces_agree_with_a_per_instant_model() {
     for t in -40..100 {
         let (got, want) = (state_at(&pieces, t), model(&versions, t));
         assert!(same(&got, &want), "at {t}: {got:?} vs {want:?}");
-    }
-}
-
-/// The coverage read from the versions in place is, at every instant, the
-/// bounds and base of the positive piece holding it, and nothing where the
-/// state is a deletion or nothing: a copy built from it covers exactly one
-/// logical piece.
-#[test]
-fn covering_agrees_with_the_pieces() {
-    let versions = vec![
-        (-20, version(100, Some(-5), false)),
-        (0, version(200, Some(10), false)),
-        (10, version(200, None, false)),
-        (30, version(0, Some(25), false)),
-        (40, version(0, Some(60), true)),
-        (70, version(300, None, false)),
-    ];
-    let pieces = pieces_of(versions.clone(), FIELDS);
-    for t in -40..100 {
-        let piece = pieces
-            .iter()
-            .find(|p| p.from.is_none_or(|f| f <= t) && p.until.is_none_or(|u| t < u))
-            .expect("every instant is in one piece");
-        let want = match (&piece.state, piece.base) {
-            (PieceState::Positive(_), Some(base)) => Some(Coverage {
-                from: piece.from,
-                until: piece.until,
-                base,
-            }),
-            _ => None,
-        };
-        assert_eq!(covering(&versions, t, FIELDS), want, "at {t}");
     }
 }
 
