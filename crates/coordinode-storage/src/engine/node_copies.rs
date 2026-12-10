@@ -70,10 +70,29 @@ pub(crate) fn count_requested(sets: &OpenSets, seqno: lsm_tree::SeqNo) -> bool {
             more = true;
         }
     }
+    #[cfg(test)]
+    after_sets();
     if more {
         sets.keep_copy_counts();
     }
     more
+}
+
+/// A step a test runs once a portion has passed every namespace and before
+/// it settles the demand: the window a request racing the portion's end
+/// lands in.
+#[cfg(test)]
+type AfterSets = Box<dyn FnOnce() + Send>;
+
+#[cfg(test)]
+static AFTER_SETS: parking_lot::Mutex<Option<AfterSets>> = parking_lot::Mutex::new(None);
+
+#[cfg(test)]
+fn after_sets() {
+    let hook = AFTER_SETS.lock().take();
+    if let Some(hook) = hook {
+        hook();
+    }
 }
 
 /// Count up to `nodes` temporal nodes of `set` into `book`, resuming where
