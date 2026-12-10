@@ -106,6 +106,11 @@ fn main() {
         let mut spent = Spent::default();
         let times = statement_cost::reads(&mut db, &mut |f| spent.measure(f));
         spent.report(mode, "read", times);
+        for (label, options) in statement_cost::shared_options() {
+            let mut spent = Spent::default();
+            let times = statement_cost::shared_reads(&db, &options, &mut |f| spent.measure(f));
+            spent.report(mode, label, times);
+        }
     }
     if runs("write") {
         let mut spent = Spent::default();

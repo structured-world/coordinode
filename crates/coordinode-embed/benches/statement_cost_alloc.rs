@@ -32,6 +32,14 @@ fn main() {
         stats = Some(region.change());
     });
     counted("read", times.len(), stats.take().expect("measured"));
+    for (label, options) in statement_cost::shared_options() {
+        let times = statement_cost::shared_reads(&db, &options, &mut |f| {
+            let region = Region::new(GLOBAL);
+            f();
+            stats = Some(region.change());
+        });
+        counted(label, times.len(), stats.take().expect("measured"));
+    }
     let times = statement_cost::writes(&mut db, &mut |f| {
         let region = Region::new(GLOBAL);
         f();

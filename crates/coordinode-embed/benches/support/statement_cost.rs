@@ -67,6 +67,48 @@ pub fn reads(db: &mut Database, around: &mut dyn FnMut(&mut dyn FnMut())) -> Vec
     times
 }
 
+/// The time of each read of [`reads`] run as a server runs it: on the shared
+/// path, under `options`, with the result the server converts.
+pub fn shared_reads(
+    db: &Database,
+    options: &coordinode_embed::db::StatementOptions,
+    around: &mut dyn FnMut(&mut dyn FnMut()),
+) -> Vec<Duration> {
+    let mut times = Vec::with_capacity(READS);
+    around(&mut || {
+        for i in 0..READS {
+            let started = Instant::now();
+            db.execute_cypher_shared_with(
+                "MATCH (n:User) WHERE n.id = $id RETURN n.name",
+                Some(param(i as i64 % NODES)),
+                None,
+                options,
+            )
+            .expect("read");
+            times.push(started.elapsed());
+        }
+    });
+    times
+}
+
+/// The statement options of the shared reads: as the database sets them,
+/// and with a majority read concern, as a server's client asks.
+pub fn shared_options() -> [(&'static str, coordinode_embed::db::StatementOptions); 2] {
+    [
+        (
+            "shared read",
+            coordinode_embed::db::StatementOptions::default(),
+        ),
+        (
+            "shared majority read",
+            coordinode_embed::db::StatementOptions {
+                read_concern: Some(coordinode_core::txn::read_concern::ReadConcern::majority()),
+                ..Default::default()
+            },
+        ),
+    ]
+}
+
 /// The time of each create, update and delete, run inside `around`.
 pub fn writes(db: &mut Database, around: &mut dyn FnMut(&mut dyn FnMut())) -> Vec<Duration> {
     let mut times = Vec::with_capacity(ROUNDS * 3);
