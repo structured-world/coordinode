@@ -62,6 +62,30 @@ fn open_limited(dir: &std::path::Path, hard_limit: u64) -> TestDb {
     }
 }
 
+/// A durable store over three real endpoints, hot, warm and cold (`dirs` in
+/// that order), whose bottom levels live on the cold one; opened again by
+/// every call, its clock going on from what the store committed.
+fn open_tiered(dirs: [&std::path::Path; 3]) -> TestDb {
+    use coordinode_storage::engine::config::{
+        Durability, EndpointConfig, Media, StorageConfig, Tier,
+    };
+    let [hot, warm, cold] = dirs;
+    let config = StorageConfig::with_endpoints(vec![
+        EndpointConfig::new("ep-hot", hot, Media::Nvme, Durability::Durable, Tier::Hot),
+        EndpointConfig::new("ep-warm", warm, Media::Ssd, Durability::Durable, Tier::Warm),
+        EndpointConfig::new("ep-cold", cold, Media::Hdd, Durability::Durable, Tier::Cold),
+    ]);
+    let engine = Arc::new(StorageEngine::open(&config).expect("open the store"));
+    let committed = engine.coordinator().current_seqno();
+    TestDb {
+        _fx: None,
+        engine,
+        oracle: Arc::new(TimestampOracle::resume_from(Timestamp::from_raw(
+            committed.max(1 << 40),
+        ))),
+    }
+}
+
 fn mvcc_txn<'a>(engine: &'a StorageEngine, oracle: &'a TimestampOracle) -> Transaction<'a> {
     Transaction::begin(engine, Some(oracle), oracle.next())
 }
@@ -729,25 +753,37 @@ fn versions_known_at_answer_each_system_time(layout: HistoryLayout) {
     assert_eq!(known_at(&db, id, u64::MAX), known_at(&db, id, removed));
 }
 
-/// The history keeps what a version stated after the current row is
-/// rewritten and every older row version is collected: a system time before
-/// the rewrite still reads the state then known.
+/// The history keeps what a version stated after the current version is
+/// rewritten and every older storage version is collected: a system time
+/// before the rewrite still reads the state then known, in every history
+/// layout.
 #[test]
 fn versions_known_at_survive_collection_of_older_row_versions() {
+    for layout in [
+        HistoryLayout::Entity,
+        HistoryLayout::Time,
+        HistoryLayout::Both,
+    ] {
+        versions_known_at_survive_collection_in(layout);
+    }
+}
+
+fn versions_known_at_survive_collection_in(layout: HistoryLayout) {
     let db = open();
     let id = NodeId::from_raw(44);
     db.write(|s, t| {
-        s.put_temporal(t, 0, id, 1000, &rec("old"), open_ended(), ENTITY)
+        s.put_temporal(t, 0, id, 1000, &rec("old"), open_ended(), layout)
             .expect("v1");
     });
     let before = last_commit(&db);
-    // The storage view that still holds the row as `before` knew it.
+    // The storage view that still holds the version as `before` knew it.
     let row_view = db.engine.snapshot();
     db.write(|s, t| {
-        s.put_temporal(t, 0, id, 1000, &rec("new"), open_ended(), ENTITY)
+        s.put_temporal(t, 0, id, 1000, &rec("new"), open_ended(), layout)
             .expect("rewrite");
     });
-    // Every row version below now is collectable, and is collected.
+    let rewritten = last_commit(&db);
+    // Every storage version below now is collectable, and is collected.
     db.engine.set_gc_watermark(db.engine.snapshot());
     db.engine.persist().expect("persist");
     db.engine
@@ -760,17 +796,101 @@ fn versions_known_at_survive_collection_of_older_row_versions() {
         matches!(
             db.engine.snapshot_get(
                 &row_view,
-                Partition::Node,
+                Partition::NodeHistory,
                 &encode_temporal_node_key(0, id, 1000)
             ),
             Err(coordinode_storage::error::StorageError::SnapshotOutsideRetention { .. })
         ),
-        "the row version known at `before` is out of the node rows' reach"
+        "{layout:?}: the version known at `before` is out of storage's reach"
     );
     assert_eq!(
         known_at(&db, id, before),
-        [(1000, open_ended(), Some(mark("old")))]
+        [(1000, open_ended(), Some(mark("old")))],
+        "{layout:?}: the state known then"
     );
+    assert_eq!(
+        known_at(&db, id, rewritten),
+        [(1000, open_ended(), Some(mark("new")))],
+        "{layout:?}: the state known after the rewrite"
+    );
+}
+
+/// Non-empty table files of the history tree under the endpoint `root`
+/// (empty files are the engine's reserve for tables yet to be written).
+fn history_tables_in(root: &std::path::Path) -> usize {
+    let dir = root
+        .join(coordinode_storage::engine::scope::store_tree(Partition::NodeHistory).dir())
+        .join("tables");
+    if !dir.exists() {
+        return 0;
+    }
+    std::fs::read_dir(&dir)
+        .expect("read tables dir")
+        .filter(|entry| {
+            entry
+                .as_ref()
+                .expect("entry")
+                .metadata()
+                .expect("meta")
+                .len()
+                > 0
+        })
+        .count()
+}
+
+/// A history read once its tables live only on the cold endpoint: after a
+/// major compaction and a reopen (nothing held in memory, no copy filled),
+/// the history tree's tables are all on cold, none on hot or warm, and each
+/// system time still reads the state then known, in every layout.
+#[test]
+fn a_history_on_the_cold_endpoint_reads_after_a_reopen() {
+    for layout in [
+        HistoryLayout::Entity,
+        HistoryLayout::Time,
+        HistoryLayout::Both,
+    ] {
+        let dirs = [(); 3].map(|()| tempfile::tempdir().expect("tempdir"));
+        let paths = [dirs[0].path(), dirs[1].path(), dirs[2].path()];
+        let id = NodeId::from_raw(47);
+        let (before, rewritten) = {
+            let db = open_tiered(paths);
+            db.write(|s, t| {
+                s.put_temporal(t, 0, id, 1000, &rec("old"), open_ended(), layout)
+                    .expect("v1");
+            });
+            let before = last_commit(&db);
+            db.write(|s, t| {
+                s.put_temporal(t, 0, id, 1000, &rec("new"), open_ended(), layout)
+                    .expect("rewrite");
+            });
+            let rewritten = last_commit(&db);
+            db.engine.persist().expect("persist");
+            db.engine
+                .major_compact(Partition::NodeHistory)
+                .expect("major compact history");
+            (before, rewritten)
+        };
+        let db = open_tiered(paths);
+        assert_eq!(
+            paths.map(history_tables_in)[..2],
+            [0, 0],
+            "{layout:?}: no history table on hot or warm"
+        );
+        assert!(
+            history_tables_in(paths[2]) > 0,
+            "{layout:?}: the history tables are on cold"
+        );
+        assert_eq!(
+            known_at(&db, id, before),
+            [(1000, open_ended(), Some(mark("old")))],
+            "{layout:?}: the state known then, from cold"
+        );
+        assert_eq!(
+            known_at(&db, id, rewritten),
+            [(1000, open_ended(), Some(mark("new")))],
+            "{layout:?}: the state known after the rewrite, from cold"
+        );
+    }
 }
 
 /// An assertion that does not decode is refused, not read as no state.
@@ -802,6 +922,89 @@ fn versions_known_at_refuse_an_undecodable_assertion() {
         ),
         "{read:?}"
     );
+}
+
+/// The stored bases of `id`'s history states: its blocks, or its time
+/// records where it has no blocks.
+fn stored_bases(db: &TestDb, id: NodeId) -> Vec<(Vec<u8>, Vec<u8>)> {
+    use coordinode_core::graph::node_history::{
+        TIME_RECORD_PREFIX, block_key_prefix, decode_time_record_key,
+    };
+    let rows = |prefix: &[u8]| -> Vec<(Vec<u8>, Vec<u8>)> {
+        db.engine
+            .prefix_scan(Partition::NodeHistory, prefix)
+            .expect("scan")
+            .map(|guard| {
+                let (key, value) = guard.into_inner().expect("row");
+                (key.to_vec(), value.to_vec())
+            })
+            .collect()
+    };
+    let blocks = rows(&block_key_prefix(0, id));
+    if !blocks.is_empty() {
+        return blocks;
+    }
+    rows(TIME_RECORD_PREFIX)
+        .into_iter()
+        .filter(|(key, _)| decode_time_record_key(key).is_some_and(|(_, _, node, _)| node == id))
+        .collect()
+}
+
+/// A history whose stored base is damaged or gone is refused with a decode
+/// error, never read as no state or as another state, in every layout: the
+/// bytes of every block (or time record) cut short, or removed.
+#[test]
+fn a_damaged_or_missing_history_base_is_refused() {
+    for layout in [
+        HistoryLayout::Entity,
+        HistoryLayout::Time,
+        HistoryLayout::Both,
+    ] {
+        for removed in [false, true] {
+            let db = open();
+            let id = NodeId::from_raw(46);
+            db.write(|s, t| {
+                s.put_temporal(t, 0, id, 1000, &rec("a"), open_ended(), layout)
+                    .expect("v1");
+            });
+            db.write(|s, t| {
+                s.put_temporal(t, 0, id, 1000, &rec("a2"), open_ended(), layout)
+                    .expect("correction");
+            });
+            let bases = stored_bases(&db, id);
+            assert!(!bases.is_empty(), "{layout:?}: the states have bases");
+            for (key, value) in &bases {
+                if removed {
+                    db.engine
+                        .delete(Partition::NodeHistory, key)
+                        .expect("remove base");
+                } else {
+                    db.engine
+                        .put(Partition::NodeHistory, key, &value[..value.len() / 2])
+                        .expect("cut base");
+                }
+            }
+            let budget = coordinode_core::budget::QueryBudget::new(u64::MAX);
+            let read = LocalNodeStore::versions_known_at::<StoreError>(
+                &db.engine,
+                0,
+                id,
+                Timestamp::from_raw(u64::MAX),
+                &budget,
+                |_, _, _| Ok(()),
+            );
+            assert!(
+                matches!(
+                    read,
+                    Err(StoreError::Decode {
+                        kind: "node history",
+                        ..
+                    })
+                ),
+                "{layout:?}, removed {removed}: {read:?}"
+            );
+        }
+    }
 }
 
 /// Each commit writing a version of a temporal node leaves its own
