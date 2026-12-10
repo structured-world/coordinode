@@ -514,15 +514,6 @@ pub struct ServerConfig {
     /// Whether reads keep copies of temporal node states for later reads of
     /// the same state (`None` = on).
     pub temporal_node_copies: Option<bool>,
-    /// Most entries one block of a temporal node's history holds
-    /// (`None` = 64).
-    pub history_block_entries: Option<std::num::NonZeroU16>,
-    /// Longest chain of deltas from a history block entry to the full state
-    /// it is rebuilt from (`None` = 16).
-    pub history_block_chain: Option<u8>,
-    /// Most encoded bytes one history block holds; its first entry fits
-    /// whatever its size (`None` = 1 MiB).
-    pub history_block_bytes: Option<std::num::NonZeroU32>,
     /// Free disk space, in bytes, needed before refused writes are admitted
     /// again (`None` = 2 GiB; at least `min_free_bytes`).
     pub resume_free_bytes: Option<u64>,
@@ -804,9 +795,6 @@ impl Default for ServerConfig {
             text_index_batch: None,
             text_index_retry_ms: None,
             temporal_node_copies: None,
-            history_block_entries: None,
-            history_block_chain: None,
-            history_block_bytes: None,
             resume_free_bytes: None,
             free_space_check_ms: None,
             maintenance_mb_per_sec: None,
@@ -1264,15 +1252,6 @@ impl ServerConfig {
         }
         if let Some(on) = self.temporal_node_copies {
             cfg.temporal_node_copies = on;
-        }
-        if let Some(entries) = self.history_block_entries {
-            cfg.history_block_limits.max_entries = entries.get();
-        }
-        if let Some(chain) = self.history_block_chain {
-            cfg.history_block_limits.max_chain = chain;
-        }
-        if let Some(bytes) = self.history_block_bytes {
-            cfg.history_block_limits.max_bytes = bytes.get();
         }
         if let Some(bytes) = self.min_free_bytes {
             cfg.min_free_bytes = bytes;

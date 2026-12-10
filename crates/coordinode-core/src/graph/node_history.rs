@@ -87,16 +87,6 @@ impl BlockLimits {
         max_chain: 16,
         max_bytes: 1 << 20,
     };
-
-    /// The bounds a block is read within, whatever bounds it was built
-    /// within: a reconstruction applies at most the longest chain any block
-    /// can hold, so a block built under a larger setting stays readable
-    /// after the setting is lowered.
-    pub const READ: Self = Self {
-        max_entries: u16::MAX,
-        max_chain: u8::MAX,
-        max_bytes: u32::MAX,
-    };
 }
 
 /// A block that cannot be built or read.

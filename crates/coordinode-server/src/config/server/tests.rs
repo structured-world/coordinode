@@ -365,13 +365,10 @@ fn text_index_worker_settings_reach_the_storage_config() {
     }
 }
 
-/// The temporal history settings reach the storage config: copies of
-/// temporal node states on by default and off when the file says so, and
-/// the history block bounds overriding their defaults one by one; a zero
-/// entry or byte bound, which no block could keep within, is refused.
+/// Copies of temporal node states are on by default and off when the
+/// config file says so.
 #[test]
-fn temporal_history_settings_reach_the_storage_config() {
-    use coordinode_core::graph::node_history::BlockLimits;
+fn temporal_node_copies_setting_reaches_the_storage_config() {
     let dir = tempfile::tempdir().unwrap();
     let default = ServerConfig {
         data_dir: dir.path().to_str().unwrap().into(),
@@ -379,34 +376,13 @@ fn temporal_history_settings_reach_the_storage_config() {
     };
     let storage = default.resolve_storage_config().expect("valid topology");
     assert!(storage.temporal_node_copies);
-    assert_eq!(storage.history_block_limits, BlockLimits::DEFAULT);
 
     let path = dir.path().join("c.yaml");
-    std::fs::write(
-        &path,
-        "temporal_node_copies: false\nhistory_block_entries: 8\nhistory_block_chain: 0\nhistory_block_bytes: 4096\n",
-    )
-    .unwrap();
+    std::fs::write(&path, "temporal_node_copies: false\n").unwrap();
     let mut c = ServerConfig::load(Some(path.to_str().unwrap())).unwrap();
     c.data_dir = dir.path().to_str().unwrap().into();
     let storage = c.resolve_storage_config().expect("valid topology");
     assert!(!storage.temporal_node_copies);
-    assert_eq!(
-        storage.history_block_limits,
-        BlockLimits {
-            max_entries: 8,
-            max_chain: 0,
-            max_bytes: 4096,
-        }
-    );
-
-    for zero in ["history_block_entries: 0\n", "history_block_bytes: 0\n"] {
-        std::fs::write(&path, zero).unwrap();
-        assert!(
-            ServerConfig::load(Some(path.to_str().unwrap())).is_err(),
-            "{zero}"
-        );
-    }
 }
 
 /// The free-space monitor's interval reaches the storage configuration:

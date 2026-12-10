@@ -726,12 +726,6 @@ pub struct StorageConfig {
     /// leaves every read on the timeline. Default: on.
     pub temporal_node_copies: bool,
 
-    /// The bounds of one block of a temporal node's history: most entries,
-    /// longest chain of deltas from an entry to the full state it is
-    /// rebuilt from, and most encoded bytes (a block's first entry fits
-    /// whatever its size). Default: 64 entries, 16 steps, 1 MiB.
-    pub history_block_limits: coordinode_core::graph::node_history::BlockLimits,
-
     /// Maximum write buffer size in bytes. Default: 64MB.
     pub max_write_buffer_bytes: u64,
 
@@ -1135,7 +1129,6 @@ impl StorageConfig {
             text_index_batch: 256,
             text_index_retry_ms: 1_000,
             temporal_node_copies: true,
-            history_block_limits: coordinode_core::graph::node_history::BlockLimits::DEFAULT,
             max_write_buffer_bytes: 64 * 1024 * 1024,
             partition_compression: None,
             cache: TieredCacheConfig::default(),

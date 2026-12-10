@@ -338,11 +338,8 @@ pub struct Deployment {
     text_index_batch: usize,
     /// [`StorageConfig::text_index_retry_ms`], at least one.
     text_index_retry: std::time::Duration,
-    /// [`StorageConfig::temporal_node_copies`], retunable while running
-    /// ([`Self::set_temporal_node_copies`]).
-    temporal_node_copies: std::sync::atomic::AtomicBool,
-    /// [`StorageConfig::history_block_limits`].
-    history_block_limits: coordinode_core::graph::node_history::BlockLimits,
+    /// [`StorageConfig::temporal_node_copies`].
+    temporal_node_copies: bool,
     /// The transactions open here (see [`Self::await_transactions_through`]).
     open_transactions: Arc<crate::engine::open_txns::OpenTransactions>,
     /// Held by operations that change the trees outside one commit, alone by
@@ -2252,8 +2249,7 @@ impl Deployment {
             index_feed_capacity: config.index_feed_capacity.max(1),
             text_index_batch: config.text_index_batch.max(1),
             text_index_retry: std::time::Duration::from_millis(config.text_index_retry_ms.max(1)),
-            temporal_node_copies: std::sync::atomic::AtomicBool::new(config.temporal_node_copies),
-            history_block_limits: config.history_block_limits,
+            temporal_node_copies: config.temporal_node_copies,
             open_transactions: Arc::new(crate::engine::open_txns::OpenTransactions::default()),
             tree_set: Arc::new(crate::engine::tree_set::TreeSetGate::default()),
             catalog: parking_lot::Mutex::new(None),
@@ -11029,21 +11025,6 @@ impl Deployment {
     /// ([`StorageConfig::temporal_node_copies`]).
     pub fn temporal_node_copies(&self) -> bool {
         self.temporal_node_copies
-            .load(std::sync::atomic::Ordering::Relaxed)
-    }
-
-    /// Turn the copies of temporal node states on or off from now on. Copies
-    /// already kept stay until a commit makes them stale or they are
-    /// evicted: turning copies off only stops new ones.
-    pub fn set_temporal_node_copies(&self, on: bool) {
-        self.temporal_node_copies
-            .store(on, std::sync::atomic::Ordering::Relaxed);
-    }
-
-    /// The bounds of one block of a temporal node's history
-    /// ([`StorageConfig::history_block_limits`]).
-    pub fn history_block_limits(&self) -> coordinode_core::graph::node_history::BlockLimits {
-        self.history_block_limits
     }
 
     /// Run `hook` between each entry's store write and its publication to

@@ -52,7 +52,7 @@ fn staged_states(
             let entry = u16::try_from(entry).map_err(|_| block_failure(BlockError::Full))?;
             let valid_from = block.valid_from(entry).map_err(block_failure)?;
             let state = match block
-                .state(entry, BlockLimits::READ)
+                .state(entry, BlockLimits::DEFAULT)
                 .map_err(block_failure)?
             {
                 EntryState::State { bounds, record } => Asserted::State(bounds, record),
@@ -82,10 +82,8 @@ pub(crate) fn stage(
         .staged_stamped(Partition::NodeHistory, &block_key_prefix(shard_id, node_id))
         .count();
 
-    // The blocks, filled in valid start order, a new part when one is full,
-    // within the bounds the store is configured with.
-    let limits = txn.engine().history_block_limits();
-    let mut parts: Vec<BlockBuilder> = vec![BlockBuilder::new(limits)];
+    // The blocks, filled in valid start order, a new part when one is full.
+    let mut parts: Vec<BlockBuilder> = vec![BlockBuilder::new(BlockLimits::DEFAULT)];
     let mut directory: Vec<(i64, DirectoryValue)> = Vec::with_capacity(states.len());
     for (start, asserted) in &states {
         let push = |builder: &mut BlockBuilder| match asserted {
@@ -96,7 +94,7 @@ pub(crate) fn stage(
         let builder = &mut parts[last];
         let pushed = match push(builder) {
             Err(BlockError::Full) if !builder.is_empty() => {
-                parts.push(BlockBuilder::new(limits));
+                parts.push(BlockBuilder::new(BlockLimits::DEFAULT));
                 let last = parts.len() - 1;
                 push(&mut parts[last])
             }
@@ -240,7 +238,7 @@ impl<'e, 'b> BlockReader<'e, 'b> {
         }
         Ok(
             match block
-                .state(entry, BlockLimits::READ)
+                .state(entry, BlockLimits::DEFAULT)
                 .map_err(block_failure)?
             {
                 EntryState::State { bounds, record } => Asserted::State(bounds, record),
