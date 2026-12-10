@@ -1750,61 +1750,6 @@ fn an_attempt_reads_back_and_withdraws_its_stamped_writes() {
     );
 }
 
-/// A value-stamped write reads back unstamped before the commit and is
-/// stored ending with the commit's timestamp after it; a later plain write
-/// of the same key in the attempt stores its value as given; and the key is
-/// a write conflict like any other point write.
-#[test]
-fn a_value_stamped_write_ends_with_its_commit() {
-    let (engine, oracle, _d) = test_engine();
-    let wc = WriteConcern::default();
-    let ctx = CommitContext {
-        write_concern: &wc,
-        pipeline: None,
-        id_gen: None,
-    };
-    let mut txn = mvcc_txn(&engine, &oracle);
-    txn.put_value_stamped(Partition::NodeHistory, b"e:1", b"v1")
-        .unwrap();
-    txn.put_value_stamped(Partition::NodeHistory, b"e:2", b"v2")
-        .unwrap();
-    txn.put(Partition::NodeHistory, b"e:2", b"plain").unwrap();
-    assert_eq!(
-        txn.get(Partition::NodeHistory, b"e:1").unwrap().as_deref(),
-        Some(&b"v1"[..]),
-        "read back as staged"
-    );
-    let committed = txn
-        .commit(&ctx)
-        .expect("commit")
-        .commit_ts
-        .expect("a commit timestamp")
-        .as_raw()
-        .to_be_bytes();
-    assert_eq!(
-        stored_under(&engine, Partition::NodeHistory, b"e:"),
-        [
-            (b"e:1".to_vec(), [&b"v1"[..], &committed[..]].concat()),
-            (b"e:2".to_vec(), b"plain".to_vec()),
-        ]
-    );
-
-    // Two attempts from one snapshot writing the same key: the later loses.
-    let mut first = mvcc_txn(&engine, &oracle);
-    let mut second = mvcc_txn(&engine, &oracle);
-    first
-        .put_value_stamped(Partition::NodeHistory, b"e:1", b"a")
-        .unwrap();
-    second
-        .put_value_stamped(Partition::NodeHistory, b"e:1", b"b")
-        .unwrap();
-    first.commit(&ctx).expect("first commit");
-    assert!(
-        matches!(second.commit(&ctx), Err(CommitError::Conflict(_))),
-        "a value-stamped key is a write conflict"
-    );
-}
-
 /// A transaction writing straight to the engine commits at no timestamp,
 /// so a write keyed by its commit is refused and nothing is written.
 #[test]

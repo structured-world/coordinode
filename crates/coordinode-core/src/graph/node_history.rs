@@ -87,6 +87,16 @@ impl BlockLimits {
         max_chain: 16,
         max_bytes: 1 << 20,
     };
+
+    /// The bounds a block is read within, whatever bounds it was built
+    /// within: a reconstruction applies at most the longest chain any block
+    /// can hold, so a block built under a larger setting stays readable
+    /// after the setting is lowered.
+    pub const READ: Self = Self {
+        max_entries: u16::MAX,
+        max_chain: u8::MAX,
+        max_bytes: u32::MAX,
+    };
 }
 
 /// A block that cannot be built or read.
@@ -900,6 +910,141 @@ pub fn time_index_key(shard_id: u16, valid_from: i64, node_id: NodeId, commit: u
 /// The `(shard, valid_from, node, commit)` of a time index key.
 pub fn decode_time_index_key(key: &[u8]) -> Option<(u16, i64, NodeId, u64)> {
     decode_time_key(TIME_INDEX_PREFIX, key)
+}
+
+/// Prefix of the timeline revisions of temporal nodes: one empty record per
+/// commit that changed a node's timeline, keyed by that commit, so the
+/// newest revision of a node is the last key under its prefix.
+pub const REVISION_PREFIX: &[u8] = b"nhrev:";
+
+/// Bytes of a revision key: the prefix, shard (2), `:`, node (8), `:` and
+/// the commit (8).
+const REVISION_KEY_LEN: usize = REVISION_PREFIX.len() + 2 + 1 + 8 + 1 + 8;
+
+/// Prefix of every timeline revision of one node, the commit excluded,
+/// which the commit appends: `nhrev:<shard>:<node>:`.
+pub fn revision_prefix(shard_id: u16, node_id: NodeId) -> Vec<u8> {
+    let mut key = Vec::with_capacity(REVISION_KEY_LEN);
+    key.extend_from_slice(REVISION_PREFIX);
+    key.extend_from_slice(&shard_id.to_be_bytes());
+    key.push(b':');
+    key.extend_from_slice(&node_id.as_raw().to_be_bytes());
+    key.push(b':');
+    key
+}
+
+/// The `(shard, node, commit)` of a revision key; `None` for any other key.
+pub fn decode_revision_key(key: &[u8]) -> Option<(u16, NodeId, u64)> {
+    let p = REVISION_PREFIX.len();
+    if key.len() != REVISION_KEY_LEN
+        || &key[..p] != REVISION_PREFIX
+        || key[p + 2] != b':'
+        || key[p + 11] != b':'
+    {
+        return None;
+    }
+    Some((
+        u16::from_be_bytes(key[p..p + 2].try_into().ok()?),
+        NodeId::from_raw(u64::from_be_bytes(key[p + 3..p + 11].try_into().ok()?)),
+        u64::from_be_bytes(key[p + 12..p + 20].try_into().ok()?),
+    ))
+}
+
+/// First byte of a node copy: one MessagePack never begins with, so no
+/// node record can be taken for a copy or a copy for a record.
+pub const NODE_COPY_TAG: u8 = 0xC1;
+/// Encoding version of [`NodeCopy`].
+const NODE_COPY_VERSION: u8 = 1;
+
+/// Whether `value`, stored under a node key, is a copy of a temporal node's
+/// state rather than an ordinary node's record.
+#[must_use]
+pub fn is_node_copy(value: &[u8]) -> bool {
+    value.first() == Some(&NODE_COPY_TAG)
+}
+
+/// A verified full copy of one state of a temporal node, kept under the
+/// node's own key as an access path in front of its timeline. It is
+/// evidence, not authority: it serves a read only over the valid time it
+/// covers and while no timeline revision newer than the one it was built
+/// from exists.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NodeCopy {
+    /// Where the copied state starts; `None` from the beginning of time.
+    pub from: Option<i64>,
+    /// Where it ends, exclusive; `None` for good.
+    pub until: Option<i64>,
+    /// The version the state is read from, by its valid start.
+    pub base: i64,
+    /// The newest timeline revision of the node when the copy was built:
+    /// a newer one makes the copy stale.
+    pub revision: u64,
+    /// The state, MessagePack-encoded as a node record.
+    pub record: Vec<u8>,
+}
+
+/// Bytes that are no encoded [`NodeCopy`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("a node copy does not decode")]
+pub struct UnknownNodeCopy;
+
+impl NodeCopy {
+    /// The copy as stored.
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(2 + 1 + 16 + 8 + 8 + self.record.len());
+        out.push(NODE_COPY_TAG);
+        out.push(NODE_COPY_VERSION);
+        let flags = u8::from(self.from.is_some()) | (u8::from(self.until.is_some()) << 1);
+        out.push(flags);
+        if let Some(from) = self.from {
+            out.extend_from_slice(&from.to_be_bytes());
+        }
+        if let Some(until) = self.until {
+            out.extend_from_slice(&until.to_be_bytes());
+        }
+        out.extend_from_slice(&self.base.to_be_bytes());
+        out.extend_from_slice(&self.revision.to_be_bytes());
+        out.extend_from_slice(&self.record);
+        out
+    }
+
+    /// An encoded copy.
+    ///
+    /// # Errors
+    ///
+    /// The bytes are no copy of this encoding.
+    pub fn decode(bytes: &[u8]) -> Result<Self, UnknownNodeCopy> {
+        let [NODE_COPY_TAG, NODE_COPY_VERSION, flags, rest @ ..] = bytes else {
+            return Err(UnknownNodeCopy);
+        };
+        if flags & !0b11 != 0 {
+            return Err(UnknownNodeCopy);
+        }
+        let mut rest = rest;
+        let mut take = || -> Result<i64, UnknownNodeCopy> {
+            let (head, tail) = rest.split_first_chunk::<8>().ok_or(UnknownNodeCopy)?;
+            rest = tail;
+            Ok(i64::from_be_bytes(*head))
+        };
+        let from = if flags & 1 != 0 { Some(take()?) } else { None };
+        let until = if flags & 2 != 0 { Some(take()?) } else { None };
+        let base = take()?;
+        let revision = take()?.cast_unsigned();
+        Ok(Self {
+            from,
+            until,
+            base,
+            revision,
+            record: rest.to_vec(),
+        })
+    }
+
+    /// Whether the copy holds the state valid at `at`.
+    #[must_use]
+    pub fn covers(&self, at: i64) -> bool {
+        self.from.is_none_or(|from| from <= at) && self.until.is_none_or(|until| at < until)
+    }
 }
 
 #[cfg(test)]

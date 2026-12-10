@@ -762,6 +762,7 @@ pub fn uncovered_holders(
             let (key, value) = guard.into_inner()?;
             if !key.starts_with(&prefix)
                 || Partition::of_node_row(&key) != part
+                || is_node_copy(&value)
                 || touched.contains(&*key)
             {
                 continue;
@@ -1385,7 +1386,10 @@ pub fn first_label_schema_violation(
     for part in NODE_ROW_PARTITIONS {
         for guard in engine.prefix_scan(part, NODE_KEY_PREFIX)? {
             let (key, value) = guard.into_inner()?;
-            if !is_node_row(part, &key) || staged_points.contains_key(&(part, key.to_vec())) {
+            if !is_node_row(part, &key)
+                || is_node_copy(&value)
+                || staged_points.contains_key(&(part, key.to_vec()))
+            {
                 continue;
             }
             if let Some(violation) = check(&key, &value)? {
@@ -1433,7 +1437,10 @@ pub fn first_node_typed_by(
     for part in NODE_ROW_PARTITIONS {
         for guard in engine.prefix_scan(part, NODE_KEY_PREFIX)? {
             let (key, value) = guard.into_inner()?;
-            if !is_node_row(part, &key) || staged_points.contains_key(&(part, key.to_vec())) {
+            if !is_node_row(part, &key)
+                || is_node_copy(&value)
+                || staged_points.contains_key(&(part, key.to_vec()))
+            {
                 continue;
             }
             if breaks(&value)? {
@@ -1498,7 +1505,7 @@ pub fn label_schema_violations(
         .flat_map(|(part, scan)| scan.map(move |guard| (part, guard)));
     for (part, guard) in rows {
         let (key, value) = guard.into_inner()?;
-        if !is_node_row(part, &key) {
+        if !is_node_row(part, &key) || is_node_copy(&value) {
             continue;
         }
         let record = NodeRecord::from_msgpack(&value)
@@ -1589,7 +1596,7 @@ pub fn implication_violations(
         .flat_map(|(part, scan)| scan.map(move |guard| (part, guard)));
     for (part, guard) in rows {
         let (key, value) = guard.into_inner()?;
-        if !is_node_row(part, &key) {
+        if !is_node_row(part, &key) || is_node_copy(&value) {
             continue;
         }
         let record = NodeRecord::from_msgpack(&value)
@@ -1645,6 +1652,12 @@ fn is_node_row(part: Partition, key: &[u8]) -> bool {
 
 /// The partitions holding node rows, read one after the other.
 const NODE_ROW_PARTITIONS: [Partition; 2] = [Partition::Node, Partition::NodeHistory];
+
+/// Whether a stored value under a node key is a copy of a temporal node's
+/// state, which is no node row.
+fn is_node_copy(value: &[u8]) -> bool {
+    coordinode_core::graph::node_history::is_node_copy(value)
+}
 
 /// What `record` breaks in `schema`: the whole definition when the label is
 /// the node's type (`typed`), only the explicit constraints declared on the

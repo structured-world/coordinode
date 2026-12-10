@@ -41,7 +41,11 @@ fn node_rows(
                 .snapshot_prefix_scan(snapshot, part, &prefix)
                 .map_err(|e| ExportError::Storage(e.to_string()))?
                 .into_iter()
-                .filter(|(k, _)| Partition::of_node_row(k) == part)
+                // A copy of a temporal node's state is no node row.
+                .filter(|(k, v)| {
+                    Partition::of_node_row(k) == part
+                        && !coordinode_core::graph::node_history::is_node_copy(v)
+                })
                 .map(|(k, v)| (k, v.to_vec())),
         );
     }

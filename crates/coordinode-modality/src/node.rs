@@ -39,7 +39,9 @@ use coordinode_storage::engine::partition::Partition;
 use coordinode_storage::engine::transaction::{PagedScan, Transaction};
 
 use crate::error::{StoreError, StoreResult};
+use coordinode_core::graph::node_history::is_node_copy;
 
+pub mod copy;
 mod history;
 pub mod timeline;
 
@@ -615,7 +617,10 @@ fn merge_pages(
         rows.truncate(limit);
         exhausted = false;
     }
+    // Resumed after the last row read, a copy of a temporal node's state
+    // included, which the page itself leaves out: it is no node row.
     let last_key = rows.last().map(|(k, _)| k.clone());
+    rows.retain(|(_, value)| !is_node_copy(value));
     Ok(PagedScan {
         rows,
         last_key,
@@ -741,7 +746,8 @@ impl LocalNodeStore {
             .map_err(StoreError::from)?;
         for guard in iter {
             let (key, value) = guard.into_inner().map_err(StoreError::from)?;
-            if key.len() != 16 {
+            // A copy of a temporal node's state is no node record.
+            if key.len() != 16 || is_node_copy(&value) {
                 continue;
             }
             let id_bytes: [u8; 8] = match key[8..16].try_into() {
@@ -796,10 +802,17 @@ impl LocalNodeStore {
             &key_refs,
             budget,
             |slot, value| match value {
-                Some(bytes) => each(slot, bytes),
-                None => Ok(()),
+                // A copy of a temporal node's state is no node record.
+                Some(bytes) if !is_node_copy(bytes) => each(slot, bytes),
+                _ => Ok(()),
             },
         )
+    }
+
+    /// `bytes` as a node record read, a copy of a temporal node's state
+    /// read as no record.
+    fn ordinary<B: AsRef<[u8]>>(bytes: Option<B>) -> Option<B> {
+        bytes.filter(|b| !is_node_copy(b.as_ref()))
     }
 
     fn encode_record(record: &NodeRecord) -> StoreResult<Vec<u8>> {
@@ -992,6 +1005,10 @@ impl LocalNodeStore {
                 Ok(pair) => pair,
                 Err(e) => return Some(Err(e)),
             };
+            // A copy of a temporal node's state is no node row.
+            if is_node_copy(&value) {
+                return None;
+            }
             let owner = match decode_node_key(&key) {
                 Some((shard, id)) if shard == shard_id => EntryOwner::node(id.as_raw()),
                 Some(_) => return None,
@@ -1083,7 +1100,7 @@ impl LocalNodeStore {
     ///
     /// A storage failure, or a record or delta that does not decode.
     pub fn post_state(txn: &Transaction, node_key: &[u8]) -> StoreResult<Option<NodeRecord>> {
-        let base = txn.read_untracked(Partition::of_node_row(node_key), node_key)?;
+        let base = Self::ordinary(txn.read_untracked(Partition::of_node_row(node_key), node_key)?);
         Self::fold_pending(txn, node_key, base)
     }
 
@@ -1104,7 +1121,7 @@ impl LocalNodeStore {
         txn: &mut Transaction,
         node_key: &[u8],
     ) -> StoreResult<Option<(NodeRecord, usize)>> {
-        let base = txn.get(Partition::of_node_row(node_key), node_key)?;
+        let base = Self::ordinary(txn.get(Partition::of_node_row(node_key), node_key)?);
         let size = base.as_ref().map_or(0, Vec::len);
         Ok(Self::fold_pending(txn, node_key, base)?.map(|record| (record, size)))
     }
@@ -1157,7 +1174,7 @@ impl NodeStore for LocalNodeStore {
         node_id: NodeId,
     ) -> StoreResult<Option<NodeRecord>> {
         let key = encode_node_key(shard_id, node_id);
-        match txn.read_untracked(Partition::Node, &key)? {
+        match Self::ordinary(txn.read_untracked(Partition::Node, &key)?) {
             Some(bytes) => Self::decode_record(&bytes).map(Some),
             None => Ok(None),
         }
@@ -1214,7 +1231,7 @@ impl NodeStore for LocalNodeStore {
         // RYOW: surface pending document deltas for this node before the
         // OCC-tracked read.
         Self::materialize_pending_deltas(txn, &key)?;
-        Ok(txn.get(Partition::Node, &key)?)
+        Ok(Self::ordinary(txn.get(Partition::Node, &key)?))
     }
 
     fn peek_raw(
@@ -1224,7 +1241,7 @@ impl NodeStore for LocalNodeStore {
         node_id: NodeId,
     ) -> StoreResult<Option<Vec<u8>>> {
         let key = encode_node_key(shard_id, node_id);
-        Ok(txn.read_untracked(Partition::Node, &key)?)
+        Ok(Self::ordinary(txn.read_untracked(Partition::Node, &key)?))
     }
 
     fn get_temporal_raw_tracked(
@@ -1328,6 +1345,7 @@ impl NodeStore for LocalNodeStore {
         for &part in row_partitions(prefix) {
             rows = merge_rows(rows, txn.prefix_scan(part, prefix)?);
         }
+        rows.retain(|(_, value)| !is_node_copy(value));
         Ok(rows)
     }
 
@@ -1342,7 +1360,14 @@ impl NodeStore for LocalNodeStore {
         E: From<coordinode_storage::error::StorageError>
             + From<coordinode_core::budget::BudgetStop>,
     {
-        txn.prefix_for_each_merged(row_partitions(prefix), prefix, budget, visit)
+        let mut visit = visit;
+        txn.prefix_for_each_merged(row_partitions(prefix), prefix, budget, |key, value| {
+            // A copy of a temporal node's state is no node row.
+            if is_node_copy(value) {
+                return Ok(());
+            }
+            visit(key, value)
+        })
     }
 
     fn prefix_scan_paged_tracked(
@@ -1515,9 +1540,7 @@ impl NodeStore for LocalNodeStore {
         snapshot: lsm_tree::SeqNo,
     ) -> StoreResult<bool> {
         let key = encode_node_key(shard_id, node_id);
-        Ok(txn
-            .snapshot_get_at(snapshot, Partition::Node, &key)?
-            .is_some())
+        Ok(Self::ordinary(txn.snapshot_get_at(snapshot, Partition::Node, &key)?).is_some())
     }
 
     fn read_record_at_snapshot(
@@ -1530,10 +1553,10 @@ impl NodeStore for LocalNodeStore {
         let key = encode_node_key(shard_id, node_id);
         let record = match snapshot {
             Some(snap) => engine.with_snapshot_value(&snap, Partition::Node, &key, |bytes| {
-                bytes.map(Self::decode_record).transpose()
+                Self::ordinary(bytes).map(Self::decode_record).transpose()
             })??,
             None => {
-                let bytes = engine.get(Partition::Node, &key)?;
+                let bytes = Self::ordinary(engine.get(Partition::Node, &key)?);
                 bytes.as_deref().map(Self::decode_record).transpose()?
             }
         };
@@ -1552,7 +1575,7 @@ impl NodeStore for LocalNodeStore {
                 .map(|b| b.to_vec()),
             None => engine.get(Partition::Node, node_key)?.map(|b| b.to_vec()),
         };
-        Ok(bytes)
+        Ok(Self::ordinary(bytes))
     }
 
     fn for_each_in_shard_at_snapshot(
@@ -1571,7 +1594,8 @@ impl NodeStore for LocalNodeStore {
         // continue. Non-temporal node keys are exactly 16 bytes
         // (node:<shard:2><id:8>); temporal versions add a suffix — skip those.
         let mut handle = |key: &[u8], value: &[u8]| -> StoreResult<core::ops::ControlFlow<()>> {
-            if key.len() != 16 {
+            // A copy of a temporal node's state is no node record.
+            if key.len() != 16 || is_node_copy(value) {
                 return Ok(core::ops::ControlFlow::Continue(()));
             }
             let id_bytes: [u8; 8] = match key[8..16].try_into() {
@@ -1686,6 +1710,10 @@ impl NodeStore for LocalNodeStore {
         };
         for row in merged {
             let (key, value) = row?;
+            // A copy of a temporal node's state is no node row.
+            if is_node_copy(&value) {
+                continue;
+            }
             if visit(&key, &value)?.is_break() {
                 break;
             }
@@ -1695,10 +1723,12 @@ impl NodeStore for LocalNodeStore {
 
     fn shard_rows(&self, txn: &Transaction, shard_id: u16) -> StoreResult<Vec<(Vec<u8>, Vec<u8>)>> {
         let prefix = self.shard_scan_prefix(shard_id);
-        Ok(merge_rows(
+        let mut rows = merge_rows(
             txn.prefix_scan(Partition::Node, &prefix)?,
             txn.prefix_scan(Partition::NodeHistory, &prefix)?,
-        ))
+        );
+        rows.retain(|(_, value)| !is_node_copy(value));
+        Ok(rows)
     }
 
     fn for_each_in_shard(
@@ -1727,8 +1757,9 @@ impl NodeStore for LocalNodeStore {
         let mut out = Vec::new();
         for (key, value) in txn.base_prefix_scan(Partition::Node, &prefix)? {
             // 16-byte non-temporal keys only — skip temporal versions
-            // (those have a trailing valid_from suffix).
-            if key.len() != 16 {
+            // (those have a trailing valid_from suffix) and copies of
+            // temporal nodes' states.
+            if key.len() != 16 || is_node_copy(&value) {
                 continue;
             }
             let id_bytes: [u8; 8] = match key[8..16].try_into() {
@@ -1784,7 +1815,7 @@ impl NodeStore for LocalNodeStore {
         owner: EntryOwner,
     ) -> StoreResult<Option<NodeRecord>> {
         let key = row_key(shard_id, owner);
-        txn.read_untracked(Partition::of_node_row(&key), &key)?
+        Self::ordinary(txn.read_untracked(Partition::of_node_row(&key), &key)?)
             .map(|bytes| Self::decode_record(&bytes))
             .transpose()
     }
@@ -1798,6 +1829,7 @@ impl NodeStore for LocalNodeStore {
         let key = row_key(shard_id, owner);
         engine
             .get_conditioned(Partition::of_node_row(&key), &key)?
+            .filter(|(bytes, _)| !is_node_copy(bytes))
             .map(|(bytes, version)| Ok((Self::decode_record(&bytes)?, version)))
             .transpose()
     }

@@ -17,7 +17,7 @@ use coordinode_core::graph::node::{
     NodeId, NodeRecord, VersionBounds, decode_node_history_key, decode_temporal_node_key,
 };
 use coordinode_core::graph::node_history::{
-    BlockBuilder, BlockError, BlockLimits, DirectoryValue, Generation, block_key,
+    BlockBuilder, BlockError, DirectoryValue, Generation, block_key,
 };
 use coordinode_storage::engine::core::StorageEngine;
 use coordinode_storage::engine::partition::Partition;
@@ -238,7 +238,8 @@ fn write_commit(
     states: &CommitStates,
 ) -> anyhow::Result<()> {
     let block_err = |e: BlockError| anyhow::anyhow!("build a history block: {e}");
-    let mut parts = vec![BlockBuilder::new(BlockLimits::DEFAULT)];
+    let limits = engine.history_block_limits();
+    let mut parts = vec![BlockBuilder::new(limits)];
     let mut directory = Vec::with_capacity(states.len());
     for (start, state) in states {
         let push = |builder: &mut BlockBuilder| match state {
@@ -250,7 +251,7 @@ fn write_commit(
         let last = parts.len() - 1;
         match push(&mut parts[last]) {
             Err(BlockError::Full) if !parts[last].is_empty() => {
-                parts.push(BlockBuilder::new(BlockLimits::DEFAULT));
+                parts.push(BlockBuilder::new(limits));
                 let last = parts.len() - 1;
                 push(&mut parts[last]).map_err(block_err)?;
             }

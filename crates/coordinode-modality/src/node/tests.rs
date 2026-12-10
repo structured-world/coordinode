@@ -98,8 +98,9 @@ fn read_record_at_snapshot_keeps_visibility_and_decode_errors() {
             .1
             .is_none()
     );
+    // A one-element MessagePack array cut short: no record decodes from it.
     db.engine
-        .put(Partition::Node, &key, &[0xc1])
+        .put(Partition::Node, &key, &[0x91])
         .expect("corrupt fixture");
     assert!(
         store
@@ -1129,4 +1130,127 @@ fn for_each_in_shard_at_snapshot_skips_corrupt_rows() {
         })
         .expect("walk tolerates corrupt row");
     assert_eq!(seen, vec![1], "corrupt row skipped, valid row visited");
+}
+
+/// The state a copy read serves, or `None` for a miss; a stale copy is
+/// reported apart.
+fn copy_read(db: &TestDb, id: NodeId, at: i64) -> Result<Option<NodeRecord>, &'static str> {
+    match super::copy::read(&db.read(), 0, id, at).expect("copy read") {
+        super::copy::CopyRead::Hit { record, .. } => Ok(Some(record)),
+        super::copy::CopyRead::Miss => Ok(None),
+        super::copy::CopyRead::Stale => Err("stale"),
+    }
+}
+
+/// A filled copy serves the state valid at an instant it covers and
+/// nothing outside it; a correction committed after the fill makes it stale
+/// on the spot, a refill serves the corrected state, and with every copy
+/// evicted the timeline still answers the same state.
+#[test]
+fn a_copy_serves_while_its_revision_is_the_newest() {
+    use super::timeline::{StateEnd, TimelineFields};
+    let db = open();
+    let id = NodeId::from_raw(60);
+    let fields = TimelineFields::default();
+    db.write(|s, t| {
+        s.put_temporal(t, 0, id, 1000, &rec("old"), open_ended())
+            .expect("v1");
+        s.put_temporal(t, 0, id, 2000, &rec("new"), open_ended())
+            .expect("v2");
+    });
+    assert_eq!(copy_read(&db, id, 1500), Ok(None), "nothing filled yet");
+    assert!(super::copy::fill(&db.engine, 0, id, 1500, fields).expect("fill"));
+    assert_eq!(
+        copy_read(&db, id, 1500).map(|r| r.and_then(|r| r.primary_label())),
+        Ok(Some(mark("old")))
+    );
+    assert_eq!(copy_read(&db, id, 2500), Ok(None), "outside what it covers");
+
+    db.write(|s, t| {
+        s.put_temporal(t, 0, id, 1000, &rec("corrected"), open_ended())
+            .expect("correction");
+    });
+    assert_eq!(copy_read(&db, id, 1500), Err("stale"));
+    assert!(super::copy::evict(&db.engine, 0, id).expect("evict"));
+    assert_eq!(copy_read(&db, id, 1500), Ok(None));
+    assert_eq!(
+        LocalNodeStore
+            .state_end_at(&db.read(), 0, id, 1500, fields)
+            .expect("timeline"),
+        StateEnd::Ends(2000),
+        "the timeline answers with every copy gone"
+    );
+    assert!(super::copy::fill(&db.engine, 0, id, 1500, fields).expect("refill"));
+    assert_eq!(
+        copy_read(&db, id, 1500).map(|r| r.and_then(|r| r.primary_label())),
+        Ok(Some(mark("corrected")))
+    );
+}
+
+/// A reader whose snapshot predates the copy's revision, and a transaction
+/// that writes the node's timeline itself, read the timeline, not the copy.
+#[test]
+fn a_copy_does_not_serve_a_reader_it_was_not_built_for() {
+    use super::timeline::TimelineFields;
+    let db = open();
+    let id = NodeId::from_raw(61);
+    db.write(|s, t| {
+        s.put_temporal(t, 0, id, 1000, &rec("a"), open_ended())
+            .expect("v1");
+    });
+    let older = db.read();
+    db.write(|s, t| {
+        s.put_temporal(t, 0, id, 3000, &rec("b"), open_ended())
+            .expect("v2");
+    });
+    assert!(super::copy::fill(&db.engine, 0, id, 1500, TimelineFields::default()).expect("fill"));
+    assert!(matches!(
+        super::copy::read(&older, 0, id, 1500).expect("read"),
+        super::copy::CopyRead::Miss
+    ));
+    let mut writer = db.read();
+    LocalNodeStore
+        .put_temporal(&mut writer, 0, id, 1200, &rec("c"), open_ended())
+        .expect("staged");
+    assert!(matches!(
+        super::copy::read(&writer, 0, id, 1500).expect("read"),
+        super::copy::CopyRead::Miss
+    ));
+}
+
+/// A fill never writes over an ordinary node's record, and a copy is no
+/// ordinary record to the node store's readers.
+#[test]
+fn a_copy_is_no_ordinary_record() {
+    use super::timeline::TimelineFields;
+    let db = open();
+    let plain = NodeId::from_raw(62);
+    db.write(|s, t| s.put(t, 0, plain, &rec("plain")).expect("put"));
+    assert!(!super::copy::fill(&db.engine, 0, plain, 0, TimelineFields::default()).expect("fill"));
+    let temporal = NodeId::from_raw(63);
+    db.write(|s, t| {
+        s.put_temporal(t, 0, temporal, 0, &rec("t"), open_ended())
+            .expect("v1");
+    });
+    assert!(
+        super::copy::fill(&db.engine, 0, temporal, 5, TimelineFields::default()).expect("fill")
+    );
+    let read = db.read();
+    assert!(
+        LocalNodeStore
+            .get(&read, 0, temporal)
+            .expect("get")
+            .is_none()
+    );
+    let ids: Vec<u64> = LocalNodeStore
+        .scan_shard(&read, 0)
+        .expect("scan")
+        .into_iter()
+        .map(|(id, _)| id.as_raw())
+        .collect();
+    assert_eq!(
+        ids,
+        vec![plain.as_raw()],
+        "the copy is not a node of its own"
+    );
 }

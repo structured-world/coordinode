@@ -207,17 +207,26 @@ pub fn end_at(pieces: &[TimelinePiece], at: i64) -> StateEnd {
 #[allow(clippy::expect_used, clippy::unwrap_used)]
 mod tests;
 
-/// Every version of `node_id`, as `txn` sees them, in valid start order.
-pub(crate) fn versions(
-    txn: &Transaction,
+/// Every version of `node_id` at the store view `view`, in valid start
+/// order: what a background reader with no transaction builds from.
+pub(crate) fn versions_at(
+    engine: &coordinode_storage::engine::core::StorageEngine,
+    view: lsm_tree::SeqNo,
     shard_id: u16,
     node_id: NodeId,
 ) -> StoreResult<Vec<(i64, NodeRecord)>> {
-    let rows = txn.prefix_scan(
+    let rows = engine.snapshot_prefix_scan(
+        &view,
         Partition::NodeHistory,
         &temporal_node_id_prefix(shard_id, node_id),
     )?;
-    let mut out = Vec::with_capacity(rows.len());
+    decode_versions(rows.into_iter().map(|(k, v)| (k, v.to_vec())))
+}
+
+fn decode_versions(
+    rows: impl Iterator<Item = (Vec<u8>, Vec<u8>)>,
+) -> StoreResult<Vec<(i64, NodeRecord)>> {
+    let mut out = Vec::new();
     for (key, value) in rows {
         let Some((_, _, valid_from)) = coordinode_core::graph::node::decode_temporal_node_key(&key)
         else {
@@ -233,4 +242,17 @@ pub(crate) fn versions(
         out.push((valid_from, record));
     }
     Ok(out)
+}
+
+/// Every version of `node_id`, as `txn` sees them, in valid start order.
+pub(crate) fn versions(
+    txn: &Transaction,
+    shard_id: u16,
+    node_id: NodeId,
+) -> StoreResult<Vec<(i64, NodeRecord)>> {
+    let rows = txn.prefix_scan(
+        Partition::NodeHistory,
+        &temporal_node_id_prefix(shard_id, node_id),
+    )?;
+    decode_versions(rows.into_iter())
 }

@@ -1285,11 +1285,23 @@ impl<'u, 'r, R: Room, F: FnMut(LogicalEvent<'u>, &mut R) -> Take> Projector<'u, 
             // A block holds the states the directory entries beside it
             // name, of versions of its node the unit writes.
             PartitionId::NodeHistory
-                if key.starts_with(coordinode_core::graph::node_history::BLOCK_PREFIX) =>
+                if key.starts_with(coordinode_core::graph::node_history::BLOCK_PREFIX)
+                    || key.starts_with(coordinode_core::graph::node_history::REVISION_PREFIX) =>
             {
-                let (shard, node, _, _) =
-                    coordinode_core::graph::node_history::decode_block_key(key)
+                use coordinode_core::graph::node_history::{
+                    REVISION_PREFIX, decode_block_key, decode_revision_key,
+                };
+                // A block, or the revision mark of the node's timeline.
+                let (shard, node) = if key.starts_with(REVISION_PREFIX) {
+                    let (shard, node, _) = decode_revision_key(key).ok_or_else(|| {
+                        ProjectionError::Malformed("a timeline revision key".into())
+                    })?;
+                    (shard, node)
+                } else {
+                    let (shard, node, _, _) = decode_block_key(key)
                         .ok_or_else(|| ProjectionError::Malformed("a history block key".into()))?;
+                    (shard, node)
+                };
                 let versions = coordinode_core::graph::node::temporal_node_id_prefix(shard, node);
                 if self.writes_any_version(&versions) {
                     Ok(Component::Internal)

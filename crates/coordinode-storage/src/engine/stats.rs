@@ -251,7 +251,10 @@ pub fn rebuild_node_counters(txn: &mut Transaction<'_>) -> StorageResult<()> {
         .flat_map(|(part, scan)| scan.map(move |guard| (part, guard)));
     for (part, guard) in rows {
         let (key, value) = guard.into_inner()?;
-        if Partition::of_node_row(&key) != part {
+        // A copy of a temporal node's state is no node row.
+        if Partition::of_node_row(&key) != part
+            || coordinode_core::graph::node_history::is_node_copy(&value)
+        {
             continue;
         }
         let record =

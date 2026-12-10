@@ -4368,7 +4368,10 @@ impl<'a> ExecutionContext<'a> {
             return Ok(());
         };
         let key = coordinode_core::graph::node::encode_node_key(shard_id, node_id);
-        let stored_before = match self.txn.get(Partition::Node, &key)? {
+        let stored = self.txn.get(Partition::Node, &key)?;
+        // A copy of a temporal node's state is no node record.
+        let stored = stored.filter(|b| !coordinode_core::graph::node_history::is_node_copy(b));
+        let stored_before = match stored {
             Some(bytes) => NodeRecord::labels_from_msgpack(&bytes).map_err(|e| {
                 ExecutionError::Serialization(format!("labels of node {}: {e}", node_id.as_raw()))
             })?,
@@ -4627,6 +4630,26 @@ impl<'a> ExecutionContext<'a> {
                 |valid_from, _, record| push_version(&mut versions, &mut held, valid_from, record),
             )?;
         } else {
+            use coordinode_modality::node::copy::{self, CopyRead};
+            // The node's copy answers when its evidence holds for this
+            // reader; a stale one is dropped, and the timeline answers.
+            match copy::read(&self.txn, self.shard_id, node_id, at)? {
+                CopyRead::Hit { base, record } => {
+                    let mut chosen = budget.empty_charge();
+                    chosen.grow(record.held_bytes())?;
+                    return Ok((
+                        crate::executor::temporal_read::StateAt::Positive {
+                            valid_from: base,
+                            record,
+                        },
+                        chosen,
+                    ));
+                }
+                CopyRead::Stale => {
+                    copy::evict(self.engine, self.shard_id, node_id)?;
+                }
+                CopyRead::Miss => {}
+            }
             let prefix = LocalNodeStore.version_prefix(self.shard_id, node_id);
             LocalNodeStore.prefix_for_each(&self.txn, &prefix, &self.budget, |key, value| {
                 let Some((_, _, valid_from)) = decode_temporal_node_key(key) else {
@@ -4639,6 +4662,23 @@ impl<'a> ExecutionContext<'a> {
         let mut chosen = budget.empty_charge();
         if let crate::executor::temporal_read::StateAt::Positive { record, .. } = &state {
             held.transfer(record.held_bytes(), &mut chosen)?;
+            // The next read of this state takes it from a copy. A fill that
+            // fails or finds nothing to copy changes nothing logical.
+            if self.history_at.is_none() && self.engine.temporal_node_copies() {
+                let copy_fields = coordinode_modality::node::timeline::TimelineFields {
+                    valid_to: fields.valid_to,
+                    deleted: fields.deleted,
+                };
+                if let Err(e) = coordinode_modality::node::copy::fill(
+                    self.engine,
+                    self.shard_id,
+                    node_id,
+                    at,
+                    copy_fields,
+                ) {
+                    tracing::debug!(%e, node = node_id.as_raw(), "a temporal node copy was not filled");
+                }
+            }
         }
         Ok((state, chosen))
     }
@@ -8579,6 +8619,9 @@ fn read_label_members(
         let records = ctx.txn.multi_read_untracked(Partition::Node, &key_refs)?;
         let env = NodeRowEnv::of(ctx);
         for ((node, key), record) in batch.iter().zip(&keys).zip(records) {
+            // A copy of a temporal node's state is no node record: the
+            // node's versions answer.
+            let record = record.filter(|b| !coordinode_core::graph::node_history::is_node_copy(b));
             match record {
                 Some(value) => {
                     let bytes = kv_bytes(key, &value);

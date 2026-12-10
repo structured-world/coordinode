@@ -325,3 +325,68 @@ fn a_layout_parses_from_its_name() {
     assert_eq!(HistoryLayout::parse("Entity"), None);
     assert_eq!(HistoryLayout::default(), HistoryLayout::Entity);
 }
+
+/// A copy comes back as it went in with every combination of bounds,
+/// pre-epoch ones included; no node record is taken for a copy, and bytes
+/// of no copy are refused.
+#[test]
+fn a_node_copy_round_trips_and_is_told_from_a_record() {
+    let state = record(5, "A").to_msgpack().unwrap();
+    for (from, until) in [
+        (None, None),
+        (Some(-5), None),
+        (None, Some(9)),
+        (Some(1), Some(2)),
+    ] {
+        let copy = NodeCopy {
+            from,
+            until,
+            base: from.unwrap_or(-1),
+            revision: u64::MAX,
+            record: state.clone(),
+        };
+        let bytes = copy.encode();
+        assert!(is_node_copy(&bytes));
+        assert_eq!(NodeCopy::decode(&bytes), Ok(copy));
+    }
+    assert!(!is_node_copy(&state), "a record is no copy");
+    assert_eq!(NodeCopy::decode(&state), Err(UnknownNodeCopy));
+    assert_eq!(
+        NodeCopy::decode(&[NODE_COPY_TAG, 1, 4]),
+        Err(UnknownNodeCopy)
+    );
+    assert_eq!(
+        NodeCopy::decode(&[NODE_COPY_TAG, 1, 1, 0]),
+        Err(UnknownNodeCopy)
+    );
+}
+
+/// A copy covers exactly its half-open interval.
+#[test]
+fn a_node_copy_covers_its_interval() {
+    let copy = NodeCopy {
+        from: Some(10),
+        until: Some(20),
+        base: 10,
+        revision: 1,
+        record: Vec::new(),
+    };
+    assert!(!copy.covers(9));
+    assert!(copy.covers(10));
+    assert!(copy.covers(19));
+    assert!(!copy.covers(20));
+}
+
+/// Revision keys order by commit under one node and decode to it.
+#[test]
+fn revision_keys_order_by_commit() {
+    let node = NodeId::from_raw(4);
+    let key = |commit: u64| {
+        let mut key = revision_prefix(2, node);
+        key.extend_from_slice(&commit.to_be_bytes());
+        key
+    };
+    assert!(key(1) < key(2));
+    assert_eq!(decode_revision_key(&key(7)), Some((2, node, 7)));
+    assert_eq!(decode_revision_key(&revision_prefix(2, node)), None);
+}

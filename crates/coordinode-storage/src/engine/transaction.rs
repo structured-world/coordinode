@@ -23,7 +23,7 @@
 //! write-concern-aware flush) still lives in the query engine, which drains
 //! these buffers via the `take_*` accessors.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 
 use coordinode_core::graph::edge::PostingList;
 use coordinode_core::txn::invariant::{Claim, ClaimSet};
@@ -450,9 +450,6 @@ pub struct Transaction<'a> {
     /// Ordered, so a writer reads back what it staged under one prefix
     /// ([`Self::staged_stamped`]) without walking the rest.
     stamped: BTreeMap<(Partition, Vec<u8>), Vec<u8>>,
-    /// Point writes in the write buffer whose value the commit ends with its
-    /// timestamp ([`Self::put_value_stamped`]).
-    value_stamped: BTreeSet<(Partition, Vec<u8>)>,
     /// Node keys whose state as this attempt leaves them its writer checks
     /// before the commit ([`Self::note_post_state_check`]).
     post_state_checks: Vec<Vec<u8>>,
@@ -609,8 +606,6 @@ pub struct TransactionState {
     range_removals: Vec<(Partition, Vec<u8>, Vec<u8>)>,
     /// Parked with the write buffer: they commit with its writes.
     stamped: BTreeMap<(Partition, Vec<u8>), Vec<u8>>,
-    /// Parked with the write buffer whose values they mark.
-    value_stamped: BTreeSet<(Partition, Vec<u8>)>,
     /// Parked: a node one statement wrote is checked as the last one leaves
     /// it.
     post_state_checks: Vec<Vec<u8>>,
@@ -817,7 +812,6 @@ impl<'a> Transaction<'a> {
             derived: derived::DerivedLedger::default(),
             range_removals: Vec::new(),
             stamped: BTreeMap::new(),
-            value_stamped: BTreeSet::new(),
             post_state_checks: Vec::new(),
             pressure_exempt: false,
             overlap_wait: None,
@@ -1061,7 +1055,6 @@ impl<'a> Transaction<'a> {
             derived: self.derived,
             range_removals: self.range_removals,
             stamped: self.stamped,
-            value_stamped: self.value_stamped,
             post_state_checks: self.post_state_checks,
             budget_refusal: self.budget_refusal,
             effects: self.effects,
@@ -1101,7 +1094,6 @@ impl<'a> Transaction<'a> {
             derived: std::mem::take(&mut self.derived),
             range_removals: std::mem::take(&mut self.range_removals),
             stamped: std::mem::take(&mut self.stamped),
-            value_stamped: std::mem::take(&mut self.value_stamped),
             post_state_checks: std::mem::take(&mut self.post_state_checks),
             budget_refusal: self.budget_refusal.take(),
             effects: std::mem::take(&mut self.effects),
@@ -1149,7 +1141,6 @@ impl<'a> Transaction<'a> {
             derived: state.derived,
             range_removals: state.range_removals,
             stamped: state.stamped,
-            value_stamped: state.value_stamped,
             post_state_checks: state.post_state_checks,
             pressure_exempt: false,
             overlap_wait: None,
@@ -1249,11 +1240,8 @@ impl<'a> Transaction<'a> {
     pub fn put(&mut self, part: Partition, key: &[u8], value: &[u8]) -> StorageResult<()> {
         if self.oracle.is_some() {
             self.admit_staged(STAGED_WRITE + key.len() + value.len())?;
-            let key = key.to_vec();
-            if !self.value_stamped.is_empty() {
-                self.value_stamped.remove(&(part, key.clone()));
-            }
-            self.write_buffer.insert((part, key), Some(value.to_vec()));
+            self.write_buffer
+                .insert((part, key.to_vec()), Some(value.to_vec()));
             Ok(())
         } else {
             self.engine.put(part, key, value)
@@ -1304,33 +1292,6 @@ impl<'a> Transaction<'a> {
             .map(|((_, key), value)| (key.as_slice(), value.as_slice()))
     }
 
-    /// Stage `value` at `key` like [`Self::put`], a write conflict like any
-    /// other, except that the commit ends the stored value with its own
-    /// timestamp, big-endian: a mapping naming records keyed by that commit
-    /// ([`Self::put_stamped`]). Before the commit this attempt reads `value`
-    /// back without the timestamp, which a reader recognises by its length.
-    /// A later plain write of `key` replaces it, unstamped.
-    ///
-    /// # Errors
-    ///
-    /// [`StorageError::NoCommitTimestamp`] for a transaction writing straight
-    /// to the engine; the budget's refusal.
-    pub fn put_value_stamped(
-        &mut self,
-        part: Partition,
-        key: &[u8],
-        value: &[u8],
-    ) -> StorageResult<()> {
-        if self.oracle.is_none() {
-            return Err(StorageError::NoCommitTimestamp);
-        }
-        self.admit_staged(STAGED_WRITE + key.len() + value.len() + size_of::<u64>())?;
-        self.write_buffer
-            .insert((part, key.to_vec()), Some(value.to_vec()));
-        self.value_stamped.insert((part, key.to_vec()));
-        Ok(())
-    }
-
     /// Withdraw what this attempt staged under `prefix` of `part` with
     /// [`Self::put_stamped`]: the commit writes nothing there. Returns
     /// whether something was staged.
@@ -1343,11 +1304,7 @@ impl<'a> Transaction<'a> {
     pub fn delete(&mut self, part: Partition, key: &[u8]) -> StorageResult<()> {
         if self.oracle.is_some() {
             self.admit_staged(STAGED_WRITE + key.len())?;
-            let key = key.to_vec();
-            if !self.value_stamped.is_empty() {
-                self.value_stamped.remove(&(part, key.clone()));
-            }
-            self.write_buffer.insert((part, key), None);
+            self.write_buffer.insert((part, key.to_vec()), None);
             Ok(())
         } else {
             self.engine.delete(part, key)
@@ -1503,10 +1460,14 @@ impl<'a> Transaction<'a> {
         key: &[u8],
     ) -> StorageResult<Vec<coordinode_core::schema::label_id::LabelId>> {
         let decode = |bytes: Option<&[u8]>| {
-            bytes.map_or(Ok(Vec::new()), |bytes| {
-                coordinode_core::graph::node::NodeRecord::labels_from_msgpack(bytes)
-                    .map_err(|e| StorageError::Serialization(format!("node record labels: {e}")))
-            })
+            // A copy of a temporal node's state is no node record.
+            bytes
+                .filter(|b| !coordinode_core::graph::node_history::is_node_copy(b))
+                .map_or(Ok(Vec::new()), |bytes| {
+                    coordinode_core::graph::node::NodeRecord::labels_from_msgpack(bytes).map_err(
+                        |e| StorageError::Serialization(format!("node record labels: {e}")),
+                    )
+                })
         };
         let part = Partition::of_node_row(key);
         match self.snapshot {
@@ -2393,7 +2354,7 @@ impl<'a> Transaction<'a> {
     }
 
     /// The engine this attempt reads and commits to.
-    pub(crate) fn engine(&self) -> &'a StorageEngine {
+    pub fn engine(&self) -> &'a StorageEngine {
         self.engine
     }
 
@@ -3084,20 +3045,6 @@ impl<'a> Transaction<'a> {
         // after the sealed work whose record sources name earlier positions,
         // in a fixed order.
         let stamp = commit_ts.as_raw().to_be_bytes();
-        let value_stamped = std::mem::take(&mut self.value_stamped);
-        if !value_stamped.is_empty() {
-            for mutation in &mut mutations {
-                if let Mutation::Put {
-                    partition,
-                    key,
-                    value,
-                } = mutation
-                    && value_stamped.contains(&(Partition::from(*partition), key.clone()))
-                {
-                    value.extend_from_slice(&stamp);
-                }
-            }
-        }
         let mut stamped: Vec<_> = std::mem::take(&mut self.stamped).into_iter().collect();
         stamped.sort_unstable_by(|((a, ak), _), ((b, bk), _)| {
             (a.position(), ak).cmp(&(b.position(), bk))
