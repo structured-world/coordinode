@@ -193,6 +193,19 @@ struct SelectionView {
     selection: Vec<SelectionPart>,
 }
 
+/// [`IndexDefinition`] as encoded, its generation and parts read and its
+/// descriptor checked field by field with nothing of it kept: it refuses
+/// what the definition refuses.
+#[derive(Deserialize)]
+struct ScopesView<'a> {
+    #[serde(rename = "id")]
+    _id: IndexId,
+    generation: GenerationId,
+    #[serde(borrow, rename = "descriptor")]
+    _descriptor: DescriptorHeadView<'a>,
+    selection: Vec<SelectionPart>,
+}
+
 /// What a catalog walk looks at to pick a definition, read without the
 /// rest of it: its kind, its label and its parts.
 #[derive(Debug)]
@@ -1080,24 +1093,59 @@ impl IndexDefinition {
         label: coordinode_core::schema::label_id::LabelId,
         interpretation: Interpretation,
     ) -> smallvec::SmallVec<[GenerationId; 2]> {
-        let mut scopes = smallvec::smallvec![self.generation];
-        for part in self.selection.iter().filter(|p| p.label == label) {
-            let candidate = interpretation == Interpretation::Candidate(part.operation);
-            let read = match (part.state, part.role) {
-                (PartState::Proposed, PartRole::Retired) => !candidate,
-                (PartState::Proposed, PartRole::Gained) => candidate,
-                (PartState::InForce, PartRole::Gained) => true,
-                (PartState::InForce, PartRole::Retired) => false,
-                (PartState::Withdrawn, PartRole::Retired) => true,
-                (PartState::Withdrawn, PartRole::Gained) => false,
-            };
-            if read {
-                scopes.push(part.part);
-            }
-        }
-        scopes
+        eligible_scopes_of(self.generation, &self.selection, label, interpretation)
     }
 
+    /// The generation of the definition encoded in `bytes` with its
+    /// [`Self::eligible_scopes`] for `label` under `interpretation`, read
+    /// without its descriptor: what a reader resolving an index's key scopes
+    /// at its view needs of the stored definition. A definition in its
+    /// steady state, with no parts, allocates nothing.
+    ///
+    /// # Errors
+    ///
+    /// The bytes are not an encoded definition.
+    pub fn eligible_scopes_from_msgpack(
+        bytes: &[u8],
+        label: coordinode_core::schema::label_id::LabelId,
+        interpretation: Interpretation,
+    ) -> Result<(GenerationId, smallvec::SmallVec<[GenerationId; 2]>), rmp_serde::decode::Error>
+    {
+        let view: ScopesView = rmp_serde::from_slice(bytes)?;
+        Ok((
+            view.generation,
+            eligible_scopes_of(view.generation, &view.selection, label, interpretation),
+        ))
+    }
+}
+
+/// [`IndexDefinition::eligible_scopes`] of a definition of `generation` with
+/// the parts `selection`.
+fn eligible_scopes_of(
+    generation: GenerationId,
+    selection: &[SelectionPart],
+    label: coordinode_core::schema::label_id::LabelId,
+    interpretation: Interpretation,
+) -> smallvec::SmallVec<[GenerationId; 2]> {
+    let mut scopes = smallvec::smallvec![generation];
+    for part in selection.iter().filter(|p| p.label == label) {
+        let candidate = interpretation == Interpretation::Candidate(part.operation);
+        let read = match (part.state, part.role) {
+            (PartState::Proposed, PartRole::Retired) => !candidate,
+            (PartState::Proposed, PartRole::Gained) => candidate,
+            (PartState::InForce, PartRole::Gained) => true,
+            (PartState::InForce, PartRole::Retired) => false,
+            (PartState::Withdrawn, PartRole::Retired) => true,
+            (PartState::Withdrawn, PartRole::Gained) => false,
+        };
+        if read {
+            scopes.push(part.part);
+        }
+    }
+    scopes
+}
+
+impl IndexDefinition {
     /// Every key scope an entry of `label` may be in: the index's own and
     /// each of its parts. What a writer removing a membership clears, since
     /// an entry moves between them as a change is certified and folded.

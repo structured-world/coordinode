@@ -501,12 +501,17 @@ fn a_definition_head_refuses_what_the_definition_refuses() {
         ("a layout that is no number", with(&[2, 14], V::from("x"))),
         ("an owner that is no string", with(&[2, 16], V::from(1))),
     ];
+    let label = coordinode_core::schema::label_id::LabelId::new(2).unwrap();
+    let scopes = |bytes: &[u8]| {
+        IndexDefinition::eligible_scopes_from_msgpack(bytes, label, Interpretation::InForce)
+    };
     for (what, bytes) in malformed {
         assert!(
             rmp_serde::from_slice::<IndexDefinition>(&bytes).is_err(),
             "{what}: the definition decodes"
         );
         assert!(head(&bytes).is_err(), "{what}: the head was read");
+        assert!(scopes(&bytes).is_err(), "{what}: the scopes were read");
     }
 
     let label_utf8 = with(&[2, 2], V::Binary(b"Thing".to_vec()));
@@ -518,6 +523,48 @@ fn a_definition_head_refuses_what_the_definition_refuses() {
         head(&label_not_utf8).is_err(),
         "a label that is no UTF-8 was read"
     );
+}
+
+/// The scopes read from a stored definition without its descriptor are the
+/// scopes of the whole definition: the same generation, and for every label
+/// and interpretation the same parts, through each state a change of the
+/// parts passes (none, proposed, in force, withdrawn).
+#[test]
+fn the_scopes_read_alone_are_the_scopes_of_the_definition() {
+    use coordinode_core::schema::label_id::LabelId;
+    let (moved, other) = (LabelId::new(2).unwrap(), LabelId::new(7).unwrap());
+    let operation = GenerationId::from_raw(9);
+    let steady = IndexDescriptor::btree("thing_a", "Thing", "a")
+        .bind(IndexId::from_raw(3), GenerationId::from_raw(4));
+    let mut proposed = steady.clone();
+    proposed.propose_parts(
+        moved,
+        operation,
+        GenerationId::from_raw(10),
+        GenerationId::from_raw(11),
+    );
+    let mut in_force = proposed.clone();
+    in_force.conclude_parts(operation, PartState::InForce);
+    let mut withdrawn = proposed.clone();
+    withdrawn.conclude_parts(operation, PartState::Withdrawn);
+
+    for def in [steady, proposed, in_force, withdrawn] {
+        let bytes = rmp_serde::to_vec(&def).expect("encode");
+        for label in [moved, other] {
+            for interpretation in [
+                Interpretation::InForce,
+                Interpretation::Candidate(operation),
+            ] {
+                assert_eq!(
+                    IndexDefinition::eligible_scopes_from_msgpack(&bytes, label, interpretation)
+                        .expect("scopes"),
+                    (def.generation, def.eligible_scopes(label, interpretation)),
+                    "{:?} {label:?} {interpretation:?}",
+                    def.selection
+                );
+            }
+        }
+    }
 }
 
 /// A check is pending until it reaches an outcome.

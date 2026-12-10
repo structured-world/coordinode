@@ -423,6 +423,22 @@ pub trait IndexStore {
         id: IndexId,
     ) -> StoreResult<Option<IndexDefinition>>;
 
+    /// The generation of index `id`'s definition as `txn` sees it, with its
+    /// [`IndexDefinition::eligible_scopes`] for `label` under
+    /// `interpretation`, read without the rest of the definition; `None`
+    /// when `txn` sees no definition.
+    ///
+    /// # Errors
+    ///
+    /// A storage failure or an undecodable definition.
+    fn eligible_scopes_in(
+        &self,
+        txn: &mut Transaction,
+        id: IndexId,
+        label: coordinode_core::schema::label_id::LabelId,
+        interpretation: crate::index_def::Interpretation,
+    ) -> StoreResult<Option<(GenerationId, smallvec::SmallVec<[GenerationId; 2]>)>>;
+
     /// The live index the name `name` binds, if any.
     ///
     /// # Errors
@@ -1624,6 +1640,24 @@ impl IndexStore for LocalIndexStore<'_> {
     ) -> StoreResult<Option<IndexDefinition>> {
         txn.get(Partition::Schema, &IndexDefinition::schema_key_of(id))?
             .map(|bytes| decode("index definition", &bytes))
+            .transpose()
+    }
+
+    fn eligible_scopes_in(
+        &self,
+        txn: &mut Transaction,
+        id: IndexId,
+        label: coordinode_core::schema::label_id::LabelId,
+        interpretation: crate::index_def::Interpretation,
+    ) -> StoreResult<Option<(GenerationId, smallvec::SmallVec<[GenerationId; 2]>)>> {
+        txn.get(Partition::Schema, &IndexDefinition::schema_key_of(id))?
+            .map(|bytes| {
+                IndexDefinition::eligible_scopes_from_msgpack(&bytes, label, interpretation)
+                    .map_err(|e| StoreError::Decode {
+                        kind: "index definition",
+                        message: e.to_string(),
+                    })
+            })
             .transpose()
     }
 

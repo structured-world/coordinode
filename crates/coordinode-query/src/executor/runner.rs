@@ -3629,11 +3629,16 @@ impl<'a> ExecutionContext<'a> {
         let Some(label) = self.label_id(&index.label)? else {
             return Ok(smallvec::smallvec![index.generation]);
         };
-        let at_view = LocalIndexStore::new(self.engine).definition_in(&mut self.txn, index.id)?;
+        // Only the generation and the parts of the definition at the view
+        // decide the scopes: the rest of it is not decoded.
+        let at_view = LocalIndexStore::new(self.engine).eligible_scopes_in(
+            &mut self.txn,
+            index.id,
+            label,
+            coordinode_modality::Interpretation::InForce,
+        )?;
         let scopes = match at_view {
-            Some(def) if def.generation == index.generation => {
-                def.eligible_scopes(label, coordinode_modality::Interpretation::InForce)
-            }
+            Some((generation, scopes)) if generation == index.generation => scopes,
             _ => smallvec::smallvec![index.generation],
         };
         self.index_scopes
