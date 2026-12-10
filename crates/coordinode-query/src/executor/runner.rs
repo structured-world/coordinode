@@ -4778,8 +4778,7 @@ impl<'a> ExecutionContext<'a> {
             shard_id,
             node_id,
             valid_from_ms,
-            record,
-            bounds,
+            coordinode_modality::VersionState::new(record, bounds),
             layout,
         )?;
         self.route_node_change(

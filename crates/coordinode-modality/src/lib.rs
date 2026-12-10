@@ -101,7 +101,7 @@ pub use index_def::{
     Mismatch, NamespaceIndexPolicy, OnlineDuringBuild, PartRole, PartState, PartialFilter,
     ProfileSource, SelectionPart, TextFieldConfig, TextIndexConfig, VectorIndexConfig,
 };
-pub use node::{LocalNodeStore, NodeStore, RowPage};
+pub use node::{LocalNodeStore, NodeStore, RowPage, VersionState};
 pub use schema::{LocalSchemaStore, SchemaStore};
 pub use spatial::{Bbox, Crs, LocalSpatialStore, Point, SpatialStore, distance};
 pub use stats::{LocalStatsStore, StatsStore};

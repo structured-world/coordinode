@@ -1332,7 +1332,14 @@ fn write_node(
                 None => Default::default(),
             };
             LocalNodeStore
-                .put_temporal(txn, shard_id, node_id, valid_from, &record, bounds, layout)
+                .put_temporal(
+                    txn,
+                    shard_id,
+                    node_id,
+                    valid_from,
+                    coordinode_modality::VersionState::new(&record, bounds),
+                    layout,
+                )
                 .map_err(|e| RestoreError::Storage(e.to_string()))?;
             coordinode_core::graph::node::encode_temporal_node_key(shard_id, node_id, valid_from)
         }

@@ -56,6 +56,25 @@ pub type ShardVisitor<'a> =
 /// [`ControlFlow::Break`](core::ops::ControlFlow::Break) to stop the walk early.
 pub type RowVisitor<'a> = dyn FnMut(&[u8], &[u8]) -> StoreResult<core::ops::ControlFlow<()>> + 'a;
 
+/// The state written to a version of a temporal node: its record and the
+/// valid time it states besides its start, which the node's history keeps
+/// with the state.
+#[derive(Clone, Copy, Debug)]
+pub struct VersionState<'r> {
+    /// The version's record.
+    pub record: &'r NodeRecord,
+    /// The valid time the record states besides its start.
+    pub bounds: VersionBounds,
+}
+
+impl<'r> VersionState<'r> {
+    /// The state of `record` with `bounds`.
+    #[must_use]
+    pub const fn new(record: &'r NodeRecord, bounds: VersionBounds) -> Self {
+        Self { record, bounds }
+    }
+}
+
 /// Layer 4 node store. Reads/writes [`NodeRecord`] via shard-aware
 /// keys over a [`Transaction`]; supports temporal and non-temporal
 /// flavours.
@@ -306,8 +325,7 @@ pub trait NodeStore {
                     shard_id,
                     node_id,
                     step.valid_from,
-                    record,
-                    *bounds,
+                    VersionState::new(record, *bounds),
                     layout,
                 )?,
                 timeline::PlanChange::Remove => {
@@ -318,22 +336,16 @@ pub trait NodeStore {
         Ok(())
     }
 
-    /// `bounds` is the valid time `record` states besides its start, which
-    /// the node's history keeps with the state, in `layout`, the history
-    /// layout of the node's type.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "each argument is a distinct coordinate of the version written: \
-                  where (shard, node, valid start), what (record, bounds) and how (layout)"
-    )]
+    /// Write `state` as the version of temporal node `node_id` starting at
+    /// `valid_from_ms`, its history kept in `layout`, the history layout of
+    /// the node's type.
     fn put_temporal(
         &self,
         txn: &mut Transaction,
         shard_id: u16,
         node_id: NodeId,
         valid_from_ms: i64,
-        record: &NodeRecord,
-        bounds: VersionBounds,
+        state: VersionState<'_>,
         layout: HistoryLayout,
     ) -> StoreResult<()>;
 
@@ -1598,8 +1610,7 @@ impl NodeStore for LocalNodeStore {
         shard_id: u16,
         node_id: NodeId,
         valid_from_ms: i64,
-        record: &NodeRecord,
-        bounds: VersionBounds,
+        VersionState { record, bounds }: VersionState<'_>,
         layout: HistoryLayout,
     ) -> StoreResult<()> {
         let key = encode_temporal_node_key(shard_id, node_id, valid_from_ms);

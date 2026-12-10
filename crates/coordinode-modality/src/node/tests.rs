@@ -44,11 +44,16 @@ fn open_limited(dir: &std::path::Path, hard_limit: u64) -> TestDb {
     use coordinode_storage::engine::config::{
         Durability, EndpointConfig, Media, StorageConfig, Tier,
     };
-    let config = StorageConfig::with_endpoints(vec![
-        EndpointConfig::new("default", dir, Media::Hdd, Durability::Durable, Tier::Warm)
+    let mut endpoint =
+        EndpointConfig::new("default", dir, Media::Hdd, Durability::Durable, Tier::Warm);
+    // A reserve is a part of a hard limit: set only with one, and none then,
+    // so the whole limit is what the test holds the store to.
+    if hard_limit > 0 {
+        endpoint = endpoint
             .with_hard_limit_bytes(hard_limit)
-            .with_recovery_reserve_bytes(0),
-    ]);
+            .with_recovery_reserve_bytes(0);
+    }
+    let config = StorageConfig::with_endpoints(vec![endpoint]);
     let engine = Arc::new(StorageEngine::open(&config).expect("open the store"));
     // The clock goes on from what the store already committed: a commit
     // after a reopen is never ordered before one made before it.
@@ -413,12 +418,33 @@ fn temporal_versions_round_trip() {
     let db = open();
     let id = NodeId::from_raw(11);
     db.write(|s, t| {
-        s.put_temporal(t, 0, id, 100, &rec("V1"), open_ended(), ENTITY)
-            .expect("put v1");
-        s.put_temporal(t, 0, id, 200, &rec("V2"), open_ended(), ENTITY)
-            .expect("put v2");
-        s.put_temporal(t, 0, id, 300, &rec("V3"), open_ended(), ENTITY)
-            .expect("put v3");
+        s.put_temporal(
+            t,
+            0,
+            id,
+            100,
+            VersionState::new(&rec("V1"), open_ended()),
+            ENTITY,
+        )
+        .expect("put v1");
+        s.put_temporal(
+            t,
+            0,
+            id,
+            200,
+            VersionState::new(&rec("V2"), open_ended()),
+            ENTITY,
+        )
+        .expect("put v2");
+        s.put_temporal(
+            t,
+            0,
+            id,
+            300,
+            VersionState::new(&rec("V3"), open_ended()),
+            ENTITY,
+        )
+        .expect("put v3");
     });
     let versions = LocalNodeStore
         .scan_versions(&db.read(), 0, id)
@@ -443,12 +469,33 @@ fn get_at_returns_largest_valid_from_le_query() {
     let db = open();
     let id = NodeId::from_raw(11);
     db.write(|s, t| {
-        s.put_temporal(t, 0, id, 100, &rec("V1"), open_ended(), ENTITY)
-            .expect("v1");
-        s.put_temporal(t, 0, id, 200, &rec("V2"), open_ended(), ENTITY)
-            .expect("v2");
-        s.put_temporal(t, 0, id, 300, &rec("V3"), open_ended(), ENTITY)
-            .expect("v3");
+        s.put_temporal(
+            t,
+            0,
+            id,
+            100,
+            VersionState::new(&rec("V1"), open_ended()),
+            ENTITY,
+        )
+        .expect("v1");
+        s.put_temporal(
+            t,
+            0,
+            id,
+            200,
+            VersionState::new(&rec("V2"), open_ended()),
+            ENTITY,
+        )
+        .expect("v2");
+        s.put_temporal(
+            t,
+            0,
+            id,
+            300,
+            VersionState::new(&rec("V3"), open_ended()),
+            ENTITY,
+        )
+        .expect("v3");
     });
     let store = LocalNodeStore;
     let r = db.read();
@@ -496,10 +543,24 @@ fn get_at_isolated_per_node_id() {
     let a = NodeId::from_raw(1);
     let b = NodeId::from_raw(2);
     db.write(|s, t| {
-        s.put_temporal(t, 0, a, 50, &rec("A50"), open_ended(), ENTITY)
-            .expect("a");
-        s.put_temporal(t, 0, b, 70, &rec("B70"), open_ended(), ENTITY)
-            .expect("b");
+        s.put_temporal(
+            t,
+            0,
+            a,
+            50,
+            VersionState::new(&rec("A50"), open_ended()),
+            ENTITY,
+        )
+        .expect("a");
+        s.put_temporal(
+            t,
+            0,
+            b,
+            70,
+            VersionState::new(&rec("B70"), open_ended()),
+            ENTITY,
+        )
+        .expect("b");
     });
     let store = LocalNodeStore;
     let r = db.read();
@@ -532,10 +593,24 @@ fn put_temporal_same_valid_from_overwrites_body() {
     let mut rec_v2 = rec("A");
     rec_v2.set_extra("v", coordinode_core::graph::types::Value::Int(2));
     db.write(|s, t| {
-        s.put_temporal(t, 0, id, 1000, &rec_v1, open_ended(), ENTITY)
-            .expect("v1");
-        s.put_temporal(t, 0, id, 1000, &rec_v2, open_ended(), ENTITY)
-            .expect("v2");
+        s.put_temporal(
+            t,
+            0,
+            id,
+            1000,
+            VersionState::new(&rec_v1, open_ended()),
+            ENTITY,
+        )
+        .expect("v1");
+        s.put_temporal(
+            t,
+            0,
+            id,
+            1000,
+            VersionState::new(&rec_v2, open_ended()),
+            ENTITY,
+        )
+        .expect("v2");
     });
     let versions = LocalNodeStore
         .scan_versions(&db.read(), 0, id)
@@ -608,8 +683,7 @@ fn a_commit_writes_its_states_of_a_node_into_its_own_blocks() {
                 0,
                 id,
                 i * 10,
-                &rec(&format!("v{i}")),
-                open_ended(),
+                VersionState::new(&rec(&format!("v{i}")), open_ended()),
                 ENTITY,
             )
             .expect("put");
@@ -710,14 +784,21 @@ fn versions_known_at_answer_each_system_time(layout: HistoryLayout) {
         deleted: false,
     };
     db.write(|s, t| {
-        s.put_temporal(t, 0, id, 1000, &rec("a"), ended, layout)
+        s.put_temporal(t, 0, id, 1000, VersionState::new(&rec("a"), ended), layout)
             .expect("v1");
-        s.put_temporal(t, 0, id, 5000, &rec("b"), open_ended(), layout)
-            .expect("v2");
+        s.put_temporal(
+            t,
+            0,
+            id,
+            5000,
+            VersionState::new(&rec("b"), open_ended()),
+            layout,
+        )
+        .expect("v2");
     });
     let first = last_commit(&db);
     db.write(|s, t| {
-        s.put_temporal(t, 0, id, 1000, &rec("a2"), ended, layout)
+        s.put_temporal(t, 0, id, 1000, VersionState::new(&rec("a2"), ended), layout)
             .expect("correction");
     });
     let corrected = last_commit(&db);
@@ -772,15 +853,29 @@ fn versions_known_at_survive_collection_in(layout: HistoryLayout) {
     let db = open();
     let id = NodeId::from_raw(44);
     db.write(|s, t| {
-        s.put_temporal(t, 0, id, 1000, &rec("old"), open_ended(), layout)
-            .expect("v1");
+        s.put_temporal(
+            t,
+            0,
+            id,
+            1000,
+            VersionState::new(&rec("old"), open_ended()),
+            layout,
+        )
+        .expect("v1");
     });
     let before = last_commit(&db);
     // The storage view that still holds the version as `before` knew it.
     let row_view = db.engine.snapshot();
     db.write(|s, t| {
-        s.put_temporal(t, 0, id, 1000, &rec("new"), open_ended(), layout)
-            .expect("rewrite");
+        s.put_temporal(
+            t,
+            0,
+            id,
+            1000,
+            VersionState::new(&rec("new"), open_ended()),
+            layout,
+        )
+        .expect("rewrite");
     });
     let rewritten = last_commit(&db);
     // Every storage version below now is collectable, and is collected.
@@ -855,13 +950,27 @@ fn a_history_on_the_cold_endpoint_reads_after_a_reopen() {
         let (before, rewritten) = {
             let db = open_tiered(paths);
             db.write(|s, t| {
-                s.put_temporal(t, 0, id, 1000, &rec("old"), open_ended(), layout)
-                    .expect("v1");
+                s.put_temporal(
+                    t,
+                    0,
+                    id,
+                    1000,
+                    VersionState::new(&rec("old"), open_ended()),
+                    layout,
+                )
+                .expect("v1");
             });
             let before = last_commit(&db);
             db.write(|s, t| {
-                s.put_temporal(t, 0, id, 1000, &rec("new"), open_ended(), layout)
-                    .expect("rewrite");
+                s.put_temporal(
+                    t,
+                    0,
+                    id,
+                    1000,
+                    VersionState::new(&rec("new"), open_ended()),
+                    layout,
+                )
+                .expect("rewrite");
             });
             let rewritten = last_commit(&db);
             db.engine.persist().expect("persist");
@@ -964,12 +1073,26 @@ fn a_damaged_or_missing_history_base_is_refused() {
             let db = open();
             let id = NodeId::from_raw(46);
             db.write(|s, t| {
-                s.put_temporal(t, 0, id, 1000, &rec("a"), open_ended(), layout)
-                    .expect("v1");
+                s.put_temporal(
+                    t,
+                    0,
+                    id,
+                    1000,
+                    VersionState::new(&rec("a"), open_ended()),
+                    layout,
+                )
+                .expect("v1");
             });
             db.write(|s, t| {
-                s.put_temporal(t, 0, id, 1000, &rec("a2"), open_ended(), layout)
-                    .expect("correction");
+                s.put_temporal(
+                    t,
+                    0,
+                    id,
+                    1000,
+                    VersionState::new(&rec("a2"), open_ended()),
+                    layout,
+                )
+                .expect("correction");
             });
             let bases = stored_bases(&db, id);
             assert!(!bases.is_empty(), "{layout:?}: the states have bases");
@@ -1028,16 +1151,44 @@ fn each_commit_writing_a_version_asserts_it_in(layout: HistoryLayout) {
     let db = open();
     let id = NodeId::from_raw(41);
     db.write(|s, t| {
-        s.put_temporal(t, 0, id, 1000, &rec("first"), open_ended(), layout)
-            .expect("v1");
-        s.put_temporal(t, 0, id, 1000, &rec("second"), open_ended(), layout)
-            .expect("v1 again");
-        s.put_temporal(t, 0, id, 2000, &rec("later"), open_ended(), layout)
-            .expect("v2");
+        s.put_temporal(
+            t,
+            0,
+            id,
+            1000,
+            VersionState::new(&rec("first"), open_ended()),
+            layout,
+        )
+        .expect("v1");
+        s.put_temporal(
+            t,
+            0,
+            id,
+            1000,
+            VersionState::new(&rec("second"), open_ended()),
+            layout,
+        )
+        .expect("v1 again");
+        s.put_temporal(
+            t,
+            0,
+            id,
+            2000,
+            VersionState::new(&rec("later"), open_ended()),
+            layout,
+        )
+        .expect("v2");
     });
     db.write(|s, t| {
-        s.put_temporal(t, 0, id, 1000, &rec("corrected"), open_ended(), layout)
-            .expect("correction");
+        s.put_temporal(
+            t,
+            0,
+            id,
+            1000,
+            VersionState::new(&rec("corrected"), open_ended()),
+            layout,
+        )
+        .expect("correction");
     });
 
     let asserted = assertions_of(&db, id);
@@ -1079,8 +1230,15 @@ fn removing_a_version_asserts_its_removal_in(layout: HistoryLayout) {
     let db = open();
     let id = NodeId::from_raw(42);
     db.write(|s, t| {
-        s.put_temporal(t, 0, id, 1000, &rec("kept"), open_ended(), layout)
-            .expect("put");
+        s.put_temporal(
+            t,
+            0,
+            id,
+            1000,
+            VersionState::new(&rec("kept"), open_ended()),
+            layout,
+        )
+        .expect("put");
     });
     db.write(|s, t| {
         s.delete_temporal(t, 0, id, 1000, layout).expect("delete");
@@ -1154,21 +1312,29 @@ fn a_relayout_moves_where_states_live_and_nothing_else() {
                 deleted: false,
             };
             db.write(|s, t| {
-                s.put_temporal(t, 0, id, 1000, &rec("a"), ended, from)
+                s.put_temporal(t, 0, id, 1000, VersionState::new(&rec("a"), ended), from)
                     .expect("v1");
-                s.put_temporal(t, 0, id, 2000, &rec("b"), open_ended(), from)
-                    .expect("v2");
+                s.put_temporal(
+                    t,
+                    0,
+                    id,
+                    2000,
+                    VersionState::new(&rec("b"), open_ended()),
+                    from,
+                )
+                .expect("v2");
             });
             let first = last_commit(&db);
             db.write(|s, t| {
-                s.put_temporal(t, 0, id, 1000, &rec("a2"), ended, from)
+                s.put_temporal(t, 0, id, 1000, VersionState::new(&rec("a2"), ended), from)
                     .expect("correction");
             });
             db.write(|s, t| s.delete_temporal(t, 0, id, 2000, from).expect("removal"));
             let removed = last_commit(&db);
             let before = assertions_of(&db, id);
             let known = [first, removed].map(|at| known_at(&db, id, at));
-            let old_view = db.engine.snapshot();
+            // Held, as a reader holds its snapshot, through the move.
+            let (old_view, _old_pin) = db.engine.pin_snapshot();
 
             let moved = relayout(&db, id, to);
             assert_eq!(
@@ -1250,10 +1416,24 @@ fn a_timeline_plan_is_applied_in_one_commit() {
         let db = open();
         let id = NodeId::from_raw(49);
         db.write(|s, t| {
-            s.put_temporal(t, 0, id, 1000, &state(1), open_ended(), layout)
-                .expect("v1");
-            s.put_temporal(t, 0, id, 3000, &state(3), open_ended(), layout)
-                .expect("v3");
+            s.put_temporal(
+                t,
+                0,
+                id,
+                1000,
+                VersionState::new(&state(1), open_ended()),
+                layout,
+            )
+            .expect("v1");
+            s.put_temporal(
+                t,
+                0,
+                id,
+                3000,
+                VersionState::new(&state(3), open_ended()),
+                layout,
+            )
+            .expect("v3");
         });
         let ended = |to| VersionBounds {
             valid_to: Some(to),
@@ -1409,10 +1589,24 @@ fn a_relayout_survives_a_stop_before_and_after_its_commit() {
     {
         let db = open_at(dir.path());
         db.write(|s, t| {
-            s.put_temporal(t, 0, id, 1000, &rec("a"), open_ended(), ENTITY)
-                .expect("v1");
-            s.put_temporal(t, 0, id, 2000, &rec("b"), open_ended(), ENTITY)
-                .expect("v2");
+            s.put_temporal(
+                t,
+                0,
+                id,
+                1000,
+                VersionState::new(&rec("a"), open_ended()),
+                ENTITY,
+            )
+            .expect("v1");
+            s.put_temporal(
+                t,
+                0,
+                id,
+                2000,
+                VersionState::new(&rec("b"), open_ended()),
+                ENTITY,
+            )
+            .expect("v2");
         });
         db.write(|s, t| s.delete_temporal(t, 0, id, 2000, ENTITY).expect("removal"));
         before = assertions_of(&db, id);
@@ -1459,8 +1653,15 @@ fn the_timeline_holds_the_transactions_own_versions() {
     let db = open();
     let id = NodeId::from_raw(47);
     db.write(|s, t| {
-        s.put_temporal(t, 0, id, 1000, &rec("first"), open_ended(), ENTITY)
-            .expect("v1");
+        s.put_temporal(
+            t,
+            0,
+            id,
+            1000,
+            VersionState::new(&rec("first"), open_ended()),
+            ENTITY,
+        )
+        .expect("v1");
     });
     let fields = TimelineFields::default();
     db.write(|s, t| {
@@ -1468,8 +1669,15 @@ fn the_timeline_holds_the_transactions_own_versions() {
             s.state_end_at(t, 0, id, 1500, fields).expect("end"),
             StateEnd::Unbounded
         );
-        s.put_temporal(t, 0, id, 2000, &rec("second"), open_ended(), ENTITY)
-            .expect("v2");
+        s.put_temporal(
+            t,
+            0,
+            id,
+            2000,
+            VersionState::new(&rec("second"), open_ended()),
+            ENTITY,
+        )
+        .expect("v2");
         assert_eq!(
             s.state_end_at(t, 0, id, 1500, fields).expect("end"),
             StateEnd::Ends(2000),
@@ -1518,10 +1726,24 @@ fn get_at_boundary_i64_min_max() {
     let db = open();
     let id = NodeId::from_raw(41);
     db.write(|s, t| {
-        s.put_temporal(t, 0, id, i64::MIN, &rec("min"), open_ended(), ENTITY)
-            .expect("min");
-        s.put_temporal(t, 0, id, i64::MAX, &rec("max"), open_ended(), ENTITY)
-            .expect("max");
+        s.put_temporal(
+            t,
+            0,
+            id,
+            i64::MIN,
+            VersionState::new(&rec("min"), open_ended()),
+            ENTITY,
+        )
+        .expect("min");
+        s.put_temporal(
+            t,
+            0,
+            id,
+            i64::MAX,
+            VersionState::new(&rec("max"), open_ended()),
+            ENTITY,
+        )
+        .expect("max");
     });
     let store = LocalNodeStore;
     let r = db.read();
@@ -1609,8 +1831,7 @@ fn scan_shard_skips_temporal_versions() {
             0,
             NodeId::from_raw(2),
             1000,
-            &rec("t"),
-            open_ended(),
+            VersionState::new(&rec("t"), open_ended()),
             ENTITY,
         )
         .unwrap();
@@ -1883,8 +2104,15 @@ fn copies_stay_within_their_budget_across_working_sets_and_a_reopen() {
         let db = open_at(dir.path());
         db.write(|s, t| {
             for id in first.iter().chain(&second) {
-                s.put_temporal(t, 0, *id, 1000, &rec("state"), open_ended(), ENTITY)
-                    .expect("version");
+                s.put_temporal(
+                    t,
+                    0,
+                    *id,
+                    1000,
+                    VersionState::new(&rec("state"), open_ended()),
+                    ENTITY,
+                )
+                .expect("version");
             }
         });
         // Room for about ten copies, measured on the first one kept.
@@ -1957,8 +2185,15 @@ fn a_store_closed_while_its_copies_are_counted_closes_and_reopens() {
         let db = open_at(dir.path());
         db.write(|s, t| {
             for id in &ids {
-                s.put_temporal(t, 0, *id, 1000, &rec("state"), open_ended(), ENTITY)
-                    .expect("version");
+                s.put_temporal(
+                    t,
+                    0,
+                    *id,
+                    1000,
+                    VersionState::new(&rec("state"), open_ended()),
+                    ENTITY,
+                )
+                .expect("version");
             }
         });
         wait_counted(&db);
@@ -2002,10 +2237,24 @@ fn refilling_one_key_keeps_one_copy() {
     let db = open();
     let id = NodeId::from_raw(70);
     db.write(|s, t| {
-        s.put_temporal(t, 0, id, 1000, &rec("one"), open_ended(), ENTITY)
-            .expect("v1");
-        s.put_temporal(t, 0, id, 2000, &rec("two"), open_ended(), ENTITY)
-            .expect("v2");
+        s.put_temporal(
+            t,
+            0,
+            id,
+            1000,
+            VersionState::new(&rec("one"), open_ended()),
+            ENTITY,
+        )
+        .expect("v1");
+        s.put_temporal(
+            t,
+            0,
+            id,
+            2000,
+            VersionState::new(&rec("two"), open_ended()),
+            ENTITY,
+        )
+        .expect("v2");
     });
     assert!(fill_once_counted(&db, id, 1500, super::copy::COPY_BUDGET));
     for round in 0..200 {
@@ -2028,8 +2277,15 @@ fn a_fill_whose_drop_finds_no_room_is_skipped() {
     let (a, b) = (NodeId::from_raw(80), NodeId::from_raw(81));
     db.write(|s, t| {
         for id in [a, b] {
-            s.put_temporal(t, 0, id, 1000, &rec("state"), open_ended(), ENTITY)
-                .expect("version");
+            s.put_temporal(
+                t,
+                0,
+                id,
+                1000,
+                VersionState::new(&rec("state"), open_ended()),
+                ENTITY,
+            )
+            .expect("version");
         }
     });
     assert!(fill_once_counted(&db, a, 1500, u64::MAX));
@@ -2143,10 +2399,24 @@ fn a_copy_serves_while_its_revision_is_the_newest_in(layout: HistoryLayout) {
     let id = NodeId::from_raw(60);
     let fields = TimelineFields::default();
     db.write(|s, t| {
-        s.put_temporal(t, 0, id, 1000, &rec("old"), open_ended(), layout)
-            .expect("v1");
-        s.put_temporal(t, 0, id, 2000, &rec("new"), open_ended(), layout)
-            .expect("v2");
+        s.put_temporal(
+            t,
+            0,
+            id,
+            1000,
+            VersionState::new(&rec("old"), open_ended()),
+            layout,
+        )
+        .expect("v1");
+        s.put_temporal(
+            t,
+            0,
+            id,
+            2000,
+            VersionState::new(&rec("new"), open_ended()),
+            layout,
+        )
+        .expect("v2");
     });
     assert_eq!(copy_read(&db, id, 1500), Ok(None), "nothing filled yet");
     assert!(fill_from(&db.read(), id, 1500));
@@ -2157,8 +2427,15 @@ fn a_copy_serves_while_its_revision_is_the_newest_in(layout: HistoryLayout) {
     assert_eq!(copy_read(&db, id, 2500), Ok(None), "outside what it covers");
 
     db.write(|s, t| {
-        s.put_temporal(t, 0, id, 1000, &rec("corrected"), open_ended(), layout)
-            .expect("correction");
+        s.put_temporal(
+            t,
+            0,
+            id,
+            1000,
+            VersionState::new(&rec("corrected"), open_ended()),
+            layout,
+        )
+        .expect("correction");
     });
     assert_eq!(copy_read(&db, id, 1500), Err("stale"), "{layout:?}");
     assert_eq!(
@@ -2185,13 +2462,27 @@ fn a_copy_does_not_serve_a_reader_it_was_not_built_for() {
     let db = open();
     let id = NodeId::from_raw(61);
     db.write(|s, t| {
-        s.put_temporal(t, 0, id, 1000, &rec("a"), open_ended(), ENTITY)
-            .expect("v1");
+        s.put_temporal(
+            t,
+            0,
+            id,
+            1000,
+            VersionState::new(&rec("a"), open_ended()),
+            ENTITY,
+        )
+        .expect("v1");
     });
     let older = db.read();
     db.write(|s, t| {
-        s.put_temporal(t, 0, id, 3000, &rec("b"), open_ended(), ENTITY)
-            .expect("v2");
+        s.put_temporal(
+            t,
+            0,
+            id,
+            3000,
+            VersionState::new(&rec("b"), open_ended()),
+            ENTITY,
+        )
+        .expect("v2");
     });
     assert!(fill_from(&db.read(), id, 1500));
     assert!(matches!(
@@ -2209,7 +2500,14 @@ fn a_copy_does_not_serve_a_reader_it_was_not_built_for() {
     );
     let mut writer = db.read();
     LocalNodeStore
-        .put_temporal(&mut writer, 0, id, 1200, &rec("c"), open_ended(), ENTITY)
+        .put_temporal(
+            &mut writer,
+            0,
+            id,
+            1200,
+            VersionState::new(&rec("c"), open_ended()),
+            ENTITY,
+        )
         .expect("staged");
     assert!(matches!(
         super::copy::read(&writer, 0, id, 1500).expect("read"),
@@ -2261,8 +2559,15 @@ fn a_copy_is_no_ordinary_record() {
     );
     let temporal = NodeId::from_raw(63);
     db.write(|s, t| {
-        s.put_temporal(t, 0, temporal, 0, &rec("t"), open_ended(), ENTITY)
-            .expect("v1");
+        s.put_temporal(
+            t,
+            0,
+            temporal,
+            0,
+            VersionState::new(&rec("t"), open_ended()),
+            ENTITY,
+        )
+        .expect("v1");
     });
     assert!(fill_from(&db.read(), temporal, 5));
     let read = db.read();

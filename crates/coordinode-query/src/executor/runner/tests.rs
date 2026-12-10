@@ -357,8 +357,7 @@ fn seed_node_temporal(
             shard_id,
             node_id,
             valid_from_ms,
-            record,
-            Default::default(),
+            coordinode_modality::VersionState::new(record, Default::default()),
             coordinode_core::graph::node_history::HistoryLayout::Entity,
         )
         .expect("put temporal node");
@@ -4562,8 +4561,10 @@ fn with_copies_off_a_reopened_store_reads_the_timeline_and_leaves_copies_alone()
                     shard,
                     id,
                     10,
-                    &NodeRecord::new(bind(&engine, "New")),
-                    Default::default(),
+                    coordinode_modality::VersionState::new(
+                        &NodeRecord::new(bind(&engine, "New")),
+                        Default::default(),
+                    ),
                     coordinode_core::graph::node_history::HistoryLayout::Entity,
                 )
                 .expect("correction");

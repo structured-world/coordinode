@@ -71,11 +71,13 @@ fn seed_version(db: &Database, id: u64, name: &str, valid_from: i64, valid_to: O
             SHARD,
             NodeId::from_raw(id),
             valid_from,
-            &record,
-            coordinode_core::graph::node::VersionBounds {
-                valid_to,
-                deleted: false,
-            },
+            coordinode_modality::VersionState::new(
+                &record,
+                coordinode_core::graph::node::VersionBounds {
+                    valid_to,
+                    deleted: false,
+                },
+            ),
             coordinode_core::graph::node_history::HistoryLayout::Entity,
         )
         .expect("put version");
