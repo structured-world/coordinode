@@ -983,6 +983,128 @@ fn a_relayout_moves_where_states_live_and_nothing_else() {
     }
 }
 
+/// A supplied plan lands whole in one commit, in each layout: the versions
+/// it writes and the one it removes are asserted by the same commit, and the
+/// timeline after it is exactly what the plan says, both sides of it kept.
+#[test]
+fn a_timeline_plan_is_applied_in_one_commit() {
+    use super::timeline::{PlanChange, PlanStep, TimelinePlan};
+    use coordinode_core::graph::types::Value;
+    // States of one type, told apart by a property.
+    let state = |v: i64| {
+        let mut record = rec("P");
+        record.set_extra("v", Value::Int(v));
+        record
+    };
+    let v_of = |record: Option<&NodeRecord>| match record.and_then(|r| r.get_extra("v")) {
+        Some(Value::Int(v)) => Some(*v),
+        _ => None,
+    };
+    for layout in [
+        HistoryLayout::Entity,
+        HistoryLayout::Time,
+        HistoryLayout::Both,
+    ] {
+        let db = open();
+        let id = NodeId::from_raw(49);
+        db.write(|s, t| {
+            s.put_temporal(t, 0, id, 1000, &state(1), open_ended(), layout)
+                .expect("v1");
+            s.put_temporal(t, 0, id, 3000, &state(3), open_ended(), layout)
+                .expect("v3");
+        });
+        let ended = |to| VersionBounds {
+            valid_to: Some(to),
+            deleted: false,
+        };
+        let plan = TimelinePlan {
+            steps: vec![
+                PlanStep {
+                    valid_from: 3000,
+                    change: PlanChange::Remove,
+                },
+                PlanStep {
+                    valid_from: 1000,
+                    change: PlanChange::Put {
+                        record: state(1),
+                        bounds: ended(1500),
+                    },
+                },
+                PlanStep {
+                    valid_from: 1500,
+                    change: PlanChange::Put {
+                        record: state(2),
+                        bounds: open_ended(),
+                    },
+                },
+            ],
+        };
+        db.write(|s, t| {
+            s.apply_timeline_plan(t, 0, id, &plan, layout)
+                .expect("plan");
+        });
+        let planned = last_commit(&db);
+        let of_plan: Vec<_> = assertions_of(&db, id)
+            .iter()
+            .filter(|(a, _)| a.commit == planned)
+            .map(|(a, state)| (a.valid_from, v_of(state.as_ref())))
+            .collect();
+        assert_eq!(
+            of_plan,
+            [(1000, Some(1)), (1500, Some(2)), (3000, None)],
+            "{layout:?}: one commit asserts every step"
+        );
+        let known: Vec<_> = known_at(&db, id, planned)
+            .into_iter()
+            .map(|(valid_from, bounds, _)| (valid_from, bounds))
+            .collect();
+        assert_eq!(
+            known,
+            [(1000, ended(1500)), (1500, open_ended())],
+            "{layout:?}: the timeline the plan says"
+        );
+    }
+}
+
+/// A plan naming one version twice, or writing states of two types, is
+/// refused before anything of it is staged: the transaction commits nothing
+/// of it.
+#[test]
+fn an_invalid_timeline_plan_stages_nothing() {
+    use super::timeline::{PlanChange, PlanStep, TimelinePlan};
+    let db = open();
+    let id = NodeId::from_raw(50);
+    let put = |valid_from, marker: &str| PlanStep {
+        valid_from,
+        change: PlanChange::Put {
+            record: rec(marker),
+            bounds: open_ended(),
+        },
+    };
+    for plan in [
+        TimelinePlan {
+            steps: vec![put(1000, "a"), put(1000, "a")],
+        },
+        TimelinePlan {
+            steps: vec![put(1000, "a"), put(2000, "b")],
+        },
+    ] {
+        db.write(|s, t| {
+            assert!(
+                matches!(
+                    s.apply_timeline_plan(t, 0, id, &plan, ENTITY),
+                    Err(StoreError::Invariant(_))
+                ),
+                "{plan:?}"
+            );
+        });
+        assert!(
+            assertions_of(&db, id).is_empty(),
+            "{plan:?}: nothing staged"
+        );
+    }
+}
+
 /// A transaction's timeline of a node holds the versions it stages over
 /// those committed before it, and the end of the state at an instant is read
 /// from that same view: a version it adds after the committed one cuts the

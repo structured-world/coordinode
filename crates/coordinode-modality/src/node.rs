@@ -278,6 +278,46 @@ pub trait NodeStore {
     /// Write a per-version temporal node record. Each `valid_from`
     /// gets its own key — versions accumulate, prior versions remain
     /// readable through [`Self::get_at`] and [`Self::scan_versions`].
+    /// Stage in `txn` the whole of `plan`, a resolved change of temporal node
+    /// `node_id`'s timeline, in the history layout `layout` of its type: every
+    /// version it writes and removes, and their assertions, commit together
+    /// with the rest of `txn` or not at all. Nothing is re-planned and no
+    /// step is left to a later mover.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Invariant`] for a plan [`timeline::TimelinePlan::validate`]
+    /// refuses, before anything is staged; otherwise what a step's write
+    /// returns, which leaves `txn` to be abandoned.
+    fn apply_timeline_plan(
+        &self,
+        txn: &mut Transaction,
+        shard_id: u16,
+        node_id: NodeId,
+        plan: &timeline::TimelinePlan,
+        layout: HistoryLayout,
+    ) -> StoreResult<()> {
+        plan.validate()
+            .map_err(|e| StoreError::Invariant(format!("node {}: {e}", node_id.as_raw())))?;
+        for step in &plan.steps {
+            match &step.change {
+                timeline::PlanChange::Put { record, bounds } => self.put_temporal(
+                    txn,
+                    shard_id,
+                    node_id,
+                    step.valid_from,
+                    record,
+                    *bounds,
+                    layout,
+                )?,
+                timeline::PlanChange::Remove => {
+                    self.delete_temporal(txn, shard_id, node_id, step.valid_from, layout)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// `bounds` is the valid time `record` states besides its start, which
     /// the node's history keeps with the state, in `layout`, the history
     /// layout of the node's type.

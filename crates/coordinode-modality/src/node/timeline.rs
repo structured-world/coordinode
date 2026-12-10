@@ -52,6 +52,84 @@ pub struct TimelinePiece {
     pub state: PieceState,
 }
 
+/// What a step of a [`TimelinePlan`] does to the version it names.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PlanChange {
+    /// The version holds this whole state, with the valid time it states
+    /// besides its start.
+    Put {
+        /// The version's whole state.
+        record: NodeRecord,
+        /// Its valid end and deletion mark.
+        bounds: VersionBounds,
+    },
+    /// The version is removed.
+    Remove,
+}
+
+/// One step of a [`TimelinePlan`]: the version starting at `valid_from`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlanStep {
+    /// The valid start of the version.
+    pub valid_from: i64,
+    /// What becomes of it.
+    pub change: PlanChange,
+}
+
+/// A complete, already resolved change of one temporal node's timeline:
+/// every version it writes or removes, each at most once, in any order. A
+/// planner builds it (an interval correction, a restoration of a historical
+/// slice); storage applies it as given, in one commit, with no step deferred
+/// to a later mover and nothing re-planned.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct TimelinePlan {
+    /// The versions the plan changes.
+    pub steps: Vec<PlanStep>,
+}
+
+/// A plan storage does not apply.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum PlanError {
+    /// Two steps name the same version: a commit states one state per
+    /// version.
+    #[error("the plan changes the version at {valid_from} twice")]
+    RepeatedVersion {
+        /// The valid start named twice.
+        valid_from: i64,
+    },
+    /// The states the plan writes do not all have one type: a temporal node
+    /// keeps its type over its whole timeline.
+    #[error("the plan writes states of more than one type")]
+    MixedTypes,
+}
+
+impl TimelinePlan {
+    /// Check the plan can be applied as one commit's change of one node.
+    ///
+    /// # Errors
+    ///
+    /// [`PlanError`] naming what the plan breaks.
+    pub fn validate(&self) -> Result<(), PlanError> {
+        let mut starts: Vec<i64> = self.steps.iter().map(|s| s.valid_from).collect();
+        starts.sort_unstable();
+        if let Some(pair) = starts.windows(2).find(|p| p[0] == p[1]) {
+            return Err(PlanError::RepeatedVersion {
+                valid_from: pair[0],
+            });
+        }
+        let mut types = self.steps.iter().filter_map(|s| match &s.change {
+            PlanChange::Put { record, .. } => Some(record.primary_label()),
+            PlanChange::Remove => None,
+        });
+        if let Some(first) = types.next()
+            && types.any(|t| t != first)
+        {
+            return Err(PlanError::MixedTypes);
+        }
+        Ok(())
+    }
+}
+
 /// Where the state active at an instant ends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StateEnd {
