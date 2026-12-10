@@ -803,6 +803,59 @@ fn removing_a_version_asserts_its_removal() {
     assert!(asserted[0].0.commit < asserted[1].0.commit);
 }
 
+/// A transaction's timeline of a node holds the versions it stages over
+/// those committed before it, and the end of the state at an instant is read
+/// from that same view: a version it adds after the committed one cuts the
+/// committed state short.
+#[test]
+fn the_timeline_holds_the_transactions_own_versions() {
+    use super::timeline::{PieceState, StateEnd, TimelineFields};
+    let db = open();
+    let id = NodeId::from_raw(47);
+    db.write(|s, t| {
+        s.put_temporal(t, 0, id, 1000, &rec("first"), open_ended())
+            .expect("v1");
+    });
+    let fields = TimelineFields::default();
+    db.write(|s, t| {
+        assert_eq!(
+            s.state_end_at(t, 0, id, 1500, fields).expect("end"),
+            StateEnd::Unbounded
+        );
+        s.put_temporal(t, 0, id, 2000, &rec("second"), open_ended())
+            .expect("v2");
+        assert_eq!(
+            s.state_end_at(t, 0, id, 1500, fields).expect("end"),
+            StateEnd::Ends(2000),
+            "the staged version is a boundary"
+        );
+        let pieces = s
+            .timeline(t, 0, id, (None, None), fields)
+            .expect("timeline");
+        let shape: Vec<_> = pieces
+            .iter()
+            .map(|p| {
+                (
+                    p.from,
+                    p.until,
+                    match &p.state {
+                        PieceState::Positive(r) => r.primary_label(),
+                        PieceState::Deleted | PieceState::Absent => None,
+                    },
+                )
+            })
+            .collect();
+        assert_eq!(
+            shape,
+            [
+                (None, Some(1000), None),
+                (Some(1000), Some(2000), Some(mark("first"))),
+                (Some(2000), None, Some(mark("second")))
+            ]
+        );
+    });
+}
+
 #[test]
 fn scan_versions_on_empty_node_returns_empty() {
     let db = open();

@@ -41,6 +41,7 @@ use coordinode_storage::engine::transaction::{PagedScan, Transaction};
 use crate::error::{StoreError, StoreResult};
 
 mod history;
+pub mod timeline;
 
 /// Visitor for [`NodeStore::for_each_in_shard_at_snapshot`]: receives each
 /// node's id, raw storage key, and decoded record, returning
@@ -283,6 +284,42 @@ pub trait NodeStore {
         record: &NodeRecord,
         bounds: VersionBounds,
     ) -> StoreResult<()>;
+
+    /// The timeline of temporal node `node_id` within valid time `[from,
+    /// until)` (`None`: unbounded on that side), as `txn` sees it: every
+    /// piece of positive state, deletion or absence, cut at the interval's
+    /// ends, each positive or deleted piece naming the version it is read
+    /// from. Complete from the canonical versions alone; adjacent pieces of
+    /// one observable state are one piece.
+    ///
+    /// # Errors
+    ///
+    /// A storage failure, the snapshot past retention, or a version that
+    /// does not decode.
+    fn timeline(
+        &self,
+        txn: &Transaction,
+        shard_id: u16,
+        node_id: NodeId,
+        range: (Option<i64>, Option<i64>),
+        fields: timeline::TimelineFields,
+    ) -> StoreResult<Vec<timeline::TimelinePiece>>;
+
+    /// Where the state of temporal node `node_id` active at `at` ends, as
+    /// `txn` sees it: the evidence an ordinary SET without a range is
+    /// admitted on ([`timeline::StateEnd::Unbounded`]) or refused by.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::timeline`].
+    fn state_end_at(
+        &self,
+        txn: &Transaction,
+        shard_id: u16,
+        node_id: NodeId,
+        at: i64,
+        fields: timeline::TimelineFields,
+    ) -> StoreResult<timeline::StateEnd>;
 
     /// All temporal versions of one node, in valid_from order.
     fn scan_versions(
@@ -1406,6 +1443,34 @@ impl NodeStore for LocalNodeStore {
         txn.note_node_basis(&key, None)?;
         txn.put(Partition::NodeHistory, &key, &body)?;
         Ok(())
+    }
+
+    fn timeline(
+        &self,
+        txn: &Transaction,
+        shard_id: u16,
+        node_id: NodeId,
+        (from, until): (Option<i64>, Option<i64>),
+        fields: timeline::TimelineFields,
+    ) -> StoreResult<Vec<timeline::TimelinePiece>> {
+        let versions = timeline::versions(txn, shard_id, node_id)?;
+        Ok(timeline::clip(
+            timeline::pieces_of(versions, fields),
+            from,
+            until,
+        ))
+    }
+
+    fn state_end_at(
+        &self,
+        txn: &Transaction,
+        shard_id: u16,
+        node_id: NodeId,
+        at: i64,
+        fields: timeline::TimelineFields,
+    ) -> StoreResult<timeline::StateEnd> {
+        let versions = timeline::versions(txn, shard_id, node_id)?;
+        Ok(timeline::end_at(&timeline::pieces_of(versions, fields), at))
     }
 
     fn scan_versions(
