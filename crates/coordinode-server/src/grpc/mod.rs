@@ -68,17 +68,32 @@ pub type LeadershipSource = Arc<dyn Fn() -> Leadership + Send + Sync>;
 pub struct NodeInfoLayer {
     node: http::HeaderValue,
     leadership: Option<LeadershipSource>,
-    methods: Arc<MethodMetrics>,
+    methods: Arc<MethodTable>,
 }
 
 impl NodeInfoLayer {
-    /// Create a layer that tags every response with `node_id`.
+    /// Create a layer that tags every response with `node_id`. Until
+    /// [`serving`](Self::serving) names the routed methods, every call is
+    /// counted as `unknown`.
     pub fn new(node_id: u64) -> Self {
         Self {
             node: http::HeaderValue::from(node_id),
             leadership: None,
-            methods: Arc::default(),
+            methods: Arc::new(MethodTable::new(std::iter::empty::<Box<str>>())),
         }
+    }
+
+    /// Count calls to `methods` (`/package.Service/Method` paths, as the
+    /// server routes them) under their own names. Every other path is the
+    /// client's choice and is counted as `unknown`, so it never becomes a
+    /// label value.
+    pub fn serving<I>(mut self, methods: I) -> Self
+    where
+        I: IntoIterator,
+        I::Item: Into<Box<str>>,
+    {
+        self.methods = Arc::new(MethodTable::new(methods));
+        self
     }
 
     /// Name the leader on every response of a member that does not lead, as
@@ -104,55 +119,101 @@ impl<S> Layer<S> for NodeInfoLayer {
 
 // ── Per-method metric handles ──────────────────────────────────────────────────
 
-/// The duration and request handles of one gRPC method, with its label.
+/// The label of every path the server does not route. A routed method is a
+/// path and starts with `/`, so it can never collide with this.
+const UNKNOWN_METHOD: &str = "unknown";
+
+/// The duration and request handles of one method label.
 struct MethodHandles {
-    method: Box<str>,
     duration: metrics::Histogram,
     requests: metrics::Counter,
 }
 
-impl MethodHandles {
-    fn new(method: &str) -> Self {
+/// One label and its handles, resolved on its first answered call through
+/// the recorder in effect then.
+struct MethodSlot {
+    label: Box<str>,
+    handles: std::sync::OnceLock<MethodHandles>,
+}
+
+impl MethodSlot {
+    fn new(label: Box<str>) -> Self {
         Self {
-            method: method.into(),
+            label,
+            handles: std::sync::OnceLock::new(),
+        }
+    }
+
+    fn handles(&self) -> &MethodHandles {
+        self.handles.get_or_init(|| MethodHandles {
             duration: metrics::histogram!(
                 "coordinode_grpc_duration_seconds",
-                "method" => method.to_owned()
+                "method" => self.label.to_string()
             ),
             requests: metrics::counter!(
                 "coordinode_grpc_requests_total",
-                "method" => method.to_owned()
+                "method" => self.label.to_string()
             ),
+        })
+    }
+}
+
+/// The routed methods, fixed when the layer is built: a call finds its slot
+/// with one lookup and no lock, and a path outside the table takes the
+/// shared `unknown` slot, so client-chosen paths never reach the recorder.
+struct MethodTable {
+    index: rustc_hash::FxHashMap<Box<str>, usize>,
+    /// Slot 0 is `unknown`; the routed methods follow.
+    slots: Vec<MethodSlot>,
+}
+
+impl MethodTable {
+    fn new<I>(methods: I) -> Self
+    where
+        I: IntoIterator,
+        I::Item: Into<Box<str>>,
+    {
+        let mut index = rustc_hash::FxHashMap::default();
+        let mut slots = vec![MethodSlot::new(UNKNOWN_METHOD.into())];
+        for method in methods {
+            let method = method.into();
+            if let std::collections::hash_map::Entry::Vacant(entry) = index.entry(method.clone()) {
+                entry.insert(slots.len());
+                slots.push(MethodSlot::new(method));
+            }
+        }
+        Self { index, slots }
+    }
+
+    fn slot_of(&self, path: &str) -> usize {
+        self.index.get(path).copied().unwrap_or(0)
+    }
+}
+
+/// The routed method paths, `/package.Service/Method`, of every service an
+/// encoded `FileDescriptorSet` defines.
+///
+/// # Errors
+///
+/// Returns the decode error when `descriptor_set` is not a valid encoded set.
+pub fn routed_methods(descriptor_set: &[u8]) -> Result<Vec<String>, prost::DecodeError> {
+    use prost::Message as _;
+
+    let set = prost_types::FileDescriptorSet::decode(descriptor_set)?;
+    let mut methods = Vec::new();
+    for file in &set.file {
+        let package = file.package();
+        for service in &file.service {
+            for method in &service.method {
+                methods.push(if package.is_empty() {
+                    format!("/{}/{}", service.name(), method.name())
+                } else {
+                    format!("/{package}.{}/{}", service.name(), method.name())
+                });
+            }
         }
     }
-}
-
-/// Handles of the methods this server answered, resolved once per method so
-/// a call records without building a metric key or allocating its label.
-/// Only methods the server implements are kept: the request path is chosen
-/// by the client, and an unknown one must not grow this map.
-#[derive(Default)]
-struct MethodMetrics(parking_lot::RwLock<rustc_hash::FxHashMap<Box<str>, Arc<MethodHandles>>>);
-
-impl MethodMetrics {
-    fn get(&self, method: &str) -> Option<Arc<MethodHandles>> {
-        self.0.read().get(method).cloned()
-    }
-
-    fn keep(&self, handles: Arc<MethodHandles>) {
-        self.0
-            .write()
-            .entry(handles.method.clone())
-            .or_insert(handles);
-    }
-}
-
-/// A call's method: its handles when already known, or its path to resolve
-/// once the response shows whether the server implements it.
-enum CallMethod {
-    Known(Arc<MethodHandles>),
-    New(String),
-    Done,
+    Ok(methods)
 }
 
 // ── NodeInfoService ────────────────────────────────────────────────────────────
@@ -163,7 +224,7 @@ pub struct NodeInfoService<S> {
     inner: S,
     node: http::HeaderValue,
     leadership: Option<LeadershipSource>,
-    methods: Arc<MethodMetrics>,
+    methods: Arc<MethodTable>,
 }
 
 impl<S, ReqBody, ResBody> Service<http::Request<ReqBody>> for NodeInfoService<S>
@@ -180,11 +241,7 @@ where
 
     fn call(&mut self, req: http::Request<ReqBody>) -> Self::Future {
         // The gRPC method is the request path, `/package.Service/Method`.
-        let path = req.uri().path();
-        let method = match self.methods.get(path) {
-            Some(handles) => CallMethod::Known(handles),
-            None => CallMethod::New(path.to_owned()),
-        };
+        let slot = self.methods.slot_of(req.uri().path());
         // Started before the inner service sees the request, so the work
         // it does inside `call` is counted too.
         let started = std::time::Instant::now();
@@ -193,7 +250,7 @@ where
             node: self.node.clone(),
             leadership: self.leadership.clone(),
             methods: Arc::clone(&self.methods),
-            method,
+            slot,
             started,
         }
     }
@@ -208,8 +265,8 @@ pin_project_lite::pin_project! {
         inner: F,
         node: http::HeaderValue,
         leadership: Option<LeadershipSource>,
-        methods: Arc<MethodMetrics>,
-        method: CallMethod,
+        methods: Arc<MethodTable>,
+        slot: usize,
         started: std::time::Instant,
     }
 }
@@ -281,24 +338,14 @@ where
                     .get("grpc-status")
                     .and_then(|v| v.to_str().ok())
                     .filter(|code| *code != "0");
-                let handles = match std::mem::replace(this.method, CallMethod::Done) {
-                    CallMethod::Known(handles) => handles,
-                    CallMethod::New(path) => {
-                        let handles = Arc::new(MethodHandles::new(&path));
-                        // UNIMPLEMENTED (12): no such method here; its path
-                        // is the client's, so it is counted but not kept.
-                        if code != Some("12") {
-                            this.methods.keep(Arc::clone(&handles));
-                        }
-                        handles
-                    }
-                    CallMethod::Done => return Poll::Ready(Ok(response)),
-                };
+                // The slot index came from this table, so it is in range.
+                let slot = &this.methods.slots[*this.slot];
+                let handles = slot.handles();
                 handles.duration.record(elapsed.as_secs_f64());
                 if let Some(code) = code {
                     metrics::counter!(
                         "coordinode_grpc_errors_total",
-                        "method" => handles.method.to_string(),
+                        "method" => slot.label.to_string(),
                         "code" => code.to_owned()
                     )
                     .increment(1);

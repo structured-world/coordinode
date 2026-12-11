@@ -51,6 +51,10 @@ fn compile_transfer_protos() -> Result<(), Box<dyn std::error::Error>> {
         // transfer.proto, so the codec scopes to SegmentTransferService and never
         // touches the client-facing CDC ChangeStreamService (built elsewhere).
         .codec_path("coordinode_wire::ZstdCodec")
+        // The server names the methods it routes from this set.
+        .file_descriptor_set_path(
+            std::path::PathBuf::from(std::env::var("OUT_DIR")?).join("transfer.descriptor.bin"),
+        )
         .compile_protos(&[transfer_proto], &[proto_root_str])?;
 
     Ok(())

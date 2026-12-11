@@ -17,6 +17,11 @@ use crate::proto;
 use crate::registry;
 use crate::services;
 
+/// The encoded descriptor set of the client-facing services: what the REST
+/// proxy transcodes by and what names their routed methods.
+pub(crate) static CLIENT_DESCRIPTOR_SET: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/coordinode.descriptor.bin"));
+
 /// Raise the process open-file-descriptor soft limit before opening storage.
 ///
 /// `target = Some(n)` requests `n` descriptors (clamped to the hard limit);
@@ -1355,8 +1360,6 @@ pub(crate) async fn serve(
     #[cfg(feature = "rest-proxy")]
     {
         use structured_proxy::config::{DescriptorSource, ProxyConfig, UpstreamConfig};
-        static DESCRIPTOR_BYTES: &[u8] =
-            include_bytes!(concat!(env!("OUT_DIR"), "/coordinode.descriptor.bin"));
         // The config types are #[non_exhaustive]: start from the proxy's
         // defaults and set what CoordiNode wires. Everything not named here
         // keeps the default, including the forwarded headers (authorization,
@@ -1364,7 +1367,7 @@ pub(crate) async fn serve(
         let mut config = ProxyConfig::default();
         config.upstream = Some(UpstreamConfig::new(grpc_upstream));
         config.descriptors = vec![DescriptorSource::Embedded {
-            bytes: DESCRIPTOR_BYTES,
+            bytes: CLIENT_DESCRIPTOR_SET,
         }];
         config.listen.http = rest_addr.clone();
         config.service.name = "coordinode".into();
@@ -1766,22 +1769,40 @@ pub(crate) async fn serve(
     // transfer) share the main gRPC port with the client services; each one
     // refuses a caller that is not an admitted node before it reads the
     // message. A standalone member serves none.
+    // Every service added below also names its methods here, so the metrics
+    // count them by name and any other path as `unknown`.
+    let mut routed: Vec<&[u8]> = vec![CLIENT_DESCRIPTOR_SET];
     if member.add_inter_node_services(&mut routes, max_req_bytes) {
+        routed.extend([
+            coordinode_raft::proto::HANDSHAKE_DESCRIPTOR_SET,
+            coordinode_raft::proto::RAFT_DESCRIPTOR_SET,
+            coordinode_replicate::transfer::proto::DESCRIPTOR_SET,
+        ]);
         info!(node_id, "inter-node services registered on the shared port");
     }
     // Commands peers route here from the clients they serve run on the path
     // this member's own clients take.
-    member.add_command_routing(
+    if member.add_command_routing(
         &mut routes,
         Arc::new(services::routing::ServerCommandExecutor::new(
             statement_executor.clone(),
         )),
-    );
+    ) {
+        routed.push(coordinode_raft::proto::ROUTING_DESCRIPTOR_SET);
+    }
 
     // Services contributed by a downstream distribution, added after the
     // built-in ones. CE registers no providers and this loop does nothing.
     for provider in &extensions.grpc_services {
         provider.register(&ctx, &mut routes);
+        routed.push(provider.file_descriptor_set());
+    }
+    let mut routed_methods = Vec::new();
+    for set in routed {
+        routed_methods.extend(
+            grpc::routed_methods(set)
+                .map_err(|e| format!("a gRPC service's descriptor set: {e}"))?,
+        );
     }
 
     // NodeInfoLayer: inject x-coordinode-node / x-coordinode-hops /
@@ -1795,7 +1816,11 @@ pub(crate) async fn serve(
             None => grpc::Leadership::Unknown,
         })
     };
-    let mut server = server.layer(grpc::NodeInfoLayer::new(node_id).with_leadership(leadership));
+    let mut server = server.layer(
+        grpc::NodeInfoLayer::new(node_id)
+            .serving(routed_methods)
+            .with_leadership(leadership),
+    );
     let router = server.add_routes(routes.routes());
 
     // The listener is bound and every service registered: connections that

@@ -34,10 +34,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo:rerun-if-changed={proto_root_str}/coordinode");
 
     let raft_proto = format!("{proto_root_str}/coordinode/v1/replication/raft.proto");
+    // Each call also writes its descriptor set: the server names the methods
+    // it routes from them.
+    let out_dir = std::path::PathBuf::from(std::env::var("OUT_DIR")?);
 
     tonic_prost_build::configure()
         .build_server(true)
         .build_client(true)
+        .file_descriptor_set_path(out_dir.join("raft.descriptor.bin"))
         // Inter-node RaftService RPCs travel zstd-compressed on the wire via the
         // shared pure-Rust transport codec (no C FFI). Both generated client and
         // server use it, so the framing stays symmetric.
@@ -50,6 +54,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     tonic_prost_build::configure()
         .build_server(true)
         .build_client(true)
+        .file_descriptor_set_path(out_dir.join("handshake.descriptor.bin"))
         .compile_protos(&[handshake_proto], std::slice::from_ref(&proto_root_str))?;
 
     // Commands routed between members carry row batches: the transport codec
@@ -60,6 +65,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     tonic_prost_build::configure()
         .build_server(true)
         .build_client(true)
+        .file_descriptor_set_path(out_dir.join("routing.descriptor.bin"))
         .boxed(".coordinode.internode.routing.RoutedRequest.request.execute")
         .codec_path("coordinode_wire::ZstdCodec")
         .compile_protos(&[routing_proto], &[proto_root_str])?;

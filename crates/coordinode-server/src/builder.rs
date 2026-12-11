@@ -119,6 +119,12 @@ pub trait GrpcServiceProvider: Send + Sync {
     /// Apply `ctx.max_request_bytes()` via `max_decoding_message_size` to each
     /// service, matching the built-in ones.
     fn register(&self, ctx: &ServerContext, routes: &mut RoutesBuilder);
+
+    /// The encoded `FileDescriptorSet` of the services `register` adds, as
+    /// `tonic_prost_build`'s `file_descriptor_set_path` writes it. Their
+    /// methods are counted in the gRPC metrics under their own names; a
+    /// method missing from it is counted as `unknown`.
+    fn file_descriptor_set(&self) -> &[u8];
 }
 
 /// A long-running task started once the server is up.

@@ -64,7 +64,12 @@ fn calls_are_counted_by_method_and_refusals_by_code() {
             (None, "/coordinode.v1.session.SessionService/Session"),
         ] {
             let headers = status.map(|s| vec![("grpc-status", s)]).unwrap_or_default();
-            let mut service = NodeInfoLayer::new(7).layer(Respond(headers));
+            let mut service = NodeInfoLayer::new(7)
+                .serving([
+                    "/coordinode.v1.query.CypherService/ExecuteCypher",
+                    "/coordinode.v1.session.SessionService/Session",
+                ])
+                .layer(Respond(headers));
             let request = http::Request::builder()
                 .uri(method)
                 .body(())
@@ -91,15 +96,15 @@ fn calls_are_counted_by_method_and_refusals_by_code() {
 }
 
 /// One layer serving many calls keeps counting each under its method with
-/// the handles it resolved once, and never keeps a method the server does
-/// not implement: the request path is the client's choice.
+/// the handles it resolved once, and a path it does not route adds nothing
+/// to its table: the request path is the client's choice.
 #[test]
 fn repeated_calls_count_through_kept_handles_and_unknown_paths_are_not_kept() {
     use std::future::Future as _;
 
     let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
     let handle = recorder.handle();
-    let layer = NodeInfoLayer::new(7);
+    let layer = NodeInfoLayer::new(7).serving(["/coordinode.v1.query.CypherService/ExecuteCypher"]);
     metrics::with_local_recorder(&recorder, || {
         let calls = [
             (None, "/coordinode.v1.query.CypherService/ExecuteCypher"),
@@ -129,17 +134,143 @@ fn repeated_calls_count_through_kept_handles_and_unknown_paths_are_not_kept() {
         "{text}"
     );
     assert!(
-        text.contains(
-            r#"coordinode_grpc_errors_total{method="/no.such.Service/Method",code="12"} 1"#
-        ),
+        text.contains(r#"coordinode_grpc_errors_total{method="unknown",code="12"} 1"#),
         "{text}"
     );
-    let kept = layer.methods.0.read();
-    assert!(kept.contains_key("/coordinode.v1.query.CypherService/ExecuteCypher"));
+    let table = &layer.methods;
+    assert_eq!(table.slots.len(), 2, "unknown plus the one routed method");
     assert!(
-        !kept.contains_key("/no.such.Service/Method"),
+        table
+            .index
+            .contains_key("/coordinode.v1.query.CypherService/ExecuteCypher")
+    );
+    assert!(
+        !table.index.contains_key("/no.such.Service/Method"),
         "an unknown path was kept"
     );
+    assert!(table.slots.iter().all(|slot| slot.handles.get().is_some()));
+}
+
+/// The routed methods come from the service definitions themselves: every
+/// method of the server's own descriptor set is listed by its path.
+#[test]
+fn routed_methods_lists_every_method_of_a_descriptor_set() {
+    let methods = super::routed_methods(crate::serve::CLIENT_DESCRIPTOR_SET).expect("decodes");
+    assert!(
+        methods
+            .iter()
+            .any(|m| m == "/coordinode.v1.query.CypherService/ExecuteCypher"),
+        "{methods:?}"
+    );
+    assert!(
+        methods.iter().all(|m| m.starts_with("/coordinode.")),
+        "{methods:?}"
+    );
+    assert!(super::routed_methods(b"\xff\xff").is_err());
+}
+
+/// Every service the server routes on the gRPC port is named by the
+/// descriptor sets the server builds its method table from, so none of
+/// them is counted as `unknown`.
+#[test]
+fn every_routed_service_has_its_methods_in_the_table() {
+    use tonic::server::NamedService;
+
+    type Handshake =
+        coordinode_raft::proto::internode::version_handshake_server::VersionHandshakeServer<()>;
+    let served = [
+        crate::serve::CLIENT_DESCRIPTOR_SET,
+        coordinode_raft::proto::HANDSHAKE_DESCRIPTOR_SET,
+        coordinode_raft::proto::RAFT_DESCRIPTOR_SET,
+        coordinode_raft::proto::ROUTING_DESCRIPTOR_SET,
+        coordinode_replicate::transfer::proto::DESCRIPTOR_SET,
+    ];
+    let methods: Vec<String> = served
+        .into_iter()
+        .flat_map(|set| super::routed_methods(set).expect("decodes"))
+        .collect();
+    use crate::proto;
+    use coordinode_raft::proto as raft;
+    for name in [
+        <proto::graph::graph_service_server::GraphServiceServer<()> as NamedService>::NAME,
+        <proto::v2::graph::schema_service_server::SchemaServiceServer<()> as NamedService>::NAME,
+        <proto::query::cypher_service_server::CypherServiceServer<()> as NamedService>::NAME,
+        <proto::operation::operation_service_server::OperationServiceServer<()> as NamedService>::NAME,
+        <proto::session::session_service_server::SessionServiceServer<()> as NamedService>::NAME,
+        <proto::query::vector_service_server::VectorServiceServer<()> as NamedService>::NAME,
+        <proto::query::text_service_server::TextServiceServer<()> as NamedService>::NAME,
+        <proto::health::health_service_server::HealthServiceServer<()> as NamedService>::NAME,
+        <proto::graph::blob_service_server::BlobServiceServer<()> as NamedService>::NAME,
+        <proto::replication::cdc::change_stream_service_server::ChangeStreamServiceServer<()> as NamedService>::NAME,
+        <proto::admin::cluster::cluster_service_server::ClusterServiceServer<()> as NamedService>::NAME,
+        <Handshake as NamedService>::NAME,
+        <raft::replication::raft_service_server::RaftServiceServer<()> as NamedService>::NAME,
+        <raft::internode::routing::command_routing_service_server::CommandRoutingServiceServer<()> as NamedService>::NAME,
+        <coordinode_replicate::transfer::proto::segment_transfer_service_server::SegmentTransferServiceServer<()> as NamedService>::NAME,
+    ] {
+        let prefix = format!("/{name}/");
+        assert!(
+            methods.iter().any(|m| m.starts_with(&prefix)),
+            "{name} is routed but none of its methods is in the table"
+        );
+    }
+}
+
+/// Paths the server does not route are the client's choice, so they never
+/// become label values: any number of them is one `unknown` series, while a
+/// method the server routes keeps its name, also when it refuses the call.
+#[test]
+fn unrouted_paths_share_one_unknown_series() {
+    use std::future::Future as _;
+
+    const ROUTED: &str = "/coordinode.v1.query.CypherService/ExecuteCypher";
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let layer = NodeInfoLayer::new(7).serving([ROUTED]);
+    metrics::with_local_recorder(&recorder, || {
+        for (status, path) in [
+            (Some("12"), "/no.such.Service/Method"),
+            (
+                Some("16"),
+                "/coordinode.v1.query.CypherService/NoSuchMethod",
+            ),
+            (Some("12"), ROUTED),
+        ] {
+            let mut service = layer.layer(Respond(vec![("grpc-status", status.unwrap_or("0"))]));
+            let request = http::Request::builder()
+                .uri(path)
+                .body(())
+                .expect("request");
+            let mut call = std::pin::pin!(service.call(request));
+            let mut cx = Context::from_waker(std::task::Waker::noop());
+            assert!(call.as_mut().poll(&mut cx).is_ready());
+        }
+    });
+    let text = handle.render();
+    assert!(
+        text.contains(r#"coordinode_grpc_requests_total{method="unknown"} 2"#),
+        "{text}"
+    );
+    assert!(
+        text.contains(r#"coordinode_grpc_duration_seconds_count{method="unknown"} 2"#),
+        "{text}"
+    );
+    assert!(
+        text.contains(r#"coordinode_grpc_errors_total{method="unknown",code="12"} 1"#),
+        "{text}"
+    );
+    assert!(
+        text.contains(r#"coordinode_grpc_errors_total{method="unknown",code="16"} 1"#),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!(
+            r#"coordinode_grpc_errors_total{{method="{ROUTED}",code="12"}} 1"#
+        )),
+        "{text}"
+    );
+    assert!(!text.contains("no.such"), "{text}");
+    assert!(!text.contains("NoSuchMethod"), "{text}");
 }
 
 /// A diagnostic build tells the client how long this layer held the call,

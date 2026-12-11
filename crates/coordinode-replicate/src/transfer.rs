@@ -39,6 +39,10 @@ use proto::{
 #[allow(clippy::all, clippy::pedantic, missing_docs)]
 pub mod proto {
     tonic::include_proto!("coordinode.v1.replication");
+
+    /// Encoded descriptor set of the segment transfer service.
+    pub const DESCRIPTOR_SET: &[u8] =
+        include_bytes!(concat!(env!("OUT_DIR"), "/transfer.descriptor.bin"));
 }
 
 /// Where a fully received, checksum-verified segment is placed on the target.

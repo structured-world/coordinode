@@ -33,4 +33,14 @@ pub mod proto {
             tonic::include_proto!("coordinode.internode.routing");
         }
     }
+
+    /// Encoded descriptor set of the consensus service.
+    pub const RAFT_DESCRIPTOR_SET: &[u8] =
+        include_bytes!(concat!(env!("OUT_DIR"), "/raft.descriptor.bin"));
+    /// Encoded descriptor set of the version handshake service.
+    pub const HANDSHAKE_DESCRIPTOR_SET: &[u8] =
+        include_bytes!(concat!(env!("OUT_DIR"), "/handshake.descriptor.bin"));
+    /// Encoded descriptor set of the command routing service.
+    pub const ROUTING_DESCRIPTOR_SET: &[u8] =
+        include_bytes!(concat!(env!("OUT_DIR"), "/routing.descriptor.bin"));
 }
