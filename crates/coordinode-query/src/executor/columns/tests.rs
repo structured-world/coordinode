@@ -10,7 +10,7 @@ fn columns(query: &str) -> Option<NodeColumns> {
 
 fn wanted(columns: &NodeColumns, var: &str) -> Option<Vec<String>> {
     columns.of(var).map(|set| {
-        let mut names: Vec<String> = set.iter().cloned().collect();
+        let mut names: Vec<String> = set.to_vec();
         names.sort();
         names
     })

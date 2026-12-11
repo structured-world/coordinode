@@ -1898,9 +1898,7 @@ fn annotate_top_k_index(op: LogicalOp, registry: &crate::index::VectorIndexRegis
                 fold_predicate(leaves)
             });
 
-            // Recurse into input.
-            let input = Box::new(annotate_top_k_index(*input, registry));
-
+            // Recurse into input, in the box it already has.
             LogicalOp::VectorTopK {
                 input,
                 vector_expr,
@@ -1911,51 +1909,21 @@ fn annotate_top_k_index(op: LogicalOp, registry: &crate::index::VectorIndexRegis
                 hnsw_index,
                 predicate,
             }
+            .map_inputs(|child| annotate_top_k_index(child, registry))
         }
 
-        // Recurse into all other operators with children.
-        LogicalOp::Filter { input, predicate } => LogicalOp::Filter {
-            input: Box::new(annotate_top_k_index(*input, registry)),
-            predicate,
-        },
-        LogicalOp::Project {
-            input,
-            items,
-            distinct,
-        } => LogicalOp::Project {
-            input: Box::new(annotate_top_k_index(*input, registry)),
-            items,
-            distinct,
-        },
-        LogicalOp::Sort { input, items } => LogicalOp::Sort {
-            input: Box::new(annotate_top_k_index(*input, registry)),
-            items,
-        },
-        LogicalOp::Limit { input, count } => LogicalOp::Limit {
-            input: Box::new(annotate_top_k_index(*input, registry)),
-            count,
-        },
-        LogicalOp::Skip { input, count } => LogicalOp::Skip {
-            input: Box::new(annotate_top_k_index(*input, registry)),
-            count,
-        },
-        LogicalOp::Aggregate {
-            input,
-            group_by,
-            aggregates,
-        } => LogicalOp::Aggregate {
-            input: Box::new(annotate_top_k_index(*input, registry)),
-            group_by,
-            aggregates,
-        },
-        LogicalOp::CartesianProduct { left, right } => LogicalOp::CartesianProduct {
-            left: Box::new(annotate_top_k_index(*left, registry)),
-            right: Box::new(annotate_top_k_index(*right, registry)),
-        },
-        LogicalOp::LeftOuterJoin { left, right } => LogicalOp::LeftOuterJoin {
-            left: Box::new(annotate_top_k_index(*left, registry)),
-            right: Box::new(annotate_top_k_index(*right, registry)),
-        },
+        // Recurse into all other operators with children, rewriting each
+        // child in place: a tree with nothing to annotate is not rebuilt.
+        op @ (LogicalOp::Filter { .. }
+        | LogicalOp::Project { .. }
+        | LogicalOp::Sort { .. }
+        | LogicalOp::Limit { .. }
+        | LogicalOp::Skip { .. }
+        | LogicalOp::Aggregate { .. }
+        | LogicalOp::CartesianProduct { .. }
+        | LogicalOp::LeftOuterJoin { .. }) => {
+            op.map_inputs(|child| annotate_top_k_index(child, registry))
+        }
         // Leaf nodes, DDL, Traverse, EdgeVectorSearch, and other complex operators.
         // VectorTopK always sits above the NodeScan/Traverse level, so these never
         // contain a VectorTopK child in a valid plan. Return unchanged.
@@ -2132,7 +2100,7 @@ fn promote_hnsw_scan(op: LogicalOp, registry: &crate::index::VectorIndexRegistry
                     vectors_only: target.vectors_only,
                 },
                 None => LogicalOp::VectorTopK {
-                    input: Box::new(promote_hnsw_scan(*input, registry)),
+                    input,
                     vector_expr,
                     query_vector,
                     function,
@@ -2140,75 +2108,24 @@ fn promote_hnsw_scan(op: LogicalOp, registry: &crate::index::VectorIndexRegistry
                     distance_alias,
                     hnsw_index,
                     predicate,
-                },
+                }
+                .map_inputs(|child| promote_hnsw_scan(child, registry)),
             }
         }
-        LogicalOp::Project {
-            input,
-            items,
-            distinct,
-        } => LogicalOp::Project {
-            input: Box::new(promote_hnsw_scan(*input, registry)),
-            items,
-            distinct,
-        },
-        LogicalOp::Filter { input, predicate } => LogicalOp::Filter {
-            input: Box::new(promote_hnsw_scan(*input, registry)),
-            predicate,
-        },
-        LogicalOp::Sort { input, items } => LogicalOp::Sort {
-            input: Box::new(promote_hnsw_scan(*input, registry)),
-            items,
-        },
-        LogicalOp::Limit { input, count } => LogicalOp::Limit {
-            input: Box::new(promote_hnsw_scan(*input, registry)),
-            count,
-        },
-        LogicalOp::Skip { input, count } => LogicalOp::Skip {
-            input: Box::new(promote_hnsw_scan(*input, registry)),
-            count,
-        },
-        LogicalOp::Aggregate {
-            input,
-            group_by,
-            aggregates,
-        } => LogicalOp::Aggregate {
-            input: Box::new(promote_hnsw_scan(*input, registry)),
-            group_by,
-            aggregates,
-        },
-        LogicalOp::Unwind {
-            input,
-            expr,
-            variable,
-        } => LogicalOp::Unwind {
-            input: Box::new(promote_hnsw_scan(*input, registry)),
-            expr,
-            variable,
-        },
-        LogicalOp::ProcedureCall {
-            input,
-            procedure,
-            args,
-            yields,
-            filter,
-            standalone,
-        } => LogicalOp::ProcedureCall {
-            input: Box::new(promote_hnsw_scan(*input, registry)),
-            procedure,
-            args,
-            yields,
-            filter,
-            standalone,
-        },
-        LogicalOp::CartesianProduct { left, right } => LogicalOp::CartesianProduct {
-            left: Box::new(promote_hnsw_scan(*left, registry)),
-            right: Box::new(promote_hnsw_scan(*right, registry)),
-        },
-        LogicalOp::LeftOuterJoin { left, right } => LogicalOp::LeftOuterJoin {
-            left: Box::new(promote_hnsw_scan(*left, registry)),
-            right: Box::new(promote_hnsw_scan(*right, registry)),
-        },
+        // Each child rewritten in place: a tree with nothing to promote is
+        // not rebuilt.
+        op @ (LogicalOp::Project { .. }
+        | LogicalOp::Filter { .. }
+        | LogicalOp::Sort { .. }
+        | LogicalOp::Limit { .. }
+        | LogicalOp::Skip { .. }
+        | LogicalOp::Aggregate { .. }
+        | LogicalOp::Unwind { .. }
+        | LogicalOp::ProcedureCall { .. }
+        | LogicalOp::CartesianProduct { .. }
+        | LogicalOp::LeftOuterJoin { .. }) => {
+            op.map_inputs(|child| promote_hnsw_scan(child, registry))
+        }
         // VectorTopK never hides below other operator kinds in a valid
         // plan; leaves / DDL / writes are returned unchanged.
         other => other,
@@ -2745,6 +2662,17 @@ pub fn optimize_push_down_lazy<'s>(
     optimize_push_down_with_limit(op, None, stats)
 }
 
+/// `child` rewritten by `rewrite` in the box it already has, so a pass over
+/// a plan allocates nothing for the operators it keeps.
+fn rewrite_boxed(
+    mut child: Box<LogicalOp>,
+    rewrite: impl FnOnce(LogicalOp) -> LogicalOp,
+) -> Box<LogicalOp> {
+    let taken = std::mem::replace(&mut *child, LogicalOp::Empty);
+    *child = rewrite(taken);
+    child
+}
+
 /// Inner recursion that carries the enclosing LIMIT value top-down. When
 /// a `Limit { count }` operator is visited, its literal value replaces
 /// the enclosing value for all descendants — so a `VectorFilter` beneath
@@ -2766,7 +2694,9 @@ fn optimize_push_down_with_limit<'s>(
             push_down,
         } => {
             // Recurse into input first so nested filters get a chance.
-            let new_input = optimize_push_down_with_limit(*input, enclosing_limit, stats);
+            let new_input = rewrite_boxed(input, |child| {
+                optimize_push_down_with_limit(child, enclosing_limit, stats)
+            });
 
             // If the input contains a Traverse and we don't already have a
             // decision, compute one. Preserve any pre-set decision (e.g.,
@@ -2787,7 +2717,7 @@ fn optimize_push_down_with_limit<'s>(
             };
 
             LogicalOp::VectorFilter {
-                input: Box::new(new_input),
+                input: new_input,
                 vector_expr,
                 query_vector,
                 function,
@@ -2801,79 +2731,21 @@ fn optimize_push_down_with_limit<'s>(
         // Limit refreshes the enclosing top-K for everything below it.
         LogicalOp::Limit { input, count } => {
             let new_limit = extract_literal_limit(&count).or(enclosing_limit);
-            LogicalOp::Limit {
-                input: Box::new(optimize_push_down_with_limit(*input, new_limit, stats)),
-                count,
-            }
+            LogicalOp::Limit { input, count }
+                .map_inputs(|child| optimize_push_down_with_limit(child, new_limit, stats))
         }
 
-        // Other unary operators propagate enclosing_limit unchanged.
-        LogicalOp::Filter { input, predicate } => LogicalOp::Filter {
-            input: Box::new(optimize_push_down_with_limit(
-                *input,
-                enclosing_limit,
-                stats,
-            )),
-            predicate,
-        },
-        LogicalOp::Project {
-            input,
-            items,
-            distinct,
-        } => LogicalOp::Project {
-            input: Box::new(optimize_push_down_with_limit(
-                *input,
-                enclosing_limit,
-                stats,
-            )),
-            items,
-            distinct,
-        },
-        LogicalOp::Sort { input, items } => LogicalOp::Sort {
-            input: Box::new(optimize_push_down_with_limit(
-                *input,
-                enclosing_limit,
-                stats,
-            )),
-            items,
-        },
-        LogicalOp::Skip { input, count } => LogicalOp::Skip {
-            input: Box::new(optimize_push_down_with_limit(
-                *input,
-                enclosing_limit,
-                stats,
-            )),
-            count,
-        },
-        LogicalOp::Aggregate {
-            input,
-            group_by,
-            aggregates,
-        } => LogicalOp::Aggregate {
-            input: Box::new(optimize_push_down_with_limit(
-                *input,
-                enclosing_limit,
-                stats,
-            )),
-            group_by,
-            aggregates,
-        },
-        LogicalOp::CartesianProduct { left, right } => LogicalOp::CartesianProduct {
-            left: Box::new(optimize_push_down_with_limit(*left, enclosing_limit, stats)),
-            right: Box::new(optimize_push_down_with_limit(
-                *right,
-                enclosing_limit,
-                stats,
-            )),
-        },
-        LogicalOp::LeftOuterJoin { left, right } => LogicalOp::LeftOuterJoin {
-            left: Box::new(optimize_push_down_with_limit(*left, enclosing_limit, stats)),
-            right: Box::new(optimize_push_down_with_limit(
-                *right,
-                enclosing_limit,
-                stats,
-            )),
-        },
+        // Other unary and binary operators propagate enclosing_limit
+        // unchanged, each child rewritten in place.
+        op @ (LogicalOp::Filter { .. }
+        | LogicalOp::Project { .. }
+        | LogicalOp::Sort { .. }
+        | LogicalOp::Skip { .. }
+        | LogicalOp::Aggregate { .. }
+        | LogicalOp::CartesianProduct { .. }
+        | LogicalOp::LeftOuterJoin { .. }) => {
+            op.map_inputs(|child| optimize_push_down_with_limit(child, enclosing_limit, stats))
+        }
         // Operators with no input or already terminal — pass through unchanged.
         other => other,
     }

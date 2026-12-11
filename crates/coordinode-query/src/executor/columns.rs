@@ -9,22 +9,27 @@
 //! every variable of a statement holding an operator this analysis does not
 //! cover.
 
-use std::collections::{HashMap, HashSet};
-
 use crate::plan::expr::{Expr, MapProjItem};
 use crate::planner::logical::LogicalOp;
 
 /// For each variable whose properties can be cut, the property names a row
-/// must carry; a variable absent from the map keeps every property.
+/// must carry; a variable absent keeps every property.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NodeColumns {
-    wanted: HashMap<String, HashSet<String>>,
+    // A statement binds few variables and reads few properties of each:
+    // a list searched in order costs less than hashing them, and is built
+    // once per statement.
+    wanted: Vec<(String, Vec<String>)>,
 }
 
 impl NodeColumns {
-    /// The properties `variable` needs, or `None` when its rows keep all.
-    pub fn of(&self, variable: &str) -> Option<&HashSet<String>> {
-        self.wanted.get(variable)
+    /// The properties `variable` needs, each once, or `None` when its rows
+    /// keep all.
+    pub fn of(&self, variable: &str) -> Option<&[String]> {
+        self.wanted
+            .iter()
+            .find(|(var, _)| var == variable)
+            .map(|(_, properties)| properties.as_slice())
     }
 
     /// The columns `root` reads of its scanned nodes, or `None` when the
@@ -43,52 +48,70 @@ impl NodeColumns {
         if let LogicalOp::Project { items, .. } = top {
             for item in items {
                 if let Expr::Variable(var) = &item.expr {
-                    uses.whole.insert(var.clone());
+                    uses.use_whole(var);
                 }
             }
         }
         uses.op(root)?;
+        // Names are borrowed from the plan while it is walked and copied
+        // once, for the variables whose columns are cut.
         let wanted = uses
             .scanned
-            .into_iter()
+            .iter()
             .filter(|var| !uses.whole.contains(var))
             .map(|var| {
-                let properties = uses.properties.remove(&var).unwrap_or_default();
-                (var, properties)
+                let properties = uses
+                    .properties
+                    .iter()
+                    .find(|(v, _)| v == var)
+                    .map(|(_, read)| read.iter().map(|p| (*p).to_string()).collect())
+                    .unwrap_or_default();
+                ((*var).to_string(), properties)
             })
             .collect();
         Some(Self { wanted })
     }
 }
 
-#[derive(Default)]
-struct Uses {
-    /// Variables bound by a scan.
-    scanned: HashSet<String>,
-    /// Properties read per variable.
-    properties: HashMap<String, HashSet<String>>,
-    /// Variables used as a whole node.
-    whole: HashSet<String>,
+/// Pushes `item` unless `list` already holds it.
+fn note<'a>(list: &mut Vec<&'a str>, item: &'a str) {
+    if !list.contains(&item) {
+        list.push(item);
+    }
 }
 
-impl Uses {
-    fn read(&mut self, var: &str, property: &str) {
-        self.properties
-            .entry(var.to_string())
-            .or_default()
-            .insert(property.to_string());
+#[derive(Default)]
+struct Uses<'a> {
+    /// Variables bound by a scan.
+    scanned: Vec<&'a str>,
+    /// Properties read per variable.
+    properties: Vec<(&'a str, Vec<&'a str>)>,
+    /// Variables used as a whole node.
+    whole: Vec<&'a str>,
+}
+
+impl<'a> Uses<'a> {
+    fn read(&mut self, var: &'a str, property: &'a str) {
+        match self.properties.iter_mut().find(|(v, _)| *v == var) {
+            Some((_, read)) => note(read, property),
+            None => self.properties.push((var, vec![property])),
+        }
+    }
+
+    fn use_whole(&mut self, var: &'a str) {
+        note(&mut self.whole, var);
     }
 
     /// Record `op`'s uses; `None` for an operator this analysis does not
     /// cover.
-    fn op(&mut self, op: &LogicalOp) -> Option<()> {
+    fn op(&mut self, op: &'a LogicalOp) -> Option<()> {
         match op {
             LogicalOp::NodeScan {
                 variable,
                 property_filters,
                 ..
             } => {
-                self.scanned.insert(variable.clone());
+                note(&mut self.scanned, variable);
                 for (property, value) in property_filters {
                     self.read(variable, property);
                     self.expr(value)?;
@@ -100,7 +123,7 @@ impl Uses {
                 value_expr,
                 ..
             } => {
-                self.scanned.insert(variable.clone());
+                note(&mut self.scanned, variable);
                 self.read(variable, property);
                 self.expr(value_expr)?;
             }
@@ -119,7 +142,7 @@ impl Uses {
                         // name, kept whole.
                         Expr::Variable(var) => {
                             if item.alias.as_ref().is_some_and(|alias| alias != var) {
-                                self.whole.insert(var.clone());
+                                self.use_whole(var);
                             }
                         }
                         expr => self.expr(expr)?,
@@ -163,15 +186,13 @@ impl Uses {
 
     /// Record `expr`'s uses; `None` when it holds a subquery over an
     /// operator this analysis does not cover.
-    fn expr(&mut self, expr: &Expr) -> Option<()> {
+    fn expr(&mut self, expr: &'a Expr) -> Option<()> {
         match expr {
             Expr::Property { base, key } => match base.as_ref() {
                 Expr::Variable(var) => self.read(var, key),
                 base => self.expr(base)?,
             },
-            Expr::Variable(var) => {
-                self.whole.insert(var.clone());
-            }
+            Expr::Variable(var) => self.use_whole(var),
             // The id and label columns stay in every row.
             Expr::Call { name, args, .. }
                 if matches!(args.as_slice(), [Expr::Variable(_)])
