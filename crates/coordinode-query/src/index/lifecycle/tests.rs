@@ -1605,6 +1605,56 @@ fn take_while_building(
     commit(&mut txn).map_err(|e| e.to_string())
 }
 
+/// A build whose namespace is dropped while it runs ends cancelled, at once,
+/// for every waiter: the drop ended every build of the namespace, and its
+/// records no longer tell how one stands. A waiter with no executor of its
+/// own, which follows the build's record, is told so as well as the one
+/// whose executor holds the build. Before, a waiter following the record
+/// polled the dropped namespace's record until its wait ran out, and the
+/// executor published the index into the dropped namespace.
+#[test]
+fn a_build_whose_namespace_is_dropped_ends_cancelled_at_once() {
+    let base = TestEnv::open();
+    let gone = base.engine.create_namespace("gone").expect("create");
+    let engine = base.engine.deployment().engine(gone).expect("its engine");
+    let env = TestEnv::over(Arc::new(engine), base.oracle.clone());
+    let mut fields = FieldInterner::new();
+    fields.intern("email");
+    env.set_fields(&fields);
+    for id in 1..=600 {
+        env.put_user(id, &format!("u{id}@x"));
+    }
+    let def = env.admit(
+        IndexDescriptor::btree("user_email", "User", "email"),
+        BuildFailure::Withdraw,
+    );
+    let builds = service(&env);
+    env.hold_pages_after(1);
+    builds.submit(def.generation).expect("submit");
+    env.await_held_page();
+    base.engine.drop_namespace("gone").expect("drop");
+
+    let wait = |builds: &IndexBuildService, who: &str| {
+        let asked = std::time::Instant::now();
+        let outcome = builds
+            .wait(def.generation, Some(Duration::from_secs(20)))
+            .expect("wait");
+        assert!(
+            matches!(outcome, Some(IndexBuildOutcome::Cancelled)),
+            "{who}: {outcome:?}"
+        );
+        assert!(
+            asked.elapsed() < Duration::from_secs(5),
+            "{who} waited {:?} for a build of a dropped namespace",
+            asked.elapsed()
+        );
+    };
+    // Another member's service: it holds no executor of the build.
+    wait(&service(&env), "the waiter following the record");
+    env.release_pages();
+    wait(&builds, "the waiter of the executor");
+}
+
 /// With the build stopped part way, the service tells the key its backfill
 /// covered through. A value held by a node before that key is refused on
 /// the entry the build committed; one held by a node after it, which has no

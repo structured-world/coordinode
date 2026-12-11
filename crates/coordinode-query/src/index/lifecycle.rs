@@ -919,6 +919,9 @@ impl IndexBuildService {
     ) -> Result<Option<IndexBuildOutcome>, StoreError> {
         let store = LocalIndexStore::new(self.shared.env.engine());
         loop {
+            if namespace_dropped(self.shared.env.as_ref())? {
+                return Ok(Some(IndexBuildOutcome::Cancelled));
+            }
             let outcome = match store.load_build(generation)? {
                 // A number no build has may be a certification's.
                 None => certify::certification_outcome(&store, generation)?
@@ -1353,9 +1356,13 @@ impl Shared {
     fn take(&self, generation: GenerationId) -> Result<Result<Taken, Executed>, String> {
         let env = self.env.as_ref();
         let store = LocalIndexStore::new(env.engine());
+        let cancelled = || Ok(Err(Executed::Outcome(IndexBuildOutcome::Cancelled)));
         for () in move_attempts() {
+            if namespace_dropped(env).map_err(text)? {
+                return cancelled();
+            }
             let Some((mut record, version)) = store.load_build(generation).map_err(text)? else {
-                return Ok(Err(Executed::Outcome(IndexBuildOutcome::Cancelled)));
+                return cancelled();
             };
             if let Some(outcome) = terminal_outcome(&record.state) {
                 return Ok(Err(Executed::Outcome(outcome)));
@@ -1392,11 +1399,13 @@ impl Shared {
                         repair: record.on_duplicate,
                     }));
                 }
-                (Ok(()), None) => return Ok(Err(Executed::Outcome(IndexBuildOutcome::Cancelled))),
+                (Ok(()), None) => return cancelled(),
                 (Err(e), _) if is_contention(&e) => continue,
                 // Nothing moved: the build is the leader's to take, and the
                 // record tells this member's waiters how it ends.
                 (Err(e), _) if cannot_move_here(&e) => return Ok(Err(Executed::Lost)),
+                // The namespace was dropped ahead of the move, ending it.
+                (Err(e), _) if namespace_gone(&e) => return cancelled(),
                 (Err(e), _) => return Err(e.to_string()),
             }
         }
@@ -1513,9 +1522,15 @@ impl Shared {
     ) -> Result<Concluded, String> {
         let env = self.env.as_ref();
         let store = LocalIndexStore::new(env.engine());
+        let cancelled = || Ok(Concluded::Ended(IndexBuildOutcome::Cancelled));
         for () in move_attempts() {
+            // A dropped namespace's records no longer tell how the build
+            // stands, and nothing is published or withdrawn there.
+            if namespace_dropped(env).map_err(text)? {
+                return cancelled();
+            }
             let Some((mut record, version)) = store.load_build(generation).map_err(text)? else {
-                return Ok(Concluded::Ended(IndexBuildOutcome::Cancelled));
+                return cancelled();
             };
             if record.state
                 != (BuildState::Running {
@@ -1552,6 +1567,7 @@ impl Shared {
                 // The record still names this executor; the next leader
                 // takes the build over and concludes it.
                 Err(e) if cannot_move_here(&e) => return Ok(Concluded::Lost),
+                Err(e) if namespace_gone(&e) => return cancelled(),
                 Err(e) => return Err(e.to_string()),
             }
         }
@@ -1567,9 +1583,13 @@ impl Shared {
     fn lost_to_mover(&self, generation: GenerationId, token: u64) -> Result<Executed, String> {
         let env = self.env.as_ref();
         let store = LocalIndexStore::new(env.engine());
+        let cancelled = || Ok(Executed::Outcome(IndexBuildOutcome::Cancelled));
         for () in move_attempts() {
+            if namespace_dropped(env).map_err(text)? {
+                return cancelled();
+            }
             let Some((record, version)) = store.load_build(generation).map_err(text)? else {
-                return Ok(Executed::Outcome(IndexBuildOutcome::Cancelled));
+                return cancelled();
             };
             if let Some(outcome) = terminal_outcome(&record.state) {
                 return Ok(Executed::Outcome(outcome));
@@ -1598,8 +1618,9 @@ impl Shared {
                 env.commit_catalog(&mut txn)
             };
             match committed {
-                Ok(()) => return Ok(Executed::Outcome(IndexBuildOutcome::Cancelled)),
+                Ok(()) => return cancelled(),
                 Err(e) if is_contention(&e) => continue,
+                Err(e) if namespace_gone(&e) => return cancelled(),
                 Err(e) => return Err(e.to_string()),
             }
         }
@@ -1674,6 +1695,28 @@ fn cannot_move_here(e: &CommitError) -> bool {
     matches!(
         e,
         CommitError::NotLeader { .. } | CommitError::Mismatched(_)
+    )
+}
+
+/// Whether the namespace `env` builds in was dropped: the drop ended every
+/// build of it, and the namespace's records no longer tell how one stands.
+/// An engine bound to no namespace yet has none to drop.
+fn namespace_dropped(env: &dyn BuildEnvironment) -> Result<bool, StoreError> {
+    let engine = env.engine();
+    if !engine.is_bound() {
+        return Ok(false);
+    }
+    let live =
+        coordinode_storage::engine::metadata::live_record(engine.deployment(), engine.namespace())?;
+    Ok(live.is_none())
+}
+
+/// Whether a commit of a build's move was refused because its namespace was
+/// dropped ahead of it.
+fn namespace_gone(e: &CommitError) -> bool {
+    matches!(
+        e,
+        CommitError::Storage(coordinode_storage::error::StorageError::UnknownNamespace { .. })
     )
 }
 
