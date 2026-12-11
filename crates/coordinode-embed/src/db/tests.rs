@@ -2638,6 +2638,35 @@ fn keyset_pageable_classifies_plan_shapes() {
 }
 
 #[test]
+fn keyset_pageable_classifies_the_plan_that_runs() {
+    // An equality on an indexed property runs as an index point lookup, which
+    // the keyset cursor does not page: classified on the lowered plan alone it
+    // looked like a label scan and was sent down the keyset path. Without the
+    // index the same queries do scan the label and stay eligible.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut db = Database::open(dir.path()).expect("open");
+    let by_pattern = "MATCH (n:User {name: $name}) RETURN n.name";
+    let by_where = "MATCH (n:User) WHERE n.name = $name RETURN n.name";
+    assert!(db.keyset_pageable(by_pattern), "no index: a label scan");
+    assert!(db.keyset_pageable(by_where), "no index: a label scan");
+
+    db.execute_cypher("CREATE INDEX user_name ON :User(name)")
+        .expect("create index");
+    assert!(
+        !db.keyset_pageable(by_pattern),
+        "inline equality is a point lookup"
+    );
+    assert!(
+        !db.keyset_pageable(by_where),
+        "WHERE equality is a point lookup"
+    );
+    assert!(
+        db.keyset_pageable("MATCH (n:User) WHERE n.name > $name RETURN n.name"),
+        "a range is not a point lookup"
+    );
+}
+
+#[test]
 fn paged_cursor_binds_parameters_per_page() {
     // Parameters are substituted into the plan after planning; the keyset path
     // must carry them into every page, not just the first. A `$min` filter over
