@@ -842,7 +842,7 @@ fn a_command_of_a_dropped_namespace_answers_its_proposer() {
             2,
             200,
             vec![Mutation::Command(MetadataCommand::DropNamespace {
-                name: "gone".into(),
+                namespace: gone,
             })],
         ),
         2,

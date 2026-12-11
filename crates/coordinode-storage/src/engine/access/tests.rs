@@ -7,7 +7,7 @@ use coordinode_core::access::{
     DeploymentRights, GrantRecord, Grantee, MissingRight, NamespaceRole, PrincipalId, RoleId,
     deployment_rights_key, grant_key, held_role_key,
 };
-use coordinode_core::txn::proposal::{GranteeName, MetadataCommand};
+use coordinode_core::txn::proposal::{AccessChange, GranteeName, MetadataCommand};
 use coordinode_core::txn::timestamp::TimestampOracle;
 use tempfile::TempDir;
 
@@ -303,6 +303,17 @@ impl Log<'_> {
         unit_refusal(self.engine, at).unwrap().is_some()
     }
 
+    /// `change` as the command a proposer asking for it now commits.
+    fn resolve(&self, change: AccessChange) -> MetadataCommand {
+        resolve_change(self.engine.deployment(), change).unwrap()
+    }
+
+    /// Resolve `change` now and apply it as [`Self::command`] does.
+    fn change(&mut self, actor: Option<&PrincipalId>, change: AccessChange) -> bool {
+        let command = self.resolve(change);
+        self.command(actor, command)
+    }
+
     /// Write `key` into `namespace` acting for `actor`; whether it landed.
     fn write(&mut self, actor: &PrincipalId, namespace: NamespaceId, key: &[u8]) -> bool {
         let unit = [
@@ -354,12 +365,7 @@ fn a_command_of_a_dropped_namespace_applies_as_a_skipped_unit() {
         };
         let gone = create(&mut log, "gone");
         let kept = create(&mut log, "kept");
-        assert!(!log.command(
-            None,
-            MetadataCommand::DropNamespace {
-                name: "gone".into()
-            }
-        ));
+        assert!(!log.command(None, MetadataCommand::DropNamespace { namespace: gone }));
         let unit = [Mutation::Namespace(gone), late[0].clone()];
         let ts = log.oracle.next().as_raw();
         let at = LogPosition {
@@ -436,10 +442,12 @@ fn catalog_changes_stamped_against_log_order_never_share_an_id() {
     let a = create("first");
     let b = create("second");
     let c = create("third");
-    let drop_a = vec![Mutation::Command(C::DropNamespace {
-        name: "first".into(),
-    })];
     let (engine, oracle) = open(&dir);
+    // The id the first creation, applied first, takes.
+    let first = NamespaceId::from_raw(
+        crate::engine::metadata::namespace_allocator(engine.deployment()).unwrap(),
+    );
+    let drop_a = vec![Mutation::Command(C::DropNamespace { namespace: first })];
     // Above every timestamp the store's own opening used.
     let base = oracle.next().as_raw() + 1_000;
     let entries: [(&[Mutation], u64, u64); 4] = [
@@ -450,7 +458,8 @@ fn catalog_changes_stamped_against_log_order_never_share_an_id() {
     ];
     let check = |engine: &crate::engine::core::Deployment| {
         let id = |name| crate::engine::metadata::namespace_by_name(engine, name).unwrap();
-        let (first, third) = (id("first").expect("first"), id("third").expect("third"));
+        let (live_first, third) = (id("first").expect("first"), id("third").expect("third"));
+        assert_eq!(live_first, first);
         assert_ne!(first, third, "two namespaces share an id");
         assert_eq!(id("second"), None, "the creation stamped below was applied");
         let record = |id| {
@@ -502,8 +511,114 @@ fn catalog_changes_stamped_against_log_order_never_share_an_id() {
     check(&engine);
 }
 
-fn grant_cmd(namespace: &str, grantee: GranteeName, role: NamespaceRole) -> MetadataCommand {
-    MetadataCommand::GrantAccess {
+/// Catalog changes resolved against one namespace and one role, applied after
+/// both were dropped and created again under the same names: they act on what
+/// their proposer resolved, so the new namespace and role are left as they
+/// were. A drop, a storage change, a grant on the namespace, a grant to the
+/// role and a change of who holds the role all write nothing. Before, each
+/// was decided by name where it applied and reached the namespace or role
+/// created since.
+#[test]
+fn a_catalog_change_reaches_no_namespace_or_role_recreated_under_its_name() {
+    use coordinode_core::namespace::{NamespaceState, NamespaceStorage};
+
+    let dir = TempDir::new().unwrap();
+    let (engine, oracle) = open(&dir);
+    let mut log = Log {
+        engine: &engine,
+        oracle,
+        index: 0,
+    };
+    let home = create(&mut log, "home");
+    let old = create(&mut log, "x");
+    let (bob, p) = (principal("bob"), principal("p"));
+    let new_role = |log: &mut Log<'_>| {
+        log.change(
+            None,
+            AccessChange::CreateRole {
+                home: "home".into(),
+                name: "worker".into(),
+                eligible: None,
+                holder: None,
+            },
+        );
+    };
+    new_role(&mut log);
+    let worker = GranteeName::Role {
+        home: "home".into(),
+        name: "worker".into(),
+    };
+    // Each change resolved now, against x and worker as they are.
+    let drop_old = MetadataCommand::DropNamespace { namespace: old };
+    let lz4 = NamespaceStorage {
+        compression: Some(coordinode_core::namespace::BlockCodec::Lz4),
+        ..NamespaceStorage::default()
+    };
+    let alter_old = MetadataCommand::SetNamespaceStorage {
+        namespace: old,
+        change: lz4,
+    };
+    let grant_on_old = log.resolve(grant_cmd(
+        "x",
+        GranteeName::Principal(bob.clone()),
+        NamespaceRole::Admin,
+    ));
+    let grant_to_old_role = log.resolve(grant_cmd("home", worker, NamespaceRole::Writer));
+    let hold_old_role = log.resolve(AccessChange::GrantRole {
+        home: "home".into(),
+        name: "worker".into(),
+        to: p.clone(),
+    });
+
+    // Meanwhile x and worker are dropped and created again.
+    assert!(!log.command(None, MetadataCommand::DropNamespace { namespace: old }));
+    let recreated = create(&mut log, "x");
+    assert_ne!(recreated, old);
+    log.change(
+        None,
+        AccessChange::DropRole {
+            home: "home".into(),
+            name: "worker".into(),
+        },
+    );
+    new_role(&mut log);
+    let (role, _) = role_by_name(&engine, "home", "worker").unwrap().unwrap();
+
+    let before = crate::engine::metadata::namespace_record(&engine, recreated)
+        .unwrap()
+        .unwrap();
+    for command in [
+        drop_old,
+        alter_old,
+        grant_on_old,
+        grant_to_old_role,
+        hold_old_role,
+    ] {
+        log.command(None, command);
+    }
+    let after = crate::engine::metadata::namespace_record(&engine, recreated)
+        .unwrap()
+        .unwrap();
+    assert_eq!(after.state, NamespaceState::Live, "the new x was dropped");
+    assert_eq!(after, before, "the new x was changed");
+    assert_eq!(
+        effective_role(&engine, &bob, recreated).unwrap(),
+        None,
+        "a grant on the old x reached the new one"
+    );
+    assert_eq!(
+        grant(&engine, home, &Grantee::Role(role)).unwrap(),
+        None,
+        "a grant to the old role reached the new one"
+    );
+    assert!(
+        role_holders(&engine, role).unwrap().is_empty(),
+        "the old role's holder change reached the new one"
+    );
+}
+
+fn grant_cmd(namespace: &str, grantee: GranteeName, role: NamespaceRole) -> AccessChange {
+    AccessChange::Grant {
         namespace: namespace.into(),
         grantee,
         role,
@@ -525,11 +640,11 @@ fn a_revocation_earlier_in_the_log_refuses_every_later_write() {
     let a = create(&mut log, "a");
     let bob = principal("bob");
     let grantee = GranteeName::Principal(bob.clone());
-    log.command(None, grant_cmd("a", grantee.clone(), NamespaceRole::Writer));
+    log.change(None, grant_cmd("a", grantee.clone(), NamespaceRole::Writer));
     assert!(log.write(&bob, a, b"node:1:1"));
-    log.command(
+    log.change(
         None,
-        MetadataCommand::RevokeAccess {
+        AccessChange::Revoke {
             namespaces: vec!["a".into()],
             grantee: grantee.clone(),
         },
@@ -537,7 +652,7 @@ fn a_revocation_earlier_in_the_log_refuses_every_later_write() {
     assert!(!log.write(&bob, a, b"node:1:2"), "a revoked writer wrote");
     let ns = engine.engine(a).unwrap();
     assert!(ns.get(Partition::Node, b"node:1:2").unwrap().is_none());
-    log.command(None, grant_cmd("a", grantee, NamespaceRole::Writer));
+    log.change(None, grant_cmd("a", grantee, NamespaceRole::Writer));
     assert!(log.write(&bob, a, b"node:1:3"));
 }
 
@@ -557,25 +672,25 @@ fn a_named_revocation_spares_a_grant_replaced_before_it() {
     let a = create(&mut log, "a");
     let bob = principal("bob");
     let grantee = GranteeName::Principal(bob.clone());
-    let revoke_writer = || MetadataCommand::RevokeGrant {
+    let revoke_writer = || AccessChange::RevokeGrant {
         namespace: "a".into(),
         grantee: GranteeName::Principal(principal("bob")),
         role: NamespaceRole::Writer,
     };
 
-    log.command(None, grant_cmd("a", grantee.clone(), NamespaceRole::Writer));
+    log.change(None, grant_cmd("a", grantee.clone(), NamespaceRole::Writer));
     // An earlier change replaces the writer grant with admin; the revocation
     // naming writer applies after it.
-    log.command(None, grant_cmd("a", grantee.clone(), NamespaceRole::Admin));
-    log.command(None, revoke_writer());
+    log.change(None, grant_cmd("a", grantee.clone(), NamespaceRole::Admin));
+    log.change(None, revoke_writer());
     assert_eq!(
         effective_role(engine.deployment(), &bob, a).unwrap(),
         Some(NamespaceRole::Admin),
         "the admin grant the revocation did not name survives"
     );
 
-    log.command(None, grant_cmd("a", grantee, NamespaceRole::Writer));
-    log.command(None, revoke_writer());
+    log.change(None, grant_cmd("a", grantee, NamespaceRole::Writer));
+    log.change(None, revoke_writer());
     assert_eq!(
         effective_role(engine.deployment(), &bob, a).unwrap(),
         None,
@@ -631,9 +746,7 @@ fn the_creator_of_a_namespace_becomes_its_admin_at_once() {
         !log.write(&carol, other, b"node:1:1"),
         "the creation right reached another namespace"
     );
-    unit[1] = Mutation::Command(MetadataCommand::DropNamespace {
-        name: "other".into(),
-    });
+    unit[1] = Mutation::Command(MetadataCommand::DropNamespace { namespace: other });
     let (at, _) = log.apply(&unit);
     assert!(
         unit_refusal(&engine, at).unwrap().is_some(),
@@ -664,9 +777,9 @@ fn of_two_concurrent_takers_of_a_role_exactly_one_wins() {
         principal("r"),
         principal("x"),
     );
-    log.command(
+    log.change(
         None,
-        MetadataCommand::CreateRole {
+        AccessChange::CreateRole {
             home: "home".into(),
             name: "coordinator".into(),
             eligible: Some(vec![p.clone(), q.clone(), r.clone()]),
@@ -678,28 +791,28 @@ fn of_two_concurrent_takers_of_a_role_exactly_one_wins() {
         name: "coordinator".into(),
     };
     for namespace in ["home", "shared"] {
-        log.command(
+        log.change(
             None,
             grant_cmd(namespace, role.clone(), NamespaceRole::Writer),
         );
     }
     assert!(log.write(&p, home, b"node:1:1") && log.write(&p, shared, b"node:1:1"));
 
-    let take = |to: &PrincipalId| MetadataCommand::TransferRole {
+    let take = |to: &PrincipalId| AccessChange::TransferRole {
         home: "home".into(),
         name: "coordinator".into(),
         from: p.clone(),
         to: to.clone(),
     };
     // Both read p as the holder; the log orders them.
-    assert!(!log.command(Some(&q), take(&q)), "q may take it");
-    assert!(!log.command(Some(&r), take(&r)), "r may attempt it");
+    assert!(!log.change(Some(&q), take(&q)), "q may take it");
+    assert!(!log.change(Some(&r), take(&r)), "r may attempt it");
     let (id, _) = role_by_name(&engine, "home", "coordinator")
         .unwrap()
         .unwrap();
     assert_eq!(role_holders(&engine, id).unwrap(), vec![q.clone()]);
     // A repeat after an uncertain outcome changes nothing.
-    assert!(!log.command(Some(&q), take(&q)));
+    assert!(!log.change(Some(&q), take(&q)));
     assert_eq!(role_holders(&engine, id).unwrap(), vec![q.clone()]);
 
     for namespace in [home, shared] {
@@ -714,9 +827,9 @@ fn of_two_concurrent_takers_of_a_role_exactly_one_wins() {
         );
     }
     // Outside the eligible set: no transfer to itself, no write.
-    assert!(log.command(
+    assert!(log.change(
         Some(&outsider),
-        MetadataCommand::TransferRole {
+        AccessChange::TransferRole {
             home: "home".into(),
             name: "coordinator".into(),
             from: q.clone(),
@@ -743,15 +856,15 @@ fn a_revocation_across_two_namespaces_is_one_change() {
     let dan = principal("dan");
     let grantee = GranteeName::Principal(dan.clone());
     for namespace in ["a", "b"] {
-        log.command(
+        log.change(
             None,
             grant_cmd(namespace, grantee.clone(), NamespaceRole::Writer),
         );
     }
     let before = log.index;
-    log.command(
+    log.change(
         None,
-        MetadataCommand::RevokeAccess {
+        AccessChange::Revoke {
             namespaces: vec!["a".into(), "b".into()],
             grantee,
         },
@@ -778,9 +891,9 @@ fn removal_from_the_eligible_set_travels_with_the_data_it_closes() {
     };
     let home = create(&mut log, "home");
     let (p, q) = (principal("p"), principal("q"));
-    log.command(
+    log.change(
         None,
-        MetadataCommand::CreateRole {
+        AccessChange::CreateRole {
             home: "home".into(),
             name: "reader-of-p".into(),
             eligible: Some(vec![p.clone(), q.clone()]),
@@ -797,18 +910,18 @@ fn removal_from_the_eligible_set_travels_with_the_data_it_closes() {
         },
     ]);
     // q is eligible but holds nothing: it cannot change the set.
-    let set = |eligible: Vec<PrincipalId>| MetadataCommand::SetRoleEligible {
+    let set = |eligible: Vec<PrincipalId>| AccessChange::RoleEligible {
         home: "home".into(),
         name: "reader-of-p".into(),
         eligible,
     };
     assert!(
-        log.command(Some(&q), set(vec![q.clone()])),
+        log.change(Some(&q), set(vec![q.clone()])),
         "a candidate changed the set"
     );
     // The home's admin drops p and deletes p's data in one change.
     let admin = principal("admin");
-    log.command(
+    log.change(
         None,
         grant_cmd(
             "home",
@@ -816,6 +929,7 @@ fn removal_from_the_eligible_set_travels_with_the_data_it_closes() {
             NamespaceRole::Admin,
         ),
     );
+    let set_q = log.resolve(set(vec![q.clone()]));
     let (at, _) = log.apply(&[
         Mutation::Actor(admin.clone()),
         Mutation::Namespace(home),
@@ -823,7 +937,7 @@ fn removal_from_the_eligible_set_travels_with_the_data_it_closes() {
             partition: PartitionId::Node,
             key: b"node:1:secret".to_vec(),
         },
-        Mutation::Command(set(vec![q.clone()])),
+        Mutation::Command(set_q),
     ]);
     assert_eq!(unit_refusal(&engine, at).unwrap(), None);
     assert!(ns.get(Partition::Node, b"node:1:secret").unwrap().is_none());
@@ -836,9 +950,9 @@ fn removal_from_the_eligible_set_travels_with_the_data_it_closes() {
     );
     assert_eq!(record.eligible, Some(vec![q.clone()]));
     // p cannot take the role back from the position of its removal.
-    assert!(log.command(
+    assert!(log.change(
         Some(&p),
-        MetadataCommand::GrantRole {
+        AccessChange::GrantRole {
             home: "home".into(),
             name: "reader-of-p".into(),
             to: p.clone(),
@@ -859,9 +973,9 @@ fn a_holder_gives_its_role_up_on_its_own() {
     };
     let home = create(&mut log, "home");
     let (p, q) = (principal("p"), principal("q"));
-    log.command(
+    log.change(
         None,
-        MetadataCommand::CreateRole {
+        AccessChange::CreateRole {
             home: "home".into(),
             name: "worker".into(),
             eligible: None,
@@ -869,16 +983,16 @@ fn a_holder_gives_its_role_up_on_its_own() {
         },
     );
     for to in [&p, &q] {
-        log.command(
+        log.change(
             None,
-            MetadataCommand::GrantRole {
+            AccessChange::GrantRole {
                 home: "home".into(),
                 name: "worker".into(),
                 to: to.clone(),
             },
         );
     }
-    log.command(
+    log.change(
         None,
         grant_cmd(
             "home",
@@ -889,15 +1003,15 @@ fn a_holder_gives_its_role_up_on_its_own() {
             NamespaceRole::Writer,
         ),
     );
-    let revoke = |from: &PrincipalId| MetadataCommand::RevokeRole {
+    let revoke = |from: &PrincipalId| AccessChange::RevokeRole {
         home: "home".into(),
         name: "worker".into(),
         from: from.clone(),
     };
-    assert!(log.command(Some(&q), revoke(&p)), "q revoked p's role");
+    assert!(log.change(Some(&q), revoke(&p)), "q revoked p's role");
     assert!(log.write(&p, home, b"node:1:1"));
     assert!(
-        !log.command(Some(&p), revoke(&p)),
+        !log.change(Some(&p), revoke(&p)),
         "p could not give its role up"
     );
     assert!(!log.write(&p, home, b"node:1:2"));

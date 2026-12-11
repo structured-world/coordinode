@@ -7,6 +7,7 @@
 //! the one its embedded API uses too.
 
 use coordinode_core::access::PrincipalId;
+use coordinode_core::budget::QueryBudget;
 use coordinode_core::graph::types::Value;
 
 use super::row::Row;
@@ -48,45 +49,51 @@ pub enum CatalogOutcome {
 )]
 pub trait NamespaceCatalog: Send + Sync {
     /// Create namespace `name` with the data-block storage settings
-    /// `storage`, acting for `actor`. [`CatalogOutcome::AlreadySo`] when a
-    /// live namespace holds the name.
+    /// `storage`, acting for `actor`, within the statement's `budget`.
+    /// [`CatalogOutcome::AlreadySo`] when a live namespace holds the name.
     ///
     /// # Errors
     ///
     /// The host's refusal: a name no namespace may have, a principal without
-    /// the right to create namespaces, a write it could not commit.
+    /// the right to create namespaces, a write it could not commit, the
+    /// budget spent.
     fn create_namespace(
         &self,
         actor: Option<&PrincipalId>,
         name: &str,
         storage: coordinode_core::namespace::NamespaceStorage,
+        budget: &QueryBudget,
     ) -> Result<CatalogOutcome, CatalogFailure>;
 
     /// Change the storage settings `change` names of the live namespace
-    /// `name`, keeping the others, acting for `actor`.
+    /// `name`, keeping the others, acting for `actor`, within the
+    /// statement's `budget`.
     ///
     /// # Errors
     ///
     /// The host's refusal: no live namespace of the name, a principal
-    /// without admin on it, a write it could not commit.
+    /// without admin on it, a write it could not commit, the budget spent.
     fn set_namespace_storage(
         &self,
         actor: Option<&PrincipalId>,
         name: &str,
         change: coordinode_core::namespace::NamespaceStorage,
+        budget: &QueryBudget,
     ) -> Result<(), CatalogFailure>;
 
-    /// Drop namespace `name`, acting for `actor`.
-    /// [`CatalogOutcome::AlreadySo`] when no live namespace has the name.
+    /// Drop namespace `name`, acting for `actor`, within the statement's
+    /// `budget`. [`CatalogOutcome::AlreadySo`] when no live namespace has
+    /// the name.
     ///
     /// # Errors
     ///
     /// The host's refusal: the namespace the statement runs in, a principal
-    /// without admin on it, a write it could not commit.
+    /// without admin on it, a write it could not commit, the budget spent.
     fn drop_namespace(
         &self,
         actor: Option<&PrincipalId>,
         name: &str,
+        budget: &QueryBudget,
     ) -> Result<CatalogOutcome, CatalogFailure>;
 
     /// The catalog's namespaces, in creation order, listed for `actor`.
@@ -118,9 +125,10 @@ pub(crate) fn create(
     name: &str,
     if_not_exists: bool,
     storage: coordinode_core::namespace::NamespaceStorage,
+    budget: &QueryBudget,
 ) -> Result<Vec<Row>, ExecutionError> {
     let outcome = catalog(host)?
-        .create_namespace(actor, name, storage)
+        .create_namespace(actor, name, storage, budget)
         .map_err(ExecutionError::Catalog)?;
     if outcome == CatalogOutcome::AlreadySo && !if_not_exists {
         return Err(ExecutionError::NamespaceExists(name.to_owned()));
@@ -135,9 +143,10 @@ pub(crate) fn drop(
     actor: Option<&PrincipalId>,
     name: &str,
     if_exists: bool,
+    budget: &QueryBudget,
 ) -> Result<Vec<Row>, ExecutionError> {
     let outcome = catalog(host)?
-        .drop_namespace(actor, name)
+        .drop_namespace(actor, name, budget)
         .map_err(ExecutionError::Catalog)?;
     if outcome == CatalogOutcome::AlreadySo && !if_exists {
         return Err(ExecutionError::UnknownNamespace(name.to_owned()));
@@ -151,9 +160,10 @@ pub(crate) fn set_storage(
     actor: Option<&PrincipalId>,
     name: &str,
     change: coordinode_core::namespace::NamespaceStorage,
+    budget: &QueryBudget,
 ) -> Result<Vec<Row>, ExecutionError> {
     catalog(host)?
-        .set_namespace_storage(actor, name, change)
+        .set_namespace_storage(actor, name, change, budget)
         .map_err(ExecutionError::Catalog)?;
     Ok(vec![changed_row(name, CatalogOutcome::Changed)])
 }

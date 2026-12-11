@@ -547,52 +547,56 @@ pub enum MetadataCommand {
         /// deployment's.
         storage: crate::namespace::NamespaceStorage,
     },
-    /// Begin dropping the live namespace `name`: the name is free at once,
-    /// and the namespace's record marks it dropping until its trees are
-    /// gone. Refused, writing nothing, when no live namespace has the name.
+    /// Begin dropping the namespace `namespace` while it is live: its name
+    /// is free at once, and its record marks it dropping until its trees are
+    /// gone. Refused, writing nothing, when it is not live.
     DropNamespace {
-        /// The name of the namespace to drop.
-        name: String,
+        /// The namespace, as its name resolved where the drop was asked for.
+        namespace: crate::namespace::NamespaceId,
     },
-    /// Change the storage settings `change` names of the live namespace
-    /// `name`, keeping the others; data written from then on follows them.
-    /// Refused, writing nothing, when no live namespace has the name.
+    /// Change the storage settings `change` names of the namespace
+    /// `namespace` while it is live, keeping the others; data written from
+    /// then on follows them. Refused, writing nothing, when it is not live.
     SetNamespaceStorage {
-        /// The name of the namespace.
-        name: String,
+        /// The namespace, as its name resolved where the change was asked
+        /// for.
+        namespace: crate::namespace::NamespaceId,
         /// The settings to change; unset ones are kept.
         change: crate::namespace::NamespaceStorage,
     },
-    /// Give `grantee` the right `role` on the live namespace `namespace`,
-    /// replacing a right it held there. Refused, writing nothing, when the
-    /// namespace or the role named is not live.
+    /// Give `grantee` the right `role` on `namespace`, replacing a right it
+    /// held there. Refused, writing nothing, when the namespace or the role
+    /// is not live.
     GrantAccess {
-        /// The namespace's name.
-        namespace: String,
-        /// Who receives the right.
-        grantee: GranteeName,
+        /// The namespace, as its name resolved; `None` when no live one had
+        /// the name.
+        namespace: Option<crate::namespace::NamespaceId>,
+        /// Who receives the right; `None` for a role that was not live.
+        grantee: Option<crate::access::Grantee>,
         /// The right.
         role: crate::access::NamespaceRole,
     },
     /// Take every right `grantee` holds on each of `namespaces`, as one
     /// change: no state of the store has it holding some of them and not
     /// the others. Refused, writing nothing, when a namespace or the role
-    /// named is not live.
+    /// is not live.
     RevokeAccess {
-        /// The namespaces' names.
-        namespaces: Vec<String>,
-        /// Who loses the rights.
-        grantee: GranteeName,
+        /// The namespaces, as their names resolved; `None` for a name no
+        /// live one had.
+        namespaces: Vec<Option<crate::namespace::NamespaceId>>,
+        /// Who loses the rights; `None` for a role that was not live.
+        grantee: Option<crate::access::Grantee>,
     },
     /// Take the direct right `grantee` holds on `namespace`, only while its
     /// stored level is still `role` where the change applies: a grant an
     /// earlier change replaced with another level survives. Writes nothing
     /// otherwise.
     RevokeGrant {
-        /// The namespace's name.
-        namespace: String,
-        /// Who loses the right.
-        grantee: GranteeName,
+        /// The namespace, as its name resolved; `None` when no live one had
+        /// the name.
+        namespace: Option<crate::namespace::NamespaceId>,
+        /// Who loses the right; `None` for a role that was not live.
+        grantee: Option<crate::access::Grantee>,
         /// The level the right must still have.
         role: crate::access::NamespaceRole,
     },
@@ -600,8 +604,9 @@ pub enum MetadataCommand {
     /// `from` holds exactly that right there; refused, writing nothing,
     /// otherwise.
     TransferAccess {
-        /// The namespace's name.
-        namespace: String,
+        /// The namespace, as its name resolved; `None` when no live one had
+        /// the name.
+        namespace: Option<crate::namespace::NamespaceId>,
         /// The right moved.
         role: crate::access::NamespaceRole,
         /// The principal that holds it now.
@@ -619,13 +624,14 @@ pub enum MetadataCommand {
         /// Whether it holds every right on the whole deployment.
         admin: Option<bool>,
     },
-    /// Create the role `name` in the live namespace `home`. An exclusive
-    /// role names its eligible principals and the one of them that holds
-    /// it. Refused, writing nothing, when `home` is not live, a role of the
-    /// name exists there, or an exclusive role's holder is not eligible.
+    /// Create the role `name` in the namespace `home`. An exclusive role
+    /// names its eligible principals and the one of them that holds it.
+    /// Refused, writing nothing, when `home` is not live, a role of the name
+    /// exists there, or an exclusive role's holder is not eligible.
     CreateRole {
-        /// The home namespace's name.
-        home: String,
+        /// The home namespace, as its name resolved; `None` when no live one
+        /// had the name.
+        home: Option<crate::namespace::NamespaceId>,
         /// The role's name.
         name: String,
         /// For an exclusive role, its eligible principals.
@@ -635,38 +641,30 @@ pub enum MetadataCommand {
     },
     /// Drop a role with every grant it holds and everyone holding it.
     DropRole {
-        /// The home namespace's name.
-        home: String,
-        /// The role's name.
-        name: String,
+        /// The role.
+        role: RoleTarget,
     },
     /// Replace an exclusive role's eligible principals; a holder no longer
     /// among them loses the role at once.
     SetRoleEligible {
-        /// The home namespace's name.
-        home: String,
-        /// The role's name.
-        name: String,
+        /// The role.
+        role: RoleTarget,
         /// The principals that may hold it from here on.
         eligible: Vec<crate::access::PrincipalId>,
     },
     /// Make `to` a holder of a role: of an exclusive one only while nobody
     /// holds it and `to` is eligible.
     GrantRole {
-        /// The home namespace's name.
-        home: String,
-        /// The role's name.
-        name: String,
+        /// The role.
+        role: RoleTarget,
         /// The principal that receives it.
         to: crate::access::PrincipalId,
     },
     /// Take a role from `from`, every right it carries on every namespace
     /// at once.
     RevokeRole {
-        /// The home namespace's name.
-        home: String,
-        /// The role's name.
-        name: String,
+        /// The role.
+        role: RoleTarget,
         /// The principal that loses it.
         from: crate::access::PrincipalId,
     },
@@ -676,10 +674,8 @@ pub enum MetadataCommand {
     /// writing nothing, otherwise; of two concurrent takers exactly one
     /// succeeds.
     TransferRole {
-        /// The home namespace's name.
-        home: String,
-        /// The role's name.
-        name: String,
+        /// The role.
+        role: RoleTarget,
         /// The principal that holds it now.
         from: crate::access::PrincipalId,
         /// The principal that receives it.
@@ -687,15 +683,15 @@ pub enum MetadataCommand {
     },
 }
 
-impl GranteeName {
-    /// Approximate encoded size.
-    #[must_use]
-    pub fn size_estimate(&self) -> usize {
-        match self {
-            Self::Principal(principal) => principal.len() + 4,
-            Self::Role { home, name } => home.len() + name.len() + 4,
-        }
-    }
+/// The role a catalog change acts on, as its names resolved where the change
+/// was asked for: a role dropped and created again under the same names
+/// meanwhile is another role, and the change does not reach it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoleTarget {
+    /// The live namespace the home was named as; `None` when none was.
+    pub home: Option<crate::namespace::NamespaceId>,
+    /// The live role of the name there; `None` when none was.
+    pub role: Option<crate::access::RoleId>,
 }
 
 /// Who a grant names, as a statement names it.
@@ -713,7 +709,10 @@ pub enum GranteeName {
 }
 
 /// One change to the grant catalog, as a statement or the embedded API names
-/// it; both commit it as the same catalog command.
+/// it; both commit it as the same catalog command, its names resolved to the
+/// namespaces and roles live under them when it is asked for. It acts on
+/// those: a namespace or role dropped and created again under the name
+/// before the change applies is not the one it reaches.
 ///
 /// A change whose condition does not hold where the log applies it (a
 /// transfer from a principal that no longer holds the right, a grant on a
@@ -838,92 +837,6 @@ pub enum AccessChange {
     },
 }
 
-impl From<AccessChange> for MetadataCommand {
-    fn from(change: AccessChange) -> Self {
-        match change {
-            AccessChange::Grant {
-                namespace,
-                grantee,
-                role,
-            } => Self::GrantAccess {
-                namespace,
-                grantee,
-                role,
-            },
-            AccessChange::Revoke {
-                namespaces,
-                grantee,
-            } => Self::RevokeAccess {
-                namespaces,
-                grantee,
-            },
-            AccessChange::RevokeGrant {
-                namespace,
-                grantee,
-                role,
-            } => Self::RevokeGrant {
-                namespace,
-                grantee,
-                role,
-            },
-            AccessChange::Transfer {
-                namespace,
-                role,
-                from,
-                to,
-            } => Self::TransferAccess {
-                namespace,
-                role,
-                from,
-                to,
-            },
-            AccessChange::DeploymentRights {
-                principal,
-                create_namespace,
-                admin,
-            } => Self::SetDeploymentRights {
-                principal,
-                create_namespace,
-                admin,
-            },
-            AccessChange::CreateRole {
-                home,
-                name,
-                eligible,
-                holder,
-            } => Self::CreateRole {
-                home,
-                name,
-                eligible,
-                holder,
-            },
-            AccessChange::DropRole { home, name } => Self::DropRole { home, name },
-            AccessChange::RoleEligible {
-                home,
-                name,
-                eligible,
-            } => Self::SetRoleEligible {
-                home,
-                name,
-                eligible,
-            },
-            AccessChange::GrantRole { home, name, to } => Self::GrantRole { home, name, to },
-            AccessChange::RevokeRole { home, name, from } => Self::RevokeRole { home, name, from },
-            AccessChange::TransferRole {
-                home,
-                name,
-                from,
-                to,
-            } => Self::TransferRole {
-                home,
-                name,
-                from,
-                to,
-            },
-        }
-    }
-}
-
 impl MetadataCommand {
     /// Whether the command changes the grant catalog or the namespaces it
     /// grants on: a write acting for a principal must be checked against
@@ -957,48 +870,6 @@ impl MetadataCommand {
     #[must_use]
     pub fn changes_catalog(&self) -> bool {
         self.changes_access() || matches!(self, Self::SetNamespaceStorage { .. })
-    }
-
-    /// The live namespaces the command acts on, by name: those it changes,
-    /// grants on or holds a role in. A namespace a creation names is not
-    /// one of them: it does not exist yet.
-    #[must_use]
-    pub fn target_namespaces(&self) -> Vec<&str> {
-        fn home_of(grantee: &GranteeName) -> Option<&str> {
-            match grantee {
-                GranteeName::Role { home, .. } => Some(home.as_str()),
-                GranteeName::Principal(_) => None,
-            }
-        }
-        match self {
-            Self::DropNamespace { name } | Self::SetNamespaceStorage { name, .. } => {
-                vec![name.as_str()]
-            }
-            Self::GrantAccess {
-                namespace, grantee, ..
-            }
-            | Self::RevokeGrant {
-                namespace, grantee, ..
-            } => core::iter::once(namespace.as_str())
-                .chain(home_of(grantee))
-                .collect(),
-            Self::RevokeAccess {
-                namespaces,
-                grantee,
-            } => namespaces
-                .iter()
-                .map(String::as_str)
-                .chain(home_of(grantee))
-                .collect(),
-            Self::TransferAccess { namespace, .. } => vec![namespace.as_str()],
-            Self::CreateRole { home, .. }
-            | Self::DropRole { home, .. }
-            | Self::SetRoleEligible { home, .. }
-            | Self::GrantRole { home, .. }
-            | Self::RevokeRole { home, .. }
-            | Self::TransferRole { home, .. } => vec![home.as_str()],
-            _ => Vec::new(),
-        }
     }
 }
 
@@ -1064,33 +935,25 @@ impl MetadataCommand {
             }
             // The settings are a few fixed-width fields.
             Self::CreateNamespace { name, token, .. } => name.len() + token.len() + 16,
-            Self::DropNamespace { name } => name.len() + 2,
-            Self::SetNamespaceStorage { name, .. } => name.len() + 16,
-            Self::GrantAccess {
-                namespace, grantee, ..
+            // Ids are fixed-width; a role target is two of them.
+            Self::DropNamespace { .. } => 9,
+            Self::SetNamespaceStorage { .. } => 24,
+            Self::GrantAccess { grantee, .. } | Self::RevokeGrant { grantee, .. } => {
+                grantee_estimate(grantee.as_ref()) + 12
             }
-            | Self::RevokeGrant {
-                namespace, grantee, ..
-            } => namespace.len() + grantee.size_estimate() + 4,
             Self::RevokeAccess {
                 namespaces,
                 grantee,
-            } => namespaces.iter().map(|n| n.len() + 2).sum::<usize>() + grantee.size_estimate(),
-            Self::TransferAccess {
-                namespace,
-                from,
-                to,
-                ..
-            } => namespace.len() + from.len() + to.len() + 12,
+            } => namespaces.len() * 9 + grantee_estimate(grantee.as_ref()),
+            Self::TransferAccess { from, to, .. } => from.len() + to.len() + 20,
             Self::SetDeploymentRights { principal, .. } => principal.len() + 8,
             Self::CreateRole {
-                home,
                 name,
                 eligible,
                 holder,
+                ..
             } => {
-                home.len()
-                    + name.len()
+                9 + name.len()
                     + eligible
                         .iter()
                         .flatten()
@@ -1098,25 +961,22 @@ impl MetadataCommand {
                         .sum::<usize>()
                     + holder.as_ref().map_or(1, |p| p.len() + 4)
             }
-            Self::DropRole { home, name } => home.len() + name.len() + 4,
-            Self::SetRoleEligible {
-                home,
-                name,
-                eligible,
-            } => home.len() + name.len() + eligible.iter().map(|p| p.len() + 4).sum::<usize>(),
-            Self::GrantRole { home, name, to }
-            | Self::RevokeRole {
-                home,
-                name,
-                from: to,
-            } => home.len() + name.len() + to.len() + 8,
-            Self::TransferRole {
-                home,
-                name,
-                from,
-                to,
-            } => home.len() + name.len() + from.len() + to.len() + 12,
+            Self::DropRole { .. } => 18,
+            Self::SetRoleEligible { eligible, .. } => {
+                18 + eligible.iter().map(|p| p.len() + 4).sum::<usize>()
+            }
+            Self::GrantRole { to, .. } | Self::RevokeRole { from: to, .. } => 18 + to.len() + 4,
+            Self::TransferRole { from, to, .. } => 18 + from.len() + to.len() + 8,
         }
+    }
+}
+
+/// Approximate encoded size of a grant command's grantee.
+fn grantee_estimate(grantee: Option<&crate::access::Grantee>) -> usize {
+    match grantee {
+        Some(crate::access::Grantee::Principal(principal)) => principal.len() + 4,
+        Some(crate::access::Grantee::Role(_)) => 9,
+        None => 1,
     }
 }
 

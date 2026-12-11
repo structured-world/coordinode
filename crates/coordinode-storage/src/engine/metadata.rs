@@ -165,9 +165,11 @@ fn decide_unordered(
             let _ = actor;
             Ok(effects)
         }
-        MetadataCommand::DropNamespace { name } => decide_namespace_drop(deployment, name),
-        MetadataCommand::SetNamespaceStorage { name, change } => {
-            decide_namespace_storage(deployment, name, *change)
+        MetadataCommand::DropNamespace { namespace } => {
+            decide_namespace_drop(deployment, *namespace)
+        }
+        MetadataCommand::SetNamespaceStorage { namespace, change } => {
+            decide_namespace_storage(deployment, *namespace, *change)
         }
         // Decided above.
         MetadataCommand::GrantAccess { .. }
@@ -195,20 +197,15 @@ fn created_id(effects: &[Mutation]) -> Option<NamespaceId> {
     })
 }
 
-/// The record of the live namespace `name` with the settings `change`
-/// names replaced. None when no live namespace has the name.
+/// The record of namespace `id` with the settings `change` names replaced.
+/// None when it is not live.
 fn decide_namespace_storage(
     engine: &Deployment,
-    name: &str,
+    id: NamespaceId,
     change: coordinode_core::namespace::NamespaceStorage,
 ) -> StorageResult<Vec<Mutation>> {
-    let Some(id) = namespace_by_name(engine, name)? else {
+    let Some(record) = live_record(engine, id)? else {
         return Ok(Vec::new());
-    };
-    let Some(record) = namespace_record(engine, id)? else {
-        return Err(StorageError::Serialization(format!(
-            "namespace {name:?} is named in the catalog without a record of {id}"
-        )));
     };
     let changed = NamespaceRecord {
         storage: record.storage.with(change),
@@ -259,18 +256,13 @@ fn decide_namespace_creation(
     ])
 }
 
-/// The records beginning to drop the live namespace `name`: its record
-/// marked dropping and its name freed. None when no live namespace has the
-/// name.
-fn decide_namespace_drop(engine: &Deployment, name: &str) -> StorageResult<Vec<Mutation>> {
-    let Some(id) = namespace_by_name(engine, name)? else {
+/// The records beginning to drop namespace `id`: its record marked dropping
+/// and its name freed. None when it is not live.
+fn decide_namespace_drop(engine: &Deployment, id: NamespaceId) -> StorageResult<Vec<Mutation>> {
+    let Some(record) = live_record(engine, id)? else {
         return Ok(Vec::new());
     };
-    let Some(record) = namespace_record(engine, id)? else {
-        return Err(StorageError::Serialization(format!(
-            "namespace {name:?} is named in the catalog without a record of {id}"
-        )));
-    };
+    let name = namespace_name_key(&record.name);
     let dropping = NamespaceRecord {
         state: NamespaceState::Dropping,
         ..record
@@ -279,11 +271,19 @@ fn decide_namespace_drop(engine: &Deployment, name: &str) -> StorageResult<Vec<M
         deployment_put(namespace_record_key(id), dropping.encode()),
         Mutation::Delete {
             partition: PartitionId::Deployment,
-            key: namespace_name_key(name),
+            key: name,
         },
     ])
 }
 
+/// The record of namespace `id` while it is live.
+///
+/// # Errors
+///
+/// The record does not decode.
+pub fn live_record(engine: &Deployment, id: NamespaceId) -> StorageResult<Option<NamespaceRecord>> {
+    Ok(namespace_record(engine, id)?.filter(|record| record.state == NamespaceState::Live))
+}
 /// A token no other namespace creation draws, to tell this creation's
 /// record from another one of the same name: as unique as a
 /// [`deployment_candidate`], and as little secret.

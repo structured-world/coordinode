@@ -16,7 +16,9 @@ use coordinode_core::access::{
 };
 use coordinode_core::namespace::NamespaceId;
 use coordinode_core::txn::operation::LogPosition;
-use coordinode_core::txn::proposal::{GranteeName, MetadataCommand, Mutation, PartitionId};
+use coordinode_core::txn::proposal::{
+    AccessChange, GranteeName, MetadataCommand, Mutation, PartitionId, RoleTarget,
+};
 
 use crate::engine::core::Deployment;
 use crate::engine::partition::Partition;
@@ -173,19 +175,17 @@ fn command_needs(
             MissingRight::Namespace { namespace, role }
         })
     };
-    // A namespace named by name: its admin, or the deployment's admin when
-    // no live namespace has the name, so a refusal does not tell a caller
+    // A namespace the command acts on: its admin while it is live, or the
+    // deployment's admin otherwise, so a refusal does not tell a caller
     // without rights whether it exists.
-    let admin_of = |name: &str| -> StorageResult<MissingRight> {
-        Ok(
-            match crate::engine::metadata::namespace_by_name(engine, name)? {
-                Some(namespace) => MissingRight::Namespace {
-                    namespace,
-                    role: NamespaceRole::Admin,
-                },
-                None => MissingRight::DeploymentAdmin,
+    let admin_of = |namespace: Option<NamespaceId>| -> StorageResult<MissingRight> {
+        Ok(match live(engine, namespace)? {
+            Some(namespace) => MissingRight::Namespace {
+                namespace,
+                role: NamespaceRole::Admin,
             },
-        )
+            None => MissingRight::DeploymentAdmin,
+        })
     };
     Ok(match command {
         // Names a write introduces, and the labels it uses first.
@@ -193,43 +193,39 @@ fn command_needs(
         | MetadataCommand::AdoptFields { .. }
         | MetadataCommand::BindLabels { .. } => vec![on(NamespaceRole::Writer)],
         MetadataCommand::CreateNamespace { .. } => vec![MissingRight::CreateNamespace],
-        MetadataCommand::DropNamespace { name }
-        | MetadataCommand::SetNamespaceStorage { name, .. }
-        | MetadataCommand::TransferAccess {
-            namespace: name, ..
-        } => vec![admin_of(name)?],
+        MetadataCommand::DropNamespace { namespace }
+        | MetadataCommand::SetNamespaceStorage { namespace, .. } => {
+            vec![admin_of(Some(*namespace))?]
+        }
         // A role's grant on a namespace is that namespace's admin's to give;
         // it gives no say over who holds the role.
-        MetadataCommand::GrantAccess {
-            namespace: name, ..
-        }
-        | MetadataCommand::RevokeGrant {
-            namespace: name, ..
-        } => vec![admin_of(name)?],
+        MetadataCommand::TransferAccess { namespace, .. }
+        | MetadataCommand::GrantAccess { namespace, .. }
+        | MetadataCommand::RevokeGrant { namespace, .. } => vec![admin_of(*namespace)?],
         MetadataCommand::RevokeAccess { namespaces, .. } => namespaces
             .iter()
-            .map(|name| admin_of(name))
+            .map(|namespace| admin_of(*namespace))
             .collect::<StorageResult<_>>()?,
         MetadataCommand::SetDeploymentRights { .. } => vec![MissingRight::DeploymentAdmin],
         // Who may hold a role is its home namespace's admin's alone.
-        MetadataCommand::CreateRole { home, .. }
-        | MetadataCommand::DropRole { home, .. }
-        | MetadataCommand::SetRoleEligible { home, .. }
-        | MetadataCommand::GrantRole { home, .. } => vec![admin_of(home)?],
+        MetadataCommand::CreateRole { home, .. } => vec![admin_of(*home)?],
+        MetadataCommand::DropRole { role }
+        | MetadataCommand::SetRoleEligible { role, .. }
+        | MetadataCommand::GrantRole { role, .. } => vec![admin_of(role.home)?],
         // A holder gives its role up without anyone's leave.
-        MetadataCommand::RevokeRole { home, from, .. } => {
+        MetadataCommand::RevokeRole { role, from } => {
             if from == principal {
                 Vec::new()
             } else {
-                vec![admin_of(home)?]
+                vec![admin_of(role.home)?]
             }
         }
         // A principal of an exclusive role's eligible set takes the role for
         // itself; whether the holder it names still holds it is decided as
         // the transfer applies. Anyone else needs the home's admin.
-        MetadataCommand::TransferRole { home, name, to, .. } => {
+        MetadataCommand::TransferRole { role, to, .. } => {
             let eligible_self = to == principal
-                && role_by_name(engine, home, name)?.is_some_and(|(_, record)| {
+                && live_role(engine, role)?.is_some_and(|(_, record)| {
                     record
                         .eligible
                         .as_ref()
@@ -238,7 +234,7 @@ fn command_needs(
             if eligible_self {
                 Vec::new()
             } else {
-                vec![admin_of(home)?]
+                vec![admin_of(role.home)?]
             }
         }
         // The store's own bookkeeping: proposed by the store, with no
@@ -264,14 +260,9 @@ pub fn role_by_name(
     let Some(home) = crate::engine::metadata::namespace_by_name(engine, home)? else {
         return Ok(None);
     };
-    let Some(bytes) = engine.system_get(Partition::Deployment, &role_name_key(home, name))? else {
+    let Some(id) = role_in(engine, home, name)? else {
         return Ok(None);
     };
-    let id = <[u8; 8]>::try_from(bytes.as_ref())
-        .map(|raw| RoleId::from_raw(u64::from_be_bytes(raw)))
-        .map_err(|_| {
-            StorageError::Serialization(format!("the role entry of {name:?} does not decode"))
-        })?;
     let record = role_record(engine, id)?.ok_or_else(|| {
         StorageError::Serialization(format!("role {name:?} is named without a record"))
     })?;
@@ -481,11 +472,179 @@ fn delete(key: Vec<u8>) -> Mutation {
 
 /// The grantee a statement names, resolved against the catalog now: `None`
 /// for a role that is not live.
-fn resolve_grantee(engine: &Deployment, grantee: &GranteeName) -> StorageResult<Option<Grantee>> {
+fn resolve_grantee(engine: &Deployment, grantee: GranteeName) -> StorageResult<Option<Grantee>> {
     Ok(match grantee {
-        GranteeName::Principal(principal) => Some(Grantee::Principal(principal.clone())),
+        GranteeName::Principal(principal) => Some(Grantee::Principal(principal)),
         GranteeName::Role { home, name } => {
-            role_by_name(engine, home, name)?.map(|(id, _)| Grantee::Role(id))
+            role_by_name(engine, &home, &name)?.map(|(id, _)| Grantee::Role(id))
+        }
+    })
+}
+
+/// The role a statement names by its home's name and its own, resolved
+/// against the catalog now.
+fn resolve_role(engine: &Deployment, home: &str, name: &str) -> StorageResult<RoleTarget> {
+    let home = crate::engine::metadata::namespace_by_name(engine, home)?;
+    let role = match home {
+        Some(home) => role_in(engine, home, name)?,
+        None => None,
+    };
+    Ok(RoleTarget { home, role })
+}
+
+/// The role called `name` in namespace `home`, live or not.
+fn role_in(engine: &Deployment, home: NamespaceId, name: &str) -> StorageResult<Option<RoleId>> {
+    engine
+        .system_get(Partition::Deployment, &role_name_key(home, name))?
+        .map(|bytes| {
+            <[u8; 8]>::try_from(bytes.as_ref())
+                .map(|raw| RoleId::from_raw(u64::from_be_bytes(raw)))
+                .map_err(|_| {
+                    StorageError::Serialization(format!(
+                        "the role entry of {name:?} does not decode"
+                    ))
+                })
+        })
+        .transpose()
+}
+
+/// `change` as the catalog command that commits it, its names resolved to
+/// the namespaces and roles live under them in the catalog `engine` holds
+/// now: the command acts on those, and on nothing created under the same
+/// names later. A name nothing live holds resolves to none, and the command
+/// is refused where it applies, as for a target that is no longer live.
+///
+/// # Errors
+///
+/// A catalog record cannot be read or does not decode.
+pub fn resolve_change(engine: &Deployment, change: AccessChange) -> StorageResult<MetadataCommand> {
+    let namespace = |name: &str| crate::engine::metadata::namespace_by_name(engine, name);
+    Ok(match change {
+        AccessChange::Grant {
+            namespace: name,
+            grantee,
+            role,
+        } => MetadataCommand::GrantAccess {
+            namespace: namespace(&name)?,
+            grantee: resolve_grantee(engine, grantee)?,
+            role,
+        },
+        AccessChange::Revoke {
+            namespaces,
+            grantee,
+        } => MetadataCommand::RevokeAccess {
+            namespaces: namespaces
+                .iter()
+                .map(|name| namespace(name))
+                .collect::<StorageResult<_>>()?,
+            grantee: resolve_grantee(engine, grantee)?,
+        },
+        AccessChange::RevokeGrant {
+            namespace: name,
+            grantee,
+            role,
+        } => MetadataCommand::RevokeGrant {
+            namespace: namespace(&name)?,
+            grantee: resolve_grantee(engine, grantee)?,
+            role,
+        },
+        AccessChange::Transfer {
+            namespace: name,
+            role,
+            from,
+            to,
+        } => MetadataCommand::TransferAccess {
+            namespace: namespace(&name)?,
+            role,
+            from,
+            to,
+        },
+        AccessChange::DeploymentRights {
+            principal,
+            create_namespace,
+            admin,
+        } => MetadataCommand::SetDeploymentRights {
+            principal,
+            create_namespace,
+            admin,
+        },
+        AccessChange::CreateRole {
+            home,
+            name,
+            eligible,
+            holder,
+        } => MetadataCommand::CreateRole {
+            home: namespace(&home)?,
+            name,
+            eligible,
+            holder,
+        },
+        AccessChange::DropRole { home, name } => MetadataCommand::DropRole {
+            role: resolve_role(engine, &home, &name)?,
+        },
+        AccessChange::RoleEligible {
+            home,
+            name,
+            eligible,
+        } => MetadataCommand::SetRoleEligible {
+            role: resolve_role(engine, &home, &name)?,
+            eligible,
+        },
+        AccessChange::GrantRole { home, name, to } => MetadataCommand::GrantRole {
+            role: resolve_role(engine, &home, &name)?,
+            to,
+        },
+        AccessChange::RevokeRole { home, name, from } => MetadataCommand::RevokeRole {
+            role: resolve_role(engine, &home, &name)?,
+            from,
+        },
+        AccessChange::TransferRole {
+            home,
+            name,
+            from,
+            to,
+        } => MetadataCommand::TransferRole {
+            role: resolve_role(engine, &home, &name)?,
+            from,
+            to,
+        },
+    })
+}
+
+/// `namespace` while it is live.
+fn live(engine: &Deployment, namespace: Option<NamespaceId>) -> StorageResult<Option<NamespaceId>> {
+    let Some(namespace) = namespace else {
+        return Ok(None);
+    };
+    Ok(crate::engine::metadata::live_record(engine, namespace)?.map(|_| namespace))
+}
+
+/// The role `target` names, with its record, while it and its home are
+/// live.
+fn live_role(
+    engine: &Deployment,
+    target: &RoleTarget,
+) -> StorageResult<Option<(RoleId, RoleRecord)>> {
+    let Some(role) = target.role else {
+        return Ok(None);
+    };
+    let Some(record) = role_record(engine, role)? else {
+        return Ok(None);
+    };
+    Ok(live(engine, Some(record.home))?.map(|_| (role, record)))
+}
+
+/// `grantee` while it can hold a grant: a principal, or a live role.
+fn live_grantee(engine: &Deployment, grantee: Option<&Grantee>) -> StorageResult<Option<Grantee>> {
+    Ok(match grantee {
+        None => None,
+        Some(Grantee::Principal(principal)) => Some(Grantee::Principal(principal.clone())),
+        Some(Grantee::Role(role)) => {
+            let target = RoleTarget {
+                home: None,
+                role: Some(*role),
+            };
+            live_role(engine, &target)?.map(|(role, _)| Grantee::Role(role))
         }
     })
 }
@@ -503,17 +662,15 @@ pub(crate) fn decide(
     command: &MetadataCommand,
     commit_ts: u64,
 ) -> StorageResult<Option<Vec<Mutation>>> {
-    use crate::engine::metadata::namespace_by_name;
-    let live = |name: &str| namespace_by_name(engine, name);
+    let live = |namespace: &Option<NamespaceId>| live(engine, *namespace);
+    let grantee_of = |grantee: &Option<Grantee>| live_grantee(engine, grantee.as_ref());
     Ok(Some(match command {
         MetadataCommand::GrantAccess {
             namespace,
             grantee,
             role,
         } => {
-            let (Some(namespace), Some(grantee)) =
-                (live(namespace)?, resolve_grantee(engine, grantee)?)
-            else {
+            let (Some(namespace), Some(grantee)) = (live(namespace)?, grantee_of(grantee)?) else {
                 return Ok(Some(Vec::new()));
             };
             // Granting what is held already changes nothing: the grant keeps
@@ -534,12 +691,12 @@ pub(crate) fn decide(
             namespaces,
             grantee,
         } => {
-            let Some(grantee) = resolve_grantee(engine, grantee)? else {
+            let Some(grantee) = grantee_of(grantee)? else {
                 return Ok(Some(Vec::new()));
             };
             let mut effects = Vec::with_capacity(namespaces.len());
-            for name in namespaces {
-                let Some(namespace) = live(name)? else {
+            for namespace in namespaces {
+                let Some(namespace) = live(namespace)? else {
                     // One namespace not live refuses the whole revocation:
                     // its rights go together or not at all.
                     return Ok(Some(Vec::new()));
@@ -555,9 +712,7 @@ pub(crate) fn decide(
             grantee,
             role,
         } => {
-            let (Some(namespace), Some(grantee)) =
-                (live(namespace)?, resolve_grantee(engine, grantee)?)
-            else {
+            let (Some(namespace), Some(grantee)) = (live(namespace)?, grantee_of(grantee)?) else {
                 return Ok(Some(Vec::new()));
             };
             // The level named is matched here, where the change applies: a
@@ -624,14 +779,14 @@ pub(crate) fn decide(
             holder,
         } => decide_role_creation(
             engine,
-            home,
+            *home,
             name,
             eligible.as_deref(),
             holder.as_ref(),
             commit_ts,
         )?,
-        MetadataCommand::DropRole { home, name } => {
-            let Some((role, record)) = role_by_name(engine, home, name)? else {
+        MetadataCommand::DropRole { role } => {
+            let Some((role, record)) = live_role(engine, role)? else {
                 return Ok(Some(Vec::new()));
             };
             let mut effects = vec![
@@ -650,12 +805,8 @@ pub(crate) fn decide(
             }
             effects
         }
-        MetadataCommand::SetRoleEligible {
-            home,
-            name,
-            eligible,
-        } => {
-            let Some((role, record)) = role_by_name(engine, home, name)? else {
+        MetadataCommand::SetRoleEligible { role, eligible } => {
+            let Some((role, record)) = live_role(engine, role)? else {
                 return Ok(Some(Vec::new()));
             };
             if record.eligible.is_none() {
@@ -682,8 +833,8 @@ pub(crate) fn decide(
             ));
             effects
         }
-        MetadataCommand::GrantRole { home, name, to } => {
-            let Some((role, record)) = role_by_name(engine, home, name)? else {
+        MetadataCommand::GrantRole { role, to } => {
+            let Some((role, record)) = live_role(engine, role)? else {
                 return Ok(Some(Vec::new()));
             };
             let holders = role_holders(engine, role)?;
@@ -697,8 +848,8 @@ pub(crate) fn decide(
             }
             hold(role, record, to, commit_ts)
         }
-        MetadataCommand::RevokeRole { home, name, from } => {
-            let Some((role, record)) = role_by_name(engine, home, name)? else {
+        MetadataCommand::RevokeRole { role, from } => {
+            let Some((role, record)) = live_role(engine, role)? else {
                 return Ok(Some(Vec::new()));
             };
             if !role_holders(engine, role)?.contains(from) {
@@ -717,13 +868,8 @@ pub(crate) fn decide(
                 ),
             ]
         }
-        MetadataCommand::TransferRole {
-            home,
-            name,
-            from,
-            to,
-        } => {
-            let Some((role, record)) = role_by_name(engine, home, name)? else {
+        MetadataCommand::TransferRole { role, from, to } => {
+            let Some((role, record)) = live_role(engine, role)? else {
                 return Ok(Some(Vec::new()));
             };
             let holders = role_holders(engine, role)?;
@@ -767,20 +913,20 @@ fn hold(role: RoleId, record: RoleRecord, to: &PrincipalId, commit_ts: u64) -> V
     ]
 }
 
-/// The records creating the role `name` in `home`.
+/// The records creating the role `name` in `home`, while `home` is live.
 fn decide_role_creation(
     engine: &Deployment,
-    home: &str,
+    home: Option<NamespaceId>,
     name: &str,
     eligible: Option<&[PrincipalId]>,
     holder: Option<&PrincipalId>,
     commit_ts: u64,
 ) -> StorageResult<Vec<Mutation>> {
-    let Some(home_id) = crate::engine::metadata::namespace_by_name(engine, home)? else {
+    let Some(home_id) = live(engine, home)? else {
         return Ok(Vec::new());
     };
     if coordinode_core::namespace::validate_namespace_name(name).is_err()
-        || role_by_name(engine, home, name)?.is_some()
+        || role_in(engine, home_id, name)?.is_some()
     {
         return Ok(Vec::new());
     }

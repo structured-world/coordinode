@@ -7952,9 +7952,7 @@ impl Deployment {
                 reason: e.to_string(),
             })?;
         self.commit_command(
-            coordinode_core::txn::proposal::MetadataCommand::DropNamespace {
-                name: name.to_owned(),
-            },
+            coordinode_core::txn::proposal::MetadataCommand::DropNamespace { namespace: id },
         )?;
         Ok(id)
     }
@@ -7973,7 +7971,7 @@ impl Deployment {
         name: &str,
         change: coordinode_core::namespace::NamespaceStorage,
     ) -> StorageResult<()> {
-        self.namespace_id(name)?;
+        let namespace = self.namespace_id(name)?;
         self.refuse_local_catalog_change()
             .map_err(|e| StorageError::NamespaceRefused {
                 name: name.to_owned(),
@@ -7981,7 +7979,7 @@ impl Deployment {
             })?;
         self.commit_command(
             coordinode_core::txn::proposal::MetadataCommand::SetNamespaceStorage {
-                name: name.to_owned(),
+                namespace,
                 change,
             },
         )

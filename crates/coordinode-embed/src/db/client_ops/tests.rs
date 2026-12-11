@@ -3,7 +3,11 @@ use std::sync::Arc;
 use coordinode_core::access::{AccessRefusal, MissingRight, NamespaceRole, PrincipalId};
 use coordinode_core::txn::command::{ActingContext, Principal};
 use coordinode_core::txn::operation::{IssuerId, OperationOutcome};
-use coordinode_core::txn::proposal::{AccessChange, GranteeName};
+use coordinode_core::txn::proposal::{
+    AccessChange, GranteeName, ProposalError, ProposalId, ProposalOutcome, ProposalPipeline,
+    RaftProposal,
+};
+use coordinode_core::txn::timestamp::Timestamp;
 
 use crate::Database;
 use crate::db::{DatabaseError, StatementOptions};
@@ -309,4 +313,94 @@ fn ownership_and_grants_survive_a_restart() {
         .expect("read")
         .expect("the role");
     assert_eq!(role.holders, vec![id("alice")]);
+}
+
+/// A pipeline that leaves the next `behind` proposals out, as the log leaves
+/// out a catalog change ordered below a later one, and hands the rest to the
+/// store's own; it records each proposal's id and commit timestamp.
+struct Behind {
+    inner: Arc<dyn ProposalPipeline>,
+    behind: parking_lot::Mutex<usize>,
+    seen: parking_lot::Mutex<Vec<(ProposalId, Timestamp)>>,
+}
+
+impl Behind {
+    fn install(db: &mut Database, behind: usize) -> Arc<Self> {
+        let pipeline = Arc::new(Self {
+            inner: Arc::clone(&db.pipeline),
+            behind: parking_lot::Mutex::new(behind),
+            seen: parking_lot::Mutex::new(Vec::new()),
+        });
+        db.pipeline = Arc::clone(&pipeline) as Arc<dyn ProposalPipeline>;
+        pipeline
+    }
+}
+
+impl ProposalPipeline for Behind {
+    fn propose_and_wait(&self, proposal: &RaftProposal) -> Result<ProposalOutcome, ProposalError> {
+        self.seen.lock().push((proposal.id, proposal.commit_ts));
+        let mut behind = self.behind.lock();
+        if *behind > 0 {
+            *behind -= 1;
+            return Err(ProposalError::CatalogBehind);
+        }
+        drop(behind);
+        self.inner.propose_and_wait(proposal)
+    }
+}
+
+/// A catalog change the log left out for its order is proposed again, each
+/// time as a new proposal at a later timestamp, until it applies: the drop
+/// named by the caller takes effect and the caller is told it did.
+#[test]
+fn a_catalog_change_left_behind_is_proposed_again_until_it_applies() {
+    let (mut db, _dir) = open();
+    db.create_namespace("x").expect("create");
+    let pipeline = Behind::install(&mut db, 2);
+    db.drop_namespace("x").expect("the drop applies at last");
+    assert!(
+        db.namespaces()
+            .expect("list")
+            .iter()
+            .any(|n| n.name == "x" && n.dropping),
+        "x is not dropping"
+    );
+    let seen = pipeline.seen.lock().clone();
+    assert_eq!(seen.len(), 3, "two refusals and the proposal that applied");
+    for pair in seen.windows(2) {
+        assert_ne!(pair[0].0, pair[1].0, "a proposal id reused");
+        assert!(pair[0].1 < pair[1].1, "a timestamp not above the last");
+    }
+}
+
+/// A catalog change left out for its order is not proposed again once the
+/// statement's budget is spent: a cancelled statement's drop stops with the
+/// cancellation after the one refusal, and the namespace stays live.
+#[test]
+fn a_catalog_change_left_behind_stops_with_its_statements_budget() {
+    use coordinode_core::budget::{BudgetStop, CancelFlag, QueryBudget};
+
+    let (mut db, _dir) = open();
+    db.create_namespace("x").expect("create");
+    let pipeline = Behind::install(&mut db, usize::MAX);
+    let cancel = CancelFlag::new();
+    let budget = QueryBudget::new(u64::MAX).with_cancel(cancel.clone());
+    cancel.cancel();
+    let dropped = db.drop_namespace_as(None, "x", Some(&budget));
+    assert!(
+        matches!(dropped, Err(DatabaseError::Budget(BudgetStop::Cancelled))),
+        "{dropped:?}"
+    );
+    assert_eq!(
+        pipeline.seen.lock().len(),
+        1,
+        "proposed again past its budget"
+    );
+    assert!(
+        db.namespaces()
+            .expect("list")
+            .iter()
+            .any(|n| n.name == "x" && !n.dropping),
+        "x is not live"
+    );
 }

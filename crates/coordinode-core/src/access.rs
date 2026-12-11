@@ -206,7 +206,9 @@ impl core::fmt::Display for NamespaceRole {
 /// A database role, by the identity the catalog handed it. Never handed out
 /// twice, so a role dropped and created again under its name is another
 /// role.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 pub struct RoleId(u64);
 
 impl RoleId {
@@ -224,7 +226,9 @@ impl RoleId {
 }
 
 /// Who holds a grant on a namespace.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(
+    Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 pub enum Grantee {
     /// A principal, in its own name.
     Principal(PrincipalId),

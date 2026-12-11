@@ -29,14 +29,19 @@ fn principal(subject: &str) -> ActingContext {
 #[cfg(feature = "tenancy")]
 fn grant(db: &Database, subject: &str, role: coordinode_core::access::NamespaceRole) {
     use coordinode_core::access::PrincipalId;
-    use coordinode_core::txn::proposal::{GranteeName, MetadataCommand, Mutation};
+    use coordinode_core::txn::proposal::{AccessChange, GranteeName, Mutation};
     let principal = PrincipalId::new(subject, "host").expect("a valid principal");
-    db.propose_mutation(Mutation::Command(MetadataCommand::GrantAccess {
-        namespace: "default".into(),
-        grantee: GranteeName::Principal(principal),
-        role,
-    }))
-    .expect("grant");
+    let command = coordinode_storage::engine::access::resolve_change(
+        db.engine.deployment(),
+        AccessChange::Grant {
+            namespace: "default".into(),
+            grantee: GranteeName::Principal(principal),
+            role,
+        },
+    )
+    .expect("resolve");
+    db.propose_mutation(Mutation::Command(command))
+        .expect("grant");
 }
 
 fn count(db: &Database, label: &str) -> usize {

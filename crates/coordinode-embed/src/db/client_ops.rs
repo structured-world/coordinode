@@ -2,6 +2,7 @@
 //! exclusion and retirement. See [`crate::operation`].
 
 use coordinode_core::access::{AccessRefusal, MissingRight, PrincipalId};
+use coordinode_core::budget::QueryBudget;
 use coordinode_core::group::DeploymentId;
 use coordinode_core::txn::command::ActingContext;
 use coordinode_core::txn::operation::{
@@ -391,16 +392,26 @@ impl Database {
     }
 
     /// Commit `mutations` as one unit through the write pipeline.
-    ///
-    /// A change of the mutable catalog that names no existing namespace (a
-    /// creation, a principal's deployment rights) and that the log left out
-    /// for being ordered below a later change applied nothing: it is proposed
-    /// again at a fresh timestamp, as a new proposal, and decided again with
-    /// its principal's rights where it then applies. Each such refusal means
-    /// another catalog change was accepted meanwhile. A change acting on
-    /// named namespaces is refused as a conflict instead: proposing it again
-    /// by name could reach a namespace created under the name since.
     pub(super) fn propose_mutations(&self, mutations: Vec<Mutation>) -> Result<(), DatabaseError> {
+        self.propose_within(mutations, None)
+    }
+
+    /// Commit `mutations` as one unit through the write pipeline, within
+    /// `budget` when the caller has one.
+    ///
+    /// A change of the mutable catalog that the log left out for being
+    /// ordered below a later change applied nothing: it is proposed again at
+    /// a fresh timestamp, as a new proposal, and decided again with its
+    /// principal's rights where it then applies. Each such refusal means
+    /// another catalog change was accepted meanwhile. The change names the
+    /// namespaces and roles it acts on by the ids resolved when it was asked
+    /// for, so proposing it again reaches nothing created under their names
+    /// since. It is proposed again only while `budget` holds.
+    pub(super) fn propose_within(
+        &self,
+        mutations: Vec<Mutation>,
+        budget: Option<&QueryBudget>,
+    ) -> Result<(), DatabaseError> {
         let mut proposal = RaftProposal {
             id: self.proposal_id_gen.next(),
             mutations,
@@ -411,14 +422,8 @@ impl Database {
         loop {
             match self.propose_once(&mut proposal) {
                 Err(ProposalError::CatalogBehind) => {
-                    let renamed = proposal.mutations.iter().any(
-                        |m| matches!(m, Mutation::Command(c) if !c.target_namespaces().is_empty()),
-                    );
-                    if renamed {
-                        return Err(DatabaseError::TransactionConflict {
-                            transaction: None,
-                            message: ProposalError::CatalogBehind.to_string(),
-                        });
+                    if let Some(budget) = budget {
+                        budget.check()?;
                     }
                     // A new proposal: the log's deduplication keeps the
                     // skipped one's answer under its id.

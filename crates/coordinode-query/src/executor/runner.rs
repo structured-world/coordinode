@@ -7589,6 +7589,7 @@ fn execute_op(op: &LogicalOp, ctx: &mut ExecutionContext<'_>) -> Result<Vec<Row>
             name,
             *if_not_exists,
             *storage,
+            &ctx.budget,
         ),
 
         LogicalOp::DropNamespace { name, if_exists } => crate::executor::namespaces::drop(
@@ -7596,6 +7597,7 @@ fn execute_op(op: &LogicalOp, ctx: &mut ExecutionContext<'_>) -> Result<Vec<Row>
             ctx.actor.as_ref(),
             name,
             *if_exists,
+            &ctx.budget,
         ),
 
         LogicalOp::SetNamespaceStorage { name, change } => {
@@ -7604,6 +7606,7 @@ fn execute_op(op: &LogicalOp, ctx: &mut ExecutionContext<'_>) -> Result<Vec<Row>
                 ctx.actor.as_ref(),
                 name,
                 *change,
+                &ctx.budget,
             )
         }
 
@@ -7616,10 +7619,7 @@ fn execute_op(op: &LogicalOp, ctx: &mut ExecutionContext<'_>) -> Result<Vec<Row>
         // transaction's principal, so a revocation and the deletion of what
         // only the revoked principal could read are one act.
         LogicalOp::Access(change) => {
-            ctx.txn
-                .stage_catalog_change(coordinode_core::txn::proposal::MetadataCommand::from(
-                    change.clone(),
-                ));
+            ctx.txn.stage_access_change(change.clone())?;
             Ok(Vec::new())
         }
 

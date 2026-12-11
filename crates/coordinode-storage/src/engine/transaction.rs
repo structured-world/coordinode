@@ -840,6 +840,22 @@ impl<'a> Transaction<'a> {
         self.catalog_changes.push(command);
     }
 
+    /// Stage the grant-catalog change `change` as
+    /// [`Self::stage_catalog_change`] does, its names resolved now to the
+    /// namespaces and roles it acts on.
+    ///
+    /// # Errors
+    ///
+    /// The catalog cannot be read.
+    pub fn stage_access_change(
+        &mut self,
+        change: coordinode_core::txn::proposal::AccessChange,
+    ) -> StorageResult<()> {
+        let command = crate::engine::access::resolve_change(self.engine.deployment(), change)?;
+        self.catalog_changes.push(command);
+        Ok(())
+    }
+
     /// Act for `principal`: the commit names it, and is applied only if the
     /// principal holds every right it needs at the commit's place in the
     /// log; otherwise it applies nothing and reports why

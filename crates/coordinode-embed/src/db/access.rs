@@ -100,7 +100,7 @@ impl CatalogScope<'_> {
         storage: coordinode_core::namespace::NamespaceStorage,
     ) -> Result<(), DatabaseError> {
         self.db
-            .create_namespace_as(Some(self.principal.clone()), name, storage)
+            .create_namespace_as(Some(self.principal.clone()), name, storage, None)
     }
 
     /// Drop the namespace `name`, as its admin.
@@ -111,7 +111,7 @@ impl CatalogScope<'_> {
     /// [`DatabaseError::AccessRefused`] without admin on it.
     pub fn drop_namespace(&self, name: &str) -> Result<(), DatabaseError> {
         self.db
-            .drop_namespace_as(Some(self.principal.clone()), name)
+            .drop_namespace_as(Some(self.principal.clone()), name, None)
     }
 
     /// The deployment's namespaces, for a principal that may create
@@ -133,8 +133,9 @@ impl CatalogScope<'_> {
     ///
     /// As [`Database::change_access`].
     pub fn change_access(&self, change: AccessChange) -> Result<(), DatabaseError> {
+        let command = access::resolve_change(self.db.engine.deployment(), change)?;
         self.db
-            .propose_command_as(Some(self.principal.clone()), MetadataCommand::from(change))
+            .propose_command_as(Some(self.principal.clone()), command, None)
     }
 }
 
@@ -331,15 +332,17 @@ impl Database {
         change: AccessChange,
     ) -> Result<(), DatabaseError> {
         let principal = self.statement_principal(Some(actor))?;
-        self.propose_command_as(principal, MetadataCommand::from(change))
+        let command = access::resolve_change(self.engine.deployment(), change)?;
+        self.propose_command_as(principal, command, None)
     }
 
     /// Commit the command `command` on its own, acting for `principal` when
-    /// one is named.
+    /// one is named, within the caller's `budget` when it has one.
     pub(super) fn propose_command_as(
         &self,
         principal: Option<PrincipalId>,
         command: MetadataCommand,
+        budget: Option<&coordinode_core::budget::QueryBudget>,
     ) -> Result<(), DatabaseError> {
         let mut mutations = Vec::with_capacity(2);
         // The acting principal is the unit's first operation: the member
@@ -348,7 +351,7 @@ impl Database {
             mutations.push(Mutation::Actor(principal));
         }
         mutations.push(Mutation::Command(command));
-        self.propose_mutations(mutations)
+        self.propose_within(mutations, budget)
     }
 }
 

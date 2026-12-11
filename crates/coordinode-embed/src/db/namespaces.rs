@@ -9,6 +9,8 @@
 #[cfg(feature = "tenancy")]
 use coordinode_core::access::PrincipalId;
 #[cfg(feature = "tenancy")]
+use coordinode_core::budget::QueryBudget;
+#[cfg(feature = "tenancy")]
 use coordinode_core::namespace::validate_namespace_name;
 use coordinode_core::namespace::{NamespaceState, NamespaceStorage};
 #[cfg(feature = "tenancy")]
@@ -108,18 +110,20 @@ impl Database {
         name: &str,
         storage: NamespaceStorage,
     ) -> Result<(), DatabaseError> {
-        self.create_namespace_as(None, name, storage)
+        self.create_namespace_as(None, name, storage, None)
     }
 
-    /// [`Self::create_namespace_with`] acting for `actor`: a principal
-    /// creates only with the right to create namespaces, and becomes admin of
-    /// what it created in the same change.
+    /// [`Self::create_namespace_with`] acting for `actor`, within `budget`
+    /// when the caller has one: a principal creates only with the right to
+    /// create namespaces, and becomes admin of what it created in the same
+    /// change.
     #[cfg(feature = "tenancy")]
     pub(super) fn create_namespace_as(
         &self,
         actor: Option<PrincipalId>,
         name: &str,
         storage: NamespaceStorage,
+        budget: Option<&QueryBudget>,
     ) -> Result<(), DatabaseError> {
         validate_namespace_name(name).map_err(|e| DatabaseError::NamespaceRefused {
             name: name.to_owned(),
@@ -154,6 +158,7 @@ impl Database {
                 token,
                 storage,
             },
+            budget,
         )?;
         let id = metadata::namespace_by_name(deployment, name)?
             .ok_or_else(|| DatabaseError::NamespaceExists(name.to_owned()))?;
@@ -173,16 +178,17 @@ impl Database {
     /// works in, which is dropped from another; the write path's errors.
     #[cfg(feature = "tenancy")]
     pub fn drop_namespace(&self, name: &str) -> Result<(), DatabaseError> {
-        self.drop_namespace_as(None, name)
+        self.drop_namespace_as(None, name, None)
     }
 
     /// [`Self::drop_namespace`] acting for `actor`, which needs admin on the
-    /// namespace.
+    /// namespace, within `budget` when the caller has one.
     #[cfg(feature = "tenancy")]
     pub(super) fn drop_namespace_as(
         &self,
         actor: Option<PrincipalId>,
         name: &str,
+        budget: Option<&QueryBudget>,
     ) -> Result<(), DatabaseError> {
         let found = metadata::namespace_by_name(self.engine.deployment(), name)?;
         self.refuse_unless_admin(actor.as_ref(), found)?;
@@ -194,11 +200,12 @@ impl Database {
         if id == self.engine.namespace() {
             return Err(DatabaseError::NamespaceInUse(name.to_owned()));
         }
+        // The drop names the namespace found here: one created under the
+        // name after it is not the one dropped.
         self.propose_command_as(
             actor,
-            MetadataCommand::DropNamespace {
-                name: name.to_owned(),
-            },
+            MetadataCommand::DropNamespace { namespace: id },
+            budget,
         )?;
         // A concurrent drop of the same namespace the log ordered first
         // leaves the same outcome: the namespace is gone.
@@ -220,29 +227,28 @@ impl Database {
         name: &str,
         change: NamespaceStorage,
     ) -> Result<(), DatabaseError> {
-        self.set_namespace_storage_as(None, name, change)
+        self.set_namespace_storage_as(None, name, change, None)
     }
 
     /// [`Self::set_namespace_storage`] acting for `actor`, which needs admin
-    /// on the namespace.
+    /// on the namespace, within `budget` when the caller has one.
     #[cfg(feature = "tenancy")]
     fn set_namespace_storage_as(
         &self,
         actor: Option<PrincipalId>,
         name: &str,
         change: NamespaceStorage,
+        budget: Option<&QueryBudget>,
     ) -> Result<(), DatabaseError> {
         let found = metadata::namespace_by_name(self.engine.deployment(), name)?;
         self.refuse_unless_admin(actor.as_ref(), found)?;
-        if found.is_none() {
+        let Some(namespace) = found else {
             return Err(DatabaseError::UnknownNamespace(name.to_owned()));
-        }
+        };
         self.propose_command_as(
             actor,
-            MetadataCommand::SetNamespaceStorage {
-                name: name.to_owned(),
-                change,
-            },
+            MetadataCommand::SetNamespaceStorage { namespace, change },
+            budget,
         )
     }
 
@@ -352,8 +358,9 @@ impl coordinode_query::executor::namespaces::NamespaceCatalog for Database {
         actor: Option<&PrincipalId>,
         name: &str,
         storage: NamespaceStorage,
+        budget: &QueryBudget,
     ) -> Result<CatalogOutcome, CatalogFailure> {
-        match self.create_namespace_as(actor.cloned(), name, storage) {
+        match self.create_namespace_as(actor.cloned(), name, storage, Some(budget)) {
             Ok(()) => Ok(CatalogOutcome::Changed),
             Err(DatabaseError::NamespaceExists(_)) => Ok(CatalogOutcome::AlreadySo),
             Err(e) => Err(Box::new(e)),
@@ -365,16 +372,18 @@ impl coordinode_query::executor::namespaces::NamespaceCatalog for Database {
         actor: Option<&PrincipalId>,
         name: &str,
         change: NamespaceStorage,
+        budget: &QueryBudget,
     ) -> Result<(), CatalogFailure> {
-        Ok(self.set_namespace_storage_as(actor.cloned(), name, change)?)
+        Ok(self.set_namespace_storage_as(actor.cloned(), name, change, Some(budget))?)
     }
 
     fn drop_namespace(
         &self,
         actor: Option<&PrincipalId>,
         name: &str,
+        budget: &QueryBudget,
     ) -> Result<CatalogOutcome, CatalogFailure> {
-        match self.drop_namespace_as(actor.cloned(), name) {
+        match self.drop_namespace_as(actor.cloned(), name, Some(budget)) {
             Ok(()) => Ok(CatalogOutcome::Changed),
             Err(DatabaseError::UnknownNamespace(_)) => Ok(CatalogOutcome::AlreadySo),
             Err(e) => Err(Box::new(e)),
