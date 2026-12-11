@@ -10,8 +10,10 @@ use std::time::Instant;
 
 /// Record that `stage` took the time since `since`.
 pub fn record(stage: &'static str, since: Instant) {
-    metrics::histogram!("coordinode_stage_duration_seconds", "stage" => stage)
-        .record(since.elapsed().as_secs_f64());
+    // Taken first: the receiver of `.record` is evaluated before its
+    // argument, so the series lookup would otherwise count as the stage.
+    let elapsed = since.elapsed().as_secs_f64();
+    metrics::histogram!("coordinode_stage_duration_seconds", "stage" => stage).record(elapsed);
 }
 
 /// The way of one slow write through a member, by consensus log index: each
@@ -112,11 +114,13 @@ pub mod trace {
 /// Record that `stage`, called from `caller`, took the time since `since`:
 /// the same stage told apart by where it is called from.
 pub fn record_from(stage: &'static str, caller: &std::panic::Location<'_>, since: Instant) {
+    // Taken before the label is formatted and the series looked up.
+    let elapsed = since.elapsed().as_secs_f64();
     let caller = format!("{}:{}", caller.file(), caller.line());
     metrics::histogram!(
         "coordinode_stage_duration_seconds",
         "stage" => stage,
         "caller" => caller
     )
-    .record(since.elapsed().as_secs_f64());
+    .record(elapsed);
 }
