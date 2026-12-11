@@ -142,6 +142,25 @@ fn repeated_calls_count_through_kept_handles_and_unknown_paths_are_not_kept() {
     );
 }
 
+/// A diagnostic build tells the client how long this layer held the call,
+/// in microseconds; an ordinary build sends no such header.
+#[tokio::test]
+async fn the_server_interval_is_reported_only_by_a_diagnostic_build() {
+    let response = call(Respond(Vec::new())).await;
+    let reported = response.headers().get("x-coordinode-server-us");
+    if cfg!(feature = "stage-timing") {
+        let micros: u64 = reported
+            .expect("a diagnostic build reports the interval")
+            .to_str()
+            .expect("ascii")
+            .parse()
+            .expect("microseconds");
+        assert!(micros < 60_000_000, "{micros}");
+    } else {
+        assert!(reported.is_none());
+    }
+}
+
 /// A request forwarded to the leader comes back with the hop count the
 /// forwarding handler set; the layer must not overwrite it with zero.
 #[tokio::test]

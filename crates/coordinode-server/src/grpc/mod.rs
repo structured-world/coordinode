@@ -33,6 +33,9 @@ const HEADER_NODE: &str = "x-coordinode-node";
 const HEADER_HOPS: &str = "x-coordinode-hops";
 const HEADER_LOAD: &str = "x-coordinode-load";
 const HEADER_LEADER: &str = "x-coordinode-leader";
+/// The call's interval in this layer, in microseconds (diagnostic builds).
+#[cfg(feature = "stage-timing")]
+const HEADER_SERVER_US: &str = "x-coordinode-server-us";
 
 /// Who leads the group, as a member sees it when it answers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -182,13 +185,16 @@ where
             Some(handles) => CallMethod::Known(handles),
             None => CallMethod::New(path.to_owned()),
         };
+        // Started before the inner service sees the request, so the work
+        // it does inside `call` is counted too.
+        let started = std::time::Instant::now();
         NodeInfoFuture {
             inner: self.inner.call(req),
             node: self.node.clone(),
             leadership: self.leadership.clone(),
             methods: Arc::clone(&self.methods),
             method,
-            started: std::time::Instant::now(),
+            started,
         }
     }
 }
@@ -218,7 +224,16 @@ where
         let this = self.project();
         match this.inner.poll(cx) {
             Poll::Ready(Ok(mut response)) => {
+                let elapsed = this.started.elapsed();
                 let headers = response.headers_mut();
+
+                // The diagnostic build reports this call's own interval, so
+                // a client can set it against its time for the same call.
+                #[cfg(feature = "stage-timing")]
+                headers.insert(
+                    http::header::HeaderName::from_static(HEADER_SERVER_US),
+                    http::HeaderValue::from(u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX)),
+                );
 
                 // x-coordinode-node: this node's numeric ID
                 headers.insert(
@@ -279,9 +294,7 @@ where
                     }
                     CallMethod::Done => return Poll::Ready(Ok(response)),
                 };
-                handles
-                    .duration
-                    .record(this.started.elapsed().as_secs_f64());
+                handles.duration.record(elapsed.as_secs_f64());
                 if let Some(code) = code {
                     metrics::counter!(
                         "coordinode_grpc_errors_total",
