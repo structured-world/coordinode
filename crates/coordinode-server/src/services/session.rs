@@ -250,7 +250,14 @@ impl SessionServiceTrait for SessionSvc {
                 if withhold.holds(request_id, &event) {
                     continue;
                 }
-                let history = cluster.as_ref().and_then(|node| node.history());
+                // Only a commit's position is qualified by the history; a
+                // row or cursor frame does not read it.
+                let history = match event {
+                    SessionEvent::Committed { .. } => {
+                        cluster.as_ref().and_then(|node| node.history())
+                    }
+                    _ => None,
+                };
                 if frame_tx
                     .send(Outgoing::free(Ok(event_to_frame(
                         request_id, event, history,
