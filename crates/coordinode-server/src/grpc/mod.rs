@@ -282,6 +282,29 @@ where
         match this.inner.poll(cx) {
             Poll::Ready(Ok(mut response)) => {
                 let elapsed = this.started.elapsed();
+
+                // A slow call is printed with the stages its handler marked.
+                #[cfg(feature = "stage-timing")]
+                {
+                    use coordinode_storage::stage_timing::slow;
+                    if slow::is_slow(elapsed) {
+                        // The wall clock stands decades past the epoch, far
+                        // beyond any call's length.
+                        let wall_start =
+                            slow::wall_us() - u64::try_from(elapsed.as_micros()).unwrap_or(0);
+                        let marks = response
+                            .extensions()
+                            .get::<slow::Marks>()
+                            .map(slow::Marks::render)
+                            .unwrap_or_default();
+                        slow::print(
+                            &this.methods.slots[*this.slot].label,
+                            wall_start,
+                            elapsed,
+                            &marks,
+                        );
+                    }
+                }
                 let headers = response.headers_mut();
 
                 // The diagnostic build reports this call's own interval, so

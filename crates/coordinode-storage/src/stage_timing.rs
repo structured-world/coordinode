@@ -111,6 +111,82 @@ pub mod trace {
     }
 }
 
+/// The way of one slow call: where its time went, printed with its start on
+/// the wall clock so it can be matched with the client's slow calls. A call
+/// that took at least `COORDINODE_SLOW_CALL_US` (800 by default) is printed
+/// as one `slow-call` line on stderr.
+pub mod slow {
+    use std::sync::OnceLock;
+    use std::time::{Duration, Instant};
+
+    /// Whether a call that took `total` is printed.
+    pub fn is_slow(total: Duration) -> bool {
+        static THRESHOLD: OnceLock<Duration> = OnceLock::new();
+        total
+            >= *THRESHOLD.get_or_init(|| {
+                let us = std::env::var("COORDINODE_SLOW_CALL_US")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(800);
+                Duration::from_micros(us)
+            })
+    }
+
+    /// Now on the wall clock, in microseconds since the epoch.
+    pub fn wall_us() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_micros()).unwrap_or(u64::MAX))
+    }
+
+    /// Stages of one call, each the microseconds from the call's start to
+    /// the moment it passed the stage.
+    #[derive(Debug, Clone)]
+    pub struct Marks {
+        start: Instant,
+        marks: Vec<(&'static str, u64)>,
+    }
+
+    impl Marks {
+        /// Marks counted from `start`.
+        pub fn from(start: Instant) -> Self {
+            Self {
+                start,
+                marks: Vec::with_capacity(8),
+            }
+        }
+
+        /// The call passed `stage` now.
+        pub fn mark(&mut self, stage: &'static str) {
+            let us = u64::try_from(self.start.elapsed().as_micros()).unwrap_or(u64::MAX);
+            self.marks.push((stage, us));
+        }
+
+        /// The time since the call's start.
+        pub fn elapsed(&self) -> Duration {
+            self.start.elapsed()
+        }
+
+        /// The marks as `stage=us` pairs.
+        pub fn render(&self) -> String {
+            let mut line = String::new();
+            for (stage, us) in &self.marks {
+                line.push_str(&format!(" {stage}={us}"));
+            }
+            line
+        }
+    }
+
+    /// Print one slow call: what it was, its start on the wall clock, its
+    /// total and its marks.
+    pub fn print(kind: &str, wall_start_us: u64, total: Duration, marks: &str) {
+        eprintln!(
+            "slow-call kind={kind} wall_us={wall_start_us} total_us={}{marks}",
+            total.as_micros()
+        );
+    }
+}
+
 /// Record that `stage`, called from `caller`, took the time since `since`:
 /// the same stage told apart by where it is called from.
 pub fn record_from(stage: &'static str, caller: &std::panic::Location<'_>, since: Instant) {

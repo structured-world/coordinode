@@ -187,6 +187,13 @@ impl SessionServiceTrait for SessionSvc {
         // transport-agnostic.
         tokio::spawn(self.manager.open_on(peer, engine).run(op_rx, ev_tx.clone()));
 
+        // The diagnostic build follows each request from its frame's receipt
+        // to its last answer handed to the transport.
+        #[cfg(feature = "stage-timing")]
+        let traced = SlowTrace::default();
+        #[cfg(feature = "stage-timing")]
+        let (reader_trace, writer_trace) = (traced.clone(), traced);
+
         // Reader: map each proto frame to a neutral op. A frame with no op, or
         // one whose settings the server cannot honour, is a malformed request,
         // answered directly with an Error event.
@@ -200,6 +207,10 @@ impl SessionServiceTrait for SessionSvc {
             // error: both leave the `while let Ok(Some(_))`.
             while let Ok(Some(frame)) = inbound.message().await {
                 let request_id = frame.request_id;
+                #[cfg(feature = "stage-timing")]
+                if matches!(frame.op, Some(client_frame::Op::Execute(_))) {
+                    reader_trace.received(request_id);
+                }
                 let Some(op) = serve_subscription_op(
                     frame.op,
                     request_id,
@@ -258,6 +269,8 @@ impl SessionServiceTrait for SessionSvc {
                     }
                     _ => None,
                 };
+                #[cfg(feature = "stage-timing")]
+                let last = writer_trace.event(request_id, &event);
                 if frame_tx
                     .send(Outgoing::free(Ok(event_to_frame(
                         request_id, event, history,
@@ -267,6 +280,10 @@ impl SessionServiceTrait for SessionSvc {
                 {
                     break;
                 }
+                #[cfg(feature = "stage-timing")]
+                if last {
+                    writer_trace.sent(request_id);
+                }
             }
         });
 
@@ -274,6 +291,61 @@ impl SessionServiceTrait for SessionSvc {
         Ok(Response::new(Box::pin(
             ReceiverStream::new(frame_rx).map(Outgoing::into_inner),
         )))
+    }
+}
+
+/// Diagnostic builds only: each statement of a session from its frame's
+/// receipt to its last answer handed to the transport, the slow ones printed
+/// with the moment each of their answers reached the writer.
+#[cfg(feature = "stage-timing")]
+#[derive(Clone, Default)]
+struct SlowTrace(
+    Arc<
+        parking_lot::Mutex<
+            rustc_hash::FxHashMap<u64, (u64, coordinode_storage::stage_timing::slow::Marks)>,
+        >,
+    >,
+);
+
+#[cfg(feature = "stage-timing")]
+impl SlowTrace {
+    /// The statement `request_id` was received now.
+    fn received(&self, request_id: u64) {
+        use coordinode_storage::stage_timing::slow;
+        let start = (
+            slow::wall_us(),
+            slow::Marks::from(std::time::Instant::now()),
+        );
+        self.0.lock().insert(request_id, start);
+    }
+
+    /// An answer to `request_id` reached the writer; whether it is its last.
+    fn event(&self, request_id: u64, event: &SessionEvent) -> bool {
+        let (stage, last) = match event {
+            SessionEvent::CursorOpen { .. } => ("open", false),
+            SessionEvent::Rows { .. } => ("rows", false),
+            SessionEvent::CursorEnd { .. } => ("end", true),
+            SessionEvent::Committed { .. } => ("committed", true),
+            SessionEvent::Error(_) => ("error", true),
+            SessionEvent::ConnectionStatus { .. } => return false,
+        };
+        if let Some((_, marks)) = self.0.lock().get_mut(&request_id) {
+            marks.mark(stage);
+        }
+        last
+    }
+
+    /// The last answer to `request_id` was handed to the transport.
+    fn sent(&self, request_id: u64) {
+        use coordinode_storage::stage_timing::slow;
+        let Some((wall, mut marks)) = self.0.lock().remove(&request_id) else {
+            return;
+        };
+        marks.mark("sent");
+        let total = marks.elapsed();
+        if slow::is_slow(total) {
+            slow::print("session", wall, total, &marks.render());
+        }
     }
 }
 

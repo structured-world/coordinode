@@ -1460,6 +1460,8 @@ impl query::cypher_service_server::CypherService for CypherServiceImpl {
     ) -> Result<Response<query::ExecuteCypherResponse>, Status> {
         // The statement's time counts from here, its wait for a slot included.
         let received = std::time::Instant::now();
+        #[cfg(feature = "stage-timing")]
+        let mut marks = coordinode_storage::stage_timing::slow::Marks::from(received);
         let transport_deadline = grpc_deadline(request.metadata());
         let deadline = self.executor.statement_deadline(
             received,
@@ -1500,7 +1502,10 @@ impl query::cypher_service_server::CypherService for CypherServiceImpl {
         // The deadline, slot and namespace binding, apart from what the
         // transport did before the handler ran.
         #[cfg(feature = "stage-timing")]
-        coordinode_storage::stage_timing::record("grpc.prepare", received);
+        {
+            coordinode_storage::stage_timing::record("grpc.prepare", received);
+            marks.mark("prepared");
+        }
 
         let start = std::time::Instant::now();
 
@@ -1512,7 +1517,10 @@ impl query::cypher_service_server::CypherService for CypherServiceImpl {
             .await
             .map_err(db_error_to_status)?;
         #[cfg(feature = "stage-timing")]
-        coordinode_storage::stage_timing::record("grpc.admit", start);
+        {
+            coordinode_storage::stage_timing::record("grpc.admit", start);
+            marks.mark("admitted");
+        }
         let (admitted, requested) = match admitted {
             Admission::Run(admitted) => (admitted, requested),
             Admission::Forward(leader_id) => {
@@ -1564,7 +1572,10 @@ impl query::cypher_service_server::CypherService for CypherServiceImpl {
             match super::blocking(|| {
                 // How long leaving the worker took before the call ran.
                 #[cfg(feature = "stage-timing")]
-                coordinode_storage::stage_timing::record("grpc.handoff", handing);
+                {
+                    coordinode_storage::stage_timing::record("grpc.handoff", handing);
+                    marks.mark("handed");
+                }
                 executor.execute(&req.query, params, source_ctx.as_ref(), &admitted)
             }) {
                 Ok(result) => result,
@@ -1587,7 +1598,10 @@ impl query::cypher_service_server::CypherService for CypherServiceImpl {
             }
         };
         #[cfg(feature = "stage-timing")]
-        coordinode_storage::stage_timing::record("grpc.execute", executing);
+        {
+            coordinode_storage::stage_timing::record("grpc.execute", executing);
+            marks.mark("executed");
+        }
         #[cfg(feature = "stage-timing")]
         let responding = std::time::Instant::now();
         let result_rows = exec_result.rows;
@@ -1634,9 +1648,11 @@ impl query::cypher_service_server::CypherService for CypherServiceImpl {
         {
             coordinode_storage::stage_timing::record("grpc.respond", responding);
             coordinode_storage::stage_timing::record("grpc.handler", start);
+            marks.mark("responded");
         }
 
-        Ok(Response::new(query::ExecuteCypherResponse {
+        #[cfg_attr(not(feature = "stage-timing"), expect(unused_mut))]
+        let mut response = Response::new(query::ExecuteCypherResponse {
             columns,
             rows: proto_rows,
             stats: Some(query::QueryStats {
@@ -1652,7 +1668,12 @@ impl query::cypher_service_server::CypherService for CypherServiceImpl {
                 commit_ts: write_stats.commit_ts.unwrap_or(0),
                 read_as_of_ts,
             }),
-        }))
+        });
+        // The handler's stages, for the transport layer to print with its
+        // own interval when the call is slow.
+        #[cfg(feature = "stage-timing")]
+        response.extensions_mut().insert(marks);
+        Ok(response)
     }
 
     async fn explain_cypher(
