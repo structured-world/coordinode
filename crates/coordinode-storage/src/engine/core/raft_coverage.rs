@@ -322,6 +322,32 @@ impl Deployment {
             .map(|_| ())
     }
 
+    /// Whether `mutations` carry a metadata command of a namespace the
+    /// catalog no longer holds live.
+    ///
+    /// # Errors
+    ///
+    /// The catalog cannot be read, or a live namespace's trees cannot be
+    /// opened.
+    fn commands_dropped_namespace(&self, mutations: &[Mutation]) -> StorageResult<bool> {
+        let mut namespace = None;
+        for mutation in mutations {
+            match mutation {
+                Mutation::Namespace(id) => namespace = Some(*id),
+                Mutation::Command(_) if mutation.requires_namespace() => {
+                    let Some(id) = namespace else { continue };
+                    match self.namespace_set(id) {
+                        Ok(_) => {}
+                        Err(StorageError::UnknownNamespace { .. }) => return Ok(true),
+                        Err(e) => return Err(e),
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(false)
+    }
+
     /// Apply proposal `sub` of log entry `index` at `commit_ts`, with its
     /// coverage marker, into every tree the proposal touches except those
     /// `skip` says already hold it. Returns how many mutations landed.
@@ -390,6 +416,21 @@ impl Deployment {
                 };
                 decided.as_slice()
             }
+        };
+        // A namespace's metadata command ordered after its namespace's drop
+        // has nothing left to decide against: the whole unit applies as
+        // skipped, as a replay of the entry does again, its rows left out as
+        // the rows of a dropped namespace always are.
+        let gone_mark;
+        let mutations = if self.commands_dropped_namespace(mutations)? {
+            gone_mark = [Mutation::Put {
+                partition: coordinode_core::txn::proposal::PartitionId::Deployment,
+                key: crate::engine::operations::skipped_unit_key(at),
+                value: Vec::new(),
+            }];
+            &gone_mark[..]
+        } else {
+            mutations
         };
         // Derive before choosing partitions: DERIVED entries are read from
         // the unit's own data effects, which a partition that already holds

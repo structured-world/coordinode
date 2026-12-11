@@ -334,6 +334,84 @@ fn create(log: &mut Log<'_>, name: &str) -> NamespaceId {
         .expect("created")
 }
 
+/// A namespace's metadata command ordered in the log after the DROP of its
+/// namespace applies as a skipped unit, on its first apply and on a replay
+/// of the same entry after the store reopens: the namespace's command is
+/// left out whole, as its rows are, and the proposal beside it in the same
+/// entry applies. Before, the apply failed and stopped the state machine.
+#[test]
+fn a_command_of_a_dropped_namespace_applies_as_a_skipped_unit() {
+    let dir = TempDir::new().unwrap();
+    let late = [Mutation::Command(MetadataCommand::RegisterFields {
+        names: vec!["late".into()],
+    })];
+    let (gone, kept, at, ts) = {
+        let (engine, oracle) = open(&dir);
+        let mut log = Log {
+            engine: &engine,
+            oracle,
+            index: 0,
+        };
+        let gone = create(&mut log, "gone");
+        let kept = create(&mut log, "kept");
+        assert!(!log.command(
+            None,
+            MetadataCommand::DropNamespace {
+                name: "gone".into()
+            }
+        ));
+        let unit = [Mutation::Namespace(gone), late[0].clone()];
+        let ts = log.oracle.next().as_raw();
+        let at = LogPosition {
+            index: log.index + 1,
+            sub: 0,
+        };
+        engine
+            .apply_raft_proposal(&unit, ts, at.index, at.sub, |_| false)
+            .expect("a command of a dropped namespace is not a storage fault");
+        assert!(crate::engine::operations::unit_skipped(&engine, at).unwrap());
+        // The next proposal of the same entry, in a live namespace, applies.
+        engine
+            .apply_raft_proposal(
+                &[
+                    Mutation::Namespace(kept),
+                    Mutation::Put {
+                        partition: PartitionId::Node,
+                        key: KEY.to_vec(),
+                        value: b"v".to_vec(),
+                    },
+                ],
+                ts,
+                at.index,
+                1,
+                |_| false,
+            )
+            .expect("the proposal beside it applies");
+        assert!(holds(
+            &engine.deployment().engine(kept).unwrap(),
+            Partition::Node
+        ));
+        (gone, kept, at, ts)
+    };
+    // The same entry replayed on the reopened store is skipped again.
+    let engine = crate::engine::core::Deployment::open_with_oracle(
+        &config(&dir),
+        Arc::new(TimestampOracle::new()),
+    )
+    .unwrap();
+    engine
+        .apply_raft_proposal(
+            &[Mutation::Namespace(gone), late[0].clone()],
+            ts,
+            at.index,
+            at.sub,
+            |_| false,
+        )
+        .expect("the replay of the entry is not a storage fault");
+    assert!(crate::engine::operations::unit_skipped(&engine, at).unwrap());
+    assert!(holds(&engine.engine(kept).unwrap(), Partition::Node));
+}
+
 fn grant_cmd(namespace: &str, grantee: GranteeName, role: NamespaceRole) -> MetadataCommand {
     MetadataCommand::GrantAccess {
         namespace: namespace.into(),
