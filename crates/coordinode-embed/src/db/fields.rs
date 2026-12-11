@@ -81,6 +81,7 @@ fn registration_refusal(e: ProposalError) -> DictionaryError {
             used_bytes,
             hard_limit_bytes,
         },
+        ProposalError::NamespaceDropped(namespace) => DictionaryError::NamespaceDropped(namespace),
         other => DictionaryError::Registration(other.to_string()),
     }
 }

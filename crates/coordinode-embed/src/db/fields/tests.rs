@@ -130,6 +130,22 @@ fn a_registration_behind_a_held_lock_ends_with_its_statement() {
         .expect("bind once the lock is free");
 }
 
+/// A registration or label binding whose namespace was dropped ahead of it
+/// in the log reaches the statement as the unknown namespace it is, through
+/// the conversions a publication's or a write's statement takes, not as an
+/// untyped dictionary failure the server answers INTERNAL.
+#[test]
+fn a_registration_of_a_dropped_namespace_is_an_unknown_namespace() {
+    let gone = coordinode_core::namespace::NamespaceId::from_raw(34);
+    let refused: coordinode_query::executor::runner::ExecutionError =
+        registration_refusal(ProposalError::NamespaceDropped(gone)).into();
+    let refused = crate::DatabaseError::from(refused);
+    assert!(
+        matches!(refused, crate::DatabaseError::UnknownNamespace(_)),
+        "{refused:?}"
+    );
+}
+
 /// The refusal reaches the statement as the not-leader refusal every write
 /// off the leader gets, not as a dictionary failure.
 #[test]

@@ -130,7 +130,6 @@ pub struct Response {
     /// The proposals of the entry, by position, left out whole because
     /// they carried a metadata command of a namespace dropped ahead of them,
     /// each with that namespace's raw id.
-    #[serde(default)]
     pub dropped: Vec<(u32, u64)>,
 }
 

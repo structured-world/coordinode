@@ -332,35 +332,6 @@ impl Deployment {
             .map(|_| ())
     }
 
-    /// The namespace, no longer live in the catalog, whose metadata command
-    /// `mutations` carry; `None` when every command's namespace is live.
-    ///
-    /// # Errors
-    ///
-    /// The catalog cannot be read, or a live namespace's trees cannot be
-    /// opened.
-    fn dropped_namespace_of_command(
-        &self,
-        mutations: &[Mutation],
-    ) -> StorageResult<Option<NamespaceId>> {
-        let mut namespace = None;
-        for mutation in mutations {
-            match mutation {
-                Mutation::Namespace(id) => namespace = Some(*id),
-                Mutation::Command(_) if mutation.requires_namespace() => {
-                    let Some(id) = namespace else { continue };
-                    match self.namespace_set(id) {
-                        Ok(_) => {}
-                        Err(StorageError::UnknownNamespace { .. }) => return Ok(Some(id)),
-                        Err(e) => return Err(e),
-                    }
-                }
-                _ => {}
-            }
-        }
-        Ok(None)
-    }
-
     /// Apply proposal `sub` of log entry `index` at `commit_ts`, with its
     /// coverage marker, into every tree the proposal touches except those
     /// `skip` says already hold it. Returns how many mutations landed.
@@ -448,22 +419,6 @@ impl Deployment {
                 decided.as_slice()
             }
         };
-        // A namespace's metadata command ordered after its namespace's drop
-        // has nothing left to decide against: the whole unit applies as
-        // skipped, as a replay of the entry does again, its rows left out as
-        // the rows of a dropped namespace always are.
-        let gone_mark;
-        let dropped = self.dropped_namespace_of_command(mutations)?;
-        let mutations = if dropped.is_some() {
-            gone_mark = [Mutation::Put {
-                partition: coordinode_core::txn::proposal::PartitionId::Deployment,
-                key: crate::engine::operations::skipped_unit_key(at),
-                value: Vec::new(),
-            }];
-            &gone_mark[..]
-        } else {
-            mutations
-        };
         // Derive before choosing partitions: DERIVED entries are read from
         // the unit's own data effects, which a partition that already holds
         // the entry skips. A data tree ahead of the index tree must not cost
@@ -503,23 +458,32 @@ impl Deployment {
                 .collect();
             let landed = writes(&kept);
             let staged = self.applied_feed.stage(index, commit_ts, &kept);
-            if landed > 0 {
-                self.apply_proposal_covered(&kept, commit_ts, Some(mark), actor)?;
-            }
+            let dropped = if landed > 0 {
+                self.apply_proposal_covered(&kept, commit_ts, Some(mark), actor)?
+            } else {
+                None
+            };
             staged.publish();
             self.note_raft_applied(index, commit_ts);
-            Ok(RaftApplied { landed, dropped })
+            Ok(RaftApplied {
+                landed: if dropped.is_some() { 0 } else { landed },
+                dropped,
+            })
         } else {
             // Staged before the write lands: a reader that sees it is told
             // the derived indexes may not hold it yet.
             let staged = self.applied_feed.stage(index, commit_ts, mutations);
-            self.apply_proposal_covered(mutations, commit_ts, Some(mark), actor)?;
+            let dropped = self.apply_proposal_covered(mutations, commit_ts, Some(mark), actor)?;
             #[cfg(test)]
             self.applied_feed.pause_after_write();
             staged.publish();
             self.note_raft_applied(index, commit_ts);
             Ok(RaftApplied {
-                landed: writes(mutations),
+                landed: if dropped.is_some() {
+                    0
+                } else {
+                    writes(mutations)
+                },
                 dropped,
             })
         }

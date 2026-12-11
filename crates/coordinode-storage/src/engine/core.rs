@@ -9515,13 +9515,18 @@ impl Deployment {
 
     /// `actor` is the principal the unit acts for, its grants already
     /// checked: a command it carries is decided on its behalf.
+    ///
+    /// Returns the namespace whose drop left the unit out: on the log's
+    /// path, a command of a namespace dropped ahead of it in the log has
+    /// nothing to be decided against, so the whole unit applies as skipped,
+    /// on every replay alike, only its skip mark landing under `cover`.
     fn apply_proposal_covered(
         &self,
         mutations: &[Mutation],
         commit_ts: u64,
         cover: Option<coverage::Mark>,
         actor: Option<&coordinode_core::access::PrincipalId>,
-    ) -> StorageResult<()> {
+    ) -> StorageResult<Option<NamespaceId>> {
         // DERIVED entries are derived from the unit itself and land in the
         // same batch, under the same coverage marker, as the data they index.
         let mutations =
@@ -9529,13 +9534,34 @@ impl Deployment {
         let mutations = mutations.as_ref();
         if mutations.iter().any(|m| matches!(m, Mutation::Command(_))) {
             let _decisions = self.metadata_exclusive();
-            let (effects, dictionary) = self.decide_commands(mutations, commit_ts, actor)?;
+            let (effects, dictionary) = match self.decide_commands(mutations, commit_ts, actor) {
+                Ok(decided) => decided,
+                Err(StorageError::UnknownNamespace { namespace }) => {
+                    let Some(mark) = cover.filter(|m| m.domain == coverage::Domain::Raft) else {
+                        return Err(StorageError::UnknownNamespace { namespace });
+                    };
+                    let skipped = [Mutation::Put {
+                        partition: coordinode_core::txn::proposal::PartitionId::Deployment,
+                        key: crate::engine::operations::skipped_unit_key(
+                            coordinode_core::txn::operation::LogPosition {
+                                index: mark.index,
+                                sub: mark.sub,
+                            },
+                        ),
+                        value: Vec::new(),
+                    }];
+                    self.apply_effects_covered(&skipped, commit_ts, cover)?;
+                    return Ok(Some(namespace));
+                }
+                Err(e) => return Err(e),
+            };
             self.apply_effects_covered(&effects, commit_ts, cover)?;
             self.note_dictionary(dictionary);
             self.note_catalog(&effects);
-            return Ok(());
+            return Ok(None);
         }
-        self.apply_effects_covered(mutations, commit_ts, cover)
+        self.apply_effects_covered(mutations, commit_ts, cover)?;
+        Ok(None)
     }
 
     /// Apply `mutations`, none of them a metadata command, as one batch at

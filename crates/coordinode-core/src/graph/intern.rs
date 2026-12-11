@@ -141,6 +141,10 @@ pub enum DictionaryError {
         /// The member the group last named leader.
         leader_id: Option<u64>,
     },
+    /// The namespace the bindings were asked for was dropped ahead of them
+    /// in the log: nothing was published.
+    #[error("field registration failed: {0} was dropped")]
+    NamespaceDropped(crate::namespace::NamespaceId),
     /// The authority did not publish the bindings asked for: the proposal
     /// failed, or its application rejected them.
     #[error("field registration failed: {0}")]

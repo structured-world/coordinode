@@ -563,6 +563,13 @@ impl From<coordinode_core::graph::intern::DictionaryError> for ExecutionError {
             coordinode_core::graph::intern::DictionaryError::Stopped(stop) => {
                 ExecutionError::Budget(stop)
             }
+            // The namespace's catalog holds it no more: as any write of a
+            // dropped namespace is refused.
+            coordinode_core::graph::intern::DictionaryError::NamespaceDropped(namespace) => {
+                ExecutionError::Storage(coordinode_storage::error::StorageError::UnknownNamespace {
+                    namespace,
+                })
+            }
             // The typed refusal a commit past the limit gives.
             coordinode_core::graph::intern::DictionaryError::CapacityExhausted {
                 endpoint_id,
