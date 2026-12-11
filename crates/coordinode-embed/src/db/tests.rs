@@ -2693,7 +2693,31 @@ fn keyset_pageable_classifies_the_plan_that_runs() {
         "a range is not a point lookup"
     );
 
-    // Dropping the index makes the same cached queries label scans again.
+    // Once the point read has run, its kept template answers the question;
+    // it still says point lookup.
+    db.execute_cypher_with_params(
+        by_pattern,
+        std::collections::HashMap::from([(
+            "name".to_string(),
+            coordinode_core::graph::types::Value::String("ann".into()),
+        )]),
+    )
+    .expect("point read");
+    let cached = db.cached_plan(by_pattern).expect("cached");
+    assert!(
+        cached
+            .point
+            .as_ref()
+            .is_some_and(|slot| slot.read().is_some()),
+        "the point read kept its template"
+    );
+    assert!(
+        !db.keyset_pageable(by_pattern),
+        "a warm template is a point lookup"
+    );
+
+    // Dropping the index makes the same cached queries label scans again:
+    // the template no longer holds, and the exact path decides.
     db.execute_cypher("DROP INDEX user_name")
         .expect("drop index");
     assert!(

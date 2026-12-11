@@ -3338,7 +3338,18 @@ impl Database {
         // Index selection, applied when the plan runs, can turn the scan into
         // an index point lookup, which reads no pages to resume by.
         self.cached_plan(query).is_ok_and(|cached| {
-            Self::spine_is_keyset_pageable(&cached.plan.root)
+            if !Self::spine_is_keyset_pageable(&cached.plan.root) {
+                return false;
+            }
+            // A kept point template that still holds is the IndexScan this
+            // statement runs as, checked by its index alone; without one the
+            // scan is classified as index selection will rewrite it.
+            let warm = cached.point.as_ref().is_some_and(|slot| {
+                slot.read()
+                    .as_ref()
+                    .is_some_and(|t| t.holds(&self.index_registry))
+            });
+            !warm
                 && !planner::spine_scan_becomes_index_scan(&cached.plan.root, &self.index_registry)
         })
     }
