@@ -6,7 +6,7 @@
 //! without it until it ends. Whoever makes such a change takes a
 //! [`Deployment::snapshot_boundary`](crate::engine::core::Deployment::snapshot_boundary)
 //! after it and waits for the transactions opened at or before it to end
-//! ([`Deployment::await_transactions_through`](crate::engine::core::Deployment::await_transactions_through)),
+//! ([`StorageEngine::await_transactions_through`](crate::engine::core::StorageEngine::await_transactions_through)),
 //! the way PostgreSQL's concurrent index build waits for older snapshots.
 //!
 //! A snapshot pin does not mark a transaction's life: a statement repins at

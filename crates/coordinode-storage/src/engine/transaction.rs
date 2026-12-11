@@ -414,7 +414,7 @@ pub struct Transaction<'a> {
     /// exact version condition stated for them in `expected_versions`, not
     /// the snapshot.
     accepted_writes: Vec<(Partition, Vec<u8>)>,
-    /// Records read for update ([`Self::read_for_update`]), each with the
+    /// Records read for update ([`Self::protect_read`]), each with the
     /// first sequence number whose writes its read could not have seen: the
     /// commit is refused when any was written from there on, before the read
     /// or after it.
@@ -737,8 +737,8 @@ impl TransactionState {
     }
 
     /// Make the next statement read for update, or stop doing so: each
-    /// record it reads stays protected until the commit
-    /// ([`Transaction::read_for_update`]).
+    /// node it reads stays protected until the commit
+    /// ([`Transaction::protect_read`]).
     pub fn read_for_update(&mut self, on: bool) {
         self.reading_for_update = on;
     }
@@ -2623,7 +2623,7 @@ impl<'a> Transaction<'a> {
     }
 
     /// Leave the open transactions a schema change waits for
-    /// ([`Deployment::await_transactions_through`](crate::engine::core::Deployment::await_transactions_through)),
+    /// ([`StorageEngine::await_transactions_through`](crate::engine::core::StorageEngine::await_transactions_through)),
     /// when this transaction has staged nothing: a statement that waits for
     /// the index build it started would otherwise wait for itself. A
     /// transaction holding staged writes stays, since an index built past it

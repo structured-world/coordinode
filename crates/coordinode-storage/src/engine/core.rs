@@ -11238,7 +11238,7 @@ impl Deployment {
 
     /// Allocate a seqno and return it: every snapshot taken before this
     /// call is at or below it, every one taken after is above it. Pair with
-    /// [`Self::await_transactions_through`] to wait for the transactions
+    /// [`StorageEngine::await_transactions_through`] to wait for the transactions
     /// already running when something changed.
     pub fn snapshot_boundary(&self) -> lsm_tree::SeqNo {
         std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
