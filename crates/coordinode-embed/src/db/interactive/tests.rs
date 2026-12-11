@@ -1900,6 +1900,40 @@ fn a_read_only_transaction_reading_for_update_refuses_a_commit_over_a_change() {
     }
 }
 
+/// Only a node the statement read is protected: a value the query names
+/// itself, even an id under columns shaped like a node's, protects nothing,
+/// and the commit goes through over another session's change of that node.
+#[test]
+fn a_read_for_update_protects_no_value_the_query_names_itself() {
+    let (db, _dir) = open();
+    autonomous(
+        &db,
+        "CREATE (:Acct {k: 'a', v: 1}), (:Acct {k: 'b', v: 0}), (:Acct {k: 'c', v: 5})",
+    );
+    let c = read_int(&db, "MATCH (n:Acct {k: 'c'}) RETURN id(n) AS id", "id");
+    let id = db.begin_transaction().expect("begin");
+    db.execute_in_transaction(id, "MATCH (n:Acct {k: 'a'}) RETURN n.v AS v", None)
+        .expect("a first statement");
+    db.execute_in_transaction_with(
+        id,
+        "WITH $c AS x, 'Acct' AS `x.__label__` RETURN x",
+        Some(HashMap::from([(
+            "c".to_owned(),
+            coordinode_core::graph::types::Value::Int(c),
+        )])),
+        &StatementOptions {
+            for_update: true,
+            ..StatementOptions::default()
+        },
+    )
+    .expect("a statement naming C's id");
+    autonomous(&db, "MATCH (n:Acct {k: 'c'}) SET n.v = 6");
+    db.execute_in_transaction(id, "MATCH (n:Acct {k: 'b'}) SET n.v = 1", None)
+        .expect("write B");
+    db.commit_transaction(id)
+        .expect("C was never read: the commit goes through");
+}
+
 /// Reading for update is the caller's choice: an ordinary read of A protects
 /// nothing, and the same transaction commits over a change of A, with a
 /// write or without one (snapshot isolation as before).

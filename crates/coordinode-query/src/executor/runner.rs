@@ -6673,7 +6673,7 @@ fn execute_op(op: &LogicalOp, ctx: &mut ExecutionContext<'_>) -> Result<Vec<Row>
         } => {
             let rows = execute_op(input, ctx)?;
             if ctx.txn.reads_for_update() {
-                protect_yielded_nodes(&rows, ctx);
+                protect_yielded_nodes(input, &rows, ctx);
             }
 
             // text_score guard: `text_score()` relies on `__text_score__`
@@ -6864,7 +6864,7 @@ fn execute_op(op: &LogicalOp, ctx: &mut ExecutionContext<'_>) -> Result<Vec<Row>
         } => {
             let rows = execute_op(input, ctx)?;
             if ctx.txn.reads_for_update() {
-                protect_yielded_nodes(&rows, ctx);
+                protect_yielded_nodes(input, &rows, ctx);
             }
             execute_aggregate(&rows, group_by, aggregates, &ctx.params, &ctx.budget)
         }
@@ -14527,17 +14527,20 @@ fn collect_expr_vars(expr: &crate::plan::expr::Expr, vars: &mut Vec<String>) {
 }
 
 /// Protect, for a statement reading for update, every node `rows` bind:
-/// the rows a projection or an aggregation receives, past every filter,
-/// whatever plan (an index lookup, a scan, an id seek) found them. A node
-/// binding is the variable's id beside its `__label__` column, which only a
-/// node's row carries.
-fn protect_yielded_nodes(rows: &[Row], ctx: &mut ExecutionContext<'_>) {
+/// the rows a projection or an aggregation receives from `input`, past every
+/// filter, whatever plan (an index lookup, a scan, an id seek) found them.
+/// Only the variables an operator of `input` binds to a node it read count;
+/// a value the query names itself protects nothing.
+fn protect_yielded_nodes(input: &LogicalOp, rows: &[Row], ctx: &mut ExecutionContext<'_>) {
+    let mut variables = Vec::new();
+    read_node_variables(input, &mut variables);
+    if variables.is_empty() {
+        return;
+    }
     for row in rows {
-        for key in row.keys() {
-            let Some(variable) = key.strip_suffix(".__label__") else {
-                continue;
-            };
-            if let Some(Value::Int(id)) = row.get(variable) {
+        for variable in &variables {
+            // NULL for a node an OPTIONAL MATCH did not find.
+            if let Some(Value::Int(id)) = row.get(*variable) {
                 // A node id is never negative; the cast keeps its bits.
                 let key = coordinode_core::graph::node::encode_node_key(
                     ctx.shard_id,
@@ -14546,6 +14549,55 @@ fn protect_yielded_nodes(rows: &[Row], ctx: &mut ExecutionContext<'_>) {
                 ctx.txn.protect_read(Partition::Node, &key);
             }
         }
+    }
+}
+
+/// The variables operators of `op` bind to nodes they read from storage,
+/// through every operator that passes rows on. A projection or aggregation
+/// below ends the walk: it protects what it received itself, and the names it
+/// outputs are values, not reads.
+fn read_node_variables<'p>(op: &'p LogicalOp, out: &mut Vec<&'p str>) {
+    match op {
+        LogicalOp::NodeScan { variable, .. } | LogicalOp::IndexScan { variable, .. } => {
+            out.push(variable);
+        }
+        LogicalOp::HnswScan { binding, .. } | LogicalOp::TextIndexScan { binding, .. } => {
+            out.push(binding);
+        }
+        LogicalOp::Traverse {
+            input,
+            target_variable,
+            ..
+        }
+        | LogicalOp::EdgeVectorSearch {
+            input,
+            target_variable,
+            ..
+        } => {
+            read_node_variables(input, out);
+            out.push(target_variable);
+        }
+        LogicalOp::CartesianProduct { left, right } | LogicalOp::LeftOuterJoin { left, right } => {
+            read_node_variables(left, out);
+            read_node_variables(right, out);
+        }
+        LogicalOp::Filter { input, .. }
+        | LogicalOp::VectorFilter { input, .. }
+        | LogicalOp::TextFilter { input, .. }
+        | LogicalOp::EncryptedFilter { input, .. }
+        | LogicalOp::VectorTopK { input, .. }
+        | LogicalOp::MaxSimTopK { input, .. }
+        | LogicalOp::RankFuse { input, .. }
+        | LogicalOp::DocScore { input, .. }
+        | LogicalOp::ShortestPath { input, .. }
+        | LogicalOp::Unwind { input, .. }
+        | LogicalOp::ProcedureCall { input, .. }
+        | LogicalOp::Foreach { input, .. }
+        | LogicalOp::CallSubquery { input, .. }
+        | LogicalOp::Sort { input, .. }
+        | LogicalOp::Limit { input, .. }
+        | LogicalOp::Skip { input, .. } => read_node_variables(input, out),
+        _ => {}
     }
 }
 
