@@ -127,6 +127,11 @@ pub struct Response {
     /// because their principal lacked a right, each with the refusal's
     /// encoded bytes ([`coordinode_core::access::AccessRefusal::encode`]).
     pub refused: Vec<(u32, Vec<u8>)>,
+    /// The proposals of the entry, by position, left out whole because
+    /// they carried a metadata command of a namespace dropped ahead of them,
+    /// each with that namespace's raw id.
+    #[serde(default)]
+    pub dropped: Vec<(u32, u64)>,
 }
 
 impl Response {
@@ -136,7 +141,18 @@ impl Response {
         Self {
             mutations_applied: count,
             refused: Vec::new(),
+            dropped: Vec::new(),
         }
+    }
+
+    /// The dropped namespace that left the proposal at position `sub` of
+    /// the entry out, if one did.
+    #[must_use]
+    pub fn dropped_of(&self, sub: u32) -> Option<coordinode_core::namespace::NamespaceId> {
+        self.dropped
+            .iter()
+            .find(|(at, _)| *at == sub)
+            .map(|(_, id)| coordinode_core::namespace::NamespaceId::from_raw(*id))
     }
 
     /// Why the proposal at position `sub` of the entry was refused, if it
@@ -1932,6 +1948,9 @@ struct DedupEntry {
     /// The refusal its first apply decided, encoded: a duplicate answers
     /// the same.
     refused: Option<Vec<u8>>,
+    /// The dropped namespace its first apply left it out for: a duplicate
+    /// answers the same.
+    dropped: Option<u64>,
 }
 
 /// The version pairs a group recorded, oldest first. A handful over the life
@@ -2546,10 +2565,10 @@ impl CoordinodeStateMachine {
                     .filter(|entry| entry.size == proposal_size)
                     .map(|entry| {
                         entry.seen = Instant::now();
-                        entry.refused.clone()
+                        (entry.refused.clone(), entry.dropped)
                     })
             };
-            if let Some(refused) = repeat {
+            if let Some((refused, dropped)) = repeat {
                 tracing::debug!(
                     proposal_id = proposal_key,
                     "duplicate proposal detected, skipping apply"
@@ -2562,6 +2581,7 @@ impl CoordinodeStateMachine {
                 return Ok(Response {
                     mutations_applied: 0,
                     refused: refused.into_iter().map(|r| (sub, r)).collect(),
+                    dropped: dropped.into_iter().map(|d| (sub, d)).collect(),
                 });
             }
         }
@@ -2575,9 +2595,9 @@ impl CoordinodeStateMachine {
         //
         // Each touched tree records `(index, sub)` in the same batch as the
         // proposal's effects.
-        let count = self
+        let applied = self
             .engine
-            .apply_raft_proposal(
+            .apply_raft_unit(
                 &proposal.mutations,
                 proposal.commit_ts.as_raw(),
                 index,
@@ -2585,6 +2605,7 @@ impl CoordinodeStateMachine {
                 held,
             )
             .map_err(|e| io::Error::other(e.to_string()))?;
+        let (count, dropped) = (applied.landed, applied.dropped.map(|d| d.as_raw()));
         if let Some(ref oracle) = self.oracle
             && proposal.commit_ts.as_raw() > 0
         {
@@ -2615,6 +2636,7 @@ impl CoordinodeStateMachine {
                     size: proposal_size,
                     seen: Instant::now(),
                     refused: refused.clone(),
+                    dropped,
                 },
             );
         }
@@ -2625,6 +2647,7 @@ impl CoordinodeStateMachine {
         Ok(Response {
             mutations_applied: count,
             refused: refused.into_iter().map(|r| (sub, r)).collect(),
+            dropped: dropped.into_iter().map(|d| (sub, d)).collect(),
         })
     }
 
@@ -2834,9 +2857,10 @@ impl RaftStateMachine<TypeConfig> for CoordinodeStateMachine {
                 openraft::entry::EntryPayload::Normal(request) => {
                     // The proposals read the trees they check (unique values,
                     // derived index entries) and write them.
-                    let (total, refused) = in_place(|| -> Result<_, io::Error> {
+                    let (total, refused, dropped) = in_place(|| -> Result<_, io::Error> {
                         let mut total = 0;
                         let mut refused = Vec::new();
+                        let mut dropped = Vec::new();
                         let mut records_pair = false;
                         let mut records_deployment = false;
                         for (sub, proposal) in request.proposals.iter().enumerate() {
@@ -2849,6 +2873,7 @@ impl RaftStateMachine<TypeConfig> for CoordinodeStateMachine {
                                 self.apply_proposal_under(proposal, index, sub, &gate.applies)?;
                             total += r.mutations_applied;
                             refused.extend(r.refused);
+                            dropped.extend(r.dropped);
                             self.applied_commit_ts.fetch_max(
                                 proposal.commit_ts.as_raw(),
                                 core::sync::atomic::Ordering::Release,
@@ -2872,7 +2897,7 @@ impl RaftStateMachine<TypeConfig> for CoordinodeStateMachine {
                         if records_deployment {
                             self.refresh_deployment()?;
                         }
-                        Ok((total, refused))
+                        Ok((total, refused, dropped))
                     })?;
                     let sub = closure_position(request).ok_or_else(|| {
                         io::Error::other(format!("entry {index} carries over 2^32 proposals"))
@@ -2889,6 +2914,7 @@ impl RaftStateMachine<TypeConfig> for CoordinodeStateMachine {
                     Response {
                         mutations_applied: total,
                         refused,
+                        dropped,
                     }
                 }
                 _ => Response::applied(0),

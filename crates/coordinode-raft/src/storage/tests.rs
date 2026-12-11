@@ -801,6 +801,72 @@ fn dedup_skips_duplicate_proposal() {
     assert_eq!(r2.mutations_applied, 0);
 }
 
+/// A metadata command of a namespace dropped ahead of it in the log answers
+/// its proposer that the namespace was dropped, and changes nothing; the
+/// same proposal carried again answers the same. Before, the apply failed
+/// and stopped the state machine.
+#[test]
+fn a_command_of_a_dropped_namespace_answers_its_proposer() {
+    use coordinode_core::txn::proposal::{MetadataCommand, ProposalId};
+
+    let (_dir, engine) = test_engine();
+    let sm = CoordinodeStateMachine::new(Arc::clone(&engine)).expect("open state machine");
+    let proposal = |id: u64, ts: u64, mutations: Vec<Mutation>| RaftProposal {
+        id: ProposalId::from_raw(id),
+        mutations,
+        commit_ts: Timestamp::from_raw(ts),
+        start_ts: Timestamp::from_raw(ts - 1),
+        bypass_rate_limiter: false,
+    };
+    let created = sm
+        .apply_proposal(
+            &proposal(
+                1,
+                100,
+                vec![Mutation::Command(MetadataCommand::CreateNamespace {
+                    name: "gone".into(),
+                    token: coordinode_storage::engine::metadata::namespace_token(),
+                    storage: Default::default(),
+                })],
+            ),
+            1,
+            0,
+        )
+        .unwrap();
+    assert_eq!(created.dropped_of(0), None);
+    let gone = coordinode_storage::engine::metadata::namespace_by_name(&engine, "gone")
+        .unwrap()
+        .expect("created");
+    sm.apply_proposal(
+        &proposal(
+            2,
+            200,
+            vec![Mutation::Command(MetadataCommand::DropNamespace {
+                name: "gone".into(),
+            })],
+        ),
+        2,
+        0,
+    )
+    .unwrap();
+
+    let late = proposal(
+        3,
+        300,
+        vec![
+            Mutation::Namespace(gone),
+            Mutation::Command(MetadataCommand::RegisterFields {
+                names: vec!["late".into()],
+            }),
+        ],
+    );
+    let answered = sm.apply_proposal(&late, 3, 0).expect("not a storage fault");
+    assert_eq!(answered.dropped_of(0), Some(gone));
+    assert_eq!(answered.refusal_of(0), None);
+    let again = sm.apply_proposal(&late, 4, 0).expect("not a storage fault");
+    assert_eq!(again.dropped_of(0), Some(gone), "a duplicate answers alike");
+}
+
 #[test]
 fn dedup_allows_different_size_same_id() {
     // Same proposal ID but different payload size should re-apply

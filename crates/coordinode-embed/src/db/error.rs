@@ -899,6 +899,11 @@ impl From<StorageError> for DatabaseError {
             },
             StorageError::IndexEntry(entry) => Self::IndexEntry(entry),
             StorageError::AccessRefused(refusal) => Self::AccessRefused(refusal),
+            // A write whose namespace was dropped ahead of it: the catalog
+            // holds no live namespace of that id any more.
+            StorageError::UnknownNamespace { namespace } => {
+                Self::UnknownNamespace(format!("#{}", namespace.as_raw()))
+            }
             StorageError::RevisionUnavailable { partition } => {
                 Self::RevisionUnavailable { partition }
             }

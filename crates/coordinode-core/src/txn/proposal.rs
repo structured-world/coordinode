@@ -1297,6 +1297,12 @@ pub enum ProposalError {
     #[error("access refused: {0}")]
     AccessRefused(crate::access::AccessRefusal),
 
+    /// The unit carried a metadata command of a namespace dropped before the
+    /// unit's place in the log: it committed as skipped and changed nothing.
+    /// Definite, not of unknown outcome.
+    #[error("{0} was dropped before the write applied")]
+    NamespaceDropped(crate::namespace::NamespaceId),
+
     /// A targeted storage endpoint reached its hard limit and is no
     /// longer accepting writes. Carries the endpoint id and limit
     /// values so callers can route to a different endpoint, surface

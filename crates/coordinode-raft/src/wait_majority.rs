@@ -406,12 +406,14 @@ async fn submit_batch(
                 // A proposal's position in the entry is its place in the
                 // batch: the entry carries them in this order.
                 for (sub, entry) in batch.into_iter().enumerate() {
-                    let answer = match u32::try_from(sub)
-                        .ok()
-                        .and_then(|sub| response.data.refusal_of(sub))
-                    {
-                        Some(refusal) => Err(ProposalError::AccessRefused(refusal)),
-                        None => Ok(()),
+                    let sub = u32::try_from(sub).ok();
+                    let answer = match (
+                        sub.and_then(|sub| response.data.refusal_of(sub)),
+                        sub.and_then(|sub| response.data.dropped_of(sub)),
+                    ) {
+                        (Some(refusal), _) => Err(ProposalError::AccessRefused(refusal)),
+                        (None, Some(namespace)) => Err(ProposalError::NamespaceDropped(namespace)),
+                        (None, None) => Ok(()),
                     };
                     let _ = entry.response_tx.send(answer);
                 }

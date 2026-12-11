@@ -28,6 +28,16 @@ use crate::error::{StorageError, StorageResult};
 /// a crash left behind when it opens.
 pub(super) const PARTITION_CAPTURE_DIR: &str = "partition-capture";
 
+/// What applying one proposal of a Raft entry did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RaftApplied {
+    /// How many of its mutations landed.
+    pub landed: usize,
+    /// The namespace whose drop, ordered ahead of the unit, left the unit
+    /// out whole; `None` when it was not left out for that.
+    pub dropped: Option<NamespaceId>,
+}
+
 /// Where this node's Raft applies stand: one past the last applied entry,
 /// and, per tree, the entry below which the tree already holds everything
 /// because it was installed from a peer further along.
@@ -322,14 +332,17 @@ impl Deployment {
             .map(|_| ())
     }
 
-    /// Whether `mutations` carry a metadata command of a namespace the
-    /// catalog no longer holds live.
+    /// The namespace, no longer live in the catalog, whose metadata command
+    /// `mutations` carry; `None` when every command's namespace is live.
     ///
     /// # Errors
     ///
     /// The catalog cannot be read, or a live namespace's trees cannot be
     /// opened.
-    fn commands_dropped_namespace(&self, mutations: &[Mutation]) -> StorageResult<bool> {
+    fn dropped_namespace_of_command(
+        &self,
+        mutations: &[Mutation],
+    ) -> StorageResult<Option<NamespaceId>> {
         let mut namespace = None;
         for mutation in mutations {
             match mutation {
@@ -338,14 +351,14 @@ impl Deployment {
                     let Some(id) = namespace else { continue };
                     match self.namespace_set(id) {
                         Ok(_) => {}
-                        Err(StorageError::UnknownNamespace { .. }) => return Ok(true),
+                        Err(StorageError::UnknownNamespace { .. }) => return Ok(Some(id)),
                         Err(e) => return Err(e),
                     }
                 }
                 _ => {}
             }
         }
-        Ok(false)
+        Ok(None)
     }
 
     /// Apply proposal `sub` of log entry `index` at `commit_ts`, with its
@@ -363,6 +376,24 @@ impl Deployment {
         sub: u32,
         skip: impl Fn(TreeId) -> bool,
     ) -> StorageResult<usize> {
+        self.apply_raft_unit(mutations, commit_ts, index, sub, skip)
+            .map(|applied| applied.landed)
+    }
+
+    /// [`Self::apply_raft_proposal`], answering also why the unit took no
+    /// effect when its namespace was dropped ahead of it.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Self::apply_proposal_at`].
+    pub fn apply_raft_unit(
+        &self,
+        mutations: &[Mutation],
+        commit_ts: u64,
+        index: u64,
+        sub: u32,
+        skip: impl Fn(TreeId) -> bool,
+    ) -> StorageResult<RaftApplied> {
         let mark = Mark {
             domain: Domain::Raft,
             index,
@@ -422,7 +453,8 @@ impl Deployment {
         // skipped, as a replay of the entry does again, its rows left out as
         // the rows of a dropped namespace always are.
         let gone_mark;
-        let mutations = if self.commands_dropped_namespace(mutations)? {
+        let dropped = self.dropped_namespace_of_command(mutations)?;
+        let mutations = if dropped.is_some() {
             gone_mark = [Mutation::Put {
                 partition: coordinode_core::txn::proposal::PartitionId::Deployment,
                 key: crate::engine::operations::skipped_unit_key(at),
@@ -476,7 +508,7 @@ impl Deployment {
             }
             staged.publish();
             self.note_raft_applied(index, commit_ts);
-            Ok(landed)
+            Ok(RaftApplied { landed, dropped })
         } else {
             // Staged before the write lands: a reader that sees it is told
             // the derived indexes may not hold it yet.
@@ -486,7 +518,10 @@ impl Deployment {
             self.applied_feed.pause_after_write();
             staged.publish();
             self.note_raft_applied(index, commit_ts);
-            Ok(writes(mutations))
+            Ok(RaftApplied {
+                landed: writes(mutations),
+                dropped,
+            })
         }
     }
 

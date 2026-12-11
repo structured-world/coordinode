@@ -44,6 +44,7 @@ pub fn storage_to_proposal_err(e: StorageError) -> ProposalError {
             min_free_bytes,
         },
         StorageError::AccessRefused(refusal) => ProposalError::AccessRefused(refusal),
+        StorageError::UnknownNamespace { namespace } => ProposalError::NamespaceDropped(namespace),
         other => ProposalError::Storage(other.to_string()),
     }
 }

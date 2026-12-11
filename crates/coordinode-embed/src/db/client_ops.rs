@@ -414,6 +414,9 @@ impl Database {
                 ProposalError::NotLeader { leader_id } => DatabaseError::NotLeader { leader_id },
                 ProposalError::Mismatched(m) => DatabaseError::Mismatched(m),
                 ProposalError::AccessRefused(refusal) => DatabaseError::AccessRefused(refusal),
+                ProposalError::NamespaceDropped(namespace) => {
+                    DatabaseError::UnknownNamespace(format!("#{}", namespace.as_raw()))
+                }
                 other => DatabaseError::Other(format!("operation record: {other}")),
             })
     }

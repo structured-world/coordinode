@@ -568,6 +568,9 @@ impl RaftProposalPipeline {
                     if let Some(refusal) = response.data.refusal_of(0) {
                         return Err(ProposalError::AccessRefused(refusal));
                     }
+                    if let Some(namespace) = response.data.dropped_of(0) {
+                        return Err(ProposalError::NamespaceDropped(namespace));
+                    }
                     // The committed log index is this write's faithful causal
                     // `operationTime` — surfaced so the gRPC layer returns it
                     // instead of sampling the node's current applied index.

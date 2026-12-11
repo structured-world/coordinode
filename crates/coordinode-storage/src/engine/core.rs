@@ -13234,8 +13234,8 @@ mod raft_coverage;
 #[cfg(any(test, feature = "test-faults"))]
 pub use deployment_bootstrap::CUT_AFTER_CLEAR as DEPLOYMENT_REBUILD_CUT_AFTER_CLEAR;
 pub use raft_coverage::{
-    PartitionCopy, RaftApplyFence, RaftApplyState, RaftCoverage, RaftHeld, RaftPosition,
-    is_node_local,
+    PartitionCopy, RaftApplied, RaftApplyFence, RaftApplyState, RaftCoverage, RaftHeld,
+    RaftPosition, is_node_local,
 };
 
 #[cfg(test)]

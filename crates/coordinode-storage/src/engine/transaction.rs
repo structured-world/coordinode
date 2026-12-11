@@ -292,6 +292,10 @@ fn proposal_err_to_commit(err: ProposalError) -> CommitError {
         ProposalError::AccessRefused(refusal) => {
             CommitError::Storage(StorageError::AccessRefused(refusal))
         }
+        // Committed as skipped: its namespace was dropped ahead of it.
+        ProposalError::NamespaceDropped(namespace) => {
+            CommitError::Storage(StorageError::UnknownNamespace { namespace })
+        }
         // Nothing was proposed, and a new attempt takes a new timestamp: the
         // answer is the one to a conflict.
         e @ (ProposalError::BelowClosedBound { .. } | ProposalError::LeaderNotReady { .. }) => {
