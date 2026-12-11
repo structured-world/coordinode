@@ -1633,8 +1633,9 @@ impl Database {
             .into_iter()
             .find(|(id, _)| *id == engine.namespace())
             .map(|(_, name)| name)
+            // Dropped while it was being opened: the namespace is gone.
             .ok_or_else(|| {
-                DatabaseError::Other("the database's namespace is not in the catalog".to_owned())
+                DatabaseError::UnknownNamespace(format!("#{}", engine.namespace().as_raw()))
             })?;
 
         let db = Self {

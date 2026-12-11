@@ -24513,6 +24513,19 @@ fn await_index_build(
             return Err(ExecutionError::Budget(stop));
         }
         Some(IndexBuildOutcome::Cancelled) => {
+            // A drop of the namespace cancels its builds: the statement
+            // meets the namespace that is gone, as its other writes would.
+            let namespace = ctx.engine.namespace();
+            let live = coordinode_storage::engine::metadata::namespace_record(
+                ctx.engine.deployment(),
+                namespace,
+            )?
+            .is_some_and(|record| record.state == coordinode_core::namespace::NamespaceState::Live);
+            if !live {
+                return Err(ExecutionError::Storage(
+                    coordinode_storage::error::StorageError::UnknownNamespace { namespace },
+                ));
+            }
             return Err(ExecutionError::Unsupported(format!(
                 "the build of index '{def}' was cancelled"
             )));
