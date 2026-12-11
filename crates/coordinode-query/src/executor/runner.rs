@@ -6732,11 +6732,31 @@ fn execute_op(op: &LogicalOp, ctx: &mut ExecutionContext<'_>) -> Result<Vec<Row>
             // The projection a statement answers with keeps values only: an
             // origin is for a comparison further on.
             let keeps_origins = ctx.final_projection != core::ptr::from_ref(op) as usize;
+            // Each item's rendered name (the column an upstream stage may
+            // have materialised it under) and the column it is projected
+            // as, derived once for the statement rather than per row.
+            let names: Vec<(Option<String>, String)> = items
+                .iter()
+                .map(|item| {
+                    let rendered = match &item.expr {
+                        crate::plan::expr::Expr::Variable(_) | crate::plan::expr::Expr::Star => {
+                            None
+                        }
+                        expr => Some(expr_display_name_neutral(expr)),
+                    };
+                    let key = match (&item.alias, &rendered) {
+                        (Some(alias), _) => alias.clone(),
+                        (None, Some(rendered)) => rendered.clone(),
+                        (None, None) => expr_display_name_neutral(&item.expr),
+                    };
+                    (rendered, key)
+                })
+                .collect();
             for row in rows {
                 ctx.budget.work(1)?;
                 ctx.load_compared_definitions(&compared, &row)?;
                 let mut out = Row::new();
-                for item in items {
+                for (item, (rendered, key)) in items.iter().zip(&names) {
                     if item.expr == crate::plan::expr::Expr::Star {
                         // Star: copy all columns
                         out.extend(row.clone());
@@ -6750,11 +6770,9 @@ fn execute_op(op: &LogicalOp, ctx: &mut ExecutionContext<'_>) -> Result<Vec<Row>
                         // correctly and then could not name the group. Take
                         // the materialised value; a bare property resolves to
                         // the same column either way.
-                        let materialised = match &item.expr {
-                            crate::plan::expr::Expr::Variable(_)
-                            | crate::plan::expr::Expr::Star => None,
-                            expr => row.get(&expr_display_name_neutral(expr)).cloned(),
-                        };
+                        let materialised = rendered
+                            .as_ref()
+                            .and_then(|rendered| row.get(rendered).cloned());
                         let val = match materialised {
                             Some(v) => v,
                             None if neutral_contains_subplan(&item.expr) => {
@@ -6762,10 +6780,6 @@ fn execute_op(op: &LogicalOp, ctx: &mut ExecutionContext<'_>) -> Result<Vec<Row>
                             }
                             None => eval_neutral_in(&item.expr, &row, &ctx.declared())?,
                         };
-                        let key = item
-                            .alias
-                            .clone()
-                            .unwrap_or_else(|| expr_display_name_neutral(&item.expr));
                         // A document taken out of a property that declares
                         // unordered members keeps where it came from, so a
                         // later comparison of it means what comparing the
@@ -6774,7 +6788,7 @@ fn execute_op(op: &LogicalOp, ctx: &mut ExecutionContext<'_>) -> Result<Vec<Row>
                             && matches!(val, Value::Document(_) | Value::Array(_))
                             && let Some(origin) = ctx.declared().origin_of(&item.expr, &row)
                         {
-                            out.insert(super::members::origin_column(&key), origin);
+                            out.insert(super::members::origin_column(key), origin);
                         }
                         out.insert(key.clone(), val);
 
