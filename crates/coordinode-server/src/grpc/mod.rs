@@ -63,16 +63,18 @@ pub type LeadershipSource = Arc<dyn Fn() -> Leadership + Send + Sync>;
 /// ```
 #[derive(Clone)]
 pub struct NodeInfoLayer {
-    node_id: u64,
+    node: http::HeaderValue,
     leadership: Option<LeadershipSource>,
+    methods: Arc<MethodMetrics>,
 }
 
 impl NodeInfoLayer {
     /// Create a layer that tags every response with `node_id`.
     pub fn new(node_id: u64) -> Self {
         Self {
-            node_id,
+            node: http::HeaderValue::from(node_id),
             leadership: None,
+            methods: Arc::default(),
         }
     }
 
@@ -90,10 +92,64 @@ impl<S> Layer<S> for NodeInfoLayer {
     fn layer(&self, inner: S) -> Self::Service {
         NodeInfoService {
             inner,
-            node_id: self.node_id,
+            node: self.node.clone(),
             leadership: self.leadership.clone(),
+            methods: Arc::clone(&self.methods),
         }
     }
+}
+
+// ── Per-method metric handles ──────────────────────────────────────────────────
+
+/// The duration and request handles of one gRPC method, with its label.
+struct MethodHandles {
+    method: Box<str>,
+    duration: metrics::Histogram,
+    requests: metrics::Counter,
+}
+
+impl MethodHandles {
+    fn new(method: &str) -> Self {
+        Self {
+            method: method.into(),
+            duration: metrics::histogram!(
+                "coordinode_grpc_duration_seconds",
+                "method" => method.to_owned()
+            ),
+            requests: metrics::counter!(
+                "coordinode_grpc_requests_total",
+                "method" => method.to_owned()
+            ),
+        }
+    }
+}
+
+/// Handles of the methods this server answered, resolved once per method so
+/// a call records without building a metric key or allocating its label.
+/// Only methods the server implements are kept: the request path is chosen
+/// by the client, and an unknown one must not grow this map.
+#[derive(Default)]
+struct MethodMetrics(parking_lot::RwLock<rustc_hash::FxHashMap<Box<str>, Arc<MethodHandles>>>);
+
+impl MethodMetrics {
+    fn get(&self, method: &str) -> Option<Arc<MethodHandles>> {
+        self.0.read().get(method).cloned()
+    }
+
+    fn keep(&self, handles: Arc<MethodHandles>) {
+        self.0
+            .write()
+            .entry(handles.method.clone())
+            .or_insert(handles);
+    }
+}
+
+/// A call's method: its handles when already known, or its path to resolve
+/// once the response shows whether the server implements it.
+enum CallMethod {
+    Known(Arc<MethodHandles>),
+    New(String),
+    Done,
 }
 
 // ── NodeInfoService ────────────────────────────────────────────────────────────
@@ -102,8 +158,9 @@ impl<S> Layer<S> for NodeInfoLayer {
 #[derive(Clone)]
 pub struct NodeInfoService<S> {
     inner: S,
-    node_id: u64,
+    node: http::HeaderValue,
     leadership: Option<LeadershipSource>,
+    methods: Arc<MethodMetrics>,
 }
 
 impl<S, ReqBody, ResBody> Service<http::Request<ReqBody>> for NodeInfoService<S>
@@ -119,13 +176,17 @@ where
     }
 
     fn call(&mut self, req: http::Request<ReqBody>) -> Self::Future {
-        // The gRPC method is the request path, `/package.Service/Method`: a
-        // label of bounded cardinality, one per registered method.
-        let method = req.uri().path().to_owned();
+        // The gRPC method is the request path, `/package.Service/Method`.
+        let path = req.uri().path();
+        let method = match self.methods.get(path) {
+            Some(handles) => CallMethod::Known(handles),
+            None => CallMethod::New(path.to_owned()),
+        };
         NodeInfoFuture {
             inner: self.inner.call(req),
-            node_id: self.node_id,
+            node: self.node.clone(),
             leadership: self.leadership.clone(),
+            methods: Arc::clone(&self.methods),
             method,
             started: std::time::Instant::now(),
         }
@@ -139,9 +200,10 @@ pin_project_lite::pin_project! {
     pub struct NodeInfoFuture<F> {
         #[pin]
         inner: F,
-        node_id: u64,
+        node: http::HeaderValue,
         leadership: Option<LeadershipSource>,
-        method: String,
+        methods: Arc<MethodMetrics>,
+        method: CallMethod,
         started: std::time::Instant,
     }
 }
@@ -159,10 +221,10 @@ where
                 let headers = response.headers_mut();
 
                 // x-coordinode-node: this node's numeric ID
-                let node_str = this.node_id.to_string();
-                if let Ok(v) = http::HeaderValue::from_str(&node_str) {
-                    headers.insert(http::header::HeaderName::from_static(HEADER_NODE), v);
-                }
+                headers.insert(
+                    http::header::HeaderName::from_static(HEADER_NODE),
+                    this.node.clone(),
+                );
 
                 // x-coordinode-hops: 0 unless the handler already counted
                 // hops (a request forwarded to the leader sets it to 1).
@@ -199,24 +261,36 @@ where
                 // the duration is the time to its first frame, not its life.
                 // A refused call is answered with headers only and carries
                 // its code there (gRPC over HTTP/2, "Trailers-Only").
-                let method = std::mem::take(this.method);
-                metrics::histogram!("coordinode_grpc_duration_seconds", "method" => method.clone())
-                    .record(this.started.elapsed().as_secs_f64());
-                if let Some(code) = response
+                let code = response
                     .headers()
                     .get("grpc-status")
                     .and_then(|v| v.to_str().ok())
-                    .filter(|code| *code != "0")
-                {
+                    .filter(|code| *code != "0");
+                let handles = match std::mem::replace(this.method, CallMethod::Done) {
+                    CallMethod::Known(handles) => handles,
+                    CallMethod::New(path) => {
+                        let handles = Arc::new(MethodHandles::new(&path));
+                        // UNIMPLEMENTED (12): no such method here; its path
+                        // is the client's, so it is counted but not kept.
+                        if code != Some("12") {
+                            this.methods.keep(Arc::clone(&handles));
+                        }
+                        handles
+                    }
+                    CallMethod::Done => return Poll::Ready(Ok(response)),
+                };
+                handles
+                    .duration
+                    .record(this.started.elapsed().as_secs_f64());
+                if let Some(code) = code {
                     metrics::counter!(
                         "coordinode_grpc_errors_total",
-                        "method" => method.clone(),
+                        "method" => handles.method.to_string(),
                         "code" => code.to_owned()
                     )
                     .increment(1);
                 }
-                metrics::counter!("coordinode_grpc_requests_total", "method" => method)
-                    .increment(1);
+                handles.requests.increment(1);
 
                 Poll::Ready(Ok(response))
             }

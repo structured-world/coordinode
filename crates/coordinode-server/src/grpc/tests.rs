@@ -90,6 +90,58 @@ fn calls_are_counted_by_method_and_refusals_by_code() {
     assert!(text.contains("coordinode_grpc_duration_seconds"), "{text}");
 }
 
+/// One layer serving many calls keeps counting each under its method with
+/// the handles it resolved once, and never keeps a method the server does
+/// not implement: the request path is the client's choice.
+#[test]
+fn repeated_calls_count_through_kept_handles_and_unknown_paths_are_not_kept() {
+    use std::future::Future as _;
+
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let layer = NodeInfoLayer::new(7);
+    metrics::with_local_recorder(&recorder, || {
+        let calls = [
+            (None, "/coordinode.v1.query.CypherService/ExecuteCypher"),
+            (None, "/coordinode.v1.query.CypherService/ExecuteCypher"),
+            (Some("12"), "/no.such.Service/Method"),
+            (None, "/coordinode.v1.query.CypherService/ExecuteCypher"),
+        ];
+        for (status, method) in calls {
+            let headers = status.map(|s| vec![("grpc-status", s)]).unwrap_or_default();
+            let mut service = layer.layer(Respond(headers));
+            let request = http::Request::builder()
+                .uri(method)
+                .body(())
+                .expect("request");
+            let mut call = std::pin::pin!(service.call(request));
+            let mut cx = Context::from_waker(std::task::Waker::noop());
+            let Poll::Ready(response) = call.as_mut().poll(&mut cx) else {
+                unreachable!("the inner service answers at once");
+            };
+            let response = response.expect("infallible");
+            assert_eq!(response.headers()[HEADER_NODE], "7");
+        }
+    });
+    let text = handle.render();
+    assert!(
+        text.contains(r#"coordinode_grpc_requests_total{method="/coordinode.v1.query.CypherService/ExecuteCypher"} 3"#),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            r#"coordinode_grpc_errors_total{method="/no.such.Service/Method",code="12"} 1"#
+        ),
+        "{text}"
+    );
+    let kept = layer.methods.0.read();
+    assert!(kept.contains_key("/coordinode.v1.query.CypherService/ExecuteCypher"));
+    assert!(
+        !kept.contains_key("/no.such.Service/Method"),
+        "an unknown path was kept"
+    );
+}
+
 /// A request forwarded to the leader comes back with the hop count the
 /// forwarding handler set; the layer must not overwrite it with zero.
 #[tokio::test]
