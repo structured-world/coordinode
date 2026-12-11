@@ -485,7 +485,9 @@ async fn create_label_persists_schema() {
         .find(|p| p.name == "slug")
         .expect("slug");
     assert_eq!(
-        slug.default_value.as_ref().map(proto_to_value_pub),
+        slug.default_value
+            .as_ref()
+            .map(|v| proto_to_value_pub("default_value", v).expect("a value")),
         Some(Value::String("untitled".into()))
     );
 

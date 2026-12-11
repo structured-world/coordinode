@@ -558,8 +558,13 @@ fn to_op(op: Option<client_frame::Op>, client: &ClientApp) -> Result<SessionOp, 
             params: e
                 .parameters
                 .iter()
-                .map(|(k, v)| (k.clone(), proto_to_value_pub(v)))
-                .collect(),
+                .map(|(k, v)| {
+                    Ok((
+                        k.clone(),
+                        proto_to_value_pub(&format!("execute.parameters.{k}"), v)?,
+                    ))
+                })
+                .collect::<Result<_, Status>>()?,
         },
         client_frame::Op::Begin(b) => SessionOp::Begin {
             transaction: super::error_details::transaction_id("begin.txid", &b.txid)?,

@@ -602,11 +602,10 @@ fn event_to_frame_maps_rows_through_value_conversion() {
             assert_eq!(rows.len(), 1);
             assert_eq!(rows[0].values.len(), 2);
             // The engine values round-trip back through the inverse converter.
-            assert_eq!(proto_to_value_pub(&rows[0].values[0]), Value::Int(7));
-            assert_eq!(
-                proto_to_value_pub(&rows[0].values[1]),
-                Value::String("x".to_string())
-            );
+            let value =
+                |i: usize| proto_to_value_pub("value", &rows[0].values[i]).expect("a value");
+            assert_eq!(value(0), Value::Int(7));
+            assert_eq!(value(1), Value::String("x".to_string()));
         }
         other => panic!("expected Rows, got {other:?}"),
     }
@@ -888,7 +887,12 @@ async fn a_session_read_bounded_at_an_unsynced_write_waits_for_its_sync() {
         // node, `count(n)` one row of their number.
         let values: Vec<Vec<coordinode_core::graph::types::Value>> = rows
             .iter()
-            .map(|row| row.values.iter().map(proto_to_value_pub).collect())
+            .map(|row| {
+                row.values
+                    .iter()
+                    .map(|v| proto_to_value_pub("value", v).expect("a value"))
+                    .collect()
+            })
             .collect();
         let expected: Vec<Vec<coordinode_core::graph::types::Value>> = if query.contains("count") {
             vec![vec![coordinode_core::graph::types::Value::Int(held.ticks)]]

@@ -86,12 +86,11 @@ fn value_to_proto(value: &Value) -> common::PropertyValue {
         Value::Geo(_) => Some(common::property_value::Value::StringValue(format!(
             "{value:?}"
         ))),
-        Value::Document(v) => {
-            // Serialize rmpv::Value as MessagePack bytes for proto transport
-            let mut bytes = Vec::new();
-            let _ = rmpv::encode::write_value(&mut bytes, v);
-            Some(common::property_value::Value::BytesValue(bytes))
-        }
+        // The encoding the store keeps, so a client sending it back writes
+        // the same document.
+        Value::Document(v) => Some(common::property_value::Value::DocumentValue(
+            encode_document(v),
+        )),
         Value::MultiVector(rows) => Some(common::property_value::Value::MultiVectorValue(
             common::MultiVector {
                 rows: rows
@@ -118,29 +117,68 @@ fn value_to_proto(value: &Value) -> common::PropertyValue {
     common::PropertyValue { value: v }
 }
 
-/// Convert a proto PropertyValue to a coordinode Value.
-pub(crate) fn proto_to_value_pub(pv: &common::PropertyValue) -> Value {
+/// Convert the proto PropertyValue a request carries at `field` to a
+/// coordinode Value.
+///
+/// # Errors
+///
+/// `INVALID_FIELD` at `field` for a document whose bytes are not exactly one
+/// MessagePack value.
+pub(crate) fn proto_to_value_pub(field: &str, pv: &common::PropertyValue) -> Result<Value, Status> {
     proto_to_value(pv)
+        .map_err(|problem| crate::services::error_details::invalid_field(field, problem))
 }
 
-fn proto_to_value(pv: &common::PropertyValue) -> Value {
-    match &pv.value {
+/// The MessagePack encoding of `document`.
+#[expect(
+    clippy::expect_used,
+    reason = "the encoder fails only when its writer does, and a Vec<u8> never does"
+)]
+fn encode_document(document: &rmpv::Value) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    rmpv::encode::write_value(&mut bytes, document).expect("a Vec<u8> accepts every write");
+    bytes
+}
+
+/// The document `bytes` encode: exactly one MessagePack value. The reader's
+/// own nesting limit bounds the decode.
+fn decode_document(bytes: &[u8]) -> Result<rmpv::Value, String> {
+    let mut rest = bytes;
+    let value = rmpv::decode::read_value(&mut rest)
+        .map_err(|e| format!("a document is not a MessagePack value: {e}"))?;
+    if !rest.is_empty() {
+        return Err(format!(
+            "a document is one MessagePack value; {} bytes follow it",
+            rest.len()
+        ));
+    }
+    Ok(value)
+}
+
+fn proto_to_value(pv: &common::PropertyValue) -> Result<Value, String> {
+    Ok(match &pv.value {
         None => Value::Null,
         Some(v) => match v {
             common::property_value::Value::BoolValue(b) => Value::Bool(*b),
             common::property_value::Value::IntValue(i) => Value::Int(*i),
             common::property_value::Value::FloatValue(f) => Value::Float(*f),
             common::property_value::Value::StringValue(s) => Value::String(s.clone()),
+            // Opaque whatever the bytes are: only `document_value` is a
+            // document.
             common::property_value::Value::BytesValue(b) => Value::Binary(b.clone()),
+            common::property_value::Value::DocumentValue(b) => Value::Document(decode_document(b)?),
             common::property_value::Value::VectorValue(v) => Value::Vector(v.values.clone()),
-            common::property_value::Value::ListValue(list) => {
-                Value::Array(list.values.iter().map(proto_to_value).collect())
-            }
+            common::property_value::Value::ListValue(list) => Value::Array(
+                list.values
+                    .iter()
+                    .map(proto_to_value)
+                    .collect::<Result<_, _>>()?,
+            ),
             common::property_value::Value::MapValue(map) => Value::Map(
                 map.entries
                     .iter()
-                    .map(|(k, v)| (k.clone(), proto_to_value(v)))
-                    .collect(),
+                    .map(|(k, v)| Ok((k.clone(), proto_to_value(v)?)))
+                    .collect::<Result<_, String>>()?,
             ),
             common::property_value::Value::TimestampValue(ts) => Value::Timestamp(ts.unix_micros),
             common::property_value::Value::MultiVectorValue(mv) => {
@@ -159,16 +197,25 @@ fn proto_to_value(pv: &common::PropertyValue) -> Value {
                     .collect(),
             }),
         },
-    }
+    })
 }
 
 /// Convert proto parameters map to coordinode Value map.
+///
+/// # Errors
+///
+/// `INVALID_FIELD` at `parameters.<name>` for a malformed document.
 fn convert_params(
     proto_params: &std::collections::HashMap<String, common::PropertyValue>,
-) -> std::collections::HashMap<String, Value> {
+) -> Result<std::collections::HashMap<String, Value>, Status> {
     proto_params
         .iter()
-        .map(|(k, v)| (k.clone(), proto_to_value(v)))
+        .map(|(k, v)| {
+            Ok((
+                k.clone(),
+                proto_to_value_pub(&format!("parameters.{k}"), v)?,
+            ))
+        })
         .collect()
 }
 
@@ -1273,7 +1320,7 @@ async fn run_at(
     let statement = RoutedStatement {
         namespace: executor.namespace(),
         actor: ActingContext::Trusted,
-        params: convert_params(&req.parameters),
+        params: convert_params(&req.parameters)?,
         query: req.query,
         settings: routed_settings(requested),
         transaction: None,
@@ -1298,11 +1345,11 @@ fn forwarded_read(
     requested: &Requested,
     forward: &ReadForward,
     source: Option<SourceContext>,
-) -> RoutedStatement {
-    RoutedStatement {
+) -> Result<RoutedStatement, Status> {
+    Ok(RoutedStatement {
         namespace: executor.namespace(),
         actor: ActingContext::Trusted,
-        params: convert_params(&req.parameters),
+        params: convert_params(&req.parameters)?,
         query: req.query.clone(),
         settings: coordinode_embed::replication::executor::forwarded_read_settings(
             requested, forward,
@@ -1312,7 +1359,7 @@ fn forwarded_read(
         deadline: time_left(requested.deadline),
         source,
         start: None,
-    }
+    })
 }
 
 /// What is left until `deadline`, zero once it passed; `None` without one.
@@ -1528,7 +1575,7 @@ impl query::cypher_service_server::CypherService for CypherServiceImpl {
             }
             Admission::ForwardRead(forward) => {
                 let statement =
-                    forwarded_read(&executor, &req, &requested, &forward, source_ctx.clone());
+                    forwarded_read(&executor, &req, &requested, &forward, source_ctx.clone())?;
                 match executor
                     .route(forward.to, statement, &AdmissionSignal::new(|| {}))
                     .await
@@ -1565,7 +1612,7 @@ impl query::cypher_service_server::CypherService for CypherServiceImpl {
             let params = if req.parameters.is_empty() {
                 None
             } else {
-                Some(convert_params(&req.parameters))
+                Some(convert_params(&req.parameters)?)
             };
             #[cfg(feature = "stage-timing")]
             let handing = std::time::Instant::now();

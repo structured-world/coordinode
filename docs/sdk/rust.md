@@ -55,6 +55,42 @@ endpoint (one passed on from a leader that no longer serves it keeps what is
 left of its time), and the statements of an interactive transaction, whose
 causal bound is waited for unless `immediate_reads` is set.
 
+## Values
+
+Parameters and result columns are `coordinode_client::Value`. Each database
+type keeps its type across a read and a write back:
+
+- `Value::Document(rmpv::Value)` is a DOCUMENT: one nested value as the
+  database stores it, with nested binary, unsigned integers above `i64::MAX`
+  and array order intact. A document read from a result and sent back as a
+  parameter is written as the same document. The crate re-exports `rmpv`, so
+  documents are built and read with the version the client uses.
+- `Value::Bytes` is BINARY: opaque bytes, even when they happen to be valid
+  MessagePack.
+
+```rust
+use std::collections::HashMap;
+use coordinode_client::{Value, rmpv};
+
+let body = rmpv::Value::Map(vec![
+    (rmpv::Value::from("big"), rmpv::Value::from(u64::MAX)),
+    (rmpv::Value::from("seq"), rmpv::Value::Array(vec![3.into(), 1.into()])),
+]);
+let mut tx = client.begin().await?;
+tx.execute_with_params(
+    "CREATE (:Doc {body: $body})",
+    HashMap::from([("body".to_owned(), Value::Document(body))]),
+)
+.await?;
+tx.commit(CommitOptions::default()).await?;
+// `d.body` reads back as the same `Value::Document`; `d.body.seq` reaches a field.
+let rows = client.execute_cypher("MATCH (d:Doc) RETURN d.body, d.body.seq").await?;
+```
+
+A field of a document that is itself a map, an array or an unsigned integer
+above `i64::MAX` reads as a `Value::Document` too; a nested binary reads as
+`Value::Bytes`.
+
 ## Interactive transactions
 
 ```rust

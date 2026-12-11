@@ -166,16 +166,15 @@ impl graph::graph_service_server::GraphService for GraphServiceImpl {
 
         // Build `{key1: $p0, key2: $p1, ...}` part and collect parameters.
         let mut params: std::collections::HashMap<String, Value> = std::collections::HashMap::new();
-        let prop_assignments: Vec<String> = req
-            .properties
-            .iter()
-            .enumerate()
-            .map(|(i, (k, v))| {
-                let param_name = format!("p{i}");
-                params.insert(param_name.clone(), proto_to_value_pub(v));
-                format!("{}: ${param_name}", cypher_ident(k))
-            })
-            .collect();
+        let mut prop_assignments: Vec<String> = Vec::with_capacity(req.properties.len());
+        for (i, (k, v)) in req.properties.iter().enumerate() {
+            let param_name = format!("p{i}");
+            params.insert(
+                param_name.clone(),
+                proto_to_value_pub(&format!("properties.{k}"), v)?,
+            );
+            prop_assignments.push(format!("{}: ${param_name}", cypher_ident(k)));
+        }
         let props_part = if prop_assignments.is_empty() {
             String::new()
         } else {
@@ -256,15 +255,21 @@ impl graph::graph_service_server::GraphService for GraphServiceImpl {
         let rows: Vec<Value> = req
             .nodes
             .iter()
-            .map(|n| {
-                let map: std::collections::BTreeMap<String, Value> = n
+            .enumerate()
+            .map(|(i, n)| {
+                let map = n
                     .properties
                     .iter()
-                    .map(|(k, v)| (k.clone(), proto_to_value_pub(v)))
-                    .collect();
-                Value::Map(map)
+                    .map(|(k, v)| {
+                        Ok((
+                            k.clone(),
+                            proto_to_value_pub(&format!("nodes[{i}].properties.{k}"), v)?,
+                        ))
+                    })
+                    .collect::<Result<std::collections::BTreeMap<String, Value>, Status>>()?;
+                Ok(Value::Map(map))
             })
-            .collect();
+            .collect::<Result<_, Status>>()?;
 
         let cypher = format!("UNWIND $rows AS r CREATE (m{label_part}) SET m = r RETURN m");
         let mut params: std::collections::HashMap<String, Value> = std::collections::HashMap::new();
@@ -391,16 +396,15 @@ impl graph::graph_service_server::GraphService for GraphServiceImpl {
         params.insert("src_id".to_string(), Value::Int(req.source_node_id as i64));
         params.insert("dst_id".to_string(), Value::Int(req.target_node_id as i64));
 
-        let prop_assignments: Vec<String> = req
-            .properties
-            .iter()
-            .enumerate()
-            .map(|(i, (k, v))| {
-                let param_name = format!("ep{i}");
-                params.insert(param_name.clone(), proto_to_value_pub(v));
-                format!("{}: ${param_name}", cypher_ident(k))
-            })
-            .collect();
+        let mut prop_assignments: Vec<String> = Vec::with_capacity(req.properties.len());
+        for (i, (k, v)) in req.properties.iter().enumerate() {
+            let param_name = format!("ep{i}");
+            params.insert(
+                param_name.clone(),
+                proto_to_value_pub(&format!("properties.{k}"), v)?,
+            );
+            prop_assignments.push(format!("{}: ${param_name}", cypher_ident(k)));
+        }
         let props_part = if prop_assignments.is_empty() {
             String::new()
         } else {

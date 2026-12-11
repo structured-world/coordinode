@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 
+use crate::error::ClientError;
 use crate::proto::common::{PropertyValue, property_value};
 
 /// A typed property value returned by a Cypher query.
@@ -23,8 +24,15 @@ pub enum Value {
     String(String),
     /// An instant: microseconds since the Unix epoch, negative before 1970.
     Timestamp(i64),
-    /// Raw bytes / binary blob.
+    /// Opaque bytes: a BINARY value, whatever the bytes contain. Bytes that
+    /// happen to be valid MessagePack are still BINARY; a document is
+    /// [`Value::Document`].
     Bytes(Vec<u8>),
+    /// A DOCUMENT: one nested value as the database stores it, a map, an
+    /// array or a scalar, keeping what the other variants cannot (nested
+    /// binary, unsigned integers above `i64::MAX`, array order). Read back,
+    /// it is the same document; sent as a parameter, it is written as one.
+    Document(rmpv::Value),
     /// Dense float vector (used in vector search).
     Vector(Vec<f32>),
     /// Homogeneous list.
@@ -75,6 +83,7 @@ impl std::fmt::Display for Value {
             Value::String(s) => write!(f, "{s}"),
             Value::Timestamp(us) => write_utc(f, *us),
             Value::Bytes(b) => write!(f, "<bytes:{}>", b.len()),
+            Value::Document(d) => write!(f, "{d}"),
             Value::Vector(v) => write!(f, "<vec:{}>", v.len()),
             Value::List(l) => {
                 write!(f, "[")?;
@@ -141,24 +150,33 @@ fn write_utc(f: &mut std::fmt::Formatter<'_>, us: i64) -> std::fmt::Result {
 }
 
 /// Convert a proto `PropertyValue` to a client-side [`Value`].
-pub(crate) fn from_proto(pv: PropertyValue) -> Value {
-    match pv.value {
+///
+/// # Errors
+///
+/// [`ClientError::UnexpectedAnswer`] for a document whose bytes are not
+/// exactly one MessagePack value.
+pub(crate) fn from_proto(pv: PropertyValue) -> Result<Value, ClientError> {
+    Ok(match pv.value {
         None => Value::Null,
         Some(property_value::Value::IntValue(i)) => Value::Int(i),
         Some(property_value::Value::FloatValue(f)) => Value::Float(f),
         Some(property_value::Value::StringValue(s)) => Value::String(s),
         Some(property_value::Value::BoolValue(b)) => Value::Bool(b),
         Some(property_value::Value::BytesValue(b)) => Value::Bytes(b),
+        Some(property_value::Value::DocumentValue(b)) => Value::Document(decode_document(&b)?),
         Some(property_value::Value::TimestampValue(ts)) => Value::Timestamp(ts.unix_micros),
         Some(property_value::Value::VectorValue(v)) => Value::Vector(v.values),
-        Some(property_value::Value::ListValue(l)) => {
-            Value::List(l.values.into_iter().map(from_proto).collect())
-        }
+        Some(property_value::Value::ListValue(l)) => Value::List(
+            l.values
+                .into_iter()
+                .map(from_proto)
+                .collect::<Result<_, _>>()?,
+        ),
         Some(property_value::Value::MapValue(m)) => Value::Map(
             m.entries
                 .into_iter()
-                .map(|(k, v)| (k, from_proto(v)))
-                .collect(),
+                .map(|(k, v)| Ok((k, from_proto(v)?)))
+                .collect::<Result<_, ClientError>>()?,
         ),
         Some(property_value::Value::MultiVectorValue(mv)) => {
             Value::MultiVector(mv.rows.into_iter().map(|row| row.values).collect())
@@ -175,7 +193,33 @@ pub(crate) fn from_proto(pv: PropertyValue) -> Value {
                 })
                 .collect(),
         }),
+    })
+}
+
+/// The document `bytes` encode: exactly one MessagePack value.
+fn decode_document(bytes: &[u8]) -> Result<rmpv::Value, ClientError> {
+    let mut rest = bytes;
+    let value = rmpv::decode::read_value(&mut rest).map_err(|e| {
+        ClientError::UnexpectedAnswer(format!("a document is not a MessagePack value: {e}"))
+    })?;
+    if !rest.is_empty() {
+        return Err(ClientError::UnexpectedAnswer(format!(
+            "a document is one MessagePack value; {} bytes follow it",
+            rest.len()
+        )));
     }
+    Ok(value)
+}
+
+/// The MessagePack encoding of `document`.
+#[expect(
+    clippy::expect_used,
+    reason = "the encoder fails only when its writer does, and a Vec<u8> never does"
+)]
+fn encode_document(document: &rmpv::Value) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    rmpv::encode::write_value(&mut bytes, document).expect("a Vec<u8> accepts every write");
+    bytes
 }
 
 /// Convert a client-side [`Value`] to a proto `PropertyValue`.
@@ -194,6 +238,7 @@ pub(crate) fn to_proto(value: Value) -> PropertyValue {
             unix_micros,
         })),
         Value::Bytes(b) => Some(property_value::Value::BytesValue(b)),
+        Value::Document(d) => Some(property_value::Value::DocumentValue(encode_document(&d))),
         Value::Vector(v) => Some(property_value::Value::VectorValue(Vector { values: v })),
         Value::List(l) => Some(property_value::Value::ListValue(PropertyList {
             values: l.into_iter().map(to_proto).collect(),
@@ -225,4 +270,5 @@ pub(crate) fn to_proto(value: Value) -> PropertyValue {
 }
 
 #[cfg(test)]
+#[allow(clippy::expect_used)]
 mod tests;

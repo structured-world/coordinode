@@ -30,6 +30,9 @@ parking_lot = { workspace = true }
 thiserror = { workspace = true }
 # Draws transaction IDs (random UUIDs).
 rand = { workspace = true }
+# A DOCUMENT value: the MessagePack value the database stores, re-exported
+# so callers build and read documents with the same version.
+rmpv = { workspace = true }
 
 [build-dependencies]
 tonic-prost-build = "0.14"

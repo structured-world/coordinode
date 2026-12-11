@@ -1065,3 +1065,96 @@ async fn failed_background_work_is_a_typed_refusal() {
         "the build's own failure, not an unknown operation's"
     );
 }
+
+/// The value of `column` in the only row of `rows`.
+fn only(rows: &[HashMap<String, Value>], column: &str) -> Value {
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    rows[0]
+        .get(column)
+        .unwrap_or_else(|| panic!("no column {column} in {rows:?}"))
+        .clone()
+}
+
+/// A DOCUMENT survives a network read and a write back. Written through a
+/// transaction with nested binary, an unsigned integer above `i64::MAX` and
+/// an ordered array, it reads back after a restart as the same document; that
+/// value written again as a property reads back whole and by field. The same
+/// bytes sent as BINARY stay BINARY throughout. Before, a document read over
+/// the network arrived as bytes and was written back as BINARY.
+#[tokio::test]
+async fn a_document_survives_a_read_and_a_write_back() {
+    use coordinode_client::rmpv;
+
+    let document = rmpv::Value::Map(vec![
+        (
+            rmpv::Value::from("blob"),
+            rmpv::Value::Binary(vec![0x92, 0x01, 0x02]),
+        ),
+        (rmpv::Value::from("big"), rmpv::Value::from(u64::MAX)),
+        (
+            rmpv::Value::from("seq"),
+            rmpv::Value::Array(vec![3.into(), 1.into(), 2.into()]),
+        ),
+    ]);
+    let mut encoded = Vec::new();
+    rmpv::encode::write_value(&mut encoded, &document).expect("encode");
+
+    let server = CoordinodeProcess::start().await;
+    let mut writer = client(&server).await;
+    let mut tx = writer.begin().await.expect("begin");
+    tx.execute_with_params(
+        "CREATE (:Doc {body: $body, raw: $raw})",
+        HashMap::from([
+            ("body".to_owned(), Value::Document(document.clone())),
+            ("raw".to_owned(), Value::Bytes(encoded.clone())),
+        ]),
+    )
+    .await
+    .expect("write the document");
+    let written = tx.commit(CommitOptions::default()).await.expect("commit");
+    drop(writer);
+
+    let server = server.restart().await;
+    let mut reader = client(&server).await;
+    let (rows, _) = reader
+        .execute_causal_read(
+            "MATCH (d:Doc) RETURN d.body AS body, d.raw AS raw",
+            written.token(),
+        )
+        .await
+        .expect("read after the restart");
+    let body = only(&rows, "body");
+    assert_eq!(body, Value::Document(document.clone()));
+    assert_eq!(only(&rows, "raw"), Value::Bytes(encoded.clone()));
+
+    let mut tx = reader.begin().await.expect("begin");
+    tx.execute_with_params(
+        "CREATE (:Copy {body: $body, raw: $raw})",
+        HashMap::from([
+            ("body".to_owned(), body),
+            ("raw".to_owned(), only(&rows, "raw")),
+        ]),
+    )
+    .await
+    .expect("write the read value back");
+    let copied = tx.commit(CommitOptions::default()).await.expect("commit");
+    let (rows, _) = reader
+        .execute_causal_read(
+            "MATCH (c:Copy) RETURN c.body AS body, c.raw AS raw, \
+             c.body.blob AS blob, c.body.big AS big, c.body.seq AS seq",
+            copied.token(),
+        )
+        .await
+        .expect("read the copy");
+    assert_eq!(only(&rows, "body"), Value::Document(document));
+    assert_eq!(only(&rows, "raw"), Value::Bytes(encoded));
+    assert_eq!(only(&rows, "blob"), Value::Bytes(vec![0x92, 0x01, 0x02]));
+    assert_eq!(
+        only(&rows, "big"),
+        Value::Document(rmpv::Value::from(u64::MAX))
+    );
+    assert_eq!(
+        only(&rows, "seq"),
+        Value::Document(rmpv::Value::Array(vec![3.into(), 1.into(), 2.into()]))
+    );
+}

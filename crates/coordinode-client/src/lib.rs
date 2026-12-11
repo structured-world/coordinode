@@ -124,6 +124,8 @@ mod value;
 pub use config::{ClientConfig, CoordinodeClientBuilder, Transport};
 pub use error::{ClientError, Reason, ServerError};
 pub use operation::{Issuer, IssuerState, OperationOutcome, OperationRef, OperationStore};
+/// The MessagePack value type a [`Value::Document`] holds.
+pub use rmpv;
 pub use subscription::{
     ChangeAction, ChangeBatch, ChangeDelivery, ChangeEvent, ChangeTarget, ChangeUnit, Cursor,
     Relationship, Retention, SubscribeOptions, Subscription,
@@ -1160,8 +1162,8 @@ impl CoordinodeClient {
                             query,
                             proto_params
                                 .into_iter()
-                                .map(|(k, v)| (k, value::from_proto(v)))
-                                .collect(),
+                                .map(|(k, v)| Ok((k, value::from_proto(v)?)))
+                                .collect::<Result<_, ClientError>>()?,
                             preference,
                             read_concern,
                             write_concern,
@@ -1298,10 +1300,10 @@ impl CoordinodeClient {
                 columns
                     .iter()
                     .zip(row.values)
-                    .map(|(col, pv)| (col.clone(), value::from_proto(pv)))
-                    .collect::<Row>()
+                    .map(|(col, pv)| Ok((col.clone(), value::from_proto(pv)?)))
+                    .collect::<Result<Row, ClientError>>()
             })
-            .collect();
+            .collect::<Result<_, _>>()?;
 
         Ok((rows, operation_time))
     }
@@ -1394,13 +1396,15 @@ pub(crate) async fn execute_on_session(
             match frame.event {
                 Some(server_frame::Event::CursorOpen(open)) => columns = open.columns,
                 Some(server_frame::Event::Rows(batch)) => {
-                    rows.extend(batch.rows.into_iter().map(|row| {
-                        columns
-                            .iter()
-                            .zip(row.values)
-                            .map(|(col, pv)| (col.clone(), value::from_proto(pv)))
-                            .collect::<Row>()
-                    }));
+                    for row in batch.rows {
+                        rows.push(
+                            columns
+                                .iter()
+                                .zip(row.values)
+                                .map(|(col, pv)| Ok((col.clone(), value::from_proto(pv)?)))
+                                .collect::<Result<Row, ClientError>>()?,
+                        );
+                    }
                 }
                 Some(server_frame::Event::CursorEnd(end)) => {
                     return Ok((rows, operation_time(end.stats.as_ref())));

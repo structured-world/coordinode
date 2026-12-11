@@ -1567,7 +1567,7 @@ fn transaction_failures_carry_distinct_reasons() {
 #[test]
 fn proto_to_value_null() {
     let pv = common::PropertyValue { value: None };
-    assert_eq!(proto_to_value(&pv), Value::Null);
+    assert_eq!(proto_to_value(&pv), Ok(Value::Null));
 }
 
 #[test]
@@ -1575,7 +1575,7 @@ fn proto_to_value_int() {
     let pv = common::PropertyValue {
         value: Some(common::property_value::Value::IntValue(42)),
     };
-    assert_eq!(proto_to_value(&pv), Value::Int(42));
+    assert_eq!(proto_to_value(&pv), Ok(Value::Int(42)));
 }
 
 #[test]
@@ -1583,7 +1583,7 @@ fn proto_to_value_float() {
     let pv = common::PropertyValue {
         value: Some(common::property_value::Value::FloatValue(1.5)),
     };
-    assert_eq!(proto_to_value(&pv), Value::Float(1.5));
+    assert_eq!(proto_to_value(&pv), Ok(Value::Float(1.5)));
 }
 
 #[test]
@@ -1593,7 +1593,7 @@ fn proto_to_value_string() {
             "hello".to_string(),
         )),
     };
-    assert_eq!(proto_to_value(&pv), Value::String("hello".to_string()));
+    assert_eq!(proto_to_value(&pv), Ok(Value::String("hello".to_string())));
 }
 
 #[test]
@@ -1601,7 +1601,7 @@ fn proto_to_value_bool() {
     let pv = common::PropertyValue {
         value: Some(common::property_value::Value::BoolValue(true)),
     };
-    assert_eq!(proto_to_value(&pv), Value::Bool(true));
+    assert_eq!(proto_to_value(&pv), Ok(Value::Bool(true)));
 }
 
 #[test]
@@ -1611,7 +1611,7 @@ fn proto_to_value_vector() {
             values: vec![1.0, 2.0, 3.0],
         })),
     };
-    assert_eq!(proto_to_value(&pv), Value::Vector(vec![1.0, 2.0, 3.0]));
+    assert_eq!(proto_to_value(&pv), Ok(Value::Vector(vec![1.0, 2.0, 3.0])));
 }
 
 #[test]
@@ -1632,7 +1632,7 @@ fn proto_to_value_list() {
     };
     assert_eq!(
         proto_to_value(&pv),
-        Value::Array(vec![Value::Int(1), Value::Int(2)])
+        Ok(Value::Array(vec![Value::Int(1), Value::Int(2)]))
     );
 }
 
@@ -1650,7 +1650,7 @@ fn proto_to_value_roundtrip() {
     ];
     for original in &values {
         let proto = value_to_proto(original);
-        let back = proto_to_value(&proto);
+        let back = proto_to_value(&proto).expect("a well-formed value");
         assert_eq!(
             &back, original,
             "roundtrip failed for {original:?}: got {back:?}"
@@ -1679,7 +1679,74 @@ fn timestamp_roundtrip_keeps_type_and_sign() {
             ),
             "{original:?} must travel as a timestamp, got {proto:?}"
         );
-        assert_eq!(proto_to_value(&proto), original);
+        assert_eq!(proto_to_value(&proto), Ok(original));
+    }
+}
+
+/// A document holding nested binary, `u64::MAX` and an ordered array.
+fn nested_document() -> rmpv::Value {
+    rmpv::Value::Map(vec![
+        (
+            rmpv::Value::from("blob"),
+            rmpv::Value::Binary(vec![0x92, 0x01, 0x02]),
+        ),
+        (rmpv::Value::from("big"), rmpv::Value::from(u64::MAX)),
+        (
+            rmpv::Value::from("seq"),
+            rmpv::Value::Array(vec![3.into(), 1.into(), 2.into()]),
+        ),
+    ])
+}
+
+/// A DOCUMENT leaves as `document_value` and a parameter sent back in it is
+/// the same document. Before, it left as `bytes_value` and came back BINARY.
+#[test]
+fn a_document_travels_as_a_document() {
+    let original = Value::Document(nested_document());
+    let proto = value_to_proto(&original);
+    assert!(
+        matches!(
+            proto.value,
+            Some(common::property_value::Value::DocumentValue(_))
+        ),
+        "{proto:?}"
+    );
+    assert_eq!(proto_to_value(&proto), Ok(original));
+}
+
+/// BINARY stays opaque even when its bytes are a valid MessagePack value.
+#[test]
+fn binary_holding_messagepack_stays_binary() {
+    let mut bytes = Vec::new();
+    rmpv::encode::write_value(&mut bytes, &nested_document()).expect("encode");
+    let pv = common::PropertyValue {
+        value: Some(common::property_value::Value::BytesValue(bytes.clone())),
+    };
+    assert_eq!(proto_to_value(&pv), Ok(Value::Binary(bytes)));
+}
+
+/// A document parameter whose bytes are not exactly one MessagePack value
+/// is refused as an invalid field naming the parameter, at any depth, never
+/// stored as something else.
+#[test]
+fn a_malformed_document_parameter_is_an_invalid_field() {
+    use tonic_types::StatusExt as _;
+    let malformed = |bytes: Vec<u8>| common::PropertyValue {
+        value: Some(common::property_value::Value::DocumentValue(bytes)),
+    };
+    let nested = common::PropertyValue {
+        value: Some(common::property_value::Value::ListValue(
+            common::PropertyList {
+                values: vec![malformed(vec![0x01, 0x02])],
+            },
+        )),
+    };
+    for pv in [malformed(vec![0x92, 0x01]), malformed(Vec::new()), nested] {
+        let refused = proto_to_value_pub("parameters.doc", &pv).expect_err("a malformed document");
+        assert_eq!(refused.code(), tonic::Code::InvalidArgument, "{refused:?}");
+        let info = refused.get_details_error_info().expect("ErrorInfo");
+        assert_eq!(info.reason, "INVALID_FIELD");
+        assert_eq!(info.metadata["field"], "parameters.doc");
     }
 }
 
@@ -3619,7 +3686,11 @@ fn multi_vector_round_trips_with_its_type() {
         other => panic!("expected a multi-vector on the wire, got {other:?}"),
     }
 
-    assert_eq!(proto_to_value(&pv), original, "round trip must preserve it");
+    assert_eq!(
+        proto_to_value(&pv),
+        Ok(original),
+        "round trip must preserve it"
+    );
 }
 
 /// A path must survive the wire as a path.
@@ -3658,7 +3729,11 @@ fn path_round_trips_with_its_type() {
         other => panic!("expected a path on the wire, got {other:?}"),
     }
 
-    assert_eq!(proto_to_value(&pv), original, "round trip must preserve it");
+    assert_eq!(
+        proto_to_value(&pv),
+        Ok(original),
+        "round trip must preserve it"
+    );
 }
 
 /// A write that reached a follower must come back as a redirect, not as an

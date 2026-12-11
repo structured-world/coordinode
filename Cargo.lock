@@ -814,6 +814,7 @@ dependencies = [
  "prost",
  "prost-types",
  "rand 0.10.5",
+ "rmpv",
  "thiserror 2.0.21",
  "tokio",
  "tokio-stream",

@@ -182,7 +182,7 @@ fn properties_from_proto(
             def = def.not_null();
         }
         if let Some(default) = &p.default_value {
-            def = def.with_default(proto_to_value_pub(default));
+            def = def.with_default(proto_to_value_pub(&format!("{at}.default_value"), default)?);
         }
         out.push(def);
     }

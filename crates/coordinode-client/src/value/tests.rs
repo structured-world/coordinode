@@ -28,9 +28,70 @@ fn round_trip_scalars() {
     ];
 
     for pv in cases {
-        let v = from_proto(pv.clone());
+        let v = from_proto(pv.clone()).expect("a well-formed value");
         let back = to_proto(v);
         assert_eq!(pv, back);
+    }
+}
+
+/// A document holding nested binary, `u64::MAX` and an ordered array.
+fn document() -> rmpv::Value {
+    rmpv::Value::Map(vec![
+        (
+            rmpv::Value::from("blob"),
+            rmpv::Value::Binary(vec![0x92, 0x01, 0x02]),
+        ),
+        (rmpv::Value::from("big"), rmpv::Value::from(u64::MAX)),
+        (
+            rmpv::Value::from("order"),
+            rmpv::Value::Array(vec![3.into(), 1.into(), 2.into()]),
+        ),
+    ])
+}
+
+/// A document travels as a document: sent, it is `document_value` holding
+/// its MessagePack encoding, and read back it is the same nested value, with
+/// its binary, unsigned integer and array order intact.
+#[test]
+fn a_document_round_trips_as_a_document() {
+    let sent = to_proto(Value::Document(document()));
+    assert!(
+        matches!(sent.value, Some(property_value::Value::DocumentValue(_))),
+        "{sent:?}"
+    );
+    assert_eq!(
+        from_proto(sent).expect("a document"),
+        Value::Document(document())
+    );
+}
+
+/// BINARY stays opaque even when its bytes are a valid MessagePack value.
+#[test]
+fn binary_that_decodes_as_messagepack_stays_binary() {
+    let mut bytes = Vec::new();
+    rmpv::encode::write_value(&mut bytes, &document()).expect("encode");
+    let sent = to_proto(Value::Bytes(bytes.clone()));
+    assert_eq!(
+        sent.value,
+        Some(property_value::Value::BytesValue(bytes.clone()))
+    );
+    assert_eq!(from_proto(sent).expect("bytes"), Value::Bytes(bytes));
+}
+
+/// A document is exactly one MessagePack value: bytes that are not one, or
+/// carry more after it, are an unexpected answer rather than a guess.
+#[test]
+fn a_malformed_document_is_refused() {
+    // A two-element array cut after its first element; then a value with
+    // another one after it.
+    for bytes in [vec![0x92, 0x01], vec![0x01, 0x02]] {
+        let refused = from_proto(PropertyValue {
+            value: Some(property_value::Value::DocumentValue(bytes.clone())),
+        });
+        assert!(
+            matches!(refused, Err(ClientError::UnexpectedAnswer(_))),
+            "{bytes:?}: {refused:?}"
+        );
     }
 }
 
