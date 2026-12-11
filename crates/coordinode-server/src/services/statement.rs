@@ -50,6 +50,8 @@ pub struct StatementExecutor {
     /// none, may run, in milliseconds; 0 sets no limit. Shared by every
     /// clone, so a change reaches the next statement of every session.
     statement_timeout_ms: Arc<std::sync::atomic::AtomicU64>,
+    /// The query metrics' handles, shared by every clone.
+    metrics: Arc<QueryMetrics>,
 }
 
 impl StatementExecutor {
@@ -61,6 +63,7 @@ impl StatementExecutor {
             slow_query: Some(DEFAULT_SLOW_QUERY),
             slots: CheckedRoutingLimits::default().command_slots(),
             statement_timeout_ms: default_statement_timeout(),
+            metrics: Arc::default(),
         }
     }
 
@@ -81,6 +84,7 @@ impl StatementExecutor {
             slow_query: Some(DEFAULT_SLOW_QUERY),
             slots: CheckedRoutingLimits::default().command_slots(),
             statement_timeout_ms: default_statement_timeout(),
+            metrics: Arc::default(),
         })
     }
 
@@ -308,9 +312,10 @@ impl StatementExecutor {
         options: &coordinode_embed::db::StatementOptions,
     ) -> Result<CypherResult, DatabaseError> {
         let started = Instant::now();
-        metrics::gauge!("coordinode_query_active").increment(1.0);
+        let active = self.metrics.active();
+        active.increment(1.0);
         let result = self.writer.execute(query, params, source, options);
-        metrics::gauge!("coordinode_query_active").decrement(1.0);
+        active.decrement(1.0);
         // A statement that committed writes reports where they landed; one
         // that did not is a read.
         let kind = match &result {
@@ -318,7 +323,7 @@ impl StatementExecutor {
             Ok(_) => QueryKind::Read,
             Err(_) => QueryKind::Failed,
         };
-        observe_query(kind, started);
+        self.observe_query(kind, started);
         log_if_slow(
             self.slow_query,
             query,
@@ -394,6 +399,53 @@ impl QueryKind {
             Self::Failed => "failed",
         }
     }
+
+    /// Its slot in [`QueryMetrics::kinds`].
+    fn index(self) -> usize {
+        match self {
+            Self::Read => 0,
+            Self::Write => 1,
+            Self::Failed => 2,
+        }
+    }
+}
+
+/// The duration and count handles of one [`QueryKind`].
+struct KindHandles {
+    duration: metrics::Histogram,
+    total: metrics::Counter,
+}
+
+/// The query metrics' handles, each resolved on its first use through the
+/// recorder in effect then, so a statement records into them without
+/// looking its series up by name and labels again.
+#[derive(Default)]
+struct QueryMetrics {
+    active: std::sync::OnceLock<metrics::Gauge>,
+    kinds: [std::sync::OnceLock<KindHandles>; 3],
+    errors: std::sync::OnceLock<metrics::Counter>,
+}
+
+impl QueryMetrics {
+    fn active(&self) -> &metrics::Gauge {
+        self.active
+            .get_or_init(|| metrics::gauge!("coordinode_query_active"))
+    }
+
+    fn kind(&self, kind: QueryKind) -> &KindHandles {
+        self.kinds[kind.index()].get_or_init(|| {
+            let label = kind.label();
+            KindHandles {
+                duration: metrics::histogram!("coordinode_query_duration_seconds", "type" => label),
+                total: metrics::counter!("coordinode_query_total", "type" => label),
+            }
+        })
+    }
+
+    fn errors(&self) -> &metrics::Counter {
+        self.errors
+            .get_or_init(|| metrics::counter!("coordinode_query_errors_total"))
+    }
 }
 
 /// How long a statement runs before it is logged as slow, unless the
@@ -441,14 +493,15 @@ pub(crate) fn log_if_slow(
     );
 }
 
-/// Count a statement that started at `started` in the query metrics.
-pub(crate) fn observe_query(kind: QueryKind, started: Instant) {
-    let kind = kind.label();
-    metrics::histogram!("coordinode_query_duration_seconds", "type" => kind)
-        .record(started.elapsed().as_secs_f64());
-    metrics::counter!("coordinode_query_total", "type" => kind).increment(1);
-    if kind == QueryKind::Failed.label() {
-        metrics::counter!("coordinode_query_errors_total").increment(1);
+impl StatementExecutor {
+    /// Count a statement that started at `started` in the query metrics.
+    pub(crate) fn observe_query(&self, kind: QueryKind, started: Instant) {
+        let handles = self.metrics.kind(kind);
+        handles.duration.record(started.elapsed().as_secs_f64());
+        handles.total.increment(1);
+        if kind == QueryKind::Failed {
+            self.metrics.errors().increment(1);
+        }
     }
 }
 

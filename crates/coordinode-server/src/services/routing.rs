@@ -323,7 +323,7 @@ fn run_fenced(
             fenced,
             answer,
         );
-        crate::services::statement::observe_query(
+        executor.observe_query(
             if stats.is_ok() {
                 crate::services::statement::QueryKind::Read
             } else {

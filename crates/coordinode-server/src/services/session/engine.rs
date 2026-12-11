@@ -811,10 +811,8 @@ impl DatabaseCursorEngine {
             }
             // Counted at its first page; later pages are served as the
             // client asks for them.
-            crate::services::statement::observe_query(
-                crate::services::statement::QueryKind::Read,
-                start,
-            );
+            self.executor
+                .observe_query(crate::services::statement::QueryKind::Read, start);
             return Ok(Box::new(cursor));
         }
 
