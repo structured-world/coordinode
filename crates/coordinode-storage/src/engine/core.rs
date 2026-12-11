@@ -800,6 +800,49 @@ impl StorageEngine {
         }
     }
 
+    /// Record a transaction of this engine's namespace as open until the
+    /// returned marker drops. [`Self::await_transactions_through`] waits for
+    /// the ones opened before a boundary.
+    pub(crate) fn open_transaction(&self) -> crate::engine::open_txns::OpenTransaction {
+        let namespace = self.bound().ok().map(|bound| bound.namespace);
+        self.deployment
+            .open_transactions
+            .open(namespace, || self.deployment.coordinator.current_seqno())
+    }
+
+    /// Wait until no transaction that may write this engine's namespace and
+    /// opened at or before `boundary` (a value of
+    /// [`Deployment::snapshot_boundary`]) is still open, polling every
+    /// `poll`, for at most `timeout`. Returns how many are still open when
+    /// the time ran out. A caller waiting from inside a transaction of its
+    /// own leaves the count first ([`Transaction::release_from_schema_waits`](crate::engine::transaction::Transaction::release_from_schema_waits)).
+    ///
+    /// Only transactions are waited for: a long-lived reader (a backup, a
+    /// CDC consumer) writes nothing and is not one; nor is a transaction of
+    /// another namespace, which writes nothing here.
+    pub fn await_transactions_through(
+        &self,
+        boundary: lsm_tree::SeqNo,
+        poll: std::time::Duration,
+        timeout: std::time::Duration,
+    ) -> Result<(), usize> {
+        let namespace = self.namespace();
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            let open = self
+                .deployment
+                .open_transactions
+                .open_through(namespace, boundary);
+            if open == 0 {
+                return Ok(());
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(open);
+            }
+            std::thread::sleep(poll);
+        }
+    }
+
     /// The namespace this engine reads and writes. A member's engine bound
     /// to none yet, its catalog holding none, answers an id no namespace
     /// has, under which nothing is written or read.
@@ -7423,14 +7466,6 @@ impl Deployment {
         self.tree_set.holds_granted()
     }
 
-    /// Record a transaction as open until the returned marker drops.
-    /// [`Self::await_transactions_through`] waits for the ones opened before
-    /// a boundary.
-    pub(crate) fn open_transaction(&self) -> crate::engine::open_txns::OpenTransaction {
-        self.open_transactions
-            .open(|| self.coordinator.current_seqno())
-    }
-
     /// The write concern for a commit no answer depends on (field-dictionary
     /// registration, index-build pages and bookkeeping). On a store with its
     /// own journal it is logged and applied like any commit and left to the
@@ -11210,33 +11245,6 @@ impl Deployment {
         let boundary = self.next_seqno();
         std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
         boundary
-    }
-
-    /// Wait until no transaction opened at or before `boundary` (a value of
-    /// [`Self::snapshot_boundary`]) is still open, polling every `poll`, for
-    /// at most `timeout`. Returns how many are still open when the time ran
-    /// out. A caller waiting from inside a transaction of its own leaves the
-    /// count first ([`Transaction::release_from_schema_waits`](crate::engine::transaction::Transaction::release_from_schema_waits)).
-    ///
-    /// Only transactions are waited for: a long-lived reader (a backup, a
-    /// CDC consumer) writes nothing and is not one.
-    pub fn await_transactions_through(
-        &self,
-        boundary: lsm_tree::SeqNo,
-        poll: std::time::Duration,
-        timeout: std::time::Duration,
-    ) -> Result<(), usize> {
-        let deadline = std::time::Instant::now() + timeout;
-        loop {
-            let open = self.open_transactions.open_through(boundary);
-            if open == 0 {
-                return Ok(());
-            }
-            if std::time::Instant::now() >= deadline {
-                return Err(open);
-            }
-            std::thread::sleep(poll);
-        }
     }
 
     /// The taps open on this engine, for the write paths outside this file.

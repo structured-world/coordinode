@@ -51,6 +51,36 @@ fn the_wait_covers_the_transactions_opened_before_the_boundary() {
     drop(newer);
 }
 
+/// A change of one namespace waits only for that namespace's transactions:
+/// a transaction of another namespace cannot write here, so an index built
+/// in this one does not wait for it, while a change of the other namespace
+/// still does. Before, every namespace's change waited for every
+/// namespace's transactions, and an index build stood behind any long one
+/// elsewhere in the deployment.
+#[test]
+fn the_wait_covers_only_the_transactions_of_its_namespace() {
+    let dir = TempDir::new().expect("tempdir");
+    let oracle = Arc::new(TimestampOracle::new());
+    let engine = engine(&dir, &oracle);
+    let other = engine.create_namespace("other").expect("create");
+    let other = engine.deployment().engine(other).expect("its engine");
+
+    let foreign = Transaction::begin(&other, Some(&oracle), oracle.next());
+    let boundary = engine.snapshot_boundary();
+    assert_eq!(
+        engine.await_transactions_through(boundary, POLL, SHORT),
+        Ok(()),
+        "a change here waited for another namespace's transaction"
+    );
+    let boundary = other.snapshot_boundary();
+    assert_eq!(
+        other.await_transactions_through(boundary, POLL, SHORT),
+        Err(1),
+        "the other namespace's change does not wait for its own transaction"
+    );
+    drop(foreign);
+}
+
 /// A caller that waits from inside a transaction of its own, one that staged
 /// nothing, leaves the wait without hiding any other transaction: once it
 /// has left, the wait still covers the older one, and the caller's
