@@ -4571,6 +4571,13 @@ impl Database {
             .map_err(DatabaseError::Other)
     }
 
+    /// Whether the namespace's catalog holds its label lookup, built or
+    /// still filling.
+    #[must_use]
+    pub fn has_label_lookup(&self) -> bool {
+        self.index_registry.label_lookup().is_some()
+    }
+
     /// Take up every index build an earlier process left without an
     /// outcome, on this process's executor, and wait for them: a build of a
     /// new index whose statement never returned is filled and published, its

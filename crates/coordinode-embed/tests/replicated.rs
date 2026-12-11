@@ -1467,6 +1467,12 @@ async fn a_lone_writers_first_publication_in_a_fresh_namespace_is_not_refused() 
             let name = format!("fresh{round}");
             host.database().read().create_namespace(&name).unwrap();
             let session = host.member().served_database().in_namespace(&name).unwrap();
+            // Its own catalog work is done before it serves: nothing of it
+            // is left to land beside the publication.
+            assert!(
+                session.read().has_label_lookup(),
+                "round {round}: the namespace serves before its label lookup is in place"
+            );
             let published = session
                 .read()
                 .publish_schema(SchemaPackage {
