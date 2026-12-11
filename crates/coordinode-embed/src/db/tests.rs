@@ -2692,6 +2692,15 @@ fn keyset_pageable_classifies_the_plan_that_runs() {
         db.keyset_pageable("MATCH (n:User) WHERE n.name > $name RETURN n.name"),
         "a range is not a point lookup"
     );
+
+    // Dropping the index makes the same cached queries label scans again.
+    db.execute_cypher("DROP INDEX user_name")
+        .expect("drop index");
+    assert!(
+        db.keyset_pageable(by_pattern),
+        "index dropped: a label scan"
+    );
+    assert!(db.keyset_pageable(residual), "index dropped: a label scan");
 }
 
 #[test]

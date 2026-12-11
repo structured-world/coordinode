@@ -1803,6 +1803,46 @@ pub fn answers_point_lookup(
         && idx.filter.is_none()
 }
 
+/// What `take` makes of the index a one-value lookup of `property` over
+/// `label` goes through, borrowed from the registry; `None` when none can.
+/// Of several that can, the oldest decides, so the plan does not depend on
+/// registration order.
+fn with_point_index<R>(
+    label: &str,
+    property: &str,
+    registry: &crate::index::IndexRegistry,
+    take: impl FnOnce(&crate::index::IndexDefinition) -> R,
+) -> Option<R> {
+    registry.look_at_property(label, property, |covering| {
+        covering
+            .filter(|idx| answers_point_lookup(idx, label, property))
+            .min_by_key(|idx| idx.id)
+            .map(take)
+    })
+}
+
+/// Whether [`optimize_index_selection`] turns the scan under `op`, a spine
+/// of `Project` and `Filter` over one `NodeScan`, into an `IndexScan`: the
+/// same recognition and index choice, read from the borrowed plan.
+pub fn spine_scan_becomes_index_scan(
+    op: &LogicalOp,
+    registry: &crate::index::IndexRegistry,
+) -> bool {
+    let rewritten = |eq: Option<PointEquality<'_>>| {
+        eq.is_some_and(|eq| with_point_index(eq.label, &eq.property, registry, |_| ()).is_some())
+    };
+    match op {
+        // As the rewrite: the filter's own equality first, then its input.
+        LogicalOp::Filter { input, predicate } => {
+            rewritten(scan_equality(input, Some(predicate)))
+                || spine_scan_becomes_index_scan(input, registry)
+        }
+        scan @ LogicalOp::NodeScan { .. } => rewritten(scan_equality(scan, None)),
+        LogicalOp::Project { input, .. } => spine_scan_becomes_index_scan(input, registry),
+        _ => false,
+    }
+}
+
 /// Build an `IndexScan` for `(label, property) = value_expr` if a B-tree index
 /// holds every node of `label` by `property` alone. A compound index keys
 /// its entries by more columns and a partial one holds only the nodes its
@@ -1818,12 +1858,8 @@ fn try_index_rewrite(
 ) -> Option<LogicalOp> {
     // Chosen among the registry's own definitions: only the chosen one's
     // identity and name are copied out.
-    let (index, index_name) = registry.look_at_property(label, property, |covering| {
-        covering
-            .filter(|idx| answers_point_lookup(idx, label, property))
-            .min_by_key(|idx| idx.id)
-            .map(|idx| (idx.id, idx.to_string()))
-    })?;
+    let (index, index_name) =
+        with_point_index(label, property, registry, |idx| (idx.id, idx.to_string()))?;
     Some(LogicalOp::IndexScan {
         variable: variable.to_string(),
         label: label.to_string(),

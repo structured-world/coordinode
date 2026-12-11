@@ -3336,15 +3336,10 @@ impl Database {
     /// surfaces the real error on execution).
     pub fn keyset_pageable(&self, query: &str) -> bool {
         // Index selection, applied when the plan runs, can turn the scan into
-        // an index point lookup, which reads no pages to resume by: the
-        // lowered spine qualifies first (cheap, and rejects most plans), then
-        // the scan as index selection rewrites it must still be one.
+        // an index point lookup, which reads no pages to resume by.
         self.cached_plan(query).is_ok_and(|cached| {
             Self::spine_is_keyset_pageable(&cached.plan.root)
-                && Self::spine_is_keyset_pageable(&planner::optimize_index_selection(
-                    cached.plan.root.clone(),
-                    &self.index_registry,
-                ))
+                && !planner::spine_scan_becomes_index_scan(&cached.plan.root, &self.index_registry)
         })
     }
 
