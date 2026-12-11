@@ -184,6 +184,7 @@ impl DatabaseCursorEngine {
             deadline: None,
             source,
             start: None,
+            for_update: false,
         }
     }
 
@@ -253,6 +254,7 @@ fn transaction_statement(
             .start
             .as_ref()
             .map(|start| transaction_start(&start.settings, start.operation.as_ref())),
+        for_update: transaction.for_update,
     }
 }
 
@@ -352,6 +354,7 @@ impl CursorEngine for DatabaseCursorEngine {
                 deadline,
                 cancel: Some(cancel.clone()),
                 admission: Some(transaction.admission.clone()),
+                for_update: transaction.for_update,
                 ..StatementOptions::default()
             };
             let rows = self

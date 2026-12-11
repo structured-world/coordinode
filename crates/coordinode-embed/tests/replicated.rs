@@ -2265,6 +2265,7 @@ fn in_transaction(id: TransactionId, query: &str) -> RoutedStatement {
         deadline: None,
         source: None,
         start: None,
+        for_update: false,
     }
 }
 
@@ -2591,6 +2592,7 @@ async fn a_routed_write_takes_effect_once_across_a_leader_change() {
                     deadline: None,
                     source: None,
                     start: None,
+                    for_update: false,
                 },
                 &AdmissionSignal::new(|| {}),
             )

@@ -1328,6 +1328,7 @@ async fn run_at(
         deadline: time_left(requested.deadline),
         source,
         start: None,
+        for_update: false,
     };
     let answer = executor
         .route(leader, statement, &AdmissionSignal::new(|| {}))
@@ -1359,6 +1360,7 @@ fn forwarded_read(
         deadline: time_left(requested.deadline),
         source,
         start: None,
+        for_update: false,
     })
 }
 

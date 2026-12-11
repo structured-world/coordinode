@@ -27,6 +27,9 @@ pub struct InTransaction {
     /// it and runs the statement in it in one step, so a begin costs no
     /// call of its own.
     pub start: Option<TransactionStart>,
+    /// The statement reads for update: the node records it reads stay
+    /// protected until the transaction commits.
+    pub for_update: bool,
 }
 
 /// How a transaction opens: the session's settings when its begin arrived,

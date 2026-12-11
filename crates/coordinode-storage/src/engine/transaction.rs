@@ -414,6 +414,13 @@ pub struct Transaction<'a> {
     /// exact version condition stated for them in `expected_versions`, not
     /// the snapshot.
     accepted_writes: Vec<(Partition, Vec<u8>)>,
+    /// Records read for update ([`Self::read_for_update`]), each with the
+    /// first sequence number whose writes its read could not have seen: the
+    /// commit is refused when any was written from there on, before the read
+    /// or after it.
+    protected_reads: rustc_hash::FxHashMap<(Partition, Vec<u8>), StorageSnapshot>,
+    /// Whether the statement running now reads for update.
+    reading_for_update: bool,
     /// The schema generation as it stood when this attempt began. Every claim
     /// it makes is stamped with it, so a predicate evaluated here is not taken
     /// as evidence about a graph whose definitions have since changed.
@@ -594,6 +601,12 @@ pub struct TransactionState {
     expected_versions: Vec<(Partition, Vec<u8>, Option<u64>, ConditionOf)>,
     /// Parked with the conditions they rest on.
     accepted_writes: Vec<(Partition, Vec<u8>)>,
+    /// Parked: a record read for update by one statement stays protected
+    /// until the commit, after that statement's result is closed.
+    protected_reads: rustc_hash::FxHashMap<(Partition, Vec<u8>), StorageSnapshot>,
+    /// Whether the next statement reads for update
+    /// ([`TransactionState::read_for_update`]).
+    reading_for_update: bool,
     /// Parked with the claims it stamps: the generation belongs to the
     /// attempt, and the attempt spans the statements.
     schema_generation: u64,
@@ -723,11 +736,19 @@ impl TransactionState {
         Ok(())
     }
 
+    /// Make the next statement read for update, or stop doing so: each
+    /// record it reads stays protected until the commit
+    /// ([`Transaction::read_for_update`]).
+    pub fn read_for_update(&mut self, on: bool) {
+        self.reading_for_update = on;
+    }
+
     /// Approximate size in bytes of the buffered, uncommitted mutations —
     /// the point write buffer (keys + values) plus the adjacency and node
-    /// merge buffers. An interactive transaction caps this against a
-    /// configured ceiling so a client that buffers without committing cannot
-    /// grow leader memory unbounded.
+    /// merge buffers — and of the records read for update it protects. An
+    /// interactive transaction caps this against a configured ceiling so a
+    /// client that buffers without committing cannot grow leader memory
+    /// unbounded.
     pub fn buffered_bytes(&self) -> usize {
         let writes: usize = self
             .write_buffer
@@ -740,7 +761,12 @@ impl TransactionState {
             .iter()
             .map(|(k, op)| k.len() + op.len())
             .sum();
-        writes + adj_ops + node_deltas
+        let protected: usize = self
+            .protected_reads
+            .keys()
+            .map(|(_, k)| k.len() + size_of::<StorageSnapshot>())
+            .sum();
+        writes + adj_ops + node_deltas + protected
     }
 }
 
@@ -809,6 +835,8 @@ impl<'a> Transaction<'a> {
             schema_reads: ClaimSet::new(),
             expected_versions: Vec::new(),
             accepted_writes: Vec::new(),
+            protected_reads: rustc_hash::FxHashMap::default(),
+            reading_for_update: false,
             schema_generation: engine.schema_generation(),
             schema_changed: false,
             snapshot_pin,
@@ -1066,6 +1094,8 @@ impl<'a> Transaction<'a> {
             schema_reads: self.schema_reads,
             expected_versions: self.expected_versions,
             accepted_writes: self.accepted_writes,
+            protected_reads: self.protected_reads,
+            reading_for_update: self.reading_for_update,
             schema_generation: self.schema_generation,
             schema_changed: self.schema_changed,
             merge_node_deltas: self.merge_node_deltas,
@@ -1105,6 +1135,8 @@ impl<'a> Transaction<'a> {
             schema_reads: std::mem::take(&mut self.schema_reads),
             expected_versions: std::mem::take(&mut self.expected_versions),
             accepted_writes: std::mem::take(&mut self.accepted_writes),
+            protected_reads: std::mem::take(&mut self.protected_reads),
+            reading_for_update: self.reading_for_update,
             schema_generation: self.schema_generation,
             schema_changed: std::mem::take(&mut self.schema_changed),
             merge_node_deltas: std::mem::take(&mut self.merge_node_deltas),
@@ -1152,6 +1184,8 @@ impl<'a> Transaction<'a> {
             schema_reads: state.schema_reads,
             expected_versions: state.expected_versions,
             accepted_writes: state.accepted_writes,
+            protected_reads: state.protected_reads,
+            reading_for_update: state.reading_for_update,
             schema_generation: state.schema_generation,
             schema_changed: state.schema_changed,
             merge_node_deltas: state.merge_node_deltas,
@@ -1244,7 +1278,30 @@ impl<'a> Transaction<'a> {
         // conflicts are the opt-in serializable level's and FOR UPDATE's job,
         // which re-introduce tracking selectively through `ensure_occ_scope`.
         // One copy, straight from where the value is held into the result.
+        if self.reading_for_update {
+            self.read_for_update(part, key);
+        }
         self.read_with(part, key, |v| v.map(<[u8]>::to_vec))
+    }
+
+    /// Protect the node record at `key`, read by a statement reading for
+    /// update: the commit is refused when it was written after the view the
+    /// read came from, whether before the read or after it. A record read
+    /// again keeps the earliest such point. Other partitions are not
+    /// protected, and a transaction writing straight to the engine has no
+    /// view to protect from.
+    fn read_for_update(&mut self, part: Partition, key: &[u8]) {
+        if part != Partition::Node || self.oracle.is_none() {
+            return;
+        }
+        let from = self
+            .validate_from
+            .or(self.snapshot)
+            .unwrap_or_else(|| self.read_ts.as_raw());
+        self.protected_reads
+            .entry((part, key.to_vec()))
+            .and_modify(|earliest| *earliest = (*earliest).min(from))
+            .or_insert(from);
     }
 
     /// The value of `key` in `part` as this transaction sees it, handed to
@@ -2906,12 +2963,22 @@ impl<'a> Transaction<'a> {
         // condition is checked against committed state below; registered
         // here, a commit in flight that writes one of them is refused, or
         // refuses this one, instead of moving it after the check.
-        let guards: Vec<(Partition, Vec<u8>)> = self
+        // The records read for update are guarded the same way: a commit in
+        // flight that writes one cannot land between their check and this
+        // commit.
+        let mut guards: Vec<(Partition, Vec<u8>)> = self
             .expected_versions
             .iter()
             .filter(|(part, key, _, _)| !scope.iter().any(|(p, k)| p == part && k == key))
             .map(|(part, key, _, _)| (*part, key.clone()))
             .collect();
+        for (part, key) in self.protected_reads.keys() {
+            if !scope.iter().any(|(p, k)| p == part && k == key)
+                && !guards.iter().any(|(p, k)| p == part && k == key)
+            {
+                guards.push((*part, key.clone()));
+            }
+        }
         let pending = self.engine.pending_commits();
         let admitted = match overlap_until {
             Some(until) if self.overlap_in_turn => pending.admit_allocated_in_turn(
@@ -2997,6 +3064,20 @@ impl<'a> Transaction<'a> {
         // and the guarded ones are registered, so nobody else can move these
         // records in between.
         self.check_expected_versions()?;
+
+        // Records read for update: the version this transaction built on
+        // must still be the one there, so a write of one since the view it
+        // was read from refuses the commit, as a write of a written record
+        // does below. Checked here, under the admission that guards them.
+        for ((part, key), from) in &self.protected_reads {
+            if self.engine.written_since_snapshot(*part, key, *from)? {
+                return Err(CommitError::Conflict(format!(
+                    "read conflict: a record in the {part:?} partition this transaction read \
+                     for update was written by a transaction that committed after it was read \
+                     from start_ts={from}. Nothing was applied; retry the whole transaction.",
+                )));
+            }
+        }
 
         // First-committer-wins over the WRITE set (seqno probing, write
         // keys only). Every mainstream engine conflicts on concurrent writes

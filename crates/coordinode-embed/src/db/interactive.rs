@@ -895,20 +895,25 @@ impl Database {
         // The chain a commit of the transaction binds as its intent: every
         // statement it ran, in order.
         let chain = crate::operation::chain_intent(&checked.chain, &intent);
+        let mut state = checked.state;
+        state.read_for_update(options.for_update);
         let (rows, _stats, out_state) = self
             .execute_cypher_impl(
                 query,
                 super::Advice::Record(None),
                 params,
                 &session,
-                TxnMode::Interactive(Box::new(checked.state)),
+                TxnMode::Interactive(Box::new(state)),
                 &mut None,
             )
             .map_err(failed)?;
-        let Some(state) = out_state else {
+        let Some(mut state) = out_state else {
             self.interactive.end(&id, TransactionEnd::StatementFailed);
             return Ok(rows);
         };
+        // What it protected stays protected; the next statement reads for
+        // update only when it says so.
+        state.read_for_update(false);
         // Cap buffered (uncommitted) memory: a client that keeps writing
         // without committing must not grow leader memory unbounded.
         let buffered = state.buffered_bytes();

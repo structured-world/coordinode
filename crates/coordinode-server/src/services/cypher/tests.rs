@@ -137,6 +137,7 @@ fn in_txn(
         id: tx,
         admission: AdmissionSignal::new(|| {}),
         start: None,
+        for_update: false,
     };
     let mut cursor = session_engine(svc)
         .open_cursor(
@@ -3920,6 +3921,7 @@ fn a_waiting_causal_read_holds_no_thread() {
             settings,
             source: None,
             operation: None,
+            for_update: false,
         };
         // A minute's wait for a bound far past any commit made here.
         let waiting = ConnectionSettings {
@@ -4035,6 +4037,7 @@ fn a_standalone_read_waiting_for_its_bound_holds_no_thread() {
             settings,
             source: None,
             operation: None,
+            for_update: false,
         };
         let waiting = ConnectionSettings {
             read_concern: Some(2), // MAJORITY
@@ -4143,6 +4146,7 @@ async fn a_waiting_read_whose_stream_closes_gives_its_slot_back() {
                 settings: waiting,
                 source: None,
                 operation: None,
+                for_update: false,
             },
         ))
         .await
@@ -4755,6 +4759,7 @@ async fn a_member_out_of_command_slots_refuses_every_command_before_it_runs() {
                 settings: coordinode_session::ConnectionSettings::default(),
                 source: None,
                 operation: None,
+                for_update: false,
             },
         ))
         .await
@@ -5013,6 +5018,7 @@ async fn a_member_out_of_command_slots_holds_commands_until_one_frees() {
                 settings: coordinode_session::ConnectionSettings::default(),
                 source: None,
                 operation: None,
+                for_update: false,
             },
         ))
         .await

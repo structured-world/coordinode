@@ -579,6 +579,25 @@ fn statement(transaction: Option<TransactionId>) -> RoutedStatement {
             version: "1".into(),
         }),
         start: None,
+        for_update: false,
+    }
+}
+
+/// A transaction's statement that reads for update keeps it across the wire
+/// to the member leading the transaction; one that does not stays without.
+#[test]
+fn read_for_update_crosses_unchanged() {
+    for for_update in [true, false] {
+        let sent = RoutedStatement {
+            for_update,
+            ..statement(Some(txid()))
+        };
+        let arrived = statement_from_wire(
+            statement_to_wire(sent).expect("encoded"),
+            NAMESPACE.to_owned(),
+        )
+        .expect("decoded");
+        assert_eq!(arrived.for_update, for_update);
     }
 }
 
@@ -2057,6 +2076,7 @@ fn a_routed_statement_queued_past_its_deadline_ends_unrun_on_the_member() {
             deadline: Some(deadline),
             source: None,
             start: None,
+            for_update: false,
         };
         let send = |call: u64, statement: RoutedStatement| {
             requests

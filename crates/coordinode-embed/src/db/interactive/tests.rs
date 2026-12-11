@@ -1704,3 +1704,149 @@ fn a_start_cancelled_while_it_waits_to_publish_opens_nothing() {
     db.begin_transaction_as(late, &TransactionOptions::trusted())
         .expect("the same ID begins afresh: it stayed unknown");
 }
+
+/// A statement run autonomously, as another session's write.
+fn autonomous(db: &Database, query: &str) {
+    db.execute_cypher_shared(query, None, None, None, None)
+        .unwrap_or_else(|e| panic!("{query}: {e}"));
+}
+
+/// The integer `column` of the only row `query` returns.
+fn read_int(db: &Database, query: &str, column: &str) -> i64 {
+    let rows = db
+        .execute_cypher_shared(query, None, None, None, None)
+        .unwrap_or_else(|e| panic!("{query}: {e}"))
+        .rows;
+    match rows.first().and_then(|row| row.get(column)) {
+        Some(coordinode_core::graph::types::Value::Int(v)) => *v,
+        other => panic!("{query}: expected an integer {column}, got {other:?}"),
+    }
+}
+
+/// What another session does to the stored nodes while a transaction reads
+/// A and writes B from it.
+#[derive(Debug, Clone, Copy)]
+enum Meanwhile {
+    Nothing,
+    /// Updates A after the transaction's snapshot, before its read.
+    UpdateABeforeRead,
+    /// Updates A after the transaction read it.
+    UpdateAAfterRead,
+    /// Deletes A after the transaction read it.
+    DeleteAAfterRead,
+    /// Updates only C, a node the transaction never read.
+    UpdateC,
+}
+
+/// Seed A (v 1), B (v 0) and C (v 5); begin; let `meanwhile` happen around a
+/// read of A (for update when `for_update`) in one statement and a write of
+/// B from it in a later one; commit. Returns the commit's result and B's v.
+fn read_a_write_b(for_update: bool, meanwhile: Meanwhile) -> (Result<(), DatabaseError>, i64) {
+    let (db, _dir) = open();
+    autonomous(
+        &db,
+        "CREATE (:Acct {k: 'a', v: 1}), (:Acct {k: 'b', v: 0}), (:Acct {k: 'c', v: 5})",
+    );
+    let a = read_int(&db, "MATCH (n:Acct {k: 'a'}) RETURN id(n) AS id", "id");
+    let id = db.begin_transaction().expect("begin");
+    // A statement fixes the transaction's view before the other session moves.
+    db.execute_in_transaction(id, "MATCH (n:Acct {k: 'c'}) RETURN n.v AS v", None)
+        .expect("a first statement");
+    if let Meanwhile::UpdateABeforeRead = meanwhile {
+        autonomous(&db, "MATCH (n:Acct {k: 'a'}) SET n.v = 7");
+    }
+    let rows = db
+        .execute_in_transaction_with(
+            id,
+            "MATCH (n) WHERE id(n) = $a RETURN n.v AS v",
+            Some(HashMap::from([(
+                "a".to_owned(),
+                coordinode_core::graph::types::Value::Int(a),
+            )])),
+            &StatementOptions {
+                for_update,
+                ..StatementOptions::default()
+            },
+        )
+        .expect("read A");
+    let seen = match rows.first().and_then(|row| row.get("v")) {
+        Some(coordinode_core::graph::types::Value::Int(v)) => *v,
+        other => panic!("expected A's v, got {other:?}"),
+    };
+    assert_eq!(seen, 1, "the read sees A as of the transaction's view");
+    match meanwhile {
+        Meanwhile::UpdateAAfterRead => autonomous(&db, "MATCH (n:Acct {k: 'a'}) SET n.v = 9"),
+        Meanwhile::DeleteAAfterRead => autonomous(&db, "MATCH (n:Acct {k: 'a'}) DELETE n"),
+        Meanwhile::UpdateC => autonomous(&db, "MATCH (n:Acct {k: 'c'}) SET n.v = 6"),
+        Meanwhile::Nothing | Meanwhile::UpdateABeforeRead => {}
+    }
+    db.execute_in_transaction(
+        id,
+        "MATCH (n:Acct {k: 'b'}) SET n.v = $v",
+        Some(HashMap::from([(
+            "v".to_owned(),
+            coordinode_core::graph::types::Value::Int(seen + 100),
+        )])),
+    )
+    .expect("write B from the read");
+    let committed = db.commit_transaction(id).map(drop);
+    let b = read_int(&db, "MATCH (n:Acct {k: 'b'}) RETURN n.v AS v", "v");
+    (committed, b)
+}
+
+/// A transaction that reads A for update and writes B from it does not
+/// commit over a change of A made after its snapshot, whether that change
+/// came before the read or after it, an update or a delete: the commit is a
+/// conflict and B is left as it was. A change of another node only, or no
+/// change, lets it commit. The protection is stated by the read alone and
+/// lasts past the statement that read: no version, timestamp or lookup
+/// before the transaction is needed.
+#[test]
+fn a_read_for_update_refuses_a_commit_over_a_change_of_what_it_read() {
+    for meanwhile in [
+        Meanwhile::UpdateABeforeRead,
+        Meanwhile::UpdateAAfterRead,
+        Meanwhile::DeleteAAfterRead,
+    ] {
+        let (committed, b) = read_a_write_b(true, meanwhile);
+        assert!(
+            matches!(committed, Err(DatabaseError::TransactionConflict { .. })),
+            "{meanwhile:?}: {committed:?}"
+        );
+        assert_eq!(b, 0, "{meanwhile:?}: B changed");
+    }
+    for meanwhile in [Meanwhile::Nothing, Meanwhile::UpdateC] {
+        let (committed, b) = read_a_write_b(true, meanwhile);
+        committed.unwrap_or_else(|e| panic!("{meanwhile:?}: {e}"));
+        assert_eq!(b, 101, "{meanwhile:?}: B was not written");
+    }
+}
+
+/// Reading for update is the caller's choice: an ordinary read of A protects
+/// nothing, and the same transaction commits over a change of A.
+#[test]
+fn an_ordinary_read_protects_nothing() {
+    let (committed, b) = read_a_write_b(false, Meanwhile::UpdateAAfterRead);
+    committed.expect("an ordinary read commits");
+    assert_eq!(b, 101);
+}
+
+/// Reading for update needs a transaction to protect until: an autonomous
+/// statement asking for it is refused before it runs.
+#[test]
+fn an_autonomous_read_for_update_is_refused() {
+    let (db, _dir) = open();
+    let refused = db.execute_cypher_shared_with(
+        "MATCH (n) RETURN n",
+        None,
+        None,
+        &StatementOptions {
+            for_update: true,
+            ..StatementOptions::default()
+        },
+    );
+    assert!(
+        matches!(refused, Err(DatabaseError::Semantic(_))),
+        "{refused:?}"
+    );
+}

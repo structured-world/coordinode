@@ -1193,6 +1193,8 @@ impl CoordinodeClient {
                     // Unbound: execute_operation names the operation.
                     operation: None,
                     statement_timeout_ms,
+                    // Only a transaction's statement reads for update.
+                    for_update: false,
                 },
                 STATEMENT_BATCHES,
                 None,
@@ -1250,6 +1252,7 @@ impl CoordinodeClient {
                     source: location.map(source::statement_source),
                     operation: wire_operation,
                     statement_timeout_ms: self.config.statement_timeout_ms(),
+                    for_update: false,
                 },
                 STATEMENT_BATCHES,
                 operation,

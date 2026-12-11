@@ -61,6 +61,7 @@ fn statement(query: &str) -> RoutedStatement {
         deadline: Some(Duration::from_secs(30)),
         source: None,
         start: None,
+        for_update: false,
     }
 }
 

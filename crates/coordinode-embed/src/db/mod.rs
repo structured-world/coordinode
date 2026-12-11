@@ -817,6 +817,12 @@ pub struct StatementOptions {
     /// Told when a statement of a transaction has its place in the
     /// transaction's order. Not read outside a transaction.
     pub admission: Option<coordinode_core::txn::command::AdmissionSignal>,
+    /// Read for update: every node record this statement of an open
+    /// transaction reads stays protected until the commit, which is refused
+    /// with a conflict when another transaction wrote one after the view it
+    /// was read from (before the read or after it). Only a statement of an
+    /// open transaction reads for update; an autonomous one is refused.
+    pub for_update: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -3116,6 +3122,13 @@ impl Database {
         options: &StatementOptions,
         read_hold: Option<&mut ReadHold>,
     ) -> Result<CypherResult, DatabaseError> {
+        // A read protected until a commit needs a transaction to commit; an
+        // autonomous statement commits itself and protects nothing beyond.
+        if options.for_update {
+            return Err(DatabaseError::Semantic(
+                "a statement reads for update only within an open transaction".to_string(),
+            ));
+        }
         if Self::parse_session_set(query).is_some() {
             return Err(DatabaseError::Semantic(
                 "session SET commands require exclusive Database access; \

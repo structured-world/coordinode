@@ -161,6 +161,7 @@ fn statement(query: &str, transaction: Option<TransactionId>) -> SessionOp {
         settings: ConnectionSettings::default(),
         source: None,
         operation: None,
+        for_update: false,
     }
 }
 
@@ -656,6 +657,7 @@ async fn a_statement_runs_under_its_session_settings_and_its_own() {
                 },
                 source: None,
                 operation: None,
+                for_update: false,
             },
             SessionOp::Execute {
                 query: "in-txn".to_string(),
@@ -664,6 +666,7 @@ async fn a_statement_runs_under_its_session_settings_and_its_own() {
                 settings: ConnectionSettings::default(),
                 source: Some(Box::new(here.clone())),
                 operation: None,
+                for_update: false,
             },
         ],
     )
@@ -713,6 +716,7 @@ async fn a_transaction_statement_naming_its_own_concern_is_refused() {
         settings,
         source: None,
         operation: None,
+        for_update: false,
     };
     let by_id = run_session(
         Arc::clone(&recording) as Arc<dyn CursorEngine>,
@@ -780,6 +784,7 @@ async fn operations_reach_the_engine_and_a_transaction_statement_names_none() {
         settings: ConnectionSettings::default(),
         source: None,
         operation,
+        for_update: false,
     };
     let expect = vec![ExpectedVersion {
         node: NodeId::from_raw(11),
@@ -2801,6 +2806,7 @@ async fn a_statement_waiting_for_a_slot_ends_at_its_statement_timeout() {
         },
         source: None,
         operation: None,
+        for_update: false,
     };
     let sent = std::time::Instant::now();
     op_tx.send((1, timed)).await.unwrap();

@@ -279,6 +279,9 @@ pub struct RoutedStatement {
     /// It opens and the statement runs in it in one call, with no separate
     /// begin before it.
     pub start: Option<TransactionStart>,
+    /// The transaction's statement reads for update
+    /// ([`crate::db::StatementOptions::for_update`]).
+    pub for_update: bool,
 }
 
 /// How the command that starts a transaction opens it.
@@ -2669,6 +2672,7 @@ fn statement_to_wire(statement: RoutedStatement) -> Result<wire::RoutedStatement
             version: s.version,
         }),
         start: statement.start.map(start_to_wire),
+        for_update: statement.for_update,
     })
 }
 
@@ -2758,6 +2762,7 @@ fn statement_from_wire(
             version: s.version,
         }),
         start: statement.start.map(start_from_wire).transpose()?,
+        for_update: statement.for_update,
     })
 }
 

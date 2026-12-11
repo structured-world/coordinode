@@ -268,6 +268,22 @@ impl Session {
                 )
                 .await;
             }
+            // A read protected until a commit needs a transaction to commit.
+            SessionOp::Execute {
+                transaction: None,
+                for_update: true,
+                ..
+            } => {
+                send_error(
+                    out,
+                    request_id,
+                    Failure::new(
+                        ErrorCode::InvalidArgument,
+                        "a statement reads for update only within a transaction",
+                    ),
+                )
+                .await;
+            }
             // Its settings are taken now, so a Configure that arrives after
             // it does not reach back.
             SessionOp::Execute {
@@ -277,6 +293,7 @@ impl Session {
                 settings,
                 source,
                 operation,
+                for_update,
             } => {
                 // Its time counts from here, a wait for a slot included.
                 let received = std::time::Instant::now();
@@ -359,6 +376,7 @@ impl Session {
                                 id,
                                 admission: lane.signal(),
                                 start,
+                                for_update,
                             };
                             let last = execute(&engine, statement, Some(&transaction), &out).await;
                             if !finish(&out, slot, request_id, last).await {

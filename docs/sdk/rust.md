@@ -113,6 +113,39 @@ let committed = tx.commit(CommitOptions::default()).await?;
 - A client is one causal session: see [Causal session](#causal-session).
   `BeginOptions::after` adds a bound of the caller's own on top of it.
 
+### Read for update
+
+A transaction that writes one node from what it read of another protects
+that read with `execute_for_update`:
+
+```rust
+let mut tx = client.begin().await?;
+let rows = tx
+    .execute_for_update(
+        "MATCH (a:Account) WHERE id(a) = $a RETURN a.balance AS balance",
+        HashMap::from([("a".to_owned(), Value::Int(account_a))]),
+    )
+    .await?;
+// ... compute from `balance` and write account B ...
+match tx.commit(CommitOptions::default()).await {
+    Ok(committed) => {}
+    Err(e) if e.reason() == Some(Reason::TransactionConflict) => { /* run it again */ }
+    Err(e) => return Err(e.into()),
+}
+```
+
+- Every node the statement reads stays protected until the commit, after its
+  rows are returned.
+- The commit is refused with `Reason::TransactionConflict`, nothing applied,
+  when another transaction updated or deleted one of those nodes after the
+  transaction's view: before the read or after it. A change of other nodes
+  does not refuse it.
+- The protected version is the one the statement saw. No version, timestamp
+  or lookup before `begin` is needed; for a condition on a version the caller
+  already holds, use `Expect::version` on the commit instead.
+- An ordinary `execute` protects nothing it reads: at the default snapshot
+  isolation a commit conflicts only with concurrent writes of what it writes.
+
 ## Causal session
 
 A client keeps the largest causal receipt it has received: from its commits,

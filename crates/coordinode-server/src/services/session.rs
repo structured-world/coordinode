@@ -536,7 +536,15 @@ fn serve_subscription_op(
 fn to_op(op: Option<client_frame::Op>, client: &ClientApp) -> Result<SessionOp, Status> {
     let op = op.ok_or_else(|| Status::invalid_argument("client frame had no op"))?;
     Ok(match op {
+        // A read protected until a commit needs a transaction to commit.
+        client_frame::Op::Execute(e) if e.for_update && e.txid.is_empty() => {
+            return Err(super::error_details::invalid_field(
+                "execute.for_update",
+                "a statement reads for update only within a transaction; name its txid",
+            ));
+        }
         client_frame::Op::Execute(e) => SessionOp::Execute {
+            for_update: e.for_update,
             transaction: (!e.txid.is_empty())
                 .then(|| super::error_details::transaction_id("execute.txid", &e.txid))
                 .transpose()?,

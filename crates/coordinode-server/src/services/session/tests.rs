@@ -85,6 +85,36 @@ fn to_op_refuses_bytes_that_are_not_a_transaction_id() {
     ));
 }
 
+/// Reading for update is a transaction statement's: one sent without a txid
+/// is refused as an invalid `execute.for_update`, and one inside a
+/// transaction reaches the session with it.
+#[test]
+fn to_op_reads_for_update_only_inside_a_transaction() {
+    let execute = |txid: Vec<u8>| {
+        Some(client_frame::Op::Execute(Execute {
+            query: "MATCH (n) RETURN n".to_string(),
+            txid,
+            for_update: true,
+            ..Default::default()
+        }))
+    };
+    let refused = to_op(execute(Vec::new()), &anonymous()).expect_err("autonomous");
+    assert_eq!(refused.code(), Code::InvalidArgument);
+    let details = tonic_types::StatusExt::get_error_details(&refused);
+    assert_eq!(
+        details.bad_request().expect("BadRequest").field_violations[0].field,
+        "execute.for_update"
+    );
+    assert!(matches!(
+        to_op(execute(vec![7; 16]), &anonymous()),
+        Ok(SessionOp::Execute {
+            transaction: Some(_),
+            for_update: true,
+            ..
+        })
+    ));
+}
+
 fn reference() -> crate::proto::operation::OperationRef {
     crate::proto::operation::OperationRef {
         issuer: vec![7; 16],

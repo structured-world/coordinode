@@ -222,7 +222,7 @@ impl Transaction {
         query: impl Into<String>,
     ) -> impl Future<Output = Result<Vec<Row>, ClientError>> + '_ {
         let location = self.source_tracking.then(Location::caller);
-        self.run(query.into(), HashMap::new(), location)
+        self.run(query.into(), HashMap::new(), location, false)
     }
 
     /// Run a statement inside the transaction and return its rows. It reads
@@ -243,7 +243,46 @@ impl Transaction {
         params: HashMap<String, Value>,
     ) -> impl Future<Output = Result<Vec<Row>, ClientError>> + '_ {
         let location = self.source_tracking.then(Location::caller);
-        self.run(query.into(), params, location)
+        self.run(query.into(), params, location, false)
+    }
+
+    /// Run a statement inside the transaction that reads for update: every
+    /// node it reads stays protected until the commit, after its rows are
+    /// returned. The commit is then refused with
+    /// [`Reason::TransactionConflict`], nothing of the transaction applied,
+    /// when another transaction updated or deleted one of those nodes after
+    /// the transaction's view, whether before this read or after it. The
+    /// version protected is the one this statement saw: no version, timestamp
+    /// or lookup before [`crate::CoordinodeClient::begin`] is needed.
+    ///
+    /// ```no_run
+    /// # async fn run(client: &mut coordinode_client::CoordinodeClient) -> Result<(), coordinode_client::ClientError> {
+    /// use std::collections::HashMap;
+    /// use coordinode_client::{CommitOptions, Value};
+    ///
+    /// let mut tx = client.begin().await?;
+    /// let rows = tx
+    ///     .execute_for_update(
+    ///         "MATCH (a:Account) WHERE id(a) = $a RETURN a.balance AS b",
+    ///         HashMap::from([("a".to_owned(), Value::Int(1))]),
+    ///     )
+    ///     .await?;
+    /// // ... write another node from what was read ...
+    /// tx.commit(CommitOptions::default()).await?; // refused if account 1 changed
+    /// # let _ = rows; Ok(()) }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// As [`Transaction::execute_with_params`].
+    #[track_caller]
+    pub fn execute_for_update(
+        &mut self,
+        query: impl Into<String>,
+        params: HashMap<String, Value>,
+    ) -> impl Future<Output = Result<Vec<Row>, ClientError>> + '_ {
+        let location = self.source_tracking.then(Location::caller);
+        self.run(query.into(), params, location, true)
     }
 
     async fn run(
@@ -251,6 +290,7 @@ impl Transaction {
         query: String,
         params: HashMap<String, Value>,
         location: Option<&'static Location<'static>>,
+        for_update: bool,
     ) -> Result<Vec<Row>, ClientError> {
         if self.state != State::Open {
             return Err(ClientError::InvalidArgument(
@@ -273,6 +313,7 @@ impl Transaction {
             read_preference: None,
             operation: None,
             statement_timeout_ms: self.settings.statement_timeout_ms,
+            for_update,
         };
         match crate::execute_on_session(&self.link, execute, STATEMENT_BATCHES, None).await {
             Ok((rows, _)) => Ok(rows),

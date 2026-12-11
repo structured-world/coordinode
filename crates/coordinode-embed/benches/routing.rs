@@ -220,6 +220,7 @@ async fn transaction(member: &ReplicatedDatabase, k: usize) {
                 deadline: None,
                 source: None,
                 start: Some(TransactionStart::default()),
+                for_update: false,
             },
             &AdmissionSignal::new(|| {}),
             &coordinode_core::budget::CancelFlag::new(),
@@ -692,6 +693,7 @@ async fn slow_consumer(leader: &ReplicatedDatabase, follower: &ReplicatedDatabas
         deadline: None,
         source: None,
         start: None,
+        for_update: false,
     };
     let router = follower
         .ingress()

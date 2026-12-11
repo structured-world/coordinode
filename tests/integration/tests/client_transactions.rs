@@ -1158,3 +1158,119 @@ async fn a_document_survives_a_read_and_a_write_back() {
         Value::Document(rmpv::Value::Array(vec![3.into(), 1.into(), 2.into()]))
     );
 }
+
+/// What another session does while a transaction reads A for update and
+/// writes B from it.
+#[derive(Debug, Clone, Copy)]
+enum Meanwhile {
+    Nothing,
+    /// Updates A after the transaction's view, before its read.
+    UpdateABeforeRead,
+    /// Updates A after the read.
+    UpdateAAfterRead,
+    /// Deletes A after the read.
+    DeleteAAfterRead,
+    /// Updates only C.
+    UpdateC,
+}
+
+/// Over a Session: seed A, B and C; begin; let `meanwhile` happen through
+/// another client around a read of A for update and a later write of B from
+/// it; commit. Returns the commit's result and B's v as read afterwards.
+async fn read_a_write_b(meanwhile: Meanwhile) -> (Result<(), ClientError>, i64) {
+    let server = CoordinodeProcess::start().await;
+    let mut setup = client(&server).await;
+    setup
+        .execute_cypher(
+            "CREATE (:Acct {k: 'a', v: 1}), (:Acct {k: 'b', v: 0}), (:Acct {k: 'c', v: 5})",
+        )
+        .await
+        .expect("seed");
+    let rows = setup
+        .execute_cypher("MATCH (n:Acct {k: 'a'}) RETURN id(n) AS id")
+        .await
+        .expect("A's id");
+    let a = int(&rows, "id");
+    let mut other = client(&server).await;
+    other.advance_causal_bookmark(setup.causal_bookmark());
+
+    let mut owner = client(&server).await;
+    owner.advance_causal_bookmark(setup.causal_bookmark());
+    let mut tx = owner.begin().await.expect("begin");
+    // A statement fixes the transaction's view before the other session moves.
+    tx.execute("MATCH (n:Acct {k: 'c'}) RETURN n.v AS v")
+        .await
+        .expect("a first statement");
+    if let Meanwhile::UpdateABeforeRead = meanwhile {
+        other
+            .execute_cypher("MATCH (n:Acct {k: 'a'}) SET n.v = 7")
+            .await
+            .expect("update A");
+    }
+    let rows = tx
+        .execute_for_update(
+            "MATCH (n) WHERE id(n) = $a RETURN n.v AS v",
+            HashMap::from([("a".to_owned(), Value::Int(a))]),
+        )
+        .await
+        .expect("read A for update");
+    let seen = int(&rows, "v");
+    assert_eq!(seen, 1, "the read sees A as of the transaction's view");
+    let change = match meanwhile {
+        Meanwhile::UpdateAAfterRead => Some("MATCH (n:Acct {k: 'a'}) SET n.v = 9"),
+        Meanwhile::DeleteAAfterRead => Some("MATCH (n:Acct {k: 'a'}) DELETE n"),
+        Meanwhile::UpdateC => Some("MATCH (n:Acct {k: 'c'}) SET n.v = 6"),
+        Meanwhile::Nothing | Meanwhile::UpdateABeforeRead => None,
+    };
+    if let Some(change) = change {
+        other
+            .execute_cypher(change)
+            .await
+            .expect("the other session's change");
+    }
+    tx.execute_with_params(
+        "MATCH (n:Acct {k: 'b'}) SET n.v = $v",
+        HashMap::from([("v".to_owned(), Value::Int(seen + 100))]),
+    )
+    .await
+    .expect("write B from the read");
+    let committed = tx.commit(CommitOptions::default()).await.map(drop);
+    other.advance_causal_bookmark(owner.causal_bookmark());
+    let rows = other
+        .execute_cypher("MATCH (n:Acct {k: 'b'}) RETURN n.v AS v")
+        .await
+        .expect("read B");
+    (committed, int(&rows, "v"))
+}
+
+/// A transaction that reads A for update over a Session and writes B from
+/// it does not commit over another session's change of A after its view,
+/// before the read or after it, an update or a delete: the commit is a
+/// typed conflict and B is left as it was. A change of another node only,
+/// or none, lets it commit. The read alone states the protection, which
+/// lasts past the statement that read it; the application needs no version,
+/// timestamp or lookup before the transaction.
+#[tokio::test]
+async fn a_read_for_update_refuses_a_commit_over_a_change_of_what_it_read() {
+    for meanwhile in [
+        Meanwhile::UpdateABeforeRead,
+        Meanwhile::UpdateAAfterRead,
+        Meanwhile::DeleteAAfterRead,
+    ] {
+        let (committed, b) = read_a_write_b(meanwhile).await;
+        match committed {
+            Err(error) => assert_eq!(
+                error.reason(),
+                Some(Reason::TransactionConflict),
+                "{meanwhile:?}: {error}"
+            ),
+            Ok(()) => panic!("{meanwhile:?}: committed over the change of A"),
+        }
+        assert_eq!(b, 0, "{meanwhile:?}: B changed");
+    }
+    for meanwhile in [Meanwhile::Nothing, Meanwhile::UpdateC] {
+        let (committed, b) = read_a_write_b(meanwhile).await;
+        committed.unwrap_or_else(|e| panic!("{meanwhile:?}: {e}"));
+        assert_eq!(b, 101, "{meanwhile:?}: B was not written");
+    }
+}

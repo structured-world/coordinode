@@ -326,6 +326,7 @@ fn rows_in_transaction(
         settings,
         transaction,
         start,
+        for_update,
         ..
     } = statement;
     let Some(id) = transaction else {
@@ -351,6 +352,7 @@ fn rows_in_transaction(
         cancel: Some(cancel.clone()),
         actor: Some(actor),
         admission: Some(admitted.clone()),
+        for_update,
         ..StatementOptions::default()
     };
     let params = (!params.is_empty()).then_some(params);

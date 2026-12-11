@@ -30,7 +30,9 @@ pub enum SessionOp {
     /// dominate the size of every operation. `operation` is the client
     /// operation an autonomous statement carries out; a statement inside a
     /// transaction carrying one is refused, since the transaction's
-    /// operation is named on its begin or its commit.
+    /// operation is named on its begin or its commit. `for_update` makes a
+    /// statement of a transaction read for update; an autonomous one asking
+    /// for it is refused.
     Execute {
         query: String,
         params: HashMap<String, Value>,
@@ -38,6 +40,7 @@ pub enum SessionOp {
         settings: ConnectionSettings,
         source: Option<Box<StatementSource>>,
         operation: Option<OperationDescriptor>,
+        for_update: bool,
     },
     /// Open an interactive transaction under `transaction`, the ID the client
     /// drew, with the session's settings in effect now. `operation` is the

@@ -177,6 +177,7 @@ fn a_cancelled_statement_answers_with_a_cancellation() {
         id,
         admission: AdmissionSignal::new(|| {}),
         start: None,
+        for_update: false,
     };
     let refused = engine
         .open_cursor(
@@ -246,6 +247,7 @@ async fn run_execute_with(
                 settings,
                 source: None,
                 operation: None,
+                for_update: false,
             },
         ))
         .await
@@ -533,6 +535,7 @@ async fn a_cypher_set_changes_its_session_not_the_database() {
                 settings: unset(),
                 source: None,
                 operation: None,
+                for_update: false,
             },
         ))
         .await
@@ -922,6 +925,7 @@ fn statement(
         settings: unset(),
         source: None,
         operation,
+        for_update: false,
     }
 }
 
