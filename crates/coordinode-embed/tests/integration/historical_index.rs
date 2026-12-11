@@ -377,6 +377,30 @@ fn a_btree_index_published_after_a_timestamp_does_not_answer_it() {
     assert_eq!(read(&mut db, Some(before)), ["a"]);
 }
 
+/// The same statement text, first run on the current snapshot so its index
+/// choice is kept for the next runs, then at a timestamp before the index
+/// was published: that run is still answered from the records and returns
+/// the value the node held then, and the next current run returns the value
+/// it holds now. The index holds no entry at that timestamp, so a kept choice
+/// that let the index answer it would find nothing.
+#[test]
+fn a_kept_index_choice_does_not_answer_a_timestamp_before_the_index() {
+    let (mut db, _dir) = open_db();
+    let before = commit(&mut db, "CREATE (:User {name: 'old', email: 'a@x'})");
+    commit(&mut db, "MATCH (u:User {email: 'a@x'}) SET u.name = 'new'");
+    db.execute_cypher("CREATE INDEX user_email ON :User(email)")
+        .expect("create index");
+    let query = "MATCH (u:User {email: 'a@x'}) RETURN u.name AS name";
+    for _ in 0..3 {
+        assert_eq!(names(&db.execute_cypher(query).expect("current")), ["new"]);
+    }
+    let then = db
+        .execute_cypher_with_read_concern(query, ReadConcern::snapshot_at(before))
+        .expect("read at the timestamp");
+    assert_eq!(names(&then), ["old"]);
+    assert_eq!(names(&db.execute_cypher(query).expect("current")), ["new"]);
+}
+
 /// Each document's BM25 score for `word`, by name, as `db` answers
 /// `text_match`, at `as_of` when given.
 fn text_scores(

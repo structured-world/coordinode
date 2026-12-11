@@ -606,6 +606,23 @@ fn point_lookup_of(
     op: &planner::LogicalOp,
 ) -> Option<(coordinode_query::index::IndexId, &str, &str)> {
     use coordinode_query::plan::expr::Expr;
+    match point_source(op)? {
+        planner::LogicalOp::IndexScan {
+            index,
+            label,
+            property,
+            value_expr: Expr::Literal(_) | Expr::Parameter(_),
+            ..
+        } => Some((*index, label, property)),
+        _ => None,
+    }
+}
+
+/// The row source under a chain of projections of plain variables and
+/// properties and of limits by a literal or parameter; `None` when the
+/// chain holds anything else.
+fn point_source(op: &planner::LogicalOp) -> Option<&planner::LogicalOp> {
+    use coordinode_query::plan::expr::Expr;
     fn plain(expr: &Expr) -> bool {
         match expr {
             Expr::Variable(_) | Expr::Literal(_) | Expr::Parameter(_) => true,
@@ -618,19 +635,28 @@ fn point_lookup_of(
             input,
             items,
             distinct: false,
-        } if items.iter().all(|item| plain(&item.expr)) => point_lookup_of(input),
+        } if items.iter().all(|item| plain(&item.expr)) => point_source(input),
         planner::LogicalOp::Limit {
             input,
             count: Expr::Literal(_) | Expr::Parameter(_),
-        } => point_lookup_of(input),
-        planner::LogicalOp::IndexScan {
-            index,
-            label,
-            property,
-            value_expr: Expr::Literal(_) | Expr::Parameter(_),
-            ..
-        } => Some((*index, label, property)),
-        _ => None,
+        } => point_source(input),
+        source => Some(source),
+    }
+}
+
+/// Whether a lowered plan can optimize into a point read: a filtered or
+/// property-matched scan of a label under the chain [`point_source`]
+/// accepts. Decided once per cached statement, so writes and every other
+/// shape never consult a [`PointSlot`].
+fn may_read_one_point(op: &planner::LogicalOp) -> bool {
+    match point_source(op) {
+        Some(planner::LogicalOp::Filter { input, .. }) => {
+            matches!(**input, planner::LogicalOp::NodeScan { .. })
+        }
+        Some(planner::LogicalOp::NodeScan {
+            property_filters, ..
+        }) => !property_filters.is_empty(),
+        _ => false,
     }
 }
 
@@ -651,12 +677,13 @@ struct CachedPlan {
     /// Whether the statement writes, for routing it before it runs.
     writes: coordinode_query::frontend::StatementWrites,
     /// The optimized form, kept when the statement is a point read through
-    /// a B-tree index.
-    point: PointSlot,
+    /// a B-tree index; `None` for a statement that cannot become one.
+    point: Option<PointSlot>,
 }
 
 impl From<coordinode_query::frontend::ParsedQuery> for CachedPlan {
     fn from(parsed: coordinode_query::frontend::ParsedQuery) -> Self {
+        let point = may_read_one_point(&parsed.plan.root).then(|| PointSlot::new(None));
         Self {
             canonical: parsed.canonical,
             fingerprint: parsed.fingerprint,
@@ -664,7 +691,7 @@ impl From<coordinode_query::frontend::ParsedQuery> for CachedPlan {
             vector_consistency_hinted: parsed.vector_consistency_hinted,
             vector_build_wait: parsed.vector_build_wait,
             writes: parsed.writes,
-            point: PointSlot::new(None),
+            point,
         }
     }
 }
@@ -3457,7 +3484,7 @@ impl Database {
         let cached = self.cached_plan(query)?;
         // A point read reuses its optimized form while the index it was
         // chosen for still answers it; the parameters are bound on a copy.
-        let kept = cached.point.read().clone();
+        let kept = cached.point.as_ref().and_then(|slot| slot.read().clone());
         let (mut plan, optimized) = match kept {
             Some(template) if template.holds(&self.index_registry) => {
                 let mut plan = template.plan.clone();
@@ -3478,7 +3505,7 @@ impl Database {
                 fingerprint: cached.fingerprint,
                 build_wait: cached.vector_build_wait,
                 optimized,
-                point: (!optimized).then_some(&cached.point),
+                point: cached.point.as_ref().filter(|_| !optimized),
             },
             advice,
             params,

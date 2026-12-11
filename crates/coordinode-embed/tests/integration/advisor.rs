@@ -1588,6 +1588,58 @@ fn the_recorded_plan_follows_an_index_created_and_dropped() {
     );
 }
 
+/// A point read run again and again keeps its index choice only while the
+/// index it chose is still there: the plan each run actually executed (the
+/// recorded one) is the label scan once the index is dropped, and the index
+/// built after it, under another name, once that one exists. A choice kept
+/// past the drop ran through the dropped index under its old name.
+#[test]
+fn a_repeated_point_read_runs_with_the_index_chosen_again() {
+    let mut db = Database::open_in_memory().expect("open");
+    db.execute_cypher("CREATE (:User {email: 'a@x'})").unwrap();
+    let query = "MATCH (n:User) WHERE n.email = $email RETURN n.email";
+    let run = |db: &mut Database| {
+        let mut params = std::collections::HashMap::new();
+        params.insert(
+            "email".to_string(),
+            coordinode_core::graph::types::Value::String("a@x".into()),
+        );
+        let rows = db.execute_cypher_with_params(query, params).unwrap();
+        assert_eq!(rows.len(), 1, "the node is found on every run");
+        db.query_registry()
+            .top_by_count(10)
+            .into_iter()
+            .find(|s| s.canonical_query.contains("email") && s.canonical_query.contains("RETURN"))
+            .and_then(|s| s.last_plan)
+            .expect("a recorded plan")
+    };
+    db.execute_cypher("CREATE INDEX user_email_first ON :User(email)")
+        .unwrap();
+    for _ in 0..3 {
+        let plan = run(&mut db);
+        assert!(plan.contains("user_email_first"), "{plan}");
+    }
+
+    db.execute_cypher("DROP INDEX user_email_first").unwrap();
+    for _ in 0..2 {
+        let plan = run(&mut db);
+        assert!(
+            plan.contains("NodeScan") && !plan.contains("IndexScan"),
+            "{plan}"
+        );
+    }
+
+    db.execute_cypher("CREATE INDEX user_email_second ON :User(email)")
+        .unwrap();
+    for _ in 0..2 {
+        let plan = run(&mut db);
+        assert!(
+            plan.contains("user_email_second") && !plan.contains("user_email_first"),
+            "{plan}"
+        );
+    }
+}
+
 /// A cursor is recorded with the plan its first page ran with, not one
 /// chosen again at its end: an index created between its pages, and its
 /// statement pushed out of the plan cache, change neither the recorded plan
