@@ -452,6 +452,99 @@ async fn a_statement_failing_after_its_first_rows_ends_with_the_error() {
     }
 }
 
+/// Rows a cursor already holds and an end it already knows are answered
+/// without `next_batch`: a one-row read pays no extra trips to the blocking
+/// pool, and its answer is still `CursorOpen`, its rows, `CursorEnd`. A cursor
+/// that cannot tell (`Ready::Pull`) is paged as before; the other tests
+/// cover that path.
+#[tokio::test]
+async fn rows_held_in_memory_are_answered_without_pulling() {
+    /// Holds two batches' worth of rows; `next_batch` must never run.
+    struct Held {
+        batches: Vec<Vec<Vec<Value>>>,
+    }
+    impl QueryCursor for Held {
+        fn columns(&self) -> Vec<String> {
+            vec!["n".to_string()]
+        }
+        fn next_batch(&mut self, _max: usize) -> Result<Vec<Vec<Value>>, EngineError> {
+            panic!("a cursor holding its rows was pulled on the blocking pool");
+        }
+        fn ready(&mut self, _max: usize) -> crate::engine::Ready {
+            if self.batches.is_empty() {
+                crate::engine::Ready::End
+            } else {
+                crate::engine::Ready::Rows(self.batches.remove(0))
+            }
+        }
+        fn stats(&self) -> SessionStats {
+            SessionStats::default()
+        }
+    }
+    struct Engine;
+    impl CursorEngine for Engine {
+        fn open_cursor(
+            &self,
+            _query: &str,
+            _params: HashMap<String, Value>,
+            _transaction: Option<&InTransaction>,
+            _settings: &ConnectionSettings,
+            _source: Option<&StatementSource>,
+            _operation: Option<&OperationDescriptor>,
+            _cancel: &coordinode_core::budget::CancelFlag,
+            _received: std::time::Instant,
+        ) -> Result<Box<dyn QueryCursor>, EngineError> {
+            Ok(Box::new(Held {
+                batches: vec![vec![vec![Value::Int(1)]], vec![vec![Value::Int(2)]]],
+            }))
+        }
+        fn begin_transaction(
+            &self,
+            _transaction: TransactionId,
+            _settings: &ConnectionSettings,
+            _operation: Option<&OperationDescriptor>,
+            _until: Option<std::time::Instant>,
+            _cancel: &coordinode_core::budget::CancelFlag,
+        ) -> Result<(), EngineError> {
+            Ok(())
+        }
+        fn commit_transaction(
+            &self,
+            _transaction: TransactionId,
+            _operation: Option<&OperationDescriptor>,
+            _expect: &[ExpectedVersion],
+            _wait: crate::engine::CommitWait<'_>,
+            _admission: &AdmissionSignal,
+        ) -> Result<CommitReceipt, EngineError> {
+            Ok(MOCK_RECEIPT)
+        }
+        fn rollback_transaction(
+            &self,
+            _transaction: TransactionId,
+            _admission: &AdmissionSignal,
+        ) -> Result<(), EngineError> {
+            Ok(())
+        }
+        fn abandon_transaction(&self, _transaction: TransactionId) -> Result<(), EngineError> {
+            Ok(())
+        }
+    }
+
+    let by_id = run_session(Arc::new(Engine), vec![exec()]).await;
+    match by_id[&1].as_slice() {
+        [
+            SessionEvent::CursorOpen { .. },
+            SessionEvent::Rows { rows: first },
+            SessionEvent::Rows { rows: second },
+            SessionEvent::CursorEnd { .. },
+        ] => {
+            assert_eq!(first, &vec![vec![Value::Int(1)]]);
+            assert_eq!(second, &vec![vec![Value::Int(2)]]);
+        }
+        other => panic!("expected both batches then the end, got {other:?}"),
+    }
+}
+
 /// A session SET changes that session's settings: it answers with an empty
 /// result without reaching the engine, and the statements after it run under
 /// the new setting. A second session is untouched, which is the point: before,

@@ -329,6 +329,26 @@ pub trait QueryCursor: Send {
     /// Pull up to `max` more rows. An empty batch means the cursor is exhausted.
     fn next_batch(&mut self, max: usize) -> Result<Vec<Vec<Value>>, EngineError>;
 
+    /// What the cursor can answer without blocking: the next batch
+    /// [`Self::next_batch`] would return when it already holds those rows in
+    /// memory, or its end when it knows it is exhausted. Called on the async
+    /// runtime, so it never reads storage or the network; a cursor that cannot
+    /// tell without doing so answers [`Ready::Pull`], the default.
+    fn ready(&mut self, _max: usize) -> Ready {
+        Ready::Pull
+    }
+
     /// Final statistics for the statement, valid once the cursor is exhausted.
     fn stats(&self) -> SessionStats;
+}
+
+/// The answer of [`QueryCursor::ready`].
+#[derive(Debug)]
+pub enum Ready {
+    /// The next batch, taken from memory: never empty.
+    Rows(Vec<Vec<Value>>),
+    /// The cursor is exhausted: an empty [`QueryCursor::next_batch`].
+    End,
+    /// Only [`QueryCursor::next_batch`], on the blocking pool, can tell.
+    Pull,
 }

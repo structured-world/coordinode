@@ -362,8 +362,7 @@ impl CursorEngine for DatabaseCursorEngine {
             let (columns, rows) = columns_and_values(&rows);
             return Ok(Box::new(MaterializedCursor {
                 columns,
-                rows,
-                pos: 0,
+                rows: rows.into_iter(),
                 stats: SessionStats::default(),
             }));
         }
@@ -843,8 +842,7 @@ impl DatabaseCursorEngine {
         let written = write_stats(&result.write_stats);
         Ok(Box::new(MaterializedCursor {
             columns,
-            rows,
-            pos: 0,
+            rows: rows.into_iter(),
             stats: SessionStats {
                 // A write reports its own commit and entry, a read its view.
                 receipt: crate::services::causal::receipt(
@@ -1213,6 +1211,24 @@ impl QueryCursor for KeysetCursor {
         Ok(self.pending.drain(..n).collect())
     }
 
+    fn ready(&mut self, max: usize) -> coordinode_session::Ready {
+        // What `next_batch` would return without fetching: a full batch held,
+        // or the rest of a drained scan. A short batch of a scan still going
+        // is topped up there, so it is not taken here.
+        if self.pending.is_empty() {
+            return if self.exhausted {
+                coordinode_session::Ready::End
+            } else {
+                coordinode_session::Ready::Pull
+            };
+        }
+        if self.pending.len() < max && !self.exhausted {
+            return coordinode_session::Ready::Pull;
+        }
+        let n = max.min(self.pending.len());
+        coordinode_session::Ready::Rows(self.pending.drain(..n).collect())
+    }
+
     fn stats(&self) -> SessionStats {
         self.stats.clone()
     }
@@ -1306,9 +1322,15 @@ impl QueryCursor for RoutedCursor {
 /// A cursor over a fully-materialized result, paged out by `next_batch`.
 struct MaterializedCursor {
     columns: Vec<String>,
-    rows: Vec<Vec<Value>>,
-    pos: usize,
+    /// The rows not yet paged out, moved out batch by batch.
+    rows: std::vec::IntoIter<Vec<Value>>,
     stats: SessionStats,
+}
+
+impl MaterializedCursor {
+    fn take(&mut self, max: usize) -> Vec<Vec<Value>> {
+        self.rows.by_ref().take(max).collect()
+    }
 }
 
 impl QueryCursor for MaterializedCursor {
@@ -1317,10 +1339,17 @@ impl QueryCursor for MaterializedCursor {
     }
 
     fn next_batch(&mut self, max: usize) -> Result<Vec<Vec<Value>>, EngineError> {
-        let end = (self.pos + max).min(self.rows.len());
-        let batch = self.rows[self.pos..end].to_vec();
-        self.pos = end;
-        Ok(batch)
+        Ok(self.take(max))
+    }
+
+    fn ready(&mut self, max: usize) -> coordinode_session::Ready {
+        // Every row is in memory: the next batch, or the end, is known here.
+        let batch = self.take(max);
+        if batch.is_empty() {
+            coordinode_session::Ready::End
+        } else {
+            coordinode_session::Ready::Rows(batch)
+        }
     }
 
     fn stats(&self) -> SessionStats {

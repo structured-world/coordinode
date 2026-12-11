@@ -1072,19 +1072,29 @@ async fn execute(
                 "the statement was cancelled",
             )));
         }
-        // Page on the blocking pool; hand the cursor in and take it back so the
-        // next iteration (and `stats()` below) still own it.
-        let pulled = tokio::task::spawn_blocking(move || {
-            let batch = cursor.next_batch(CURSOR_BATCH);
-            (cursor, batch)
-        })
-        .await;
-        let batch = match pulled {
-            Ok((returned, batch)) => {
-                cursor = returned;
-                batch
+        // Rows the cursor already holds, and an end it already knows, are
+        // taken here: a trip to the blocking pool and back costs two thread
+        // handoffs, which a one-row read would otherwise pay twice more.
+        let batch = match cursor.ready(CURSOR_BATCH) {
+            crate::engine::Ready::Rows(rows) => Ok(rows),
+            crate::engine::Ready::End => break,
+            crate::engine::Ready::Pull => {
+                // Page on the blocking pool; hand the cursor in and take it
+                // back so the next iteration (and `stats()` below) still own
+                // it.
+                let pulled = tokio::task::spawn_blocking(move || {
+                    let batch = cursor.next_batch(CURSOR_BATCH);
+                    (cursor, batch)
+                })
+                .await;
+                match pulled {
+                    Ok((returned, batch)) => {
+                        cursor = returned;
+                        batch
+                    }
+                    Err(join) => return Some(SessionEvent::Error(lost_call(join))),
+                }
             }
-            Err(join) => return Some(SessionEvent::Error(lost_call(join))),
         };
         match batch {
             // Empty batch = exhausted.
