@@ -22,6 +22,14 @@ pub const MAX_NAMESPACE_NAME_LEN: usize = 63;
 /// Ids start at 1 and are never handed out twice.
 pub const NAMESPACE_ALLOCATOR_KEY: &[u8] = b"ns:next";
 
+/// The commit timestamp of the last change the deployment's mutable catalog
+/// (its namespaces, their storage settings, grants and roles) accepted,
+/// written with that change. A catalog change decided at or below it is
+/// refused, writing nothing: the log applies changes in its own order while
+/// their timestamps may come in another, and a change written below the last
+/// one would lie hidden under it.
+pub const CATALOG_CHANGED_KEY: &[u8] = b"ns:changed";
+
 /// Prefix of the catalog's record of each namespace, by id.
 pub const NAMESPACE_RECORD_PREFIX: &[u8] = b"ns:id:";
 
@@ -51,6 +59,7 @@ pub fn decode_namespace_record_key(key: &[u8]) -> Option<NamespaceId> {
 #[must_use]
 pub fn is_namespace_catalog_key(key: &[u8]) -> bool {
     key == NAMESPACE_ALLOCATOR_KEY
+        || key == CATALOG_CHANGED_KEY
         || key.starts_with(NAMESPACE_RECORD_PREFIX)
         || key.starts_with(NAMESPACE_NAME_PREFIX)
 }

@@ -45,6 +45,7 @@ pub fn storage_to_proposal_err(e: StorageError) -> ProposalError {
         },
         StorageError::AccessRefused(refusal) => ProposalError::AccessRefused(refusal),
         StorageError::UnknownNamespace { namespace } => ProposalError::NamespaceDropped(namespace),
+        StorageError::CatalogBehind { .. } => ProposalError::CatalogBehind,
         other => ProposalError::Storage(other.to_string()),
     }
 }

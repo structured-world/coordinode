@@ -409,10 +409,10 @@ async fn submit_batch(
                     let sub = u32::try_from(sub).ok();
                     let answer = match (
                         sub.and_then(|sub| response.data.refusal_of(sub)),
-                        sub.and_then(|sub| response.data.dropped_of(sub)),
+                        sub.and_then(|sub| response.data.skip_of(sub)),
                     ) {
                         (Some(refusal), _) => Err(ProposalError::AccessRefused(refusal)),
-                        (None, Some(namespace)) => Err(ProposalError::NamespaceDropped(namespace)),
+                        (None, Some(skip)) => Err(crate::proposal::skip_error(skip)),
                         (None, None) => Ok(()),
                     };
                     let _ = entry.response_tx.send(answer);

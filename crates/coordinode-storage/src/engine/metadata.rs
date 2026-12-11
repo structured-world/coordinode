@@ -28,8 +28,8 @@ use coordinode_core::group::{
     DEPLOYMENT_KEY, DeploymentId, ENROLLED_DEPLOYMENT_KEY, retired_identity_key,
 };
 use coordinode_core::namespace::{
-    NAMESPACE_ALLOCATOR_KEY, NAMESPACE_RECORD_PREFIX, NAMESPACE_TOKEN_LEN, NamespaceId,
-    NamespaceRecord, NamespaceState, decode_namespace_record_key, namespace_name_key,
+    CATALOG_CHANGED_KEY, NAMESPACE_ALLOCATOR_KEY, NAMESPACE_RECORD_PREFIX, NAMESPACE_TOKEN_LEN,
+    NamespaceId, NamespaceRecord, NamespaceState, decode_namespace_record_key, namespace_name_key,
     namespace_record_key, validate_namespace_name,
 };
 use coordinode_core::schema::definition::{
@@ -59,6 +59,54 @@ use crate::error::{StorageError, StorageResult};
 /// A read failure; [`StorageError::UnknownNamespace`] for a namespace's
 /// command without `scope`.
 pub(crate) fn decide(
+    deployment: &Deployment,
+    scope: Option<&StorageEngine>,
+    command: &MetadataCommand,
+    commit_ts: u64,
+    actor: Option<&coordinode_core::access::PrincipalId>,
+) -> StorageResult<Vec<Mutation>> {
+    // The mutable catalog is decided in log order, while timestamps may come
+    // in another: a change at or below the last accepted one would be
+    // written under it and lie hidden, so it is refused, writing nothing. A
+    // store without timestamps (commit_ts 0) writes in apply order.
+    let ordered = command.changes_catalog() && commit_ts > 0;
+    if ordered {
+        let last = catalog_changed(deployment)?;
+        if commit_ts <= last {
+            return Err(StorageError::CatalogBehind { commit_ts, last });
+        }
+    }
+    let mut effects = decide_unordered(deployment, scope, command, commit_ts, actor)?;
+    if ordered && !effects.is_empty() {
+        effects.push(deployment_put(
+            CATALOG_CHANGED_KEY.to_vec(),
+            commit_ts.to_be_bytes().to_vec(),
+        ));
+    }
+    Ok(effects)
+}
+
+/// The commit timestamp of the last change the mutable catalog accepted;
+/// 0 before the first.
+///
+/// # Errors
+///
+/// A read failure, or a record that is not a timestamp.
+pub fn catalog_changed(deployment: &Deployment) -> StorageResult<u64> {
+    match deployment.system_get(Partition::Deployment, CATALOG_CHANGED_KEY)? {
+        None => Ok(0),
+        Some(bytes) => <[u8; 8]>::try_from(bytes.as_ref())
+            .map(u64::from_be_bytes)
+            .map_err(|_| {
+                StorageError::Serialization(
+                    "the catalog's last change record is not a timestamp".into(),
+                )
+            }),
+    }
+}
+
+/// [`decide`] without the catalog's order check.
+fn decide_unordered(
     deployment: &Deployment,
     scope: Option<&StorageEngine>,
     command: &MetadataCommand,

@@ -9516,17 +9516,20 @@ impl Deployment {
     /// `actor` is the principal the unit acts for, its grants already
     /// checked: a command it carries is decided on its behalf.
     ///
-    /// Returns the namespace whose drop left the unit out: on the log's
-    /// path, a command of a namespace dropped ahead of it in the log has
-    /// nothing to be decided against, so the whole unit applies as skipped,
-    /// on every replay alike, only its skip mark landing under `cover`.
+    /// Returns why the unit was left out, when it was: on the log's path a
+    /// command of a namespace dropped ahead of it has nothing to be decided
+    /// against, and a change of the mutable catalog ordered below the last
+    /// accepted one would lie hidden under it. Either way the whole unit
+    /// applies as skipped, on every replay alike, only its skip mark landing
+    /// under `cover`.
     fn apply_proposal_covered(
         &self,
         mutations: &[Mutation],
         commit_ts: u64,
         cover: Option<coverage::Mark>,
         actor: Option<&coordinode_core::access::PrincipalId>,
-    ) -> StorageResult<Option<NamespaceId>> {
+    ) -> StorageResult<Option<coordinode_core::txn::proposal::UnitSkip>> {
+        use coordinode_core::txn::proposal::UnitSkip;
         // DERIVED entries are derived from the unit itself and land in the
         // same batch, under the same coverage marker, as the data they index.
         let mutations =
@@ -9536,9 +9539,18 @@ impl Deployment {
             let _decisions = self.metadata_exclusive();
             let (effects, dictionary) = match self.decide_commands(mutations, commit_ts, actor) {
                 Ok(decided) => decided,
-                Err(StorageError::UnknownNamespace { namespace }) => {
+                Err(
+                    e
+                    @ (StorageError::UnknownNamespace { .. } | StorageError::CatalogBehind { .. }),
+                ) => {
                     let Some(mark) = cover.filter(|m| m.domain == coverage::Domain::Raft) else {
-                        return Err(StorageError::UnknownNamespace { namespace });
+                        return Err(e);
+                    };
+                    let skip = match e {
+                        StorageError::UnknownNamespace { namespace } => {
+                            UnitSkip::NamespaceDropped(namespace)
+                        }
+                        _ => UnitSkip::CatalogBehind,
                     };
                     let skipped = [Mutation::Put {
                         partition: coordinode_core::txn::proposal::PartitionId::Deployment,
@@ -9551,7 +9563,7 @@ impl Deployment {
                         value: Vec::new(),
                     }];
                     self.apply_effects_covered(&skipped, commit_ts, cover)?;
-                    return Ok(Some(namespace));
+                    return Ok(Some(skip));
                 }
                 Err(e) => return Err(e),
             };

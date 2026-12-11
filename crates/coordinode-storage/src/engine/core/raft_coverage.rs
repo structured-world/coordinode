@@ -33,9 +33,9 @@ pub(super) const PARTITION_CAPTURE_DIR: &str = "partition-capture";
 pub struct RaftApplied {
     /// How many of its mutations landed.
     pub landed: usize,
-    /// The namespace whose drop, ordered ahead of the unit, left the unit
-    /// out whole; `None` when it was not left out for that.
-    pub dropped: Option<NamespaceId>,
+    /// Why the unit was left out whole, told to its proposer; `None` when it
+    /// applied.
+    pub skipped: Option<coordinode_core::txn::proposal::UnitSkip>,
 }
 
 /// Where this node's Raft applies stand: one past the last applied entry,
@@ -458,7 +458,7 @@ impl Deployment {
                 .collect();
             let landed = writes(&kept);
             let staged = self.applied_feed.stage(index, commit_ts, &kept);
-            let dropped = if landed > 0 {
+            let skipped = if landed > 0 {
                 self.apply_proposal_covered(&kept, commit_ts, Some(mark), actor)?
             } else {
                 None
@@ -466,25 +466,25 @@ impl Deployment {
             staged.publish();
             self.note_raft_applied(index, commit_ts);
             Ok(RaftApplied {
-                landed: if dropped.is_some() { 0 } else { landed },
-                dropped,
+                landed: if skipped.is_some() { 0 } else { landed },
+                skipped,
             })
         } else {
             // Staged before the write lands: a reader that sees it is told
             // the derived indexes may not hold it yet.
             let staged = self.applied_feed.stage(index, commit_ts, mutations);
-            let dropped = self.apply_proposal_covered(mutations, commit_ts, Some(mark), actor)?;
+            let skipped = self.apply_proposal_covered(mutations, commit_ts, Some(mark), actor)?;
             #[cfg(test)]
             self.applied_feed.pause_after_write();
             staged.publish();
             self.note_raft_applied(index, commit_ts);
             Ok(RaftApplied {
-                landed: if dropped.is_some() {
+                landed: if skipped.is_some() {
                     0
                 } else {
                     writes(mutations)
                 },
-                dropped,
+                skipped,
             })
         }
     }

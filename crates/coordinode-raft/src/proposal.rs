@@ -568,8 +568,8 @@ impl RaftProposalPipeline {
                     if let Some(refusal) = response.data.refusal_of(0) {
                         return Err(ProposalError::AccessRefused(refusal));
                     }
-                    if let Some(namespace) = response.data.dropped_of(0) {
-                        return Err(ProposalError::NamespaceDropped(namespace));
+                    if let Some(skip) = response.data.skip_of(0) {
+                        return Err(skip_error(skip));
                     }
                     // The committed log index is this write's faithful causal
                     // `operationTime` — surfaced so the gRPC layer returns it
@@ -629,6 +629,16 @@ impl RaftProposalPipeline {
 /// happen rather than infer it from time passing.
 #[cfg(test)]
 pub(crate) static ATTEMPT_TIMED_OUT: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+/// The answer to a proposer whose unit the log left out: definite, nothing
+/// of it applied.
+pub(crate) fn skip_error(skip: coordinode_core::txn::proposal::UnitSkip) -> ProposalError {
+    use coordinode_core::txn::proposal::UnitSkip;
+    match skip {
+        UnitSkip::NamespaceDropped(namespace) => ProposalError::NamespaceDropped(namespace),
+        UnitSkip::CatalogBehind => ProposalError::CatalogBehind,
+    }
+}
 
 /// Extract leader ID from a ClientWriteError::ForwardToLeader, if present.
 ///

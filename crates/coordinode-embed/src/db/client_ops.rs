@@ -391,34 +391,71 @@ impl Database {
     }
 
     /// Commit `mutations` as one unit through the write pipeline.
+    ///
+    /// A change of the mutable catalog that names no existing namespace (a
+    /// creation, a principal's deployment rights) and that the log left out
+    /// for being ordered below a later change applied nothing: it is proposed
+    /// again at a fresh timestamp, as a new proposal, and decided again with
+    /// its principal's rights where it then applies. Each such refusal means
+    /// another catalog change was accepted meanwhile. A change acting on
+    /// named namespaces is refused as a conflict instead: proposing it again
+    /// by name could reach a namespace created under the name since.
     pub(super) fn propose_mutations(&self, mutations: Vec<Mutation>) -> Result<(), DatabaseError> {
+        let mut proposal = RaftProposal {
+            id: self.proposal_id_gen.next(),
+            mutations,
+            commit_ts: Timestamp::from_raw(0),
+            start_ts: Timestamp::from_raw(0),
+            bypass_rate_limiter: true,
+        };
+        loop {
+            match self.propose_once(&mut proposal) {
+                Err(ProposalError::CatalogBehind) => {
+                    let renamed = proposal.mutations.iter().any(
+                        |m| matches!(m, Mutation::Command(c) if !c.target_namespaces().is_empty()),
+                    );
+                    if renamed {
+                        return Err(DatabaseError::TransactionConflict {
+                            transaction: None,
+                            message: ProposalError::CatalogBehind.to_string(),
+                        });
+                    }
+                    // A new proposal: the log's deduplication keeps the
+                    // skipped one's answer under its id.
+                    proposal.id = self.proposal_id_gen.next();
+                }
+                other => {
+                    return other.map_err(|e| match e {
+                        ProposalError::NotLeader { leader_id } => {
+                            DatabaseError::NotLeader { leader_id }
+                        }
+                        ProposalError::Mismatched(m) => DatabaseError::Mismatched(m),
+                        ProposalError::AccessRefused(refusal) => {
+                            DatabaseError::AccessRefused(refusal)
+                        }
+                        ProposalError::NamespaceDropped(namespace) => {
+                            DatabaseError::UnknownNamespace(format!("#{}", namespace.as_raw()))
+                        }
+                        other => DatabaseError::Other(format!("operation record: {other}")),
+                    });
+                }
+            }
+        }
+    }
+
+    /// Hand `proposal` to the pipeline at a fresh commit timestamp and wait
+    /// for its answer.
+    fn propose_once(&self, proposal: &mut RaftProposal) -> Result<(), ProposalError> {
         // Held as not yet logged until the entry is handed over, so no
         // closed bound passes over it meanwhile.
         let (commit_ts, held) = self
             .engine
             .pending_commits()
             .obligate(|| self.oracle.next().as_raw());
-        let proposal = RaftProposal {
-            id: self.proposal_id_gen.next(),
-            mutations,
-            commit_ts: Timestamp::from_raw(commit_ts),
-            start_ts: Timestamp::from_raw(0),
-            bypass_rate_limiter: true,
-        };
+        proposal.commit_ts = Timestamp::from_raw(commit_ts);
         // The proposal carries the whole command.
         held.seal(proposal.id);
-        self.pipeline
-            .propose_and_wait(&proposal)
-            .map(drop)
-            .map_err(|e| match e {
-                ProposalError::NotLeader { leader_id } => DatabaseError::NotLeader { leader_id },
-                ProposalError::Mismatched(m) => DatabaseError::Mismatched(m),
-                ProposalError::AccessRefused(refusal) => DatabaseError::AccessRefused(refusal),
-                ProposalError::NamespaceDropped(namespace) => {
-                    DatabaseError::UnknownNamespace(format!("#{}", namespace.as_raw()))
-                }
-                other => DatabaseError::Other(format!("operation record: {other}")),
-            })
+        self.pipeline.propose_and_wait(proposal).map(drop)
     }
 }
 

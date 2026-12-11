@@ -833,7 +833,7 @@ fn a_command_of_a_dropped_namespace_answers_its_proposer() {
             0,
         )
         .unwrap();
-    assert_eq!(created.dropped_of(0), None);
+    assert_eq!(created.skip_of(0), None);
     let gone = coordinode_storage::engine::metadata::namespace_by_name(&engine, "gone")
         .unwrap()
         .expect("created");
@@ -861,10 +861,13 @@ fn a_command_of_a_dropped_namespace_answers_its_proposer() {
         ],
     );
     let answered = sm.apply_proposal(&late, 3, 0).expect("not a storage fault");
-    assert_eq!(answered.dropped_of(0), Some(gone));
+    let dropped = Some(coordinode_core::txn::proposal::UnitSkip::NamespaceDropped(
+        gone,
+    ));
+    assert_eq!(answered.skip_of(0), dropped);
     assert_eq!(answered.refusal_of(0), None);
     let again = sm.apply_proposal(&late, 4, 0).expect("not a storage fault");
-    assert_eq!(again.dropped_of(0), Some(gone), "a duplicate answers alike");
+    assert_eq!(again.skip_of(0), dropped, "a duplicate answers alike");
 }
 
 #[test]

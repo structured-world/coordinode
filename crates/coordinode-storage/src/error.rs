@@ -440,6 +440,16 @@ pub enum StorageError {
         namespace: crate::engine::scope::NamespaceId,
     },
 
+    /// A change of the mutable catalog decided at a timestamp at or below
+    /// the last accepted change's: refused, writing nothing.
+    #[error("catalog change at {commit_ts} is not above the last accepted one at {last}")]
+    CatalogBehind {
+        /// The refused change's commit timestamp.
+        commit_ts: u64,
+        /// The last accepted change's commit timestamp.
+        last: u64,
+    },
+
     /// No live namespace has this name.
     #[error("no live namespace is named {name:?}")]
     NoSuchNamespace {

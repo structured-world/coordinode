@@ -412,6 +412,88 @@ fn a_command_of_a_dropped_namespace_applies_as_a_skipped_unit() {
     assert!(holds(&engine.engine(kept).unwrap(), Partition::Node));
 }
 
+/// Catalog changes the log orders against their timestamps: a creation
+/// ordered after another but stamped below it is left out, writing nothing,
+/// so no two namespaces ever share an id; a later creation takes a fresh id;
+/// a drop stamped below the last accepted change leaves the namespace live
+/// and whole; the store reopened and the entries replayed decide the same.
+/// Before, the creation stamped below wrote the id allocator under the one
+/// above it, and the next creation took an id already handed out.
+#[test]
+fn catalog_changes_stamped_against_log_order_never_share_an_id() {
+    use coordinode_core::namespace::NamespaceState;
+    use coordinode_core::txn::proposal::MetadataCommand as C;
+
+    let create = |name: &str| {
+        vec![Mutation::Command(C::CreateNamespace {
+            name: name.into(),
+            token: crate::engine::metadata::namespace_token(),
+            storage: Default::default(),
+        })]
+    };
+    let dir = TempDir::new().unwrap();
+    // (unit, log index, commit timestamp), in log order.
+    let a = create("first");
+    let b = create("second");
+    let c = create("third");
+    let drop_a = vec![Mutation::Command(C::DropNamespace {
+        name: "first".into(),
+    })];
+    let (engine, oracle) = open(&dir);
+    // Above every timestamp the store's own opening used.
+    let base = oracle.next().as_raw() + 1_000;
+    let entries: [(&[Mutation], u64, u64); 4] = [
+        (&a, 1, base + 200),
+        (&b, 2, base + 100),
+        (&c, 3, base + 300),
+        (&drop_a, 4, base + 250),
+    ];
+    let check = |engine: &crate::engine::core::Deployment| {
+        let id = |name| crate::engine::metadata::namespace_by_name(engine, name).unwrap();
+        let (first, third) = (id("first").expect("first"), id("third").expect("third"));
+        assert_ne!(first, third, "two namespaces share an id");
+        assert_eq!(id("second"), None, "the creation stamped below was applied");
+        let record = |id| {
+            crate::engine::metadata::namespace_record(engine, id)
+                .unwrap()
+                .unwrap()
+        };
+        assert_eq!(record(first).name, "first");
+        assert_eq!(record(third).name, "third");
+        assert_eq!(
+            record(first).state,
+            NamespaceState::Live,
+            "a drop stamped below the last accepted catalog change was applied"
+        );
+        for skipped in [2, 4] {
+            let at = LogPosition {
+                index: skipped,
+                sub: 0,
+            };
+            assert!(crate::engine::operations::unit_skipped(engine, at).unwrap());
+        }
+    };
+    for (unit, index, ts) in entries {
+        engine
+            .apply_raft_proposal(unit, ts, index, 0, |_| false)
+            .unwrap();
+    }
+    check(engine.deployment());
+    drop(engine);
+    // Replayed on the reopened store, the same decisions.
+    let engine = crate::engine::core::Deployment::open_with_oracle(
+        &config(&dir),
+        Arc::new(TimestampOracle::new()),
+    )
+    .unwrap();
+    for (unit, index, ts) in entries {
+        engine
+            .apply_raft_proposal(unit, ts, index, 0, |_| false)
+            .unwrap();
+    }
+    check(&engine);
+}
+
 fn grant_cmd(namespace: &str, grantee: GranteeName, role: NamespaceRole) -> MetadataCommand {
     MetadataCommand::GrantAccess {
         namespace: namespace.into(),

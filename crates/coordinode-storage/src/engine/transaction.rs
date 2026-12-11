@@ -296,6 +296,9 @@ fn proposal_err_to_commit(err: ProposalError) -> CommitError {
         ProposalError::NamespaceDropped(namespace) => {
             CommitError::Storage(StorageError::UnknownNamespace { namespace })
         }
+        // Committed as skipped, nothing applied: as a conflict, a new
+        // attempt takes a new timestamp.
+        e @ ProposalError::CatalogBehind => CommitError::Conflict(e.to_string()),
         // Nothing was proposed, and a new attempt takes a new timestamp: the
         // answer is the one to a conflict.
         e @ (ProposalError::BelowClosedBound { .. } | ProposalError::LeaderNotReady { .. }) => {

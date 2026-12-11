@@ -950,6 +950,70 @@ impl MetadataCommand {
 }
 
 impl MetadataCommand {
+    /// Whether the command changes the deployment's mutable catalog: its
+    /// namespaces, their storage settings, grants and roles. Such changes
+    /// are decided in log order and accepted only above the last accepted
+    /// one's timestamp.
+    #[must_use]
+    pub fn changes_catalog(&self) -> bool {
+        self.changes_access() || matches!(self, Self::SetNamespaceStorage { .. })
+    }
+
+    /// The live namespaces the command acts on, by name: those it changes,
+    /// grants on or holds a role in. A namespace a creation names is not
+    /// one of them: it does not exist yet.
+    #[must_use]
+    pub fn target_namespaces(&self) -> Vec<&str> {
+        fn home_of(grantee: &GranteeName) -> Option<&str> {
+            match grantee {
+                GranteeName::Role { home, .. } => Some(home.as_str()),
+                GranteeName::Principal(_) => None,
+            }
+        }
+        match self {
+            Self::DropNamespace { name } | Self::SetNamespaceStorage { name, .. } => {
+                vec![name.as_str()]
+            }
+            Self::GrantAccess {
+                namespace, grantee, ..
+            }
+            | Self::RevokeGrant {
+                namespace, grantee, ..
+            } => core::iter::once(namespace.as_str())
+                .chain(home_of(grantee))
+                .collect(),
+            Self::RevokeAccess {
+                namespaces,
+                grantee,
+            } => namespaces
+                .iter()
+                .map(String::as_str)
+                .chain(home_of(grantee))
+                .collect(),
+            Self::TransferAccess { namespace, .. } => vec![namespace.as_str()],
+            Self::CreateRole { home, .. }
+            | Self::DropRole { home, .. }
+            | Self::SetRoleEligible { home, .. }
+            | Self::GrantRole { home, .. }
+            | Self::RevokeRole { home, .. }
+            | Self::TransferRole { home, .. } => vec![home.as_str()],
+            _ => Vec::new(),
+        }
+    }
+}
+
+/// Why a unit committed to the log took no effect, told to its proposer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UnitSkip {
+    /// It carried a metadata command of a namespace dropped ahead of it.
+    NamespaceDropped(crate::namespace::NamespaceId),
+    /// It changed the mutable catalog at a timestamp at or below the last
+    /// accepted change's: nothing of it applied, and it may be proposed
+    /// again at a fresh timestamp.
+    CatalogBehind,
+}
+
+impl MetadataCommand {
     /// The partition every effect of the command lands in: what replay,
     /// admission and the applied-change feed route it by. One partition per
     /// command, so a replay that decides it again reads the same tree it
@@ -1302,6 +1366,12 @@ pub enum ProposalError {
     /// Definite, not of unknown outcome.
     #[error("{0} was dropped before the write applied")]
     NamespaceDropped(crate::namespace::NamespaceId),
+
+    /// The unit changed the mutable catalog at a timestamp at or below the
+    /// last accepted catalog change's: it committed as skipped, changing
+    /// nothing, and may be proposed again at a fresh timestamp.
+    #[error("the catalog change was ordered below a later one; nothing applied")]
+    CatalogBehind,
 
     /// A targeted storage endpoint reached its hard limit and is no
     /// longer accepting writes. Carries the endpoint id and limit
