@@ -1737,6 +1737,20 @@ fn lower_remove_item(item: &crate::cypher::ast::RemoveItem) -> crate::plan::Remo
 /// filter admits: a one-value lookup in either misses nodes, so neither
 /// qualifies. Of several that do, the oldest decides, so the plan does not
 /// depend on registration order.
+/// Whether `idx` can answer a one-value lookup of `property` over `label`:
+/// a B-tree over that property alone holding every node of the label.
+pub fn answers_point_lookup(
+    idx: &crate::index::IndexDefinition,
+    label: &str,
+    property: &str,
+) -> bool {
+    idx.index_type == crate::index::IndexType::BTree
+        && idx.label == label
+        && idx.properties.len() == 1
+        && idx.properties[0] == property
+        && idx.filter.is_none()
+}
+
 fn try_index_rewrite(
     variable: &str,
     label: &str,
@@ -1748,11 +1762,7 @@ fn try_index_rewrite(
     // identity and name are copied out.
     let (index, index_name) = registry.look_at_property(label, property, |covering| {
         covering
-            .filter(|idx| {
-                idx.index_type == crate::index::IndexType::BTree
-                    && idx.properties.len() == 1
-                    && idx.filter.is_none()
-            })
+            .filter(|idx| answers_point_lookup(idx, label, property))
             .min_by_key(|idx| idx.id)
             .map(|idx| (idx.id, idx.to_string()))
     })?;

@@ -367,6 +367,8 @@ impl Database {
                 canonical: &canonical,
                 fingerprint,
                 build_wait: None,
+                optimized: false,
+                point: None,
             },
             super::Advice::Record(None),
             None,

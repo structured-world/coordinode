@@ -1296,6 +1296,13 @@ impl IndexRegistry {
         look(&mut covering)
     }
 
+    /// What `look` makes of the index `id`, borrowed under the catalog's
+    /// read lock (`None` when no index has that id).
+    pub fn look_at<R>(&self, id: IndexId, look: impl FnOnce(Option<&IndexDefinition>) -> R) -> R {
+        let catalog = self.indexes.read();
+        look(catalog.by_id.get(&id).map(|r| &*r.def))
+    }
+
     /// The index the name `name` binds (owned clone).
     pub fn get(&self, name: &str) -> Option<IndexDefinition> {
         let catalog = self.indexes.read();

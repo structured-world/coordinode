@@ -558,9 +558,83 @@ struct Statement<'q> {
     fingerprint: u64,
     /// The bound a `vector_build_wait` hint named, if any.
     build_wait: Option<Duration>,
+    /// `plan` is already the plan that runs, its access path chosen.
+    optimized: bool,
+    /// Where the statement's optimized form is kept when it is a point
+    /// read through a B-tree index; `None` when it is not to be kept.
+    point: Option<&'q PointSlot>,
 }
 
-#[derive(Debug, Clone)]
+/// The optimized form of a cached statement that reads through one B-tree
+/// index by an exact value, with the index it was chosen for. It is reused
+/// only while that same definition still answers the lookup; any other
+/// change of the catalog leaves the statement to the ordinary selection.
+#[derive(Debug)]
+struct PointTemplate {
+    /// The plan as optimized, parameters unbound.
+    plan: planner::logical::LogicalPlan,
+    /// The index the plan reads through, and the generation of its
+    /// definition the choice was made under.
+    index: coordinode_query::index::IndexId,
+    generation: coordinode_modality::GenerationId,
+    label: String,
+    property: String,
+}
+
+impl PointTemplate {
+    /// Whether the definition the plan was chosen for still answers it.
+    fn holds(&self, registry: &coordinode_query::index::IndexRegistry) -> bool {
+        registry.look_at(self.index, |def| {
+            def.is_some_and(|def| {
+                def.generation == self.generation
+                    && planner::answers_point_lookup(def, &self.label, &self.property)
+            })
+        })
+    }
+}
+
+/// The kept [`PointTemplate`] of a cached statement, replaced when the
+/// definition it was chosen for no longer answers it.
+type PointSlot = parking_lot::RwLock<Option<Arc<PointTemplate>>>;
+
+/// The index a point read reads through, with the label and property it
+/// looks up, when `op` is exactly that shape: one `IndexScan` by a literal
+/// or parameter, under projections of plain variables and properties and
+/// limits. Anything else (vector, text, counter, subqueries, computed
+/// columns) keeps the ordinary optimization on every run.
+fn point_lookup_of(
+    op: &planner::LogicalOp,
+) -> Option<(coordinode_query::index::IndexId, &str, &str)> {
+    use coordinode_query::plan::expr::Expr;
+    fn plain(expr: &Expr) -> bool {
+        match expr {
+            Expr::Variable(_) | Expr::Literal(_) | Expr::Parameter(_) => true,
+            Expr::Property { base, .. } => plain(base),
+            _ => false,
+        }
+    }
+    match op {
+        planner::LogicalOp::Project {
+            input,
+            items,
+            distinct: false,
+        } if items.iter().all(|item| plain(&item.expr)) => point_lookup_of(input),
+        planner::LogicalOp::Limit {
+            input,
+            count: Expr::Literal(_) | Expr::Parameter(_),
+        } => point_lookup_of(input),
+        planner::LogicalOp::IndexScan {
+            index,
+            label,
+            property,
+            value_expr: Expr::Literal(_) | Expr::Parameter(_),
+            ..
+        } => Some((*index, label, property)),
+        _ => None,
+    }
+}
+
+#[derive(Debug)]
 struct CachedPlan {
     /// Canonical form (literals scrubbed) — fed to the advisor.
     canonical: String,
@@ -576,6 +650,9 @@ struct CachedPlan {
     vector_build_wait: Option<Duration>,
     /// Whether the statement writes, for routing it before it runs.
     writes: coordinode_query::frontend::StatementWrites,
+    /// The optimized form, kept when the statement is a point read through
+    /// a B-tree index.
+    point: PointSlot,
 }
 
 impl From<coordinode_query::frontend::ParsedQuery> for CachedPlan {
@@ -587,6 +664,7 @@ impl From<coordinode_query::frontend::ParsedQuery> for CachedPlan {
             vector_consistency_hinted: parsed.vector_consistency_hinted,
             vector_build_wait: parsed.vector_build_wait,
             writes: parsed.writes,
+            point: PointSlot::new(None),
         }
     }
 }
@@ -3377,7 +3455,17 @@ impl Database {
         // Optimizer passes below still run on the cloned plan so they
         // observe the current index registry / stats.
         let cached = self.cached_plan(query)?;
-        let mut plan = cached.plan.clone();
+        // A point read reuses its optimized form while the index it was
+        // chosen for still answers it; the parameters are bound on a copy.
+        let kept = cached.point.read().clone();
+        let (mut plan, optimized) = match kept {
+            Some(template) if template.holds(&self.index_registry) => {
+                let mut plan = template.plan.clone();
+                plan.vector_consistency = cached.plan.vector_consistency;
+                (plan, true)
+            }
+            _ => (cached.plan.clone(), false),
+        };
         apply_session_vector_consistency(
             &mut plan,
             cached.vector_consistency_hinted,
@@ -3389,6 +3477,8 @@ impl Database {
                 canonical: &cached.canonical,
                 fingerprint: cached.fingerprint,
                 build_wait: cached.vector_build_wait,
+                optimized,
+                point: (!optimized).then_some(&cached.point),
             },
             advice,
             params,
@@ -3431,6 +3521,8 @@ impl Database {
             canonical,
             fingerprint: fp,
             build_wait: hinted_build_wait,
+            optimized,
+            point,
         } = statement;
         // The statistics are computed only when a push-down decision needs
         // them: every write invalidates them, so computing them for each
@@ -3452,7 +3544,29 @@ impl Database {
                 .as_ref()
                 .map(|c| c as &dyn coordinode_core::graph::stats::StorageStats)
         };
-        let mut plan = self.plan_for_execution(plan, &stats);
+        let mut plan = if optimized {
+            plan
+        } else {
+            self.plan_for_execution(plan, &stats)
+        };
+        // A point read whose choice consulted no statistics is kept, with
+        // the definition it was chosen for, for the statement's next run.
+        if let Some(slot) = point
+            && graph_stats.get().is_none()
+            && let Some((index, label, property)) = point_lookup_of(&plan.root)
+            && let Some(generation) = self.index_registry.look_at(index, |def| {
+                def.filter(|def| planner::answers_point_lookup(def, label, property))
+                    .map(|def| def.generation)
+            })
+        {
+            *slot.write() = Some(Arc::new(PointTemplate {
+                plan: plan.clone(),
+                index,
+                generation,
+                label: label.to_string(),
+                property: property.to_string(),
+            }));
+        }
 
         // The call site a recorded statement is counted at; `None` when the
         // run is not recorded at all. Off unless the database records every

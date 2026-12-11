@@ -1000,3 +1000,81 @@ fn an_equality_does_not_match_a_list_holding_the_value() {
         1
     );
 }
+
+fn name_of(db: &mut Database, query: &str, id: i64) -> Option<Value> {
+    let rows = db
+        .execute_cypher_with_params(query, [("id".to_string(), Value::Int(id))].into())
+        .expect("point read");
+    rows.first().and_then(|row| row.get("n.name").cloned())
+}
+
+/// A repeated point read keeps its index choice between runs only while the
+/// definition it chose still answers it. Each run binds its own value; after
+/// the index is dropped the read falls back to the label scan, and after an
+/// index of the same name is built again the read goes through the new one
+/// and sees what was written since. A choice kept past the drop read through
+/// an index that no longer exists and found nothing.
+#[test]
+fn a_kept_point_read_follows_the_index_it_reads_through() {
+    let (mut db, _dir) = open_db();
+    let query = "MATCH (n:User) WHERE n.id = $id RETURN n.name";
+    db.execute_cypher("CREATE INDEX user_id ON :User(id)")
+        .expect("CREATE INDEX");
+    for (id, name) in [(1, "a"), (2, "b"), (3, "c")] {
+        db.execute_cypher_with_params(
+            "CREATE (:User {id: $id, name: $name})",
+            [
+                ("id".to_string(), Value::Int(id)),
+                ("name".to_string(), Value::String(name.into())),
+            ]
+            .into(),
+        )
+        .expect("create");
+    }
+
+    // Warm runs with changing values: each answers its own node.
+    for _ in 0..3 {
+        for (id, name) in [(1, "a"), (3, "c"), (2, "b")] {
+            assert_eq!(
+                name_of(&mut db, query, id),
+                Some(Value::String(name.into()))
+            );
+        }
+        assert_eq!(name_of(&mut db, query, 9), None);
+    }
+    assert!(
+        db.explain_cypher(query)
+            .expect("EXPLAIN")
+            .contains("IndexScan"),
+        "the read goes through the index"
+    );
+
+    db.execute_cypher("DROP INDEX user_id").expect("DROP INDEX");
+    assert_eq!(name_of(&mut db, query, 2), Some(Value::String("b".into())));
+    assert!(
+        !db.explain_cypher(query)
+            .expect("EXPLAIN")
+            .contains("IndexScan"),
+        "without the index the read scans the label"
+    );
+
+    db.execute_cypher_with_params(
+        "CREATE (:User {id: $id, name: 'd'})",
+        [("id".to_string(), Value::Int(4))].into(),
+    )
+    .expect("create");
+    db.execute_cypher("CREATE INDEX user_id ON :User(id)")
+        .expect("CREATE INDEX again");
+    assert!(
+        db.explain_cypher(query)
+            .expect("EXPLAIN")
+            .contains("IndexScan"),
+        "a new index is chosen again"
+    );
+    for (id, name) in [(4, "d"), (1, "a"), (4, "d")] {
+        assert_eq!(
+            name_of(&mut db, query, id),
+            Some(Value::String(name.into()))
+        );
+    }
+}
