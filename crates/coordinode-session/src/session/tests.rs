@@ -834,10 +834,14 @@ async fn operations_reach_the_engine_and_a_transaction_statement_names_none() {
 /// An engine whose statement works until it is cancelled, checking the
 /// switch as a statement's budget does, then answers with a cancellation.
 /// It tells when a statement entered it and when one saw its cancel.
+/// With `hold` set, a statement that saw its cancel stays in the engine until
+/// `release` is set.
 #[derive(Default)]
 struct UntilCancelled {
     entered: std::sync::atomic::AtomicBool,
     saw_cancel: std::sync::atomic::AtomicBool,
+    hold: std::sync::atomic::AtomicBool,
+    release: std::sync::atomic::AtomicBool,
 }
 
 impl CursorEngine for UntilCancelled {
@@ -863,6 +867,13 @@ impl CursorEngine for UntilCancelled {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         self.saw_cancel.store(true, Ordering::SeqCst);
+        while self.hold.load(Ordering::SeqCst) && !self.release.load(Ordering::SeqCst) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the held statement was never released"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
         Err(EngineError(Failure::new(
             ErrorCode::Cancelled,
             "the query was cancelled",
@@ -989,6 +1000,7 @@ async fn a_statement_blocked_in_the_engine_is_cancelled_when_its_stream_closes()
     use std::sync::atomic::Ordering;
 
     let engine = Arc::new(UntilCancelled::default());
+    engine.hold.store(true, Ordering::SeqCst);
     let slots = CommandSlots::new(
         SlotCount::new(1).expect("one slot"),
         SlotCount::new(1).expect("one slot"),
@@ -1017,8 +1029,18 @@ async fn a_statement_blocked_in_the_engine_is_cancelled_when_its_stream_closes()
     })
     .await
     .expect("the closed stream cancelled the statement in the engine");
-    // The statement kept its slot until it really left the engine.
-    eventually("the statement's slot came back", || slots.available() == 1).await;
+    // Cancelled but still inside the engine: its slot is still held.
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert_eq!(
+        slots.available(),
+        0,
+        "the slot came back while the statement was still in the engine"
+    );
+    engine.release.store(true, Ordering::SeqCst);
+    eventually("the statement's slot came back once it left", || {
+        slots.available() == 1
+    })
+    .await;
 
     drop(op_tx);
     tokio::time::timeout(std::time::Duration::from_secs(5), run)
