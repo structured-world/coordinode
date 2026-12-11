@@ -465,31 +465,39 @@ fn catalog_changes_stamped_against_log_order_never_share_an_id() {
             NamespaceState::Live,
             "a drop stamped below the last accepted catalog change was applied"
         );
-        for skipped in [2, 4] {
-            let at = LogPosition {
-                index: skipped,
-                sub: 0,
-            };
-            assert!(crate::engine::operations::unit_skipped(engine, at).unwrap());
+        for (index, skipped) in [(1, false), (2, true), (3, false), (4, true)] {
+            let at = LogPosition { index, sub: 0 };
+            assert_eq!(
+                crate::engine::operations::unit_skipped(engine, at).unwrap(),
+                skipped,
+                "entry {index}"
+            );
         }
     };
-    for (unit, index, ts) in entries {
-        engine
-            .apply_raft_proposal(unit, ts, index, 0, |_| false)
+    let behind = Some(coordinode_core::txn::proposal::UnitSkip::CatalogBehind);
+    let answers = [None, behind, None, behind];
+    for ((unit, index, ts), answer) in entries.into_iter().zip(answers) {
+        let applied = engine
+            .apply_raft_unit(unit, ts, index, 0, |_| false)
             .unwrap();
+        assert_eq!(applied.skipped, answer, "entry {index}");
     }
     check(engine.deployment());
     drop(engine);
-    // Replayed on the reopened store, the same decisions.
+    // Replayed on the reopened store as a member replays its log: a tree
+    // that holds an entry takes none of it, and each entry answers as it
+    // did, a skip still a skip and an accepted change still accepted.
     let engine = crate::engine::core::Deployment::open_with_oracle(
         &config(&dir),
         Arc::new(TimestampOracle::new()),
     )
     .unwrap();
-    for (unit, index, ts) in entries {
-        engine
-            .apply_raft_proposal(unit, ts, index, 0, |_| false)
+    let coverage = engine.raft_coverage().unwrap();
+    for ((unit, index, ts), answer) in entries.into_iter().zip(answers) {
+        let applied = engine
+            .apply_raft_unit(unit, ts, index, 0, |tree| coverage.holds(tree, index, 0))
             .unwrap();
+        assert_eq!(applied.skipped, answer, "replayed entry {index}");
     }
     check(&engine);
 }

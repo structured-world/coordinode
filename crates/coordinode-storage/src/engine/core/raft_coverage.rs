@@ -458,7 +458,21 @@ impl Deployment {
                 .collect();
             let landed = writes(&kept);
             let staged = self.applied_feed.stage(index, commit_ts, &kept);
-            let skipped = if landed > 0 {
+            // A command whose tree already holds the entry is not decided
+            // again: the mark its first apply left says whether it was
+            // left out, so the answer stays what it was.
+            let held_command = mutations
+                .iter()
+                .zip(&skipped)
+                .any(|(m, held)| *held && matches!(m, Mutation::Command(_)));
+            let recorded = if held_command {
+                crate::engine::operations::unit_skip(self, at)?
+            } else {
+                None
+            };
+            let skipped = if recorded.is_some() {
+                recorded
+            } else if landed > 0 {
                 self.apply_proposal_covered(&kept, commit_ts, Some(mark), actor)?
             } else {
                 None

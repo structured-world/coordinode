@@ -9560,7 +9560,9 @@ impl Deployment {
                                 sub: mark.sub,
                             },
                         ),
-                        value: Vec::new(),
+                        // Why, so an entry applied again where the mark is
+                        // held answers alike.
+                        value: crate::engine::operations::skip_mark_value(skip),
                     }];
                     self.apply_effects_covered(&skipped, commit_ts, cover)?;
                     return Ok(Some(skip));

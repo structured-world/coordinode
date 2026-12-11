@@ -530,6 +530,58 @@ pub fn unit_skipped(engine: &Deployment, at: LogPosition) -> StorageResult<bool>
         .is_some())
 }
 
+/// Mark value tag of a unit left out for its namespace's drop, the
+/// namespace's id following; above every tag an access refusal's mark uses.
+const SKIP_DROPPED_TAG: u8 = 0xF0;
+/// Mark value tag of a catalog change left out for its order.
+const SKIP_BEHIND_TAG: u8 = 0xF1;
+
+/// The mark value recording why the unit was left out, so an entry applied
+/// again where the mark is already held answers its proposer the same.
+#[must_use]
+pub(crate) fn skip_mark_value(skip: coordinode_core::txn::proposal::UnitSkip) -> Vec<u8> {
+    use coordinode_core::txn::proposal::UnitSkip;
+    match skip {
+        UnitSkip::NamespaceDropped(namespace) => {
+            let mut value = Vec::with_capacity(9);
+            value.push(SKIP_DROPPED_TAG);
+            value.extend_from_slice(&namespace.as_raw().to_be_bytes());
+            value
+        }
+        UnitSkip::CatalogBehind => vec![SKIP_BEHIND_TAG],
+    }
+}
+
+/// Why the unit at `at` was left out, when its mark says it was left out
+/// for its namespace's drop or its catalog order; `None` for any other mark
+/// or none. Read only where the entry is applied again.
+///
+/// # Errors
+///
+/// The mark cannot be read.
+pub fn unit_skip(
+    engine: &Deployment,
+    at: LogPosition,
+) -> StorageResult<Option<coordinode_core::txn::proposal::UnitSkip>> {
+    Ok(engine
+        .system_get(Partition::Deployment, &skipped_unit_key(at))?
+        .and_then(|value| decode_skip(&value)))
+}
+
+/// The skip a mark value of [`skip_mark_value`] records.
+pub(crate) fn decode_skip(value: &[u8]) -> Option<coordinode_core::txn::proposal::UnitSkip> {
+    use coordinode_core::txn::proposal::UnitSkip;
+    match value.split_first()? {
+        (&SKIP_BEHIND_TAG, []) => Some(UnitSkip::CatalogBehind),
+        (&SKIP_DROPPED_TAG, id) => Some(UnitSkip::NamespaceDropped(
+            coordinode_core::namespace::NamespaceId::from_raw(u64::from_be_bytes(
+                id.try_into().ok()?,
+            )),
+        )),
+        _ => None,
+    }
+}
+
 /// [`unit_skipped`] of `engine`, for a reader of the log `engine` applies.
 #[must_use]
 pub fn unit_decisions(

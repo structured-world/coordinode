@@ -854,8 +854,11 @@ pub fn unit_refusal(engine: &Deployment, at: LogPosition) -> StorageResult<Optio
         Partition::Deployment,
         &crate::engine::operations::skipped_unit_key(at),
     )? {
-        // An empty mark is an operation binding's refusal.
-        Some(bytes) if !bytes.is_empty() => {
+        // An empty mark is an operation binding's refusal; a skip's mark
+        // records a dropped namespace or the catalog's order, no right.
+        Some(bytes)
+            if !bytes.is_empty() && crate::engine::operations::decode_skip(&bytes).is_none() =>
+        {
             AccessRefusal::decode(&bytes).map(Some).ok_or_else(|| {
                 StorageError::Serialization(format!("the refusal of unit {at:?} does not decode"))
             })
