@@ -1311,21 +1311,13 @@ pub fn optimize_index_selection(
         // outer value (e.g. `WHERE a.pid = e.s` driven per UNWIND row); the
         // executor resolves a correlated key against the outer row.
         LogicalOp::Filter { input, predicate } => {
-            if let LogicalOp::NodeScan {
-                ref variable,
-                ref labels,
-                ref property_filters,
-            } = *input
-                && labels.len() == 1
-                && property_filters.is_empty()
-                && let crate::plan::expr::Expr::Binary {
-                    ref left,
-                    op: crate::plan::expr::BinOp::Eq,
-                    ref right,
-                } = predicate
-                && let Some(prop) = extract_index_property(left, variable)
-                && !expr_references_var(right, variable)
-                && let Some(scan) = try_index_rewrite(variable, &labels[0], &prop, right, registry)
+            if let Some(PointEquality {
+                variable,
+                label,
+                property,
+                key,
+            }) = scan_equality(&input, Some(&predicate))
+                && let Some(scan) = try_index_rewrite(variable, label, &property, key, registry)
             {
                 return scan;
             }
@@ -1344,22 +1336,19 @@ pub fn optimize_index_selection(
         // / `WHERE a.p = k`. `k` must not reference the scan variable. Only a
         // single filter is rewritten (a point lookup carries one key); a
         // multi-filter scan stays a NodeScan so residual predicates still apply.
-        LogicalOp::NodeScan {
-            variable,
-            labels,
-            property_filters,
-        } if labels.len() == 1 && property_filters.len() == 1 => {
-            let (prop, key) = &property_filters[0];
-            if !expr_references_var(key, &variable)
-                && let Some(scan) = try_index_rewrite(&variable, &labels[0], prop, key, registry)
-            {
-                return scan;
-            }
-            LogicalOp::NodeScan {
+        scan @ LogicalOp::NodeScan { .. } => {
+            if let Some(PointEquality {
                 variable,
-                labels,
-                property_filters,
+                label,
+                property,
+                key,
+            }) = scan_equality(&scan, None)
+                && let Some(rewritten) =
+                    try_index_rewrite(variable, label, &property, key, registry)
+            {
+                return rewritten;
             }
+            scan
         }
         // The pattern MERGE and UPSERT match is found through an index the
         // same way. It is also the template MERGE creates from, which a point
@@ -1731,12 +1720,75 @@ fn lower_remove_item(item: &crate::cypher::ast::RemoveItem) -> crate::plan::Remo
     }
 }
 
-/// Build an `IndexScan` for `(label, property) = value_expr` if a B-tree index
-/// holds every node of `label` by `property` alone. A compound index keys
-/// its entries by more columns and a partial one holds only the nodes its
-/// filter admits: a one-value lookup in either misses nodes, so neither
-/// qualifies. Of several that do, the oldest decides, so the plan does not
-/// depend on registration order.
+/// One equality a single-label scan can be looked up by: `variable.property
+/// = key`, where `key` does not refer to the scanned node.
+#[derive(Debug)]
+pub struct PointEquality<'a> {
+    /// The scanned node's variable.
+    pub variable: &'a str,
+    /// The scan's one label.
+    pub label: &'a str,
+    /// The property compared.
+    pub property: std::borrow::Cow<'a, str>,
+    /// The value it is compared with.
+    pub key: &'a crate::plan::expr::Expr,
+}
+
+/// The equality `op` looks one value up by, before index selection: a
+/// `Filter` of one equality over a single-label scan without inline
+/// filters, or a single-label scan with exactly one inline filter. Index
+/// selection rewrites exactly these shapes to an `IndexScan`.
+pub fn point_equality(op: &LogicalOp) -> Option<PointEquality<'_>> {
+    match op {
+        LogicalOp::Filter { input, predicate } => scan_equality(input, Some(predicate)),
+        scan @ LogicalOp::NodeScan { .. } => scan_equality(scan, None),
+        _ => None,
+    }
+}
+
+/// [`point_equality`] of `scan`, filtered by `predicate` when given.
+fn scan_equality<'a>(
+    scan: &'a LogicalOp,
+    predicate: Option<&'a crate::plan::expr::Expr>,
+) -> Option<PointEquality<'a>> {
+    use crate::plan::expr::{BinOp, Expr};
+    let LogicalOp::NodeScan {
+        variable,
+        labels,
+        property_filters,
+    } = scan
+    else {
+        return None;
+    };
+    let [label] = labels.as_slice() else {
+        return None;
+    };
+    let (property, key) = match (predicate, property_filters.as_slice()) {
+        (
+            Some(Expr::Binary {
+                left,
+                op: BinOp::Eq,
+                right,
+            }),
+            [],
+        ) => (
+            std::borrow::Cow::Owned(extract_index_property(left, variable)?),
+            &**right,
+        ),
+        (None, [(property, key)]) => (std::borrow::Cow::Borrowed(property.as_str()), key),
+        _ => return None,
+    };
+    if expr_references_var(key, variable) {
+        return None;
+    }
+    Some(PointEquality {
+        variable,
+        label,
+        property,
+        key,
+    })
+}
+
 /// Whether `idx` can answer a one-value lookup of `property` over `label`:
 /// a B-tree over that property alone holding every node of the label.
 pub fn answers_point_lookup(
@@ -1751,6 +1803,12 @@ pub fn answers_point_lookup(
         && idx.filter.is_none()
 }
 
+/// Build an `IndexScan` for `(label, property) = value_expr` if a B-tree index
+/// holds every node of `label` by `property` alone. A compound index keys
+/// its entries by more columns and a partial one holds only the nodes its
+/// filter admits: a one-value lookup in either misses nodes, so neither
+/// qualifies. Of several that do, the oldest decides, so the plan does not
+/// depend on registration order.
 fn try_index_rewrite(
     variable: &str,
     label: &str,

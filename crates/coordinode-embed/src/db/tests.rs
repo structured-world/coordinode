@@ -798,6 +798,34 @@ fn plan_cache_hit_returns_same_plan() {
     );
 }
 
+/// A cached statement carries a slot for its kept point-read plan only when
+/// index selection can turn it into one lookup: one label and one equality
+/// by a literal or parameter, written in WHERE or inline. A range, two
+/// inline properties, an equality between two properties of the node, a
+/// traversal or a write carry none, so their runs never look at a slot.
+#[test]
+fn only_a_point_equality_carries_a_point_slot() {
+    let db = Database::open_in_memory().expect("open");
+    for (query, slot) in [
+        ("MATCH (n:User) WHERE n.id = $id RETURN n.name", true),
+        ("MATCH (n:User {id: $id}) RETURN n.name", true),
+        ("MATCH (n:User) WHERE n.id = 7 RETURN n LIMIT 1", true),
+        ("MATCH (n:User) WHERE n.age > 25 RETURN n", false),
+        ("MATCH (n:User {a: $a, b: $b}) RETURN n", false),
+        ("MATCH (n:User) WHERE n.a = n.b RETURN n", false),
+        ("MATCH (n:User) WHERE n.id = $id RETURN count(n)", false),
+        (
+            "MATCH (n:User)-[:KNOWS]->(m) WHERE n.id = $id RETURN m",
+            false,
+        ),
+        ("MATCH (n:User) WHERE n.id = $id SET n.v = 1", false),
+        ("CREATE (:User {id: $id})", false),
+    ] {
+        let cached = db.cached_plan(query).expect("parse");
+        assert_eq!(cached.point.is_some(), slot, "{query}");
+    }
+}
+
 #[test]
 fn plan_cache_distinguishes_queries() {
     // Different query strings → distinct cache entries.

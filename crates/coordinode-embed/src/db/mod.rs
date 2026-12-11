@@ -644,20 +644,16 @@ fn point_source(op: &planner::LogicalOp) -> Option<&planner::LogicalOp> {
     }
 }
 
-/// Whether a lowered plan can optimize into a point read: a filtered or
-/// property-matched scan of a label under the chain [`point_source`]
-/// accepts. Decided once per cached statement, so writes and every other
-/// shape never consult a [`PointSlot`].
+/// Whether a lowered plan can optimize into a point read: the equality
+/// index selection rewrites to an `IndexScan` ([`planner::point_equality`]),
+/// by a literal or parameter, under the chain [`point_source`] accepts.
+/// Decided once per cached statement, so writes and every other shape
+/// (ranges, several inline properties) never consult a [`PointSlot`].
 fn may_read_one_point(op: &planner::LogicalOp) -> bool {
-    match point_source(op) {
-        Some(planner::LogicalOp::Filter { input, .. }) => {
-            matches!(**input, planner::LogicalOp::NodeScan { .. })
-        }
-        Some(planner::LogicalOp::NodeScan {
-            property_filters, ..
-        }) => !property_filters.is_empty(),
-        _ => false,
-    }
+    use coordinode_query::plan::expr::Expr;
+    point_source(op)
+        .and_then(planner::point_equality)
+        .is_some_and(|eq| matches!(eq.key, Expr::Literal(_) | Expr::Parameter(_)))
 }
 
 #[derive(Debug)]
