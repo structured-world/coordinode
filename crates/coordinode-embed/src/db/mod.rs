@@ -3335,33 +3335,17 @@ impl Database {
     /// query that fails to parse or plan is reported ineligible (the cursor
     /// surfaces the real error on execution).
     pub fn keyset_pageable(&self, query: &str) -> bool {
+        // Index selection, applied when the plan runs, can turn the scan into
+        // an index point lookup, which reads no pages to resume by: the
+        // lowered spine qualifies first (cheap, and rejects most plans), then
+        // the scan as index selection rewrites it must still be one.
         self.cached_plan(query).is_ok_and(|cached| {
             Self::spine_is_keyset_pageable(&cached.plan.root)
-                && !self.scan_runs_as_point_lookup(&cached.plan.root)
+                && Self::spine_is_keyset_pageable(&planner::optimize_index_selection(
+                    cached.plan.root.clone(),
+                    &self.index_registry,
+                ))
         })
-    }
-
-    /// Whether the scan under a keyset-shaped spine runs as an index point
-    /// lookup: index selection, applied when the plan runs, turns an equality
-    /// on an indexed property into one, which reads no pages to resume by.
-    fn scan_runs_as_point_lookup(&self, op: &planner::LogicalOp) -> bool {
-        match op {
-            planner::LogicalOp::Project { input, .. } => self.scan_runs_as_point_lookup(input),
-            planner::LogicalOp::Filter { input, .. }
-                if !matches!(**input, planner::LogicalOp::NodeScan { .. }) =>
-            {
-                self.scan_runs_as_point_lookup(input)
-            }
-            _ => planner::point_equality(op).is_some_and(|eq| {
-                self.index_registry
-                    .look_at_property(eq.label, &eq.property, |covering| {
-                        // Through the `&mut` itself: the trait object is unsized.
-                        Iterator::any(&mut { covering }, |idx| {
-                            planner::answers_point_lookup(idx, eq.label, &eq.property)
-                        })
-                    })
-            }),
-        }
     }
 
     /// Whether `query` reads a view every modality resolves at one timestamp

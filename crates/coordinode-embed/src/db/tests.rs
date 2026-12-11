@@ -2660,6 +2660,34 @@ fn keyset_pageable_classifies_the_plan_that_runs() {
         !db.keyset_pageable(by_where),
         "WHERE equality is a point lookup"
     );
+    // The inline equality becomes the lookup and the WHERE stays above it as
+    // a residual filter: still a point lookup, and the filter still applies
+    // to the nodes sharing the key.
+    let residual = "MATCH (n:User {name: $name}) WHERE n.age > $age RETURN n.age";
+    assert!(
+        !db.keyset_pageable(residual),
+        "inline equality under a residual filter is a point lookup"
+    );
+    db.execute_cypher("CREATE (:User {name: 'ann', age: 20}), (:User {name: 'ann', age: 40})")
+        .expect("seed");
+    let params = std::collections::HashMap::from([
+        (
+            "name".to_string(),
+            coordinode_core::graph::types::Value::String("ann".into()),
+        ),
+        (
+            "age".to_string(),
+            coordinode_core::graph::types::Value::Int(30),
+        ),
+    ]);
+    let rows = db
+        .execute_cypher_with_params(residual, params)
+        .expect("residual filter query");
+    assert_eq!(rows.len(), 1, "the residual filter drops the younger ann");
+    assert_eq!(
+        rows[0].get("n.age"),
+        Some(&coordinode_core::graph::types::Value::Int(40))
+    );
     assert!(
         db.keyset_pageable("MATCH (n:User) WHERE n.name > $name RETURN n.name"),
         "a range is not a point lookup"
