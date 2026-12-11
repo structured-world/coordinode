@@ -632,8 +632,7 @@ fn event_to_frame_maps_rows_through_value_conversion() {
             assert_eq!(rows.len(), 1);
             assert_eq!(rows[0].values.len(), 2);
             // The engine values round-trip back through the inverse converter.
-            let value =
-                |i: usize| proto_to_value_pub("value", &rows[0].values[i]).expect("a value");
+            let value = |i: usize| proto_to_value(&rows[0].values[i]).expect("a value");
             assert_eq!(value(0), Value::Int(7));
             assert_eq!(value(1), Value::String("x".to_string()));
         }
@@ -920,7 +919,7 @@ async fn a_session_read_bounded_at_an_unsynced_write_waits_for_its_sync() {
             .map(|row| {
                 row.values
                     .iter()
-                    .map(|v| proto_to_value_pub("value", v).expect("a value"))
+                    .map(|v| proto_to_value(v).expect("a value"))
                     .collect()
             })
             .collect();

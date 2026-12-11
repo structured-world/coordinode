@@ -30,7 +30,7 @@ use coordinode_query::index::{BuildPhase, BuildState, BuildStatus, GenerationId}
 
 use crate::proto::v1::query::DistanceMetric;
 use crate::proto::v2::graph as schema;
-use crate::services::cypher::{db_error_to_status, proto_to_value_pub, value_to_proto_pub};
+use crate::services::cypher::{db_error_to_status, proto_to_value, value_to_proto_pub};
 use crate::services::error_details::{Reason, catalog_object_status, invalid_field};
 
 /// The largest vector a property may declare.
@@ -182,7 +182,9 @@ fn properties_from_proto(
             def = def.not_null();
         }
         if let Some(default) = &p.default_value {
-            def = def.with_default(proto_to_value_pub(&format!("{at}.default_value"), default)?);
+            let value = proto_to_value(default)
+                .map_err(|problem| invalid_field(format!("{at}.default_value"), problem))?;
+            def = def.with_default(value);
         }
         out.push(def);
     }

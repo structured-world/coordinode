@@ -24,6 +24,7 @@ use coordinode_client::{
     OperationOutcome, Reason, Value,
 };
 use coordinode_integration::harness::{CoordinodeProcess, NAMESPACE};
+use coordinode_integration::proto::query::ExplainCypherRequest;
 
 async fn client_at(endpoint: String) -> CoordinodeClient {
     CoordinodeClient::builder(endpoint)
@@ -1174,12 +1175,49 @@ enum Meanwhile {
     UpdateC,
 }
 
+/// How the statement reading A for update finds it.
+#[derive(Debug, Clone, Copy)]
+enum Lookup {
+    /// By its id.
+    Id,
+    /// By its key, through a B-tree index on it.
+    Index,
+}
+
+/// The plan the server explains for `query`.
+async fn explained(server: &CoordinodeProcess, query: &str) -> String {
+    server
+        .cypher_client()
+        .await
+        .explain_cypher(ExplainCypherRequest {
+            query: query.to_owned(),
+            parameters: HashMap::new(),
+        })
+        .await
+        .expect("explain")
+        .into_inner()
+        .plan
+        .and_then(|plan| plan.details.get("explain").cloned())
+        .expect("an explained plan")
+}
+
 /// Over a Session: seed A, B and C; begin; let `meanwhile` happen through
-/// another client around a read of A for update and a later write of B from
-/// it; commit. Returns the commit's result and B's v as read afterwards.
-async fn read_a_write_b(meanwhile: Meanwhile) -> (Result<(), ClientError>, i64) {
+/// another client around a read of A for update (found as `find` says) and,
+/// when `write_b`, a later write of B from it; commit. Returns the commit's
+/// result and B's v as read afterwards.
+async fn read_a_write_b(
+    find: Lookup,
+    meanwhile: Meanwhile,
+    write_b: bool,
+) -> (Result<(), ClientError>, i64) {
     let server = CoordinodeProcess::start().await;
     let mut setup = client(&server).await;
+    if let Lookup::Index = find {
+        setup
+            .execute_cypher("CREATE INDEX acct_k ON :Acct(k)")
+            .await
+            .expect("index");
+    }
     setup
         .execute_cypher(
             "CREATE (:Acct {k: 'a', v: 1}), (:Acct {k: 'b', v: 0}), (:Acct {k: 'c', v: 5})",
@@ -1191,6 +1229,17 @@ async fn read_a_write_b(meanwhile: Meanwhile) -> (Result<(), ClientError>, i64) 
         .await
         .expect("A's id");
     let a = int(&rows, "id");
+    let (query, params) = match find {
+        Lookup::Id => (
+            "MATCH (n) WHERE id(n) = $a RETURN n.v AS v",
+            HashMap::from([("a".to_owned(), Value::Int(a))]),
+        ),
+        Lookup::Index => ("MATCH (n:Acct {k: 'a'}) RETURN n.v AS v", HashMap::new()),
+    };
+    if let Lookup::Index = find {
+        let plan = explained(&server, query).await;
+        assert!(plan.contains("IndexScan"), "{plan}");
+    }
     let mut other = client(&server).await;
     other.advance_causal_bookmark(setup.causal_bookmark());
 
@@ -1208,10 +1257,7 @@ async fn read_a_write_b(meanwhile: Meanwhile) -> (Result<(), ClientError>, i64) 
             .expect("update A");
     }
     let rows = tx
-        .execute_for_update(
-            "MATCH (n) WHERE id(n) = $a RETURN n.v AS v",
-            HashMap::from([("a".to_owned(), Value::Int(a))]),
-        )
+        .execute_for_update(query, params)
         .await
         .expect("read A for update");
     let seen = int(&rows, "v");
@@ -1228,12 +1274,14 @@ async fn read_a_write_b(meanwhile: Meanwhile) -> (Result<(), ClientError>, i64) 
             .await
             .expect("the other session's change");
     }
-    tx.execute_with_params(
-        "MATCH (n:Acct {k: 'b'}) SET n.v = $v",
-        HashMap::from([("v".to_owned(), Value::Int(seen + 100))]),
-    )
-    .await
-    .expect("write B from the read");
+    if write_b {
+        tx.execute_with_params(
+            "MATCH (n:Acct {k: 'b'}) SET n.v = $v",
+            HashMap::from([("v".to_owned(), Value::Int(seen + 100))]),
+        )
+        .await
+        .expect("write B from the read");
+    }
     let committed = tx.commit(CommitOptions::default()).await.map(drop);
     other.advance_causal_bookmark(owner.causal_bookmark());
     let rows = other
@@ -1249,28 +1297,50 @@ async fn read_a_write_b(meanwhile: Meanwhile) -> (Result<(), ClientError>, i64) 
 /// typed conflict and B is left as it was. A change of another node only,
 /// or none, lets it commit. The read alone states the protection, which
 /// lasts past the statement that read it; the application needs no version,
-/// timestamp or lookup before the transaction.
+/// timestamp or lookup before the transaction. A is protected whether the
+/// read found it by id or through a B-tree index on its key.
 #[tokio::test]
 async fn a_read_for_update_refuses_a_commit_over_a_change_of_what_it_read() {
-    for meanwhile in [
-        Meanwhile::UpdateABeforeRead,
-        Meanwhile::UpdateAAfterRead,
-        Meanwhile::DeleteAAfterRead,
-    ] {
-        let (committed, b) = read_a_write_b(meanwhile).await;
-        match committed {
-            Err(error) => assert_eq!(
-                error.reason(),
-                Some(Reason::TransactionConflict),
-                "{meanwhile:?}: {error}"
-            ),
-            Ok(()) => panic!("{meanwhile:?}: committed over the change of A"),
+    for find in [Lookup::Id, Lookup::Index] {
+        for meanwhile in [
+            Meanwhile::UpdateABeforeRead,
+            Meanwhile::UpdateAAfterRead,
+            Meanwhile::DeleteAAfterRead,
+        ] {
+            let (committed, b) = read_a_write_b(find, meanwhile, true).await;
+            assert_conflict(committed, find, meanwhile);
+            assert_eq!(b, 0, "{find:?} {meanwhile:?}: B changed");
         }
-        assert_eq!(b, 0, "{meanwhile:?}: B changed");
+        for meanwhile in [Meanwhile::Nothing, Meanwhile::UpdateC] {
+            let (committed, b) = read_a_write_b(find, meanwhile, true).await;
+            committed.unwrap_or_else(|e| panic!("{find:?} {meanwhile:?}: {e}"));
+            assert_eq!(b, 101, "{find:?} {meanwhile:?}: B was not written");
+        }
     }
-    for meanwhile in [Meanwhile::Nothing, Meanwhile::UpdateC] {
-        let (committed, b) = read_a_write_b(meanwhile).await;
-        committed.unwrap_or_else(|e| panic!("{meanwhile:?}: {e}"));
-        assert_eq!(b, 101, "{meanwhile:?}: B was not written");
+}
+
+/// A transaction that only reads A for update, writing nothing, still
+/// commits as a typed conflict over another session's change of A; a change
+/// of C only lets it commit.
+#[tokio::test]
+async fn a_read_only_transaction_reading_for_update_refuses_a_commit_over_a_change() {
+    for find in [Lookup::Id, Lookup::Index] {
+        let (committed, _) = read_a_write_b(find, Meanwhile::UpdateAAfterRead, false).await;
+        assert_conflict(committed, find, Meanwhile::UpdateAAfterRead);
+        let (committed, _) = read_a_write_b(find, Meanwhile::UpdateC, false).await;
+        committed.unwrap_or_else(|e| panic!("{find:?} UpdateC: {e}"));
+    }
+}
+
+/// `committed` is the typed conflict a change of what was read for update
+/// gives.
+fn assert_conflict(committed: Result<(), ClientError>, find: Lookup, meanwhile: Meanwhile) {
+    match committed {
+        Err(error) => assert_eq!(
+            error.reason(),
+            Some(Reason::TransactionConflict),
+            "{find:?} {meanwhile:?}: {error}"
+        ),
+        Ok(()) => panic!("{find:?} {meanwhile:?}: committed over the change of A"),
     }
 }

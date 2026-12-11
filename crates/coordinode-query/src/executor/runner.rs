@@ -6672,6 +6672,9 @@ fn execute_op(op: &LogicalOp, ctx: &mut ExecutionContext<'_>) -> Result<Vec<Row>
             distinct,
         } => {
             let rows = execute_op(input, ctx)?;
+            if ctx.txn.reads_for_update() {
+                protect_yielded_nodes(&rows, ctx);
+            }
 
             // text_score guard: `text_score()` relies on `__text_score__`
             // populated by an upstream `TextFilter`. If a projection references
@@ -6860,6 +6863,9 @@ fn execute_op(op: &LogicalOp, ctx: &mut ExecutionContext<'_>) -> Result<Vec<Row>
             aggregates,
         } => {
             let rows = execute_op(input, ctx)?;
+            if ctx.txn.reads_for_update() {
+                protect_yielded_nodes(&rows, ctx);
+            }
             execute_aggregate(&rows, group_by, aggregates, &ctx.params, &ctx.budget)
         }
 
@@ -14517,6 +14523,29 @@ fn collect_expr_vars(expr: &crate::plan::expr::Expr, vars: &mut Vec<String>) {
         | PExpr::PatternComprehension { .. } => {}
         // Literal, Parameter, Star — no variable references.
         PExpr::Literal(_) | PExpr::Parameter(_) | PExpr::Star => {}
+    }
+}
+
+/// Protect, for a statement reading for update, every node `rows` bind:
+/// the rows a projection or an aggregation receives, past every filter,
+/// whatever plan (an index lookup, a scan, an id seek) found them. A node
+/// binding is the variable's id beside its `__label__` column, which only a
+/// node's row carries.
+fn protect_yielded_nodes(rows: &[Row], ctx: &mut ExecutionContext<'_>) {
+    for row in rows {
+        for key in row.keys() {
+            let Some(variable) = key.strip_suffix(".__label__") else {
+                continue;
+            };
+            if let Some(Value::Int(id)) = row.get(variable) {
+                // A node id is never negative; the cast keeps its bits.
+                let key = coordinode_core::graph::node::encode_node_key(
+                    ctx.shard_id,
+                    NodeId::from_raw(*id as u64),
+                );
+                ctx.txn.protect_read(Partition::Node, &key);
+            }
+        }
     }
 }
 

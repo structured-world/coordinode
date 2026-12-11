@@ -134,12 +134,14 @@ match tx.commit(CommitOptions::default()).await {
 }
 ```
 
-- Every node the statement reads stays protected until the commit, after its
-  rows are returned.
+- Every node the statement matches stays protected until the commit, after
+  its rows are returned, whichever way the server finds it: by id, through an
+  index or by scanning the label. A node is protected once it matched;
+  nodes that later begin to match are not.
 - The commit is refused with `Reason::TransactionConflict`, nothing applied,
   when another transaction updated or deleted one of those nodes after the
-  transaction's view: before the read or after it. A change of other nodes
-  does not refuse it.
+  transaction's view: before the read or after it, whether the transaction
+  wrote anything or only read. A change of other nodes does not refuse it.
 - The protected version is the one the statement saw. No version, timestamp
   or lookup before `begin` is needed; for a condition on a version the caller
   already holds, use `Expect::version` on the commit instead.

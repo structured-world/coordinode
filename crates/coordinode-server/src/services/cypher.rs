@@ -117,45 +117,14 @@ fn value_to_proto(value: &Value) -> common::PropertyValue {
     common::PropertyValue { value: v }
 }
 
-/// Convert the proto PropertyValue a request carries at `field` to a
-/// coordinode Value.
+/// Convert a proto PropertyValue a request carries to a coordinode Value.
 ///
 /// # Errors
 ///
-/// `INVALID_FIELD` at `field` for a document whose bytes are not exactly one
-/// MessagePack value.
-pub(crate) fn proto_to_value_pub(field: &str, pv: &common::PropertyValue) -> Result<Value, Status> {
-    proto_to_value(pv)
-        .map_err(|problem| crate::services::error_details::invalid_field(field, problem))
-}
-
-/// The MessagePack encoding of `document`.
-#[expect(
-    clippy::expect_used,
-    reason = "the encoder fails only when its writer does, and a Vec<u8> never does"
-)]
-fn encode_document(document: &rmpv::Value) -> Vec<u8> {
-    let mut bytes = Vec::new();
-    rmpv::encode::write_value(&mut bytes, document).expect("a Vec<u8> accepts every write");
-    bytes
-}
-
-/// The document `bytes` encode: exactly one MessagePack value. The reader's
-/// own nesting limit bounds the decode.
-fn decode_document(bytes: &[u8]) -> Result<rmpv::Value, String> {
-    let mut rest = bytes;
-    let value = rmpv::decode::read_value(&mut rest)
-        .map_err(|e| format!("a document is not a MessagePack value: {e}"))?;
-    if !rest.is_empty() {
-        return Err(format!(
-            "a document is one MessagePack value; {} bytes follow it",
-            rest.len()
-        ));
-    }
-    Ok(value)
-}
-
-fn proto_to_value(pv: &common::PropertyValue) -> Result<Value, String> {
+/// What is wrong with a document whose bytes are not exactly one MessagePack
+/// value. The caller names the field it came from in the `INVALID_FIELD` it
+/// answers, building that name only then.
+pub(crate) fn proto_to_value(pv: &common::PropertyValue) -> Result<Value, String> {
     Ok(match &pv.value {
         None => Value::Null,
         Some(v) => match v {
@@ -200,6 +169,32 @@ fn proto_to_value(pv: &common::PropertyValue) -> Result<Value, String> {
     })
 }
 
+/// The MessagePack encoding of `document`.
+#[expect(
+    clippy::expect_used,
+    reason = "the encoder fails only when its writer does, and a Vec<u8> never does"
+)]
+fn encode_document(document: &rmpv::Value) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    rmpv::encode::write_value(&mut bytes, document).expect("a Vec<u8> accepts every write");
+    bytes
+}
+
+/// The document `bytes` encode: exactly one MessagePack value. The reader's
+/// own nesting limit bounds the decode.
+fn decode_document(bytes: &[u8]) -> Result<rmpv::Value, String> {
+    let mut rest = bytes;
+    let value = rmpv::decode::read_value(&mut rest)
+        .map_err(|e| format!("a document is not a MessagePack value: {e}"))?;
+    if !rest.is_empty() {
+        return Err(format!(
+            "a document is one MessagePack value; {} bytes follow it",
+            rest.len()
+        ));
+    }
+    Ok(value)
+}
+
 /// Convert proto parameters map to coordinode Value map.
 ///
 /// # Errors
@@ -211,10 +206,10 @@ fn convert_params(
     proto_params
         .iter()
         .map(|(k, v)| {
-            Ok((
-                k.clone(),
-                proto_to_value_pub(&format!("parameters.{k}"), v)?,
-            ))
+            let value = proto_to_value(v).map_err(|problem| {
+                crate::services::error_details::invalid_field(format!("parameters.{k}"), problem)
+            })?;
+            Ok((k.clone(), value))
         })
         .collect()
 }

@@ -32,7 +32,7 @@ use tonic::{Code, Request, Response, Status, Streaming};
 pub(crate) use self::engine::DatabaseCursorEngine;
 use super::cdc::{ChangeEventServiceImpl, Credit, Delivery, Outgoing, session_error};
 use super::cypher::{
-    build_wait, build_wait_ms, proto_to_value_pub, read_concern_level, read_preference,
+    build_wait, build_wait_ms, proto_to_value, read_concern_level, read_preference,
     value_to_proto_pub, vector_consistency, vector_consistency_to_proto, write_concern_from_proto,
     write_concern_to_proto,
 };
@@ -567,10 +567,13 @@ fn to_op(op: Option<client_frame::Op>, client: &ClientApp) -> Result<SessionOp, 
                 .parameters
                 .iter()
                 .map(|(k, v)| {
-                    Ok((
-                        k.clone(),
-                        proto_to_value_pub(&format!("execute.parameters.{k}"), v)?,
-                    ))
+                    let value = proto_to_value(v).map_err(|problem| {
+                        super::error_details::invalid_field(
+                            format!("execute.parameters.{k}"),
+                            problem,
+                        )
+                    })?;
+                    Ok((k.clone(), value))
                 })
                 .collect::<Result<_, Status>>()?,
         },

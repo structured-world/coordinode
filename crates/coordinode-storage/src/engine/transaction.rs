@@ -1278,19 +1278,23 @@ impl<'a> Transaction<'a> {
         // conflicts are the opt-in serializable level's and FOR UPDATE's job,
         // which re-introduce tracking selectively through `ensure_occ_scope`.
         // One copy, straight from where the value is held into the result.
-        if self.reading_for_update {
-            self.read_for_update(part, key);
-        }
         self.read_with(part, key, |v| v.map(<[u8]>::to_vec))
     }
 
-    /// Protect the node record at `key`, read by a statement reading for
-    /// update: the commit is refused when it was written after the view the
-    /// read came from, whether before the read or after it. A record read
-    /// again keeps the earliest such point. Other partitions are not
-    /// protected, and a transaction writing straight to the engine has no
-    /// view to protect from.
-    fn read_for_update(&mut self, part: Partition, key: &[u8]) {
+    /// Whether the statement running now reads for update
+    /// ([`TransactionState::read_for_update`]).
+    #[must_use]
+    pub fn reads_for_update(&self) -> bool {
+        self.reading_for_update
+    }
+
+    /// Protect the node record at `key`, which a statement reading for update
+    /// yielded: the commit is refused when it was written after the view the
+    /// read came from, whether before the read or after it. A record yielded
+    /// again keeps the earliest such point. Only node records are protected,
+    /// and a transaction writing straight to the engine has no view to
+    /// protect from.
+    pub fn protect_read(&mut self, part: Partition, key: &[u8]) {
         if part != Partition::Node || self.oracle.is_none() {
             return;
         }
@@ -2223,6 +2227,21 @@ impl<'a> Transaction<'a> {
         Ok(())
     }
 
+    /// Refuse the commit when a record read for update
+    /// ([`Self::protect_read`]) was written since the view it was read from.
+    fn check_protected_reads(&self) -> Result<(), CommitError> {
+        for ((part, key), from) in &self.protected_reads {
+            if self.engine.written_since_snapshot(*part, key, *from)? {
+                return Err(CommitError::Conflict(format!(
+                    "read conflict: a record in the {part:?} partition this transaction read \
+                     for update was written by a transaction that committed after it was read \
+                     from start_ts={from}. Nothing was applied; retry the whole transaction.",
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// Write this record only while its version is still `expected`.
     ///
     /// `None` means the record must not exist: the create-if-absent form,
@@ -2847,6 +2866,9 @@ impl<'a> Transaction<'a> {
             // committed state now, which is where a commit with no writes
             // takes effect.
             self.check_expected_versions()?;
+            // So is a read for update: a record read that way and changed
+            // since is a conflict, writes or none.
+            self.check_protected_reads()?;
             // Its receipt is what its view saw, by the rule a statement's
             // follows. The view is the snapshot it reads, not `read_ts`,
             // which names the attempt and can lie past both the view and
@@ -3069,15 +3091,7 @@ impl<'a> Transaction<'a> {
         // must still be the one there, so a write of one since the view it
         // was read from refuses the commit, as a write of a written record
         // does below. Checked here, under the admission that guards them.
-        for ((part, key), from) in &self.protected_reads {
-            if self.engine.written_since_snapshot(*part, key, *from)? {
-                return Err(CommitError::Conflict(format!(
-                    "read conflict: a record in the {part:?} partition this transaction read \
-                     for update was written by a transaction that committed after it was read \
-                     from start_ts={from}. Nothing was applied; retry the whole transaction.",
-                )));
-            }
-        }
+        self.check_protected_reads()?;
 
         // First-committer-wins over the WRITE set (seqno probing, write
         // keys only). Every mainstream engine conflicts on concurrent writes

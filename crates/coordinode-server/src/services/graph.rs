@@ -11,8 +11,9 @@ use coordinode_core::graph::types::Value;
 use coordinode_embed::Database;
 
 use crate::proto::{common, graph};
-use crate::services::cypher::{proto_to_value_pub, value_to_proto_pub};
+use crate::services::cypher::{proto_to_value, value_to_proto_pub};
 use crate::services::db_err_to_status;
+use crate::services::error_details::invalid_field;
 
 /// The version of each node a read returned, as that read saw it: the commit
 /// that wrote the state the read returned, read on the very snapshot the
@@ -169,10 +170,9 @@ impl graph::graph_service_server::GraphService for GraphServiceImpl {
         let mut prop_assignments: Vec<String> = Vec::with_capacity(req.properties.len());
         for (i, (k, v)) in req.properties.iter().enumerate() {
             let param_name = format!("p{i}");
-            params.insert(
-                param_name.clone(),
-                proto_to_value_pub(&format!("properties.{k}"), v)?,
-            );
+            let value = proto_to_value(v)
+                .map_err(|problem| invalid_field(format!("properties.{k}"), problem))?;
+            params.insert(param_name.clone(), value);
             prop_assignments.push(format!("{}: ${param_name}", cypher_ident(k)));
         }
         let props_part = if prop_assignments.is_empty() {
@@ -261,10 +261,10 @@ impl graph::graph_service_server::GraphService for GraphServiceImpl {
                     .properties
                     .iter()
                     .map(|(k, v)| {
-                        Ok((
-                            k.clone(),
-                            proto_to_value_pub(&format!("nodes[{i}].properties.{k}"), v)?,
-                        ))
+                        let value = proto_to_value(v).map_err(|problem| {
+                            invalid_field(format!("nodes[{i}].properties.{k}"), problem)
+                        })?;
+                        Ok((k.clone(), value))
                     })
                     .collect::<Result<std::collections::BTreeMap<String, Value>, Status>>()?;
                 Ok(Value::Map(map))
@@ -399,10 +399,9 @@ impl graph::graph_service_server::GraphService for GraphServiceImpl {
         let mut prop_assignments: Vec<String> = Vec::with_capacity(req.properties.len());
         for (i, (k, v)) in req.properties.iter().enumerate() {
             let param_name = format!("ep{i}");
-            params.insert(
-                param_name.clone(),
-                proto_to_value_pub(&format!("properties.{k}"), v)?,
-            );
+            let value = proto_to_value(v)
+                .map_err(|problem| invalid_field(format!("properties.{k}"), problem))?;
+            params.insert(param_name.clone(), value);
             prop_assignments.push(format!("{}: ${param_name}", cypher_ident(k)));
         }
         let props_part = if prop_assignments.is_empty() {

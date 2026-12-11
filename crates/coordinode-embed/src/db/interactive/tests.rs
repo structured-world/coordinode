@@ -1738,16 +1738,71 @@ enum Meanwhile {
     UpdateC,
 }
 
+/// How the statement reading A finds it.
+#[derive(Debug, Clone, Copy)]
+enum Lookup {
+    /// By its id.
+    Id,
+    /// By its key, through a B-tree index on it.
+    Index,
+    /// By its key, scanning the label (no index).
+    Scan,
+}
+
+impl Lookup {
+    const ALL: [Self; 3] = [Self::Id, Self::Index, Self::Scan];
+}
+
 /// Seed A (v 1), B (v 0) and C (v 5); begin; let `meanwhile` happen around a
-/// read of A (for update when `for_update`) in one statement and a write of
-/// B from it in a later one; commit. Returns the commit's result and B's v.
-fn read_a_write_b(for_update: bool, meanwhile: Meanwhile) -> (Result<(), DatabaseError>, i64) {
+/// read of A (for update when `for_update`, found as `find` says) in one
+/// statement and a write of B from it in a later one; commit. Returns the
+/// commit's result and B's v.
+fn read_a_write_b(
+    for_update: bool,
+    find: Lookup,
+    meanwhile: Meanwhile,
+) -> (Result<(), DatabaseError>, i64) {
+    read_a(for_update, find, meanwhile, true)
+}
+
+/// [`read_a_write_b`], writing B only when `write_b`: without it the
+/// transaction commits having only read.
+fn read_a(
+    for_update: bool,
+    find: Lookup,
+    meanwhile: Meanwhile,
+    write_b: bool,
+) -> (Result<(), DatabaseError>, i64) {
     let (db, _dir) = open();
+    if let Lookup::Index = find {
+        autonomous(&db, "CREATE INDEX acct_k ON :Acct(k)");
+    }
     autonomous(
         &db,
         "CREATE (:Acct {k: 'a', v: 1}), (:Acct {k: 'b', v: 0}), (:Acct {k: 'c', v: 5})",
     );
     let a = read_int(&db, "MATCH (n:Acct {k: 'a'}) RETURN id(n) AS id", "id");
+    let (query, params) = match find {
+        Lookup::Id => (
+            "MATCH (n) WHERE id(n) = $a RETURN n.v AS v",
+            Some(HashMap::from([(
+                "a".to_owned(),
+                coordinode_core::graph::types::Value::Int(a),
+            )])),
+        ),
+        Lookup::Index | Lookup::Scan => ("MATCH (n:Acct {k: 'a'}) RETURN n.v AS v", None),
+    };
+    // The plan is the one the case names: an index lookup with the index,
+    // a label scan without it.
+    let plan = db.explain_cypher(query).expect("explain");
+    match find {
+        Lookup::Index => assert!(plan.contains("IndexScan"), "{plan}"),
+        Lookup::Scan => assert!(
+            plan.contains("NodeScan") && !plan.contains("IndexScan"),
+            "{plan}"
+        ),
+        Lookup::Id => {}
+    }
     let id = db.begin_transaction().expect("begin");
     // A statement fixes the transaction's view before the other session moves.
     db.execute_in_transaction(id, "MATCH (n:Acct {k: 'c'}) RETURN n.v AS v", None)
@@ -1758,11 +1813,8 @@ fn read_a_write_b(for_update: bool, meanwhile: Meanwhile) -> (Result<(), Databas
     let rows = db
         .execute_in_transaction_with(
             id,
-            "MATCH (n) WHERE id(n) = $a RETURN n.v AS v",
-            Some(HashMap::from([(
-                "a".to_owned(),
-                coordinode_core::graph::types::Value::Int(a),
-            )])),
+            query,
+            params,
             &StatementOptions {
                 for_update,
                 ..StatementOptions::default()
@@ -1780,15 +1832,17 @@ fn read_a_write_b(for_update: bool, meanwhile: Meanwhile) -> (Result<(), Databas
         Meanwhile::UpdateC => autonomous(&db, "MATCH (n:Acct {k: 'c'}) SET n.v = 6"),
         Meanwhile::Nothing | Meanwhile::UpdateABeforeRead => {}
     }
-    db.execute_in_transaction(
-        id,
-        "MATCH (n:Acct {k: 'b'}) SET n.v = $v",
-        Some(HashMap::from([(
-            "v".to_owned(),
-            coordinode_core::graph::types::Value::Int(seen + 100),
-        )])),
-    )
-    .expect("write B from the read");
+    if write_b {
+        db.execute_in_transaction(
+            id,
+            "MATCH (n:Acct {k: 'b'}) SET n.v = $v",
+            Some(HashMap::from([(
+                "v".to_owned(),
+                coordinode_core::graph::types::Value::Int(seen + 100),
+            )])),
+        )
+        .expect("write B from the read");
+    }
     let committed = db.commit_transaction(id).map(drop);
     let b = read_int(&db, "MATCH (n:Acct {k: 'b'}) RETURN n.v AS v", "v");
     (committed, b)
@@ -1800,35 +1854,64 @@ fn read_a_write_b(for_update: bool, meanwhile: Meanwhile) -> (Result<(), Databas
 /// conflict and B is left as it was. A change of another node only, or no
 /// change, lets it commit. The protection is stated by the read alone and
 /// lasts past the statement that read: no version, timestamp or lookup
-/// before the transaction is needed.
+/// before the transaction is needed. The node read is protected whatever
+/// plan found it: by id, through a B-tree index (its records read as one
+/// batch), or by a label scan.
 #[test]
 fn a_read_for_update_refuses_a_commit_over_a_change_of_what_it_read() {
-    for meanwhile in [
-        Meanwhile::UpdateABeforeRead,
-        Meanwhile::UpdateAAfterRead,
-        Meanwhile::DeleteAAfterRead,
-    ] {
-        let (committed, b) = read_a_write_b(true, meanwhile);
-        assert!(
-            matches!(committed, Err(DatabaseError::TransactionConflict { .. })),
-            "{meanwhile:?}: {committed:?}"
-        );
-        assert_eq!(b, 0, "{meanwhile:?}: B changed");
+    for find in Lookup::ALL {
+        for meanwhile in [
+            Meanwhile::UpdateABeforeRead,
+            Meanwhile::UpdateAAfterRead,
+            Meanwhile::DeleteAAfterRead,
+        ] {
+            let (committed, b) = read_a_write_b(true, find, meanwhile);
+            assert!(
+                matches!(committed, Err(DatabaseError::TransactionConflict { .. })),
+                "{find:?} {meanwhile:?}: {committed:?}"
+            );
+            assert_eq!(b, 0, "{find:?} {meanwhile:?}: B changed");
+        }
+        for meanwhile in [Meanwhile::Nothing, Meanwhile::UpdateC] {
+            let (committed, b) = read_a_write_b(true, find, meanwhile);
+            committed.unwrap_or_else(|e| panic!("{find:?} {meanwhile:?}: {e}"));
+            assert_eq!(b, 101, "{find:?} {meanwhile:?}: B was not written");
+        }
     }
-    for meanwhile in [Meanwhile::Nothing, Meanwhile::UpdateC] {
-        let (committed, b) = read_a_write_b(true, meanwhile);
-        committed.unwrap_or_else(|e| panic!("{meanwhile:?}: {e}"));
-        assert_eq!(b, 101, "{meanwhile:?}: B was not written");
+}
+
+/// A transaction that only reads, for update, commits as a conflict when
+/// what it read changed: its commit vouches for the read as one that writes
+/// does. A change of another node only, or none, lets it commit.
+#[test]
+fn a_read_only_transaction_reading_for_update_refuses_a_commit_over_a_change() {
+    for find in Lookup::ALL {
+        for meanwhile in [Meanwhile::UpdateAAfterRead, Meanwhile::DeleteAAfterRead] {
+            let (committed, _) = read_a(true, find, meanwhile, false);
+            assert!(
+                matches!(committed, Err(DatabaseError::TransactionConflict { .. })),
+                "{find:?} {meanwhile:?}: {committed:?}"
+            );
+        }
+        for meanwhile in [Meanwhile::Nothing, Meanwhile::UpdateC] {
+            let (committed, _) = read_a(true, find, meanwhile, false);
+            committed.unwrap_or_else(|e| panic!("{find:?} {meanwhile:?}: {e}"));
+        }
     }
 }
 
 /// Reading for update is the caller's choice: an ordinary read of A protects
-/// nothing, and the same transaction commits over a change of A.
+/// nothing, and the same transaction commits over a change of A, with a
+/// write or without one (snapshot isolation as before).
 #[test]
 fn an_ordinary_read_protects_nothing() {
-    let (committed, b) = read_a_write_b(false, Meanwhile::UpdateAAfterRead);
-    committed.expect("an ordinary read commits");
-    assert_eq!(b, 101);
+    for find in Lookup::ALL {
+        let (committed, b) = read_a_write_b(false, find, Meanwhile::UpdateAAfterRead);
+        committed.unwrap_or_else(|e| panic!("{find:?}: {e}"));
+        assert_eq!(b, 101, "{find:?}");
+        let (committed, _) = read_a(false, find, Meanwhile::UpdateAAfterRead, false);
+        committed.unwrap_or_else(|e| panic!("{find:?} read only: {e}"));
+    }
 }
 
 /// Reading for update needs a transaction to protect until: an autonomous

@@ -1743,7 +1743,16 @@ fn a_malformed_document_parameter_is_an_invalid_field() {
         )),
     };
     for pv in [malformed(vec![0x92, 0x01]), malformed(Vec::new()), nested] {
-        let refused = proto_to_value_pub("parameters.doc", &pv).expect_err("a malformed document");
+        let params = std::collections::HashMap::from([
+            (
+                "ok".to_owned(),
+                common::PropertyValue {
+                    value: Some(common::property_value::Value::IntValue(1)),
+                },
+            ),
+            ("doc".to_owned(), pv),
+        ]);
+        let refused = convert_params(&params).expect_err("a malformed document");
         assert_eq!(refused.code(), tonic::Code::InvalidArgument, "{refused:?}");
         let info = refused.get_details_error_info().expect("ErrorInfo");
         assert_eq!(info.reason, "INVALID_FIELD");
