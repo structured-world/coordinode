@@ -1497,6 +1497,10 @@ impl query::cypher_service_server::CypherService for CypherServiceImpl {
         let cancel = coordinode_core::budget::CancelFlag::new();
         let _cancel_on_drop = CancelOnDrop(cancel.clone());
         let req = request.into_inner();
+        // The deadline, slot and namespace binding, apart from what the
+        // transport did before the handler ran.
+        #[cfg(feature = "stage-timing")]
+        coordinode_storage::stage_timing::record("grpc.prepare", received);
 
         let start = std::time::Instant::now();
 
@@ -1555,7 +1559,12 @@ impl query::cypher_service_server::CypherService for CypherServiceImpl {
             } else {
                 Some(convert_params(&req.parameters))
             };
+            #[cfg(feature = "stage-timing")]
+            let handing = std::time::Instant::now();
             match super::blocking(|| {
+                // How long leaving the worker took before the call ran.
+                #[cfg(feature = "stage-timing")]
+                coordinode_storage::stage_timing::record("grpc.handoff", handing);
                 executor.execute(&req.query, params, source_ctx.as_ref(), &admitted)
             }) {
                 Ok(result) => result,
