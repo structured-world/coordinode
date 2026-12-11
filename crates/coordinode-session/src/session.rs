@@ -327,9 +327,9 @@ impl Session {
                             // before it, so the ones after it wait for that
                             // one, and is answered, keeping its claim until
                             // the answer has room.
-                            let watch = CloseWatch::cancelling(&out, &statement.cancel.flag);
-                            if !lane.turn_unless(&statement.cancel.flag).await {
-                                drop((watch, statement));
+                            let flag = &statement.cancel.flag;
+                            if !cancel_on_close(&out, flag, lane.turn_unless(flag)).await {
+                                drop(statement);
                                 lane.pass();
                                 let cancelled = Failure::new(
                                     ErrorCode::Cancelled,
@@ -339,7 +339,6 @@ impl Session {
                                 finish(&out, claim, request_id, last).await;
                                 return;
                             }
-                            drop(watch);
                             // Its turn first, then its slot: a slot never sits
                             // with a command waiting for the one before it.
                             let until = engine.statement_deadline(received, &statement.settings);
@@ -601,12 +600,11 @@ impl Session {
             // The whole start, its wait for its turn and for its bound
             // included, ends when the stream goes away: nobody waits for its
             // answer.
-            let watch = CloseWatch::cancelling(&out, &cancel);
             // Cancelled while it waits for its turn, it passes its place to
             // the command before it and opens nothing, keeping its claim
             // until its answer has room.
-            if !lane.turn_unless(&cancel).await {
-                drop((watch, registered));
+            if !cancel_on_close(&out, &cancel, lane.turn_unless(&cancel)).await {
+                drop(registered);
                 lane.pass();
                 let cancelled = Failure::new(ErrorCode::Cancelled, "the start was cancelled");
                 finish(
@@ -622,7 +620,7 @@ impl Session {
             let slot = match seated(&engine, &out, claim, until, &cancel).await {
                 Ok(slot) => slot,
                 Err(Unseated { failure, kept }) => {
-                    drop((watch, registered));
+                    drop(registered);
                     lane.pass();
                     finish(&out, kept, request_id, Some(SessionEvent::Error(failure))).await;
                     return;
@@ -633,33 +631,36 @@ impl Session {
             // The command's deadline ends the start, its wait included, here
             // and on the member that holds it: a start that does not finish
             // by then opens nothing.
-            let step = match engine.prepare_begin(
-                transaction,
-                &start.settings,
-                start.operation.as_ref(),
-                until,
-                &cancel,
-            ) {
-                Some(ready) => ready.await,
-                None => Ok(BeginStep::Ready),
-            };
-            let begun = match step {
-                Ok(BeginStep::Begun) => Ok(()),
-                Ok(BeginStep::Ready) => {
-                    blocking(move || {
-                        engine.begin_transaction(
-                            transaction,
-                            &start.settings,
-                            start.operation.as_ref(),
-                            until,
-                            &cancel,
-                        )
-                    })
-                    .await
+            let beginning = async {
+                let step = match engine.prepare_begin(
+                    transaction,
+                    &start.settings,
+                    start.operation.as_ref(),
+                    until,
+                    &cancel,
+                ) {
+                    Some(ready) => ready.await,
+                    None => Ok(BeginStep::Ready),
+                };
+                match step {
+                    Ok(BeginStep::Begun) => Ok(()),
+                    Ok(BeginStep::Ready) => {
+                        let flag = cancel.clone();
+                        blocking(move || {
+                            engine.begin_transaction(
+                                transaction,
+                                &start.settings,
+                                start.operation.as_ref(),
+                                until,
+                                &flag,
+                            )
+                        })
+                        .await
+                    }
+                    Err(refused) => Err(refused.0),
                 }
-                Err(refused) => Err(refused.0),
             };
-            drop(watch);
+            let begun = cancel_on_close(&out, &cancel, beginning).await;
             drop(registered);
             lane.mine.release();
             finish(&out, slot, request_id, begun.err().map(SessionEvent::Error)).await;
@@ -926,23 +927,22 @@ impl Drop for CancelGuard {
     }
 }
 
-/// Throws a request's cancel once its response stream closes, until dropped.
-struct CloseWatch(tokio::task::JoinHandle<()>);
-
-impl CloseWatch {
-    fn cancelling(out: &mpsc::Sender<OutEvent>, flag: &CancelFlag) -> Self {
-        let (out, flag) = (out.clone(), flag.clone());
-        Self(tokio::spawn(async move {
-            out.closed().await;
-            flag.cancel();
-        }))
+/// Await `work` to its end, throwing `flag` if the response stream `out`
+/// closes first: the work sees the cancel and stops, and is still awaited,
+/// so whatever it holds (its slot among them) stays held until it has left.
+/// Watched in place, with no task of its own per statement.
+async fn cancel_on_close<F: std::future::Future>(
+    out: &mpsc::Sender<OutEvent>,
+    flag: &CancelFlag,
+    work: F,
+) -> F::Output {
+    let mut work = std::pin::pin!(work);
+    tokio::select! {
+        biased;
+        done = &mut work => return done,
+        () = out.closed() => flag.cancel(),
     }
-}
-
-impl Drop for CloseWatch {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
+    work.await
 }
 
 /// One statement on its way to the engine.
@@ -999,7 +999,6 @@ async fn execute(
     } = statement;
     // The stream going away stops the statement, a wait for its causal bound
     // included: its answer has nowhere to go.
-    let _watch = CloseWatch::cancelling(out, &cancel.flag);
     let mut call = Some(StatementCall {
         query,
         params,
@@ -1013,46 +1012,52 @@ async fn execute(
     // Admitted on the runtime first, where waiting holds no thread; then
     // opened on the blocking pool, where a write commits through Raft.
     let preparing = engine.prepare(&mut call);
-    let opened = match (preparing, call) {
-        (Some(preparing), _) => match preparing.await {
-            Ok(prepared) => {
+    let opening = async {
+        let opened = match (preparing, call) {
+            (Some(preparing), _) => match preparing.await {
+                Ok(prepared) => {
+                    tokio::task::spawn_blocking(move || {
+                        let cursor = prepared.open()?;
+                        let columns = cursor.columns();
+                        Ok::<_, EngineError>((cursor, columns))
+                    })
+                    .await
+                }
+                Err(e) => return Err(SessionEvent::Error(e.0)),
+            },
+            (None, None) => {
+                return Err(SessionEvent::Error(Failure::internal(
+                    "the engine took the statement and admitted nothing",
+                )));
+            }
+            (None, Some(call)) => {
+                let engine = Arc::clone(engine);
                 tokio::task::spawn_blocking(move || {
-                    let cursor = prepared.open()?;
+                    let cursor = engine.open_cursor(
+                        &call.query,
+                        call.params,
+                        call.transaction.as_ref(),
+                        &call.settings,
+                        call.source.as_deref(),
+                        call.operation.as_ref(),
+                        &call.cancel,
+                        call.received,
+                    )?;
                     let columns = cursor.columns();
                     Ok::<_, EngineError>((cursor, columns))
                 })
                 .await
             }
-            Err(e) => return Some(SessionEvent::Error(e.0)),
-        },
-        (None, None) => {
-            return Some(SessionEvent::Error(Failure::internal(
-                "the engine took the statement and admitted nothing",
-            )));
-        }
-        (None, Some(call)) => {
-            let engine = Arc::clone(engine);
-            tokio::task::spawn_blocking(move || {
-                let cursor = engine.open_cursor(
-                    &call.query,
-                    call.params,
-                    call.transaction.as_ref(),
-                    &call.settings,
-                    call.source.as_deref(),
-                    call.operation.as_ref(),
-                    &call.cancel,
-                    call.received,
-                )?;
-                let columns = cursor.columns();
-                Ok::<_, EngineError>((cursor, columns))
-            })
-            .await
+        };
+        match opened {
+            Ok(Ok(opened)) => Ok(opened),
+            Ok(Err(e)) => Err(SessionEvent::Error(e.0)),
+            Err(join) => Err(SessionEvent::Error(lost_call(join))),
         }
     };
-    let (mut cursor, columns) = match opened {
-        Ok(Ok(opened)) => opened,
-        Ok(Err(e)) => return Some(SessionEvent::Error(e.0)),
-        Err(join) => return Some(SessionEvent::Error(lost_call(join))),
+    let (mut cursor, columns) = match cancel_on_close(out, &cancel.flag, opening).await {
+        Ok(opened) => opened,
+        Err(event) => return Some(event),
     };
 
     if out
@@ -1082,11 +1087,11 @@ async fn execute(
                 // Page on the blocking pool; hand the cursor in and take it
                 // back so the next iteration (and `stats()` below) still own
                 // it.
-                let pulled = tokio::task::spawn_blocking(move || {
+                let pulling = tokio::task::spawn_blocking(move || {
                     let batch = cursor.next_batch(CURSOR_BATCH);
                     (cursor, batch)
-                })
-                .await;
+                });
+                let pulled = cancel_on_close(out, &cancel.flag, pulling).await;
                 match pulled {
                     Ok((returned, batch)) => {
                         cursor = returned;
@@ -1161,9 +1166,7 @@ async fn seated(
         Claim::Ready(slot) => return Ok(slot),
         Claim::Waiting(waiting) => waiting,
     };
-    let _watch = CloseWatch::cancelling(out, cancel);
-    waiting
-        .slot_unless(until, cancel.thrown())
+    cancel_on_close(out, cancel, waiting.slot_unless(until, cancel.thrown()))
         .await
         .map_err(|failed| Unseated {
             failure: match failed.end() {

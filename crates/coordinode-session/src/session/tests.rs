@@ -833,7 +833,12 @@ async fn operations_reach_the_engine_and_a_transaction_statement_names_none() {
 
 /// An engine whose statement works until it is cancelled, checking the
 /// switch as a statement's budget does, then answers with a cancellation.
-struct UntilCancelled;
+/// It tells when a statement entered it and when one saw its cancel.
+#[derive(Default)]
+struct UntilCancelled {
+    entered: std::sync::atomic::AtomicBool,
+    saw_cancel: std::sync::atomic::AtomicBool,
+}
 
 impl CursorEngine for UntilCancelled {
     fn open_cursor(
@@ -847,6 +852,8 @@ impl CursorEngine for UntilCancelled {
         cancel: &coordinode_core::budget::CancelFlag,
         _received: std::time::Instant,
     ) -> Result<Box<dyn QueryCursor>, EngineError> {
+        use std::sync::atomic::Ordering;
+        self.entered.store(true, Ordering::SeqCst);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while !cancel.is_cancelled() {
             assert!(
@@ -855,6 +862,7 @@ impl CursorEngine for UntilCancelled {
             );
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
+        self.saw_cancel.store(true, Ordering::SeqCst);
         Err(EngineError(Failure::new(
             ErrorCode::Cancelled,
             "the query was cancelled",
@@ -914,7 +922,7 @@ impl CursorEngine for UntilCancelled {
 #[tokio::test]
 async fn a_cancel_stops_a_commit_waiting_its_turn() {
     let by_id = run_session(
-        Arc::new(UntilCancelled),
+        Arc::new(UntilCancelled::default()),
         vec![
             SessionOp::Commit {
                 transaction: txid(1),
@@ -947,7 +955,7 @@ async fn a_cancel_stops_a_commit_waiting_its_turn() {
 #[tokio::test]
 async fn a_cancel_stops_the_statement_it_names() {
     let by_id = run_session(
-        Arc::new(UntilCancelled),
+        Arc::new(UntilCancelled::default()),
         vec![
             exec(),
             SessionOp::Cancel {
@@ -971,6 +979,52 @@ async fn a_cancel_stops_the_statement_it_names() {
         by_id[&1]
     );
     assert!(!by_id.contains_key(&2) && !by_id.contains_key(&3));
+}
+
+/// A statement blocked in the engine is cancelled when its answers' stream
+/// goes away, with the client's input still open: it has nowhere to answer.
+/// Without the cancel the engine would hold its statement for ten seconds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_statement_blocked_in_the_engine_is_cancelled_when_its_stream_closes() {
+    use std::sync::atomic::Ordering;
+
+    let engine = Arc::new(UntilCancelled::default());
+    let slots = CommandSlots::new(
+        SlotCount::new(1).expect("one slot"),
+        SlotCount::new(1).expect("one slot"),
+        0,
+    );
+    let manager = SessionManager::new(
+        Arc::clone(&engine) as Arc<dyn CursorEngine>,
+        Arc::new(SessionRegistry::new()),
+    )
+    .with_command_slots(slots.clone());
+    let (op_tx, op_rx) = mpsc::channel(64);
+    let (ev_tx, ev_rx) = mpsc::channel(64);
+    let run = tokio::spawn(manager.open("test".into()).run(op_rx, ev_tx));
+    op_tx.send((1, exec())).await.unwrap();
+    // Closed only once the statement is inside the engine.
+    eventually("the statement entered the engine", || {
+        engine.entered.load(Ordering::SeqCst)
+    })
+    .await;
+
+    drop(ev_rx);
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !engine.saw_cancel.load(Ordering::SeqCst) {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the closed stream cancelled the statement in the engine");
+    // The statement kept its slot until it really left the engine.
+    eventually("the statement's slot came back", || slots.available() == 1).await;
+
+    drop(op_tx);
+    tokio::time::timeout(std::time::Duration::from_secs(5), run)
+        .await
+        .expect("the session ends")
+        .unwrap();
 }
 
 #[tokio::test]
