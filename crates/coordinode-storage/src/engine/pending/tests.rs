@@ -1,11 +1,22 @@
 use super::*;
+use crate::engine::partition::Partition;
+use crate::engine::scope::NamespaceId;
 
 /// Wide enough that the bound is not what any of these tests measures; the
 /// one test about the bound builds its own table.
 const ROOMY: usize = 64;
 
-fn key(part: Partition, k: &[u8]) -> Vec<(Partition, Vec<u8>)> {
-    vec![(part, k.to_vec())]
+/// The namespace whose trees the keys of these tests live in.
+const NS: NamespaceId = NamespaceId::from_raw(1);
+
+/// Key `k` of `part` in the tree an engine of [`NS`] reaches.
+fn key(part: Partition, k: &[u8]) -> Vec<TreeKey> {
+    key_in(NS, part, k)
+}
+
+/// Key `k` of `part` in the tree an engine of `ns` reaches.
+fn key_in(ns: NamespaceId, part: Partition, k: &[u8]) -> Vec<TreeKey> {
+    vec![(TreeId::reached_from(ns, part), k.to_vec())]
 }
 
 fn table() -> PendingCommits {
@@ -17,7 +28,7 @@ fn table() -> PendingCommits {
 fn admit_at(
     pending: &PendingCommits,
     ts: u64,
-    scope: Vec<(Partition, Vec<u8>)>,
+    scope: Vec<TreeKey>,
 ) -> Result<Admission<'_>, Refusal> {
     pending
         .admit_allocated(|| ts, scope, Vec::new(), None)
@@ -28,8 +39,8 @@ fn admit_at(
 fn admit_guarded(
     pending: &PendingCommits,
     ts: u64,
-    scope: Vec<(Partition, Vec<u8>)>,
-    guards: Vec<(Partition, Vec<u8>)>,
+    scope: Vec<TreeKey>,
+    guards: Vec<TreeKey>,
 ) -> Result<Admission<'_>, Refusal> {
     pending
         .admit_allocated(|| ts, scope, guards, None)
@@ -70,8 +81,8 @@ fn the_later_commit_is_refused_and_names_the_holder() {
         .expect_err("the key is already spoken for");
     assert_eq!(holder_of(&refusal), 10);
     match refusal {
-        Refusal::Overlap { partition, key, .. } => {
-            assert_eq!(partition, Partition::Node);
+        Refusal::Overlap { tree, key, .. } => {
+            assert_eq!(tree, TreeId::namespace(NS, Partition::Node));
             assert_eq!(key, b"shared".to_vec());
         }
         other => panic!("expected an overlap, got {other:?}"),
@@ -611,7 +622,7 @@ fn a_waiter_reserves_its_keys_against_later_commits() {
         assert_eq!(
             later,
             Refusal::Reserved {
-                partition: Partition::Schema,
+                tree: TreeId::namespace(NS, Partition::Schema),
                 key: b"def".to_vec()
             }
         );
@@ -629,6 +640,78 @@ fn a_waiter_reserves_its_keys_against_later_commits() {
         );
         // Another key is untouched by the reservation.
         admit_at(&pending, 12, key(Partition::Node, b"other")).expect("unrelated key");
+        drop(holder);
+        assert_eq!(waiter.join().expect("waiter thread"), Ok(20));
+    });
+}
+
+/// A catalog change waiting in one namespace reserves its schema key there
+/// only: a catalog change of another namespace on a key of the same bytes is
+/// admitted at once, without a wait or a refusal, while a later one of the
+/// same namespace is still turned away by the reservation. A key of a
+/// deployment partition is one key for every namespace, and still collides.
+/// Bug prevented: stores of several namespaces publishing one schema
+/// together refused by each other's waiting index definitions.
+#[test]
+fn a_reservation_holds_its_own_namespaces_key_only() {
+    let other = NamespaceId::from_raw(2);
+    let pending = table();
+    let holder = admit_guarded(&pending, 10, Vec::new(), key(Partition::Schema, b"def"))
+        .expect("a writer conditioned on the record");
+    std::thread::scope(|s| {
+        let waiter = s.spawn(|| {
+            pending
+                .admit_allocated_waiting(
+                    || 20,
+                    key(Partition::Schema, b"def"),
+                    Vec::new(),
+                    Instant::now() + Duration::from_secs(10),
+                    None,
+                )
+                .map(|(ts, _)| ts)
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while pending.waiting() == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "the waiter never reserved its key"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let started = Instant::now();
+        let elsewhere = pending
+            .admit_allocated_waiting(
+                || 21,
+                key_in(other, Partition::Schema, b"def"),
+                Vec::new(),
+                Instant::now() + Duration::from_secs(10),
+                None,
+            )
+            .expect("another namespace's key of the same bytes is free");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "it waited for another namespace's holder"
+        );
+        drop(elsewhere);
+        assert_eq!(
+            admit_guarded(&pending, 22, Vec::new(), key(Partition::Schema, b"def"))
+                .map(|_| ())
+                .expect_err("the waiter's own namespace stays reserved"),
+            Refusal::Reserved {
+                tree: TreeId::namespace(NS, Partition::Schema),
+                key: b"def".to_vec()
+            }
+        );
+        let _shared = admit_at(&pending, 23, key_in(NS, Partition::Deployment, b"shared"))
+            .expect("a deployment record");
+        let refused = admit_at(
+            &pending,
+            24,
+            key_in(other, Partition::Deployment, b"shared"),
+        )
+        .map(|_| ())
+        .expect_err("a deployment record is one key for every namespace");
+        assert_eq!(holder_of(&refused), 23);
         drop(holder);
         assert_eq!(waiter.join().expect("waiter thread"), Ok(20));
     });

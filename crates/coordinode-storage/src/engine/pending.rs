@@ -38,7 +38,12 @@ use parking_lot::{Condvar, Mutex};
 use coordinode_core::budget::{BudgetStop, QueryBudget};
 use coordinode_core::txn::proposal::ProposalId;
 
-use crate::engine::partition::Partition;
+use crate::engine::scope::TreeId;
+
+/// A key a commit writes or conditions on, with the tree it lives in: keys
+/// carry no namespace, so the same bytes in two namespaces' trees are two
+/// keys, while a deployment partition's tree is one for every namespace.
+pub type TreeKey = (TreeId, Vec<u8>);
 
 /// What [`AFTER_WAKE`] runs.
 #[cfg(test)]
@@ -69,12 +74,12 @@ struct Admitted {
     commit_ts: u64,
     /// The keys this commit will write, excluding the commutative partitions
     /// whose concurrency story is the merge operator rather than exclusion.
-    scope: Vec<(Partition, Vec<u8>)>,
+    scope: Vec<TreeKey>,
     /// The keys this commit's writes are conditioned on without writing them.
     /// A writer of one of them in flight beside this commit would move it
     /// after the condition was checked; two commits that only condition on
     /// the same key leave it where both found it, so they do not collide.
-    guards: Vec<(Partition, Vec<u8>)>,
+    guards: Vec<TreeKey>,
 }
 
 /// The registered commits holding one key, by identity.
@@ -140,7 +145,7 @@ struct Table {
     /// every commit registered, and the check runs on every commit. Keys
     /// hashed with the default, collision-resistant hasher: they carry user
     /// values.
-    by_key: HashMap<(Partition, Vec<u8>), Holders>,
+    by_key: HashMap<TreeKey, Holders>,
     /// Timestamps allocated for log entries that are not in the log yet, by
     /// the same identity: metadata proposed outside a commit. They do not
     /// hold back this node's own snapshots, only the closed bound.
@@ -186,8 +191,8 @@ pub enum Refusal {
     /// Another commit in flight writes a key this one writes or conditions
     /// on, or conditions on a key this one writes.
     Overlap {
-        /// The key both commits touch.
-        partition: Partition,
+        /// The tree of the key both commits touch.
+        tree: TreeId,
         /// The key itself, for the message the caller has to produce.
         key: Vec<u8>,
         /// The timestamp the commit holding it will land at.
@@ -196,8 +201,8 @@ pub enum Refusal {
     /// A commit waiting for its turn has reserved a key this one writes or
     /// conditions on; retried, this one lands after it.
     Reserved {
-        /// The key both commits touch.
-        partition: Partition,
+        /// The tree of the key both commits touch.
+        tree: TreeId,
         /// The key itself, for the message the caller has to produce.
         key: Vec<u8>,
     },
@@ -407,8 +412,8 @@ impl PendingCommits {
     pub fn admit_allocated<'p>(
         &'p self,
         allocate: impl FnOnce() -> u64,
-        scope: Vec<(Partition, Vec<u8>)>,
-        guards: Vec<(Partition, Vec<u8>)>,
+        scope: Vec<TreeKey>,
+        guards: Vec<TreeKey>,
         stop: Option<&QueryBudget>,
     ) -> Result<(u64, Admission<'p>), Refusal> {
         let mut table = self.inner.lock();
@@ -450,8 +455,8 @@ impl PendingCommits {
     pub fn admit_allocated_waiting<'p>(
         &'p self,
         allocate: impl FnOnce() -> u64,
-        scope: Vec<(Partition, Vec<u8>)>,
-        guards: Vec<(Partition, Vec<u8>)>,
+        scope: Vec<TreeKey>,
+        guards: Vec<TreeKey>,
         until: Instant,
         stop: Option<&QueryBudget>,
     ) -> Result<(u64, Admission<'p>), Refusal> {
@@ -472,8 +477,8 @@ impl PendingCommits {
     pub fn admit_allocated_in_turn<'p>(
         &'p self,
         allocate: impl FnOnce() -> u64,
-        scope: Vec<(Partition, Vec<u8>)>,
-        guards: Vec<(Partition, Vec<u8>)>,
+        scope: Vec<TreeKey>,
+        guards: Vec<TreeKey>,
         until: Instant,
         stop: Option<&QueryBudget>,
     ) -> Result<(u64, Admission<'p>), Refusal> {
@@ -485,8 +490,8 @@ impl PendingCommits {
     fn admit_waiting<'p>(
         &'p self,
         allocate: impl FnOnce() -> u64,
-        scope: Vec<(Partition, Vec<u8>)>,
-        guards: Vec<(Partition, Vec<u8>)>,
+        scope: Vec<TreeKey>,
+        guards: Vec<TreeKey>,
         until: Instant,
         stop: Option<&QueryBudget>,
         in_turn: bool,
@@ -613,8 +618,8 @@ impl PendingCommits {
     /// it writes that the other writes or conditions on, or a key it
     /// conditions on that the other writes.
     fn overlap(table: &Table, candidate: &Admitted) -> Option<Refusal> {
-        let refusal = |key: &(Partition, Vec<u8>), holder: u64| Refusal::Overlap {
-            partition: key.0,
+        let refusal = |key: &TreeKey, holder: u64| Refusal::Overlap {
+            tree: key.0,
             key: key.1.clone(),
             holder_ts: table.holder_ts(holder),
         };
@@ -640,7 +645,7 @@ impl PendingCommits {
             .values()
             .find_map(|waiter| Self::colliding_key(candidate, waiter))
         {
-            Some((partition, key)) => Err(Refusal::Reserved { partition, key }),
+            Some((tree, key)) => Err(Refusal::Reserved { tree, key }),
             None => Ok(()),
         }
     }
@@ -649,9 +654,9 @@ impl PendingCommits {
     /// key `candidate` conditions on that `other` writes. The relation is
     /// symmetric: a key one side conditions on and the other writes collides
     /// whichever side is asked first.
-    fn colliding_key(candidate: &Admitted, other: &Admitted) -> Option<(Partition, Vec<u8>)> {
-        let holds = |keys: &[(Partition, Vec<u8>)], partition: &Partition, key: &[u8]| {
-            keys.iter().any(|(p, k)| p == partition && k == key)
+    fn colliding_key(candidate: &Admitted, other: &Admitted) -> Option<TreeKey> {
+        let holds = |keys: &[TreeKey], tree: &TreeId, key: &[u8]| {
+            keys.iter().any(|(t, k)| t == tree && k == key)
         };
         candidate
             .scope

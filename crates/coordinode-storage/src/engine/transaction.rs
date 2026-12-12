@@ -2970,15 +2970,23 @@ impl<'a> Transaction<'a> {
         // A node document delta writes its record as surely as a whole write
         // does, so its key is in the scope too: two attempts that change one
         // node, in either form, are competing for it.
-        let mut scope: Vec<(Partition, Vec<u8>)> = self
+        //
+        // Each key is named with its tree: keys carry no namespace, and the
+        // table is the deployment's, so the same bytes in another
+        // namespace's tree are another key, and a deployment partition's
+        // key is the same one whichever namespace writes it.
+        let namespace = self.engine.namespace();
+        let tree = |part: Partition| crate::engine::scope::TreeId::reached_from(namespace, part);
+        let node_tree = tree(Partition::Node);
+        let mut scope: Vec<crate::engine::pending::TreeKey> = self
             .write_buffer
             .keys()
             .filter(|(part, _)| !part.is_commutative())
-            .map(|(part, key)| (*part, key.clone()))
+            .map(|(part, key)| (tree(*part), key.clone()))
             .collect();
         for (key, _) in &self.merge_node_deltas {
-            if !scope.iter().any(|(p, k)| *p == Partition::Node && k == key) {
-                scope.push((Partition::Node, key.clone()));
+            if !scope.iter().any(|(t, k)| *t == node_tree && k == key) {
+                scope.push((node_tree, key.clone()));
             }
         }
         // The records this commit is conditioned on but does not write. The
@@ -2988,17 +2996,19 @@ impl<'a> Transaction<'a> {
         // The records read for update are guarded the same way: a commit in
         // flight that writes one cannot land between their check and this
         // commit.
-        let mut guards: Vec<(Partition, Vec<u8>)> = self
+        let mut guards: Vec<crate::engine::pending::TreeKey> = self
             .expected_versions
             .iter()
-            .filter(|(part, key, _, _)| !scope.iter().any(|(p, k)| p == part && k == key))
-            .map(|(part, key, _, _)| (*part, key.clone()))
+            .map(|(part, key, _, _)| (tree(*part), key))
+            .filter(|(tree, key)| !scope.iter().any(|(t, k)| t == tree && k == *key))
+            .map(|(tree, key)| (tree, key.clone()))
             .collect();
         for (part, key) in self.protected_reads.keys() {
-            if !scope.iter().any(|(p, k)| p == part && k == key)
-                && !guards.iter().any(|(p, k)| p == part && k == key)
+            let tree = tree(*part);
+            if !scope.iter().any(|(t, k)| *t == tree && k == key)
+                && !guards.iter().any(|(t, k)| *t == tree && k == key)
             {
-                guards.push((*part, key.clone()));
+                guards.push((tree, key.clone()));
             }
         }
         let pending = self.engine.pending_commits();
@@ -3021,16 +3031,18 @@ impl<'a> Transaction<'a> {
         };
         let (commit_ts_raw, admission) = admitted.map_err(|refusal| match refusal {
             crate::engine::pending::Refusal::Overlap {
-                partition,
+                tree,
                 key,
                 holder_ts,
             } => CommitError::Conflict(format!(
-                "write conflict: a key in the {partition:?} partition ({}) is already \
+                "write conflict: a key in the {:?} partition ({}) is already \
                      being written by a transaction committing at {holder_ts}. \
                      Nothing was applied; retry the whole transaction.",
+                tree.part,
                 crate::error::printable_key(&key)
             )),
-            crate::engine::pending::Refusal::Reserved { partition, .. } => {
+            crate::engine::pending::Refusal::Reserved { tree, .. } => {
+                let partition = tree.part;
                 CommitError::Conflict(format!(
                     "write conflict: a key in the {partition:?} partition is reserved by a \
                      commit waiting its turn to commit. Nothing was applied; retry the whole \
@@ -3121,14 +3133,15 @@ impl<'a> Transaction<'a> {
         // Left out of this check only; admission registered them with the
         // rest of the scope, which holds them until the commit applies.
         if !self.accepted_writes.is_empty() {
-            scope.retain(|(part, key)| {
+            scope.retain(|(tree, key)| {
                 !self
                     .accepted_writes
                     .iter()
-                    .any(|(p, k)| p == part && k == key)
+                    .any(|(p, k)| *p == tree.part && k == key)
             });
         }
-        for (part, key) in &scope {
+        for (tree, key) in &scope {
+            let part = &tree.part;
             // Inclusive: a snapshot sees sequence numbers strictly below
             // itself, so a write landing at exactly that number is one this
             // transaction could not have seen. The strict comparison missed

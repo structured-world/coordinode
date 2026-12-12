@@ -514,7 +514,7 @@ fn the_watermark_stays_below_a_commit_still_in_flight() {
         .pending_commits()
         .admit_allocated(
             || oracle.next().as_raw(),
-            vec![(Partition::Node, early_key)],
+            vec![(fx.engine.tree_id(Partition::Node), early_key)],
             Vec::new(),
             None,
         )

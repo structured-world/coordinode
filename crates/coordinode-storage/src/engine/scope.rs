@@ -113,6 +113,18 @@ impl TreeId {
         }
     }
 
+    /// The tree of `part` an engine of namespace `ns` reaches: the
+    /// namespace's, or the system set's for a partition only the deployment
+    /// holds.
+    #[must_use]
+    pub const fn reached_from(ns: NamespaceId, part: Partition) -> Self {
+        if part.is_deployment() {
+            Self::system(part)
+        } else {
+            Self::namespace(ns, part)
+        }
+    }
+
     /// `part` in the set numbered `scope` on the wire ([`Scope::to_wire`]);
     /// `None` when that set holds no tree of `part`, so a data partition
     /// named in the system set, or a deployment partition in a namespace,

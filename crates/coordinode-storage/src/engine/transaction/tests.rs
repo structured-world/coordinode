@@ -509,22 +509,13 @@ fn a_read_waits_for_pending_work_below_it_and_not_above_it() {
 
     let pending = PendingCommits::new(16);
 
+    let node = crate::engine::scope::store_tree(Partition::Node);
     let _at_100 = pending
-        .admit_allocated(
-            || 100,
-            vec![(Partition::Node, b"a".to_vec())],
-            Vec::new(),
-            None,
-        )
+        .admit_allocated(|| 100, vec![(node, b"a".to_vec())], Vec::new(), None)
         .expect("admit")
         .1;
     let _at_200 = pending
-        .admit_allocated(
-            || 200,
-            vec![(Partition::Node, b"b".to_vec())],
-            Vec::new(),
-            None,
-        )
+        .admit_allocated(|| 200, vec![(node, b"b".to_vec())], Vec::new(), None)
         .expect("admit")
         .1;
 
@@ -537,6 +528,73 @@ fn a_read_waits_for_pending_work_below_it_and_not_above_it() {
     // And the snapshot it would otherwise be given stops at 100, not at 200:
     // the highest applied number says nothing about the hole below it.
     assert_eq!(pending.snapshot_floor(|| 250), 100);
+}
+
+/// Two namespaces of one deployment keep keys of the same bytes in trees of
+/// their own, so a commit in flight on a key of one does not refuse a commit
+/// on the same key of the other, while a second commit on it in the same
+/// namespace is still refused. Bug prevented: stores of several namespaces
+/// publishing one schema together refused by each other's index definitions,
+/// whose keys are the same bytes in every namespace.
+#[test]
+fn a_key_in_flight_in_one_namespace_leaves_the_same_key_of_another_free() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = StorageConfig::with_endpoints(vec![EndpointConfig::new(
+        "default",
+        dir.path(),
+        Media::Hdd,
+        Durability::Durable,
+        Tier::Warm,
+    )]);
+    let oracle = Arc::new(TimestampOracle::new());
+    let deployment =
+        crate::engine::core::Deployment::open_embedded(&config, Arc::clone(&oracle)).unwrap();
+    let a = deployment
+        .engine(deployment.create_namespace("a").unwrap())
+        .unwrap();
+    let b = deployment
+        .engine(deployment.create_namespace("b").unwrap())
+        .unwrap();
+    let wc = WriteConcern::default();
+    let ctx = CommitContext {
+        write_concern: &wc,
+        pipeline: None,
+        id_gen: None,
+    };
+    const KEY: &[u8] = b"definition-of-one-name";
+
+    let (_, held) = a
+        .pending_commits()
+        .admit_allocated(
+            || oracle.next().as_raw(),
+            vec![(a.tree_id(Partition::Node), KEY.to_vec())],
+            Vec::new(),
+            None,
+        )
+        .expect("a commit of namespace a in flight on the key");
+
+    let mut in_b = mvcc_txn(&b, &oracle);
+    in_b.put(Partition::Node, KEY, b"of-b").unwrap();
+    in_b.commit(&ctx)
+        .expect("namespace a's commit in flight does not hold namespace b's key");
+
+    let mut in_a = mvcc_txn(&a, &oracle);
+    in_a.put(Partition::Node, KEY, b"of-a").unwrap();
+    let err = in_a
+        .commit(&ctx)
+        .expect_err("namespace a's own commit in flight still holds its key");
+    assert!(matches!(err, CommitError::Conflict(_)), "{err:?}");
+
+    drop(held);
+    assert_eq!(
+        a.get(Partition::Node, KEY).unwrap(),
+        None,
+        "nothing of a applied"
+    );
+    assert_eq!(
+        b.get(Partition::Node, KEY).unwrap().as_deref(),
+        Some(&b"of-b"[..])
+    );
 }
 
 /// A write conditioned on the record's version lands while the version is
@@ -1096,7 +1154,7 @@ fn a_condition_on_a_record_being_written_by_another_commit_is_refused() {
         .pending_commits()
         .admit_allocated(
             || oracle.next().as_raw(),
-            vec![(Partition::Node, GUARD.to_vec())],
+            vec![(engine.tree_id(Partition::Node), GUARD.to_vec())],
             Vec::new(),
             None,
         )
@@ -3011,7 +3069,7 @@ mod overlap_wait {
             .pending_commits()
             .admit_allocated(
                 || oracle.next().as_raw(),
-                vec![(Partition::Node, KEY.to_vec())],
+                vec![(engine.tree_id(Partition::Node), KEY.to_vec())],
                 Vec::new(),
                 None,
             )

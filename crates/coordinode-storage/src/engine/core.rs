@@ -880,7 +880,7 @@ impl StorageEngine {
         if part.is_deployment() {
             TreeId::system(part)
         } else {
-            TreeId::namespace(self.namespace(), part)
+            TreeId::reached_from(self.namespace(), part)
         }
     }
 

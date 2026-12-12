@@ -38,7 +38,10 @@ fn a_scan_reuses_bound_schema_while_an_unrelated_commit_is_pending() {
         .pending_commits()
         .admit_allocated(
             || oracle.next().as_raw(),
-            vec![(Partition::Node, b"unrelated-held-commit".to_vec())],
+            vec![(
+                engine.tree_id(Partition::Node),
+                b"unrelated-held-commit".to_vec(),
+            )],
             Vec::new(),
             None,
         )

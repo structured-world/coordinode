@@ -1287,7 +1287,7 @@ fn hold_a_commit_on_a_setting(
             .admit_allocated(
                 || oracle.next().as_raw(),
                 Vec::new(),
-                vec![(Partition::Node, encode_node_key(1, node))],
+                vec![(engine.tree_id(Partition::Node), encode_node_key(1, node))],
                 None,
             )
             .expect("admit a guarded commit");

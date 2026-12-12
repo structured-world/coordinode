@@ -156,7 +156,7 @@ fn a_handover_waits_for_a_writer_admitted_under_the_old_epoch() {
         .admit_allocated(
             || u64::MAX,
             Vec::new(),
-            vec![(Partition::Schema, key)],
+            vec![(db.engine().tree_id(Partition::Schema), key)],
             None,
         )
         .expect("the writer is admitted");

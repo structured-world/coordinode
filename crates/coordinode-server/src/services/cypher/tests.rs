@@ -444,7 +444,7 @@ async fn a_guard_condition_is_refused_beside_a_write_of_the_guard_in_flight() {
         .admit_allocated(
             || u64::MAX >> 1,
             vec![(
-                coordinode_storage::engine::partition::Partition::Node,
+                engine.tree_id(coordinode_storage::engine::partition::Partition::Node),
                 guard_key,
             )],
             Vec::new(),
@@ -5288,7 +5288,7 @@ async fn a_client_commit_dropped_while_it_waits_its_turn_is_cancelled_on_the_ser
             .admit_allocated(
                 || oracle.next().as_raw(),
                 Vec::new(),
-                vec![(Partition::Node, encode_node_key(1, node))],
+                vec![(engine.tree_id(Partition::Node), encode_node_key(1, node))],
                 None,
             )
             .expect("admit a guarded commit");

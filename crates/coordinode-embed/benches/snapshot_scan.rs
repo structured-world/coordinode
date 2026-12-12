@@ -49,7 +49,10 @@ fn main() {
         .pending_commits()
         .admit_allocated(
             || oracle.next().as_raw(),
-            vec![(Partition::Node, b"unrelated-pending-key".to_vec())],
+            vec![(
+                engine.tree_id(Partition::Node),
+                b"unrelated-pending-key".to_vec(),
+            )],
             Vec::new(),
             None,
         )

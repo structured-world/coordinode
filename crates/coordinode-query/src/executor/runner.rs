@@ -25503,16 +25503,18 @@ pub enum CatalogSync {
 
 /// The error a catalog change fails with when its commit is refused: a record
 /// it was conditioned on, or a key it wrote, changed concurrently, which a
-/// retry re-reads; anything else as any commit reports it.
+/// retry re-reads; anything else as any commit reports it. The refusal's own
+/// reason stays in the message: a moved record, a write committed past the
+/// view, or another commit in flight on the key are told apart by it.
 pub fn catalog_commit_error(
     err: coordinode_storage::engine::transaction::CommitError,
 ) -> ExecutionError {
     use coordinode_storage::engine::transaction::CommitError;
     match err {
-        CommitError::RevisionMismatch { .. } | CommitError::Conflict(_) => {
-            ExecutionError::Conflict(
-                "the catalog record changed concurrently; retry the statement".into(),
-            )
+        refused @ (CommitError::RevisionMismatch { .. } | CommitError::Conflict(_)) => {
+            ExecutionError::Conflict(format!(
+                "the catalog record changed concurrently ({refused}); retry the statement"
+            ))
         }
         other => commit_err_to_execution(other),
     }

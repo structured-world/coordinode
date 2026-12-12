@@ -1700,7 +1700,7 @@ fn commit_in_flight<'e>(
         .pending_commits()
         .admit_allocated(
             || oracle.next().as_raw(),
-            vec![(Partition::Node, key.to_vec())],
+            vec![(engine.tree_id(Partition::Node), key.to_vec())],
             Vec::new(),
             None,
         )

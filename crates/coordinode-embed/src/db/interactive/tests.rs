@@ -1292,7 +1292,7 @@ fn a_host_commit_with_an_overlap_wait_takes_its_turn_on_a_guarded_node() {
         .admit_allocated(
             || db.oracle.next().as_raw(),
             Vec::new(),
-            vec![(Partition::Node, key)],
+            vec![(db.engine.tree_id(Partition::Node), key)],
             None,
         )
         .expect("admit a guarded commit");
@@ -1480,7 +1480,7 @@ fn a_host_commit_whose_wait_runs_out_releases_its_reservation() {
         .admit_allocated(
             || db.oracle.next().as_raw(),
             Vec::new(),
-            vec![(Partition::Node, key)],
+            vec![(db.engine.tree_id(Partition::Node), key)],
             None,
         )
         .expect("admit a guarded commit");
@@ -1531,7 +1531,7 @@ fn a_host_commit_cancelled_while_it_waits_releases_its_reservation() {
         .admit_allocated(
             || db.oracle.next().as_raw(),
             Vec::new(),
-            vec![(Partition::Node, key)],
+            vec![(db.engine.tree_id(Partition::Node), key)],
             None,
         )
         .expect("admit a guarded commit");
@@ -1606,7 +1606,7 @@ fn a_host_commit_waits_no_longer_than_its_command_time() {
         .admit_allocated(
             || db.oracle.next().as_raw(),
             Vec::new(),
-            vec![(Partition::Node, key)],
+            vec![(db.engine.tree_id(Partition::Node), key)],
             None,
         )
         .expect("admit a guarded commit");

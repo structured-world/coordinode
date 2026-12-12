@@ -91,6 +91,7 @@ fn an_auto_commit_statement_outwaits_a_slow_commit_in_flight() {
     };
     let node = encode_node_key(db.shard_id, NodeId::from_raw(id));
     let pending = Arc::clone(db.engine().pending_commits());
+    let node_tree = db.engine().tree_id(Partition::Node);
     let oracle = Arc::clone(&db.oracle);
     let (held, holding) = std::sync::mpsc::channel::<()>();
     std::thread::scope(|scope| {
@@ -99,7 +100,7 @@ fn an_auto_commit_statement_outwaits_a_slow_commit_in_flight() {
                 .admit_allocated(
                     || oracle.next().as_raw(),
                     Vec::new(),
-                    vec![(Partition::Node, node)],
+                    vec![(node_tree, node)],
                     None,
                 )
                 .expect("admit the holder");
@@ -330,7 +331,7 @@ fn a_refused_statement_waits_for_its_holder_within_its_own_time() {
         let (_, admission) = pending
             .admit_allocated(
                 || db.oracle.next().as_raw(),
-                vec![(Partition::Node, key.clone())],
+                vec![(db.engine().tree_id(Partition::Node), key.clone())],
                 Vec::new(),
                 None,
             )
@@ -431,7 +432,7 @@ fn a_refused_statement_resumes_on_its_own_holder_not_an_older_unrelated_one() {
     let (older, unrelated) = pending
         .admit_allocated(
             || db.oracle.next().as_raw(),
-            vec![(Partition::Node, b"unrelated".to_vec())],
+            vec![(db.engine().tree_id(Partition::Node), b"unrelated".to_vec())],
             Vec::new(),
             None,
         )
@@ -440,7 +441,7 @@ fn a_refused_statement_resumes_on_its_own_holder_not_an_older_unrelated_one() {
     let (holder, conflicting) = pending
         .admit_allocated(
             || db.oracle.next().as_raw(),
-            vec![(Partition::Node, key.clone())],
+            vec![(db.engine().tree_id(Partition::Node), key.clone())],
             Vec::new(),
             None,
         )
@@ -689,7 +690,7 @@ fn set_while_a_commit_holds_the_node(db: &mut Database) -> (Result<(), DatabaseE
         .admit_allocated(
             || db.oracle.next().as_raw(),
             Vec::new(),
-            vec![(Partition::Node, node.clone())],
+            vec![(db.engine().tree_id(Partition::Node), node.clone())],
             None,
         )
         .expect("admit the holder");

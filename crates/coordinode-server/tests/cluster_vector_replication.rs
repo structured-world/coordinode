@@ -888,7 +888,7 @@ async fn a_follower_watermark_stays_below_a_commit_the_leader_still_holds() {
         .pending_commits()
         .admit_allocated(
             || n1.oracle.next().as_raw(),
-            vec![(Partition::Node, held_key.clone())],
+            vec![(n1.engine.tree_id(Partition::Node), held_key.clone())],
             vec![],
             None,
         )
