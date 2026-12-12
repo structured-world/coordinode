@@ -91,8 +91,14 @@ fn statement(query: &str, txid: Vec<u8>) -> client_frame::Op {
     })
 }
 
-/// Run `scenario` on a group of two whose members share one blocking thread:
-/// a command that held it while waiting would hold back every other.
+/// The blocking threads the group's runtime has: enough for the two members
+/// to form their group without queueing for them.
+const BLOCKING_THREADS: usize = 4;
+
+/// Run `scenario` on a group of two whose members share one free blocking
+/// thread: a command that held it while waiting would hold back every other.
+/// The group forms with every blocking thread; the scenario runs with all but
+/// one of them taken.
 fn on_one_blocking_thread<F, Fut>(scenario: F)
 where
     F: FnOnce(u16, u16) -> Fut,
@@ -100,19 +106,21 @@ where
 {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
-        .max_blocking_threads(1)
+        .max_blocking_threads(BLOCKING_THREADS)
         .enable_all()
         .build()
         .unwrap();
     let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         runtime.block_on(async {
             let ((_leader, leader_port), (_follower, follower_port)) = leader_and_follower().await;
+            let taken = take_blocking_threads(BLOCKING_THREADS - 1).await;
             tokio::time::timeout(
                 Duration::from_secs(120),
                 scenario(leader_port, follower_port),
             )
             .await
             .expect("TIMED OUT");
+            taken.release().await;
         });
     }));
     // A command still holding the blocking thread would hold the runtime's
@@ -121,6 +129,46 @@ where
     if let Err(failed) = ran {
         std::panic::resume_unwind(failed);
     }
+}
+
+/// Blocking threads held until released: each holder parks on its own
+/// channel, so dropping the handle (a failed, panicked or timed-out
+/// scenario) lets every one of them go.
+struct TakenThreads {
+    release: Vec<std::sync::mpsc::Sender<()>>,
+    holders: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl TakenThreads {
+    /// Let the holders go and wait until each has ended.
+    async fn release(self) {
+        drop(self.release);
+        for holder in self.holders {
+            holder.await.unwrap();
+        }
+    }
+}
+
+/// Take `count` of the runtime's blocking threads, returning once every
+/// holder is running on its thread.
+async fn take_blocking_threads(count: usize) -> TakenThreads {
+    let (started, mut running) = tokio::sync::mpsc::unbounded_channel::<()>();
+    let mut release = Vec::with_capacity(count);
+    let mut holders = Vec::with_capacity(count);
+    for _ in 0..count {
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let started = started.clone();
+        release.push(tx);
+        holders.push(tokio::task::spawn_blocking(move || {
+            started.send(()).unwrap();
+            // Ends when the sender is dropped: no message is ever sent.
+            assert!(rx.recv().is_err(), "a holder is released by a drop");
+        }));
+    }
+    for _ in 0..count {
+        running.recv().await.expect("a holder reports it runs");
+    }
+    TakenThreads { release, holders }
 }
 
 /// A start that waits holds no thread, and a Cancel naming it ends it: a
