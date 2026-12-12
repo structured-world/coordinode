@@ -2040,6 +2040,25 @@ fn fill_within(txn: &Transaction<'_>, id: NodeId, at: i64, budget: u64) -> bool 
     super::copy::fill(txn, 0, id, coverage, record, budget, &memory).expect("fill")
 }
 
+/// The namespace's working set of copies, once no one else holds it: the
+/// storage maintenance holds it while it counts the stored copies, which a
+/// fill may have asked for in the background.
+fn copy_book(
+    db: &TestDb,
+) -> impl std::ops::Deref<Target = coordinode_storage::engine::copy_book::CopyBook> + '_ {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        if let Some(book) = db.engine.try_copy_book().expect("bound") {
+            return book;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the working set stayed held"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
 /// Wait until the storage maintenance has counted the copies the store
 /// held at its open: fills add no copy before that.
 fn wait_counted(db: &TestDb) {
@@ -2142,11 +2161,7 @@ fn copies_stay_within_their_budget_across_working_sets_and_a_reopen() {
     }
     wait_counted(&db);
     assert_eq!(
-        db.engine
-            .try_copy_book()
-            .expect("bound")
-            .expect("free")
-            .bytes(),
+        copy_book(&db).bytes(),
         stored_copy_bytes(&db),
         "the stored copies are counted in, not a zeroed count"
     );
@@ -2219,11 +2234,7 @@ fn a_store_closed_while_its_copies_are_counted_closes_and_reopens() {
     let stored = stored_copy_bytes(&db);
     assert!(stored > 0, "the copies survived the reopens");
     assert_eq!(
-        db.engine
-            .try_copy_book()
-            .expect("bound")
-            .expect("free")
-            .bytes(),
+        copy_book(&db).bytes(),
         stored,
         "every stored copy counted after the reopens"
     );
@@ -2260,7 +2271,7 @@ fn refilling_one_key_keeps_one_copy() {
     for round in 0..200 {
         let at = if round % 2 == 0 { 2500 } else { 1500 };
         assert!(fill_within(&db.read(), id, at, super::copy::COPY_BUDGET));
-        let book = db.engine.try_copy_book().expect("bound").expect("free");
+        let book = copy_book(&db);
         assert_eq!(book.len(), 1, "round {round}: one copy");
         assert_eq!(book.bytes(), stored_copy_bytes(&db), "round {round}");
     }
@@ -2345,11 +2356,7 @@ fn a_fill_whose_drop_finds_no_room_is_skipped() {
         "skipped: the drop it needs has no room"
     );
     assert_eq!(
-        db.engine
-            .try_copy_book()
-            .expect("bound")
-            .expect("free")
-            .weight_of(&a_key),
+        copy_book(&db).weight_of(&a_key),
         budget,
         "a's copy is still counted right after the refused drop"
     );
