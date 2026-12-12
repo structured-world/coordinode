@@ -12,7 +12,6 @@
 //! batches straight to the session's outbound frames, within the credit its
 //! client granted.
 
-use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::Arc;
 
@@ -30,7 +29,9 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Code, Request, Response, Status, Streaming};
 
 pub(crate) use self::engine::DatabaseCursorEngine;
-use super::cdc::{ChangeEventServiceImpl, Credit, Delivery, Outgoing, SessionEnd, session_error};
+use super::cdc::{
+    ChangeEventServiceImpl, Credit, Delivery, Outgoing, SessionEnd, Subscriptions, session_error,
+};
 use super::cypher::{
     build_wait, build_wait_ms, proto_to_value, read_concern_level, read_preference,
     value_to_proto_pub, vector_consistency, vector_consistency_to_proto, write_concern_from_proto,
@@ -202,34 +203,12 @@ impl SessionServiceTrait for SessionSvc {
         let change_streams = self.change_streams.clone();
         tokio::spawn(async move {
             // This session's subscriptions, by the request id that opened them.
-            let mut subscriptions: HashMap<u64, Arc<Credit>> = HashMap::new();
-            // Told when a subscription ends on the server side (refused at its
-            // open, or ended by an error), so it is let go here without a
-            // Cancel from the client.
-            let (ended_tx, mut ended_rx) = mpsc::unbounded_channel::<(u64, Arc<Credit>)>();
-            loop {
-                let next = tokio::select! {
-                    // An end first: a frame the client sent after reading it
-                    // finds the subscription gone.
-                    biased;
-                    Some((request_id, credit)) = ended_rx.recv() => {
-                        // Only the subscription that ended: a newer one
-                        // opened under the same request id stays.
-                        if subscriptions
-                            .get(&request_id)
-                            .is_some_and(|open| Arc::ptr_eq(open, &credit))
-                        {
-                            subscriptions.remove(&request_id);
-                        }
-                        continue;
-                    }
-                    next = inbound.message() => next,
-                };
-                // Ends when the client half-closes (`Ok(None)`) or on a
-                // transport error.
-                let Ok(Some(frame)) = next else {
-                    break;
-                };
+            // A subscription that ends on the server side (refused at its
+            // open, or ended by an error) removes itself.
+            let subscriptions = Subscriptions::default();
+            // Ends when the client half-closes (`Ok(None)`) or on a transport
+            // error: both leave the `while let Ok(Some(_))`.
+            while let Ok(Some(frame)) = inbound.message().await {
                 let request_id = frame.request_id;
                 #[cfg(feature = "stage-timing")]
                 if matches!(frame.op, Some(client_frame::Op::Execute(_))) {
@@ -238,8 +217,7 @@ impl SessionServiceTrait for SessionSvc {
                 let Some(op) = serve_subscription_op(
                     frame.op,
                     request_id,
-                    &mut subscriptions,
-                    &ended_tx,
+                    &subscriptions,
                     change_streams.as_ref(),
                     &sub_frames,
                     &session_namespace,
@@ -261,7 +239,8 @@ impl SessionServiceTrait for SessionSvc {
             }
             // The session is over: its subscriptions stop delivering, their
             // registrations stay.
-            for credit in subscriptions.values() {
+            let open: Vec<_> = subscriptions.lock().drain().map(|(_, c)| c).collect();
+            for credit in open {
                 credit.cancel();
             }
         });
@@ -435,12 +414,10 @@ impl WithheldCommit {
 /// hand any other op back for the core. A Cancel naming a subscription of the
 /// session ends its delivery; any other Cancel goes to the core. A
 /// subscription reads `namespace`, the one the session works in.
-#[allow(clippy::too_many_arguments)]
 fn serve_subscription_op(
     op: Option<client_frame::Op>,
     request_id: u64,
-    subscriptions: &mut HashMap<u64, Arc<Credit>>,
-    ended: &mpsc::UnboundedSender<(u64, Arc<Credit>)>,
+    subscriptions: &Subscriptions,
     change_streams: Option<&Arc<ChangeEventServiceImpl>>,
     frames: &mpsc::Sender<Outgoing<Result<ServerFrame, Status>>>,
     namespace: &Arc<str>,
@@ -483,12 +460,13 @@ fn serve_subscription_op(
             };
             // Nothing is sent before Subscribed: the credit opens after it.
             let credit = Arc::new(Credit::new(0));
-            if let Some(earlier) = subscriptions.insert(request_id, Arc::clone(&credit)) {
+            let earlier = subscriptions.lock().insert(request_id, Arc::clone(&credit));
+            if let Some(earlier) = earlier {
                 earlier.cancel();
             }
             let frames = frames.clone();
             let namespace = Arc::clone(namespace);
-            let end = SessionEnd::new(request_id, Arc::clone(&credit), ended.clone());
+            let end = SessionEnd::new(request_id, Arc::clone(&credit), Arc::clone(subscriptions));
             tokio::spawn(async move {
                 let delivery = Delivery::Session {
                     frames: frames.clone(),
@@ -512,7 +490,8 @@ fn serve_subscription_op(
             None
         }
         Some(client_frame::Op::Credit(grant)) => {
-            match subscriptions.get(&grant.target_request_id) {
+            let open = subscriptions.lock().get(&grant.target_request_id).cloned();
+            match open {
                 Some(_) if grant.events == 0 => {
                     refuse(Status::invalid_argument("credit must be above zero"));
                 }
@@ -549,7 +528,8 @@ fn serve_subscription_op(
             None
         }
         Some(client_frame::Op::Cancel(cancel)) => {
-            match subscriptions.remove(&cancel.target_request_id) {
+            let open = subscriptions.lock().remove(&cancel.target_request_id);
+            match open {
                 Some(credit) => {
                     credit.cancel();
                     None

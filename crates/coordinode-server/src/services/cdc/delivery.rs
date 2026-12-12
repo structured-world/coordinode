@@ -3,6 +3,7 @@
 //! per frame within the credit of log entries its client granted.
 
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use prost::Message as _;
@@ -104,47 +105,45 @@ impl<T> Outgoing<T> {
     }
 }
 
-/// A session subscription's end, told to the session once: when its
-/// delivery is dropped (a refused open, a stream that ended) or before the
-/// error that ends it is sent, so the session lets the subscription go
-/// before its client can name it again.
+/// A session's open subscriptions, by the request id that opened them.
+/// Locked only to insert, look up or remove one entry, never across an
+/// await or while a batch is sent.
+pub(crate) type Subscriptions = Arc<parking_lot::Mutex<HashMap<u64, Arc<Credit>>>>;
+
+/// A session subscription's end: it removes the subscription from its
+/// session itself, when its delivery is dropped (a refused open, a stream
+/// that ended) and before the error that ends it is sent, so a client that
+/// names it again finds it gone. Only this subscription is removed: a newer
+/// one opened under the same request id stays.
 pub(crate) struct SessionEnd {
     request_id: u64,
     credit: Arc<Credit>,
-    /// Read by the session's reader, which owns its subscriptions. One end
-    /// per subscription opened, so the queue holds at most as many as the
-    /// session has open: unbounded is bounded by that.
-    ended: mpsc::UnboundedSender<(u64, Arc<Credit>)>,
-    told: AtomicBool,
+    subscriptions: Subscriptions,
 }
 
 impl SessionEnd {
-    pub(crate) fn new(
-        request_id: u64,
-        credit: Arc<Credit>,
-        ended: mpsc::UnboundedSender<(u64, Arc<Credit>)>,
-    ) -> Self {
+    pub(crate) fn new(request_id: u64, credit: Arc<Credit>, subscriptions: Subscriptions) -> Self {
         Self {
             request_id,
             credit,
-            ended,
-            told: AtomicBool::new(false),
+            subscriptions,
         }
     }
 
-    fn tell(&self) {
-        if !self.told.swap(true, Ordering::AcqRel) {
-            // A session already gone has nothing left to release.
-            self.ended
-                .send((self.request_id, Arc::clone(&self.credit)))
-                .ok();
+    fn release(&self) {
+        let mut open = self.subscriptions.lock();
+        if open
+            .get(&self.request_id)
+            .is_some_and(|credit| Arc::ptr_eq(credit, &self.credit))
+        {
+            open.remove(&self.request_id);
         }
     }
 }
 
 impl Drop for SessionEnd {
     fn drop(&mut self) {
-        self.tell();
+        self.release();
     }
 }
 
@@ -295,7 +294,7 @@ impl Delivery {
             } => {
                 // Let go first: a client that reads the error and names the
                 // subscription again finds it gone.
-                end.tell();
+                end.release();
                 let _ = frames
                     .send(Outgoing::free(Ok(ServerFrame {
                         request_id: *request_id,

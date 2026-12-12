@@ -500,15 +500,22 @@ async fn an_ended_subscription_is_released_without_a_cancel() {
         }),
     )
     .await;
-    let mut ended = None;
-    while ended.is_none() {
+    let ended = loop {
         let frame = s.next(Duration::from_secs(10)).await.expect("frames");
         if frame.request_id == 20
             && let Some(Event::Error(error)) = frame.event
         {
-            ended = Some(error);
+            break error;
         }
-    }
+    };
+    let status = ended.status.expect("the canonical status");
+    let status = tonic::Status::with_details(
+        tonic::Code::from_i32(status.code),
+        status.message.clone(),
+        prost::Message::encode_to_vec(&status).into(),
+    );
+    let info = status.get_details_error_info().expect("ErrorInfo");
+    assert_eq!(info.reason, "CONSUMER_TERMINATED", "{status:?}");
     s.send(22, credit(20)).await;
     let answer = s.answer(22, |f| frames.push(f)).await;
     assert_eq!(
@@ -517,21 +524,46 @@ async fn an_ended_subscription_is_released_without_a_cancel() {
         "the ended subscription is not open: {answer:?}"
     );
 
-    // The live watch still reads: credit, then a write it takes.
+    // The live watch still reads: credit, then the node written after it
+    // opened, the only one, arrives on it. Its batches may come while the
+    // write is answered, so the frames kept meanwhile count too.
     s.send(30, credit(1)).await;
-    s.run(101, "CREATE (:Item {n: 2})", &mut frames).await;
+    let mut seen = Vec::new();
+    s.run(101, "CREATE (:Item {n: 2})", &mut seen).await;
     let mut live = false;
+    let mut pending = seen.into_iter();
     while !live {
-        let frame = s
-            .next(Duration::from_secs(10))
-            .await
-            .expect("the watch reads");
-        live = frame.request_id == 1 && matches!(frame.event, Some(Event::ChangeEvents(_)));
+        let frame = match pending.next() {
+            Some(frame) => frame,
+            None => s
+                .next(Duration::from_secs(10))
+                .await
+                .expect("the watch reads the new node"),
+        };
         assert!(
             !(frame.request_id == 30 && matches!(frame.event, Some(Event::Error(_)))),
             "the live watch's credit was refused: {frame:?}"
         );
+        live = frame.request_id == 1 && puts_an_item(&frame);
     }
     drop(s);
     proc.stop().await;
+}
+
+/// Whether `frame` is a batch carrying a node put of an `Item`.
+fn puts_an_item(frame: &ServerFrame) -> bool {
+    use coordinode_integration::proto::replication::{ChangeAction, logical_change};
+    let Some(Event::ChangeEvents(batch)) = &frame.event else {
+        return false;
+    };
+    batch
+        .batch
+        .iter()
+        .flat_map(|b| &b.units)
+        .flat_map(|u| &u.events)
+        .any(|e| {
+            e.action == ChangeAction::Put as i32
+                && matches!(e.target, Some(logical_change::Target::Node(_)))
+                && e.labels_after.iter().any(|l| l.name == "Item")
+        })
 }

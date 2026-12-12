@@ -672,8 +672,9 @@ async fn a_session_watch_ended_by_lost_history_is_let_go_before_its_error() {
 
     let (frames, mut sent) =
         tokio::sync::mpsc::channel::<super::Outgoing<Result<ServerFrame, tonic::Status>>>(4);
-    let (ended_tx, mut ended) = tokio::sync::mpsc::unbounded_channel();
+    let subscriptions = super::Subscriptions::default();
     let credit = Arc::new(super::delivery::Credit::new(10));
+    subscriptions.lock().insert(7, Arc::clone(&credit));
     f.service
         .open(
             coordinode_core::namespace::DEFAULT_NAMESPACE,
@@ -688,7 +689,7 @@ async fn a_session_watch_ended_by_lost_history_is_let_go_before_its_error() {
                 frames,
                 request_id: 7,
                 credit: Arc::clone(&credit),
-                end: super::SessionEnd::new(7, Arc::clone(&credit), ended_tx),
+                end: super::SessionEnd::new(7, Arc::clone(&credit), Arc::clone(&subscriptions)),
             },
         )
         .await
@@ -704,13 +705,27 @@ async fn a_session_watch_ended_by_lost_history_is_let_go_before_its_error() {
         panic!("expected the watch to end with an error, got {error:?}");
     };
     assert_eq!(error.code, Code::FailedPrecondition as u32, "{error:?}");
-    let (request_id, ended_credit) = ended
-        .try_recv()
-        .expect("the session was told before the error was sent");
-    assert_eq!(request_id, 7);
     assert!(
-        Arc::ptr_eq(&ended_credit, &credit),
-        "this subscription ended"
+        subscriptions.lock().get(&7).is_none(),
+        "the subscription was let go before its error was sent"
+    );
+}
+
+/// A subscription's end removes only itself: one opened later under the
+/// same request id stays when the earlier one's end comes after it.
+#[test]
+fn an_earlier_end_leaves_a_newer_subscription_of_the_same_id() {
+    let subscriptions = super::Subscriptions::default();
+    let earlier = Arc::new(super::delivery::Credit::new(0));
+    subscriptions.lock().insert(9, Arc::clone(&earlier));
+    let end = super::SessionEnd::new(9, earlier, Arc::clone(&subscriptions));
+    let newer = Arc::new(super::delivery::Credit::new(0));
+    subscriptions.lock().insert(9, Arc::clone(&newer));
+    drop(end);
+    let open = subscriptions.lock().get(&9).cloned();
+    assert!(
+        open.is_some_and(|credit| Arc::ptr_eq(&credit, &newer)),
+        "the newer subscription stays"
     );
 }
 
@@ -821,8 +836,7 @@ async fn an_unread_session_holds_one_batch_per_subscription() {
     let oplog_dir = tempfile::tempdir().expect("oplog dir");
     let f = one_entry_a_batch(oplog_dir.path());
     let (frames, mut rx) = tokio::sync::mpsc::channel(256);
-    // Nobody reads the ends here: an end told to no session holds nothing.
-    let (ended, _) = tokio::sync::mpsc::unbounded_channel();
+    let subscriptions = super::Subscriptions::default();
     let credits: Vec<Arc<super::Credit>> =
         (0..2).map(|_| Arc::new(super::Credit::new(100))).collect();
     for (request_id, credit) in credits.iter().enumerate() {
@@ -837,7 +851,7 @@ async fn an_unread_session_holds_one_batch_per_subscription() {
                     end: super::SessionEnd::new(
                         request_id as u64,
                         Arc::clone(credit),
-                        ended.clone(),
+                        Arc::clone(&subscriptions),
                     ),
                 },
             )
@@ -1922,11 +1936,10 @@ async fn a_cursor_of_another_history_is_refused_before_the_open() {
     };
     let session = |frames| {
         let credit = Arc::new(super::delivery::Credit::new(0));
-        let (ended, _) = tokio::sync::mpsc::unbounded_channel();
         super::Delivery::Session {
             frames,
             request_id: 1,
-            end: super::SessionEnd::new(1, Arc::clone(&credit), ended),
+            end: super::SessionEnd::new(1, Arc::clone(&credit), super::Subscriptions::default()),
             credit,
         }
     };
