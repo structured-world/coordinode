@@ -3155,6 +3155,19 @@ async fn a_held_namespace_holds_back_no_other_namespaces_work() {
             .map(|rows| rows.len())
             .unwrap_or(0)
     }
+    // The codes the read `index_scan` checks returns for `code`.
+    fn found(db: &parking_lot::RwLock<Database>, code: &str) -> Vec<Value> {
+        db.write()
+            .execute_cypher(&format!(
+                "MATCH (n:Item) WHERE n.code = '{code}' RETURN n.code AS code"
+            ))
+            .map(|rows| rows.iter().map(|row| row["code"].clone()).collect())
+            .unwrap_or_default()
+    }
+    let code = |code: &str| vec![Value::String(code.into())];
+    let unknown = |served: Result<Arc<parking_lot::RwLock<Database>>, DatabaseError>| {
+        matches!(served, Err(DatabaseError::UnknownNamespace(_)))
+    };
     let result = tokio::time::timeout(TEST_TIMEOUT, async {
         let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
         let (members, _ports) = group(&dirs, None).await;
@@ -3207,11 +3220,16 @@ async fn a_held_namespace_holds_back_no_other_namespaces_work() {
             index_scan(&b, "x1")
         })
         .await;
-        let found = b
-            .write()
-            .execute_cypher("MATCH (n:Item) WHERE n.code = 'x1' RETURN n.code AS code")
-            .expect("an indexed read in b");
-        assert_eq!(found.len(), 1, "the index finds b's row");
+        assert_eq!(
+            found(&b, "x1"),
+            code("x1"),
+            "the index finds the row written before it"
+        );
+        assert_eq!(
+            found(&b, "x0"),
+            code("x0"),
+            "the index holds the earlier row"
+        );
 
         let lz4 = NamespaceStorage {
             compression: Some(BlockCodec::Lz4),
@@ -3219,20 +3237,58 @@ async fn a_held_namespace_holds_back_no_other_namespaces_work() {
         };
         let database = members[0].database();
         database.read().create_namespace("fresh").unwrap();
-        served(0, "fresh")
-            .expect("the new namespace opens")
-            .write()
-            .execute_cypher("CREATE (:Item {code: 'f0'})")
+        // The new namespace's first use opens its trees: off the runtime, so
+        // an open waiting for a's is seen while a is still held, and a is let
+        // go before the open is waited for.
+        let primary = Arc::clone(database);
+        let mut first_use = tokio::task::spawn_blocking(move || -> Result<(), DatabaseError> {
+            let mut fresh = primary.read().session("fresh")?;
+            fresh.execute_cypher("CREATE (:Item {code: 'f0'})")?;
+            Ok(())
+        });
+        let while_held = tokio::time::timeout(Duration::from_secs(10), &mut first_use).await;
+        let Ok(first_use) = while_held else {
+            drop(opening);
+            drop(in_flight);
+            let _ = first_use.await;
+            panic!("the new namespace's first use waited for a's held open");
+        };
+        first_use
+            .expect("the first use ran")
             .expect("a write in the new namespace");
         database.read().set_namespace_storage("b", lz4).unwrap();
         database.read().drop_namespace("gone").unwrap();
-        assert!(served(0, "gone").is_err(), "the dropped namespace serves");
+        assert!(
+            unknown(served(0, "gone")),
+            "the leader serves the dropped namespace"
+        );
+
+        // Member 3 itself still shows what it held before the cut.
+        let cut_off = served(2, "b").expect("b on member 3");
+        assert_eq!(found(&cut_off, "x0"), code("x0"));
+        assert!(
+            found(&cut_off, "x1").is_empty(),
+            "member 3 has b's later row"
+        );
+        assert!(
+            served(2, "gone").is_ok(),
+            "member 3 lost the namespace before the drop reached it"
+        );
+        assert!(
+            unknown(served(2, "fresh")),
+            "member 3 has the new namespace"
+        );
+        drop(cut_off);
 
         nemesis::heal();
         drop(opening);
         drop(in_flight);
-        wait_until("member 3 holds b's rows and its index", || {
-            served(2, "b").is_ok_and(|db| items(&db) == 2 && index_scan(&db, "x1"))
+        wait_until("member 3 finds b's rows through its index", || {
+            served(2, "b").is_ok_and(|db| {
+                index_scan(&db, "x1")
+                    && found(&db, "x1") == code("x1")
+                    && found(&db, "x0") == code("x0")
+            })
         })
         .await;
         wait_until("member 3 holds the catalog changes", || {
@@ -3250,11 +3306,11 @@ async fn a_held_namespace_holds_back_no_other_namespaces_work() {
             storage("b") == Some(lz4)
                 && storage("fresh").is_some()
                 && storage("gone").is_none()
-                && served(2, "fresh").is_ok_and(|db| items(&db) == 1)
+                && served(2, "fresh").is_ok_and(|db| found(&db, "f0") == code("f0"))
         })
         .await;
         assert!(
-            served(2, "gone").is_err(),
+            unknown(served(2, "gone")),
             "member 3 still serves the dropped namespace"
         );
         for m in members.into_iter().rev() {

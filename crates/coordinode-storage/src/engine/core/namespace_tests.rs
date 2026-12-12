@@ -376,6 +376,125 @@ fn a_namespace_dropped_while_it_opens_is_not_published_and_its_dirs_go() {
     );
 }
 
+/// A storage settings change and a scan read-ahead change reaching one open
+/// namespace at once take turns at its trees' runtime settings, and both
+/// stay: the trees scan with the new limit and the next table is written
+/// with the new codec. Bug prevented: the two changes each copied the
+/// tree's settings and stored their copy, the later one wiping the other,
+/// so the catalog named a codec the trees no longer wrote with.
+#[test]
+fn a_codec_change_and_a_scan_limit_change_at_once_both_stay() {
+    use coordinode_core::namespace::{BlockCodec, NamespaceStorage};
+    let dir = TempDir::new().expect("tmp");
+    let (deployment, oracle) = open_deployment(&durable_cfg(&dir));
+    let hot = |codec| NamespaceStorage {
+        compression: Some(codec),
+        ..NamespaceStorage::default()
+    };
+    let b = deployment
+        .create_namespace_with("b", hot(BlockCodec::None))
+        .expect("create b");
+    let engine = deployment.engine(b).expect("b");
+    let set = deployment
+        .coordinator
+        .sets()
+        .namespace(b)
+        .expect("b is open");
+
+    let (done, finished) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        let held = set.config_change();
+        let codec_done = done.clone();
+        let deployment = &deployment;
+        scope.spawn(move || {
+            let changed = deployment.set_namespace_storage("b", hot(BlockCodec::Lz4));
+            let _ = codec_done.send(("codec", changed));
+        });
+        scope.spawn(|| {
+            let changed = deployment.set_scan_read_ahead(12_345);
+            let _ = done.send(("scan", changed));
+        });
+        let early = finished.recv_timeout(std::time::Duration::from_millis(300));
+        drop(held);
+        assert!(
+            early.is_err(),
+            "a change reached b's trees while another held them: {:?}",
+            early.map(|(what, _)| what)
+        );
+        for _ in 0..2 {
+            let (what, changed) = finished
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("both changes end once let go");
+            changed.unwrap_or_else(|e| panic!("{what}: {e}"));
+        }
+    });
+
+    let tree = engine.tree(Partition::Node).expect("tree");
+    let inner = match tree {
+        lsm_tree::AnyTree::Standard(t) => t,
+        lsm_tree::AnyTree::Blob(bt) => &bt.index,
+    };
+    assert_eq!(inner.runtime_config().scan_read_ahead, 12_345);
+    write_rows(&engine, &oracle, "b", 0..200);
+    let codecs: Vec<_> = node_tables(&engine).iter().map(|t| t.codec).collect();
+    assert_eq!(codecs, vec![lsm_tree::CompressionType::Lz4]);
+}
+
+/// A drop of a namespace closed for being idle, whose trees have all let go
+/// of their directories, leaves the files to the maintenance pass: the drop
+/// is done and another namespace works while the removal is held back, and
+/// the directories go once it is let go. Bug prevented: the drop's apply
+/// removed the files itself, through the last closed tree's callback run in
+/// place, holding every later apply behind the file system.
+#[test]
+fn a_drop_leaves_the_removal_of_closed_trees_to_the_maintenance() {
+    let dir = TempDir::new().expect("tmp");
+    let (deployment, oracle) = open_deployment(&durable_cfg(&dir));
+    let a = deployment.create_namespace("a").expect("create a");
+    let b = deployment.create_namespace("b").expect("create b");
+    {
+        let engine = deployment.engine(a).expect("a");
+        commit(&engine, &oracle, vec![put(b"k", b"v")]);
+        engine.persist().expect("persist");
+    }
+    close_idle(&deployment, &[a]);
+    {
+        // Every closed tree has let go before the drop.
+        let turn = deployment.namespace_turn(a);
+        let closing = turn.take_closing();
+        assert!(
+            !closing.is_empty(),
+            "a's closed trees are kept for its next open"
+        );
+        for tree in &closing {
+            tree.wait();
+        }
+        turn.put_closing(closing);
+    }
+    let a_dir = dir.path().join(Scope::Namespace(a).dir());
+
+    deployment.hold_namespace_removals(true);
+    deployment.drop_namespace("a").expect("drop a");
+    assert!(
+        matches!(
+            deployment.engine(a),
+            Err(StorageError::UnknownNamespace { .. })
+        ),
+        "the drop is done"
+    );
+    assert!(a_dir.exists(), "the drop removed the files itself");
+    let other = deployment.engine(b).expect("b");
+    commit(&other, &oracle, vec![put(b"k", b"b")]);
+    assert_eq!(node(&other, b"k").as_deref(), Some(&b"b"[..]));
+
+    deployment.hold_namespace_removals(false);
+    assert!(
+        removed_once_closed(&a_dir),
+        "the dropped namespace's trees stay: {:?}",
+        walk(&a_dir)
+    );
+}
+
 /// One unit writing two namespaces lands in both trees at one timestamp, and
 /// a crash before any flush brings both back from the journal.
 #[test]

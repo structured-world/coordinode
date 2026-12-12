@@ -141,7 +141,7 @@ impl Deployment {
             let mut table = self.namespace_gates.table.lock();
             if let Some(set) = self.coordinator.sets().remove(id) {
                 drop(table);
-                set.retire_on_drop(dirs, self.footprints.clone());
+                set.retire_on_drop(dirs, &self.removals);
                 return;
             }
             match table.by_namespace.get_mut(&id) {
@@ -157,7 +157,7 @@ impl Deployment {
                 None => Vec::new(),
             }
         };
-        super::remove_namespace_dirs_once_closed(closing, dirs, self.footprints.clone());
+        self.removals.once_closed(closing, dirs);
     }
 }
 
@@ -208,7 +208,7 @@ impl Turn<'_> {
                     drop(table);
                     set.retire_on_drop(
                         namespace_dirs(&deployment.endpoints, self.namespace),
-                        deployment.footprints.clone(),
+                        &deployment.removals,
                     );
                     return Err(StorageError::UnknownNamespace {
                         namespace: self.namespace,
@@ -260,10 +260,9 @@ impl Drop for Turn<'_> {
         };
         gates.turn_ended.notify_all();
         if let Some(closing) = removal {
-            super::remove_namespace_dirs_once_closed(
+            self.deployment.removals.once_closed(
                 closing,
                 namespace_dirs(&self.deployment.endpoints, self.namespace),
-                self.deployment.footprints.clone(),
             );
         }
     }

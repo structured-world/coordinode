@@ -356,6 +356,9 @@ pub struct Deployment {
     /// the store's files take there is charged before it is written, and a
     /// client write is admitted against it before it is journaled.
     footprints: crate::engine::footprint::Footprints,
+    /// Dropped namespaces' directories left for the compaction monitor's
+    /// pass to remove.
+    removals: Arc<crate::engine::open_sets::Removals>,
     /// One reclamation of the footprint at a time: refusals arriving while
     /// one runs wait for its outcome rather than start another.
     footprint_reclaim: parking_lot::Mutex<()>,
@@ -2065,10 +2068,20 @@ impl Deployment {
         // The monitor's count of the copies a namespace stored before this
         // open, for the namespaces whose fills asked for it: read straight
         // from their open trees, holding nothing that owns the monitor.
+        // The same pass removes dropped namespaces' directories, off the
+        // drop's apply and off a tree's last close.
+        let removals = Arc::new(crate::engine::open_sets::Removals::new(
+            footprints.clone(),
+            Arc::clone(&compaction_wake),
+        ));
         let copy_upkeep: crate::engine::compaction::CopyUpkeep = {
             let sets = Arc::clone(&sets);
             let seqno = seqno.clone();
-            Box::new(move || crate::engine::node_copies::count_requested(&sets, seqno.get()))
+            let removals = Arc::clone(&removals);
+            Box::new(move || {
+                removals.run();
+                crate::engine::node_copies::count_requested(&sets, seqno.get())
+            })
         };
         let compaction_scheduler = CompactionScheduler::start(
             Arc::clone(&sets),
@@ -2344,6 +2357,7 @@ impl Deployment {
             catalog: parking_lot::Mutex::new(None),
             space,
             footprints,
+            removals,
             footprint_reclaim: parking_lot::Mutex::new(()),
             table_landed,
             #[cfg(test)]
@@ -3412,6 +3426,13 @@ impl Deployment {
     #[cfg(any(test, feature = "test-faults"))]
     pub fn hold_namespace_opening(&self, namespace: NamespaceId) -> impl Drop + '_ {
         self.namespace_turn(namespace)
+    }
+
+    /// Hold dropped namespaces' directory removals back while `held`. For
+    /// tests of what a drop does before its files go.
+    #[cfg(any(test, feature = "test-faults"))]
+    pub fn hold_namespace_removals(&self, held: bool) {
+        self.removals.hold(held);
     }
 
     /// Whether namespace `namespace`'s set is open in the engine now. For
@@ -8198,6 +8219,7 @@ impl Deployment {
         set: &SetTrees,
         storage: coordinode_core::namespace::NamespaceStorage,
     ) {
+        let _change = set.config_change();
         set.set_storage(storage);
         let retune = |part: Partition, tree: &lsm_tree::AnyTree| {
             let policy = match self
@@ -11982,51 +12004,6 @@ pub(crate) fn remove_namespace_dirs(
     }
 }
 
-/// Remove `dirs`, a dropped namespace's directories, once every one of
-/// `closing`, its closed trees, no longer touches them: a tree's background
-/// work (its file pool, its deleter, a handle a pass still holds) writes in
-/// its directory until then, and a removal racing it leaves files behind.
-/// Nothing waits meanwhile: the last tree to close removes them, or, with
-/// none closing, a thread of their own, so a drop applied never waits for
-/// the files to go.
-pub(crate) fn remove_namespace_dirs_once_closed(
-    closing: Vec<lsm_tree::TreeClose>,
-    dirs: Vec<PathBuf>,
-    footprints: crate::engine::footprint::Footprints,
-) {
-    if closing.is_empty() {
-        let removal = Arc::new(parking_lot::Mutex::new(Some((dirs, footprints))));
-        let theirs = Arc::clone(&removal);
-        let spawned = std::thread::Builder::new()
-            .name("namespace-removal".into())
-            .spawn(move || {
-                if let Some((dirs, footprints)) = theirs.lock().take() {
-                    remove_namespace_dirs(&dirs, &footprints);
-                }
-            });
-        if let Err(e) = spawned {
-            // No thread to hand it to: removed here rather than left behind.
-            tracing::warn!(error = %e, "namespace removal runs in place");
-            if let Some((dirs, footprints)) = removal.lock().take() {
-                remove_namespace_dirs(&dirs, &footprints);
-            }
-        }
-        return;
-    }
-    let left = Arc::new(std::sync::atomic::AtomicUsize::new(closing.len()));
-    let removal = Arc::new((dirs, footprints));
-    for tree in closing {
-        let (left, removal) = (Arc::clone(&left), Arc::clone(&removal));
-        tree.on_closed(move || {
-            // AcqRel: the closing that brings the count to zero sees every
-            // other tree's closing before it removes the directories.
-            if left.fetch_sub(1, std::sync::atomic::Ordering::AcqRel) == 1 {
-                remove_namespace_dirs(&removal.0, &removal.1);
-            }
-        });
-    }
-}
-
 /// Have every scan opened from now on in `set`'s trees, its namespace's
 /// tables included, read at most `bytes` ahead.
 ///
@@ -12034,6 +12011,7 @@ pub(crate) fn remove_namespace_dirs_once_closed(
 ///
 /// A tree refuses the change; the trees before it keep the new limit.
 fn retune_scan_read_ahead(set: &SetTrees, bytes: u32) -> StorageResult<()> {
+    let _change = set.config_change();
     let retune = |tree: &lsm_tree::AnyTree| -> StorageResult<()> {
         let inner = match tree {
             lsm_tree::AnyTree::Standard(t) => t,

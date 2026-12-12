@@ -58,6 +58,10 @@ pub struct SetTrees {
     /// Set whenever the set is reached, cleared by each pass that looks for
     /// idle sets: a set found clear was reached by nothing for a whole pass.
     touched: std::sync::atomic::AtomicBool,
+    /// Held over each change of the set's trees' runtime settings: a tree
+    /// keeps only the last of two changes made at once, so two settings
+    /// changed together would lose one. no-std: spin::Mutex
+    config_change: parking_lot::Mutex<()>,
     /// The namespace's storage settings as the catalog holds them now: what
     /// a table tree opened later writes with. no-std: spin::RwLock
     storage: Arc<RwLock<coordinode_core::namespace::NamespaceStorage>>,
@@ -66,7 +70,98 @@ pub struct SetTrees {
 /// What a dropped namespace's set removes when it goes.
 struct Retire {
     dirs: Vec<std::path::PathBuf>,
+    removals: Arc<Removals>,
+}
+
+/// Dropped namespaces' directories whose trees no longer touch them, left
+/// for the compaction monitor's pass to remove: the drop's apply, and a
+/// tree's last close running on it, never wait for the files to go, and no
+/// thread is started per drop. A removal still queued when the store
+/// closes is done by the next open, which removes every dropped
+/// namespace's directories.
+pub(crate) struct Removals {
+    /// no-std: spin::Mutex
+    pending: parking_lot::Mutex<Vec<Vec<std::path::PathBuf>>>,
     footprints: crate::engine::footprint::Footprints,
+    /// The compaction monitor's wake.
+    wake: Arc<coordinode_core::txn::wake::Wake>,
+    /// Set while tests hold the removals back.
+    #[cfg(any(test, feature = "test-faults"))]
+    held: std::sync::atomic::AtomicBool,
+}
+
+impl Removals {
+    /// Removals the pass woken by `wake` does.
+    pub(crate) fn new(
+        footprints: crate::engine::footprint::Footprints,
+        wake: Arc<coordinode_core::txn::wake::Wake>,
+    ) -> Self {
+        Self {
+            pending: parking_lot::Mutex::new(Vec::new()),
+            footprints,
+            wake,
+            #[cfg(any(test, feature = "test-faults"))]
+            held: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    /// Queue `dirs`, which nothing touches any more, and wake the pass.
+    pub(crate) fn queue(&self, dirs: Vec<std::path::PathBuf>) {
+        self.pending.lock().push(dirs);
+        self.wake.notify();
+    }
+
+    /// Remove every queued namespace's directories.
+    pub(crate) fn run(&self) {
+        #[cfg(any(test, feature = "test-faults"))]
+        if self.held.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+        let taken = std::mem::take(&mut *self.pending.lock());
+        for dirs in taken {
+            crate::engine::core::remove_namespace_dirs(&dirs, &self.footprints);
+        }
+    }
+
+    /// Hold the removals back while `held`; letting them go wakes the pass.
+    #[cfg(any(test, feature = "test-faults"))]
+    pub(crate) fn hold(&self, held: bool) {
+        self.held.store(held, std::sync::atomic::Ordering::Release);
+        if !held {
+            self.wake.notify();
+        }
+    }
+
+    /// Remove `dirs`, a dropped namespace's directories, once every one of
+    /// `closing`, its closed trees, no longer touches them: a tree's
+    /// background work (its file pool, its deleter, a handle a pass still
+    /// holds) writes in its directory until then. The last tree to close
+    /// queues them; with none closing they are queued now.
+    pub(crate) fn once_closed(
+        self: &Arc<Self>,
+        closing: Vec<lsm_tree::TreeClose>,
+        dirs: Vec<std::path::PathBuf>,
+    ) {
+        if closing.is_empty() {
+            self.queue(dirs);
+            return;
+        }
+        let left = Arc::new(std::sync::atomic::AtomicUsize::new(closing.len()));
+        let removal = Arc::new(parking_lot::Mutex::new(Some(dirs)));
+        for tree in closing {
+            let (left, removal, removals) =
+                (Arc::clone(&left), Arc::clone(&removal), Arc::clone(self));
+            tree.on_closed(move || {
+                // AcqRel: the closing that brings the count to zero sees every
+                // other tree's closing before it queues the directories.
+                if left.fetch_sub(1, std::sync::atomic::Ordering::AcqRel) == 1
+                    && let Some(dirs) = removal.lock().take()
+                {
+                    removals.queue(dirs);
+                }
+            });
+        }
+    }
 }
 
 impl Drop for SetTrees {
@@ -89,11 +184,7 @@ impl Drop for SetTrees {
         if let Some(registry) = self.columnar.take() {
             closing.extend(registry.close_all());
         }
-        crate::engine::core::remove_namespace_dirs_once_closed(
-            closing,
-            retire.dirs,
-            retire.footprints,
-        );
+        retire.removals.once_closed(closing, retire.dirs);
     }
 }
 
@@ -115,6 +206,7 @@ impl SetTrees {
             table_repairs: parking_lot::Mutex::new(Vec::new()),
             index_copy_qualifier: RwLock::new(None),
             touched: std::sync::atomic::AtomicBool::new(true),
+            config_change: parking_lot::Mutex::new(()),
             storage: Arc::new(RwLock::new(
                 coordinode_core::namespace::NamespaceStorage::default(),
             )),
@@ -248,12 +340,17 @@ impl SetTrees {
 
     /// Have the set remove `dirs`, its namespace's directories, once it
     /// goes: its namespace was dropped.
-    pub(crate) fn retire_on_drop(
-        &self,
-        dirs: Vec<std::path::PathBuf>,
-        footprints: crate::engine::footprint::Footprints,
-    ) {
-        *self.retire.lock() = Some(Retire { dirs, footprints });
+    pub(crate) fn retire_on_drop(&self, dirs: Vec<std::path::PathBuf>, removals: &Arc<Removals>) {
+        *self.retire.lock() = Some(Retire {
+            dirs,
+            removals: Arc::clone(removals),
+        });
+    }
+
+    /// Hold the set's trees' runtime settings for a change: one change at a
+    /// time, so none overwrites another made at once.
+    pub(crate) fn config_change(&self) -> parking_lot::MutexGuard<'_, ()> {
+        self.config_change.lock()
     }
 
     /// Count one more property delta written to `node_key` and return the
