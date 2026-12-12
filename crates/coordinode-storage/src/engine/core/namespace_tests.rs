@@ -376,6 +376,127 @@ fn a_namespace_dropped_while_it_opens_is_not_published_and_its_dirs_go() {
     );
 }
 
+/// Write `rounds` flushed rounds of the same keys to `engine`: overlapping
+/// L0 runs its compaction folds together.
+fn pile_up_runs(engine: &StorageEngine, oracle: &TimestampOracle, rounds: u32) {
+    for round in 0..rounds {
+        let mutations = (0..16u32)
+            .map(|i| put(format!("row:{i:04}").as_bytes(), &round.to_le_bytes()))
+            .collect();
+        commit(engine, oracle, mutations);
+        engine.persist().expect("persist");
+    }
+}
+
+/// An open namespace dropped with nothing else holding it leaves its trees'
+/// close to the reaper: the drop is done, its trees still open while the
+/// reaper is held, and another namespace goes on, its compaction included.
+/// Once let go, the trees close and the directories go. Bug prevented: the
+/// drop's apply let go of the set last and so closed its trees in place,
+/// flushing and recording the close before the next apply.
+#[test]
+fn a_drop_of_an_open_namespace_leaves_its_close_to_the_reaper() {
+    use lsm_tree::AbstractTree as _;
+    let dir = TempDir::new().expect("tmp");
+    let (deployment, oracle) = open_deployment(&durable_cfg(&dir));
+    let a = deployment.create_namespace("a").expect("create a");
+    let b = deployment.create_namespace("b").expect("create b");
+    let watched = {
+        let engine = deployment.engine(a).expect("a");
+        commit(&engine, &oracle, vec![put(b"k", b"v")]);
+        engine.tree(Partition::Node).expect("a's tree").downgrade()
+    };
+    let a_dir = dir.path().join(Scope::Namespace(a).dir());
+
+    deployment.hold_namespace_removals(true);
+    deployment.drop_namespace("a").expect("drop a");
+    assert!(matches!(
+        deployment.engine(a),
+        Err(StorageError::UnknownNamespace { .. })
+    ));
+    assert!(
+        watched.upgrade().is_some(),
+        "the drop closed a's trees itself"
+    );
+    // Another namespace writes, reads and compacts meanwhile.
+    let other = deployment.engine(b).expect("b");
+    pile_up_runs(&other, &oracle, 12);
+    let tree = other.tree(Partition::Node).expect("b's tree");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while tree.l0_run_count() >= 12 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "b's runs were not compacted while the reaper was held"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(
+        node(&other, b"row:0000").as_deref(),
+        Some(&11u32.to_le_bytes()[..])
+    );
+
+    deployment.hold_namespace_removals(false);
+    assert!(
+        removed_once_closed(&a_dir),
+        "the dropped namespace's trees stay: {:?}",
+        walk(&a_dir)
+    );
+    assert!(watched.upgrade().is_none(), "a's trees stay open");
+}
+
+/// A store reopened over a drop whose files were left behind serves at once:
+/// the dropped namespace stays unknown, its name is taken again under a new
+/// id that works in full, and the old files go behind the open. Bug
+/// prevented: the open removed every dropped namespace's files before it
+/// served anything.
+#[test]
+fn a_reopen_serves_before_a_dropped_namespaces_files_go() {
+    let dir = TempDir::new().expect("tmp");
+    let config = durable_cfg(&dir);
+    let old = {
+        let (deployment, oracle) = open_deployment(&config);
+        let a = deployment.create_namespace("a").expect("create a");
+        let engine = deployment.engine(a).expect("a");
+        commit(&engine, &oracle, vec![put(b"k", b"old")]);
+        engine.persist().expect("persist");
+        drop(engine);
+        deployment.hold_namespace_removals(true);
+        deployment.drop_namespace("a").expect("drop a");
+        a
+    };
+    let old_dir = dir.path().join(Scope::Namespace(old).dir());
+    assert!(old_dir.exists(), "the left-behind files are the case");
+
+    crate::engine::namespace_reaper::START_HELD.store(true, std::sync::atomic::Ordering::Release);
+    let (deployment, oracle) = open_deployment(&config);
+    assert!(
+        old_dir.exists(),
+        "the open removed the files before it served"
+    );
+    assert!(matches!(
+        deployment.engine(old),
+        Err(StorageError::UnknownNamespace { .. })
+    ));
+    let again = deployment.create_namespace("a").expect("the name again");
+    assert_ne!(again, old, "an id was handed out twice");
+    let engine = deployment.engine(again).expect("new a");
+    assert_eq!(
+        node(&engine, b"k"),
+        None,
+        "the new namespace holds the old rows"
+    );
+    commit(&engine, &oracle, vec![put(b"k", b"new")]);
+    engine.persist().expect("persist");
+
+    deployment.hold_namespace_removals(false);
+    assert!(
+        removed_once_closed(&old_dir),
+        "the dropped namespace's files stay: {:?}",
+        walk(&old_dir)
+    );
+    assert_eq!(node(&engine, b"k").as_deref(), Some(&b"new"[..]));
+}
+
 /// A storage settings change and a scan read-ahead change reaching one open
 /// namespace at once take turns at its trees' runtime settings, and both
 /// stay: the trees scan with the new limit and the next table is written
@@ -441,13 +562,13 @@ fn a_codec_change_and_a_scan_limit_change_at_once_both_stay() {
 }
 
 /// A drop of a namespace closed for being idle, whose trees have all let go
-/// of their directories, leaves the files to the maintenance pass: the drop
-/// is done and another namespace works while the removal is held back, and
-/// the directories go once it is let go. Bug prevented: the drop's apply
+/// of their directories, leaves the files to the reaper: the drop is done
+/// and another namespace works while the reaper is held, and the
+/// directories go once it is let go. Bug prevented: the drop's apply
 /// removed the files itself, through the last closed tree's callback run in
 /// place, holding every later apply behind the file system.
 #[test]
-fn a_drop_leaves_the_removal_of_closed_trees_to_the_maintenance() {
+fn a_drop_leaves_the_removal_of_closed_trees_to_the_reaper() {
     let dir = TempDir::new().expect("tmp");
     let (deployment, oracle) = open_deployment(&durable_cfg(&dir));
     let a = deployment.create_namespace("a").expect("create a");
@@ -626,7 +747,10 @@ fn a_drop_removes_the_namespace_and_nothing_else() {
         deployment.live_namespaces().expect("catalog"),
         vec![(b_id, "b".to_owned()), (again, "a".to_owned())]
     );
-    assert!(!a_dir.exists(), "the dropped namespace came back");
+    assert!(
+        removed_once_closed(&a_dir),
+        "the dropped namespace came back"
+    );
 }
 
 /// A dropped namespace's directories go only once its trees are closed:
@@ -1477,7 +1601,9 @@ fn rows_of_a_dropped_namespace_are_left_out_on_apply_and_replay() {
         deployment.engine(a_id),
         Err(StorageError::UnknownNamespace { .. })
     ));
-    assert!(!store.dir.path().join(Scope::Namespace(a_id).dir()).exists());
+    assert!(removed_once_closed(
+        &store.dir.path().join(Scope::Namespace(a_id).dir())
+    ));
     let b = deployment.engine(b_id).expect("b after the crash");
     assert_eq!(node(&b, b"k").as_deref(), Some(&b"b"[..]));
 }

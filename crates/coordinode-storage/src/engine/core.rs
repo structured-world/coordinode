@@ -356,9 +356,9 @@ pub struct Deployment {
     /// the store's files take there is charged before it is written, and a
     /// client write is admitted against it before it is journaled.
     footprints: crate::engine::footprint::Footprints,
-    /// Dropped namespaces' directories left for the compaction monitor's
-    /// pass to remove.
-    removals: Arc<crate::engine::open_sets::Removals>,
+    /// Closes dropped namespaces' trees and removes their directories,
+    /// behind the drop.
+    reaper: Arc<crate::engine::namespace_reaper::Reaper>,
     /// One reclamation of the footprint at a time: refusals arriving while
     /// one runs wait for its outcome rather than start another.
     footprint_reclaim: parking_lot::Mutex<()>,
@@ -1527,15 +1527,19 @@ impl Deployment {
         // the catalog itself is owed a rebuild.
         let mut namespace_sets: std::collections::BTreeMap<NamespaceId, SetTrees> =
             std::collections::BTreeMap::new();
+        let reaper = Arc::new(crate::engine::namespace_reaper::Reaper::start(
+            footprints.clone(),
+        )?);
         let mut to_open = namespace_open::namespaces_on_disk(&config.endpoints);
         for (id, record) in namespace_open::catalog_at(&deployment_tree, seqno.get())? {
             if record.state == coordinode_core::namespace::NamespaceState::Live {
                 to_open.insert(id);
             } else {
                 // What a dropped namespace's removal left, a crash or an open
-                // file in its way, goes now: nothing reads it again.
+                // file in its way, is never opened and goes behind the open:
+                // nothing reads it again.
                 to_open.remove(&id);
-                remove_namespace_dirs(&namespace_dirs(&config.endpoints, id), &footprints);
+                reaper.remove_once_closed(Vec::new(), namespace_dirs(&config.endpoints, id));
             }
         }
         for id in to_open {
@@ -1924,9 +1928,10 @@ impl Deployment {
         // its trees go.
         for (id, record) in namespace_open::catalog_at(&deployment_tree, lsm_tree::SeqNo::MAX)? {
             if record.state != coordinode_core::namespace::NamespaceState::Live
-                && namespace_sets.remove(&id).is_some()
+                && let Some(set) = namespace_sets.remove(&id)
             {
-                remove_namespace_dirs(&namespace_dirs(&config.endpoints, id), &footprints);
+                // Its trees close and its directories go behind the open.
+                set.retire_on_drop(namespace_dirs(&config.endpoints, id), &reaper);
             }
         }
 
@@ -2068,20 +2073,10 @@ impl Deployment {
         // The monitor's count of the copies a namespace stored before this
         // open, for the namespaces whose fills asked for it: read straight
         // from their open trees, holding nothing that owns the monitor.
-        // The same pass removes dropped namespaces' directories, off the
-        // drop's apply and off a tree's last close.
-        let removals = Arc::new(crate::engine::open_sets::Removals::new(
-            footprints.clone(),
-            Arc::clone(&compaction_wake),
-        ));
         let copy_upkeep: crate::engine::compaction::CopyUpkeep = {
             let sets = Arc::clone(&sets);
             let seqno = seqno.clone();
-            let removals = Arc::clone(&removals);
-            Box::new(move || {
-                removals.run();
-                crate::engine::node_copies::count_requested(&sets, seqno.get())
-            })
+            Box::new(move || crate::engine::node_copies::count_requested(&sets, seqno.get()))
         };
         let compaction_scheduler = CompactionScheduler::start(
             Arc::clone(&sets),
@@ -2357,7 +2352,7 @@ impl Deployment {
             catalog: parking_lot::Mutex::new(None),
             space,
             footprints,
-            removals,
+            reaper,
             footprint_reclaim: parking_lot::Mutex::new(()),
             table_landed,
             #[cfg(test)]
@@ -3432,7 +3427,7 @@ impl Deployment {
     /// tests of what a drop does before its files go.
     #[cfg(any(test, feature = "test-faults"))]
     pub fn hold_namespace_removals(&self, held: bool) {
-        self.removals.hold(held);
+        self.reaper.hold(held);
     }
 
     /// Whether namespace `namespace`'s set is open in the engine now. For

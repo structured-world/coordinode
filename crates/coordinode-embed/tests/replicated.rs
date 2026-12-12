@@ -3142,10 +3142,14 @@ async fn a_held_namespace_holds_back_no_other_namespaces_work() {
     use coordinode_storage::engine::pending::{AdmissionWait, EffectOwner};
     use coordinode_storage::engine::scope::TreeId;
 
+    // The read of `code` both checks below run: its plan and its rows.
+    fn read_of(code: &str) -> String {
+        format!("MATCH (n:Item) WHERE n.code = '{code}' RETURN n.code AS code")
+    }
     // Whether `db`'s read of `code` goes through the index.
     fn index_scan(db: &parking_lot::RwLock<Database>, code: &str) -> bool {
         db.read()
-            .explain_cypher(&format!("MATCH (n:Item) WHERE n.code = '{code}' RETURN n"))
+            .explain_cypher(&read_of(code))
             .is_ok_and(|plan| plan.contains("IndexScan(n:Item ON item_code(code))"))
     }
     // How many `Item` nodes `db` holds.
@@ -3155,16 +3159,16 @@ async fn a_held_namespace_holds_back_no_other_namespaces_work() {
             .map(|rows| rows.len())
             .unwrap_or(0)
     }
-    // The codes the read `index_scan` checks returns for `code`.
-    fn found(db: &parking_lot::RwLock<Database>, code: &str) -> Vec<Value> {
+    // The codes the read `index_scan` checks returns for `code`; a refused
+    // read is its error, never an empty answer.
+    fn found(db: &parking_lot::RwLock<Database>, code: &str) -> Result<Vec<Value>, String> {
         db.write()
-            .execute_cypher(&format!(
-                "MATCH (n:Item) WHERE n.code = '{code}' RETURN n.code AS code"
-            ))
+            .execute_cypher(&read_of(code))
             .map(|rows| rows.iter().map(|row| row["code"].clone()).collect())
-            .unwrap_or_default()
+            .map_err(|e| e.to_string())
     }
-    let code = |code: &str| vec![Value::String(code.into())];
+    let code = |code: &str| Ok(vec![Value::String(code.into())]);
+    let none: Result<Vec<Value>, String> = Ok(Vec::new());
     let unknown = |served: Result<Arc<parking_lot::RwLock<Database>>, DatabaseError>| {
         matches!(served, Err(DatabaseError::UnknownNamespace(_)))
     };
@@ -3266,9 +3270,10 @@ async fn a_held_namespace_holds_back_no_other_namespaces_work() {
         // Member 3 itself still shows what it held before the cut.
         let cut_off = served(2, "b").expect("b on member 3");
         assert_eq!(found(&cut_off, "x0"), code("x0"));
-        assert!(
-            found(&cut_off, "x1").is_empty(),
-            "member 3 has b's later row"
+        assert_eq!(
+            found(&cut_off, "x1"),
+            none,
+            "member 3 answers its read of b's later row, and without the row"
         );
         assert!(
             served(2, "gone").is_ok(),
