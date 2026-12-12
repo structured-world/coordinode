@@ -296,6 +296,17 @@ impl RaftProposalPipeline {
         }
     }
 
+    /// This pipeline admitting at most `max_pending` proposals to Raft at
+    /// once ([`Self::with_max_pending`]), its other settings kept. For tests
+    /// of what the limit leaves free: a retry asks for more permits than a
+    /// very small limit has.
+    #[cfg(feature = "test-faults")]
+    #[must_use]
+    pub fn with_rate_limit(mut self, max_pending: u32) -> Self {
+        self.rate_limiter = RateLimiter::new(max_pending);
+        self
+    }
+
     /// A handle to spawn the commit future on when the caller does not wait
     /// for the commit itself (`w:0`, `w:1`, `w:N` below a majority).
     fn spawn_handle(&self) -> Result<tokio::runtime::Handle, ProposalError> {
@@ -405,7 +416,9 @@ impl RaftProposalPipeline {
         // Subscribe before submitting: the append may fire before the future
         // below is even polled.
         let mut appended = notifier.subscribe(proposal.id, reach);
-        let _permit = self.admit(proposal, 0).await?;
+        // Held while Raft works on the entry, given back with the commit
+        // below: the acks still to come after it ask nothing of the limiter.
+        let permit = self.admit(proposal, 0).await?;
         let raft = Arc::clone(&self.raft);
         let (request, hold) = self.entry(proposal, 0).await?;
         let spawn = self.spawn_handle()?;
@@ -430,6 +443,7 @@ impl RaftProposalPipeline {
             // Handed to the log (or refused) by now.
             drop(hold);
             drop(room);
+            drop(permit);
             written
         });
 

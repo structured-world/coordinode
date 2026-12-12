@@ -167,16 +167,6 @@ impl Table {
         }
     }
 
-    /// Drop registration `id`'s link to `proposal` in [`Self::sealed_into`].
-    fn unseal(&mut self, id: u64, proposal: ProposalId) {
-        if let Some(ids) = self.sealed_into.get_mut(&proposal.as_raw()) {
-            ids.retain(|sealed| *sealed != id);
-            if ids.is_empty() {
-                self.sealed_into.remove(&proposal.as_raw());
-            }
-        }
-    }
-
     /// The timestamp registered commit `id` lands at.
     fn holder_ts(&self, id: u64) -> u64 {
         self.admitted.get(&id).map_or(0, |a| a.commit_ts)
@@ -212,9 +202,6 @@ struct Table {
     /// that proposal applies its write before its own bound, so the bound
     /// that entry carries need not stay below it.
     sealed: HashMap<u64, ProposalId>,
-    /// The registrations sealed into each proposal, by its raw id: what
-    /// [`PendingCommits::land_sealed`] withdraws once the proposal applied.
-    sealed_into: HashMap<u64, Vec<u64>>,
     /// The highest bound handed out for a log entry.
     last_closed: u64,
     /// The highest timestamp withdrawn from the table: a timestamp at or
@@ -1025,9 +1012,7 @@ impl PendingCommits {
 
     fn withdraw(&self, id: u64) {
         let mut table = self.inner.lock();
-        if let Some(proposal) = table.sealed.remove(&id) {
-            table.unseal(id, proposal);
-        }
+        table.sealed.remove(&id);
         if let Some(admitted) = table.admitted.remove(&id) {
             table.unindex(id, &admitted);
             table.max_released = table.max_released.max(admitted.commit_ts);
@@ -1058,14 +1043,7 @@ impl PendingCommits {
     fn seal(&self, id: u64, proposal: ProposalId) {
         let mut table = self.inner.lock();
         if table.admitted.contains_key(&id) || table.unlogged.contains_key(&id) {
-            if let Some(previous) = table.sealed.insert(id, proposal) {
-                table.unseal(id, previous);
-            }
-            table
-                .sealed_into
-                .entry(proposal.as_raw())
-                .or_default()
-                .push(id);
+            table.sealed.insert(id, proposal);
         }
     }
 
@@ -1077,31 +1055,31 @@ impl PendingCommits {
     /// its being appended, a lost leadership or a timeout. The caller's own
     /// release of the registration afterwards finds nothing left to do; a
     /// not-yet-logged hold sealed into the proposal stays the caller's.
+    ///
+    /// Only the rare path that waits for acknowledgements past the apply
+    /// calls it, so it looks the registrations up among those sealed, which
+    /// are the commits handed to the log and not yet withdrawn, rather than
+    /// have every seal keep an index for it.
     pub fn land_sealed(&self, proposal: ProposalId) {
         let mut table = self.inner.lock();
-        let Some(ids) = table.sealed_into.remove(&proposal.as_raw()) else {
+        let landing: Vec<u64> = table
+            .sealed
+            .iter()
+            .filter(|(id, sealed)| **sealed == proposal && table.admitted.contains_key(id))
+            .map(|(id, _)| *id)
+            .collect();
+        if landing.is_empty() {
             return;
-        };
-        let mut landed = false;
-        for id in ids {
+        }
+        for id in landing {
+            table.sealed.remove(&id);
             if let Some(admitted) = table.admitted.remove(&id) {
-                table.sealed.remove(&id);
                 table.unindex(id, &admitted);
                 table.max_released = table.max_released.max(admitted.commit_ts);
                 table.withdrawals += 1;
-                landed = true;
-            } else if table.unlogged.contains_key(&id) {
-                // Still the caller's: put its link back.
-                table
-                    .sealed_into
-                    .entry(proposal.as_raw())
-                    .or_default()
-                    .push(id);
             }
         }
-        if landed {
-            self.wake_all(table);
-        }
+        self.wake_all(table);
     }
 
     /// Register a write applied straight to the trees, outside any log, under
@@ -1143,9 +1121,7 @@ impl PendingCommits {
     /// stops holding the bound.
     fn withdraw_unlogged(&self, id: u64, local: bool) {
         let mut table = self.inner.lock();
-        if let Some(proposal) = table.sealed.remove(&id) {
-            table.unseal(id, proposal);
-        }
+        table.sealed.remove(&id);
         if let Some(commit_ts) = table.unlogged.remove(&id)
             && !local
         {

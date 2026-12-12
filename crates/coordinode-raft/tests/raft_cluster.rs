@@ -6536,6 +6536,140 @@ async fn cluster_write_concern_acks_counts_members() {
     );
 }
 
+/// A write waiting for a third member to hold it gives its place in the
+/// pipeline's proposal limit back once Raft is done with it: with room for
+/// one proposal and the third member cut off, a majority write after it is
+/// admitted and committed while the first still waits, which is answered
+/// once the third member is back. Bug prevented: one write waiting for an
+/// extra acknowledgement kept the only permit and stopped every later write.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_waiting_for_more_acks_leaves_the_proposal_limit_free() {
+    use coordinode_core::txn::write_concern::WriteConcern;
+
+    let result = tokio::time::timeout(TEST_TIMEOUT, async {
+        let (p1, p2, p3) = (alloc_port(), alloc_port(), alloc_port());
+        let (dir1, dir2, dir3) = (
+            tempfile::tempdir().expect("d1"),
+            tempfile::tempdir().expect("d2"),
+            tempfile::tempdir().expect("d3"),
+        );
+        let e1 = Arc::new(
+            StorageEngine::open(&StorageConfig::with_endpoints(vec![EndpointConfig::new(
+                "default",
+                dir1.path(),
+                Media::Hdd,
+                Durability::Durable,
+                Tier::Warm,
+            )]))
+            .expect("open engine"),
+        );
+        let e2 = member_engine_at(dir2.path());
+        let e3 = member_engine_at(dir3.path());
+        let n1 = RaftNode::open_cluster(
+            1,
+            Arc::clone(&e1),
+            format!("127.0.0.1:{p1}").parse().expect("a"),
+            format!("http://127.0.0.1:{p1}"),
+            conn(1),
+        )
+        .await
+        .expect("n1");
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        let n2 = RaftNode::open_joining(
+            2,
+            Arc::clone(&e2),
+            format!("127.0.0.1:{p2}").parse().expect("a"),
+            conn(2),
+            enroll(&n1, format!("127.0.0.1:{p1}")),
+        )
+        .await
+        .expect("n2");
+        let n3 = RaftNode::open_joining(
+            3,
+            Arc::clone(&e3),
+            format!("127.0.0.1:{p3}").parse().expect("a"),
+            conn(3),
+            enroll(&n1, format!("127.0.0.1:{p1}")),
+        )
+        .await
+        .expect("n3");
+        await_leadership(&n1).await;
+        n1.add_node(2, format!("http://127.0.0.1:{p2}"), ident(2))
+            .await
+            .expect("add n2");
+        n1.add_node(3, format!("http://127.0.0.1:{p3}"), ident(3))
+            .await
+            .expect("add n3");
+        n1.change_membership(vec![1, 2, 3])
+            .await
+            .expect("membership");
+        tokio::time::sleep(Duration::from_secs(2)).await;
+
+        let pipeline = Arc::new(n1.pipeline().with_rate_limit(1));
+        let id_gen = Arc::new(ProposalIdGenerator::with_base(3u64 << 48));
+        let proposal = {
+            let id_gen = Arc::clone(&id_gen);
+            move |key: &[u8], ts: u64| RaftProposal {
+                id: id_gen.next(),
+                mutations: unit![Mutation::Put {
+                    partition: PartitionId::Node,
+                    key: key.to_vec(),
+                    value: b"v".to_vec(),
+                }],
+                commit_ts: Timestamp::from_raw(ts),
+                start_ts: Timestamp::from_raw(ts - 1),
+                bypass_rate_limiter: false,
+            }
+        };
+
+        coordinode_raft::cluster::nemesis::isolate(3, &[1, 2]);
+        let all = proposal(b"node:0:all-three", 300);
+        let waiting = {
+            let pipeline = Arc::clone(&pipeline);
+            tokio::task::spawn_blocking(move || {
+                pipeline.propose_with_concern(&all, &WriteConcern::acks(3))
+            })
+        };
+        assert!(
+            await_replicated(&e1, b"node:0:all-three", b"v").await,
+            "the w:3 write applies on the leader"
+        );
+        assert!(
+            !waiting.is_finished(),
+            "w:3 still waits for the third member"
+        );
+
+        let majority = proposal(b"node:0:majority", 301);
+        let admitted = {
+            let pipeline = Arc::clone(&pipeline);
+            tokio::task::spawn_blocking(move || {
+                pipeline.propose_with_concern(&majority, &WriteConcern::majority())
+            })
+        };
+        let committed = tokio::time::timeout(Duration::from_secs(5), admitted).await;
+        assert!(
+            !waiting.is_finished(),
+            "w:3 still waits while the majority write runs"
+        );
+        coordinode_raft::cluster::nemesis::heal();
+        let committed = committed.expect("the majority write is not held by the w:3 permit");
+        committed
+            .expect("the majority task")
+            .expect("the majority write commits");
+        waiting
+            .await
+            .expect("the w:3 task")
+            .expect("w:3 is answered once the third member holds it");
+
+        n1.shutdown().await.expect("s1");
+        n2.shutdown().await.expect("s2");
+        n3.shutdown().await.expect("s3");
+    })
+    .await;
+    coordinode_raft::cluster::nemesis::heal();
+    assert!(result.is_ok(), "TIMED OUT");
+}
+
 // ── monitor_and_promote join lifecycle ─────────────────────────────────────────
 
 /// Regression test for the join protocol.
