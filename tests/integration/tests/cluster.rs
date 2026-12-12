@@ -2496,3 +2496,109 @@ async fn wait_for_post_decommission_state(
         tokio::time::sleep(Duration::from_millis(300)).await;
     }
 }
+
+/// An ordinary watch by `labels`, from `cursor` (empty: where the member
+/// applied when it opens).
+fn watch_request(
+    cursor: Vec<u8>,
+    labels: &[&str],
+) -> coordinode_integration::proto::replication::SubscribeRequest {
+    use coordinode_integration::proto::replication::{ChangeInterest, NameList, SubscribeRequest};
+    SubscribeRequest {
+        cursor,
+        interest: Some(ChangeInterest {
+            labels: Some(NameList {
+                names: labels.iter().map(|l| (*l).to_string()).collect(),
+            }),
+            edge_types: None,
+            blobs: false,
+        }),
+        consumer_id: String::new(),
+        incarnation: 0,
+        retention: None,
+    }
+}
+
+/// The first batch of `stream` that carries a unit.
+async fn first_unit(
+    stream: &mut tonic::Streaming<coordinode_integration::proto::replication::ChangeBatch>,
+) -> coordinode_integration::proto::replication::ChangeBatch {
+    loop {
+        let batch = tokio::time::timeout(Duration::from_secs(15), stream.message())
+            .await
+            .expect("a batch in time")
+            .expect("the stream reads")
+            .expect("the stream stays open");
+        if !batch.units.is_empty() {
+            return batch;
+        }
+    }
+}
+
+/// An ordinary watch that leaves before its first batch resumes on another
+/// member from the cursor it started at: the write committed in between
+/// arrives there, once, with nothing older replayed, and is the same
+/// logical event the first member delivers from that cursor.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_watch_left_before_its_first_batch_resumes_on_another_member() {
+    use coordinode_integration::proto::replication::{ChangeAction, logical_change};
+
+    let (n1, n2, n3) = three_member_group().await;
+    let before = cypher_write_on(&n1, "CREATE (:Watched {n: 0})")
+        .await
+        .expect("a write before the watch");
+    cypher_after_on(&n2, "MATCH (w:Watched) RETURN w.n", before)
+        .await
+        .expect("the member opened on has applied the label");
+
+    // Opened on a follower: its start cursor comes before any event.
+    let mut opened = n2
+        .change_stream_client()
+        .await
+        .subscribe(watch_request(Vec::new(), &["Watched"]))
+        .await
+        .expect("an ordinary watch opens")
+        .into_inner();
+    let start = tokio::time::timeout(Duration::from_secs(15), opened.message())
+        .await
+        .expect("the start in time")
+        .expect("the stream reads")
+        .expect("the start");
+    assert!(start.units.is_empty(), "the start carries no unit");
+    drop(opened);
+
+    let written = cypher_write_on(&n1, "CREATE (:Watched {n: 7})")
+        .await
+        .expect("the write while the watch is away");
+    cypher_after_on(&n3, "MATCH (w:Watched) RETURN w.n", written)
+        .await
+        .expect("the member resumed on has applied the write");
+
+    let mut resumed = n3
+        .change_stream_client()
+        .await
+        .subscribe(watch_request(start.cursor.clone(), &["Watched"]))
+        .await
+        .expect("the watch resumes on another member")
+        .into_inner();
+    let there = first_unit(&mut resumed).await;
+    let events: Vec<_> = there.units.iter().flat_map(|u| &u.events).collect();
+    assert_eq!(events.len(), 1, "the one write, nothing older: {there:?}");
+    assert_eq!(events[0].action, ChangeAction::Put as i32);
+    assert!(
+        matches!(events[0].target, Some(logical_change::Target::Node(_))),
+        "{there:?}"
+    );
+
+    // The member it left delivers the same unit from the same cursor.
+    let mut again = n2
+        .change_stream_client()
+        .await
+        .subscribe(watch_request(start.cursor, &["Watched"]))
+        .await
+        .expect("the watch reopens on the first member")
+        .into_inner();
+    let here = first_unit(&mut again).await;
+    assert_eq!(here.units, there.units, "the same logical event");
+    drop((resumed, again, n1, n2, n3));
+}
