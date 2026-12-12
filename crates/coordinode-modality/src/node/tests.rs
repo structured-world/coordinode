@@ -2064,7 +2064,6 @@ fn copy_book(
 fn wait_counted(db: &TestDb) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {
-        db.engine.request_copy_count().expect("bound");
         let done = db
             .engine
             .try_copy_book()
@@ -2075,6 +2074,10 @@ fn wait_counted(db: &TestDb) {
         if done {
             return;
         }
+        // Asked only while the count is unfinished: a request after it is
+        // done sets the maintenance counting again, and the book it takes
+        // makes the fills that follow skip their copies.
+        db.engine.request_copy_count().expect("bound");
         assert!(
             std::time::Instant::now() < deadline,
             "the stored copies were never counted"
