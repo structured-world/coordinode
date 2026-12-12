@@ -153,7 +153,7 @@ impl Delivery {
         &self,
         registry: &ShardConsumerRegistry,
         handle: &RegisteredHandle,
-        heartbeat_interval: Duration,
+        pace: &mut HeartbeatPace,
         batch_size: usize,
     ) -> Option<usize> {
         let Self::Session { credit, frames, .. } = self else {
@@ -173,7 +173,7 @@ impl Delivery {
             tokio::select! {
                 () = granted => {}
                 () = frames.closed() => return None,
-                () = tokio::time::sleep(heartbeat_interval) => heartbeat(registry, handle),
+                () = tokio::time::sleep_until(pace.due()) => pace.beat(registry, handle),
             }
         }
     }
@@ -187,13 +187,13 @@ impl Delivery {
         slot: &Arc<Semaphore>,
         registry: &ShardConsumerRegistry,
         handle: &RegisteredHandle,
-        heartbeat_interval: Duration,
+        pace: &mut HeartbeatPace,
     ) -> Option<OwnedSemaphorePermit> {
         loop {
             tokio::select! {
                 permit = Arc::clone(slot).acquire_owned() => return permit.ok(),
                 () = self.closed() => return None,
-                () = tokio::time::sleep(heartbeat_interval) => heartbeat(registry, handle),
+                () = tokio::time::sleep_until(pace.due()) => pace.beat(registry, handle),
             }
         }
     }
@@ -278,9 +278,39 @@ pub(crate) fn session_error(status: &Status) -> SessionError {
     }
 }
 
-fn heartbeat(registry: &ShardConsumerRegistry, handle: &RegisteredHandle) {
-    if let Err(e) = registry.heartbeat(handle) {
-        tracing::warn!(error = %e, "change stream heartbeat failed");
+/// When a stream's next heartbeat is due: an interval after the last one it
+/// wrote, whichever wait of the stream (caught up, for credit, for its slot)
+/// it falls in. A wake before then, an applied entry among them (the
+/// heartbeat's own write too), writes none.
+pub(crate) struct HeartbeatPace {
+    interval: Duration,
+    due: tokio::time::Instant,
+}
+
+impl HeartbeatPace {
+    /// A pace of `interval`, its first heartbeat due at once.
+    pub(crate) fn new(interval: Duration) -> Self {
+        Self {
+            interval,
+            due: tokio::time::Instant::now(),
+        }
+    }
+
+    /// When the next heartbeat is due.
+    pub(crate) fn due(&self) -> tokio::time::Instant {
+        self.due
+    }
+
+    /// Write the stream's heartbeat if it is due.
+    pub(crate) fn beat(&mut self, registry: &ShardConsumerRegistry, handle: &RegisteredHandle) {
+        let now = tokio::time::Instant::now();
+        if now < self.due {
+            return;
+        }
+        if let Err(e) = registry.heartbeat(handle) {
+            tracing::warn!(error = %e, "change stream heartbeat failed");
+        }
+        self.due = now + self.interval;
     }
 }
 

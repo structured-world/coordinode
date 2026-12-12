@@ -539,6 +539,7 @@ impl ChangeEventServiceImpl {
             delivery,
             applied: Arc::clone(&self.applied),
             applied_changes: self.applied_changes.clone(),
+            pace: delivery::HeartbeatPace::new(self.tuning.heartbeat_interval),
             tuning: self.tuning,
         }));
         Ok(incarnation)
@@ -638,6 +639,8 @@ struct StreamState {
     delivery: Delivery,
     applied: AppliedFrontier,
     applied_changes: AppliedSignal,
+    /// When the stream's next heartbeat is due, whichever wait it is in.
+    pace: delivery::HeartbeatPace,
     tuning: CdcStreamTuning,
 }
 
@@ -680,7 +683,7 @@ async fn stream_consumer(mut s: StreamState) {
             .room(
                 &s.registry,
                 &s.handle,
-                s.tuning.heartbeat_interval,
+                &mut s.pace,
                 s.tuning.batch_size.get(),
             )
             .await
@@ -691,7 +694,7 @@ async fn stream_consumer(mut s: StreamState) {
         // batch before it has left for the transport.
         let Some(slot) = s
             .delivery
-            .slot(&s.slot, &s.registry, &s.handle, s.tuning.heartbeat_interval)
+            .slot(&s.slot, &s.registry, &s.handle, &mut s.pace)
             .await
         else {
             break;
@@ -774,14 +777,14 @@ async fn stream_consumer(mut s: StreamState) {
         }
 
         if caught_up {
-            // Heartbeat so the registration shows a connected reader (a
-            // diagnostic: it ends and extends nothing), then sleep until an
-            // entry applies, a write to the registration applies, the
-            // client leaves, or the next heartbeat is due.
-            if let Err(e) = s.registry.heartbeat(&s.handle) {
-                tracing::warn!(error = %e, "change stream heartbeat failed");
-            }
-            let heartbeat = tokio::time::sleep(s.tuning.heartbeat_interval);
+            // Heartbeat once it is due, so the registration shows a
+            // connected reader (a diagnostic: it ends and extends nothing),
+            // then sleep until an entry applies, a write to the
+            // registration applies, the client leaves, or the next heartbeat
+            // is due. The heartbeat's own write applies too: that wake
+            // writes no earlier one.
+            s.pace.beat(&s.registry, &s.handle);
+            let heartbeat = tokio::time::sleep_until(s.pace.due());
             match s.applied_changes.as_mut() {
                 Some(changes) => tokio::select! {
                     changed = changes.changed() => {

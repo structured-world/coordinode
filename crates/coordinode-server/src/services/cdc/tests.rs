@@ -2334,3 +2334,143 @@ async fn stream_follows_a_raft_node() {
     drop(stream);
     node.shutdown().await.expect("shutdown");
 }
+
+/// A pipeline that applies through `inner`, then tells the stream an entry
+/// applied, as a member's node does for every entry, and notes when each
+/// heartbeat record was written.
+struct SignallingPipeline {
+    inner: Arc<dyn ProposalPipeline>,
+    applied: tokio::sync::watch::Sender<u64>,
+    heartbeats: parking_lot::Mutex<Vec<std::time::Instant>>,
+}
+
+impl SignallingPipeline {
+    fn applied(
+        &self,
+        proposal: &RaftProposal,
+        outcome: Result<
+            coordinode_core::txn::proposal::ProposalOutcome,
+            coordinode_core::txn::proposal::ProposalError,
+        >,
+    ) -> Result<
+        coordinode_core::txn::proposal::ProposalOutcome,
+        coordinode_core::txn::proposal::ProposalError,
+    > {
+        if outcome.is_ok() {
+            if proposal
+                .mutations
+                .iter()
+                .any(|m| matches!(m, Mutation::Put { key, .. } if key.starts_with(b"heartbeat:")))
+            {
+                self.heartbeats.lock().push(std::time::Instant::now());
+            }
+            self.applied.send_modify(|n| *n += 1);
+        }
+        outcome
+    }
+}
+
+impl ProposalPipeline for SignallingPipeline {
+    fn propose_and_wait(
+        &self,
+        proposal: &RaftProposal,
+    ) -> Result<
+        coordinode_core::txn::proposal::ProposalOutcome,
+        coordinode_core::txn::proposal::ProposalError,
+    > {
+        self.applied(proposal, self.inner.propose_and_wait(proposal))
+    }
+
+    fn propose_with_timeout(
+        &self,
+        proposal: &RaftProposal,
+        timeout: Duration,
+    ) -> Result<
+        coordinode_core::txn::proposal::ProposalOutcome,
+        coordinode_core::txn::proposal::ProposalError,
+    > {
+        self.applied(proposal, self.inner.propose_with_timeout(proposal, timeout))
+    }
+
+    fn propose_with_concern(
+        &self,
+        proposal: &RaftProposal,
+        concern: &WriteConcern,
+    ) -> Result<
+        coordinode_core::txn::proposal::ProposalOutcome,
+        coordinode_core::txn::proposal::ProposalError,
+    > {
+        self.applied(proposal, self.inner.propose_with_concern(proposal, concern))
+    }
+}
+
+/// A caught-up stream writes its heartbeat once per heartbeat interval. The
+/// heartbeat's own write applies and wakes the stream like any applied
+/// entry; that wake must not write the next heartbeat before it is due. The
+/// heartbeats still come, each a full interval after the one before, so a
+/// stream that stopped writing them fails too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_caught_up_streams_own_heartbeat_does_not_bring_the_next_one_forward() {
+    let interval = Duration::from_secs(1);
+    let window = Duration::from_millis(100);
+    let oplog_dir = tempfile::tempdir().expect("oplog dir");
+    let dirs = vec![oplog_dir.path().to_path_buf()];
+    let (engine, _engine_dir) = open_engine();
+    let local: Arc<dyn ProposalPipeline> = Arc::new(OwnedLocalProposalPipeline::new(&engine));
+    found_history(&engine, &*local);
+    let (applied, signal) = tokio::sync::watch::channel(0);
+    let pipeline = Arc::new(SignallingPipeline {
+        inner: local,
+        applied,
+        heartbeats: parking_lot::Mutex::default(),
+    });
+    let frontier: super::AppliedFrontier = Arc::new(|| 0);
+    let source = Arc::new(LogRetentionSource::new(
+        Arc::clone(&engine),
+        dirs.clone(),
+        empty_log(oplog_dir.path()),
+        Arc::clone(&frontier),
+    ));
+    let (registry, _bg) = build_consumer_registry(
+        Arc::clone(&engine),
+        Arc::clone(&pipeline) as Arc<dyn ProposalPipeline>,
+        source,
+        RegistryTuning {
+            heartbeat_window_ms: Some(u64::try_from(window.as_millis()).expect("ms")),
+        },
+    )
+    .expect("registry");
+    let service = ChangeEventServiceImpl::new(0, engine, dirs, registry, frontier, Some(signal))
+        .with_tuning(super::CdcStreamTuning {
+            heartbeat_interval: interval,
+            ..super::CdcStreamTuning::default()
+        });
+    let _stream = service
+        .subscribe(named(register("paced", strict())))
+        .await
+        .expect("subscribe")
+        .into_inner();
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let beats = loop {
+        let beats = pipeline.heartbeats.lock().clone();
+        if beats.len() >= 3 {
+            break beats;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the stream's heartbeats stopped: {} written",
+            beats.len()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    // A heartbeat is written within the registry's window of when it is
+    // due, so two of them stand at least an interval less two windows apart.
+    for pair in beats.windows(2) {
+        let apart = pair[1] - pair[0];
+        assert!(
+            apart >= interval - 2 * window,
+            "a heartbeat {apart:?} after the one before, its interval {interval:?}"
+        );
+    }
+}
