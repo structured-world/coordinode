@@ -218,9 +218,6 @@ pub struct Deployment {
     /// How the trees sync their files: under a barrier a flush is ordered,
     /// and durable once the device caches are flushed.
     tree_sync: lsm_tree::fs::SyncMode,
-    /// How many trees' barriers a persist runs at once: the flush workers'
-    /// bound.
-    barrier_workers: usize,
     /// The version of the deployment tree whose blocks the open verified
     /// before it read the tree, when it did.
     deployment_verified: Option<u64>,
@@ -2320,7 +2317,6 @@ impl Deployment {
             data_dir: config.data_dir().to_path_buf(),
             fs,
             tree_sync: config.oplog_sync_method.tree_sync_mode(),
-            barrier_workers: config.flush_workers.max(1),
             deployment_verified,
             ledger_owed: std::sync::atomic::AtomicBool::new(schema_owed),
             maintenance,
@@ -10106,14 +10102,16 @@ impl Deployment {
     }
 
     /// [`Self::persist`] for a member that stops: the same writes and the
-    /// same durability, with the trees' barriers run side by side, at most
-    /// as many at once as the engine has flush workers. Each tree's tables
-    /// are written one tree after another, then the barriers, which sync one
-    /// tree's tables and manifest each, independent of the others, wait on
-    /// their syncs together instead of in turn. Every barrier started ends
-    /// before this returns and the first failure is returned; the device
-    /// caches are flushed after the barriers succeed. Only the stop takes the
-    /// threads this needs: an ordinary persist runs its barriers in turn.
+    /// same durability, with every tree's barrier run at once. Each tree's
+    /// tables are written one tree after another, then the barriers, which
+    /// sync one tree's tables and manifest each, independent of the others,
+    /// wait on their syncs together: syncs waiting at the same time on one
+    /// file system complete together, so the stop waits about one sync
+    /// instead of one per group of trees. Every barrier started ends before
+    /// this returns and the first failure is returned; the device caches are
+    /// flushed after the barriers succeed. Only the stop takes the threads
+    /// this needs, which only wait on their syncs: an ordinary persist runs
+    /// its barriers in turn.
     ///
     /// # Errors
     ///
@@ -10128,7 +10126,7 @@ impl Deployment {
         for tree in &trees {
             self.write_memtables_in_order(tree, false)?;
         }
-        barriers_side_by_side(&trees, self.barrier_workers, |tree| {
+        barriers_side_by_side(&trees, trees.len(), |tree| {
             tree.persist_flushes().map_err(StorageError::from)
         })?;
         self.persist_columnar_and_devices()
