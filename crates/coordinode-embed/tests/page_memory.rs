@@ -197,6 +197,49 @@ fn a_vector_index_read_refuses_candidates_before_reading_them_all() {
     );
 }
 
+/// The same refusal at a small size, for every run: three hundred 16 KiB
+/// records, about one batch of candidates, against 2 MiB of budget, allocate
+/// less than the 4.8 MiB of all of them before the refusal. Reading the
+/// candidates first and charging them afterwards allocates all of them.
+#[test]
+fn a_vector_index_read_refuses_candidates_past_its_budget() {
+    let mut db = coordinode_embed::Database::open_in_memory().unwrap();
+    for ddl in [
+        "CREATE NODE TYPE Doc WITH (title: STRING)",
+        "ALTER LABEL Doc SET SCHEMA FLEXIBLE",
+    ] {
+        db.execute_cypher(ddl).unwrap();
+    }
+    let body = "b".repeat(16 << 10);
+    db.execute_cypher(&format!(
+        "UNWIND range(0, 299) AS i CREATE (:Doc {{title: '{body}', emb: [toFloat(i), 0.0]}})"
+    ))
+    .unwrap();
+    // Built over every record before it answers, with no write after it:
+    // every hit is in the graph itself, so the read refuses where it
+    // hydrates the hits, not among writes the index has not taken yet.
+    db.set_vector_build_wait(std::time::Duration::from_secs(30));
+    db.execute_cypher(r#"CREATE VECTOR INDEX doc_emb ON :Doc(emb) OPTIONS {metric: "l2"}"#)
+        .unwrap();
+    let query = "MATCH (n:Doc) WITH n, vector_distance(n.emb, [0.0, 0.0]) AS d \
+                 ORDER BY d LIMIT 300 RETURN n.title AS title";
+    assert_eq!(db.execute_cypher(query).unwrap().len(), 300);
+    assert!(db.explain_cypher(query).unwrap().contains("HnswScan("));
+    db.set_query_memory_limit(2 << 20).unwrap();
+
+    let (refused, allocated) = allocated_by(|| db.execute_cypher(query));
+
+    assert!(
+        matches!(refused, Err(coordinode_embed::DatabaseError::Budget(_))),
+        "{:?}",
+        refused.map(|rows| rows.len())
+    );
+    assert!(
+        allocated < 300 * body.len(),
+        "the candidates were read past the budget: {allocated} bytes allocated"
+    );
+}
+
 /// A temporal node an index finds resolves to its state from its versions,
 /// each charged before it is decoded. A 4 MiB version against 6 MiB of
 /// statement memory: the row the scan hands over fits, the row with the

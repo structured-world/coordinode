@@ -126,6 +126,7 @@ default-filter = '''not (
       + test(=hnsw::tests::quantized_traversal_recall_holds_across_the_f32_range)
     ))
   + (binary_id(coordinode-server) & test(=services::vector::tests::vector_top_k_large_hnsw_matches_brute_force))
+  + (binary_id(coordinode-embed::page_memory) & test(=a_vector_index_read_refuses_candidates_before_reading_them_all))
 )'''
 # A leak is a child process still holding the test's stdout/stderr after the
 # test exits. Under a loaded run nextest itself can see the pipe close more
