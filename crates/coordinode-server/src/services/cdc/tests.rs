@@ -2411,6 +2411,91 @@ async fn a_parked_stream_learns_of_its_end_as_the_end_applies() {
     assert_eq!(status.code(), Code::FailedPrecondition, "{status:?}");
 }
 
+/// A session subscription whose registration ends before its Subscribed
+/// answer is queued sends nothing until then: the error that ends it comes
+/// after the answer, never before.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_registration_ended_before_its_answer_ends_after_it() {
+    use crate::proto::session::server_frame::Event;
+    use crate::proto::session::{ServerFrame, Subscribed};
+
+    let oplog_dir = tempfile::tempdir().expect("oplog dir");
+    let f = fixture(
+        vec![oplog_dir.path().to_path_buf()],
+        empty_log(oplog_dir.path()),
+        Arc::new(|| 0),
+        None,
+        RegistryTuning::default(),
+    );
+    let (frames, mut sent) =
+        tokio::sync::mpsc::channel::<super::Outgoing<Result<ServerFrame, tonic::Status>>>(4);
+    let subscriptions = super::Subscriptions::default();
+    let credit = Arc::new(super::delivery::Credit::unopened());
+    subscriptions.lock().insert(5, Arc::clone(&credit));
+    let opened = f
+        .service
+        .open(
+            coordinode_core::namespace::DEFAULT_NAMESPACE,
+            register("early", strict()),
+            super::Delivery::Session {
+                frames: frames.clone(),
+                request_id: 5,
+                credit: Arc::clone(&credit),
+                end: super::SessionEnd::new(5, Arc::clone(&credit), Arc::clone(&subscriptions)),
+            },
+        )
+        .await
+        .expect("open");
+    let incarnation = opened.incarnation.expect("a registration");
+    f.service
+        .cancel_subscription(named(CancelSubscriptionRequest {
+            consumer_id: "early".to_string(),
+            incarnation,
+        }))
+        .await
+        .expect("cancel");
+    // The end applied; the stream may run, and still sends nothing.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        sent.try_recv().is_err(),
+        "nothing goes before the Subscribed answer"
+    );
+
+    let answer = ServerFrame {
+        request_id: 5,
+        event: Some(Event::Subscribed(Subscribed {
+            incarnation,
+            cursor: opened.cursor,
+        })),
+    };
+    frames
+        .send(super::Outgoing::free(Ok(answer)))
+        .await
+        .expect("queued");
+    credit.open(0);
+    let first = sent.recv().await.expect("the answer").into_inner();
+    assert!(
+        matches!(
+            first,
+            Ok(ServerFrame {
+                event: Some(Event::Subscribed(_)),
+                ..
+            })
+        ),
+        "{first:?}"
+    );
+    let ended = tokio::time::timeout(Duration::from_secs(5), sent.recv())
+        .await
+        .expect("the end follows the answer")
+        .expect("a frame")
+        .into_inner();
+    assert!(
+        matches!(&ended, Ok(ServerFrame { event: Some(Event::Error(e)), .. })
+            if e.code == Code::FailedPrecondition as u32),
+        "{ended:?}"
+    );
+}
+
 /// A registration refused under pressure reaches the client as retryable
 /// RESOURCE_EXHAUSTED with WRITE_BACKPRESSURE and a retry delay, the same
 /// answer a write gets in that state, naming the pressure (and the endpoint

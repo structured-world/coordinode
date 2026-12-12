@@ -17,24 +17,48 @@ use crate::proto::session::{ChangeEventBatch, ServerFrame, SessionError};
 /// Log entries a session subscription may still be read: granted by its
 /// client, used by every entry a batch sent passes. Also how the session
 /// stops one subscription.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct Credit {
     left: AtomicU64,
     /// Set when the client cancels the subscription: delivery ends, the
     /// registration stays.
     cancelled: AtomicBool,
-    /// Wakes a wait on a grant or a cancellation.
+    /// Set once the subscription's Subscribed answer is on its way: nothing
+    /// of the stream, a batch or the error that ends it, goes before it.
+    opened: AtomicBool,
+    /// Wakes a wait on a grant, the opening or a cancellation.
     granted: Notify,
 }
 
 impl Credit {
-    /// A credit holding `events` to start with.
+    /// A credit holding `events` to start with, already open.
     pub(crate) fn new(events: u64) -> Self {
         Self {
             left: AtomicU64::new(events),
             cancelled: AtomicBool::new(false),
+            opened: AtomicBool::new(true),
             granted: Notify::new(),
         }
+    }
+
+    /// A credit holding nothing, for a subscription not yet answered.
+    pub(crate) fn unopened() -> Self {
+        Self {
+            opened: AtomicBool::new(false),
+            ..Self::new(0)
+        }
+    }
+
+    /// The subscription's Subscribed answer is sent: delivery starts with
+    /// the `events` the client granted with its Subscribe.
+    pub(crate) fn open(&self, events: u64) {
+        self.grant(events);
+        self.opened.store(true, Ordering::Release);
+        self.granted.notify_waiters();
+    }
+
+    fn is_opened(&self) -> bool {
+        self.opened.load(Ordering::Acquire)
     }
 
     /// End delivery of the subscription.
@@ -184,6 +208,29 @@ impl Delivery {
                 .await
                 .map_err(|_| ()),
             Self::Session { .. } => Ok(()),
+        }
+    }
+
+    /// Wait until the subscription's Subscribed answer is on its way, so
+    /// nothing of the stream goes before it; `false` once the client is
+    /// gone or the subscription was cancelled first. A server stream sent
+    /// its start already.
+    pub(crate) async fn opened(&self) -> bool {
+        let Self::Session { credit, frames, .. } = self else {
+            return true;
+        };
+        loop {
+            let woken = credit.granted.notified();
+            if credit.is_cancelled() {
+                return false;
+            }
+            if credit.is_opened() {
+                return true;
+            }
+            tokio::select! {
+                () = woken => {}
+                () = frames.closed() => return false,
+            }
         }
     }
 

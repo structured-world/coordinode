@@ -458,8 +458,9 @@ fn serve_subscription_op(
                 refuse(Status::invalid_argument("subscribe needs a request"));
                 return None;
             };
-            // Nothing is sent before Subscribed: the credit opens after it.
-            let credit = Arc::new(Credit::new(0));
+            // Nothing of the stream, a batch or the error that ends it, goes
+            // before Subscribed: the credit opens once that answer is queued.
+            let credit = Arc::new(Credit::unopened());
             let earlier = subscriptions.lock().insert(request_id, Arc::clone(&credit));
             if let Some(earlier) = earlier {
                 earlier.cancel();
@@ -485,7 +486,7 @@ fn serve_subscription_op(
                     }
                 };
                 let _ = frames.send(Outgoing::free(Ok(frame))).await;
-                credit.grant(u64::from(sub.credit));
+                credit.open(u64::from(sub.credit));
             });
             None
         }

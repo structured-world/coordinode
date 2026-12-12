@@ -484,45 +484,78 @@ async fn an_ended_subscription_is_released_without_a_cancel() {
         );
     }
 
-    // A terminal error ends a registered subscription. It reads from the
-    // oldest entry; credit for all of it, as one waiting for credit learns
-    // of its end only when it reads.
-    s.send(20, subscribe("ending", 10_000)).await;
-    let incarnation = match s.answer(20, |f| frames.push(f)).await {
+    // A terminal error ends a registered subscription while it waits for
+    // credit: one granted none, and one whose single entry of credit its
+    // first batch used. Cancelling each registration ends its delivery with
+    // CONSUMER_TERMINATED, with no further credit, write or Cancel.
+    s.send(20, subscribe("unread", 0)).await;
+    let unread = match s.answer(20, |f| frames.push(f)).await {
         Event::Subscribed(sub) => sub.incarnation,
         other => panic!("expected Subscribed, got {other:?}"),
     };
-    s.send(
-        21,
-        client_frame::Op::CancelSubscription(CancelSubscriptionRequest {
-            consumer_id: "ending".to_string(),
-            incarnation,
-        }),
-    )
-    .await;
-    let ended = loop {
+    s.send(23, subscribe("spent", 1)).await;
+    let spent = match s.answer(23, |f| frames.push(f)).await {
+        Event::Subscribed(sub) => sub.incarnation,
+        other => panic!("expected Subscribed, got {other:?}"),
+    };
+    let used = loop {
         let frame = s.next(Duration::from_secs(10)).await.expect("frames");
-        if frame.request_id == 20
-            && let Some(Event::Error(error)) = frame.event
+        if frame.request_id == 23
+            && let Some(Event::ChangeEvents(batch)) = frame.event
         {
-            break error;
+            break batch.entries;
         }
     };
-    let status = ended.status.expect("the canonical status");
-    let status = tonic::Status::with_details(
-        tonic::Code::from_i32(status.code),
-        status.message.clone(),
-        prost::Message::encode_to_vec(&status).into(),
-    );
-    let info = status.get_details_error_info().expect("ErrorInfo");
-    assert_eq!(info.reason, "CONSUMER_TERMINATED", "{status:?}");
-    s.send(22, credit(20)).await;
-    let answer = s.answer(22, |f| frames.push(f)).await;
-    assert_eq!(
-        error_code(&answer),
-        Some(NOT_FOUND),
-        "the ended subscription is not open: {answer:?}"
-    );
+    assert_eq!(used, 1, "the batch used all the credit granted");
+    let cancel = |consumer_id: &str, incarnation| {
+        client_frame::Op::CancelSubscription(CancelSubscriptionRequest {
+            consumer_id: consumer_id.to_string(),
+            incarnation,
+        })
+    };
+    s.send(21, cancel("unread", unread)).await;
+    s.send(24, cancel("spent", spent)).await;
+    // The four answers, in whatever order they come.
+    let mut cancelled = std::collections::BTreeSet::new();
+    let mut ended = std::collections::BTreeMap::new();
+    while cancelled.len() < 2 || ended.len() < 2 {
+        let frame = s
+            .next(Duration::from_secs(10))
+            .await
+            .unwrap_or_else(|| panic!("cancelled {cancelled:?}, ended {:?}", ended.keys()));
+        match (frame.request_id, frame.event) {
+            (21 | 24, Some(Event::SubscriptionCancelled(_))) => {
+                cancelled.insert(frame.request_id);
+            }
+            (20 | 23, Some(Event::Error(error))) => {
+                ended.insert(frame.request_id, error);
+            }
+            (21 | 24, other) => panic!("cancel {}: {other:?}", frame.request_id),
+            (20 | 23, Some(Event::ChangeEvents(batch))) => {
+                panic!("a batch past the credit: {batch:?}")
+            }
+            _ => {}
+        }
+    }
+    for (id, error) in ended {
+        let status = error.status.expect("the canonical status");
+        let status = tonic::Status::with_details(
+            tonic::Code::from_i32(status.code),
+            status.message.clone(),
+            prost::Message::encode_to_vec(&status).into(),
+        );
+        let info = status.get_details_error_info().expect("ErrorInfo");
+        assert_eq!(info.reason, "CONSUMER_TERMINATED", "{id}: {status:?}");
+    }
+    for (id, grant) in [(20, 22), (23, 25)] {
+        s.send(grant, credit(id)).await;
+        let answer = s.answer(grant, |f| frames.push(f)).await;
+        assert_eq!(
+            error_code(&answer),
+            Some(NOT_FOUND),
+            "the ended subscription {id} is not open: {answer:?}"
+        );
+    }
 
     // The live watch still reads: credit, then the node written after it
     // opened, the only one, arrives on it. Its batches may come while the

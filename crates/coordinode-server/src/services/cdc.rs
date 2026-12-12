@@ -720,6 +720,9 @@ struct StreamState {
 async fn stream_consumer(mut s: StreamState) {
     // Counted while this task runs, whichever way it ends.
     let _open = OpenStream::count(&s.delivery);
+    if !s.delivery.opened().await {
+        return;
+    }
     loop {
         // Client cancelled (channel closed).
         if s.delivery.is_closed() {
@@ -750,13 +753,23 @@ async fn stream_consumer(mut s: StreamState) {
         }
 
         // What the client takes now: a session subscription waits here for
-        // credit.
-        let Some(room) = s.delivery.room(s.tuning.batch_size.get()).await else {
+        // credit. A write to the registration wakes the wait, so one that
+        // ended it is refused above without credit being granted; nothing
+        // is taken from the credit by waiting.
+        let room = tokio::select! {
+            room = s.delivery.room(s.tuning.batch_size.get()) => room,
+            () = Registration::changed(&mut s.registration) => continue,
+        };
+        let Some(room) = room else {
             break;
         };
         // The stream's slot, before anything of the next batch is read: the
         // batch before it has left for the transport.
-        let Some(slot) = s.delivery.slot(&s.slot).await else {
+        let slot = tokio::select! {
+            slot = s.delivery.slot(&s.slot) => slot,
+            () = Registration::changed(&mut s.registration) => continue,
+        };
+        let Some(slot) = slot else {
             break;
         };
 
