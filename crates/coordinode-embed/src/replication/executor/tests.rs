@@ -14,6 +14,60 @@ use crate::replication::routing::{
 };
 use crate::{Database, DatabaseError};
 
+/// A routed read answered page by page under a causal bound its view has not
+/// reached is refused as not ready before any page: never answered from the
+/// view below the bound as if nothing were there.
+#[test]
+fn a_paged_routed_read_below_its_bound_is_refused_before_any_page() {
+    use coordinode_core::txn::read_concern::ReadConcern;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let database = RwLock::new(Database::open(dir.path()).expect("open"));
+    database
+        .write()
+        .execute_cypher("CREATE (:Paged {k: 1})")
+        .expect("a node");
+    let query = "MATCH (n:Paged) RETURN n.k AS k";
+    assert!(database.read().keyset_pageable(query), "a paged read");
+    // A commit time an hour past the clock: past anything this store holds.
+    let now_us = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("after the epoch")
+        .as_micros();
+    let bound = u64::try_from(now_us).expect("fits") + 3_600_000_000;
+    let admitted = super::super::admission::Admitted {
+        read_concern: ReadConcern {
+            after_ts: Some(bound),
+            ..ReadConcern::default()
+        },
+        write_concern: None,
+        vector_consistency: None,
+        vector_build_wait: None,
+        query_memory_limit: None,
+        deadline: None,
+        cancel: None,
+        operation: None,
+        applied_index: 0,
+        history: None,
+        served_by_leader: true,
+        read_as_of_ts: 0,
+    };
+    let mut answer = AnswerWriter::unread();
+    let read = super::write_paged(
+        &database,
+        &ActingContext::Trusted,
+        query,
+        None,
+        None,
+        &admitted,
+        &mut answer,
+    );
+    assert!(
+        matches!(read, Err(DatabaseError::ReadNotReady { requested, .. }) if requested == bound),
+        "refused as not ready: {read:?}"
+    );
+}
+
 /// A routed transaction's first statement runs every stage on its member by
 /// the one end the member fixed when it arrived, never by the time the wire
 /// carried taken afresh. Here that end has already passed while the wire

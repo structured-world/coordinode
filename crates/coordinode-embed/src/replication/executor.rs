@@ -159,6 +159,7 @@ pub fn write_paged(
             query,
             params.clone(),
             read_ts,
+            admitted.read_concern.after_ts,
             resume.take(),
             ANSWER_PAGE,
         )?;

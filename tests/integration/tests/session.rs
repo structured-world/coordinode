@@ -237,6 +237,77 @@ fn row_count(events: &[Event]) -> usize {
         .sum()
 }
 
+/// A paged read bound by a write's receipt waits for the view that holds
+/// the write and reads it, on the writer's session and on one opened before
+/// it. The first node of a store is written while the member fetches its
+/// next identifier range in the background, an entry still in flight below
+/// the write that holds the closed bound under it: the bound is waited for,
+/// never answered with an empty page or refused as not ready.
+#[tokio::test]
+async fn a_paged_read_bound_by_a_receipt_waits_for_the_write() {
+    use coordinode_integration::proto::common::property_value::Value as PvKind;
+
+    let proc = CoordinodeProcess::start().await;
+    let (writer, mut written) = open_stream(&proc).await;
+    let (reader, mut read) = open_stream(&proc).await;
+    writer
+        .send(execute(1, "MERGE (:FirstInSession {k: 1})"))
+        .await
+        .expect("send");
+    let receipt = match await_terminal(&mut written, 1).await {
+        Event::CursorEnd(end) => {
+            end.stats
+                .and_then(|s| s.receipt)
+                .expect("a write's receipt")
+                .operation_time
+        }
+        other => panic!("the write: {other:?}"),
+    };
+
+    for (request_id, (tx, rx)) in [(2, (&writer, &mut written)), (3, (&reader, &mut read))] {
+        tx.send(execute_after_ts(
+            request_id,
+            "MATCH (n:FirstInSession) RETURN n.k AS k",
+            receipt,
+        ))
+        .await
+        .expect("send");
+        let mut events = Vec::new();
+        loop {
+            let frame = rx.message().await.expect("frame").expect("not end");
+            if frame.request_id != request_id {
+                continue;
+            }
+            let event = frame.event.expect("an event");
+            let done = matches!(event, Event::CursorEnd(_) | Event::Error(_));
+            events.push(event);
+            if done {
+                break;
+            }
+        }
+        assert!(
+            matches!(events.last(), Some(Event::CursorEnd(_))),
+            "request {request_id} ends: {events:?}"
+        );
+        let values: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e {
+                Event::Rows(batch) => Some(batch.rows.iter()),
+                _ => None,
+            })
+            .flatten()
+            .flat_map(|row| &row.values)
+            .filter_map(|v| match v.value {
+                Some(PvKind::IntValue(k)) => Some(k),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(values, vec![1], "request {request_id} reads the write");
+    }
+    drop((writer, reader));
+    proc.stop().await;
+}
+
 #[tokio::test]
 async fn session_runs_a_real_query_and_pages_its_rows() {
     let proc = CoordinodeProcess::start().await;

@@ -3214,23 +3214,28 @@ impl Database {
         resume: Option<Vec<u8>>,
         limit: usize,
     ) -> Result<PagedCypherResult, DatabaseError> {
-        self.execute_cypher_paged_as(None, query, params, read_ts, resume, limit)
+        self.execute_cypher_paged_as(None, query, params, read_ts, None, resume, limit)
     }
 
     /// [`Self::execute_cypher_paged`] acting for `actor`: every page is read
-    /// only while its principal holds a right on the namespace.
+    /// only while its principal holds a right on the namespace. A first page
+    /// (`read_ts = None`) bound by the causal `not_below` reads a view holding
+    /// every commit at or below it, or is refused before it reads anything.
     ///
     /// # Errors
     ///
     /// As [`Self::execute_cypher_paged`];
     /// [`DatabaseError::AccessRefused`] for a principal holding no right on
-    /// the namespace when a page is read.
+    /// the namespace when a page is read; [`DatabaseError::ReadNotReady`]
+    /// when the view a first page would pin is below `not_below`.
+    #[allow(clippy::too_many_arguments)]
     pub fn execute_cypher_paged_as(
         &self,
         actor: Option<&coordinode_core::txn::command::ActingContext>,
         query: &str,
         params: Option<std::collections::HashMap<String, coordinode_core::graph::types::Value>>,
         read_ts: Option<u64>,
+        not_below: Option<u64>,
         resume: Option<Vec<u8>>,
         limit: usize,
     ) -> Result<PagedCypherResult, DatabaseError> {
@@ -3254,6 +3259,17 @@ impl Database {
                 )?
                 .saturating_sub(1),
         };
+        // The admission waited for the bound; a view still below it is
+        // refused, never read as if the bound's commits were not there.
+        if read_ts.is_none()
+            && let Some(bound) = not_below
+            && pinned < bound
+        {
+            return Err(DatabaseError::ReadNotReady {
+                requested: bound,
+                ready_through: Some(pinned),
+            });
+        }
         let session = QuerySession {
             read_concern: coordinode_core::txn::read_concern::ReadConcernLevel::Snapshot,
             snapshot_read_ts: Some(pinned),

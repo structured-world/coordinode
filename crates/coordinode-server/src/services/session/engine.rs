@@ -793,25 +793,18 @@ impl DatabaseCursorEngine {
         // NodeScan pins one snapshot and pages by key, so memory stays one
         // page whatever the result size.
         if self.database().read().keyset_pageable(query) {
+            // The cursor pins the latest complete snapshot; one below a causal
+            // bound is refused before its first page, never served from
+            // before it.
             let cursor = KeysetCursor::open(
                 Arc::clone(self.database()),
                 query.to_string(),
                 params,
                 source,
                 admitted.read_concern.at_timestamp,
+                admitted.read_concern.after_ts,
                 fenced,
             )?;
-            // The cursor pins the latest complete snapshot, which a causal
-            // bound past it is not met by: refused like any read below its
-            // bound, never served from before it.
-            if let Some(bound) = admitted.read_concern.after_ts
-                && cursor.read_ts.is_none_or(|pinned| pinned < bound)
-            {
-                return Err(engine_error(DatabaseError::ReadNotReady {
-                    requested: bound,
-                    ready_through: cursor.read_ts,
-                }));
-            }
             // Counted at its first page; later pages are served as the
             // client asks for them.
             self.executor
@@ -1093,6 +1086,8 @@ struct KeysetCursor {
     columns: Vec<String>,
     /// Pinned snapshot timestamp, set from the first page.
     read_ts: Option<u64>,
+    /// The causal bound the first page's view must hold.
+    not_below: Option<u64>,
     /// Keyset resume token for the next page (`None` once exhausted).
     resume: Option<Vec<u8>>,
     exhausted: bool,
@@ -1117,6 +1112,7 @@ impl KeysetCursor {
         params: Option<HashMap<String, Value>>,
         source: Option<SourceContext>,
         at: Option<u64>,
+        not_below: Option<u64>,
         fenced: SessionStats,
     ) -> Result<Self, EngineError> {
         let mut cursor = Self {
@@ -1127,6 +1123,7 @@ impl KeysetCursor {
             advice: None,
             columns: Vec::new(),
             read_ts: at,
+            not_below,
             resume: None,
             exhausted: false,
             pending: VecDeque::new(),
@@ -1150,10 +1147,12 @@ impl KeysetCursor {
         let mut page = self
             .database
             .read()
-            .execute_cypher_paged(
+            .execute_cypher_paged_as(
+                None,
                 &self.query,
                 self.params.clone(),
                 self.read_ts,
+                self.not_below,
                 self.resume.clone(),
                 KEYSET_PAGE,
             )
