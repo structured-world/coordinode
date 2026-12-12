@@ -174,25 +174,40 @@ fn a_gained_uniqueness_over_a_held_value_refuses_the_change() {
     assert!(err.contains('z') || err.contains("unique"), "{err}");
 }
 
-/// Whether no index keeps parts apart any more: every concluded change is
-/// folded into the indexes' own entries.
-fn folded(db: &Database) -> bool {
+/// The indexes that still keep parts apart, each with its selection: empty
+/// once every concluded change is folded into the indexes' own entries.
+fn unfolded(db: &Database) -> Vec<String> {
     use coordinode_modality::IndexStore as _;
     coordinode_modality::LocalIndexStore::new(db.engine())
         .list_definitions()
         .expect("definitions")
         .iter()
-        .all(|def| def.selection.is_empty())
+        .filter(|def| !def.selection.is_empty())
+        .map(|def| format!("{:?}: {:?}", def.name, def.selection))
+        .collect()
+}
+
+fn folded(db: &Database) -> bool {
+    unfolded(db).is_empty()
 }
 
 /// Wait up to thirty seconds for the parts of the changes made to be folded:
-/// a fold is background work, which a slow shared CI host runs late.
-fn await_folded(db: &Database) {
+/// a fold is background work, which a slow shared CI host runs late. The
+/// failure names the change waited for and what is left.
+fn await_folded_after(db: &Database, change: &str) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     while !folded(db) {
-        assert!(std::time::Instant::now() < deadline, "parts left unfolded");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "parts left unfolded after {change}: {:?}",
+            unfolded(db)
+        );
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
+}
+
+fn await_folded(db: &Database) {
+    await_folded_after(db, "the changes made");
 }
 
 /// Once a change is put in force, what it kept apart is folded back into
@@ -574,7 +589,7 @@ fn an_implication_changed_there_and_back_answers_each_state() {
         ("ALTER NODE TYPE Task SET IMPLIES (Thing)", 2),
     ] {
         db.execute_cypher(alter).expect(alter);
-        await_folded(&db);
+        await_folded_after(&db, alter);
         let in_force = coordinode_query::index::membership::label_carriers(db.engine(), "Thing")
             .expect("carriers");
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
