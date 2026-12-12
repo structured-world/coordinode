@@ -719,34 +719,49 @@ fn write_during_the_scan_is_in_the_graph_before_ready(n: u64) {
     );
 }
 
-/// Thousands of writes landing during the scan are folded in more than one
-/// chunk, and the writes after the handover are their maintainer's: every
-/// one of them is a member when the build ends, beside every scanned node.
+/// Writes landing during the scan are folded in more than one chunk (one
+/// past a whole chunk), and the writes after the handover are their
+/// maintainer's: every one of them is a member when the build ends, beside
+/// every scanned node.
 #[test]
 fn every_node_written_across_the_build_is_a_member() {
+    nodes_written_across_the_build_are_members(8, super::TAP_FOLD_CHUNK as u64 + 1, 8);
+}
+
+/// The same with thousands of nodes scanned and written.
+#[test]
+fn every_node_written_across_a_large_build_is_a_member() {
+    nodes_written_across_the_build_are_members(3000, 1500, 500);
+}
+
+/// `scanned` nodes before the build, `during` written while its scan is held
+/// and `after` once it ends.
+fn nodes_written_across_the_build_are_members(scanned: u64, during: u64, after: u64) {
     let fx = fixture();
     let v = |id: u64| [1.0, id as f32, (id % 7) as f32];
-    for id in 1..=3000u64 {
+    for id in 1..=scanned {
         fx.apply_doc_at(id, v(id), fx.oracle.next().as_raw());
     }
 
+    let held = scanned + during;
     let outcome = fx.build_doc_with_scan_held(|| {
-        for id in 3001..=4500u64 {
+        for id in scanned + 1..=held {
             fx.apply_doc_at(id, v(id), fx.oracle.next().as_raw());
             fx.maintain(&fx.fields, id);
         }
     });
-    for id in 4501..=5000u64 {
+    let total = held + after;
+    for id in held + 1..=total {
         fx.apply_doc_at(id, v(id), fx.oracle.next().as_raw());
         fx.maintain(&fx.fields, id);
     }
 
-    assert_eq!(outcome, Ok(BuildOutcome::Complete { scanned: 3000 }));
+    assert_eq!(outcome, Ok(BuildOutcome::Complete { scanned }));
     let hnsw = fx.registry.get("Doc", "embedding").expect("hnsw");
     let graph = hnsw.read().expect("graph");
-    let absent: Vec<u64> = (1..=5000).filter(|&id| !graph.contains(id)).collect();
+    let absent: Vec<u64> = (1..=total).filter(|&id| !graph.contains(id)).collect();
     assert!(absent.is_empty(), "not in the graph: {absent:?}");
-    assert_eq!(graph.len(), 5000);
+    assert_eq!(graph.len(), total as usize);
 }
 
 /// A node that stops being a member while the build runs (deleted,
