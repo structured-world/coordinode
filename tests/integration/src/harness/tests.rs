@@ -170,3 +170,27 @@ async fn a_server_that_exits_during_startup_is_restarted_on_another_port() {
         .await
         .expect("the returned server answers");
 }
+
+/// A server asked to stop exits by itself, cleanly; one that died during the
+/// scenario fails the stop instead of passing for a stopped one.
+#[tokio::test]
+async fn a_stop_passes_a_clean_exit_and_fails_a_crash() {
+    let clean = CoordinodeProcess::start().await;
+    clean.stop().await;
+
+    let mut crashed = CoordinodeProcess::start().await;
+    crashed.child.kill().expect("kill the server");
+    while !has_exited(&mut crashed.child) {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let stop = tokio::spawn(crashed.stop()).await;
+    let panic = stop.expect_err("a crashed server's stop fails");
+    let message = panic.into_panic();
+    let message = message
+        .downcast_ref::<String>()
+        .expect("a formatted panic message");
+    assert!(
+        message.contains("had exited before it was asked to stop"),
+        "{message}"
+    );
+}

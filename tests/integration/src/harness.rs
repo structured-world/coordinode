@@ -966,26 +966,41 @@ impl CoordinodeProcess {
     ///
     /// # Panics
     ///
-    /// When the process does not exit within [`STOP_GRACE`] of the request
-    /// and has to be killed: a stop that never completed is a failure, not a
+    /// When the process had already exited before the request (it crashed
+    /// during the scenario), exits unsuccessfully, or does not exit within
+    /// [`STOP_GRACE`] and has to be killed: only a clean exit on request is a
     /// stop.
     pub async fn stop(mut self) {
-        if has_exited(&mut self.child) {
-            return;
+        if let Ok(Some(status)) = self.child.try_wait() {
+            panic!(
+                "coordinode on port {} had exited before it was asked to stop: {status}",
+                self.port
+            );
         }
         send_sigterm(&self.child);
         let asked = Instant::now();
-        while asked.elapsed() < STOP_GRACE && !has_exited(&mut self.child) {
+        let status = loop {
+            if let Ok(Some(status)) = self.child.try_wait() {
+                break Some(status);
+            }
+            if asked.elapsed() >= STOP_GRACE {
+                break None;
+            }
             tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        let stopped = has_exited(&mut self.child);
+        };
         reap(&mut self.child).await;
-        assert!(
-            stopped,
-            "coordinode on port {} was still running {STOP_GRACE:?} after it was asked to \
-             stop, and was killed",
-            self.port
-        );
+        match status {
+            Some(status) => assert!(
+                status.success(),
+                "coordinode on port {} stopped unsuccessfully: {status}",
+                self.port
+            ),
+            None => panic!(
+                "coordinode on port {} was still running {STOP_GRACE:?} after it was asked to \
+                 stop, and was killed",
+                self.port
+            ),
+        }
     }
 
     /// Stop the process and hand the data directory over, so a test can start
