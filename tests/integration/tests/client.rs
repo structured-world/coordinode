@@ -435,6 +435,40 @@ async fn causal_write_with_params_round_trip() {
     server.stop().await;
 }
 
+/// A linearizable read of one client sees what another client wrote and had
+/// answered before it, with no token handed between them, and its token
+/// joins the reader's session.
+#[tokio::test]
+async fn a_linearizable_read_sees_another_clients_answered_write() {
+    let server = CoordinodeProcess::start().await;
+    {
+        let mut writer = named_client(&server).await;
+        let mut reader = named_client(&server).await;
+        writer
+            .execute_cypher("MERGE (:SeenByAnother {k: 1})")
+            .await
+            .expect("the write");
+        let (rows, token) = reader
+            .execute_linearizable_read(
+                "MATCH (n:SeenByAnother) RETURN n.k AS k",
+                std::collections::HashMap::new(),
+            )
+            .await
+            .expect("the linearizable read");
+        assert_eq!(
+            rows.iter().map(|r| r.get("k").cloned()).collect::<Vec<_>>(),
+            vec![Some(Value::Int(1))],
+            "the other client's write"
+        );
+        assert!(token.as_u64() > 0, "the read's token");
+        assert!(
+            reader.causal_bookmark() >= token,
+            "the token joins the session"
+        );
+    }
+    server.stop().await;
+}
+
 /// The default token bounds nothing: the first read of a session that has
 /// observed nothing is served at once, and returns a token of its own.
 #[tokio::test]

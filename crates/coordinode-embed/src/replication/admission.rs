@@ -493,13 +493,19 @@ impl Admitter {
             // what is left is a view holding that prefix, the same bound a
             // causal majority read meets, never an older cut.
             read_concern.level = ReadConcernLevel::Majority;
-            read_concern.after_ts = within_deadline_and_cancel(
+            let bound = within_deadline_and_cancel(
                 checked.deadline,
                 checked.cancel.as_ref(),
                 fence.barrier_bound(),
             )
             .await?
             .map_err(fence_error)?;
+            // That bound fixed, the view must close it as a causal read's
+            // does: waited for within the one budget, refused once it ends.
+            read_concern.after_ts = within_operation(waited, checked.cancel.as_ref(), |wait| {
+                fence.await_causal(bound, None, wait)
+            })
+            .await?;
         }
         // A commit of the bound's prefix is applied through the log before
         // its writer withdraws its registration: the read waits out that

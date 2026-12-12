@@ -237,6 +237,76 @@ fn row_count(events: &[Event]) -> usize {
         .sum()
 }
 
+/// A linearizable paged read on another session sees a write answered
+/// before it began, with no token carried. The first node of a store is
+/// written while the member fetches its next identifier range in the
+/// background, an entry in flight below the write that keeps the closed
+/// bound under it for a moment: the read waits for its view to close the
+/// bound, never refuses it as not ready or answers without the write.
+#[tokio::test]
+async fn a_linearizable_paged_read_waits_for_a_write_answered_before_it() {
+    use coordinode_integration::proto::common::property_value::Value as PvKind;
+    use coordinode_integration::proto::replication::{ReadConcern, ReadConcernLevel};
+
+    let proc = CoordinodeProcess::start().await;
+    let (writer, mut written) = open_stream(&proc).await;
+    let (reader, mut read) = open_stream(&proc).await;
+    writer
+        .send(execute(1, "MERGE (:BeforeTheRead {k: 1})"))
+        .await
+        .expect("send");
+    let answer = await_terminal(&mut written, 1).await;
+    assert!(matches!(answer, Event::CursorEnd(_)), "{answer:?}");
+
+    reader
+        .send(ClientFrame {
+            request_id: 2,
+            op: Some(client_frame::Op::Execute(Execute {
+                query: "MATCH (n:BeforeTheRead) RETURN n.k AS k".to_string(),
+                read_concern: Some(ReadConcern {
+                    level: ReadConcernLevel::Linearizable as i32,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })),
+        })
+        .await
+        .expect("send");
+    let mut events = Vec::new();
+    loop {
+        let frame = read.message().await.expect("frame").expect("not end");
+        if frame.request_id != 2 {
+            continue;
+        }
+        let event = frame.event.expect("an event");
+        let done = matches!(event, Event::CursorEnd(_) | Event::Error(_));
+        events.push(event);
+        if done {
+            break;
+        }
+    }
+    assert!(
+        matches!(events.last(), Some(Event::CursorEnd(_))),
+        "the read ends: {events:?}"
+    );
+    let values: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::Rows(batch) => Some(batch.rows.iter()),
+            _ => None,
+        })
+        .flatten()
+        .flat_map(|row| &row.values)
+        .filter_map(|v| match v.value {
+            Some(PvKind::IntValue(k)) => Some(k),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(values, vec![1], "the write answered before the read");
+    drop((writer, reader));
+    proc.stop().await;
+}
+
 /// A paged read bound by a write's receipt waits for the view that holds
 /// the write and reads it, on the writer's session and on one opened before
 /// it. The first node of a store is written while the member fetches its

@@ -1013,6 +1013,50 @@ impl CoordinodeClient {
         self.execute_causal_read_inner(query.into(), params, after, Some(preference), location)
     }
 
+    /// A **linearizable** read on the leader: it sees every write any client
+    /// had answered before the read began, with no token to carry. Use it for
+    /// a baseline a change stream continues: opened first, the stream's start
+    /// is covered by what this read sees. Returns the read's causal token,
+    /// which joins the client's session as every receipt does.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::Server`] when no member leads or the leader cannot prove
+    /// it still does within the call; any other refusal of the server.
+    #[track_caller]
+    pub fn execute_linearizable_read(
+        &mut self,
+        query: impl Into<String>,
+        params: HashMap<String, Value>,
+    ) -> impl Future<Output = Result<(Vec<Row>, CausalToken), ClientError>> + '_ {
+        let location = if self.config.debug_source_tracking {
+            Some(Location::caller())
+        } else {
+            None
+        };
+        let query = query.into();
+        async move {
+            let read_concern = Some(ReadConcern {
+                level: ReadConcernLevel::Linearizable as i32,
+                after_ts: 0,
+                after_position: None,
+                readiness: self.readiness() as i32,
+                at_timestamp: 0,
+            });
+            let (rows, operation_time) = self
+                .execute_request(
+                    query,
+                    params,
+                    Some(ReadPreference::Primary),
+                    read_concern,
+                    None,
+                    location,
+                )
+                .await?;
+            Ok((rows, CausalToken(operation_time)))
+        }
+    }
+
     // ── Config access ─────────────────────────────────────────────────────────
 
     /// Returns `true` when source location tracking is enabled.
