@@ -876,6 +876,46 @@ impl StorageEngine {
     /// namespace's, or the system set's for a partition only the deployment
     /// holds.
     #[must_use]
+    /// The commits in flight a view of this engine's data waits for: those
+    /// of its namespace and the shared ones. An engine bound to no namespace
+    /// reads the deployment's state, which every commit can change.
+    pub fn view_scope(&self) -> crate::engine::pending::ViewScope {
+        match self.bound() {
+            Ok(bound) => crate::engine::pending::ViewScope::Namespace(bound.namespace),
+            Err(_) => crate::engine::pending::ViewScope::Deployment,
+        }
+    }
+
+    /// [`Deployment::durable_view`] for a view of this engine's namespace
+    /// ([`Self::view_scope`]).
+    pub fn namespace_durable_view(&self, view: lsm_tree::SeqNo) -> lsm_tree::SeqNo {
+        self.deployment.durable_view_in(self.view_scope(), view)
+    }
+
+    /// The complete snapshot a read or transaction of this engine's
+    /// namespace takes: below the commits in flight it can see (its own
+    /// namespace's and the shared ones), not below a commit confined to
+    /// another namespace, which changes nothing it reads. Deployment-wide
+    /// work (a capture, a collection bound, a change-feed position) takes
+    /// [`Deployment::snapshot`].
+    #[cfg_attr(feature = "stage-timing", track_caller)]
+    pub fn view_snapshot(&self) -> lsm_tree::SeqNo {
+        self.deployment.complete_snapshot_in(self.view_scope())
+    }
+
+    /// [`Self::view_snapshot`], already pinned: the view a transaction of
+    /// this engine's namespace begins at.
+    pub fn pin_latest_view(&self) -> (lsm_tree::SeqNo, Option<SnapshotPin>) {
+        self.deployment.pin_new_snapshot(|| self.view_snapshot())
+    }
+
+    /// [`Self::pin_latest_view`] lowered to [`Self::namespace_durable_view`],
+    /// for a read concern that must not see a write a crash can take back.
+    pub fn pin_durable_view(&self) -> (lsm_tree::SeqNo, Option<SnapshotPin>) {
+        self.deployment
+            .pin_new_snapshot(|| self.namespace_durable_view(self.view_snapshot()))
+    }
+
     pub fn tree_id(&self, part: Partition) -> TreeId {
         if part.is_deployment() {
             TreeId::system(part)
@@ -7516,6 +7556,20 @@ impl Deployment {
         self.pending_commits.durable_floor(view)
     }
 
+    /// [`Self::durable_view`] for a view of `scope`: a commit in flight
+    /// confined to another namespace does not hold it back; the journal's
+    /// unsynced tail does, whoever's it is.
+    pub fn durable_view_in(
+        &self,
+        scope: crate::engine::pending::ViewScope,
+        view: lsm_tree::SeqNo,
+    ) -> lsm_tree::SeqNo {
+        if self.oplog.is_none() {
+            return view;
+        }
+        self.pending_commits.durable_floor_in(scope, view)
+    }
+
     /// Choose a snapshot that is not behind the present and pin it in the same
     /// step: the latest complete snapshot, or a timestamp freshly allocated
     /// from the clock.
@@ -10657,11 +10711,26 @@ impl Deployment {
     /// conflict when it validates. The cost is that a snapshot taken during a
     /// commit lags by that commit, which is the definition of complete rather
     /// than a delay added on top of it.
+    ///
+    /// This is the deployment's complete snapshot, below every commit in
+    /// flight: what a capture, a collection bound or a change-feed position
+    /// needs. A read of this engine's namespace takes [`Self::view_snapshot`].
     #[cfg_attr(feature = "stage-timing", track_caller)]
     pub fn snapshot(&self) -> lsm_tree::SeqNo {
+        self.complete_snapshot_in(crate::engine::pending::ViewScope::Deployment)
+    }
+
+    /// [`Self::snapshot`] for a view of `scope`: below the commits in flight
+    /// it can see.
+    #[cfg_attr(feature = "stage-timing", track_caller)]
+    pub(crate) fn complete_snapshot_in(
+        &self,
+        scope: crate::engine::pending::ViewScope,
+    ) -> lsm_tree::SeqNo {
         #[cfg(feature = "stage-timing")]
         let (caller, start) = (std::panic::Location::caller(), std::time::Instant::now());
         let snapshot = self.pending_commits.complete_snapshot(
+            scope,
             || self.coordinator.current_seqno(),
             std::time::Duration::from_millis(
                 self.snapshot_wait

@@ -5896,7 +5896,7 @@ pub fn execute_no_commit(
         ctx.mvcc_snapshot = ctx.txn.snapshot().or_else(|| {
             ctx.engine
                 .snapshot_at(ctx.mvcc_read_ts.as_raw())
-                .or_else(|| Some(ctx.engine.snapshot()))
+                .or_else(|| Some(ctx.engine.view_snapshot()))
         });
     }
 
@@ -5906,7 +5906,7 @@ pub fn execute_no_commit(
         if let Some(snap) = ctx.mvcc_snapshot {
             ctx.txn.set_adj_snapshot(Some(snap));
         } else {
-            let snap = ctx.engine.snapshot();
+            let snap = ctx.engine.view_snapshot();
             ctx.txn.set_adj_snapshot(Some(snap));
         }
     }

@@ -699,10 +699,13 @@ impl Database {
         // bound, past which a lower-stamped commit can still be on its way:
         // one view for every statement, so it is chosen complete once here.
         let mut txn = if self.engine.raft_fence().is_some() {
+            // The view of this database's namespace: a commit in flight
+            // confined to another namespace changes nothing it reads.
             let latest = if read_concern.is_durable() {
-                self.engine.durable_view(self.engine.snapshot())
+                self.engine
+                    .namespace_durable_view(self.engine.view_snapshot())
             } else {
-                self.engine.snapshot()
+                self.engine.view_snapshot()
             };
             let view = self.complete_below(latest)?;
             // Held until the transaction pins the view itself.

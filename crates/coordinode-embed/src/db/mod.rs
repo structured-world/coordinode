@@ -2606,7 +2606,12 @@ impl Database {
     /// [`DatabaseError::ReadNotReady`] on a replicated member whose log has
     /// carried no closed bound yet.
     fn complete_below(&self, view: u64) -> Result<u64, DatabaseError> {
-        let floor = self.engine.pending_commits().durable_floor(view);
+        // Every commit below that this namespace's view can see: one in
+        // flight confined to another namespace leaves nothing missing here.
+        let floor = self
+            .engine
+            .pending_commits()
+            .durable_floor_in(self.engine.view_scope(), view);
         if self.engine.raft_fence().is_none() {
             return Ok(floor);
         }
@@ -2630,7 +2635,9 @@ impl Database {
         let (seqno, pin) = self.engine.pin_new_snapshot(|| {
             let fresh = self.oracle.next().as_raw();
             if durable {
-                self.engine.durable_view(fresh)
+                // Below the commits in flight this namespace can see, not
+                // below one confined to another namespace.
+                self.engine.namespace_durable_view(fresh)
             } else {
                 fresh
             }
@@ -3241,7 +3248,10 @@ impl Database {
         let pinned = match read_ts {
             Some(pinned) => pinned,
             None => self
-                .complete_below(self.engine.durable_view(self.engine.snapshot()))?
+                .complete_below(
+                    self.engine
+                        .namespace_durable_view(self.engine.view_snapshot()),
+                )?
                 .saturating_sub(1),
         };
         let session = QuerySession {

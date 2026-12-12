@@ -792,12 +792,12 @@ impl<'a> Transaction<'a> {
         oracle: Option<&'a TimestampOracle>,
         read_ts: Timestamp,
     ) -> Self {
-        let (snapshot, pin) = engine.pin_latest_snapshot();
+        let (snapshot, pin) = engine.pin_latest_view();
         Self::with_pin(engine, oracle, read_ts, Some(snapshot), pin)
     }
 
     /// [`Self::begin`] reading a view that holds only durable effects
-    /// ([`Deployment::durable_view`](crate::engine::core::Deployment::durable_view)),
+    /// ([`StorageEngine::namespace_durable_view`]),
     /// for a transaction under a read
     /// concern that must not see a write a crash can still take back.
     #[cfg_attr(feature = "stage-timing", track_caller)]
@@ -806,7 +806,7 @@ impl<'a> Transaction<'a> {
         oracle: Option<&'a TimestampOracle>,
         read_ts: Timestamp,
     ) -> Self {
-        let (snapshot, pin) = engine.pin_durable_snapshot();
+        let (snapshot, pin) = engine.pin_durable_view();
         Self::with_pin(engine, oracle, read_ts, Some(snapshot), pin)
     }
 
@@ -1057,8 +1057,45 @@ impl<'a> Transaction<'a> {
     /// at: the oldest commit still in flight at or below it, else the
     /// snapshot itself. A commit in flight has its number but not its effect,
     /// so a read now cannot see it, and it lands below the snapshot later.
+    ///
+    /// Only the commits a view of the engine's namespace can see count: a
+    /// commit confined to another namespace writes nothing this attempt read
+    /// or writes, so it cannot be a write the view missed.
     fn first_unseen(engine: &StorageEngine, snapshot: StorageSnapshot) -> StorageSnapshot {
-        engine.pending_commits().snapshot_floor(|| snapshot)
+        engine
+            .pending_commits()
+            .snapshot_floor_in(engine.view_scope(), || snapshot)
+    }
+
+    /// Whose views this attempt's complete unit can change, decided from
+    /// everything staged before it is admitted. Every row of the unit is the
+    /// engine's namespace's (the unit names it first), so it is confined to
+    /// that namespace unless it also changes state the deployment holds for
+    /// every namespace: a catalog command, or a write to a deployment
+    /// partition. The operation binding it carries is read only by the
+    /// operation's own resolution, from the deployment's present state, so
+    /// it changes no namespace's view. An engine bound to no namespace writes
+    /// the deployment's state alone.
+    fn effect_owner(&self) -> crate::engine::pending::EffectOwner {
+        use crate::engine::pending::{EffectOwner, ViewScope};
+        let ViewScope::Namespace(namespace) = self.engine.view_scope() else {
+            return EffectOwner::Shared;
+        };
+        let shared = !self.catalog_changes.is_empty()
+            || self
+                .write_buffer
+                .keys()
+                .any(|(part, _)| part.is_deployment())
+            || self.stamped.keys().any(|(part, _)| part.is_deployment())
+            || self
+                .range_removals
+                .iter()
+                .any(|(part, _, _)| part.is_deployment());
+        if shared {
+            EffectOwner::Shared
+        } else {
+            EffectOwner::Namespace(namespace)
+        }
     }
 
     /// The snapshot this transaction reads at, if it reads at one.
@@ -1733,7 +1770,7 @@ impl<'a> Transaction<'a> {
         start: &[u8],
         end: &[u8],
     ) -> StorageResult<crate::engine::SeekableStorageIter> {
-        let seqno = self.snapshot.unwrap_or_else(|| self.engine.snapshot());
+        let seqno = self.snapshot.unwrap_or_else(|| self.engine.view_snapshot());
         self.engine.range_seekable(part, start, end, seqno)
     }
 
@@ -1923,7 +1960,7 @@ impl<'a> Transaction<'a> {
         // check silently pass wherever they do not. A transaction without a
         // snapshot is the legacy direct path, which has no view to protect and
         // applies as it goes.
-        let view = self.snapshot.unwrap_or_else(|| self.engine.snapshot());
+        let view = self.snapshot.unwrap_or_else(|| self.engine.view_snapshot());
         // What the attempt could not have seen starts below its snapshot when
         // commits were still in flight under it, as for the write set: those
         // land beneath the snapshot after the reads were made.
@@ -3012,23 +3049,21 @@ impl<'a> Transaction<'a> {
             }
         }
         let pending = self.engine.pending_commits();
-        let admitted = match overlap_until {
-            Some(until) if self.overlap_in_turn => pending.admit_allocated_in_turn(
-                || oracle.next().as_raw(),
-                scope.clone(),
-                guards,
-                until,
-                stop,
-            ),
-            Some(until) => pending.admit_allocated_waiting(
-                || oracle.next().as_raw(),
-                scope.clone(),
-                guards,
-                until,
-                stop,
-            ),
-            None => pending.admit_allocated(|| oracle.next().as_raw(), scope.clone(), guards, stop),
+        let wait = match overlap_until {
+            Some(until) if self.overlap_in_turn => {
+                crate::engine::pending::AdmissionWait::InTurn(until)
+            }
+            Some(until) => crate::engine::pending::AdmissionWait::Waiting(until),
+            None => crate::engine::pending::AdmissionWait::Refuse,
         };
+        let admitted = pending.admit(
+            || oracle.next().as_raw(),
+            scope.clone(),
+            guards,
+            self.effect_owner(),
+            wait,
+            stop,
+        );
         let (commit_ts_raw, admission) = admitted.map_err(|refusal| match refusal {
             crate::engine::pending::Refusal::Overlap {
                 tree,

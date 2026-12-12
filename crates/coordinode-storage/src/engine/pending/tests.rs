@@ -229,6 +229,56 @@ fn a_commit_above_the_clock_does_not_lower_the_floor() {
     assert_eq!(pending.snapshot_floor(|| 100), 100);
 }
 
+/// A view of one namespace stays below the commits in flight that can
+/// change it, its own namespace's and the shared ones, and not below a
+/// commit confined to another namespace; a view of the deployment stays
+/// below all of them. A complete snapshot of a namespace waits only for the
+/// former. Bug prevented: a slow commit of one namespace held every other
+/// namespace's views below their own published versions.
+#[test]
+fn a_namespace_view_waits_for_its_own_and_shared_commits_only() {
+    let (a, b) = (NS, NamespaceId::from_raw(2));
+    let pending = table();
+    let admit_owned = |ts: u64, owner: EffectOwner| {
+        pending
+            .admit(
+                || ts,
+                Vec::new(),
+                Vec::new(),
+                owner,
+                AdmissionWait::Refuse,
+                None,
+            )
+            .map(|(_, admission)| admission)
+            .expect("admit")
+    };
+    let confined_to_a = admit_owned(10, EffectOwner::Namespace(a));
+    let in_b = ViewScope::Namespace(b);
+    assert_eq!(pending.snapshot_floor_in(in_b, || 100), 100);
+    assert_eq!(
+        pending.complete_snapshot(in_b, || 100, Duration::from_secs(5)),
+        100,
+        "b's complete snapshot does not wait for a's commit"
+    );
+    assert_eq!(
+        pending.snapshot_floor_in(ViewScope::Namespace(a), || 100),
+        10
+    );
+    assert_eq!(pending.snapshot_floor_in(ViewScope::Deployment, || 100), 10);
+    assert_eq!(pending.snapshot_floor(|| 100), 10, "the deployment's floor");
+
+    let shared = admit_owned(20, EffectOwner::Shared);
+    assert_eq!(
+        pending.snapshot_floor_in(in_b, || 100),
+        20,
+        "a shared commit holds every namespace back"
+    );
+    let own = admit_owned(15, EffectOwner::Namespace(b));
+    assert_eq!(pending.snapshot_floor_in(in_b, || 100), 15);
+    drop((own, shared, confined_to_a));
+    assert_eq!(pending.snapshot_floor(|| 100), 100);
+}
+
 /// A commit with no exclusive writes still registers: a reader at its
 /// timestamp still has to account for it, and its merge operands still land.
 #[test]

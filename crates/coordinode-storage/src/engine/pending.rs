@@ -38,12 +38,57 @@ use parking_lot::{Condvar, Mutex};
 use coordinode_core::budget::{BudgetStop, QueryBudget};
 use coordinode_core::txn::proposal::ProposalId;
 
-use crate::engine::scope::TreeId;
+use crate::engine::scope::{NamespaceId, TreeId};
 
 /// A key a commit writes or conditions on, with the tree it lives in: keys
 /// carry no namespace, so the same bytes in two namespaces' trees are two
 /// keys, while a deployment partition's tree is one for every namespace.
 pub type TreeKey = (TreeId, Vec<u8>);
+
+/// Whose views a registered commit's complete effects can change: what a
+/// view confined to one namespace waits for while the commit is in flight.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EffectOwner {
+    /// Rows of this namespace's trees only.
+    Namespace(NamespaceId),
+    /// State every namespace may depend on (the deployment's records, the
+    /// catalog), effects of several namespaces, or effects whose extent is
+    /// not known.
+    Shared,
+}
+
+/// The commits in flight a view waits for and stays below.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViewScope {
+    /// Every commit in flight: a view of the whole deployment, or one that
+    /// must hold for every namespace at its timestamp.
+    Deployment,
+    /// The commits whose effects a view confined to this namespace can see:
+    /// its own and the shared ones.
+    Namespace(NamespaceId),
+}
+
+impl ViewScope {
+    /// Whether a commit owned by `owner` can change a view of this scope.
+    fn sees(self, owner: EffectOwner) -> bool {
+        match (self, owner) {
+            (Self::Deployment, _) | (_, EffectOwner::Shared) => true,
+            (Self::Namespace(view), EffectOwner::Namespace(commit)) => view == commit,
+        }
+    }
+}
+
+/// How an admission treats a commit already admitted on its keys.
+#[derive(Debug, Clone, Copy)]
+pub enum AdmissionWait {
+    /// Refused at once ([`PendingCommits::admit_allocated`]).
+    Refuse,
+    /// Waits until the instant ([`PendingCommits::admit_allocated_waiting`]).
+    Waiting(Instant),
+    /// Waits until the instant, behind other waiters too
+    /// ([`PendingCommits::admit_allocated_in_turn`]).
+    InTurn(Instant),
+}
 
 /// What [`AFTER_WAKE`] runs.
 #[cfg(test)]
@@ -72,6 +117,8 @@ fn after_wake(table: &mut Table) {
 #[derive(Debug)]
 struct Admitted {
     commit_ts: u64,
+    /// Whose views its complete effects can change.
+    owner: EffectOwner,
     /// The keys this commit will write, excluding the commutative partitions
     /// whose concurrency story is the merge operator rather than exclusion.
     scope: Vec<TreeKey>,
@@ -302,7 +349,15 @@ impl PendingCommits {
     /// lowered the ceiling before it released its registration, so read
     /// after that release the ceiling already covers it.
     pub fn durable_floor(&self, view: u64) -> u64 {
-        self.snapshot_floor(|| view).min(self.durable_ceiling())
+        self.durable_floor_in(ViewScope::Deployment, view)
+    }
+
+    /// [`Self::durable_floor`] for a view of `scope`: below the commits in
+    /// flight it can see, and below every journal entry not yet durable,
+    /// whoever's: the journal is the deployment's one prefix.
+    pub fn durable_floor_in(&self, scope: ViewScope, view: u64) -> u64 {
+        self.snapshot_floor_in(scope, || view)
+            .min(self.durable_ceiling())
     }
 
     /// Wait until no commit at or below `ts` is still in flight, so a read at
@@ -416,20 +471,60 @@ impl PendingCommits {
         guards: Vec<TreeKey>,
         stop: Option<&QueryBudget>,
     ) -> Result<(u64, Admission<'p>), Refusal> {
-        let mut table = self.inner.lock();
-        if let Some(stop) = stop {
-            stop.check().map_err(Refusal::Stopped)?;
-        }
+        self.admit(
+            allocate,
+            scope,
+            guards,
+            EffectOwner::Shared,
+            AdmissionWait::Refuse,
+            stop,
+        )
+    }
+
+    /// Admit a commit writing `scope` and conditioned on `guards`, whose
+    /// complete effects `owner` names, treating commits already admitted on
+    /// its keys as `wait` says: [`Self::admit_allocated`],
+    /// [`Self::admit_allocated_waiting`] and [`Self::admit_allocated_in_turn`]
+    /// for a commit whose effects are known. The owner is recorded with the
+    /// registration, under the lock a view's bound is read under.
+    ///
+    /// # Errors
+    ///
+    /// As the admission `wait` names.
+    pub fn admit<'p>(
+        &'p self,
+        allocate: impl FnOnce() -> u64,
+        scope: Vec<TreeKey>,
+        guards: Vec<TreeKey>,
+        owner: EffectOwner,
+        wait: AdmissionWait,
+        stop: Option<&QueryBudget>,
+    ) -> Result<(u64, Admission<'p>), Refusal> {
         let candidate = Admitted {
             commit_ts: 0,
+            owner,
             scope,
             guards,
         };
-        Self::refuse_reserved(&table, &candidate)?;
-        if let Some(refusal) = Self::overlap(&table, &candidate) {
-            return Err(refusal);
+        match wait {
+            AdmissionWait::Refuse => {
+                let mut table = self.inner.lock();
+                if let Some(stop) = stop {
+                    stop.check().map_err(Refusal::Stopped)?;
+                }
+                Self::refuse_reserved(&table, &candidate)?;
+                if let Some(refusal) = Self::overlap(&table, &candidate) {
+                    return Err(refusal);
+                }
+                self.insert_admitted(&mut table, allocate, candidate)
+            }
+            AdmissionWait::Waiting(until) => {
+                self.admit_waiting(allocate, candidate, until, stop, false)
+            }
+            AdmissionWait::InTurn(until) => {
+                self.admit_waiting(allocate, candidate, until, stop, true)
+            }
         }
-        self.insert_admitted(&mut table, allocate, candidate)
     }
 
     /// [`Self::admit_allocated`] for a commit that waits its turn instead of
@@ -460,7 +555,14 @@ impl PendingCommits {
         until: Instant,
         stop: Option<&QueryBudget>,
     ) -> Result<(u64, Admission<'p>), Refusal> {
-        self.admit_waiting(allocate, scope, guards, until, stop, false)
+        self.admit(
+            allocate,
+            scope,
+            guards,
+            EffectOwner::Shared,
+            AdmissionWait::Waiting(until),
+            stop,
+        )
     }
 
     /// [`Self::admit_allocated_waiting`] for a commit that also waits out
@@ -482,27 +584,28 @@ impl PendingCommits {
         until: Instant,
         stop: Option<&QueryBudget>,
     ) -> Result<(u64, Admission<'p>), Refusal> {
-        self.admit_waiting(allocate, scope, guards, until, stop, true)
+        self.admit(
+            allocate,
+            scope,
+            guards,
+            EffectOwner::Shared,
+            AdmissionWait::InTurn(until),
+            stop,
+        )
     }
 
-    /// The waiting admission; `in_turn` waits out other waiters'
-    /// reservations rather than being refused by them.
+    /// The waiting admission of `candidate`; `in_turn` waits out other
+    /// waiters' reservations rather than being refused by them.
     fn admit_waiting<'p>(
         &'p self,
         allocate: impl FnOnce() -> u64,
-        scope: Vec<TreeKey>,
-        guards: Vec<TreeKey>,
+        candidate: Admitted,
         until: Instant,
         stop: Option<&QueryBudget>,
         in_turn: bool,
     ) -> Result<(u64, Admission<'p>), Refusal> {
         let deadline = until;
         let mut table = self.inner.lock();
-        let candidate = Admitted {
-            commit_ts: 0,
-            scope,
-            guards,
-        };
         if !in_turn {
             Self::refuse_reserved(&table, &candidate)?;
         }
@@ -537,6 +640,7 @@ impl PendingCommits {
                         id,
                         Admitted {
                             commit_ts: 0,
+                            owner: candidate.owner,
                             scope: candidate.scope.clone(),
                             guards: candidate.guards.clone(),
                         },
@@ -678,9 +782,16 @@ impl PendingCommits {
     /// answer cannot fall between a timestamp being allocated and its scope
     /// being registered.
     pub fn snapshot_floor(&self, read_clock: impl FnOnce() -> u64) -> u64 {
+        self.snapshot_floor_in(ViewScope::Deployment, read_clock)
+    }
+
+    /// [`Self::snapshot_floor`] for a view of `scope`: below the commits in
+    /// flight whose effects it can see, and no others. A commit confined to
+    /// another namespace adds nothing such a view can miss.
+    pub fn snapshot_floor_in(&self, scope: ViewScope, read_clock: impl FnOnce() -> u64) -> u64 {
         let table = self.inner.lock();
         let latest = read_clock();
-        Self::floor_of(&table, latest)
+        Self::floor_of(&table, latest, scope)
     }
 
     /// The freshest complete snapshot, waiting briefly for the commits in
@@ -697,7 +808,13 @@ impl PendingCommits {
     /// which is microseconds, so waiting for that window to pass costs less
     /// than reading behind it. The wait is bounded, and its expiry falls back
     /// to the floor: an older complete view, never an incomplete fresh one.
-    pub fn complete_snapshot(&self, read_clock: impl Fn() -> u64, wait: Duration) -> u64 {
+    /// Only the commits a view of `scope` can see are waited for.
+    pub fn complete_snapshot(
+        &self,
+        scope: ViewScope,
+        read_clock: impl Fn() -> u64,
+        wait: Duration,
+    ) -> u64 {
         let start = Instant::now();
         let deadline = start + wait;
         let mut table = self.inner.lock();
@@ -712,7 +829,7 @@ impl PendingCommits {
                 }
                 return latest;
             }
-            let floor = Self::floor_of(&table, latest);
+            let floor = Self::floor_of(&table, latest, scope);
             if floor == latest {
                 #[cfg(feature = "stage-timing")]
                 if waited {
@@ -731,15 +848,16 @@ impl PendingCommits {
                     crate::stage_timing::record("snapshot.timeout", start);
                 }
                 let latest = read_clock();
-                return Self::floor_of(&table, latest);
+                return Self::floor_of(&table, latest, scope);
             }
         }
     }
 
-    fn floor_of(table: &Table, latest: u64) -> u64 {
+    fn floor_of(table: &Table, latest: u64, scope: ViewScope) -> u64 {
         table
             .admitted
             .values()
+            .filter(|a| scope.sees(a.owner))
             .map(|a| a.commit_ts)
             .filter(|ts| *ts <= latest)
             .min()
@@ -936,8 +1054,11 @@ impl PendingCommits {
     /// at a time and holds it only across that write.
     pub fn admit_direct(&self, allocate: impl FnOnce() -> u64) -> (u64, DirectWrite<'_>) {
         let mut table = self.inner.lock();
+        // A direct write names no keys and no namespace: every view waits
+        // for it.
         let candidate = Admitted {
             commit_ts: allocate(),
+            owner: EffectOwner::Shared,
             scope: Vec::new(),
             guards: Vec::new(),
         };

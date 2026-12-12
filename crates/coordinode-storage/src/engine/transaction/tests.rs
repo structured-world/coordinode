@@ -530,6 +530,116 @@ fn a_read_waits_for_pending_work_below_it_and_not_above_it() {
     assert_eq!(pending.snapshot_floor(|| 250), 100);
 }
 
+/// A commit in flight confined to namespace A neither holds namespace B's
+/// view below B's own published versions nor makes a write in B conflict
+/// with them: with A pending below it, a B transaction reads the version B
+/// published, updates it and commits. A replacement of the same B record
+/// after that read still conflicts. Bug prevented: a slow commit in one
+/// namespace aged every other namespace's reads and refused their updates
+/// of records nobody else had touched.
+#[test]
+fn a_commit_in_flight_in_one_namespace_neither_ages_nor_refuses_another() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = StorageConfig::with_endpoints(vec![EndpointConfig::new(
+        "default",
+        dir.path(),
+        Media::Hdd,
+        Durability::Durable,
+        Tier::Warm,
+    )]);
+    let oracle = Arc::new(TimestampOracle::new());
+    let deployment =
+        crate::engine::core::Deployment::open_embedded(&config, Arc::clone(&oracle)).unwrap();
+    let a = deployment
+        .engine(deployment.create_namespace("a").unwrap())
+        .unwrap();
+    let b = deployment
+        .engine(deployment.create_namespace("b").unwrap())
+        .unwrap();
+    let wc = WriteConcern::default();
+    let ctx = CommitContext {
+        write_concern: &wc,
+        pipeline: None,
+        id_gen: None,
+    };
+    const KEY: &[u8] = b"record-of-b";
+    let value = |txn: &mut Transaction<'_>| txn.get(Partition::Node, KEY).unwrap();
+    // A transaction of b at the view a read of b takes.
+    let view_txn = || {
+        let view = b.view_snapshot();
+        Transaction::new(&b, Some(&oracle), Timestamp::from_raw(view), Some(view))
+    };
+
+    let (_, held) = a
+        .pending_commits()
+        .admit(
+            || oracle.next().as_raw(),
+            vec![(a.tree_id(Partition::Node), b"record-of-a".to_vec())],
+            Vec::new(),
+            crate::engine::pending::EffectOwner::Namespace(a.namespace()),
+            crate::engine::pending::AdmissionWait::Refuse,
+            None,
+        )
+        .expect("a commit confined to namespace a in flight");
+
+    let mut first = view_txn();
+    first.put(Partition::Node, KEY, b"published").unwrap();
+    first
+        .commit(&ctx)
+        .expect("b publishes a version above a's pending one");
+
+    let mut update = view_txn();
+    assert_eq!(
+        value(&mut update).as_deref(),
+        Some(&b"published"[..]),
+        "b's view holds b's version above a's pending commit"
+    );
+    update.put(Partition::Node, KEY, b"updated").unwrap();
+    update
+        .commit(&ctx)
+        .expect("a's pending commit does not refuse b's update");
+
+    let mut stale = view_txn();
+    assert_eq!(value(&mut stale).as_deref(), Some(&b"updated"[..]));
+    let mut racer = view_txn();
+    racer.put(Partition::Node, KEY, b"replaced").unwrap();
+    racer.commit(&ctx).expect("a replacement after the read");
+    stale.put(Partition::Node, KEY, b"lost").unwrap();
+    let refused = stale
+        .commit(&ctx)
+        .expect_err("a replacement after the read still conflicts");
+    assert!(matches!(refused, CommitError::Conflict(_)), "{refused:?}");
+
+    drop(held);
+    assert_eq!(
+        b.get(Partition::Node, KEY).unwrap().as_deref(),
+        Some(&b"replaced"[..])
+    );
+}
+
+/// An attempt writing only its namespace's rows is registered as confined
+/// to that namespace; one that also writes state the deployment holds for
+/// every namespace is registered as shared, so every namespace's view waits
+/// for it. Bug prevented: a deployment record changed by one namespace's
+/// commit left out of another namespace's view while it was in flight.
+#[test]
+fn an_attempt_is_confined_to_its_namespace_unless_it_writes_shared_state() {
+    use crate::engine::pending::EffectOwner;
+    let (engine, oracle, _d) = test_engine();
+    let mut rows = mvcc_txn(&engine, &oracle);
+    rows.put(Partition::Node, b"row", b"v").unwrap();
+    assert_eq!(
+        rows.effect_owner(),
+        EffectOwner::Namespace(engine.namespace())
+    );
+    let mut shared = mvcc_txn(&engine, &oracle);
+    shared.put(Partition::Node, b"row", b"v").unwrap();
+    shared
+        .put(Partition::Deployment, b"deployment-record", b"v")
+        .unwrap();
+    assert_eq!(shared.effect_owner(), EffectOwner::Shared);
+}
+
 /// Two namespaces of one deployment keep keys of the same bytes in trees of
 /// their own, so a commit in flight on a key of one does not refuse a commit
 /// on the same key of the other, while a second commit on it in the same
