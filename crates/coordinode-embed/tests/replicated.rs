@@ -3125,6 +3125,147 @@ async fn a_leader_behind_a_primary_reads_bound_waits_for_it_there() {
     assert!(result.is_ok(), "TIMED OUT");
 }
 
+/// While one namespace is held on the leader (a commit in flight in it that
+/// never lands, and the opening of its trees) and a member is cut off,
+/// another namespace of the same group works as usual before the member
+/// returns: its ordinary commands, an index built in it and chosen by its
+/// reads, a namespace created and opened beside it, its storage settings
+/// changed, and a namespace the cut-off member knew dropped. Once the member
+/// is back, it holds every one of those effects itself. Bug prevented: one
+/// namespace's commit in flight or slow open held every other namespace's
+/// reads, index builds and catalog changes on the member, the drop's apply
+/// included.
+#[cfg(feature = "tenancy")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_held_namespace_holds_back_no_other_namespaces_work() {
+    use coordinode_core::namespace::{BlockCodec, NamespaceStorage};
+    use coordinode_storage::engine::pending::{AdmissionWait, EffectOwner};
+    use coordinode_storage::engine::scope::TreeId;
+
+    // Whether `db`'s read of `code` goes through the index.
+    fn index_scan(db: &parking_lot::RwLock<Database>, code: &str) -> bool {
+        db.read()
+            .explain_cypher(&format!("MATCH (n:Item) WHERE n.code = '{code}' RETURN n"))
+            .is_ok_and(|plan| plan.contains("IndexScan(n:Item ON item_code(code))"))
+    }
+    // How many `Item` nodes `db` holds.
+    fn items(db: &parking_lot::RwLock<Database>) -> usize {
+        db.write()
+            .execute_cypher("MATCH (n:Item) RETURN n")
+            .map(|rows| rows.len())
+            .unwrap_or(0)
+    }
+    let result = tokio::time::timeout(TEST_TIMEOUT, async {
+        let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+        let (members, _ports) = group(&dirs, None).await;
+        followers_reach_the_leader(&members).await;
+        let served =
+            |m: usize, name: &str| members[m].member().served_database().in_namespace(name);
+        for name in ["a", "b", "gone"] {
+            members[0].database().read().create_namespace(name).unwrap();
+        }
+        served(0, "b")
+            .unwrap()
+            .write()
+            .execute_cypher("CREATE (:Item {code: 'x0'})")
+            .unwrap();
+        wait_until("member 3 holds b's row and the namespace to drop", || {
+            served(2, "gone").is_ok() && served(2, "b").is_ok_and(|db| items(&db) == 1)
+        })
+        .await;
+        nemesis::isolate(3, &[1, 2]);
+
+        let engine = members[0].database().read().engine_shared();
+        let deployment = Arc::clone(engine.deployment());
+        let pending = Arc::clone(engine.pending_commits());
+        let oracle = engine.oracle().expect("an oracle");
+        let a = deployment.namespace_id("a").unwrap();
+        assert!(!deployment.namespace_is_open(a), "a was never used");
+        // A commit in flight in a that never lands, and a's trees held
+        // mid-open: both stay until the member is back.
+        let (_, in_flight) = pending
+            .admit(
+                || oracle.next().as_raw(),
+                vec![(TreeId::namespace(a, Partition::Node), b"held".to_vec())],
+                Vec::new(),
+                EffectOwner::Namespace(a),
+                AdmissionWait::Refuse,
+                None,
+            )
+            .expect("a commit in flight in a");
+        let opening = deployment.hold_namespace_opening(a);
+
+        let b = served(0, "b").unwrap();
+        b.write()
+            .execute_cypher("CREATE (:Item {code: 'x1'})")
+            .expect("an ordinary write in b");
+        assert_eq!(items(&b), 2, "b reads its own writes");
+        b.write()
+            .execute_cypher("CREATE INDEX item_code ON :Item(code)")
+            .expect("CREATE INDEX in b");
+        wait_until("b's reads go through its new index", || {
+            index_scan(&b, "x1")
+        })
+        .await;
+        let found = b
+            .write()
+            .execute_cypher("MATCH (n:Item) WHERE n.code = 'x1' RETURN n.code AS code")
+            .expect("an indexed read in b");
+        assert_eq!(found.len(), 1, "the index finds b's row");
+
+        let lz4 = NamespaceStorage {
+            compression: Some(BlockCodec::Lz4),
+            ..NamespaceStorage::default()
+        };
+        let database = members[0].database();
+        database.read().create_namespace("fresh").unwrap();
+        served(0, "fresh")
+            .expect("the new namespace opens")
+            .write()
+            .execute_cypher("CREATE (:Item {code: 'f0'})")
+            .expect("a write in the new namespace");
+        database.read().set_namespace_storage("b", lz4).unwrap();
+        database.read().drop_namespace("gone").unwrap();
+        assert!(served(0, "gone").is_err(), "the dropped namespace serves");
+
+        nemesis::heal();
+        drop(opening);
+        drop(in_flight);
+        wait_until("member 3 holds b's rows and its index", || {
+            served(2, "b").is_ok_and(|db| items(&db) == 2 && index_scan(&db, "x1"))
+        })
+        .await;
+        wait_until("member 3 holds the catalog changes", || {
+            let catalog = members[2]
+                .database()
+                .read()
+                .namespaces()
+                .unwrap_or_default();
+            let storage = |name: &str| {
+                catalog
+                    .iter()
+                    .find(|info| info.name == name && !info.dropping)
+                    .map(|info| info.storage)
+            };
+            storage("b") == Some(lz4)
+                && storage("fresh").is_some()
+                && storage("gone").is_none()
+                && served(2, "fresh").is_ok_and(|db| items(&db) == 1)
+        })
+        .await;
+        assert!(
+            served(2, "gone").is_err(),
+            "member 3 still serves the dropped namespace"
+        );
+        for m in members.into_iter().rev() {
+            m.shutdown().await.unwrap();
+        }
+    })
+    .await;
+    nemesis::heal();
+    assert!(result.is_ok(), "TIMED OUT");
+}
+
 /// A causal read reaching a member held below its bound is sent once,
 /// before it runs, to a member its preference permits, and served there in
 /// one call: to the leader for a read anyone may serve, with no wait at all;

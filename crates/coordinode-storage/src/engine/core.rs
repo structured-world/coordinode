@@ -3414,6 +3414,13 @@ impl Deployment {
         self.namespace_turn(namespace)
     }
 
+    /// Whether namespace `namespace`'s set is open in the engine now. For
+    /// tests of what an open or close leaves.
+    #[cfg(any(test, feature = "test-faults"))]
+    pub fn namespace_is_open(&self, namespace: NamespaceId) -> bool {
+        self.coordinator.sets().namespace(namespace).is_some()
+    }
+
     /// Namespace `namespace`'s set of trees, opened now when the catalog
     /// holds the namespace live and its set is not open yet.
     ///
@@ -10694,7 +10701,8 @@ impl Deployment {
     ///
     /// This is the deployment's complete snapshot, below every commit in
     /// flight: what a capture, a collection bound or a change-feed position
-    /// needs. A read of this engine's namespace takes [`Self::view_snapshot`].
+    /// needs. A read of one namespace takes
+    /// [`StorageEngine::view_snapshot`].
     #[cfg_attr(feature = "stage-timing", track_caller)]
     pub fn snapshot(&self) -> lsm_tree::SeqNo {
         self.complete_snapshot_in(crate::engine::pending::ViewScope::Deployment)
