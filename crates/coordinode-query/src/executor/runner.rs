@@ -7693,6 +7693,7 @@ fn execute_op(op: &LogicalOp, ctx: &mut ExecutionContext<'_>) -> Result<Vec<Row>
         LogicalOp::ShowTriggers => execute_show_triggers(ctx),
         LogicalOp::ShowSessions => execute_show_sessions(ctx),
         LogicalOp::ShowTransactions => execute_show_transactions(ctx),
+        LogicalOp::ShowChangeStreams => execute_show_change_streams(ctx),
         LogicalOp::AlterTrigger { clause } => execute_alter_trigger(clause, ctx),
 
         LogicalOp::MaxSimTopK {
@@ -23615,6 +23616,91 @@ fn execute_show_transactions(ctx: &mut ExecutionContext<'_>) -> Result<Vec<Row>,
             t.expires_in_ms
                 .map_or(Value::Null, |ms| Value::Int(ms as i64)),
         );
+        rows.push(row);
+    }
+    Ok(rows)
+}
+
+/// `SHOW CHANGE STREAMS`: one row per live change-stream delivery on this
+/// node the caller may see, of either transport. A caller other than the
+/// trusted host or the deployment's administrator sees its namespace's
+/// streams only, and the peer, principal and registration behind another
+/// principal's stream only as that namespace's administrator. `delivered` is
+/// where the last batch the transport took ends (null before the first), and
+/// `lag` the applied entries past it, or past the start before the first
+/// batch; null when this node does not know what it applied.
+fn execute_show_change_streams(ctx: &mut ExecutionContext<'_>) -> Result<Vec<Row>, ExecutionError> {
+    use coordinode_core::operations::IntrospectionScope;
+    let Some(ops) = ctx.operations else {
+        return Ok(Vec::new());
+    };
+    let actor = ctx.actor.clone();
+    let scope = match (actor.as_ref(), ctx.namespace_catalog) {
+        (None, _) => IntrospectionScope::everything(),
+        (Some(principal), Some(catalog)) => catalog
+            .introspection_scope(Some(principal))
+            .map_err(ExecutionError::Catalog)?,
+        // A store of one namespace keeps no catalog of rights: its own
+        // streams' identities only.
+        (Some(_), None) => IntrospectionScope {
+            namespace: None,
+            identities: false,
+        },
+    };
+    let int = |n: u64| Value::Int(i64::try_from(n).unwrap_or(i64::MAX));
+    let mut rows: Vec<Row> = Vec::new();
+    for s in ops.change_streams() {
+        if scope
+            .namespace
+            .as_ref()
+            .is_some_and(|namespace| *namespace != s.namespace)
+        {
+            continue;
+        }
+        let shown = scope.identities || (actor.is_some() && s.principal == actor);
+        let from = s.delivered.unwrap_or(s.start);
+        let mut row = Row::new();
+        row.insert(
+            "transport".into(),
+            Value::String(s.transport.as_str().into()),
+        );
+        row.insert("namespace".into(), Value::String(s.namespace));
+        row.insert(
+            "peer".into(),
+            if shown {
+                Value::String(s.peer)
+            } else {
+                Value::Null
+            },
+        );
+        row.insert(
+            "principal".into(),
+            match (&s.principal, shown) {
+                (Some(p), true) => Value::String(format!("{}@{}", p.subject, p.trust_scope)),
+                _ => Value::Null,
+            },
+        );
+        row.insert(
+            "consumer".into(),
+            match s.consumer {
+                Some(consumer) if shown => Value::String(consumer),
+                _ => Value::Null,
+            },
+        );
+        row.insert("interest".into(), Value::String(s.interest));
+        row.insert("age_ms".into(), int(s.age_ms));
+        row.insert("start".into(), int(s.start));
+        row.insert("delivered".into(), s.delivered.map_or(Value::Null, int));
+        row.insert("inside_unit".into(), Value::Bool(s.inside_unit));
+        row.insert("applied".into(), s.applied.map_or(Value::Null, int));
+        row.insert(
+            "lag".into(),
+            s.applied
+                .and_then(|applied| applied.checked_sub(from))
+                .map_or(Value::Null, int),
+        );
+        row.insert("credit".into(), s.credit.map_or(Value::Null, int));
+        row.insert("waiting".into(), Value::String(s.waiting.as_str().into()));
         rows.push(row);
     }
     Ok(rows)

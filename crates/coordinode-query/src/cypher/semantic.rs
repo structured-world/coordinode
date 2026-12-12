@@ -412,6 +412,7 @@ impl<'a> Analyzer<'a> {
             | Clause::ShowTriggers
             | Clause::ShowSessions
             | Clause::ShowTransactions
+            | Clause::ShowChangeStreams
             | Clause::AlterTrigger(_) => {
                 // DDL — no variable references to validate.
                 // Edge-type property type names are validated at execution time

@@ -678,6 +678,7 @@ async fn a_session_watch_ended_by_lost_history_is_let_go_before_its_error() {
     f.service
         .open(
             coordinode_core::namespace::DEFAULT_NAMESPACE,
+            "",
             SubscribeRequest {
                 cursor: from,
                 interest: None,
@@ -812,6 +813,7 @@ async fn an_unread_stream_holds_one_batch() {
     f.service
         .open(
             coordinode_core::namespace::DEFAULT_NAMESPACE,
+            "",
             register("unread", strict()),
             super::Delivery::Stream { tx },
         )
@@ -843,6 +845,7 @@ async fn an_unread_session_holds_one_batch_per_subscription() {
         f.service
             .open(
                 coordinode_core::namespace::DEFAULT_NAMESPACE,
+                "",
                 register(&format!("unread-{request_id}"), strict()),
                 super::Delivery::Session {
                     frames: frames.clone(),
@@ -1958,6 +1961,7 @@ async fn a_cursor_of_another_history_is_refused_before_the_open() {
         .service
         .open(
             coordinode_core::namespace::DEFAULT_NAMESPACE,
+            "",
             watch(foreign.clone()),
             session(frames),
         )
@@ -1991,6 +1995,7 @@ async fn a_cursor_of_another_history_is_refused_before_the_open() {
         .service
         .open(
             coordinode_core::namespace::DEFAULT_NAMESPACE,
+            "",
             watch(valid.clone()),
             session(frames),
         )
@@ -2436,6 +2441,7 @@ async fn a_session_registration_ended_before_its_answer_ends_after_it() {
         .service
         .open(
             coordinode_core::namespace::DEFAULT_NAMESPACE,
+            "",
             register("early", strict()),
             super::Delivery::Session {
                 frames: frames.clone(),

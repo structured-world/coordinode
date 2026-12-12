@@ -186,6 +186,10 @@ impl SessionServiceTrait for SessionSvc {
 
         // The core: concurrent dispatch + correlation + single writer, all
         // transport-agnostic.
+        let origin = SessionOrigin {
+            namespace: session_namespace,
+            peer: peer.as_str().into(),
+        };
         tokio::spawn(self.manager.open_on(peer, engine).run(op_rx, ev_tx.clone()));
 
         // The diagnostic build follows each request from its frame's receipt
@@ -220,7 +224,7 @@ impl SessionServiceTrait for SessionSvc {
                     &subscriptions,
                     change_streams.as_ref(),
                     &sub_frames,
-                    &session_namespace,
+                    &origin,
                 ) else {
                     continue;
                 };
@@ -410,18 +414,28 @@ impl WithheldCommit {
     }
 }
 
+/// Where a session's subscriptions come from.
+struct SessionOrigin {
+    /// The namespace the session works in, which its subscriptions read.
+    namespace: Arc<str>,
+    /// The client's address as the transport knows it; empty when unknown.
+    peer: Arc<str>,
+}
+
 /// Serve `op` if it concerns a subscription, answering on `request_id`, and
 /// hand any other op back for the core. A Cancel naming a subscription of the
 /// session ends its delivery; any other Cancel goes to the core. A
-/// subscription reads `namespace`, the one the session works in.
+/// subscription reads the namespace the session works in, and is listed under
+/// the session's peer.
 fn serve_subscription_op(
     op: Option<client_frame::Op>,
     request_id: u64,
     subscriptions: &Subscriptions,
     change_streams: Option<&Arc<ChangeEventServiceImpl>>,
     frames: &mpsc::Sender<Outgoing<Result<ServerFrame, Status>>>,
-    namespace: &Arc<str>,
+    origin: &SessionOrigin,
 ) -> Option<Option<client_frame::Op>> {
+    let namespace = &origin.namespace;
     let reply = move |event: Event| ServerFrame {
         request_id,
         event: Some(event),
@@ -467,6 +481,7 @@ fn serve_subscription_op(
             }
             let frames = frames.clone();
             let namespace = Arc::clone(namespace);
+            let peer = Arc::clone(&origin.peer);
             let end = SessionEnd::new(request_id, Arc::clone(&credit), Arc::clone(subscriptions));
             tokio::spawn(async move {
                 let delivery = Delivery::Session {
@@ -475,7 +490,7 @@ fn serve_subscription_op(
                     credit: Arc::clone(&credit),
                     end,
                 };
-                let frame = match service.open(&namespace, request, delivery).await {
+                let frame = match service.open(&namespace, &peer, request, delivery).await {
                     Ok(opened) => reply(Event::Subscribed(Subscribed {
                         incarnation: opened.incarnation.unwrap_or(0),
                         cursor: opened.cursor,

@@ -1036,3 +1036,106 @@ fn a_principal_of_another_namespace_changes_nothing_here() {
         "{result:?}"
     );
 }
+
+/// `SHOW CHANGE STREAMS` shows a principal what its rights allow: a reader
+/// sees its namespace's streams only, the peer and registration behind its
+/// own stream and none behind another's; its namespace's admin sees every
+/// identity there; the deployment's admin and the trusted host see every
+/// namespace. A right to read data is not a right to another's identity.
+#[test]
+fn show_change_streams_reveals_what_the_rights_allow() {
+    use coordinode_core::graph::types::Value;
+    use coordinode_core::operations::{
+        ChangeStreamSnapshot, ChangeStreamTransport, ChangeStreamWait, OperationsView,
+        SessionSnapshot,
+    };
+
+    struct Streams;
+    impl OperationsView for Streams {
+        fn sessions(&self) -> Vec<SessionSnapshot> {
+            Vec::new()
+        }
+        fn change_streams(&self) -> Vec<ChangeStreamSnapshot> {
+            let stream = |namespace: &str, peer: &str, who: &str| ChangeStreamSnapshot {
+                transport: ChangeStreamTransport::Session,
+                namespace: namespace.into(),
+                peer: peer.into(),
+                principal: Some(id(who)),
+                consumer: Some(format!("{who}-consumer")),
+                interest: "labels [*] types [*]".into(),
+                age_ms: 5,
+                start: 10,
+                delivered: Some(12),
+                inside_unit: false,
+                applied: Some(15),
+                credit: Some(0),
+                waiting: ChangeStreamWait::Credit,
+            };
+            vec![
+                stream("default", "10.0.0.1:1", "rita"),
+                stream("default", "10.0.0.2:2", "olga"),
+                stream("other", "10.0.0.3:3", "olga"),
+            ]
+        }
+    }
+
+    let (mut db, _dir) = open();
+    db.set_operations_view(Arc::new(Streams));
+    for (subject, role) in [
+        ("rita", NamespaceRole::Reader),
+        ("olga", NamespaceRole::Reader),
+        ("anna", NamespaceRole::Admin),
+    ] {
+        db.change_access(&ActingContext::Trusted, grant("default", subject, role))
+            .expect("grant");
+    }
+    let show = |actor: ActingContext| {
+        db.execute_cypher_shared_with(
+            "SHOW CHANGE STREAMS",
+            None,
+            None,
+            &StatementOptions {
+                actor: Some(actor),
+                ..StatementOptions::default()
+            },
+        )
+        .expect("show")
+        .rows
+    };
+    let text = |v: Option<&Value>| match v {
+        Some(Value::String(s)) => Some(s.clone()),
+        _ => None,
+    };
+
+    let reader = show(acting("rita"));
+    assert_eq!(reader.len(), 2, "its namespace's streams only: {reader:?}");
+    let mut peers: Vec<_> = reader.iter().map(|r| text(r.get("peer"))).collect();
+    peers.sort();
+    assert_eq!(
+        peers,
+        vec![None, Some("10.0.0.1:1".into())],
+        "its own identity only"
+    );
+    assert!(
+        reader
+            .iter()
+            .all(|r| r.get("consumer") != Some(&Value::String("olga-consumer".into()))),
+        "{reader:?}"
+    );
+    assert!(reader.iter().all(|r| r.get("lag") == Some(&Value::Int(3))));
+    assert!(
+        reader
+            .iter()
+            .all(|r| r.get("waiting") == Some(&Value::String("credit".into())))
+    );
+
+    let admin = show(acting("anna"));
+    assert_eq!(admin.len(), 2, "{admin:?}");
+    assert!(
+        admin.iter().all(|r| text(r.get("peer")).is_some()),
+        "{admin:?}"
+    );
+
+    let host = show(ActingContext::Trusted);
+    assert_eq!(host.len(), 3, "every namespace for the host: {host:?}");
+}

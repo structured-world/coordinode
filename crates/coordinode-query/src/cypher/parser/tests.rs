@@ -1424,6 +1424,15 @@ fn show_transactions() {
     assert!(matches!(&q.clauses[0], Clause::ShowTransactions));
 }
 
+/// `SHOW CHANGE STREAMS`, any case; `change` and `streams` stay usable as
+/// names elsewhere.
+#[test]
+fn show_change_streams() {
+    let q = parse_ok("show change streams");
+    assert!(matches!(&q.clauses[0], Clause::ShowChangeStreams));
+    parse_ok("MATCH (change:Streams) RETURN change.streams");
+}
+
 #[test]
 fn alter_trigger_disable_enable() {
     let q1 = parse_ok("ALTER TRIGGER t DISABLE");

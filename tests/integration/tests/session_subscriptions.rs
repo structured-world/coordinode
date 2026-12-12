@@ -583,6 +583,178 @@ async fn an_ended_subscription_is_released_without_a_cancel() {
     proc.stop().await;
 }
 
+/// `SHOW CHANGE STREAMS` on `proc`: each row by column name.
+async fn change_streams(
+    proc: &CoordinodeProcess,
+) -> Vec<std::collections::HashMap<String, coordinode_integration::proto::common::PropertyValue>> {
+    use coordinode_integration::proto::query::ExecuteCypherRequest;
+    let resp = proc
+        .cypher_client()
+        .await
+        .execute_cypher(ExecuteCypherRequest {
+            query: "SHOW CHANGE STREAMS".to_string(),
+            ..Default::default()
+        })
+        .await
+        .expect("SHOW CHANGE STREAMS")
+        .into_inner();
+    let columns = resp.columns;
+    resp.rows
+        .into_iter()
+        .map(|row| columns.iter().cloned().zip(row.values).collect())
+        .collect()
+}
+
+/// Two readers of one store are independent: a session watch whose one
+/// entry of credit its first batch used stops there, while a server-stream
+/// watch reads every write, and writes go on committing. `SHOW CHANGE
+/// STREAMS` lists both where they serve, the session one waiting for credit
+/// with none left and entries applied past what it was given; once the
+/// server stream's client leaves, its row is gone and the other stays.
+#[tokio::test(flavor = "multi_thread")]
+async fn show_change_streams_lists_both_transports_and_each_reader_alone() {
+    use coordinode_integration::proto::common::property_value::Value as Pv;
+    use coordinode_integration::proto::replication::{ChangeInterest, NameList};
+
+    let proc = CoordinodeProcess::start().await;
+    let mut s = Session::open(&proc).await;
+    let mut frames = Vec::new();
+    s.run(100, "CREATE (:Item {n: 0})", &mut frames).await;
+    let interest = || {
+        Some(ChangeInterest {
+            labels: Some(NameList {
+                names: vec!["Item".into()],
+            }),
+            edge_types: None,
+            blobs: false,
+        })
+    };
+    let watch = |credit: u32| {
+        client_frame::Op::Subscribe(Subscribe {
+            request: Some(SubscribeRequest {
+                cursor: Vec::new(),
+                interest: interest(),
+                consumer_id: String::new(),
+                incarnation: 0,
+                retention: None,
+            }),
+            credit,
+        })
+    };
+
+    // A slow session reader: one entry of credit.
+    s.send(1, watch(1)).await;
+    match s.answer(1, |f| frames.push(f)).await {
+        Event::Subscribed(_) => {}
+        other => panic!("expected Subscribed, got {other:?}"),
+    }
+    // A server-stream reader of the same interest.
+    let mut streamed = proc
+        .change_stream_client()
+        .await
+        .subscribe(SubscribeRequest {
+            cursor: Vec::new(),
+            interest: interest(),
+            consumer_id: String::new(),
+            incarnation: 0,
+            retention: None,
+        })
+        .await
+        .expect("a server-stream watch")
+        .into_inner();
+    streamed.message().await.expect("the start").expect("open");
+
+    // Writes commit while the session reader holds no credit.
+    for n in 1..=3 {
+        s.run(100 + n, &format!("CREATE (:Item {{n: {n}}})"), &mut frames)
+            .await;
+    }
+    let mut puts = 0;
+    while puts < 3 {
+        let batch = tokio::time::timeout(Duration::from_secs(10), streamed.message())
+            .await
+            .expect("the server stream reads on")
+            .expect("reads")
+            .expect("open");
+        puts += batch.units.iter().map(|u| u.events.len()).sum::<usize>();
+    }
+
+    let int = |row: &std::collections::HashMap<
+        _,
+        coordinode_integration::proto::common::PropertyValue,
+    >,
+               col: &str| match row.get(col).and_then(|v| v.value.clone()) {
+        Some(Pv::IntValue(n)) => Some(n),
+        _ => None,
+    };
+    let text = |row: &std::collections::HashMap<
+        String,
+        coordinode_integration::proto::common::PropertyValue,
+    >,
+                col: &str| match row.get(col).and_then(|v| v.value.clone()) {
+        Some(Pv::StringValue(s)) => Some(s),
+        _ => None,
+    };
+    // Both listed once the slow one waits and the fast one is delivered.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let rows = loop {
+        let rows = change_streams(&proc).await;
+        let settled = rows.len() == 2
+            && rows.iter().any(|r| {
+                text(r, "transport").as_deref() == Some("session")
+                    && text(r, "waiting").as_deref() == Some("credit")
+            })
+            && rows.iter().any(|r| {
+                text(r, "transport").as_deref() == Some("stream") && int(r, "lag") == Some(0)
+            });
+        if settled || std::time::Instant::now() > deadline {
+            break rows;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    let session = rows
+        .iter()
+        .find(|r| text(r, "transport").as_deref() == Some("session"))
+        .expect("the session reader");
+    assert_eq!(
+        text(session, "waiting").as_deref(),
+        Some("credit"),
+        "{session:?}"
+    );
+    assert_eq!(int(session, "credit"), Some(0), "{session:?}");
+    assert!(
+        int(session, "lag").is_some_and(|lag| lag > 0),
+        "{session:?}"
+    );
+    assert!(
+        text(session, "peer").is_some_and(|p| !p.is_empty()),
+        "{session:?}"
+    );
+    assert_eq!(text(session, "namespace").as_deref(), Some("default"));
+    let stream = rows
+        .iter()
+        .find(|r| text(r, "transport").as_deref() == Some("stream"))
+        .expect("the server-stream reader");
+    assert_eq!(int(stream, "lag"), Some(0), "{stream:?}");
+    assert_eq!(int(stream, "credit"), None, "a server stream has no credit");
+
+    // The server stream's client leaves: its row goes, the other stays.
+    drop(streamed);
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let rows = loop {
+        let rows = change_streams(&proc).await;
+        if rows.len() == 1 || std::time::Instant::now() > deadline {
+            break rows;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(text(&rows[0], "transport").as_deref(), Some("session"));
+    drop(s);
+    proc.stop().await;
+}
+
 /// Whether `frame` is a batch carrying a node put of an `Item`.
 fn puts_an_item(frame: &ServerFrame) -> bool {
     use coordinode_integration::proto::replication::{ChangeAction, logical_change};

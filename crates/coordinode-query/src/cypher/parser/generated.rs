@@ -156,6 +156,7 @@ pub enum Rule {
     r#show_triggers_clause,
     r#show_sessions_clause,
     r#show_transactions_clause,
+    r#show_change_streams_clause,
     r#alter_trigger_clause,
     r#alter_trigger_disable,
     r#alter_trigger_enable,
@@ -405,6 +406,8 @@ pub enum Rule {
     r#kw_triggers,
     r#kw_sessions,
     r#kw_transactions,
+    r#kw_change,
+    r#kw_streams,
     r#kw_before,
     r#kw_after,
     r#kw_commit,
@@ -595,6 +598,7 @@ impl Rule {
             Rule::r#show_triggers_clause,
             Rule::r#show_sessions_clause,
             Rule::r#show_transactions_clause,
+            Rule::r#show_change_streams_clause,
             Rule::r#alter_trigger_clause,
             Rule::r#alter_trigger_disable,
             Rule::r#alter_trigger_enable,
@@ -844,6 +848,8 @@ impl Rule {
             Rule::r#kw_triggers,
             Rule::r#kw_sessions,
             Rule::r#kw_transactions,
+            Rule::r#kw_change,
+            Rule::r#kw_streams,
             Rule::r#kw_before,
             Rule::r#kw_after,
             Rule::r#kw_commit,
@@ -1182,6 +1188,9 @@ impl ::pest::Parser<Rule> for CypherParser {
                                     .or_else(|state| { self::r#show_sessions_clause(state) })
                                     .or_else(|state| {
                                         self::r#show_transactions_clause(state)
+                                    })
+                                    .or_else(|state| {
+                                        self::r#show_change_streams_clause(state)
                                     })
                                     .or_else(|state| { self::r#alter_trigger_clause(state) })
                                     .or_else(|state| { self::r#create_clause(state) })
@@ -5887,6 +5896,28 @@ impl ::pest::Parser<Rule> for CypherParser {
                                         self::r#kw_show(state)
                                             .and_then(|state| { super::hidden::skip(state) })
                                             .and_then(|state| { self::r#kw_transactions(state) })
+                                    })
+                            },
+                        )
+                }
+                #[inline]
+                #[allow(non_snake_case, unused_variables)]
+                pub fn r#show_change_streams_clause(
+                    state: ::std::boxed::Box<::pest::ParserState<'_, Rule>>,
+                ) -> ::pest::ParseResult<
+                    ::std::boxed::Box<::pest::ParserState<'_, Rule>>,
+                > {
+                    state
+                        .rule(
+                            Rule::r#show_change_streams_clause,
+                            |state| {
+                                state
+                                    .sequence(|state| {
+                                        self::r#kw_show(state)
+                                            .and_then(|state| { super::hidden::skip(state) })
+                                            .and_then(|state| { self::r#kw_change(state) })
+                                            .and_then(|state| { super::hidden::skip(state) })
+                                            .and_then(|state| { self::r#kw_streams(state) })
                                     })
                             },
                         )
@@ -14022,6 +14053,76 @@ impl ::pest::Parser<Rule> for CypherParser {
                 }
                 #[inline]
                 #[allow(non_snake_case, unused_variables)]
+                pub fn r#kw_change(
+                    state: ::std::boxed::Box<::pest::ParserState<'_, Rule>>,
+                ) -> ::pest::ParseResult<
+                    ::std::boxed::Box<::pest::ParserState<'_, Rule>>,
+                > {
+                    state
+                        .rule(
+                            Rule::r#kw_change,
+                            |state| {
+                                state
+                                    .atomic(
+                                        ::pest::Atomicity::Atomic,
+                                        |state| {
+                                            state
+                                                .sequence(|state| {
+                                                    state
+                                                        .match_insensitive("change")
+                                                        .and_then(|state| {
+                                                            state
+                                                                .lookahead(
+                                                                    false,
+                                                                    |state| {
+                                                                        self::r#ASCII_ALPHANUMERIC(state)
+                                                                            .or_else(|state| { state.match_string("_") })
+                                                                    },
+                                                                )
+                                                        })
+                                                })
+                                        },
+                                    )
+                            },
+                        )
+                }
+                #[inline]
+                #[allow(non_snake_case, unused_variables)]
+                pub fn r#kw_streams(
+                    state: ::std::boxed::Box<::pest::ParserState<'_, Rule>>,
+                ) -> ::pest::ParseResult<
+                    ::std::boxed::Box<::pest::ParserState<'_, Rule>>,
+                > {
+                    state
+                        .rule(
+                            Rule::r#kw_streams,
+                            |state| {
+                                state
+                                    .atomic(
+                                        ::pest::Atomicity::Atomic,
+                                        |state| {
+                                            state
+                                                .sequence(|state| {
+                                                    state
+                                                        .match_insensitive("streams")
+                                                        .and_then(|state| {
+                                                            state
+                                                                .lookahead(
+                                                                    false,
+                                                                    |state| {
+                                                                        self::r#ASCII_ALPHANUMERIC(state)
+                                                                            .or_else(|state| { state.match_string("_") })
+                                                                    },
+                                                                )
+                                                        })
+                                                })
+                                        },
+                                    )
+                            },
+                        )
+                }
+                #[inline]
+                #[allow(non_snake_case, unused_variables)]
                 pub fn r#kw_before(
                     state: ::std::boxed::Box<::pest::ParserState<'_, Rule>>,
                 ) -> ::pest::ParseResult<
@@ -15849,6 +15950,9 @@ impl ::pest::Parser<Rule> for CypherParser {
                     Rule::r#show_transactions_clause => {
                         rules::r#show_transactions_clause(state)
                     }
+                    Rule::r#show_change_streams_clause => {
+                        rules::r#show_change_streams_clause(state)
+                    }
                     Rule::r#alter_trigger_clause => rules::r#alter_trigger_clause(state),
                     Rule::r#alter_trigger_disable => {
                         rules::r#alter_trigger_disable(state)
@@ -16146,6 +16250,8 @@ impl ::pest::Parser<Rule> for CypherParser {
                     Rule::r#kw_triggers => rules::r#kw_triggers(state),
                     Rule::r#kw_sessions => rules::r#kw_sessions(state),
                     Rule::r#kw_transactions => rules::r#kw_transactions(state),
+                    Rule::r#kw_change => rules::r#kw_change(state),
+                    Rule::r#kw_streams => rules::r#kw_streams(state),
                     Rule::r#kw_before => rules::r#kw_before(state),
                     Rule::r#kw_after => rules::r#kw_after(state),
                     Rule::r#kw_commit => rules::r#kw_commit(state),

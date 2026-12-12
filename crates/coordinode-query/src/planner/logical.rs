@@ -710,6 +710,10 @@ pub enum LogicalOp {
     /// SHOW TRANSACTIONS: operational introspection. Reads the live session
     /// registry and returns one row per open interactive transaction.
     ShowTransactions,
+    /// SHOW CHANGE STREAMS: operational introspection. Reads the live
+    /// change-stream deliveries and returns one row per stream the caller
+    /// may see.
+    ShowChangeStreams,
     /// ALTER TRIGGER.
     AlterTrigger {
         clause: crate::plan::AlterTriggerDef,
@@ -1160,6 +1164,7 @@ impl LogicalOp {
             Self::ShowTriggers => "ShowTriggers",
             Self::ShowSessions => "ShowSessions",
             Self::ShowTransactions => "ShowTransactions",
+            Self::ShowChangeStreams => "ShowChangeStreams",
             Self::AlterTrigger { .. } => "AlterTrigger",
             Self::Unwind { .. } => "Unwind",
             Self::VectorFilter { .. } => "VectorFilter",
@@ -1276,6 +1281,7 @@ impl LogicalOp {
             | LogicalOp::ShowTriggers
             | LogicalOp::ShowSessions
             | LogicalOp::ShowTransactions
+            | LogicalOp::ShowChangeStreams
             | LogicalOp::AlterTrigger { .. } => {}
         }
         self
@@ -1608,6 +1614,7 @@ impl LogicalOp {
             | LogicalOp::ShowTriggers
             | LogicalOp::ShowSessions
             | LogicalOp::ShowTransactions
+            | LogicalOp::ShowChangeStreams
             | LogicalOp::AlterTrigger { .. }
             | LogicalOp::Empty => {}
         }
@@ -2267,6 +2274,7 @@ fn estimate_op_cost(
         | LogicalOp::ShowTriggers
         | LogicalOp::ShowSessions
         | LogicalOp::ShowTransactions
+        | LogicalOp::ShowChangeStreams
         | LogicalOp::AlterTrigger { .. } => (1.0, 1.0),
         LogicalOp::MergeNodes { input, .. } => {
             // Cost ≈ input cost + per-row (property merge + edge transfer over avg_fan_out).
@@ -3226,6 +3234,9 @@ fn explain_op(op: &LogicalOp, indent: usize, output: &mut String) {
         }
         LogicalOp::ShowTransactions => {
             output.push_str(&format!("{prefix}ShowTransactions\n"));
+        }
+        LogicalOp::ShowChangeStreams => {
+            output.push_str(&format!("{prefix}ShowChangeStreams\n"));
         }
         LogicalOp::AlterTrigger { clause } => {
             output.push_str(&format!(

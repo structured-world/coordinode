@@ -374,6 +374,7 @@ fn children(op: &LogicalOp) -> Vec<&LogicalOp> {
         | LogicalOp::ShowTriggers
         | LogicalOp::ShowSessions
         | LogicalOp::ShowTransactions
+        | LogicalOp::ShowChangeStreams
         | LogicalOp::AlterTrigger { .. } => vec![],
 
         LogicalOp::Filter { input, .. }

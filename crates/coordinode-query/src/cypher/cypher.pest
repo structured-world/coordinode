@@ -58,6 +58,7 @@ clause = {
   | show_triggers_clause
   | show_sessions_clause
   | show_transactions_clause
+  | show_change_streams_clause
   | alter_trigger_clause
   | create_clause
   | merge_all_clause
@@ -559,6 +560,7 @@ drop_trigger_clause   = { kw_drop ~ kw_trigger ~ identifier }
 show_triggers_clause  = { kw_show ~ kw_triggers }
 show_sessions_clause  = { kw_show ~ kw_sessions }
 show_transactions_clause = { kw_show ~ kw_transactions }
+show_change_streams_clause = { kw_show ~ kw_change ~ kw_streams }
 
 alter_trigger_clause = {
     kw_alter ~ kw_trigger ~ identifier ~ (
@@ -1136,6 +1138,8 @@ kw_trigger     = @{ ^"trigger" ~ !(ASCII_ALPHANUMERIC | "_") }
 kw_triggers    = @{ ^"triggers" ~ !(ASCII_ALPHANUMERIC | "_") }
 kw_sessions    = @{ ^"sessions" ~ !(ASCII_ALPHANUMERIC | "_") }
 kw_transactions = @{ ^"transactions" ~ !(ASCII_ALPHANUMERIC | "_") }
+kw_change      = @{ ^"change" ~ !(ASCII_ALPHANUMERIC | "_") }
+kw_streams     = @{ ^"streams" ~ !(ASCII_ALPHANUMERIC | "_") }
 kw_before      = @{ ^"before" ~ !(ASCII_ALPHANUMERIC | "_") }
 kw_after       = @{ ^"after" ~ !(ASCII_ALPHANUMERIC | "_") }
 kw_commit      = @{ ^"commit" ~ !(ASCII_ALPHANUMERIC | "_") }

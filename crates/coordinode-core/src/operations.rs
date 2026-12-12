@@ -51,9 +51,111 @@ pub struct SessionSnapshot {
     pub attached: Vec<String>,
 }
 
+/// How a live change stream's batches reach its client.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChangeStreamTransport {
+    /// A subscription of a session, within the credit its client grants.
+    Session,
+    /// The change-stream service's own server stream.
+    Stream,
+}
+
+impl ChangeStreamTransport {
+    /// The transport's name as `SHOW CHANGE STREAMS` reports it.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Session => "session",
+            Self::Stream => "stream",
+        }
+    }
+}
+
+/// What a live change stream waits for now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChangeStreamWait {
+    /// Its client has granted no credit left.
+    Credit,
+    /// Its transport has not taken the batch before the next one.
+    Transport,
+    /// It has delivered everything applied; it waits for the next entry.
+    Applied,
+    /// It reads or sends now.
+    Nothing,
+}
+
+impl ChangeStreamWait {
+    /// The state's name as `SHOW CHANGE STREAMS` reports it.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Credit => "credit",
+            Self::Transport => "transport",
+            Self::Applied => "applied",
+            Self::Nothing => "none",
+        }
+    }
+}
+
+/// One live change-stream delivery on this node, read while it runs.
+#[derive(Debug, Clone)]
+pub struct ChangeStreamSnapshot {
+    /// How its batches reach the client.
+    pub transport: ChangeStreamTransport,
+    /// The namespace it reads.
+    pub namespace: String,
+    /// The client's address as its transport knows it; empty when unknown.
+    pub peer: String,
+    /// The principal it reads for; `None` for a trusted caller.
+    pub principal: Option<crate::access::PrincipalId>,
+    /// The registration it reads as; `None` for an ordinary watch.
+    pub consumer: Option<String>,
+    /// What it follows, rendered.
+    pub interest: String,
+    /// Milliseconds since it opened.
+    pub age_ms: u64,
+    /// The log position it started at.
+    pub start: u64,
+    /// The log position before which every entry is in a batch its transport
+    /// took; `None` before the first such batch.
+    pub delivered: Option<u64>,
+    /// Whether the last batch taken stopped inside a transaction, whose entry
+    /// is then not counted as delivered.
+    pub inside_unit: bool,
+    /// The log position one past the last entry this node applied; `None`
+    /// when this node does not know it.
+    pub applied: Option<u64>,
+    /// Log entries its client may still be sent; `None` for a server stream,
+    /// which has no credit.
+    pub credit: Option<u64>,
+    /// What it waits for now.
+    pub waiting: ChangeStreamWait,
+}
+
+/// Which live change streams, and how much of each, a caller may see.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IntrospectionScope {
+    /// The one namespace whose streams it sees; `None` for every namespace.
+    pub namespace: Option<String>,
+    /// Whether it sees every stream's peer and principal; otherwise only
+    /// those of its own streams.
+    pub identities: bool,
+}
+
+impl IntrospectionScope {
+    /// Everything: a trusted caller or the deployment's administrator.
+    #[must_use]
+    pub fn everything() -> Self {
+        Self {
+            namespace: None,
+            identities: true,
+        }
+    }
+}
+
 /// Read side of the live session registry, injected into the query executor so
-/// `SHOW SESSIONS` / `SHOW TRANSACTIONS` can render a snapshot without the query
-/// layer depending on the session layer.
+/// `SHOW SESSIONS` / `SHOW TRANSACTIONS` / `SHOW CHANGE STREAMS` can render a
+/// snapshot without the query layer depending on the session layer.
 #[diagnostic::on_unimplemented(
     message = "`{Self}` cannot report this node's sessions",
     label = "needs `OperationsView`",
@@ -63,6 +165,12 @@ pub trait OperationsView: Send + Sync {
     /// Snapshot every live session on this node, newest activity first is not
     /// guaranteed; callers that need an order sort the result.
     fn sessions(&self) -> Vec<SessionSnapshot>;
+
+    /// Snapshot every live change-stream delivery on this node, of either
+    /// transport; no order is guaranteed. None for a host without streams.
+    fn change_streams(&self) -> Vec<ChangeStreamSnapshot> {
+        Vec::new()
+    }
 }
 
 /// Read side of the open interactive transactions this node holds as their

@@ -196,6 +196,8 @@ pub enum Clause {
     /// `SHOW TRANSACTIONS`: open interactive transactions with their auto-abort
     /// countdown.
     ShowTransactions,
+    /// `SHOW CHANGE STREAMS`: live change-stream deliveries on this node.
+    ShowChangeStreams,
     /// `ALTER TRIGGER <name> { DISABLE | ENABLE | SET EXECUTE … | SET ON ERROR … }`.
     AlterTrigger(AlterTriggerClause),
 

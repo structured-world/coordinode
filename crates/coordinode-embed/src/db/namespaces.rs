@@ -404,6 +404,29 @@ impl coordinode_query::executor::namespaces::NamespaceCatalog for Database {
             })
             .collect())
     }
+
+    fn introspection_scope(
+        &self,
+        actor: Option<&PrincipalId>,
+    ) -> Result<coordinode_core::operations::IntrospectionScope, CatalogFailure> {
+        use coordinode_core::operations::IntrospectionScope;
+        let Some(principal) = actor else {
+            return Ok(IntrospectionScope::everything());
+        };
+        let deployment = self.engine.deployment();
+        if coordinode_storage::engine::access::deployment_rights(deployment, principal)?.admin {
+            return Ok(IntrospectionScope::everything());
+        }
+        let admin = coordinode_storage::engine::access::effective_role(
+            deployment,
+            principal,
+            self.engine.namespace(),
+        )? == Some(coordinode_core::access::NamespaceRole::Admin);
+        Ok(IntrospectionScope {
+            namespace: Some(self.namespace().to_owned()),
+            identities: admin,
+        })
+    }
 }
 
 #[cfg(all(test, feature = "tenancy"))]

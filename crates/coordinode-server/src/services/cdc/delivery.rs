@@ -10,6 +10,7 @@ use prost::Message as _;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc};
 use tonic::Status;
 
+use super::live::LiveStream;
 use crate::proto::replication::cdc::ChangeBatch;
 use crate::proto::session::server_frame::Event;
 use crate::proto::session::{ChangeEventBatch, ServerFrame, SessionError};
@@ -88,7 +89,7 @@ impl Credit {
         self.granted.notify_one();
     }
 
-    fn left(&self) -> u64 {
+    pub(crate) fn left(&self) -> u64 {
         self.left.load(Ordering::Acquire)
     }
 
@@ -107,24 +108,45 @@ impl Credit {
 pub(crate) struct Outgoing<T> {
     item: T,
     _slot: Option<OwnedSemaphorePermit>,
+    /// The batch's end, marked on its stream once the transport takes it: a
+    /// batch queued or dropped is not delivered.
+    delivers: Option<Delivers>,
+}
+
+/// Where a batch ends, for the stream that sent it.
+pub(crate) struct Delivers {
+    pub(crate) stream: Arc<LiveStream>,
+    pub(crate) position: u64,
+    pub(crate) inside_unit: bool,
 }
 
 impl<T> Outgoing<T> {
     /// A message holding no stream's slot: an answer or an error.
     pub(crate) fn free(item: T) -> Self {
-        Self { item, _slot: None }
-    }
-
-    /// A batch holding its stream's slot.
-    fn holding(item: T, slot: OwnedSemaphorePermit) -> Self {
         Self {
             item,
-            _slot: Some(slot),
+            _slot: None,
+            delivers: None,
         }
     }
 
-    /// The message, as the transport takes it: its slot returns.
+    /// A batch holding its stream's slot.
+    fn holding(item: T, slot: OwnedSemaphorePermit, delivers: Option<Delivers>) -> Self {
+        Self {
+            item,
+            _slot: Some(slot),
+            delivers,
+        }
+    }
+
+    /// The message, as the transport takes it: its slot returns, and a batch
+    /// counts as delivered on its stream.
     pub(crate) fn into_inner(self) -> T {
+        if let Some(delivers) = self.delivers {
+            delivers
+                .stream
+                .delivered(delivers.position, delivers.inside_unit);
+        }
         self.item
     }
 }
@@ -234,6 +256,12 @@ impl Delivery {
         }
     }
 
+    /// Whether a session subscription has no credit left: its next read
+    /// waits for a grant. A server stream never does.
+    pub(crate) fn out_of_credit(&self) -> bool {
+        matches!(self, Self::Session { credit, .. } if credit.left() == 0)
+    }
+
     /// Resolves once the client can take nothing more.
     pub(crate) async fn closed(&self) {
         match self {
@@ -296,11 +324,12 @@ impl Delivery {
         slot: OwnedSemaphorePermit,
         entries: u64,
         more: bool,
+        delivers: Option<Delivers>,
     ) -> Result<(), ()> {
         match self {
             // The slot was free: the batch before this one left the channel.
             Self::Stream { tx } => tx
-                .send(Outgoing::holding(Ok(batch), slot))
+                .send(Outgoing::holding(Ok(batch), slot, delivers))
                 .await
                 .map_err(|_| ()),
             Self::Session {
@@ -320,7 +349,7 @@ impl Delivery {
                     })),
                 };
                 frames
-                    .send(Outgoing::holding(Ok(frame), slot))
+                    .send(Outgoing::holding(Ok(frame), slot, delivers))
                     .await
                     .map_err(|_| ())
             }

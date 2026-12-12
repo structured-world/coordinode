@@ -95,6 +95,23 @@ durably. `CancelSubscription` ends the registration: its stream ends with
 `CONSUMER_TERMINATED`, and registering the id again starts a new
 incarnation.
 
+## Who is reading
+
+`SHOW CHANGE STREAMS` lists the change streams the serving member delivers
+now, of both transports, one row each: `transport` (`session` or `stream`),
+`namespace`, `peer`, `principal`, `consumer` (null for an ordinary watch),
+`interest`, `age_ms`, `start`, `delivered` (where the last batch the
+transport took ends; null before the first), `inside_unit`, `applied`,
+`lag` (applied entries past `delivered`, or past `start` before the first
+batch; null when the member does not know what it applied), `credit` (null
+for a server stream) and `waiting` (`credit`, `transport`, `applied` or
+`none`). A batch counts once its transport takes it, not when it is queued;
+a closed stream's row is gone. Delivery is not application: nothing here
+says what the client has applied. A principal sees its namespace's streams,
+and the peer, principal and registration only of its own unless it
+administers the namespace; the deployment's administrator sees every
+namespace. Each member reports its own streams.
+
 ## Errors
 
 | Reason | Code | Meaning |

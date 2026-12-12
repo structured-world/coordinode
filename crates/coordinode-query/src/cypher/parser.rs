@@ -392,6 +392,9 @@ fn build_clause(pair: Pair<'_, Rule>, clauses: &mut Vec<Clause>) -> Result<(), P
         Rule::show_transactions_clause => {
             clauses.push(Clause::ShowTransactions);
         }
+        Rule::show_change_streams_clause => {
+            clauses.push(Clause::ShowChangeStreams);
+        }
         Rule::alter_trigger_clause => {
             let c = build_alter_trigger_clause(pair)?;
             clauses.push(Clause::AlterTrigger(c));

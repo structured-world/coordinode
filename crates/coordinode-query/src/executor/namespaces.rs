@@ -106,6 +106,20 @@ pub trait NamespaceCatalog: Send + Sync {
         &self,
         actor: Option<&PrincipalId>,
     ) -> Result<Vec<NamespaceEntry>, CatalogFailure>;
+
+    /// What of this node's live operations `actor` may see from a statement
+    /// in the namespace the host runs it in: every namespace and identity for
+    /// the deployment's administrator, the statement's namespace for anyone
+    /// else, with the identities behind other principals' streams only for
+    /// that namespace's administrator.
+    ///
+    /// # Errors
+    ///
+    /// The catalog cannot be read.
+    fn introspection_scope(
+        &self,
+        actor: Option<&PrincipalId>,
+    ) -> Result<coordinode_core::operations::IntrospectionScope, CatalogFailure>;
 }
 
 /// The catalog a statement reaches, or the refusal of a host that gave none.

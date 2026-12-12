@@ -223,6 +223,9 @@ fn write_clause(buf: &mut String, clause: &Clause) {
         Clause::ShowTransactions => {
             buf.push_str("SHOW TRANSACTIONS");
         }
+        Clause::ShowChangeStreams => {
+            buf.push_str("SHOW CHANGE STREAMS");
+        }
         Clause::AlterTrigger(c) => {
             buf.push_str("ALTER TRIGGER ");
             buf.push_str(&c.name);

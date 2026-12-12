@@ -1068,12 +1068,6 @@ pub(crate) async fn serve(
         // Orphan blob collection from the config file; the same setter
         // retunes the running collector.
         db.set_blob_gc_policy(blob_gc_policy);
-        // Let SHOW SESSIONS / SHOW TRANSACTIONS read the live registry.
-        // The annotated binding coerces the concrete `Arc<SessionRegistry>`
-        // to the trait object the setter expects.
-        let ops_view: Arc<dyn coordinode_core::operations::OperationsView> =
-            session_registry.clone();
-        db.set_operations_view(ops_view);
         // Extension-op handlers registered by a downstream distribution. The
         // planner resolves an op to its handler by name while building the
         // plan, so this costs nothing on the row path. CE registers none and
@@ -1300,6 +1294,14 @@ pub(crate) async fn serve(
         }
         .with_tuning(cdc_tuning),
     );
+    // Let SHOW SESSIONS / SHOW TRANSACTIONS / SHOW CHANGE STREAMS read this
+    // node's live sessions and change streams, before anything is served.
+    database
+        .write()
+        .set_operations_view(Arc::new(services::cdc::NodeOperations::new(
+            Arc::clone(&session_registry),
+            Arc::clone(&cdc_service),
+        )));
 
     // ClusterService: cluster join/leave lifecycle.
     // Available only in cluster mode (requires a RaftNode).

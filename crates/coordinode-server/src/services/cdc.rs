@@ -31,6 +31,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Code, Request, Response, Status};
 
 use coordinode_core::budget::QueryBudget;
+use coordinode_core::operations::{ChangeStreamTransport, ChangeStreamWait};
 use coordinode_core::schema::label_id::LabelId;
 use coordinode_modality::change_interest::{InterestRefusal, resolve_change_interest};
 use coordinode_modality::{LocalSchemaStore, SchemaStore as _};
@@ -84,9 +85,16 @@ pub struct ChangeEventServiceImpl {
     applied_changes: AppliedSignal,
     /// Read pacing of every stream.
     tuning: CdcStreamTuning,
+    /// The streams delivering now, of either transport.
+    live: Arc<LiveStreams>,
 }
 
 impl ChangeEventServiceImpl {
+    /// Every change stream this node delivers now, of either transport.
+    pub fn change_streams(&self) -> Vec<coordinode_core::operations::ChangeStreamSnapshot> {
+        self.live.snapshot(Some((self.applied)()))
+    }
+
     /// A service streaming shard `shard_id`'s Raft log, applied by `engine`,
     /// from `oplog_dirs` (see `coordinode_raft::storage::raft_oplog_dirs`),
     /// up to `applied`, which `applied_changes` signals moving.
@@ -106,6 +114,7 @@ impl ChangeEventServiceImpl {
             applied,
             applied_changes,
             tuning: CdcStreamTuning::default(),
+            live: Arc::default(),
         }
     }
 
@@ -137,6 +146,34 @@ impl ChangeEventServiceImpl {
             Arc::new(move || node.applied_through()),
             Some(changes),
         ))
+    }
+}
+
+/// This node's live operations as introspection reads them: its client
+/// sessions from their registry and its change streams from the service
+/// that delivers them, both read on demand.
+pub struct NodeOperations {
+    sessions: Arc<coordinode_session::SessionRegistry>,
+    streams: Arc<ChangeEventServiceImpl>,
+}
+
+impl NodeOperations {
+    /// The operations of `sessions` and of the streams `streams` delivers.
+    pub fn new(
+        sessions: Arc<coordinode_session::SessionRegistry>,
+        streams: Arc<ChangeEventServiceImpl>,
+    ) -> Self {
+        Self { sessions, streams }
+    }
+}
+
+impl coordinode_core::operations::OperationsView for NodeOperations {
+    fn sessions(&self) -> Vec<coordinode_core::operations::SessionSnapshot> {
+        self.sessions.sessions()
+    }
+
+    fn change_streams(&self) -> Vec<coordinode_core::operations::ChangeStreamSnapshot> {
+        self.streams.change_streams()
     }
 }
 
@@ -312,8 +349,23 @@ impl ChangeStreamService for ChangeEventServiceImpl {
         // The stream's slot keeps one batch on its way at a time; the
         // channel holds it, or the error that ends the stream.
         let (tx, rx) = mpsc::channel::<Outgoing<Result<ChangeBatch, Status>>>(1);
+        let peer = request
+            .remote_addr()
+            .or_else(|| {
+                request
+                    .extensions()
+                    .get::<coordinode_wire::peer::PeerConnectInfo>()
+                    .and_then(|info| info.remote)
+            })
+            .map(|a| a.to_string())
+            .unwrap_or_default();
         let opened = self
-            .open(&namespace, request.into_inner(), Delivery::Stream { tx })
+            .open(
+                &namespace,
+                &peer,
+                request.into_inner(),
+                Delivery::Stream { tx },
+            )
             .await?;
         // The transport takes each message here, which returns its slot.
         let stream: Pin<Box<dyn tokio_stream::Stream<Item = Result<ChangeBatch, Status>> + Send>> =
@@ -473,11 +525,27 @@ impl ChangeEventServiceImpl {
     pub(crate) async fn open(
         &self,
         namespace: &str,
+        peer: &str,
         req: SubscribeRequest,
         delivery: Delivery,
     ) -> Result<Opened, Status> {
         let shard_id = self.shard_id;
         let ordinary = req.consumer_id.is_empty();
+        // What the stream is listed as while it delivers, from what the open
+        // knows before it moves the request and the delivery on.
+        let (transport, credit) = match &delivery {
+            Delivery::Stream { .. } => (ChangeStreamTransport::Stream, None),
+            Delivery::Session { credit, .. } => {
+                (ChangeStreamTransport::Session, Some(Arc::clone(credit)))
+            }
+        };
+        let listed = Listed {
+            transport,
+            namespace: namespace.to_owned(),
+            peer: peer.to_owned(),
+            consumer: (!ordinary).then(|| req.consumer_id.clone()),
+            credit,
+        };
         if ordinary && (req.incarnation != 0 || req.retention.is_some()) {
             return Err(Status::invalid_argument(
                 "an incarnation or a retention policy belongs to a named registration: \
@@ -515,7 +583,7 @@ impl ChangeEventServiceImpl {
                     .change_cursor_at((self.applied)(), interest)
                     .map_err(|e| Status::internal(format!("change cursor: {e}")))?,
             };
-            return self.start(engine, cursor, None, delivery).await;
+            return self.start(engine, cursor, None, delivery, listed).await;
         }
 
         let registry = self.registry.clone();
@@ -561,7 +629,7 @@ impl ChangeEventServiceImpl {
             registry,
             handle,
         };
-        self.start(engine, cursor, Some(registration), delivery)
+        self.start(engine, cursor, Some(registration), delivery, listed)
             .await
     }
 
@@ -573,6 +641,7 @@ impl ChangeEventServiceImpl {
         cursor: ChangeCursor,
         registration: Option<Registration>,
         delivery: Delivery,
+        listed: Listed,
     ) -> Result<Opened, Status> {
         let opened = Opened {
             incarnation: registration.as_ref().map(|r| r.handle.incarnation()),
@@ -583,7 +652,17 @@ impl ChangeEventServiceImpl {
             return Ok(opened);
         }
         let follower = engine.follow_changes_log(&self.oplog_dirs, cursor.interest());
+        let live = self.live.start(LiveStreamInfo {
+            transport: listed.transport,
+            namespace: listed.namespace,
+            peer: listed.peer,
+            consumer: listed.consumer,
+            interest: render_interest(&engine, cursor.interest()),
+            start: cursor.position(),
+            credit: listed.credit,
+        });
         tokio::spawn(stream_consumer(StreamState {
+            live,
             engine,
             registration,
             cursor,
@@ -661,6 +740,46 @@ impl ChangeEventServiceImpl {
     }
 }
 
+/// What a stream is listed as while it delivers, known at its open.
+struct Listed {
+    transport: ChangeStreamTransport,
+    namespace: String,
+    peer: String,
+    consumer: Option<String>,
+    credit: Option<Arc<Credit>>,
+}
+
+/// `interest` as `SHOW CHANGE STREAMS` reports it: the labels and
+/// relationship types it follows by name (`*` for all), and blobs when it
+/// follows them. A label the catalog no longer names shows by its id.
+fn render_interest(engine: &StorageEngine, interest: &Interest) -> String {
+    let store = LocalSchemaStore::new(engine);
+    let labels = match interest.labels() {
+        None => "*".to_owned(),
+        Some(ids) => ids
+            .iter()
+            .map(|&id| {
+                store
+                    .label_name(id)
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| format!("#{}", id.get()))
+            })
+            .collect::<Vec<_>>()
+            .join(","),
+    };
+    let edge_types = match interest.edge_types() {
+        None => "*".to_owned(),
+        Some(types) => types
+            .iter()
+            .map(|t| String::from_utf8_lossy(t).into_owned())
+            .collect::<Vec<_>>()
+            .join(","),
+    };
+    let blobs = if interest.blobs() { " blobs" } else { "" };
+    format!("labels [{labels}] types [{edge_types}]{blobs}")
+}
+
 /// What an opened stream tells its client before any batch.
 pub(crate) struct Opened {
     /// The registration's incarnation; `None` for an ordinary watch.
@@ -691,6 +810,9 @@ impl Registration {
 
 /// Everything one stream's task owns.
 struct StreamState {
+    /// The stream's place among those delivering now, given up as the task
+    /// ends.
+    live: LiveGuard,
     engine: Arc<StorageEngine>,
     /// The registration a named stream reads as; `None` for an ordinary
     /// watch, which owns nothing on the source.
@@ -756,6 +878,9 @@ async fn stream_consumer(mut s: StreamState) {
         // credit. A write to the registration wakes the wait, so one that
         // ended it is refused above without credit being granted; nothing
         // is taken from the credit by waiting.
+        if s.delivery.out_of_credit() {
+            s.live.stream().waits(ChangeStreamWait::Credit);
+        }
         let room = tokio::select! {
             room = s.delivery.room(s.tuning.batch_size.get()) => room,
             () = Registration::changed(&mut s.registration) => continue,
@@ -765,6 +890,9 @@ async fn stream_consumer(mut s: StreamState) {
         };
         // The stream's slot, before anything of the next batch is read: the
         // batch before it has left for the transport.
+        if s.slot.available_permits() == 0 {
+            s.live.stream().waits(ChangeStreamWait::Transport);
+        }
         let slot = tokio::select! {
             slot = s.delivery.slot(&s.slot) => slot,
             () = Registration::changed(&mut s.registration) => continue,
@@ -772,6 +900,7 @@ async fn stream_consumer(mut s: StreamState) {
         let Some(slot) = slot else {
             break;
         };
+        s.live.stream().waits(ChangeStreamWait::Nothing);
 
         let read_from = s.cursor.position();
         let until = (s.applied)();
@@ -845,11 +974,24 @@ async fn stream_consumer(mut s: StreamState) {
         // moves the cursor, so a client whose interest matches little can
         // acknowledge past them. A read that found nothing gives its slot
         // back.
-        if !caught_up && s.delivery.send(batch, slot, entries, more).await.is_err() {
+        // Delivered once the transport takes it: entries before the cursor,
+        // the one it stopped inside excepted.
+        let delivers = Delivers {
+            stream: Arc::clone(s.live.stream()),
+            position: s.cursor.position(),
+            inside_unit: !s.cursor.at_entry_start(),
+        };
+        if !caught_up
+            && s.delivery
+                .send(batch, slot, entries, more, Some(delivers))
+                .await
+                .is_err()
+        {
             break;
         }
 
         if caught_up {
+            s.live.stream().waits(ChangeStreamWait::Applied);
             // Sleep until an entry applies, a write to the registration
             // applies, or the client leaves. A stream reads: it writes
             // nothing to the registry or the log while it waits.
@@ -1175,7 +1317,10 @@ fn event_to_proto(
 }
 
 mod delivery;
+mod live;
+use delivery::Delivers;
 pub(crate) use delivery::{Credit, Delivery, Outgoing, SessionEnd, Subscriptions, session_error};
+use live::{LiveGuard, LiveStreamInfo, LiveStreams};
 
 #[cfg(test)]
 #[allow(clippy::expect_used, clippy::panic)]

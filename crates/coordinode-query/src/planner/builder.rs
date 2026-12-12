@@ -970,6 +970,7 @@ fn apply_clause(current: Option<LogicalOp>, clause: &Clause) -> Result<LogicalOp
         Clause::ShowTriggers => Ok(LogicalOp::ShowTriggers),
         Clause::ShowSessions => Ok(LogicalOp::ShowSessions),
         Clause::ShowTransactions => Ok(LogicalOp::ShowTransactions),
+        Clause::ShowChangeStreams => Ok(LogicalOp::ShowChangeStreams),
         Clause::AlterTrigger(c) => Ok(LogicalOp::AlterTrigger {
             clause: lower_alter_trigger(c),
         }),
