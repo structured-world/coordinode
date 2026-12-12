@@ -29,11 +29,17 @@ permissions:
 jobs:
   publish:
     name: Publish results
+    # A manual bench run, or CI on a release-plz branch's pull request: a
+    # manual CI run has no release candidate and so no bench results, and an
+    # ordinary pull request's run needs no runner here at all.
     if: >-
       github.event.workflow_run.conclusion == 'success'
       && github.event.workflow_run.head_repository.full_name == github.repository
-      && (github.event.workflow_run.event == 'workflow_dispatch'
-          || github.event.workflow_run.event == 'pull_request')
+      && ((github.event.workflow_run.name == 'bench'
+           && github.event.workflow_run.event == 'workflow_dispatch')
+          || (github.event.workflow_run.name == 'CI'
+              && github.event.workflow_run.event == 'pull_request'
+              && startsWith(github.event.workflow_run.head_branch, 'release-plz-')))
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -82,38 +88,34 @@ jobs:
 
       - name: Collect the run's results
         if: env.PUBLISH == 'true'
+        # One directory per artifact: two cells can write a report of one
+        # name, which a merged download would keep only once.
         uses: actions/download-artifact@v4
         with:
           run-id: ${{ github.event.workflow_run.id }}
           github-token: ${{ github.token }}
           pattern: bench-${{ github.event.workflow_run.head_sha }}-*
           path: downloaded
-          merge-multiple: true
+          merge-multiple: false
+
+      - uses: actions/setup-node@v4
+        if: env.PUBLISH == 'true'
+        with:
+          node-version: current
 
       - name: Keep only the expected result files
         if: env.PUBLISH == 'true'
-        # A result is `vector/<dataset>/<name>.json` and parses as JSON;
-        # anything else in the artifacts stays out.
+        # The default branch's own script: each `vector/<dataset>/<name>.json`
+        # that parses, named with its cell; the release candidate's run must
+        # hold the release matrix whole.
+        env:
+          SOURCE_SHA: ${{ github.event.workflow_run.head_sha }}
+          RELEASE: ${{ github.event.workflow_run.event == 'pull_request' }}
         run: |
           set -euo pipefail
-          mkdir -p bench-results
-          found=0
-          while IFS= read -r -d '' file; do
-            rel="${file#downloaded/}"
-            if [[ ! "$rel" =~ ^vector/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+\.json$ ]]; then
-              echo "::warning::left out $rel: not a result path"
-              continue
-            fi
-            jq -e . "$file" > /dev/null || { echo "::error::$rel does not parse as JSON"; exit 1; }
-            mkdir -p "bench-results/$(dirname "$rel")"
-            cp "$file" "bench-results/$rel"
-            found=$((found + 1))
-          done < <(find downloaded -type f -print0)
-          echo "results kept: $found"
-          if [ "$found" -eq 0 ]; then
-            echo "::error::the run's artifacts held no result"
-            exit 1
-          fi
+          flags=()
+          if [ "$RELEASE" = true ]; then flags+=(--release); fi
+          node scripts/collect-bench-results.ts downloaded bench-results "$SOURCE_SHA" "${flags[@]}"
 
       - name: Push results to bench-data branch
         if: env.PUBLISH == 'true'
