@@ -86,6 +86,37 @@ fn quiet_capped(id: &str, dir: &std::path::Path, limit: u64) -> StorageConfig {
 /// Rows put between the flushes that carry a fill to disk.
 const FILL_BATCH: u32 = 512;
 
+/// Incompressible bytes of a row of the bulk of a fill: 4 KiB, distinct per
+/// `i`. The bulk only brings the store near its limit; the rows that meet
+/// the limit are the 64-byte ones.
+fn bulk(i: u32) -> Vec<u8> {
+    (0..64u32)
+        .flat_map(|k| incompressible(i.wrapping_mul(64).wrapping_add(k)))
+        .collect()
+}
+
+/// Bulk rows put between flushes: about the bytes of [`FILL_BATCH`] small
+/// rows.
+const BULK_BATCH: u32 = 8;
+
+/// Put bulk rows into `part`, numbered from `from`, flushing every
+/// [`BULK_BATCH`], until a row or a flush is refused for room; returns how
+/// many rows were accepted.
+fn bulk_from(engine: &StorageEngine, part: Partition, prefix: &str, from: u32) -> u32 {
+    for i in from..from + 1_000_000 {
+        let key = format!("{prefix}{i:010}");
+        match engine.put(part, key.as_bytes(), &bulk(i)) {
+            Ok(()) => {}
+            Err(StorageError::CapacityExhausted { .. }) => return i - from,
+            Err(other) => panic!("unexpected refusal: {other:?}"),
+        }
+        if (i - from + 1).is_multiple_of(BULK_BATCH) && refused_for_room(&engine.persist()) {
+            return i - from + 1;
+        }
+    }
+    panic!("the footprint never refused a bulk row");
+}
+
 /// Whether `persisted` failed for want of room on a capped endpoint.
 fn refused_for_room(persisted: &Result<(), StorageError>) -> bool {
     match persisted {
@@ -96,12 +127,20 @@ fn refused_for_room(persisted: &Result<(), StorageError>) -> bool {
     }
 }
 
-/// Put incompressible rows into `part`, numbered from `from`, flushing them
-/// to disk every [`FILL_BATCH`] rows, until the footprint refuses a row or
+/// Put incompressible rows into `part`, numbered from `from` with no gap,
+/// flushing them to disk as they go, until the footprint refuses a row or
 /// the files reach the limit and a flush is refused; returns how many were
-/// accepted. A row a memtable holds takes no disk until it is flushed, so
-/// the flushes are what fill the endpoint. Any other error fails the test.
+/// accepted. The bulk goes in [`bulk`] rows; the rows that meet the limit
+/// are 64 bytes, put every [`FILL_BATCH`] between flushes, so the limit is
+/// met at the granularity of a small row. A row a memtable holds takes no
+/// disk until it is flushed, so the flushes are what fill the endpoint. Any
+/// other error fails the test.
 fn fill_from(engine: &StorageEngine, part: Partition, prefix: &str, from: u32) -> u32 {
+    let bulked = bulk_from(engine, part, prefix, from);
+    bulked + small_from(engine, part, prefix, from + bulked)
+}
+
+fn small_from(engine: &StorageEngine, part: Partition, prefix: &str, from: u32) -> u32 {
     for i in from..from + 1_000_000 {
         let key = format!("{prefix}{i:010}");
         match engine.put(part, key.as_bytes(), &incompressible(i)) {
@@ -1139,7 +1178,8 @@ fn delete_on_full_endpoint_rejects() {
             .get(Partition::Node, b"node:0:0000000042")
             .expect("get")
             .as_deref(),
-        Some(&incompressible(42)[..]),
+        // Row 42 is one of the fill's bulk rows.
+        Some(&bulk(42)[..]),
         "the refused delete left the row"
     );
     store_write_lands(&engine);
