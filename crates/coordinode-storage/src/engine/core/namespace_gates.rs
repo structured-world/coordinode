@@ -136,12 +136,11 @@ impl Deployment {
     /// removed once nothing works in them, without waiting for it: a turn in
     /// flight takes the removal over.
     pub(super) fn retire_namespace(&self, id: NamespaceId) {
-        let dirs = namespace_dirs(&self.endpoints, id);
         let closing = {
             let mut table = self.namespace_gates.table.lock();
             if let Some(set) = self.coordinator.sets().remove(id) {
                 drop(table);
-                set.retire_on_drop(dirs, &self.reaper);
+                set.retire_on_drop(&self.reaper);
                 return;
             }
             match table.by_namespace.get_mut(&id) {
@@ -154,10 +153,19 @@ impl Deployment {
                     .remove(&id)
                     .map(|gate| gate.closing)
                     .unwrap_or_default(),
-                None => Vec::new(),
+                // Not opened by this store since it opened: what an earlier
+                // run left lies on disk, and a namespace never opened has
+                // nothing to remove.
+                None if namespace_dirs(&self.endpoints, id)
+                    .iter()
+                    .any(|dir| dir.exists()) =>
+                {
+                    Vec::new()
+                }
+                None => return,
             }
         };
-        self.reaper.remove_once_closed(closing, dirs);
+        self.reaper.remove_once_closed(id, closing);
     }
 }
 
@@ -206,10 +214,7 @@ impl Turn<'_> {
                     // directories once they let go, not the turn's end.
                     gate.dropped = false;
                     drop(table);
-                    set.retire_on_drop(
-                        namespace_dirs(&deployment.endpoints, self.namespace),
-                        &deployment.reaper,
-                    );
+                    set.retire_on_drop(&deployment.reaper);
                     return Err(StorageError::UnknownNamespace {
                         namespace: self.namespace,
                     });
@@ -260,10 +265,9 @@ impl Drop for Turn<'_> {
         };
         gates.turn_ended.notify_all();
         if let Some(closing) = removal {
-            self.deployment.reaper.remove_once_closed(
-                closing,
-                namespace_dirs(&self.deployment.endpoints, self.namespace),
-            );
+            self.deployment
+                .reaper
+                .remove_once_closed(self.namespace, closing);
         }
     }
 }

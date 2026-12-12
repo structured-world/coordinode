@@ -1528,6 +1528,7 @@ impl Deployment {
         let mut namespace_sets: std::collections::BTreeMap<NamespaceId, SetTrees> =
             std::collections::BTreeMap::new();
         let reaper = Arc::new(crate::engine::namespace_reaper::Reaper::start(
+            config.endpoints.clone(),
             footprints.clone(),
         )?);
         let (mut to_open, listed_all) = namespace_open::namespaces_on_disk(&config.endpoints);
@@ -1540,7 +1541,7 @@ impl Deployment {
                 // nothing reads it again. A drop whose files are already gone
                 // leaves nothing to hand over, unless the listing could not
                 // tell.
-                reaper.remove_once_closed(Vec::new(), namespace_dirs(&config.endpoints, id));
+                reaper.remove_once_closed(id, Vec::new());
             }
         }
         for id in to_open {
@@ -1932,7 +1933,7 @@ impl Deployment {
                 && let Some(set) = namespace_sets.remove(&id)
             {
                 // Its trees close and its directories go behind the open.
-                set.retire_on_drop(namespace_dirs(&config.endpoints, id), &reaper);
+                set.retire_on_drop(&reaper);
             }
         }
 
@@ -3428,7 +3429,14 @@ impl Deployment {
     /// tests of what a drop does before its files go.
     #[cfg(any(test, feature = "test-faults"))]
     pub fn hold_namespace_removals(&self, held: bool) {
-        self.reaper.hold(held);
+        self.reaper.hold_removals(held);
+    }
+
+    /// Hold the close of dropped namespaces' trees back while `held`. For
+    /// tests of what a drop does before its trees close.
+    #[cfg(any(test, feature = "test-faults"))]
+    pub fn hold_namespace_closes(&self, held: bool) {
+        self.reaper.hold_closes(held);
     }
 
     /// Whether namespace `namespace`'s set is open in the engine now. For
@@ -11972,7 +11980,7 @@ fn acknowledge_table_repair(set: &SetTrees, table: &str) -> StorageResult<bool> 
 
 /// Namespace `id`'s directory under each of `endpoints`: where its trees,
 /// on whichever tier they were placed, and its tables lie.
-fn namespace_dirs(endpoints: &[EndpointConfig], id: NamespaceId) -> Vec<PathBuf> {
+pub(crate) fn namespace_dirs(endpoints: &[EndpointConfig], id: NamespaceId) -> Vec<PathBuf> {
     let set = Scope::Namespace(id).dir();
     endpoints
         .iter()

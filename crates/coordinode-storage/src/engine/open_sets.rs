@@ -67,9 +67,9 @@ pub struct SetTrees {
     storage: Arc<RwLock<coordinode_core::namespace::NamespaceStorage>>,
 }
 
-/// What a dropped namespace's set removes when it goes.
+/// Who closes a dropped namespace's set and removes its directories when it
+/// goes.
 struct Retire {
-    dirs: Vec<std::path::PathBuf>,
     reaper: Arc<crate::engine::namespace_reaper::Reaper>,
 }
 
@@ -78,16 +78,19 @@ impl Drop for SetTrees {
         let Some(retire) = self.retire.get_mut().take() else {
             return;
         };
+        let Scope::Namespace(id) = self.scope else {
+            return;
+        };
         // The trees go to the reaper, which closes them (a close flushes and
         // records itself) and removes the directories once the last of them
         // no longer works in them, behind whoever let go of the set last.
         let trees: Vec<AnyTree> = self.trees.iter_mut().filter_map(Option::take).collect();
         self.installations = None;
         retire.reaper.close(
+            id,
             trees,
             #[cfg(feature = "columnar")]
             self.columnar.take(),
-            retire.dirs,
         );
     }
 }
@@ -244,13 +247,8 @@ impl SetTrees {
 
     /// Have the set remove `dirs`, its namespace's directories, once it
     /// goes: its namespace was dropped.
-    pub(crate) fn retire_on_drop(
-        &self,
-        dirs: Vec<std::path::PathBuf>,
-        reaper: &Arc<crate::engine::namespace_reaper::Reaper>,
-    ) {
+    pub(crate) fn retire_on_drop(&self, reaper: &Arc<crate::engine::namespace_reaper::Reaper>) {
         *self.retire.lock() = Some(Retire {
-            dirs,
             reaper: Arc::clone(reaper),
         });
     }

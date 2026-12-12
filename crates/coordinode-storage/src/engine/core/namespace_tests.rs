@@ -408,7 +408,7 @@ fn a_drop_of_an_open_namespace_leaves_its_close_to_the_reaper() {
     };
     let a_dir = dir.path().join(Scope::Namespace(a).dir());
 
-    deployment.hold_namespace_removals(true);
+    deployment.hold_namespace_closes(true);
     deployment.drop_namespace("a").expect("drop a");
     assert!(matches!(
         deployment.engine(a),
@@ -435,7 +435,7 @@ fn a_drop_of_an_open_namespace_leaves_its_close_to_the_reaper() {
         Some(&11u32.to_le_bytes()[..])
     );
 
-    deployment.hold_namespace_removals(false);
+    deployment.hold_namespace_closes(false);
     assert!(
         removed_once_closed(&a_dir),
         "the dropped namespace's trees stay: {:?}",
@@ -520,10 +520,63 @@ fn a_reopen_hands_over_no_drop_whose_files_are_gone() {
     }
     let (deployment, _) = open_deployment(&config);
     assert_eq!(
-        deployment.reaper.handed(),
+        deployment.reaper.made_ready(),
         0,
         "the open queued drops already gone"
     );
+}
+
+/// With the removal itself held, one name created, used and dropped again
+/// and again closes every old incarnation's trees and another namespace is
+/// served; the old directories stay, still charged, until the removal is
+/// let go, which takes them all without another drop, and the live
+/// incarnation stays whole. Bug prevented: a removal stuck behind the file
+/// system held every later drop's trees open with it.
+#[test]
+fn a_held_removal_holds_no_later_drops_trees_open() {
+    let dir = TempDir::new().expect("tmp");
+    let (deployment, oracle) = open_deployment(&durable_cfg(&dir));
+    let b = deployment.create_namespace("b").expect("create b");
+    deployment.hold_namespace_removals(true);
+    let mut old = Vec::new();
+    for round in 0..3u8 {
+        let a = deployment.create_namespace("a").expect("create a");
+        let watched = {
+            let engine = deployment.engine(a).expect("a");
+            commit(&engine, &oracle, vec![put(b"k", &[round])]);
+            engine.persist().expect("persist");
+            engine.tree(Partition::Node).expect("a's tree").downgrade()
+        };
+        deployment.drop_namespace("a").expect("drop a");
+        old.push((dir.path().join(Scope::Namespace(a).dir()), watched));
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while old.iter().any(|(_, watched)| watched.upgrade().is_some()) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "an old incarnation's trees stay open behind the held removal"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let other = deployment.engine(b).expect("b");
+    commit(&other, &oracle, vec![put(b"k", b"b")]);
+    assert_eq!(node(&other, b"k").as_deref(), Some(&b"b"[..]));
+    for (dir, _) in &old {
+        assert!(dir.exists(), "a removal ran while held");
+    }
+    let live = deployment.create_namespace("a").expect("the name again");
+    let engine = deployment.engine(live).expect("live a");
+    commit(&engine, &oracle, vec![put(b"k", b"live")]);
+
+    deployment.hold_namespace_removals(false);
+    for (dir, _) in &old {
+        assert!(
+            removed_once_closed(dir),
+            "an old incarnation's files stay: {:?}",
+            walk(dir)
+        );
+    }
+    assert_eq!(node(&engine, b"k").as_deref(), Some(&b"live"[..]));
 }
 
 /// A storage settings change and a scan read-ahead change reaching one open
