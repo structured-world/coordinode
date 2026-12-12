@@ -647,9 +647,21 @@ fn a_build_finishes_under_writes_that_never_pause() {
 /// without the node.
 #[test]
 fn a_write_during_the_scan_is_in_the_graph_before_the_index_is_ready() {
+    // Past the first progress report (a thousand nodes), so the write lands
+    // mid-scan.
+    write_during_the_scan_is_in_the_graph_before_ready(1500);
+}
+
+/// The same over a scan long enough for many progress reports.
+#[test]
+fn a_write_during_a_long_scan_is_in_the_graph_before_the_index_is_ready() {
+    write_during_the_scan_is_in_the_graph_before_ready(5000);
+}
+
+fn write_during_the_scan_is_in_the_graph_before_ready(n: u64) {
     let fx = fixture();
     let v = |id: u64| [1.0, id as f32, (id % 7) as f32];
-    for id in 1..=5000u64 {
+    for id in 1..=n {
         fx.apply_doc_at(id, v(id), fx.oracle.next().as_raw());
     }
     let hnsw = fx.registry.get("Doc", "embedding").expect("hnsw");
@@ -679,7 +691,7 @@ fn a_write_during_the_scan_is_in_the_graph_before_the_index_is_ready() {
                 );
                 break;
             }
-            if !held_ready && graph.len() >= 5000 {
+            if !held_ready && graph.len() >= n as usize {
                 // The scan is in; a correct build now waits on this read.
                 held_ready = true;
                 let settle = Instant::now() + Duration::from_secs(2);

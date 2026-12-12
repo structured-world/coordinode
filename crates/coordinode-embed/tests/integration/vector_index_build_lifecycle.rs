@@ -150,10 +150,20 @@ fn node_ids_from(db: &mut Database, from: usize) -> Vec<(usize, u64)> {
 /// for reasons unrelated to whether the build kept the write.
 #[test]
 fn every_write_across_a_build_is_in_the_index() {
-    const N: usize = 6000;
+    writes_across_a_build_are_in_the_index(1000);
+}
+
+/// The same at scale: a build long enough for many statements to commit on
+/// both sides of the handover.
+#[test]
+fn every_write_across_a_long_build_is_in_the_index() {
+    writes_across_a_build_are_in_the_index(6000);
+}
+
+fn writes_across_a_build_are_in_the_index(n: usize) {
     let dir = tempfile::tempdir().expect("tempdir");
     let mut db = Database::open(dir.path()).expect("open db");
-    for start in (0..N).step_by(500) {
+    for start in (0..n).step_by(500) {
         create_items(&mut db, start..start + 500);
     }
     db.execute_cypher(
@@ -163,7 +173,7 @@ fn every_write_across_a_build_is_in_the_index() {
     )
     .expect("create vector index");
 
-    let mut late = N;
+    let mut late = n;
     // The first writes land while the build is held, so some are written
     // during it however fast the machine builds; the rest go on until the
     // build is done.
@@ -188,8 +198,8 @@ fn every_write_across_a_build_is_in_the_index() {
         late += 20;
     }
 
-    let ids = node_ids_from(&mut db, N);
-    assert_eq!(ids.len(), late - N, "every row written is in the store");
+    let ids = node_ids_from(&mut db, n);
+    assert_eq!(ids.len(), late - n, "every row written is in the store");
     let registry = db.vector_index_registry();
     // The embedded database keeps its nodes on shard 1.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
@@ -212,7 +222,7 @@ fn every_write_across_a_build_is_in_the_index() {
         missing.is_empty(),
         "{} of {} vectors written across the build are not in the index: {missing:?}",
         missing.len(),
-        late - N
+        late - n
     );
     let plan = db
         .explain_cypher(&format!(
