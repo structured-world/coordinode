@@ -193,14 +193,18 @@ fn folded(db: &Database) -> bool {
 
 /// Wait up to thirty seconds for the parts of the changes made to be folded:
 /// a fold is background work, which a slow shared CI host runs late. The
-/// failure names the change waited for and what is left.
+/// failure names the change waited for and what is left, read in the same
+/// look that found it unfolded.
 fn await_folded_after(db: &Database, change: &str) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-    while !folded(db) {
+    loop {
+        let left = unfolded(db);
+        if left.is_empty() {
+            return;
+        }
         assert!(
             std::time::Instant::now() < deadline,
-            "parts left unfolded after {change}: {:?}",
-            unfolded(db)
+            "parts left unfolded after {change}: {left:?}"
         );
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
@@ -565,6 +569,17 @@ fn a_change_waits_for_the_text_index_to_follow_it() {
 /// later one.
 #[test]
 fn an_implication_changed_there_and_back_answers_each_state() {
+    // What stops a fold the certification runs on its own threads is
+    // logged there: printed into the test's output, a late fold shows why.
+    // Process-wide, so the certification's threads log through it; a
+    // subscriber already set by another test of this process serves as well.
+    if let Err(already) = tracing_subscriber::fmt()
+        .with_env_filter("coordinode_query::index::lifecycle::certify=warn")
+        .with_test_writer()
+        .try_init()
+    {
+        eprintln!("certification warnings go to the subscriber already set: {already}");
+    }
     let dirs = (
         tempfile::tempdir().expect("tempdir"),
         tempfile::tempdir().expect("tempdir"),
@@ -583,13 +598,16 @@ fn an_implication_changed_there_and_back_answers_each_state() {
     }
     let mut with_task = things_holding(dirs.1.path(), &["rust graph", "rust rust tools"]);
     let mut without = things_holding(dirs.2.path(), &["rust graph"]);
-    for (alter, carriers) in [
+    for (step, (alter, carriers)) in [
         ("ALTER NODE TYPE Task SET IMPLIES (Thing)", 2),
         ("ALTER NODE TYPE Task SET IMPLIES ()", 1),
         ("ALTER NODE TYPE Task SET IMPLIES (Thing)", 2),
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         db.execute_cypher(alter).expect(alter);
-        await_folded_after(&db, alter);
+        await_folded_after(&db, &format!("step {} ({alter})", step + 1));
         let in_force = coordinode_query::index::membership::label_carriers(db.engine(), "Thing")
             .expect("carriers");
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
