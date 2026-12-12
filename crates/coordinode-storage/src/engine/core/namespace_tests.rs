@@ -256,25 +256,48 @@ fn a_namespace_held_opening_holds_no_other_namespace_back() {
     }
     close_idle(&deployment, &[a, b]);
 
+    // Each step the other work passes, with when; then what it read.
+    enum Progress {
+        Step(&'static str, std::time::Duration),
+        Done(Option<Vec<u8>>),
+    }
     let (done, finished) = std::sync::mpsc::channel();
     // What arrived while `a` was held, taken before it is let go: a result
     // arriving only after the release is a wait, not a pass.
     let while_held = std::thread::scope(|scope| {
         let held = deployment.hold_namespace_opening(a);
         scope.spawn(|| {
-            let b = deployment.engine(b).expect("b opens");
-            let kept = node(&b, b"k");
-            let c = deployment.create_namespace("c").expect("create c");
-            drop(deployment.engine(c).expect("c opens"));
-            deployment.drop_namespace("c").expect("drop c");
+            let started = std::time::Instant::now();
             // The receiver may have stopped waiting already.
-            let _ = done.send(kept);
+            let step = |name| drop(done.send(Progress::Step(name, started.elapsed())));
+            let b = deployment.engine(b).expect("b opens");
+            step("b opened");
+            let kept = node(&b, b"k");
+            step("b read");
+            let c = deployment.create_namespace("c").expect("create c");
+            step("c created");
+            drop(deployment.engine(c).expect("c opens"));
+            step("c opened");
+            deployment.drop_namespace("c").expect("drop c");
+            step("c dropped");
+            let _ = done.send(Progress::Done(kept));
         });
-        let arrived = finished.recv_timeout(std::time::Duration::from_secs(10));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut steps = Vec::new();
+        let arrived = loop {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            match finished.recv_timeout(left) {
+                Ok(Progress::Step(name, at)) => steps.push((name, at)),
+                Ok(Progress::Done(kept)) => break Ok(kept),
+                Err(_) => break Err(steps),
+            }
+        };
         drop(held);
         arrived
     });
-    let kept = while_held.expect("the other namespaces' work waited for the held one");
+    let kept = while_held.unwrap_or_else(|steps| {
+        panic!("the other namespaces' work waited for the held one; steps passed: {steps:?}")
+    });
     assert_eq!(kept.as_deref(), Some(&b"kept"[..]));
     let again = deployment.engine(a).expect("a opens once let go");
     assert_eq!(node(&again, b"k").as_deref(), Some(&b"kept"[..]));
