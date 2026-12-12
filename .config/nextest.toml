@@ -107,6 +107,7 @@ default-filter = '''not (
       + test(=integration::label_lookup::crash_child_scans_labels_then_aborts)
       + test(=integration::label_lookup::a_lookup_in_use_at_a_kill_serves_after_the_restart)
       + test(=integration::owned_footprint::footprint_child_fills_then_aborts)
+      + test(=integration::owned_footprint::sequential_writes_stop_before_the_footprint_passes_the_cap)
       + test(=integration::owned_footprint::a_full_store_killed_reopens_inside_the_cap_with_its_writes)
       + test(=integration::temporal_node_reads::temporal_ownership_crash_child_writes_then_aborts)
       + test(=integration::temporal_node_reads::temporal_ownership_is_restored_after_a_kill)

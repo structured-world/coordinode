@@ -198,6 +198,36 @@ fn overallocated(root: &Path) -> Vec<(std::path::PathBuf, u64, u64)> {
     out
 }
 
+/// Writes one at a time up to the first the cap refuses: every acknowledged
+/// write already fits with what it grows, the refusal is the typed capacity
+/// error and leaves nothing of the refused write, reads go on, and the
+/// database closed and reopened stays inside the cap with exactly the
+/// acknowledged writes.
+#[test]
+fn the_first_refused_write_leaves_the_store_within_the_cap_and_whole() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = Database::open_with_config(capped(dir.path())).unwrap();
+    assert_within(dir.path(), "open");
+    let accepted = fill(&mut db, dir.path(), 0);
+    assert!(accepted > 0, "no write fitted under {LIMIT}");
+    assert_eq!(
+        count(&mut db),
+        accepted as i64,
+        "the refused write left nothing, and reads go on"
+    );
+    assert_accounted(&db, dir.path(), "refused");
+    drop(db);
+    assert_within(dir.path(), "close");
+    let mut db = Database::open_with_config(capped(dir.path())).unwrap();
+    assert_within(dir.path(), "reopen");
+    assert_accounted(&db, dir.path(), "reopen");
+    assert_eq!(
+        count(&mut db),
+        accepted as i64,
+        "every acknowledged write survives, and nothing else"
+    );
+}
+
 /// Writes one at a time until the cap refuses one: every acknowledged write
 /// already fits with what it grows (journal, memtable flush, metadata), the
 /// refusal is the typed capacity error, and closing and reopening the full
