@@ -13407,7 +13407,8 @@ fn sync_dir(dir: &Path) -> StorageResult<()> {
 /// them too, and the threads it could start take the rest beside it. A
 /// thread the OS refuses only leaves more to the caller; nothing is skipped.
 /// Every barrier runs to its end before this returns, whatever the others
-/// did; the first failure, or a panic as a failure, is returned.
+/// did; the first failure is returned. A build that unwinds returns a
+/// barrier's panic as a failure too; one that aborts on a panic stops there.
 fn barriers_side_by_side<T: Sync>(
     items: &[T],
     workers: usize,
