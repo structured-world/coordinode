@@ -497,6 +497,35 @@ fn a_reopen_serves_before_a_dropped_namespaces_files_go() {
     assert_eq!(node(&engine, b"k").as_deref(), Some(&b"new"[..]));
 }
 
+/// A reopen hands the reaper only dropped namespaces whose files are still
+/// on disk: drops whose files are gone leave it nothing. Bug prevented: the
+/// open queued a removal for every drop the catalog ever recorded.
+#[test]
+fn a_reopen_hands_over_no_drop_whose_files_are_gone() {
+    let dir = TempDir::new().expect("tmp");
+    let config = durable_cfg(&dir);
+    {
+        let (deployment, oracle) = open_deployment(&config);
+        for name in ["a", "b", "c"] {
+            let id = deployment.create_namespace(name).expect("create");
+            let engine = deployment.engine(id).expect("open");
+            commit(&engine, &oracle, vec![put(b"k", b"v")]);
+            engine.persist().expect("persist");
+            drop(engine);
+            deployment.drop_namespace(name).expect("drop");
+            assert!(removed_once_closed(
+                &dir.path().join(Scope::Namespace(id).dir())
+            ));
+        }
+    }
+    let (deployment, _) = open_deployment(&config);
+    assert_eq!(
+        deployment.reaper.handed(),
+        0,
+        "the open queued drops already gone"
+    );
+}
+
 /// A storage settings change and a scan read-ahead change reaching one open
 /// namespace at once take turns at its trees' runtime settings, and both
 /// stay: the trees scan with the new limit and the next table is written

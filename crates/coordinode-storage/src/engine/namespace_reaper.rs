@@ -41,8 +41,9 @@ enum Job {
 #[cfg(any(test, feature = "test-faults"))]
 type Hold = Arc<(parking_lot::Mutex<bool>, parking_lot::Condvar)>;
 
-/// Set by a test to have reapers start held, so what a store's open hands
-/// over stays until the test lets it go.
+/// Set by a test to have the next reaper started begin held, so what a
+/// store's open hands over stays until the test lets it go. Taken by that
+/// reaper: later ones start free.
 #[cfg(test)]
 pub(crate) static START_HELD: AtomicBool = AtomicBool::new(false);
 
@@ -53,6 +54,9 @@ pub(crate) struct Reaper {
     thread: Option<std::thread::JoinHandle<()>>,
     #[cfg(any(test, feature = "test-faults"))]
     hold: Hold,
+    /// The jobs handed over so far, for tests of what is handed over.
+    #[cfg(test)]
+    handed: AtomicUsize,
 }
 
 impl Reaper {
@@ -71,7 +75,7 @@ impl Reaper {
         let hold: Hold = Arc::default();
         #[cfg(test)]
         {
-            *hold.0.lock() = START_HELD.load(Ordering::Acquire);
+            *hold.0.lock() = START_HELD.swap(false, Ordering::AcqRel);
         }
         let thread = {
             let stop = Arc::clone(&stop);
@@ -125,7 +129,15 @@ impl Reaper {
             thread: Some(thread),
             #[cfg(any(test, feature = "test-faults"))]
             hold,
+            #[cfg(test)]
+            handed: AtomicUsize::new(0),
         })
+    }
+
+    /// The jobs handed over so far.
+    #[cfg(test)]
+    pub(crate) fn handed(&self) -> usize {
+        self.handed.load(Ordering::Acquire)
     }
 
     /// Close `trees` and `tables`, a dropped namespace's, and remove `dirs`
@@ -151,6 +163,8 @@ impl Reaper {
     }
 
     fn hand_over(&self, job: Job) {
+        #[cfg(test)]
+        self.handed.fetch_add(1, Ordering::AcqRel);
         if self.sender.send(job).is_err() {
             // The thread is gone with the store: the next open removes it.
             tracing::warn!("a dropped namespace's removal is left for the next open");
@@ -169,8 +183,10 @@ impl Reaper {
 impl Drop for Reaper {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
+        // Under the hold's own lock: a thread that saw it held and the
+        // stop unset before this is already waiting, and is woken.
         #[cfg(any(test, feature = "test-faults"))]
-        self.hold.1.notify_all();
+        self.hold(false);
         // Wakes a thread waiting for its next job; one inside its work sees
         // the flag before the next.
         let _ = self.sender.send(Job::Stop);

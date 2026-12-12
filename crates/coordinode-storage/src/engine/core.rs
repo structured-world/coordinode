@@ -1530,15 +1530,16 @@ impl Deployment {
         let reaper = Arc::new(crate::engine::namespace_reaper::Reaper::start(
             footprints.clone(),
         )?);
-        let mut to_open = namespace_open::namespaces_on_disk(&config.endpoints);
+        let (mut to_open, listed_all) = namespace_open::namespaces_on_disk(&config.endpoints);
         for (id, record) in namespace_open::catalog_at(&deployment_tree, seqno.get())? {
             if record.state == coordinode_core::namespace::NamespaceState::Live {
                 to_open.insert(id);
-            } else {
+            } else if to_open.remove(&id) || !listed_all {
                 // What a dropped namespace's removal left, a crash or an open
                 // file in its way, is never opened and goes behind the open:
-                // nothing reads it again.
-                to_open.remove(&id);
+                // nothing reads it again. A drop whose files are already gone
+                // leaves nothing to hand over, unless the listing could not
+                // tell.
                 reaper.remove_once_closed(Vec::new(), namespace_dirs(&config.endpoints, id));
             }
         }
