@@ -879,6 +879,49 @@ fn concurrent_publications_never_share_a_number_or_a_name() {
     }
 }
 
+/// An allocation builds on the allocator as it reads it, whole and with its
+/// version, not as of the transaction's snapshot: a publication that began
+/// before another one committed, and allocates after it, commits on the
+/// allocator that one left, while an allocator changed between the read and
+/// the commit still refuses it with the version it has now. Bug prevented:
+/// index creations refused as a concurrent catalog change because a commit
+/// in flight elsewhere held their snapshot below the namespace's own last
+/// allocation.
+#[test]
+fn an_allocation_builds_on_the_allocator_it_read_not_its_snapshot() {
+    let fx = open_engine();
+    let engine = &fx.engine;
+    let oracle = TimestampOracle::resume_from(Timestamp::from_raw(1));
+    let store = LocalIndexStore::new(engine);
+
+    let mut late = Transaction::begin(engine, Some(&oracle), oracle.next());
+    let mut first = Transaction::begin(engine, Some(&oracle), oracle.next());
+    let first_def = store
+        .publish_definition_txn(&mut first, IndexDescriptor::btree("first", "User", "x"))
+        .expect("publish first");
+    commit(&mut first).expect("the first publication");
+    let late_def = store
+        .publish_definition_txn(&mut late, IndexDescriptor::btree("late", "User", "y"))
+        .expect("publish late");
+    assert_ne!(late_def.id, first_def.id, "it allocated past the first");
+    commit(&mut late).expect("built on the allocator as it read it");
+
+    let mut stale = Transaction::begin(engine, Some(&oracle), oracle.next());
+    store
+        .publish_definition_txn(&mut stale, IndexDescriptor::btree("stale", "User", "z"))
+        .expect("publish stale");
+    let mut racer = Transaction::begin(engine, Some(&oracle), oracle.next());
+    store
+        .publish_definition_txn(&mut racer, IndexDescriptor::btree("racer", "User", "w"))
+        .expect("publish racer");
+    commit(&mut racer).expect("the racer");
+    let refused = commit(&mut stale).expect_err("the allocator moved after it was read");
+    assert!(
+        matches!(refused, CommitError::RevisionMismatch { .. }),
+        "{refused:?}"
+    );
+}
+
 /// The namespace has one label lookup: a second publication finds it and
 /// stages nothing, and two racing ones commit one, the other refused by
 /// the marker's condition rather than publishing a second lookup.

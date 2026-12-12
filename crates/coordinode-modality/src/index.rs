@@ -1351,12 +1351,21 @@ impl LocalIndexStore<'_> {
         // The value and the version of one write, read together: a version
         // newer than the value would let the condition pass on a stale
         // allocator and hand out a number twice.
-        let (allocator, version) = match self.engine.get_conditioned(Partition::Schema, key)? {
-            Some((bytes, version)) => (decode("index identity allocator", &bytes)?, Some(version)),
-            None => (IdentityAllocator::default(), None),
-        };
-        txn.expect_condition(Partition::Schema, key, version)?;
-        Ok(allocator)
+        match self.engine.get_conditioned(Partition::Schema, key)? {
+            // Read whole as it stands now, not as of the snapshot: the commit
+            // builds on it while its version stands, even when it was written
+            // after the snapshot (a commit in flight elsewhere holds the
+            // snapshot below this namespace's own last allocation).
+            Some((bytes, version)) => {
+                let allocator = decode("index identity allocator", &bytes)?;
+                txn.accept_condition_written_at(Partition::Schema, key, version)?;
+                Ok(allocator)
+            }
+            None => {
+                txn.expect_condition(Partition::Schema, key, None)?;
+                Ok(IdentityAllocator::default())
+            }
+        }
     }
 
     fn put_allocator_txn(

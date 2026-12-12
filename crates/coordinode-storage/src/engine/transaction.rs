@@ -3152,9 +3152,10 @@ impl<'a> Transaction<'a> {
                 .written_since_snapshot(*part, key, occ_read_ts)?
             {
                 return Err(CommitError::Conflict(format!(
-                    "write conflict: key in {part:?} partition was also written by a \
+                    "write conflict: key in {part:?} partition ({}) was also written by a \
                      transaction that committed after start_ts={occ_read_ts}. Nothing \
                      was applied; retry the whole transaction.",
+                    crate::error::printable_key(key)
                 )));
             }
         }
