@@ -10103,7 +10103,7 @@ impl Deployment {
 
     /// [`Self::persist`] for a member that stops: the same writes and the
     /// same durability, with the trees' barriers run side by side, at most
-    /// [`STOP_BARRIER_THREADS`] at once whatever the number of namespaces.
+    /// a fixed number at once whatever the number of namespaces.
     /// Each tree's tables are written one tree after another, then the
     /// barriers, which sync one tree's tables and manifest each, independent
     /// of the others, wait on their syncs together rather than in turn, so
