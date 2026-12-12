@@ -10102,16 +10102,16 @@ impl Deployment {
     }
 
     /// [`Self::persist`] for a member that stops: the same writes and the
-    /// same durability, with every tree's barrier run at once. Each tree's
-    /// tables are written one tree after another, then the barriers, which
-    /// sync one tree's tables and manifest each, independent of the others,
-    /// wait on their syncs together: syncs waiting at the same time on one
-    /// file system complete together, so the stop waits about one sync
-    /// instead of one per group of trees. Every barrier started ends before
-    /// this returns and the first failure is returned; the device caches are
-    /// flushed after the barriers succeed. Only the stop takes the threads
-    /// this needs, which only wait on their syncs: an ordinary persist runs
-    /// its barriers in turn.
+    /// same durability, with the trees' barriers run side by side, at most
+    /// [`STOP_BARRIER_THREADS`] at once whatever the number of namespaces.
+    /// Each tree's tables are written one tree after another, then the
+    /// barriers, which sync one tree's tables and manifest each, independent
+    /// of the others, wait on their syncs together rather than in turn, so
+    /// syncs a file system can complete together are not queued behind each
+    /// other. Every barrier started ends before this returns and the first
+    /// failure is returned; the device caches are flushed after the barriers
+    /// succeed. Only the stop takes the threads this needs, which only wait
+    /// on their syncs: an ordinary persist runs its barriers in turn.
     ///
     /// # Errors
     ///
@@ -10126,7 +10126,7 @@ impl Deployment {
         for tree in &trees {
             self.write_memtables_in_order(tree, false)?;
         }
-        barriers_side_by_side(&trees, trees.len(), |tree| {
+        barriers_side_by_side(&trees, STOP_BARRIER_THREADS, |tree| {
             tree.persist_flushes().map_err(StorageError::from)
         })?;
         self.persist_columnar_and_devices()
@@ -13411,6 +13411,12 @@ fn sync_dir(dir: &Path) -> StorageResult<()> {
     lsm_tree::fs::Fs::sync_directory(&lsm_tree::fs::StdFs, dir)
         .map_err(|e| StorageError::Io(format!("sync {dir:?}: {e}")))
 }
+
+/// Most tree barriers a member's stop runs at once, the caller's included:
+/// a group's own trees fit, and a deployment of many namespaces starts no
+/// more threads than this for its stop. The threads only wait on syncs, so
+/// the bound is on threads, not on cores.
+const STOP_BARRIER_THREADS: usize = 16;
 
 /// Run `barrier` on every item, at most `workers` at once: the caller runs
 /// them too, and the threads it could start take the rest beside it. A

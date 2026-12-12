@@ -49,6 +49,41 @@ fn a_panicking_barrier_is_a_failure() {
     }
 }
 
+/// A stop over more trees than its bound runs no more barriers at once than
+/// the bound, however many trees the namespaces bring, and still runs every
+/// one, a failure among them included.
+#[test]
+fn a_stop_over_more_trees_than_its_bound_keeps_to_it() {
+    let workers = super::STOP_BARRIER_THREADS;
+    let items: Vec<usize> = (0..workers * 4 + 3).collect();
+    let (running, most, ran) = (
+        AtomicUsize::new(0),
+        AtomicUsize::new(0),
+        AtomicUsize::new(0),
+    );
+    let result = barriers_side_by_side(&items, workers, |&item| {
+        let now = running.fetch_add(1, Ordering::AcqRel) + 1;
+        most.fetch_max(now, Ordering::AcqRel);
+        // Long enough for the others to start beside it.
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        running.fetch_sub(1, Ordering::AcqRel);
+        ran.fetch_add(1, Ordering::Relaxed);
+        if item == 7 {
+            Err(StorageError::Io("barrier 7".into()))
+        } else {
+            Ok(())
+        }
+    });
+    assert!(
+        matches!(&result, Err(StorageError::Io(m)) if m == "barrier 7"),
+        "{result:?}"
+    );
+    assert_eq!(ran.load(Ordering::Relaxed), items.len(), "none skipped");
+    let most = most.load(Ordering::Acquire);
+    assert!(most <= workers, "{most} at once over a bound of {workers}");
+    assert!(most > 1, "the barriers ran side by side");
+}
+
 /// Every barrier succeeding is success, each run exactly once, with no
 /// items and with more workers than items too.
 #[test]
