@@ -968,8 +968,8 @@ impl CoordinodeProcess {
     ///
     /// When the process had already exited before the request (it crashed
     /// during the scenario), exits unsuccessfully, or does not exit within
-    /// [`STOP_GRACE`] and has to be killed: only a clean exit on request is a
-    /// stop.
+    /// the stop's grace and has to be killed: only a clean exit on request is
+    /// a stop.
     pub async fn stop(mut self) {
         if let Ok(Some(status)) = self.child.try_wait() {
             panic!(
