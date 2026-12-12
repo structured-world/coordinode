@@ -1,5 +1,99 @@
 # Changelog
 
+## v0.14.0 - 2026-12-12
+
+### Added
+
+- *(client)* read for update within a transaction
+- *(client)* keep a DOCUMENT a document across a read and a write
+- *(server)* trace slow calls in stage-timing builds
+- *(server)* report a call's own interval in diagnostic builds
+- *(storage)* verified copies of temporal node states
+- *(storage)* write temporal history in time and both layouts
+- *(storage)* keep temporal node versions in their timeline
+- *(modality)* keep temporal node history in per-commit blocks
+- *(core)* let one commit write several history blocks of a node
+- *(core)* codec of temporal node history blocks and layouts
+- *(query)* move a temporal type's history on a layout change
+- *(storage)* hold node copies to a bounded working set
+- *(modality)* apply a supplied temporal timeline plan atomically
+- *(query)* ALTER LABEL SET history.layout
+- *(modality)* read a temporal node's timeline and the end of its state
+- *(storage)* let a point write end its value with its commit
+- *(storage)* read back and withdraw a transaction's stamped writes
+
+### Documentation
+
+- *(storage)* point intra-doc links at the methods' owners
+
+### Fixed
+
+- *(query)* protect every node a read for update yields
+- *(query)* end a dropped namespace's builds as cancelled
+- *(storage)* accept catalog changes only in timestamp order
+- *(server)* count unrouted gRPC paths under one label
+- *(storage)* bind catalog changes to the namespaces they resolved
+- *(storage)* decide a dropped namespace's skip at its command
+- *(raft)* tell a proposer its namespace was dropped
+- *(core)* take a node value for a copy only when its header reads
+- *(core)* read every label schema field in the implication views
+- *(storage)* run a copy count without timers or tree passes
+- *(storage)* count stored copies in maintenance, encode copies once
+- *(query)* protect only nodes a read for update read
+- *(query)* answer a dropped namespace's statements as unknown
+- *(embed)* classify keyset paging after index selection
+- *(embed)* classify keyset paging on the plan that runs
+- *(embed)* give a namespace its label lookup before it serves
+- *(modality)* serve a temporal node copy for its own revision
+- *(storage)* count stored copies on demand, owning nothing
+- *(storage)* make node copy upkeep bounded and never waiting
+- *(query)* a node copy covers only its own version
+- *(query)* build node copies from the read that resolved them
+- *(storage)* resolve access changes in builds without tenancy
+- *(storage)* wait only for a namespace's own open transactions
+- *(storage)* keep a skipped unit's answer on replay
+- *(storage)* skip a dropped namespace's command at apply
+- *(storage)* take a stage's elapsed time before the series lookup
+- *(storage)* lose no copy count request to a running portion
+
+### Performance
+
+- *(server)* read the history only for a commit frame
+- *(server)* keep query metric handles instead of per-call lookups
+- *(session)* answer held rows without the blocking pool
+- *(server)* record gRPC call metrics through kept handles
+- *(embed)* take a warm point template as the keyset answer
+- *(query)* classify keyset paging from the borrowed plan
+- *(embed)* give a point slot only to one-equality reads
+- *(embed)* keep the point-read slot only for point shapes
+- *(embed)* reuse the optimized form of a cached point read
+- *(query)* pick an index and keep a lookup without copies
+- *(storage)* probe an empty write buffer without a key copy
+- *(storage)* read a stored value where it is held
+- *(query)* resolve an index's scopes without decoding its descriptor
+- *(query)* name projected columns once per statement
+- *(query)* rewrite plan operators in place
+- *(session)* watch the closed stream in place of a task per command
+
+### Refactored
+
+- *(storage)* keep history block bounds internal
+- *(modality)* pass a temporal version's record and bounds together
+
+### Testing
+
+- *(embed)* check a namespace serves with its label lookup in place
+- *(embed)* time a point read at the leader of a replicated group
+- *(embed)* time point reads on the shared path a server takes
+- *(embed)* a history layout survives a reopen
+- *(embed)* label lookup provisioning failure paths
+- *(modality)* history reads from cold and refuses damaged bases
+- *(modality)* a history move survives a stop around its commit
+- *(modality)* a plan refused for memory publishes nothing
+- *(query)* give node copy tests a snapshot per read
+- *(session)* hold the cancelled statement to check its slot
+- *(storage)* race a copy count request against a portion's end
+
 ## v0.13.0 - 2026-12-09
 
 ### Added

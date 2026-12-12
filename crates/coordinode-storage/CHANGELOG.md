@@ -2,6 +2,57 @@
 
 All notable changes to this crate are documented in this file.
 
+## v0.14.0 - 2026-12-12
+
+### Added
+
+- *(client)* read for update within a transaction
+- *(server)* trace slow calls in stage-timing builds
+- *(storage)* hold node copies to a bounded working set
+- *(query)* move a temporal type's history on a layout change
+- *(query)* ALTER LABEL SET history.layout
+- *(storage)* write temporal history in time and both layouts
+- *(storage)* verified copies of temporal node states
+- *(storage)* keep temporal node versions in their timeline
+- *(storage)* let a point write end its value with its commit
+- *(modality)* keep temporal node history in per-commit blocks
+- *(storage)* read back and withdraw a transaction's stamped writes
+
+### Documentation
+
+- *(storage)* point intra-doc links at the methods' owners
+
+### Fixed
+
+- *(query)* protect every node a read for update yields
+- *(storage)* resolve access changes in builds without tenancy
+- *(storage)* wait only for a namespace's own open transactions
+- *(storage)* bind catalog changes to the namespaces they resolved
+- *(storage)* keep a skipped unit's answer on replay
+- *(storage)* accept catalog changes only in timestamp order
+- *(storage)* decide a dropped namespace's skip at its command
+- *(raft)* tell a proposer its namespace was dropped
+- *(storage)* skip a dropped namespace's command at apply
+- *(storage)* take a stage's elapsed time before the series lookup
+- *(storage)* lose no copy count request to a running portion
+- *(storage)* run a copy count without timers or tree passes
+- *(storage)* count stored copies on demand, owning nothing
+- *(storage)* count stored copies in maintenance, encode copies once
+- *(storage)* make node copy upkeep bounded and never waiting
+
+### Performance
+
+- *(storage)* probe an empty write buffer without a key copy
+- *(storage)* read a stored value where it is held
+
+### Refactored
+
+- *(storage)* keep history block bounds internal
+
+### Testing
+
+- *(storage)* race a copy count request against a portion's end
+
 ## v0.13.0 - 2026-12-09
 
 ### Fixed

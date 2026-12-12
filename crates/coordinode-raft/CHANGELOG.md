@@ -2,6 +2,16 @@
 
 All notable changes to this crate are documented in this file.
 
+## v0.14.0 - 2026-12-12
+
+### Fixed
+
+- *(storage)* bind catalog changes to the namespaces they resolved
+- *(storage)* accept catalog changes only in timestamp order
+- *(storage)* decide a dropped namespace's skip at its command
+- *(raft)* tell a proposer its namespace was dropped
+- *(server)* count unrouted gRPC paths under one label
+
 ## v0.13.0 - 2026-12-09
 
 ### Fixed

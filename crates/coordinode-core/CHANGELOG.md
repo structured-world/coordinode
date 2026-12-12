@@ -2,6 +2,32 @@
 
 All notable changes to this crate are documented in this file.
 
+## v0.14.0 - 2026-12-12
+
+### Added
+
+- *(storage)* write temporal history in time and both layouts
+- *(storage)* verified copies of temporal node states
+- *(storage)* keep temporal node versions in their timeline
+- *(modality)* keep temporal node history in per-commit blocks
+- *(core)* let one commit write several history blocks of a node
+- *(core)* codec of temporal node history blocks and layouts
+
+### Fixed
+
+- *(storage)* bind catalog changes to the namespaces they resolved
+- *(storage)* accept catalog changes only in timestamp order
+- *(storage)* decide a dropped namespace's skip at its command
+- *(raft)* tell a proposer its namespace was dropped
+- *(core)* take a node value for a copy only when its header reads
+- *(core)* read every label schema field in the implication views
+- *(storage)* run a copy count without timers or tree passes
+- *(storage)* count stored copies in maintenance, encode copies once
+
+### Refactored
+
+- *(storage)* keep history block bounds internal
+
 ## v0.13.0 - 2026-12-09
 
 ### Added

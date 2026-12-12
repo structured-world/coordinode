@@ -2,6 +2,50 @@
 
 All notable changes to this crate are documented in this file.
 
+## v0.14.0 - 2026-12-12
+
+### Added
+
+- *(client)* read for update within a transaction
+- *(query)* move a temporal type's history on a layout change
+- *(storage)* write temporal history in time and both layouts
+- *(storage)* verified copies of temporal node states
+- *(storage)* keep temporal node versions in their timeline
+
+### Fixed
+
+- *(query)* protect only nodes a read for update read
+- *(query)* protect every node a read for update yields
+- *(storage)* bind catalog changes to the namespaces they resolved
+- *(storage)* accept catalog changes only in timestamp order
+- *(query)* answer a dropped namespace's statements as unknown
+- *(storage)* decide a dropped namespace's skip at its command
+- *(raft)* tell a proposer its namespace was dropped
+- *(embed)* classify keyset paging after index selection
+- *(embed)* classify keyset paging on the plan that runs
+- *(embed)* give a namespace its label lookup before it serves
+
+### Performance
+
+- *(embed)* take a warm point template as the keyset answer
+- *(query)* classify keyset paging from the borrowed plan
+- *(embed)* give a point slot only to one-equality reads
+- *(embed)* keep the point-read slot only for point shapes
+- *(embed)* reuse the optimized form of a cached point read
+- *(query)* pick an index and keep a lookup without copies
+
+### Refactored
+
+- *(modality)* pass a temporal version's record and bounds together
+
+### Testing
+
+- *(embed)* check a namespace serves with its label lookup in place
+- *(embed)* time a point read at the leader of a replicated group
+- *(embed)* time point reads on the shared path a server takes
+- *(embed)* a history layout survives a reopen
+- *(embed)* label lookup provisioning failure paths
+
 ## v0.13.0 - 2026-12-09
 
 ### Added
