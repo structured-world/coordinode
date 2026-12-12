@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## v0.14.0 - 2026-12-12
+
+### Added
+
+- *(storage)* verified copies of temporal node states
+- *(storage)* keep temporal node versions in their timeline
+
+### Refactored
+
+- *(storage)* keep history block bounds internal
+
 ## v0.12.0 - 2026-12-07
 
 ### Added

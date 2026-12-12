@@ -2,6 +2,21 @@
 
 All notable changes to this crate are documented in this file.
 
+## v0.14.0 - 2026-12-12
+
+### Added
+
+- *(client)* read for update within a transaction
+
+### Performance
+
+- *(session)* watch the closed stream in place of a task per command
+- *(session)* answer held rows without the blocking pool
+
+### Testing
+
+- *(session)* hold the cancelled statement to check its slot
+
 ## v0.13.0 - 2026-12-09
 
 ### Added

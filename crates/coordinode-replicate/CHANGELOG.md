@@ -2,6 +2,12 @@
 
 All notable changes to this crate are documented in this file.
 
+## v0.14.0 - 2026-12-12
+
+### Fixed
+
+- *(server)* count unrouted gRPC paths under one label
+
 ## v0.11.0 - 2026-12-03
 
 ### Added

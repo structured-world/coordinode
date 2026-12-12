@@ -2,6 +2,50 @@
 
 All notable changes to this crate are documented in this file.
 
+## v0.14.0 - 2026-12-12
+
+### Added
+
+- *(storage)* hold node copies to a bounded working set
+- *(query)* move a temporal type's history on a layout change
+- *(query)* ALTER LABEL SET history.layout
+- *(storage)* write temporal history in time and both layouts
+- *(storage)* verified copies of temporal node states
+- *(storage)* keep temporal node versions in their timeline
+
+### Fixed
+
+- *(query)* protect only nodes a read for update read
+- *(query)* protect every node a read for update yields
+- *(query)* end a dropped namespace's builds as cancelled
+- *(storage)* bind catalog changes to the namespaces they resolved
+- *(query)* answer a dropped namespace's statements as unknown
+- *(storage)* decide a dropped namespace's skip at its command
+- *(storage)* count stored copies on demand, owning nothing
+- *(storage)* count stored copies in maintenance, encode copies once
+- *(storage)* make node copy upkeep bounded and never waiting
+- *(query)* a node copy covers only its own version
+- *(query)* build node copies from the read that resolved them
+
+### Performance
+
+- *(query)* classify keyset paging from the borrowed plan
+- *(embed)* give a point slot only to one-equality reads
+- *(embed)* reuse the optimized form of a cached point read
+- *(query)* name projected columns once per statement
+- *(query)* rewrite plan operators in place
+- *(query)* pick an index and keep a lookup without copies
+- *(storage)* read a stored value where it is held
+- *(query)* resolve an index's scopes without decoding its descriptor
+
+### Refactored
+
+- *(modality)* pass a temporal version's record and bounds together
+
+### Testing
+
+- *(query)* give node copy tests a snapshot per read
+
 ## v0.13.0 - 2026-12-09
 
 ### Fixed

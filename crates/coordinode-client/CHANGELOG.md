@@ -2,6 +2,13 @@
 
 All notable changes to this crate are documented in this file.
 
+## v0.14.0 - 2026-12-12
+
+### Added
+
+- *(client)* read for update within a transaction
+- *(client)* keep a DOCUMENT a document across a read and a write
+
 ## v0.13.0 - 2026-12-09
 
 ### Added

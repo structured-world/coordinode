@@ -2,6 +2,47 @@
 
 All notable changes to this crate are documented in this file.
 
+## v0.14.0 - 2026-12-12
+
+### Added
+
+- *(storage)* hold node copies to a bounded working set
+- *(modality)* apply a supplied temporal timeline plan atomically
+- *(query)* move a temporal type's history on a layout change
+- *(query)* ALTER LABEL SET history.layout
+- *(storage)* write temporal history in time and both layouts
+- *(storage)* verified copies of temporal node states
+- *(modality)* read a temporal node's timeline and the end of its state
+- *(storage)* keep temporal node versions in their timeline
+- *(modality)* keep temporal node history in per-commit blocks
+
+### Fixed
+
+- *(modality)* serve a temporal node copy for its own revision
+- *(storage)* run a copy count without timers or tree passes
+- *(storage)* count stored copies on demand, owning nothing
+- *(storage)* count stored copies in maintenance, encode copies once
+- *(storage)* make node copy upkeep bounded and never waiting
+- *(query)* a node copy covers only its own version
+- *(query)* build node copies from the read that resolved them
+
+### Performance
+
+- *(storage)* probe an empty write buffer without a key copy
+- *(storage)* read a stored value where it is held
+- *(query)* resolve an index's scopes without decoding its descriptor
+
+### Refactored
+
+- *(modality)* pass a temporal version's record and bounds together
+- *(storage)* keep history block bounds internal
+
+### Testing
+
+- *(modality)* history reads from cold and refuses damaged bases
+- *(modality)* a history move survives a stop around its commit
+- *(modality)* a plan refused for memory publishes nothing
+
 ## v0.13.0 - 2026-12-09
 
 ### Fixed
