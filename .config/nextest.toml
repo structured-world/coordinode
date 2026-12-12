@@ -113,6 +113,7 @@ default-filter = '''not (
       + test(=integration::state_cut::power_lost_on_either_side_of_the_publication_leaves_one_projection)
       + test(=integration::hnsw::sq8_hnsw_cosine_768_dims)
       + test(=integration::vector_index_build_lifecycle::every_write_across_a_long_build_is_in_the_index)
+      + test(=integration::backup_restore::physical_backups_taken_under_writes_reopen_after_their_own_writes)
     ))
   + (binary_id(coordinode-integration::restart) & (
       test(=a_vector_property_survives_a_crash)
@@ -132,6 +133,12 @@ default-filter = '''not (
       + test(=hnsw::tests::removal_racing_an_append_keeps_the_append)
     ))
   + (binary_id(coordinode-vector::hnsw_reinsert_reachability) & test(=reinserted_nodes_stay_reachable_at_scale))
+  + binary_id(coordinode-embed::consumer_write_cost)
+  + (binary_id(coordinode-integration) & (
+      test(=harness::tests::a_hung_start_is_reported_with_where_it_hangs)
+      + test(=harness::tests::a_slow_start_is_reported_with_its_diagnostic_start)
+      + test(=harness::tests::a_stop_passes_a_clean_exit_and_fails_a_crash)
+    ))
   + (binary_id(coordinode-server) & test(=services::vector::tests::vector_top_k_large_hnsw_matches_brute_force))
   + (binary_id(coordinode-embed::page_memory) & test(=a_vector_index_read_refuses_candidates_before_reading_them_all))
 )'''

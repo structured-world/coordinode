@@ -964,8 +964,18 @@ fn a_physical_backup_opens_as_a_database_of_its_own() {
 /// hole no table covered, and its second open was refused.
 #[test]
 fn a_physical_backup_taken_under_writes_reopens_after_its_own_writes() {
+    backups_taken_under_writes_reopen(1);
+}
+
+/// The same race over ten backups, each against its own writer.
+#[test]
+fn physical_backups_taken_under_writes_reopen_after_their_own_writes() {
+    backups_taken_under_writes_reopen(10);
+}
+
+fn backups_taken_under_writes_reopen(rounds: u32) {
     use std::sync::atomic::{AtomicBool, Ordering};
-    for round in 0..10 {
+    for round in 0..rounds {
         let dir = tempfile::tempdir().unwrap();
         let db = Database::open(dir.path()).unwrap();
         db.execute_cypher_shared("CREATE (:Other {k: 0})", None, None, None, None)
@@ -973,6 +983,7 @@ fn a_physical_backup_taken_under_writes_reopens_after_its_own_writes() {
         let backups = tempfile::tempdir().unwrap();
         let target = backups.path().join("backup");
         let writing = AtomicBool::new(true);
+        let (first_tx, first_rx) = std::sync::mpsc::sync_channel::<()>(1);
         std::thread::scope(|s| {
             let writer = s.spawn(|| {
                 let mut i = 0u64;
@@ -985,11 +996,15 @@ fn a_physical_backup_taken_under_writes_reopens_after_its_own_writes() {
                         None,
                     )
                     .unwrap();
+                    if i == 0 {
+                        first_tx.send(()).unwrap();
+                    }
                     i += 1;
                 }
             });
-            // Let the writer get going, so entries land during the backup.
-            std::thread::sleep(std::time::Duration::from_millis(20));
+            // The writer is under way before the copy starts and keeps
+            // writing through it, so entries land during the backup.
+            first_rx.recv().unwrap();
             db.physical_backup(&target).unwrap();
             writing.store(false, Ordering::Relaxed);
             writer.join().unwrap();

@@ -169,6 +169,8 @@ async fn a_server_that_exits_during_startup_is_restarted_on_another_port() {
         })
         .await
         .expect("the returned server answers");
+    drop(client);
+    proc.stop().await;
 }
 
 /// A server asked to stop exits by itself, cleanly; one that died during the
