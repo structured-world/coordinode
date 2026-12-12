@@ -4,7 +4,7 @@
 //! batch its transport took ends, once per batch, and what it waits for, at
 //! each wait; nothing is counted per event and nothing is written anywhere.
 
-use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -26,10 +26,11 @@ pub(crate) struct LiveStream {
     interest: String,
     opened: Instant,
     start: u64,
-    /// Where the last batch its transport took ends; [`NONE_DELIVERED`]
-    /// before the first.
+    /// Where the last batch its transport took ends, and whether it stopped
+    /// inside a transaction, as one word so a reader never pairs one batch's
+    /// position with another's flag: the position doubled, plus one when
+    /// inside. [`NONE_DELIVERED`] before the first.
     delivered: AtomicU64,
-    inside_unit: AtomicBool,
     credit: Option<Arc<Credit>>,
     waiting: AtomicU8,
 }
@@ -49,8 +50,12 @@ impl LiveStream {
     /// The transport took a batch ending at `position`, `inside_unit` when it
     /// stopped inside a transaction.
     pub(crate) fn delivered(&self, position: u64, inside_unit: bool) {
-        self.inside_unit.store(inside_unit, Ordering::Relaxed);
-        self.delivered.store(position, Ordering::Release);
+        // A log position is below 2^63, so doubling it cannot overflow; one
+        // past that is left unmarked rather than shown wrong.
+        if let Some(doubled) = position.checked_mul(2) {
+            self.delivered
+                .store(doubled | u64::from(inside_unit), Ordering::Release);
+        }
     }
 
     /// The delivery waits for `wait` now.
@@ -69,8 +74,8 @@ impl LiveStream {
             interest: self.interest.clone(),
             age_ms: u64::try_from(self.opened.elapsed().as_millis()).unwrap_or(u64::MAX),
             start: self.start,
-            delivered: (delivered != NONE_DELIVERED).then_some(delivered),
-            inside_unit: self.inside_unit.load(Ordering::Relaxed),
+            delivered: (delivered != NONE_DELIVERED).then_some(delivered / 2),
+            inside_unit: delivered != NONE_DELIVERED && delivered % 2 == 1,
             applied,
             credit: self.credit.as_ref().map(|credit| credit.left()),
             waiting: wait_of(self.waiting.load(Ordering::Relaxed)),
@@ -118,7 +123,6 @@ impl LiveStreams {
             opened: Instant::now(),
             start: info.start,
             delivered: AtomicU64::new(NONE_DELIVERED),
-            inside_unit: AtomicBool::new(false),
             credit: info.credit,
             waiting: AtomicU8::new(wait_code(ChangeStreamWait::Nothing)),
         });

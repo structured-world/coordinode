@@ -1028,6 +1028,132 @@ async fn a_large_transaction_goes_out_in_fragments_that_resume_inside_it() {
         .expect("a fragment");
     assert_eq!(batch.units[0].first_ordinal, fragments[0].end_ordinal);
     assert_eq!(batch.units[0].events[0].ordinal, fragments[0].end_ordinal);
+    // Its live listing: the batch taken stopped inside the transaction.
+    let listed = f
+        .service
+        .change_streams()
+        .into_iter()
+        .find(|s| s.consumer.as_deref() == Some("resumed"))
+        .expect("the resumed stream is listed");
+    assert!(listed.inside_unit, "{listed:?}");
+}
+
+/// A read that stops between two transactions of one log entry stopped
+/// inside the entry but not inside a transaction: the live listing of the
+/// batch its transport took says it ended at a transaction's boundary.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_batch_ending_between_two_units_of_an_entry_is_not_inside_one() {
+    let oplog_dir = tempfile::tempdir().expect("oplog dir");
+    let mut mgr = OplogManager::open(oplog_dir.path(), 0, 64 * 1024 * 1024, 50_000, 7 * 24 * 3600)
+        .expect("open oplog");
+    let mut f = fixture(
+        vec![oplog_dir.path().to_path_buf()],
+        mgr.retained_floor(),
+        Arc::new(|| 1),
+        None,
+        RegistryTuning::default(),
+    );
+    // A transaction deleting 60 nodes from `first` on, of a type implying
+    // many labels: each event is routed by far more labels than the frame
+    // stores, so the events, not the entry, fill a read.
+    let schemas = coordinode_modality::LocalSchemaStore::new(&f.engine);
+    let labels: Vec<_> = (0..121)
+        .map(|i| schemas.bind_label(&format!("L{i}")).expect("bind"))
+        .collect();
+    let unit = |first: u64| {
+        let mut context =
+            creating((first..first + 60).map(|id| encode_node_key(0, NodeId::from_raw(id))));
+        for basis in &mut context.nodes {
+            basis.labels = vec![labels[0]];
+        }
+        let mut implied = labels[1..].to_vec();
+        implied.sort_unstable();
+        context.implications = vec![coordinode_core::txn::proposal::Implication {
+            label: labels[0],
+            implies: implied,
+        }];
+        context.runs = vec![0];
+        let frame = coordinode_core::txn::frame::encode_unit(
+            &coordinode_storage::engine::scope::store_unit([
+                Mutation::RemoveRange {
+                    partition: PartitionId::Node,
+                    start: encode_node_key(0, NodeId::from_raw(first)),
+                    end: encode_node_key(0, NodeId::from_raw(first + 60)),
+                },
+                Mutation::Effects(context),
+            ]),
+            Timestamp::from_raw(1_000 + first),
+        )
+        .expect("frame");
+        OplogOp::Unit { frame }
+    };
+    mgr.append(&OplogEntry {
+        ts: 1_100,
+        term: 1,
+        index: 0,
+        shard: 0,
+        ops: vec![unit(1), unit(100)],
+        is_migration: false,
+        pre_images: None,
+    })
+    .expect("append");
+    mgr.flush().expect("flush");
+
+    // The smallest read that holds the first unit and stops before the
+    // second.
+    let start = coordinode_storage::engine::change_feed::ChangeCursor::from_bytes(&f.cursor_at(0))
+        .expect("cursor");
+    let dirs = [oplog_dir.path().to_path_buf()];
+    let follower = f.engine.follow_changes_log(&dirs, start.interest());
+    let buffer_bytes = (40_000..4_000_000usize)
+        .step_by(1024)
+        .find(|&bytes| {
+            let mut names = super::ReadNames::default();
+            f.engine
+                .read_changes_log_encoded(
+                    &start,
+                    &dirs,
+                    1,
+                    1,
+                    &QueryBudget::new(bytes as u64),
+                    &mut super::ProtoForm::new(&f.engine, &mut names, &start),
+                    Some(&follower),
+                )
+                .is_ok_and(|(batch, _)| {
+                    !batch.cursor.at_entry_start() && batch.cursor.at_unit_start()
+                })
+        })
+        .expect("a read stopping between the two units");
+    drop(follower);
+    f.service = f.service.with_tuning(super::CdcStreamTuning {
+        buffer_bytes,
+        ..super::CdcStreamTuning::default()
+    });
+
+    let mut stream = f
+        .service
+        .subscribe(named(SubscribeRequest {
+            cursor: f.cursor_at(0),
+            interest: None,
+            consumer_id: String::new(),
+            incarnation: 0,
+            retention: None,
+        }))
+        .await
+        .expect("subscribe")
+        .into_inner();
+    started(&mut stream).await;
+    let first = next_batch(&mut stream, Duration::from_secs(5))
+        .await
+        .expect("the first unit");
+    assert_eq!(first.units.len(), 1, "{first:?}");
+    let listed = f.service.change_streams();
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    assert_eq!(listed[0].delivered, Some(0), "inside the entry: {listed:?}");
+    assert!(
+        !listed[0].inside_unit,
+        "stopped between transactions: {listed:?}"
+    );
 }
 
 /// A subscription to a label a type implies receives a node of the type by

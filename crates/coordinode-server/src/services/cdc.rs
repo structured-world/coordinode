@@ -975,19 +975,21 @@ async fn stream_consumer(mut s: StreamState) {
         // acknowledge past them. A read that found nothing gives its slot
         // back.
         // Delivered once the transport takes it: entries before the cursor,
-        // the one it stopped inside excepted.
-        let delivers = Delivers {
-            stream: Arc::clone(s.live.stream()),
-            position: s.cursor.position(),
-            inside_unit: !s.cursor.at_entry_start(),
-        };
-        if !caught_up
-            && s.delivery
+        // the one it stopped inside excepted. A cursor between two units of
+        // an entry stopped at a transaction's boundary, not inside one.
+        if !caught_up {
+            let delivers = Delivers {
+                stream: Arc::clone(s.live.stream()),
+                position: s.cursor.position(),
+                inside_unit: !s.cursor.at_unit_start(),
+            };
+            if s.delivery
                 .send(batch, slot, entries, more, Some(delivers))
                 .await
                 .is_err()
-        {
-            break;
+            {
+                break;
+            }
         }
 
         if caught_up {
