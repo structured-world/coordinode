@@ -1482,15 +1482,6 @@ impl ReplicatedDatabase {
     /// [`ReplicationError::Consensus`] when consensus does not stop cleanly;
     /// the store is released either way.
     pub async fn shutdown(mut self) -> Result<(), ReplicationError> {
-        // The change streams' heartbeats, a diagnostic, are dropped rather
-        // than written into a consensus about to stop.
-        if let Some(registry) = self
-            .member
-            .database()
-            .and_then(|database| database.read().consumer_registry())
-        {
-            registry.stop_heartbeats();
-        }
         let stopped = self.member.node.shutdown().await;
         if let Some((stop, mut task)) = self.listener.take() {
             // Dropping the sender stops the accept loop, but the server then

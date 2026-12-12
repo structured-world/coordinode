@@ -43,6 +43,49 @@ async fn a_member_alone_leads_and_takes_writes() {
     db.shutdown().await.unwrap();
 }
 
+/// A host holding the database (a write guard on its own clone of the
+/// handle) does not hold the member's shutdown back: the consensus stops
+/// while the guard is still held, and the shutdown ends once it is let go.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_host_holding_the_database_does_not_hold_the_shutdown_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = ReplicatedDatabase::open(&storage(dir.path()), MemberOptions::new(1), None)
+        .await
+        .unwrap();
+    let node = Arc::clone(db.member().node());
+
+    let (held_tx, held) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let holder = {
+        let database = Arc::clone(db.database());
+        std::thread::spawn(move || {
+            let guard = database.write();
+            held_tx.send(()).unwrap();
+            // Let go on the test's word, or once the test is gone.
+            released.recv().ok();
+            drop(guard);
+        })
+    };
+    held.recv().unwrap();
+
+    let shutdown = tokio::spawn(db.shutdown());
+    let stopped =
+        tokio::time::timeout(std::time::Duration::from_secs(10), node.consensus_stopped()).await;
+    // Let go before judging, so a shutdown held back does not hang the test.
+    release.send(()).unwrap();
+    holder.join().unwrap();
+    assert!(
+        stopped.is_ok(),
+        "the consensus did not stop while the host held the database"
+    );
+    drop(node);
+    tokio::time::timeout(std::time::Duration::from_secs(30), shutdown)
+        .await
+        .expect("the shutdown ends once the database is let go")
+        .unwrap()
+        .unwrap();
+}
+
 /// A member with peers and no address to serve them on is refused before
 /// its store is opened: nothing would answer the group.
 #[tokio::test(flavor = "multi_thread")]

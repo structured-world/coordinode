@@ -2076,18 +2076,13 @@ async fn consumers_of_two_namespaces_stay_apart() {
 #[tokio::test(flavor = "multi_thread")]
 async fn cancelling_ends_the_registration_and_its_stream() {
     let oplog_dir = tempfile::tempdir().expect("oplog dir");
-    let mut f = fixture(
+    let f = fixture(
         vec![oplog_dir.path().to_path_buf()],
         empty_log(oplog_dir.path()),
         Arc::new(|| 0),
         None,
         RegistryTuning::default(),
     );
-    f.service = f.service.with_tuning(super::CdcStreamTuning {
-        heartbeat_interval: Duration::from_millis(50),
-        batch_size: std::num::NonZeroUsize::new(256).expect("nonzero"),
-        ..super::CdcStreamTuning::default()
-    });
     let mut stream = f
         .service
         .subscribe(named(register("ending", strict())))
@@ -2162,23 +2157,18 @@ async fn cancelling_ends_the_registration_and_its_stream() {
 }
 
 /// A caught-up stream learns that its registration ended as soon as the end
-/// applies, not at its next heartbeat: the stream wakes on the applied entry
-/// and the registry relays the write to its record on another thread, so it
-/// must also wake on that.
+/// applies: the stream has no timer of its own, and the registry relays the
+/// write to its record on another thread, so it wakes on that.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_parked_stream_learns_of_its_end_without_waiting_for_a_heartbeat() {
     let oplog_dir = tempfile::tempdir().expect("oplog dir");
-    let mut f = fixture(
+    let f = fixture(
         vec![oplog_dir.path().to_path_buf()],
         empty_log(oplog_dir.path()),
         Arc::new(|| 0),
         None,
         RegistryTuning::default(),
     );
-    f.service = f.service.with_tuning(super::CdcStreamTuning {
-        heartbeat_interval: Duration::from_secs(600),
-        ..super::CdcStreamTuning::default()
-    });
     let mut stream = f
         .service
         .subscribe(named(register("parked", strict())))
@@ -2336,18 +2326,17 @@ async fn stream_follows_a_raft_node() {
 }
 
 /// A pipeline that applies through `inner`, then tells the stream an entry
-/// applied, as a member's node does for every entry, and notes when each
-/// heartbeat record was written.
+/// applied, as a member's node does for every entry, and counts every
+/// proposal handed to it.
 struct SignallingPipeline {
     inner: Arc<dyn ProposalPipeline>,
     applied: tokio::sync::watch::Sender<u64>,
-    heartbeats: parking_lot::Mutex<Vec<std::time::Instant>>,
+    entered: AtomicU64,
 }
 
 impl SignallingPipeline {
     fn applied(
         &self,
-        proposal: &RaftProposal,
         outcome: Result<
             coordinode_core::txn::proposal::ProposalOutcome,
             coordinode_core::txn::proposal::ProposalError,
@@ -2357,13 +2346,6 @@ impl SignallingPipeline {
         coordinode_core::txn::proposal::ProposalError,
     > {
         if outcome.is_ok() {
-            if proposal
-                .mutations
-                .iter()
-                .any(|m| matches!(m, Mutation::Put { key, .. } if key.starts_with(b"heartbeat:")))
-            {
-                self.heartbeats.lock().push(std::time::Instant::now());
-            }
             self.applied.send_modify(|n| *n += 1);
         }
         outcome
@@ -2378,7 +2360,8 @@ impl ProposalPipeline for SignallingPipeline {
         coordinode_core::txn::proposal::ProposalOutcome,
         coordinode_core::txn::proposal::ProposalError,
     > {
-        self.applied(proposal, self.inner.propose_and_wait(proposal))
+        self.entered.fetch_add(1, Ordering::AcqRel);
+        self.applied(self.inner.propose_and_wait(proposal))
     }
 
     fn propose_with_timeout(
@@ -2389,7 +2372,8 @@ impl ProposalPipeline for SignallingPipeline {
         coordinode_core::txn::proposal::ProposalOutcome,
         coordinode_core::txn::proposal::ProposalError,
     > {
-        self.applied(proposal, self.inner.propose_with_timeout(proposal, timeout))
+        self.entered.fetch_add(1, Ordering::AcqRel);
+        self.applied(self.inner.propose_with_timeout(proposal, timeout))
     }
 
     fn propose_with_concern(
@@ -2400,18 +2384,17 @@ impl ProposalPipeline for SignallingPipeline {
         coordinode_core::txn::proposal::ProposalOutcome,
         coordinode_core::txn::proposal::ProposalError,
     > {
-        self.applied(proposal, self.inner.propose_with_concern(proposal, concern))
+        self.entered.fetch_add(1, Ordering::AcqRel);
+        self.applied(self.inner.propose_with_concern(proposal, concern))
     }
 }
 
-/// A caught-up stream writes its heartbeat once per heartbeat interval. The
-/// heartbeat's own write applies and wakes the stream like any applied
-/// entry; that wake must not write the next heartbeat before it is due. The
-/// heartbeats still come, each a full interval after the one before, so a
-/// stream that stopped writing them fails too.
+/// A change stream reads: once registered, an open stream hands nothing to
+/// the log, caught up over several of the registry's flush windows, when
+/// its client leaves, or when the registry's service stops after it. A
+/// write it made would apply and wake it like any applied entry.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_caught_up_streams_own_heartbeat_does_not_bring_the_next_one_forward() {
-    let interval = Duration::from_secs(1);
+async fn an_open_change_stream_writes_nothing_to_the_log() {
     let window = Duration::from_millis(100);
     let oplog_dir = tempfile::tempdir().expect("oplog dir");
     let dirs = vec![oplog_dir.path().to_path_buf()];
@@ -2422,7 +2405,7 @@ async fn a_caught_up_streams_own_heartbeat_does_not_bring_the_next_one_forward()
     let pipeline = Arc::new(SignallingPipeline {
         inner: local,
         applied,
-        heartbeats: parking_lot::Mutex::default(),
+        entered: AtomicU64::new(0),
     });
     let frontier: super::AppliedFrontier = Arc::new(|| 0);
     let source = Arc::new(LogRetentionSource::new(
@@ -2431,7 +2414,7 @@ async fn a_caught_up_streams_own_heartbeat_does_not_bring_the_next_one_forward()
         empty_log(oplog_dir.path()),
         Arc::clone(&frontier),
     ));
-    let (registry, _bg) = build_consumer_registry(
+    let (registry, bg) = build_consumer_registry(
         Arc::clone(&engine),
         Arc::clone(&pipeline) as Arc<dyn ProposalPipeline>,
         source,
@@ -2440,37 +2423,28 @@ async fn a_caught_up_streams_own_heartbeat_does_not_bring_the_next_one_forward()
         },
     )
     .expect("registry");
-    let service = ChangeEventServiceImpl::new(0, engine, dirs, registry, frontier, Some(signal))
-        .with_tuning(super::CdcStreamTuning {
-            heartbeat_interval: interval,
-            ..super::CdcStreamTuning::default()
-        });
-    let _stream = service
-        .subscribe(named(register("paced", strict())))
+    let service = ChangeEventServiceImpl::new(0, engine, dirs, registry, frontier, Some(signal));
+    let stream = service
+        .subscribe(named(register("reader", strict())))
         .await
         .expect("subscribe")
         .into_inner();
+    let registered = pipeline.entered.load(Ordering::Acquire);
 
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    let beats = loop {
-        let beats = pipeline.heartbeats.lock().clone();
-        if beats.len() >= 3 {
-            break beats;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the stream's heartbeats stopped: {} written",
-            beats.len()
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    };
-    // A heartbeat is written within the registry's window of when it is
-    // due, so two of them stand at least an interval less two windows apart.
-    for pair in beats.windows(2) {
-        let apart = pair[1] - pair[0];
-        assert!(
-            apart >= interval - 2 * window,
-            "a heartbeat {apart:?} after the one before, its interval {interval:?}"
-        );
-    }
+    tokio::time::sleep(6 * window).await;
+    assert_eq!(
+        pipeline.entered.load(Ordering::Acquire),
+        registered,
+        "a caught-up stream wrote to the log"
+    );
+    drop(stream);
+    tokio::time::sleep(2 * window).await;
+    tokio::task::spawn_blocking(move || bg.stop())
+        .await
+        .expect("stop the registry's service");
+    assert_eq!(
+        pipeline.entered.load(Ordering::Acquire),
+        registered,
+        "the stream's end or the registry's stop wrote to the log"
+    );
 }

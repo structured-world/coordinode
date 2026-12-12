@@ -122,19 +122,6 @@ struct PendingHeartbeats {
     /// Bytes of the ids in `waiting`.
     waiting_bytes: usize,
     writing: Arc<Beats>,
-    /// The member whose log the heartbeats go to is stopping: nothing is
-    /// buffered or written again.
-    closed: bool,
-}
-
-/// What became of a heartbeat offered to the buffer.
-enum Admitted {
-    /// Buffered for the next flush.
-    Buffered,
-    /// No room until a flush makes some.
-    Full,
-    /// Heartbeats are closed: dropped, nothing to flush.
-    Closed,
 }
 
 // Every id a registration accepts fits the buffer, so a flush always makes
@@ -173,11 +160,8 @@ impl PendingHeartbeats {
     /// waiting part has room for it: a later time for one already waiting
     /// always fits. The id is copied only once it is known to fit; it is one
     /// a registration accepts, so an empty waiting part always has room.
-    fn admit(&mut self, consumer_id: &str, incarnation: u64, ts: u64, cap: usize) -> Admitted {
+    fn admit(&mut self, consumer_id: &str, incarnation: u64, ts: u64, cap: usize) -> bool {
         debug_assert!(consumer_id.len() <= MAX_CONSUMER_ID_BYTES);
-        if self.closed {
-            return Admitted::Closed;
-        }
         if let Some(beat) = self.waiting.get_mut(consumer_id) {
             // A newer incarnation replaces the one waiting; an older one is
             // dropped here as the flush would drop it.
@@ -186,7 +170,7 @@ impl PendingHeartbeats {
             } else if incarnation == beat.0 {
                 beat.1 = beat.1.max(ts);
             }
-            return Admitted::Buffered;
+            return true;
         }
         let size = consumer_id.len();
         let empty = self.waiting.is_empty();
@@ -194,31 +178,17 @@ impl PendingHeartbeats {
             && (self.waiting.len() >= cap
                 || self.waiting_bytes + size > MAX_PENDING_HEARTBEAT_BYTES)
         {
-            return Admitted::Full;
+            return false;
         }
         self.waiting
             .insert(consumer_id.to_owned(), (incarnation, ts));
         self.waiting_bytes += size;
-        Admitted::Buffered
-    }
-
-    /// Close the buffer for good: what waits and the batch kept for a retry
-    /// are dropped, and nothing is buffered or taken for a write again. A
-    /// batch a flush already took stays with that flush.
-    fn close(&mut self) {
-        self.closed = true;
-        self.waiting = Beats::default();
-        self.waiting_bytes = 0;
-        self.writing = Arc::default();
+        true
     }
 
     /// The batch to write: the one a failed write left, or else every
-    /// waiting heartbeat, taken. `None` when there is nothing to write, or
-    /// once the buffer is closed.
+    /// waiting heartbeat, taken. `None` when there is nothing to write.
     fn batch(&mut self) -> Option<Arc<Beats>> {
-        if self.closed {
-            return None;
-        }
         if self.writing.is_empty() {
             if self.waiting.is_empty() {
                 return None;
@@ -826,22 +796,21 @@ impl RegistryCore {
             at,
             usize::MAX,
         );
-        assert!(matches!(buffered, Admitted::Buffered));
+        assert!(buffered);
         self.flush_pending_heartbeats()
     }
 
     /// Buffer `handle`'s heartbeat at `now`, within the buffer's bound: the
     /// room is checked and taken under one lock. A full buffer is flushed on
     /// this thread first, so the heartbeat waits for room rather than being
-    /// dropped or growing the buffer. `false` when heartbeats are closed:
-    /// the heartbeat is dropped and there is nothing to flush.
+    /// dropped or growing the buffer.
     ///
     /// # Errors
     ///
     /// An id no registration accepts, refused before it is copied; the
     /// flush failed; or other heartbeats kept the buffer full through every
     /// flush: retryable backpressure.
-    fn buffer_heartbeat(&self, handle: &RegisteredHandle, now: u64) -> Result<bool, RegistryError> {
+    fn buffer_heartbeat(&self, handle: &RegisteredHandle, now: u64) -> Result<(), RegistryError> {
         let (id, incarnation) = (handle.consumer_id(), handle.incarnation());
         if id.len() > MAX_CONSUMER_ID_BYTES {
             return Err(RegistryError::ConsumerIdTooLong {
@@ -850,15 +819,14 @@ impl RegistryCore {
             });
         }
         for _ in 0..TRANSITION_ATTEMPTS {
-            let admitted = self
+            let buffered = self
                 .pending_hb
                 .lock()
                 .admit(id, incarnation, now, self.pending_hb_cap);
-            match admitted {
-                Admitted::Buffered => return Ok(true),
-                Admitted::Closed => return Ok(false),
-                Admitted::Full => self.flush_pending_heartbeats()?,
+            if buffered {
+                return Ok(());
             }
+            self.flush_pending_heartbeats()?;
         }
         Err(RegistryError::Backpressure(
             super::types::RetentionPressure::WritePressure,
@@ -918,12 +886,6 @@ impl RegistryCore {
                     encode_heartbeat_key(consumer_id),
                     Heartbeat { incarnation, ts_ms },
                 ));
-            }
-            // Closed since this batch was taken, or before this retry: it is
-            // not handed to the log. One already handed over is neither
-            // waited for nor sent again.
-            if self.pending_hb.lock().closed {
-                return Ok(());
             }
             // Unconditioned: a heartbeat writes only its own record, so a
             // transition of the same consumer neither refuses it nor is
@@ -1102,17 +1064,6 @@ impl ShardConsumerRegistry {
         self.core
             .watches
             .watch(encode_registry_key(handle.consumer_id()))
-    }
-
-    /// Stop writing heartbeats for good, without waiting: for a member about
-    /// to stop its consensus, after which none could be written. The
-    /// heartbeats buffered are dropped, a batch kept for a retry with them,
-    /// and later ones are dropped as they come. A heartbeat is a diagnostic
-    /// (it moves no checkpoint, holds no history), so none is written first.
-    /// A write already handed to the log is not waited for or recalled.
-    /// Registrations, acknowledgements and the floors are not affected.
-    pub fn stop_heartbeats(&self) {
-        self.core.pending_hb.lock().close();
     }
 
     /// Start the background service: coalesced heartbeat flush and the
@@ -1406,10 +1357,7 @@ impl SeqnoConsumerRegistry for ShardConsumerRegistry {
                 .map(|(entry, _)| entry);
             RegistryCore::live_for(current, handle)?;
         }
-        if !self.core.buffer_heartbeat(handle, now)? {
-            // Heartbeats are closed: the member is stopping.
-            return Ok(());
-        }
+        self.core.buffer_heartbeat(handle, now)?;
         if batched {
             // The background flush coalesces it into one transaction and
             // drops it there if the incarnation has ended meanwhile.

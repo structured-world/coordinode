@@ -1493,108 +1493,6 @@ fn a_heartbeat_buffered_during_a_flush_is_written_by_it() {
     );
 }
 
-/// Once a member stops its heartbeats, the queue is dropped unwritten: a
-/// flush, a heartbeat that comes later (which neither buffers nor wakes the
-/// service) and another flush hand nothing to the log.
-#[test]
-fn stopped_heartbeats_drop_the_queue_and_later_ones_unwritten() {
-    let (reg, clock, _source, pipeline, _dir) = hooked_registry();
-    clock.set(1_000);
-    let h = reg
-        .register(registration("reader", 1, ConsumerRetentionPolicy::Strict))
-        .expect("register");
-    reg.core.batching_on.store(true, Ordering::Release);
-    reg.heartbeat(&h).expect("heartbeat");
-    let before = pipeline.entered.load(Ordering::Acquire);
-
-    reg.stop_heartbeats();
-    assert!(
-        reg.core.pending_hb.lock().is_empty(),
-        "the queue is dropped"
-    );
-    reg.core.flush_pending_heartbeats().expect("flush");
-    reg.core.wake.reasons.lock().heartbeat_buffered = false;
-    clock.set(2_000);
-    reg.heartbeat(&h).expect("a heartbeat after the stop");
-    assert!(
-        !reg.core.wake.reasons.lock().heartbeat_buffered,
-        "a heartbeat after the stop wakes no flush"
-    );
-    assert!(reg.core.pending_hb.lock().is_empty());
-    reg.core.flush_pending_heartbeats().expect("flush");
-    assert_eq!(
-        pipeline.entered.load(Ordering::Acquire),
-        before,
-        "no heartbeat reached the log after the stop"
-    );
-}
-
-/// A heartbeat write handed to the log when the member stops its heartbeats
-/// is not recalled, and when it fails it is not written again: the batch
-/// kept for a retry is dropped with the queue.
-#[test]
-fn a_heartbeat_write_failing_after_the_stop_is_not_retried() {
-    let (reg, clock, _source, pipeline, _dir) = hooked_registry();
-    clock.set(1_000);
-    let h = reg
-        .register(registration("reader", 1, ConsumerRetentionPolicy::Strict))
-        .expect("register");
-    reg.core.batching_on.store(true, Ordering::Release);
-    reg.heartbeat(&h).expect("heartbeat");
-    let before = pipeline.entered.load(Ordering::Acquire);
-
-    // The stop comes while the write is in the pipeline, which then fails.
-    *pipeline.hook.lock() = Some(Box::new({
-        let reg = reg.clone();
-        move || reg.stop_heartbeats()
-    }));
-    pipeline.failing.store(true, Ordering::Release);
-    assert!(reg.core.flush_pending_heartbeats().is_err());
-    assert_eq!(
-        pipeline.entered.load(Ordering::Acquire),
-        before + 1,
-        "the write in flight"
-    );
-
-    pipeline.failing.store(false, Ordering::Release);
-    reg.core.flush_pending_heartbeats().expect("flush");
-    reg.heartbeat(&h).expect("a heartbeat after the stop");
-    reg.core.flush_pending_heartbeats().expect("flush");
-    assert_eq!(
-        pipeline.entered.load(Ordering::Acquire),
-        before + 1,
-        "the failed write was not retried, nothing else was written"
-    );
-}
-
-/// The service's final flush, when it stops after the member stopped its
-/// heartbeats, writes none of them.
-#[test]
-fn the_final_flush_writes_no_heartbeat_after_the_stop() {
-    let (reg, clock, _source, pipeline, _dir) = hooked_registry();
-    clock.set(1_000);
-    let h = reg
-        .register(registration("reader", 1, ConsumerRetentionPolicy::Strict))
-        .expect("register");
-    // A window far longer than the test: only the final flush could write.
-    let bg = reg
-        .start_background(BackgroundConfig {
-            heartbeat_window_ms: 600_000,
-        })
-        .expect("background");
-    reg.heartbeat(&h).expect("heartbeat");
-    let before = pipeline.entered.load(Ordering::Acquire);
-
-    reg.stop_heartbeats();
-    reg.heartbeat(&h).expect("a heartbeat after the stop");
-    bg.stop();
-    assert_eq!(
-        pipeline.entered.load(Ordering::Acquire),
-        before,
-        "the final flush wrote a heartbeat after the stop"
-    );
-}
-
 /// A pipeline that runs a one-shot hook inside the next proposal: what
 /// happens elsewhere while a registry write is in flight.
 struct HookPipeline {
@@ -1609,8 +1507,6 @@ struct HookPipeline {
     failing: AtomicBool,
     /// Whether each proposal taken was marked the store's own work.
     own_work: Mutex<Vec<bool>>,
-    /// Every proposal handed to the pipeline, refused ones too.
-    entered: std::sync::atomic::AtomicUsize,
 }
 
 impl ProposalPipeline for HookPipeline {
@@ -1621,7 +1517,6 @@ impl ProposalPipeline for HookPipeline {
         coordinode_core::txn::proposal::ProposalOutcome,
         coordinode_core::txn::proposal::ProposalError,
     > {
-        self.entered.fetch_add(1, Ordering::AcqRel);
         if self.follower.load(Ordering::Acquire) {
             return Err(coordinode_core::txn::proposal::ProposalError::NotLeader {
                 leader_id: Some(2),
@@ -1817,30 +1712,21 @@ fn the_heartbeat_buffer_bounds_the_bytes_of_its_ids() {
     let fill = MAX_PENDING_HEARTBEAT_BYTES / MAX_CONSUMER_ID_BYTES;
     for i in 0..fill {
         let id = format!("{i:05}{}", &long[5..]);
-        assert!(
-            matches!(pending.admit(&id, 1, 1, usize::MAX), Admitted::Buffered),
-            "{i} fits"
-        );
+        assert!(pending.admit(&id, 1, 1, usize::MAX), "{i} fits");
     }
     assert!(
-        matches!(
-            pending.admit(&format!("zzzzz{}", &long[5..]), 1, 1, usize::MAX),
-            Admitted::Full
-        ),
+        !pending.admit(&format!("zzzzz{}", &long[5..]), 1, 1, usize::MAX),
         "another long id past the byte bound waits for a flush"
     );
     assert!(pending.waiting_bytes <= MAX_PENDING_HEARTBEAT_BYTES);
     let first = format!("00000{}", &long[5..]);
+    assert!(pending.admit(&first, 1, 2, usize::MAX), "a later time fits");
     assert!(
-        matches!(pending.admit(&first, 1, 2, usize::MAX), Admitted::Buffered),
-        "a later time fits"
-    );
-    assert!(
-        matches!(pending.admit(&first, 2, 3, usize::MAX), Admitted::Buffered),
+        pending.admit(&first, 2, 3, usize::MAX),
         "a newer incarnation"
     );
     assert!(
-        matches!(pending.admit(&first, 1, 9, usize::MAX), Admitted::Buffered),
+        pending.admit(&first, 1, 9, usize::MAX),
         "an older one drops"
     );
     assert_eq!(pending.get(&first, 2), Some(3));
@@ -2081,7 +1967,6 @@ fn hooked_registry() -> (
         follower: AtomicBool::new(false),
         failing: AtomicBool::new(false),
         own_work: Mutex::new(Vec::new()),
-        entered: std::sync::atomic::AtomicUsize::new(0),
     });
     let clock = Arc::new(ManualClock::new(0));
     let source = FakeSource::new();

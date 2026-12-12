@@ -208,7 +208,6 @@ pub(crate) async fn serve(
         columnar_encoded_from_level: _,
         node_shard: _,
         registry_heartbeat_ms,
-        cdc_heartbeat_interval_ms,
         cdc_batch_size,
         cdc_buffer_bytes,
         // Already captured above (statement_defaults) before the move.
@@ -352,15 +351,9 @@ pub(crate) async fn serve(
         (None, None) => None,
     };
 
-    // A consumer's own liveness timeout is checked against the heartbeat
-    // interval when it registers; nothing is shared to check here.
     let cdc_tuning = {
         let default = services::cdc::CdcStreamTuning::default();
         services::cdc::CdcStreamTuning {
-            heartbeat_interval: cdc_heartbeat_interval_ms
-                .map_or(default.heartbeat_interval, |ms| {
-                    std::time::Duration::from_millis(ms.get())
-                }),
             batch_size: cdc_batch_size.unwrap_or(default.batch_size),
             buffer_bytes: cdc_buffer_bytes.unwrap_or(default.buffer_bytes),
         }
@@ -1286,8 +1279,6 @@ pub(crate) async fn serve(
     let vector_service = services::vector::VectorServiceImpl::serving(databases.clone());
     let text_service = services::text::TextServiceImpl::serving(databases.clone());
     let health_service = services::health::HealthServiceImpl;
-    // The stop drops the change streams' heartbeats through the same registry.
-    let heartbeats = consumer_registry.clone();
     // CDC service: tails the Raft log up to the entries this node applied.
     // Empty stream in embedded mode: there is no Raft log. Shared with the
     // session service, whose subscriptions read through it.
@@ -1508,21 +1499,17 @@ pub(crate) async fn serve(
     // as they do. The engine closes at the end of this stop, so it starts no
     // compaction either: the stop's flushes share the disk only with the
     // compactions the workers had already taken, and closing waits only for
-    // those. Commands already admitted and the log's apply still write. The
-    // change streams' heartbeats stop too: a diagnostic, dropped rather than
-    // written into a consensus about to stop.
+    // those. Commands already admitted and the log's apply still write.
     let stop_taking_work = {
-        let (readiness, slots, engine, consumers) = (
+        let (readiness, slots, engine) = (
             shutdown_readiness,
             member.command_slots().clone(),
             Arc::clone(member.engine()),
-            heartbeats,
         );
         move || {
             readiness.set(false);
             slots.close();
             engine.stop_starting_compactions();
-            consumers.stop_heartbeats();
         }
     };
     let stop_taking_work_on_signal = stop_taking_work.clone();

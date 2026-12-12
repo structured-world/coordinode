@@ -702,30 +702,23 @@ fn operation_admission_window_parses_from_the_config_file() {
     assert!(ServerConfig::load(Some(path.to_str().unwrap())).is_err());
 }
 
-/// The change-stream pacing is a config-file setting; zero is refused at
-/// parse, since a zero batch never reads and a zero heartbeat interval spins.
+/// The change-stream pacing is a config-file setting; a zero batch, which
+/// never reads, is refused at parse.
 #[test]
 fn cdc_stream_pacing_parses_from_the_config_file() {
     let d = ServerConfig::default();
-    assert!(d.cdc_heartbeat_interval_ms.is_none() && d.cdc_batch_size.is_none());
+    assert!(d.cdc_batch_size.is_none());
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("c.yaml");
-    std::fs::write(
-        &path,
-        "cdc_heartbeat_interval_ms: 2500\ncdc_batch_size: 64\n",
-    )
-    .unwrap();
+    std::fs::write(&path, "cdc_batch_size: 64\n").unwrap();
     let c = ServerConfig::load(Some(path.to_str().unwrap())).unwrap();
-    assert_eq!(c.cdc_heartbeat_interval_ms.map(|v| v.get()), Some(2500));
     assert_eq!(c.cdc_batch_size.map(|v| v.get()), Some(64));
 
-    for zero in ["cdc_heartbeat_interval_ms: 0\n", "cdc_batch_size: 0\n"] {
-        std::fs::write(&path, zero).unwrap();
-        assert!(
-            ServerConfig::load(Some(path.to_str().unwrap())).is_err(),
-            "accepted {zero:?}"
-        );
-    }
+    std::fs::write(&path, "cdc_batch_size: 0\n").unwrap();
+    assert!(
+        ServerConfig::load(Some(path.to_str().unwrap())).is_err(),
+        "accepted a zero batch"
+    );
 }
 
 #[test]

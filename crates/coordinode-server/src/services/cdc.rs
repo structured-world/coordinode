@@ -24,7 +24,6 @@ use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::Duration;
 
 use tokio::sync::{Semaphore, mpsc};
 use tokio_stream::StreamExt as _;
@@ -155,14 +154,10 @@ fn retention(proto: Option<ConsumerRetention>) -> Result<ConsumerRetentionPolicy
     })
 }
 
-/// How a change stream paces its reads (`cdc_heartbeat_interval_ms`,
-/// `cdc_batch_size`, `cdc_buffer_bytes`).
+/// How a change stream paces its reads (`cdc_batch_size`,
+/// `cdc_buffer_bytes`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CdcStreamTuning {
-    /// How often a stream waiting (caught up, or on a slow reader) heartbeats
-    /// its registration. Delivery does not wait on it: a caught-up stream
-    /// wakes as soon as another entry applies.
-    pub heartbeat_interval: Duration,
     /// Most log entries read and sent per batch (back-pressure).
     pub batch_size: NonZeroUsize,
     /// Most bytes of log entries the streams' shared reader keeps in memory
@@ -176,7 +171,6 @@ pub struct CdcStreamTuning {
 impl Default for CdcStreamTuning {
     fn default() -> Self {
         Self {
-            heartbeat_interval: Duration::from_secs(10),
             batch_size: const {
                 match NonZeroUsize::new(256) {
                     Some(n) => n,
@@ -539,7 +533,6 @@ impl ChangeEventServiceImpl {
             delivery,
             applied: Arc::clone(&self.applied),
             applied_changes: self.applied_changes.clone(),
-            pace: delivery::HeartbeatPace::new(self.tuning.heartbeat_interval),
             tuning: self.tuning,
         }));
         Ok(incarnation)
@@ -639,8 +632,6 @@ struct StreamState {
     delivery: Delivery,
     applied: AppliedFrontier,
     applied_changes: AppliedSignal,
-    /// When the stream's next heartbeat is due, whichever wait it is in.
-    pace: delivery::HeartbeatPace,
     tuning: CdcStreamTuning,
 }
 
@@ -678,25 +669,12 @@ async fn stream_consumer(mut s: StreamState) {
 
         // What the client takes now: a session subscription waits here for
         // credit.
-        let Some(room) = s
-            .delivery
-            .room(
-                &s.registry,
-                &s.handle,
-                &mut s.pace,
-                s.tuning.batch_size.get(),
-            )
-            .await
-        else {
+        let Some(room) = s.delivery.room(s.tuning.batch_size.get()).await else {
             break;
         };
         // The stream's slot, before anything of the next batch is read: the
         // batch before it has left for the transport.
-        let Some(slot) = s
-            .delivery
-            .slot(&s.slot, &s.registry, &s.handle, &mut s.pace)
-            .await
-        else {
+        let Some(slot) = s.delivery.slot(&s.slot).await else {
             break;
         };
 
@@ -777,14 +755,9 @@ async fn stream_consumer(mut s: StreamState) {
         }
 
         if caught_up {
-            // Heartbeat once it is due, so the registration shows a
-            // connected reader (a diagnostic: it ends and extends nothing),
-            // then sleep until an entry applies, a write to the
-            // registration applies, the client leaves, or the next heartbeat
-            // is due. The heartbeat's own write applies too: that wake
-            // writes no earlier one.
-            s.pace.beat(&s.registry, &s.handle);
-            let heartbeat = tokio::time::sleep_until(s.pace.due());
+            // Sleep until an entry applies, a write to the registration
+            // applies, or the client leaves. A stream reads: it writes
+            // nothing to the registry or the log while it waits.
             match s.applied_changes.as_mut() {
                 Some(changes) => tokio::select! {
                     changed = changes.changed() => {
@@ -795,12 +768,10 @@ async fn stream_consumer(mut s: StreamState) {
                     }
                     () = s.watch.wait() => {}
                     () = s.delivery.closed() => break,
-                    () = heartbeat => {}
                 },
                 None => tokio::select! {
                     () = s.watch.wait() => {}
                     () = s.delivery.closed() => break,
-                    () = heartbeat => {}
                 },
             }
         }

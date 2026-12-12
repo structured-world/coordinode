@@ -553,10 +553,6 @@ pub struct ServerConfig {
     pub node_shard: Option<u16>,
     /// Consumer-registry heartbeat coalescing window in ms (`None` = 1000).
     pub registry_heartbeat_ms: Option<u64>,
-    /// How often a waiting CDC change stream heartbeats its registration, in
-    /// ms (`None` = 10000). Delivery does not wait on it: a caught-up stream
-    /// wakes when an entry applies.
-    pub cdc_heartbeat_interval_ms: Option<NonZeroU64>,
     /// Most log entries a CDC change stream reads and sends per batch
     /// (`None` = 256).
     pub cdc_batch_size: Option<NonZeroUsize>,
@@ -809,7 +805,6 @@ impl Default for ServerConfig {
             columnar_encoded_from_level: None,
             node_shard: None,
             registry_heartbeat_ms: None,
-            cdc_heartbeat_interval_ms: None,
             cdc_batch_size: None,
             cdc_buffer_bytes: None,
             default_read_concern: None,
