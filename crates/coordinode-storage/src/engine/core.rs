@@ -3477,22 +3477,38 @@ impl Deployment {
         for tree in turn.take_closing() {
             tree.wait();
         }
-        let (set, repairs) = self
+        let records = self.system_tree(Partition::Deployment)?;
+        let opened = self
             .opener
-            .open_namespace(namespace, self.system_tree(Partition::Deployment)?)?;
-        for repair in repairs {
-            // A namespace that opens after the store is one created since:
-            // a repair of its trees has nothing earlier to lose.
-            tracing::warn!(
-                tree = %repair.tree,
-                lossy = repair.is_lossy(),
-                "a namespace's tree opened after the store was repaired"
-            );
-        }
-        if let (Some(idx), Some(installations)) = (set.get(Partition::Idx), set.installations()) {
-            installations.settle(idx, self.next_seqno())?;
-        }
-        let set = turn.publish(Arc::new(set))?;
+            .open_namespace(namespace, records)
+            .and_then(|(set, repairs)| {
+                for repair in repairs {
+                    // A namespace that opens after the store is one created
+                    // since: a repair of its trees has nothing earlier to lose.
+                    tracing::warn!(
+                        tree = %repair.tree,
+                        lossy = repair.is_lossy(),
+                        "a namespace's tree opened after the store was repaired"
+                    );
+                }
+                if let (Some(idx), Some(installations)) =
+                    (set.get(Partition::Idx), set.installations())
+                {
+                    installations.settle(idx, self.next_seqno())?;
+                }
+                Ok(set)
+            })
+            .and_then(|set| turn.publish(Arc::new(set)));
+        let set = match opened {
+            Ok(set) => set,
+            // Dropped meanwhile: the set it opened removes the files.
+            Err(e @ StorageError::UnknownNamespace { .. }) => return Err(e),
+            Err(e) => {
+                // The trees opened before the failure made their files.
+                turn.left_files();
+                return Err(e);
+            }
+        };
         // Brought up to the clock the settle moved, the window held all
         // along, as the store's own open does.
         self.coordinator.advance_gc_watermark();

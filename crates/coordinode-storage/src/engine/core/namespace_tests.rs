@@ -526,6 +526,81 @@ fn a_reopen_hands_over_no_drop_whose_files_are_gone() {
     );
 }
 
+/// A drop of a namespace this store never opened leaves the reaper nothing
+/// and reads nothing of the disk on the way: the store's open opened every
+/// live namespace with files. Bug prevented: the drop's apply asked the
+/// file system whether the namespace had directories, holding every later
+/// apply behind a slow stat.
+#[test]
+fn a_drop_of_a_namespace_never_opened_hands_nothing_over() {
+    let dir = TempDir::new().expect("tmp");
+    let (deployment, _) = open_deployment(&durable_cfg(&dir));
+    let a = deployment.create_namespace("a").expect("create a");
+    // What a stat of its directory would find: the drop must not look.
+    std::fs::create_dir_all(dir.path().join(Scope::Namespace(a).dir())).expect("dir");
+    let before = deployment.reaper.made_ready();
+    deployment.drop_namespace("a").expect("drop a");
+    assert_eq!(
+        deployment.reaper.made_ready(),
+        before,
+        "the drop looked at the disk"
+    );
+}
+
+/// An open that failed part way, leaving files, has them removed by a later
+/// drop although no set of the namespace was ever open. Bug prevented: the
+/// failed open's files stayed on disk for good once the namespace was
+/// dropped.
+#[test]
+fn a_drop_after_a_failed_open_removes_what_it_left() {
+    let dir = TempDir::new().expect("tmp");
+    let (deployment, _) = open_deployment(&durable_cfg(&dir));
+    let a = deployment.create_namespace("a").expect("create a");
+    let a_dir = dir.path().join(Scope::Namespace(a).dir());
+    // A file where one of its trees' directories goes fails the open.
+    std::fs::create_dir_all(&a_dir).expect("dir");
+    std::fs::write(a_dir.join(Partition::Blob.name()), b"in the way").expect("file");
+    assert!(deployment.engine(a).is_err(), "the open went through");
+    deployment.drop_namespace("a").expect("drop a");
+    assert!(
+        removed_once_closed(&a_dir),
+        "the failed open's files stay: {:?}",
+        walk(&a_dir)
+    );
+}
+
+/// A namespace whose first open failed, opened again and dropped before
+/// that open publishes, leaves the removal to the set and no entry behind
+/// among the turns. Bug prevented: the failed open's mark outlived the
+/// drop and kept the dropped id's entry for good.
+#[test]
+fn a_drop_during_a_reopen_after_a_failed_open_leaves_no_entry() {
+    let dir = TempDir::new().expect("tmp");
+    let (deployment, _) = open_deployment(&durable_cfg(&dir));
+    let a = deployment.create_namespace("a").expect("create a");
+    let a_dir = dir.path().join(Scope::Namespace(a).dir());
+    let in_the_way = a_dir.join(Partition::Blob.name());
+    std::fs::create_dir_all(&a_dir).expect("dir");
+    std::fs::write(&in_the_way, b"in the way").expect("file");
+    assert!(deployment.engine(a).is_err(), "the open went through");
+    std::fs::remove_file(&in_the_way).expect("clear the way");
+
+    let mut turn = deployment.namespace_turn(a);
+    let set = open_unpublished(&deployment, a);
+    deployment.drop_namespace("a").expect("drop while a opens");
+    assert!(matches!(
+        turn.publish(set),
+        Err(StorageError::UnknownNamespace { .. })
+    ));
+    drop(turn);
+    assert!(!deployment.gate_kept(a), "the dropped id's entry stays");
+    assert!(
+        removed_once_closed(&a_dir),
+        "the dropped namespace's files stay: {:?}",
+        walk(&a_dir)
+    );
+}
+
 /// With the removal itself held, one name created, used and dropped again
 /// and again closes every old incarnation's trees and another namespace is
 /// served; the old directories stay, still charged, until the removal is
@@ -535,9 +610,31 @@ fn a_reopen_hands_over_no_drop_whose_files_are_gone() {
 #[test]
 fn a_held_removal_holds_no_later_drops_trees_open() {
     let dir = TempDir::new().expect("tmp");
-    let (deployment, oracle) = open_deployment(&durable_cfg(&dir));
+    let mut config = durable_cfg(&dir);
+    // A limit far above what the test writes: only so the endpoint keeps
+    // its files charged.
+    for endpoint in &mut config.endpoints {
+        endpoint.hard_limit_bytes = 1 << 40;
+    }
+    let (deployment, oracle) = open_deployment(&config);
+    // What the endpoint charges for files under `dir`.
+    let charged = |dir: &std::path::Path| -> u64 {
+        deployment
+            .footprints
+            .for_path(dir)
+            .map(|footprint| {
+                footprint
+                    .charges()
+                    .into_iter()
+                    .filter(|(path, _)| path.starts_with(dir))
+                    .map(|(_, bytes)| bytes)
+                    .sum()
+            })
+            .unwrap_or(0)
+    };
     let b = deployment.create_namespace("b").expect("create b");
     deployment.hold_namespace_removals(true);
+    let ready_before = deployment.reaper.made_ready();
     let mut old = Vec::new();
     for round in 0..3u8 {
         let a = deployment.create_namespace("a").expect("create a");
@@ -550,19 +647,26 @@ fn a_held_removal_holds_no_later_drops_trees_open() {
         deployment.drop_namespace("a").expect("drop a");
         old.push((dir.path().join(Scope::Namespace(a).dir()), watched));
     }
+    // Every old incarnation's trees let go: each one is ready for removal,
+    // which only the last of its trees to close makes it.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while old.iter().any(|(_, watched)| watched.upgrade().is_some()) {
+    while deployment.reaper.made_ready() < ready_before + old.len() {
         assert!(
             std::time::Instant::now() < deadline,
             "an old incarnation's trees stay open behind the held removal"
         );
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
+    assert!(old.iter().all(|(_, watched)| watched.upgrade().is_none()));
     let other = deployment.engine(b).expect("b");
     commit(&other, &oracle, vec![put(b"k", b"b")]);
     assert_eq!(node(&other, b"k").as_deref(), Some(&b"b"[..]));
     for (dir, _) in &old {
         assert!(dir.exists(), "a removal ran while held");
+        assert!(
+            charged(dir) > 0,
+            "an old incarnation's files were uncharged before they went"
+        );
     }
     let live = deployment.create_namespace("a").expect("the name again");
     let engine = deployment.engine(live).expect("live a");
@@ -575,6 +679,15 @@ fn a_held_removal_holds_no_later_drops_trees_open() {
             "an old incarnation's files stay: {:?}",
             walk(dir)
         );
+        // Uncharged right after the removal, not before it.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while charged(dir) > 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the removed files stay charged"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
     }
     assert_eq!(node(&engine, b"k").as_deref(), Some(&b"live"[..]));
 }

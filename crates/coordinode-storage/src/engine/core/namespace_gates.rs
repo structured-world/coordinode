@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use coordinode_core::namespace::{NamespaceId, NamespaceStorage};
 
-use super::{Deployment, namespace_dirs};
+use super::Deployment;
 use crate::engine::open_sets::SetTrees;
 use crate::error::{StorageError, StorageResult};
 
@@ -30,6 +30,16 @@ struct Gate {
     /// next open waits for: until then the closed trees may still touch
     /// their directories.
     closing: Vec<lsm_tree::TreeClose>,
+    /// An open of the set failed part way and may have left files: a drop
+    /// has them removed although no set of the namespace is open or closed.
+    left_files: bool,
+}
+
+impl Gate {
+    /// Whether the entry holds nothing a later open, close or drop needs.
+    fn idle(&self) -> bool {
+        self.closing.is_empty() && !self.left_files
+    }
 }
 
 #[derive(Default)]
@@ -81,6 +91,16 @@ impl Deployment {
             }
             gates.turn_ended.wait(&mut table);
         }
+    }
+
+    /// Whether namespace `namespace` still has an entry among the turns.
+    #[cfg(test)]
+    pub(super) fn gate_kept(&self, namespace: NamespaceId) -> bool {
+        self.namespace_gates
+            .table
+            .lock()
+            .by_namespace
+            .contains_key(&namespace)
     }
 
     /// Namespace `namespace`'s turn, or none while an open or close of it
@@ -153,15 +173,10 @@ impl Deployment {
                     .remove(&id)
                     .map(|gate| gate.closing)
                     .unwrap_or_default(),
-                // Not opened by this store since it opened: what an earlier
-                // run left lies on disk, and a namespace never opened has
-                // nothing to remove.
-                None if namespace_dirs(&self.endpoints, id)
-                    .iter()
-                    .any(|dir| dir.exists()) =>
-                {
-                    Vec::new()
-                }
+                // Never opened by this store: the store's open opened every
+                // live namespace with files and handed every dropped one's
+                // over, a set closed for being idle keeps its entry, and so
+                // does an open that failed part way. Nothing is on disk.
                 None => return,
             }
         };
@@ -193,6 +208,17 @@ impl Turn<'_> {
             .extend(closing);
     }
 
+    /// Note that this turn's open failed part way and may have left files,
+    /// so a drop of the namespace has them removed.
+    pub(super) fn left_files(&self) {
+        let mut table = self.deployment.namespace_gates.table.lock();
+        table
+            .by_namespace
+            .entry(self.namespace)
+            .or_default()
+            .left_files = true;
+    }
+
     /// Put `set` into the engine with the settings committed while it was
     /// out: the storage settings and scan limit changed since its trees
     /// opened apply before anything reaches it.
@@ -211,8 +237,10 @@ impl Turn<'_> {
                 let gate = table.by_namespace.entry(self.namespace).or_default();
                 if gate.dropped {
                     // The set holds the trees: its drop removes the
-                    // directories once they let go, not the turn's end.
+                    // directories once they let go, not the turn's end, and
+                    // with them what an earlier failed open left.
                     gate.dropped = false;
+                    gate.left_files = false;
                     drop(table);
                     set.retire_on_drop(&deployment.reaper);
                     return Err(StorageError::UnknownNamespace {
@@ -221,6 +249,8 @@ impl Turn<'_> {
                 }
                 let storage = gate.storage.take();
                 if storage.is_none() && scan_epoch == self.scan_epoch {
+                    // The open set holds the files from here on.
+                    gate.left_files = false;
                     deployment.coordinator.sets().insert(Arc::clone(&set));
                     return Ok(set);
                 }
@@ -257,7 +287,7 @@ impl Drop for Turn<'_> {
                 // Settings noted for a publication that did not happen: the
                 // next open reads them from the catalog.
                 gate.storage = None;
-                if gate.closing.is_empty() {
+                if gate.idle() {
                     table.by_namespace.remove(&self.namespace);
                 }
                 None
