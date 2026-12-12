@@ -321,8 +321,11 @@ statement refused it earlier.
 
 - `SubscribeOptions::watch()` is an ordinary watch: it registers nothing,
   `Subscription::start()` is the cursor it starts at, known before any
-  event, and dropping it ends it. Store each batch's cursor with the state
-  built from it, and reopen `.from(cursor)` after a restart.
+  event, and dropping it ends it. Read the baseline after it opens with
+  `execute_linearizable_read`, refresh after a batch with
+  `advance_causal_bookmark(CausalToken::from(unit.commit_ts))` before the
+  reads, store each batch's cursor with the state built from it, and reopen
+  `.from(cursor)` after a restart.
 - `SubscribeOptions::register(id, Retention::Strict | Retention::Ordinary)`
   registers a named consumer; `incarnation()` names it, `acknowledge` records
   its progress, `SubscribeOptions::resume(id, incarnation)` continues it and

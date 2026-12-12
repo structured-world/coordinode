@@ -37,20 +37,27 @@ A client keeping derived state (a cache, a search index, a projection)
 does this:
 
 1. Open the watch and keep its start cursor.
-2. Read the baseline: the current state the copy starts from. A write
-   racing that read is in the baseline, arrives on the watch, or both;
-   applying it twice must give the same state.
+2. Read the baseline with a linearizable read (read concern
+   `LINEARIZABLE`, served by the leader): it sees every write answered
+   before it began, so it covers everything before the watch's start
+   cursor without decoding it. A write racing that read is in the
+   baseline, arrives on the watch, or both; applying it twice must give
+   the same state.
 3. For each batch, apply its effects and then publish the new state
-   together with the batch's cursor, in one step.
+   together with the batch's cursor, in one step, only once applying
+   succeeded.
 4. After a restart, open the watch again from the published cursor: the
    batches after it arrive again. If the server answers
    `RETENTION_LOST`, read a new baseline and start over.
 
 A simple way to apply a batch is to refresh every node it touched from
-its current state: a node that no longer exists, or no longer carries the
-label, leaves the copy. A `ScopeChange` or `Drop` event moves nodes in or
-out of a label without an event of their own; read the label's baseline
-again.
+its state at or after the batch: bound the refresh reads by the largest
+`commit_ts` of the batch's units as a causal token, so a member that has
+not applied the batch yet waits or refuses rather than answering from
+before it. A node that no longer exists, or no longer carries the label,
+leaves the copy. A `ScopeChange` or `Drop` event moves nodes in or out of a
+label without an event of their own; read the label again under the same
+bound.
 
 The [Rust client example](https://github.com/structured-world/coordinode/tree/main/examples/rust-client/src/bin/watch.rs)
 does all of this: it opens before its baseline, races a write with it,
