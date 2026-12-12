@@ -10134,10 +10134,11 @@ impl Deployment {
         self.persist_columnar_and_devices()
     }
 
-    /// Start no compaction from now on, without waiting for the one running:
-    /// for a server whose engine closes at the end of this stop, so the
-    /// stop's flushes do not share the disk with compactions. Backpressure is
-    /// judged no more after it, so no writes are taken from then on.
+    /// Start no compaction from now on, without waiting for those the workers
+    /// already took, which run to their end: for a server whose engine closes
+    /// at the end of its stop, so the stop's flushes share the disk only with
+    /// those. Backpressure is judged no more after it, so new commands are no
+    /// longer taken by then; those admitted and the log's apply still write.
     pub fn stop_starting_compactions(&self) {
         if let Some(scheduler) = &self.compaction_scheduler {
             scheduler.stop_starting();

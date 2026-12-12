@@ -1504,8 +1504,9 @@ pub(crate) async fn serve(
     // serving ends otherwise: /ready turns a balancer away, and new commands,
     // from clients or routed by peers, are refused while those running end
     // as they do. The engine closes at the end of this stop, so it starts no
-    // compaction either: the stop's flushes then wait on no compaction's
-    // syncs, and closing waits only for the one already running.
+    // compaction either: the stop's flushes share the disk only with the
+    // compactions the workers had already taken, and closing waits only for
+    // those. Commands already admitted and the log's apply still write.
     let stop_taking_work = {
         let (readiness, slots, engine) = (
             shutdown_readiness,

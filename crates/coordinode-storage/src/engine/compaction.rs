@@ -207,11 +207,12 @@ impl CompactionScheduler {
     }
 
     /// Start no compaction from now on, without waiting: the monitor ends
-    /// its passes and the workers take no queued request into work, while a
-    /// compaction already running finishes. For an engine about to close,
-    /// whose stop would otherwise share the disk with compactions it does not
-    /// need: nothing judges backpressure any more, so the engine must not
-    /// take writes after this.
+    /// its passes and the workers take no queued request into work, while
+    /// the compactions they already took finish. For an engine about to
+    /// close, whose stop would otherwise share the disk with compactions it
+    /// does not need: nothing judges backpressure any more, so the engine
+    /// must take no new commands after this. The scheduler's drop sets the
+    /// same flag, so a closing engine drops its queue the same way.
     pub(crate) fn stop_starting(&self) {
         self.shutdown.store(true, Ordering::Release);
         self.wake.notify();
