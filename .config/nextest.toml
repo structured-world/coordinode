@@ -134,6 +134,7 @@ default-filter = '''not (
     ))
   + (binary_id(coordinode-vector::hnsw_reinsert_reachability) & test(=reinserted_nodes_stay_reachable_at_scale))
   + binary_id(coordinode-embed::consumer_write_cost)
+  + binary_id(coordinode-server::idle_wakeups)
   + (binary_id(coordinode-integration) & (
       test(=harness::tests::a_hung_start_is_reported_with_where_it_hangs)
       + test(=harness::tests::a_slow_start_is_reported_with_its_diagnostic_start)
