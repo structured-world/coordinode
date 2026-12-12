@@ -25,9 +25,9 @@ fail-fast = false
 # - process kills, power cuts, torn writes, failed syncs and the journal
 #   replay campaign over the durability model, with the children those
 #   kills run;
-# - stress, kill fuzz, wide worker pools, large builds and full f32 recall
-#   and brute-force sweeps, whose small counterexamples stay in the common
-#   gate.
+# - stress, kill fuzz, races caught by repeating thousands of rounds, wide
+#   worker pools, large builds and full f32 recall and brute-force sweeps,
+#   whose small counterexamples stay in the common gate where one exists.
 #
 # A case joins the complement by its binary or module, or by its exact name
 # where a module is mixed; a duration never moves a case by itself.
@@ -124,6 +124,9 @@ default-filter = '''not (
       test(=hnsw::tests::a_build_batch_on_a_wide_pool_leaves_no_node_unreachable)
       + test(=hnsw::tests::traversal_recall_holds_across_the_f32_range)
       + test(=hnsw::tests::quantized_traversal_recall_holds_across_the_f32_range)
+      + test(=hnsw::tests::a_removed_node_is_no_result_once_the_count_says_it_is_gone)
+      + test(=hnsw::tests::a_node_beside_a_removed_one_survives_its_neighbours_update)
+      + test(=hnsw::tests::removal_racing_an_append_keeps_the_append)
     ))
   + (binary_id(coordinode-server) & test(=services::vector::tests::vector_top_k_large_hnsw_matches_brute_force))
   + (binary_id(coordinode-embed::page_memory) & test(=a_vector_index_read_refuses_candidates_before_reading_them_all))

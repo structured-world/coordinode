@@ -1,14 +1,16 @@
 name: Publish bench results
 
-# Writes the JSON results a trusted bench run left as artifacts to the
-# bench-data branch. The bench jobs themselves hold only read access; this
-# workflow runs from the default branch, executes nothing those runs built
-# and only copies their JSON files.
+# Writes the JSON results a trusted, successful bench run left as artifacts
+# to the bench-data branch. The bench jobs themselves hold only read access;
+# this workflow runs from the default branch, executes nothing those runs
+# built and copies only the result files it expects, each one checked to
+# parse as JSON.
 #
 # Trusted runs: a maintainer's manual bench run on this repository, and the
-# release qualification of a release PR, whose bench jobs run only for the
-# release candidate (see release-qualification.yml). Any other qualification
-# run leaves no bench artifacts and so publishes nothing.
+# CI run of the release PR whose qualification passed, on the revision the
+# release PR still has (the release app's pull request from this
+# repository, checked against the API rather than a branch name). A failed,
+# cancelled or outdated run, and any other pull request, publishes nothing.
 #
 # No concurrency group: two publications racing each other both land. Each
 # rebuilds the branch from its current tip and pushes only if that tip has
@@ -16,40 +18,105 @@ name: Publish bench results
 
 on:
   workflow_run:
-    workflows: [bench, Release qualification]
+    workflows: [bench, CI]
     types: [completed]
 
 permissions:
   contents: write
   actions: read
+  pull-requests: read
 
 jobs:
   publish:
     name: Publish results
     if: >-
-      github.event.workflow_run.head_repository.full_name == github.repository
+      github.event.workflow_run.conclusion == 'success'
+      && github.event.workflow_run.head_repository.full_name == github.repository
       && (github.event.workflow_run.event == 'workflow_dispatch'
           || github.event.workflow_run.event == 'pull_request')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
+      - name: Confirm the release candidate
+        if: github.event.workflow_run.event == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+        # The pull request the run measured, looked up by its head: open,
+        # opened by the release app from this repository, and still at the
+        # revision the run measured. Results of a superseded revision wait
+        # for the run of the current one.
+        run: |
+          set -euo pipefail
+          pr="$(gh api "repos/$GITHUB_REPOSITORY/pulls?state=open&head=${GITHUB_REPOSITORY_OWNER}:${HEAD_BRANCH}" \
+            --jq '[.[] | select(.head.repo.full_name == env.GITHUB_REPOSITORY)] | first // empty')"
+          if [ -z "$pr" ]; then
+            echo "no open pull request from $HEAD_BRANCH: nothing to publish"
+            echo "PUBLISH=false" >> "$GITHUB_ENV"
+            exit 0
+          fi
+          author="$(jq -r '.user.login' <<< "$pr")"
+          head="$(jq -r '.head.sha' <<< "$pr")"
+          if [ "$author" != "sw-release-bot[bot]" ] || [[ "$HEAD_BRANCH" != release-plz-* ]]; then
+            echo "not the release candidate ($author, $HEAD_BRANCH): nothing to publish"
+            echo "PUBLISH=false" >> "$GITHUB_ENV"
+            exit 0
+          fi
+          if [ "$head" != "$HEAD_SHA" ]; then
+            echo "the release PR moved on to $head; results of $HEAD_SHA are not published"
+            echo "PUBLISH=false" >> "$GITHUB_ENV"
+            exit 0
+          fi
+          echo "PUBLISH=true" >> "$GITHUB_ENV"
+
+      - name: Accept a manual bench run
+        if: github.event.workflow_run.event == 'workflow_dispatch'
+        run: echo "PUBLISH=true" >> "$GITHUB_ENV"
+
       - name: Checkout
+        if: env.PUBLISH == 'true'
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
       - name: Collect the run's results
-        # A cell that failed or ran out of time still leaves the others'
-        # results, and a run without bench jobs leaves none.
+        if: env.PUBLISH == 'true'
         uses: actions/download-artifact@v4
         with:
           run-id: ${{ github.event.workflow_run.id }}
           github-token: ${{ github.token }}
-          pattern: bench-*
-          path: bench-results
+          pattern: bench-${{ github.event.workflow_run.head_sha }}-*
+          path: downloaded
           merge-multiple: true
 
+      - name: Keep only the expected result files
+        if: env.PUBLISH == 'true'
+        # A result is `vector/<dataset>/<name>.json` and parses as JSON;
+        # anything else in the artifacts stays out.
+        run: |
+          set -euo pipefail
+          mkdir -p bench-results
+          found=0
+          while IFS= read -r -d '' file; do
+            rel="${file#downloaded/}"
+            if [[ ! "$rel" =~ ^vector/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+\.json$ ]]; then
+              echo "::warning::left out $rel: not a result path"
+              continue
+            fi
+            jq -e . "$file" > /dev/null || { echo "::error::$rel does not parse as JSON"; exit 1; }
+            mkdir -p "bench-results/$(dirname "$rel")"
+            cp "$file" "bench-results/$rel"
+            found=$((found + 1))
+          done < <(find downloaded -type f -print0)
+          echo "results kept: $found"
+          if [ "$found" -eq 0 ]; then
+            echo "::error::the run's artifacts held no result"
+            exit 1
+          fi
+
       - name: Push results to bench-data branch
+        if: env.PUBLISH == 'true'
         # Bench JSONs land on a dedicated orphan branch (`bench-data`), not
         # on `main`, which is branch-protected. The docs workflow pulls
         # bench-data on every run via `git checkout bench-data --
@@ -60,10 +127,6 @@ jobs:
           SOURCE_RUN: ${{ github.event.workflow_run.html_url }}
         run: |
           set -euo pipefail
-          if [ -z "$(find bench-results -name '*.json' -print -quit 2>/dev/null)" ]; then
-            echo "the run left no bench results"
-            exit 0
-          fi
           git config user.name  "coordinode-bench-bot"
           git config user.email "bench-bot@users.noreply.github.com"
 
@@ -84,8 +147,8 @@ jobs:
             # Staged through an index of its own, so the working tree is never
             # switched to bench-data.
             index="$(mktemp -u)"
-            tree="$(GIT_INDEX_FILE="$index" git --work-tree="$snapshot" add -A bench-results \
-              && GIT_INDEX_FILE="$index" git write-tree)"
+            GIT_INDEX_FILE="$index" git --work-tree="$snapshot" add -A bench-results
+            tree="$(GIT_INDEX_FILE="$index" git write-tree)"
             # No parent: the commit carries the whole tree, which makes each
             # push a replacement rather than a growing history.
             commit="$(git commit-tree "$tree" \

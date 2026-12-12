@@ -9,7 +9,10 @@ on:
 
 # The common gate: short scenarios of critical behaviour, the nextest default
 # selection. Every case it leaves out, the release benchmarks included, runs
-# on the release PR (release-qualification.yml) and nowhere else on its own.
+# on the release PR alone (the release qualification jobs below).
+
+permissions:
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -188,21 +191,254 @@ jobs:
           retention-days: 7
           if-no-files-found: error
 
+  # ── Release qualification ────────────────────────────────────────────────
+  #
+  # On the release PR, every revision (drafts and release-plz's own updates
+  # included) also runs every case the common gate leaves out, the ignored
+  # cases the release requires and the release benchmarks. The `Test` verdict
+  # below takes them in, so the required check covers the release candidate's
+  # whole qualification on its current revision. No concurrency group: a
+  # newer revision never displaces a pending run or cancels a running one.
+
+  candidate:
+    name: Identify the release candidate
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      release: ${{ steps.who.outputs.release }}
+    steps:
+      - id: who
+        env:
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          AUTHOR: ${{ github.event.pull_request.user.login }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+        # The release app opens the release PR from a branch of this
+        # repository. A branch name alone proves nothing: anyone can choose
+        # one, from a fork too, and the benchmarks run on trusted hosts. A
+        # release branch from anyone else, or from elsewhere, fails here
+        # rather than passing as an ordinary pull request.
+        run: |
+          release=false
+          if [[ "$GITHUB_EVENT_NAME" == pull_request && "$HEAD_REF" == release-plz-* ]]; then
+            if [ "$HEAD_REPO" != "$GITHUB_REPOSITORY" ] || [ "$AUTHOR" != "sw-release-bot[bot]" ]; then
+              echo "::error::a release branch from $AUTHOR in $HEAD_REPO is not the release candidate"
+              exit 1
+            fi
+            release=true
+          fi
+          echo "release=$release" >> "$GITHUB_OUTPUT"
+          echo "release candidate: $release"
+
+  release-remaining:
+    name: Release remaining tests (${{ matrix.shard }}/4)
+    needs: candidate
+    if: needs.candidate.outputs.release == 'true'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    env:
+      # See the `test` job: linked with mold, generous election timeouts.
+      RUSTFLAGS: "-D warnings -C linker-features=-lld -C link-arg=-fuse-ld=mold"
+      COORDINODE_TEST_RAFT_GENEROUS_TIMEOUTS: "1"
+    steps:
+      - name: Make room for the workspace build
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          sudo docker image prune --all --force > /dev/null
+          df -h /
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install protobuf compiler and mold
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q protobuf-compiler libprotobuf-dev mold
+      - uses: Swatinem/rust-cache@v2
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@nextest
+      - name: Every case the common gate leaves out (nextest)
+        # nextest refuses an empty selection, so a part with nothing to run
+        # fails rather than passes.
+        run: >-
+          cargo nextest run --locked --all-features --workspace
+          --ignore-default-filter -E 'not default()'
+          --partition count:${{ matrix.shard }}/4
+
+  release-ignored:
+    name: Release ignored cases
+    needs: candidate
+    if: needs.candidate.outputs.release == 'true'
+    runs-on: ubuntu-latest
+    env:
+      RUSTFLAGS: "-D warnings -C linker-features=-lld -C link-arg=-fuse-ld=mold"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install protobuf compiler and mold
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q protobuf-compiler libprotobuf-dev mold
+      - uses: Swatinem/rust-cache@v2
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@nextest
+      - name: Mid-scale HNSW recall (nextest)
+        # Named, so a rename leaves the selection empty and fails the job.
+        run: >-
+          cargo nextest run --locked --all-features -p coordinode-vector
+          --run-ignored only -E 'test(=hnsw::tests::recall_mid_scale_l2_10k)'
+
+  release-remaining-windows:
+    name: Release remaining tests (Windows ${{ matrix.shard }}/5)
+    needs: candidate
+    if: needs.candidate.outputs.release == 'true'
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5]
+    env:
+      # See the `test-windows` job.
+      RUSTFLAGS: "-D warnings -C target-feature=+crt-static"
+      PROTOC_VERSION: "36.2"
+      PROTOC_SHA256: f0c128dc0d8492eceece83bb459a4c0e316764b929ffbf1aa416357fd644edd3
+      COORDINODE_TEST_RAFT_GENEROUS_TIMEOUTS: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install protoc
+        run: |
+          $protocDir = Join-Path $env:RUNNER_TEMP "protoc-$env:PROTOC_VERSION"
+          $zip = Join-Path $env:RUNNER_TEMP "protoc-$env:PROTOC_VERSION-win64.zip"
+          Invoke-WebRequest -UseBasicParsing -OutFile $zip `
+            "https://github.com/protocolbuffers/protobuf/releases/download/v$env:PROTOC_VERSION/protoc-$env:PROTOC_VERSION-win64.zip"
+          $hash = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLowerInvariant()
+          if ($hash -ne $env:PROTOC_SHA256) { throw "protoc archive sha256 $hash, expected $env:PROTOC_SHA256" }
+          Expand-Archive -Force -Path $zip -DestinationPath $protocDir
+          Add-Content -Path $env:GITHUB_PATH -Value (Join-Path $protocDir 'bin')
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@nextest
+      - uses: Swatinem/rust-cache@v2
+      - name: Every case the common gate leaves out (nextest)
+        run: >-
+          cargo nextest run --locked --all-features --workspace
+          --ignore-default-filter -E 'not default()'
+          --partition count:${{ matrix.shard }}/5
+
+  release-remaining-macos:
+    name: Release remaining tests (macOS ${{ matrix.target }})
+    needs: candidate
+    if: needs.candidate.outputs.release == 'true'
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [aarch64-apple-darwin, x86_64-apple-darwin]
+    env:
+      # The crates the `test-macos` job tests.
+      CRATES: -p coordinode-embed -p coordinode-storage -p coordinode-raft -p coordinode-query -p coordinode-replicate -p coordinode-session -p coordinode-client
+      COORDINODE_TEST_RAFT_GENEROUS_TIMEOUTS: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Add the target to the toolchain
+        run: rustup target add ${{ matrix.target }}
+      - name: Install protobuf, and Rosetta for the Intel build
+        run: |
+          brew install protobuf
+          if [ "${{ matrix.target }}" = x86_64-apple-darwin ]; then
+            sudo softwareupdate --install-rosetta --agree-to-license
+          fi
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@nextest
+      - name: Every case the common gate leaves out (nextest)
+        run: |
+          read -ra crates <<< "$CRATES"
+          cargo nextest run --all-features --target ${{ matrix.target }} "${crates[@]}" \
+            --ignore-default-filter -E 'not default()'
+
+  release-remaining-embedded:
+    name: Release remaining tests (embedded ${{ matrix.build }})
+    needs: candidate
+    if: needs.candidate.outputs.release == 'true'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The lean embedded builds this workflow tests besides the full one.
+          - build: without replication
+            features: ""
+          - build: without tenancy
+            features: "--no-default-features"
+    env:
+      RUSTFLAGS: "-D warnings -C linker-features=-lld -C link-arg=-fuse-ld=mold"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install protobuf compiler and mold
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q protobuf-compiler libprotobuf-dev mold
+      - uses: Swatinem/rust-cache@v2
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@nextest
+      - name: Every case the common gate leaves out (nextest)
+        run: >-
+          cargo nextest run --locked -p coordinode-embed ${{ matrix.features }}
+          --ignore-default-filter -E 'not default()'
+
+  release-bench:
+    name: Release benchmarks
+    needs: candidate
+    if: needs.candidate.outputs.release == 'true'
+    uses: ./.github/workflows/bench.yml
+
   test-result:
     name: Test
     # The required check on the default branch: one verdict over every part of
     # the suite, so the number of parts can change without touching the rules.
+    # On the release candidate every part of its qualification must pass; on
+    # any other run those parts are skipped, and a failed or cancelled one
+    # fails the verdict too.
     if: always()
-    needs: test
+    needs:
+      - test
+      - candidate
+      - release-remaining
+      - release-ignored
+      - release-remaining-windows
+      - release-remaining-macos
+      - release-remaining-embedded
+      - release-bench
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - name: Every part passed
         env:
-          RESULT: ${{ needs.test.result }}
+          RELEASE: ${{ needs.candidate.outputs.release }}
+          RESULTS: ${{ toJSON(needs) }}
         run: |
-          echo "test parts: $RESULT"
-          test "$RESULT" = success
+          echo "$RESULTS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
+          if [ "$RELEASE" = true ]; then
+            jq -e 'to_entries | all(.value.result == "success")' <<< "$RESULTS"
+          else
+            jq -e '.test.result == "success" and .candidate.result == "success"
+              and (to_entries | map(select(.key | startswith("release-")))
+                   | all(.value.result == "skipped"))' <<< "$RESULTS"
+          fi
 
   test-windows:
     name: Test (Windows ${{ matrix.shard }}/5)

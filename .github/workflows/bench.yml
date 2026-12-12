@@ -175,6 +175,9 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
         with:
+          # The release candidate's own revision, not the merge commit a pull
+          # request event names: the results carry the revision they measured.
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
           persist-credentials: true
           # The proto submodule feeds coordinode-client's codegen. On a
@@ -266,6 +269,9 @@ jobs:
           # to the ef=200 point and underreports the tuned build by ~45%.
           EF_SWEEP="40,80,135,200,400"
           echo "::notice::vector $DATASET threads=$T shards=$S, mode = $( [ "$FULL_SWEEP" = "true" ] && echo full-sweep || echo lean ), ef sweep = $EF_SWEEP, subset = $SUBSET_SIZE"
+          # This cell's results only: the self-hosted work directory outlives
+          # the run.
+          rm -rf bench-results
 
           DS_DIR="$DATASET_ROOT/sift"
           GLOVE_DIR="$DATASET_ROOT/glove-100-angular"
@@ -458,14 +464,29 @@ jobs:
             done
           fi
 
+          # Every run above writes one JSON: a cell with fewer measured less
+          # than its matrix requires, and fails.
+          case "$DATASET" in
+            sift) expected=2; [ "$FULL_SWEEP" = "true" ] && expected=$((expected + 2)) ;;
+            glove) expected=1; [ "$FULL_SWEEP" = "true" ] && expected=$((expected + 5)) ;;
+          esac
+          produced=$(find bench-results -name '*.json' | wc -l)
+          echo "results: $produced of $expected"
+          if [ "$produced" -ne "$expected" ]; then
+            echo "::error::the cell wrote $produced of its $expected results"
+            exit 1
+          fi
+
       - name: Upload the cell's results
         uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: bench-${{ github.sha }}-vector-${{ matrix.dataset }}-t${{ matrix.threads }}-s${{ matrix.shards }}
-          path: bench-results/**/*.json
+          name: bench-${{ github.event.pull_request.head.sha || github.sha }}-vector-${{ matrix.dataset }}-t${{ matrix.threads }}-s${{ matrix.shards }}
+          # The whole directory, which holds this cell's results alone, so the
+          # artifact keeps their `vector/<dataset>/` paths.
+          path: bench-results/
           retention-days: 90
-          if-no-files-found: warn
+          if-no-files-found: error
 
       - name: Clean the build output
         # The self-hosted runner is shared by several repositories and keeps
