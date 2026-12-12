@@ -3108,7 +3108,7 @@ impl RaftNode {
         // write after this flush; those writes carry their coverage markers
         // above the unmoved bases, so a reopen re-delivers their entries from
         // the log rather than trusting them.
-        if let Err(e) = self.engine.persist() {
+        if let Err(e) = self.engine.persist_at_stop() {
             tracing::warn!(error = %e, "engine persist on shutdown failed (best-effort)");
         }
 

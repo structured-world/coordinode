@@ -10099,7 +10099,43 @@ impl Deployment {
     /// performed after the SST flush.  This keeps the WAL small: all data
     /// that was in the WAL is now in SST, so the journal can be truncated.
     pub fn persist(&self) -> StorageResult<()> {
-        self.flush_trees_in_order()?;
+        for (_, tree) in self.coordinator.trees() {
+            self.flush_memtables_in_order(&tree)?;
+        }
+        self.persist_columnar_and_devices()
+    }
+
+    /// [`Self::persist`] for a member that stops: the same writes and the
+    /// same durability, with the trees' barriers run side by side, at most
+    /// as many at once as the engine has flush workers. Each tree's tables
+    /// are written one tree after another, then the barriers, which sync one
+    /// tree's tables and manifest each, independent of the others, wait on
+    /// their syncs together instead of in turn. Every barrier started ends
+    /// before this returns and the first failure is returned; the device
+    /// caches are flushed after the barriers succeed. Only the stop takes the
+    /// threads this needs: an ordinary persist runs its barriers in turn.
+    ///
+    /// # Errors
+    ///
+    /// A flush, barrier or device flush failure.
+    pub fn persist_at_stop(&self) -> StorageResult<()> {
+        let trees: Vec<lsm_tree::AnyTree> = self
+            .coordinator
+            .trees()
+            .into_iter()
+            .map(|(_, tree)| tree)
+            .collect();
+        for tree in &trees {
+            self.write_memtables_in_order(tree, false)?;
+        }
+        barriers_side_by_side(&trees, self.barrier_workers, |tree| {
+            tree.persist_flushes().map_err(StorageError::from)
+        })?;
+        self.persist_columnar_and_devices()
+    }
+
+    /// The tail of a persist: the columnar tables, then the device caches.
+    fn persist_columnar_and_devices(&self) -> StorageResult<()> {
         // A table dropped meanwhile has nothing left to persist.
         #[cfg(feature = "columnar")]
         for set in self.coordinator.sets().namespace_sets() {
@@ -10128,60 +10164,10 @@ impl Deployment {
     ///
     /// A flush or device flush failure.
     pub(crate) fn flush_partition_trees(&self) -> StorageResult<()> {
-        self.flush_trees_in_order()?;
+        for (_, tree) in self.coordinator.trees() {
+            self.flush_memtables_in_order(&tree)?;
+        }
         self.sync_endpoint_devices()
-    }
-
-    /// [`Self::flush_memtables_in_order`] over every partition tree: each
-    /// tree's tables written one tree after another, then the trees' barriers
-    /// run side by side, at most [`Self::barrier_workers`] at once. A barrier
-    /// syncs one tree's tables and manifest, independent of every other
-    /// tree's, so the trees wait on their syncs together instead of in turn;
-    /// within a tree the barrier still follows its own flush. Every barrier
-    /// started ends before this returns, and the first failure is returned.
-    fn flush_trees_in_order(&self) -> StorageResult<()> {
-        let trees: Vec<lsm_tree::AnyTree> = self
-            .coordinator
-            .trees()
-            .into_iter()
-            .map(|(_, tree)| tree)
-            .collect();
-        for tree in &trees {
-            self.write_memtables_in_order(tree)?;
-        }
-        let next = std::sync::atomic::AtomicUsize::new(0);
-        let barrier_of = |_worker: usize| -> StorageResult<()> {
-            let mut failed = None;
-            loop {
-                let at = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let Some(tree) = trees.get(at) else {
-                    break;
-                };
-                if let Err(e) = tree.persist_flushes() {
-                    failed.get_or_insert(StorageError::from(e));
-                }
-            }
-            failed.map_or(Ok(()), Err)
-        };
-        let workers = self.barrier_workers.min(trees.len());
-        if workers <= 1 {
-            return barrier_of(0);
-        }
-        std::thread::scope(|scope| {
-            let others: Vec<_> = (1..workers)
-                .map(|worker| scope.spawn(move || barrier_of(worker)))
-                .collect();
-            let mut result = barrier_of(0);
-            for other in others {
-                let joined = other
-                    .join()
-                    .unwrap_or_else(|_| Err(StorageError::Io("a tree barrier panicked".into())));
-                if result.is_ok() {
-                    result = joined;
-                }
-            }
-            result
-        })
     }
 
     /// Make durable what the trees synced only in order: flush the device
@@ -10223,18 +10209,17 @@ impl Deployment {
     /// synced in the trees' mode, durable under a full sync, ordered under a
     /// barrier until [`Self::sync_endpoint_devices`].
     fn flush_memtables_in_order<T: AbstractTree + ?Sized>(&self, tree: &T) -> StorageResult<()> {
-        self.write_memtables_in_order(tree)?;
-        // The barrier: this flush and every one the flush workers left
-        // unsynced reach the manifest before a caller drops the journal they
-        // hold or promises a write. A tree whose flushes are synced has
-        // nothing pending.
-        tree.persist_flushes()?;
-        Ok(())
+        self.write_memtables_in_order(tree, true)
     }
 
-    /// [`Self::flush_memtables_in_order`] up to its barrier: the memtables
-    /// sealed, the journal synced, the tables written.
-    fn write_memtables_in_order<T: AbstractTree + ?Sized>(&self, tree: &T) -> StorageResult<()> {
+    /// [`Self::flush_memtables_in_order`], with its barrier under the flush
+    /// lock when `barrier`, or without it for a caller that runs the
+    /// barriers itself ([`Self::persist_at_stop`]).
+    fn write_memtables_in_order<T: AbstractTree + ?Sized>(
+        &self,
+        tree: &T,
+        barrier: bool,
+    ) -> StorageResult<()> {
         let lock = tree.get_flush_lock();
         if tree.rotate_memtable().is_some() {
             self.memtable_flushes
@@ -10249,6 +10234,13 @@ impl Deployment {
         if tree.flush(&lock, 0)?.is_some() {
             // A new table may need compacting.
             self.compaction_wake.notify();
+        }
+        if barrier {
+            // The barrier: this flush and every one the flush workers left
+            // unsynced reach the manifest before a caller drops the journal
+            // they hold or promises a write. A tree whose flushes are synced
+            // has nothing pending.
+            tree.persist_flushes()?;
         }
         Ok(())
     }
@@ -13411,6 +13403,58 @@ fn sync_dir(dir: &Path) -> StorageResult<()> {
         .map_err(|e| StorageError::Io(format!("sync {dir:?}: {e}")))
 }
 
+/// Run `barrier` on every item, at most `workers` at once: the caller runs
+/// them too, and the threads it could start take the rest beside it. A
+/// thread the OS refuses only leaves more to the caller; nothing is skipped.
+/// Every barrier runs to its end before this returns, whatever the others
+/// did; the first failure, or a panic as a failure, is returned.
+fn barriers_side_by_side<T: Sync>(
+    items: &[T],
+    workers: usize,
+    barrier: impl Fn(&T) -> StorageResult<()> + Sync,
+) -> StorageResult<()> {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let run = || -> StorageResult<()> {
+        let mut failed = None;
+        while let Some(item) = items.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| barrier(item)))
+                .unwrap_or_else(|_| Err(StorageError::Io("a tree barrier panicked".into())));
+            if let Err(e) = outcome {
+                failed.get_or_insert(e);
+            }
+        }
+        failed.map_or(Ok(()), Err)
+    };
+    // The caller is one of the workers.
+    let helpers = match workers.min(items.len()) {
+        0 => 0,
+        n => n - 1,
+    };
+    if helpers == 0 {
+        return run();
+    }
+    std::thread::scope(|scope| {
+        let started: Vec<_> = (0..helpers)
+            .map_while(|_| {
+                std::thread::Builder::new()
+                    .name("tree-barrier".to_string())
+                    .spawn_scoped(scope, run)
+                    .ok()
+            })
+            .collect();
+        let mut result = run();
+        for helper in started {
+            let joined = helper
+                .join()
+                .unwrap_or_else(|_| Err(StorageError::Io("a tree barrier panicked".into())));
+            if result.is_ok() {
+                result = joined;
+            }
+        }
+        result
+    })
+}
+
 /// A journalled `STORAGE COLUMNAR` row, held from the journal read until the
 /// table registry exists to replay it into.
 #[cfg(feature = "columnar")]
@@ -13496,6 +13540,10 @@ mod maintenance_tests;
 #[cfg(test)]
 #[allow(clippy::expect_used)]
 mod tuning_tests;
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::panic)]
+mod barrier_tests;
 
 #[cfg(all(test, feature = "columnar"))]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
