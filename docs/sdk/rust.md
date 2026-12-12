@@ -317,7 +317,19 @@ statement refused it earlier.
 
 ## Change streams
 
-`subscribe` opens a change-stream subscription on the client's session, with
-credit-based delivery, acknowledgement and resumption of a registration from
-its last acknowledged position. See the crate documentation of
-`coordinode_client::subscription`.
+`subscribe` opens a change-stream subscription on the client's session.
+
+- `SubscribeOptions::watch()` is an ordinary watch: it registers nothing,
+  `Subscription::start()` is the cursor it starts at, known before any
+  event, and dropping it ends it. Store each batch's cursor with the state
+  built from it, and reopen `.from(cursor)` after a restart.
+- `SubscribeOptions::register(id, Retention::Strict | Retention::Ordinary)`
+  registers a named consumer; `incarnation()` names it, `acknowledge` records
+  its progress, `SubscribeOptions::resume(id, incarnation)` continues it and
+  `cancel_registration` ends it.
+
+The driver grants the server credit as batches are taken; credit is flow
+control, not progress. See [Change Streams](/guide/change-streams) for both
+workflows, retention loss and the errors, the crate documentation of
+`coordinode_client::subscription`, and the
+[watch example](https://github.com/structured-world/coordinode/tree/main/examples/rust-client/src/bin/watch.rs).

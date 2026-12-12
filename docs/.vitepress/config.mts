@@ -33,6 +33,7 @@ const guideSidebar = [
       { text: "Data Model", link: "/guide/data-model" },
       { text: "MVCC Transactions", link: "/guide/transactions" },
       { text: "Hybrid Retrieval", link: "/guide/hybrid-retrieval" },
+      { text: "Change Streams", link: "/guide/change-streams" },
     ],
   },
 ];
