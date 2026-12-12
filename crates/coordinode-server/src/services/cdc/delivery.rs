@@ -104,6 +104,50 @@ impl<T> Outgoing<T> {
     }
 }
 
+/// A session subscription's end, told to the session once: when its
+/// delivery is dropped (a refused open, a stream that ended) or before the
+/// error that ends it is sent, so the session lets the subscription go
+/// before its client can name it again.
+pub(crate) struct SessionEnd {
+    request_id: u64,
+    credit: Arc<Credit>,
+    /// Read by the session's reader, which owns its subscriptions. One end
+    /// per subscription opened, so the queue holds at most as many as the
+    /// session has open: unbounded is bounded by that.
+    ended: mpsc::UnboundedSender<(u64, Arc<Credit>)>,
+    told: AtomicBool,
+}
+
+impl SessionEnd {
+    pub(crate) fn new(
+        request_id: u64,
+        credit: Arc<Credit>,
+        ended: mpsc::UnboundedSender<(u64, Arc<Credit>)>,
+    ) -> Self {
+        Self {
+            request_id,
+            credit,
+            ended,
+            told: AtomicBool::new(false),
+        }
+    }
+
+    fn tell(&self) {
+        if !self.told.swap(true, Ordering::AcqRel) {
+            // A session already gone has nothing left to release.
+            self.ended
+                .send((self.request_id, Arc::clone(&self.credit)))
+                .ok();
+        }
+    }
+}
+
+impl Drop for SessionEnd {
+    fn drop(&mut self) {
+        self.tell();
+    }
+}
+
 /// How a stream's batches reach its client.
 pub(crate) enum Delivery {
     /// The change-stream service's server stream: one message per batch.
@@ -116,6 +160,7 @@ pub(crate) enum Delivery {
         frames: mpsc::Sender<Outgoing<Result<ServerFrame, Status>>>,
         request_id: u64,
         credit: Arc<Credit>,
+        end: SessionEnd,
     },
 }
 
@@ -216,6 +261,7 @@ impl Delivery {
                 frames,
                 request_id,
                 credit,
+                ..
             } => {
                 credit.take(entries);
                 let frame = ServerFrame {
@@ -242,8 +288,14 @@ impl Delivery {
                 let _ = tx.send(Outgoing::free(Err(status))).await;
             }
             Self::Session {
-                frames, request_id, ..
+                frames,
+                request_id,
+                end,
+                ..
             } => {
+                // Let go first: a client that reads the error and names the
+                // subscription again finds it gone.
+                end.tell();
                 let _ = frames
                     .send(Outgoing::free(Ok(ServerFrame {
                         request_id: *request_id,

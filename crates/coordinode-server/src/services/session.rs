@@ -30,7 +30,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Code, Request, Response, Status, Streaming};
 
 pub(crate) use self::engine::DatabaseCursorEngine;
-use super::cdc::{ChangeEventServiceImpl, Credit, Delivery, Outgoing, session_error};
+use super::cdc::{ChangeEventServiceImpl, Credit, Delivery, Outgoing, SessionEnd, session_error};
 use super::cypher::{
     build_wait, build_wait_ms, proto_to_value, read_concern_level, read_preference,
     value_to_proto_pub, vector_consistency, vector_consistency_to_proto, write_concern_from_proto,
@@ -203,9 +203,33 @@ impl SessionServiceTrait for SessionSvc {
         tokio::spawn(async move {
             // This session's subscriptions, by the request id that opened them.
             let mut subscriptions: HashMap<u64, Arc<Credit>> = HashMap::new();
-            // Ends when the client half-closes (`Ok(None)`) or on a transport
-            // error: both leave the `while let Ok(Some(_))`.
-            while let Ok(Some(frame)) = inbound.message().await {
+            // Told when a subscription ends on the server side (refused at its
+            // open, or ended by an error), so it is let go here without a
+            // Cancel from the client.
+            let (ended_tx, mut ended_rx) = mpsc::unbounded_channel::<(u64, Arc<Credit>)>();
+            loop {
+                let next = tokio::select! {
+                    // An end first: a frame the client sent after reading it
+                    // finds the subscription gone.
+                    biased;
+                    Some((request_id, credit)) = ended_rx.recv() => {
+                        // Only the subscription that ended: a newer one
+                        // opened under the same request id stays.
+                        if subscriptions
+                            .get(&request_id)
+                            .is_some_and(|open| Arc::ptr_eq(open, &credit))
+                        {
+                            subscriptions.remove(&request_id);
+                        }
+                        continue;
+                    }
+                    next = inbound.message() => next,
+                };
+                // Ends when the client half-closes (`Ok(None)`) or on a
+                // transport error.
+                let Ok(Some(frame)) = next else {
+                    break;
+                };
                 let request_id = frame.request_id;
                 #[cfg(feature = "stage-timing")]
                 if matches!(frame.op, Some(client_frame::Op::Execute(_))) {
@@ -215,6 +239,7 @@ impl SessionServiceTrait for SessionSvc {
                     frame.op,
                     request_id,
                     &mut subscriptions,
+                    &ended_tx,
                     change_streams.as_ref(),
                     &sub_frames,
                     &session_namespace,
@@ -410,10 +435,12 @@ impl WithheldCommit {
 /// hand any other op back for the core. A Cancel naming a subscription of the
 /// session ends its delivery; any other Cancel goes to the core. A
 /// subscription reads `namespace`, the one the session works in.
+#[allow(clippy::too_many_arguments)]
 fn serve_subscription_op(
     op: Option<client_frame::Op>,
     request_id: u64,
     subscriptions: &mut HashMap<u64, Arc<Credit>>,
+    ended: &mpsc::UnboundedSender<(u64, Arc<Credit>)>,
     change_streams: Option<&Arc<ChangeEventServiceImpl>>,
     frames: &mpsc::Sender<Outgoing<Result<ServerFrame, Status>>>,
     namespace: &Arc<str>,
@@ -461,11 +488,13 @@ fn serve_subscription_op(
             }
             let frames = frames.clone();
             let namespace = Arc::clone(namespace);
+            let end = SessionEnd::new(request_id, Arc::clone(&credit), ended.clone());
             tokio::spawn(async move {
                 let delivery = Delivery::Session {
                     frames: frames.clone(),
                     request_id,
                     credit: Arc::clone(&credit),
+                    end,
                 };
                 let frame = match service.open(&namespace, request, delivery).await {
                     Ok(opened) => reply(Event::Subscribed(Subscribed {

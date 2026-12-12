@@ -415,3 +415,123 @@ async fn the_registration_outlives_the_subscription() {
     drop(again);
     proc.stop().await;
 }
+
+/// The code of the session error a frame carries.
+fn error_code(event: &Event) -> Option<u32> {
+    match event {
+        Event::Error(error) => Some(error.code),
+        _ => None,
+    }
+}
+
+/// A subscription that ends on the server is let go there with no Cancel
+/// from the client: one refused at its open (a cursor of another history,
+/// no credit) and one a terminal error ends (its registration cancelled).
+/// A Credit naming either is answered NOT_FOUND, as for a request that never
+/// opened one, for several request ids in turn; a live watch on the same
+/// session keeps reading.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_ended_subscription_is_released_without_a_cancel() {
+    const NOT_FOUND: u32 = tonic::Code::NotFound as u32;
+    let proc = CoordinodeProcess::start().await;
+    let mut s = Session::open(&proc).await;
+    let mut frames = Vec::new();
+    s.run(100, "CREATE (:Item {n: 1})", &mut frames).await;
+
+    let watch = |cursor: Vec<u8>, credit: u32| {
+        client_frame::Op::Subscribe(Subscribe {
+            request: Some(SubscribeRequest {
+                cursor,
+                interest: None,
+                consumer_id: String::new(),
+                incarnation: 0,
+                retention: None,
+            }),
+            credit,
+        })
+    };
+    let credit = |target_request_id: u64| {
+        client_frame::Op::Credit(Credit {
+            target_request_id,
+            events: 10,
+        })
+    };
+
+    // A live watch, with no credit yet.
+    s.send(1, watch(Vec::new(), 0)).await;
+    let start = match s.answer(1, |f| frames.push(f)).await {
+        Event::Subscribed(sub) => sub.cursor,
+        other => panic!("expected Subscribed, got {other:?}"),
+    };
+    // A cursor of another deployment: its history byte range differs.
+    let mut foreign = start.clone();
+    foreign[2] ^= 0xFF;
+
+    for (id, grant) in [(10, 50), (11, 51), (12, 52)] {
+        s.send(id, watch(foreign.clone(), 0)).await;
+        let refused = s.answer(id, |f| frames.push(f)).await;
+        assert_eq!(
+            error_code(&refused),
+            Some(tonic::Code::InvalidArgument as u32),
+            "{refused:?}"
+        );
+        s.send(grant, credit(id)).await;
+        let answer = s.answer(grant, |f| frames.push(f)).await;
+        assert_eq!(
+            error_code(&answer),
+            Some(NOT_FOUND),
+            "request {id} was refused and is not open: {answer:?}"
+        );
+    }
+
+    // A terminal error ends a registered subscription. It reads from the
+    // oldest entry; credit for all of it, as one waiting for credit learns
+    // of its end only when it reads.
+    s.send(20, subscribe("ending", 10_000)).await;
+    let incarnation = match s.answer(20, |f| frames.push(f)).await {
+        Event::Subscribed(sub) => sub.incarnation,
+        other => panic!("expected Subscribed, got {other:?}"),
+    };
+    s.send(
+        21,
+        client_frame::Op::CancelSubscription(CancelSubscriptionRequest {
+            consumer_id: "ending".to_string(),
+            incarnation,
+        }),
+    )
+    .await;
+    let mut ended = None;
+    while ended.is_none() {
+        let frame = s.next(Duration::from_secs(10)).await.expect("frames");
+        if frame.request_id == 20
+            && let Some(Event::Error(error)) = frame.event
+        {
+            ended = Some(error);
+        }
+    }
+    s.send(22, credit(20)).await;
+    let answer = s.answer(22, |f| frames.push(f)).await;
+    assert_eq!(
+        error_code(&answer),
+        Some(NOT_FOUND),
+        "the ended subscription is not open: {answer:?}"
+    );
+
+    // The live watch still reads: credit, then a write it takes.
+    s.send(30, credit(1)).await;
+    s.run(101, "CREATE (:Item {n: 2})", &mut frames).await;
+    let mut live = false;
+    while !live {
+        let frame = s
+            .next(Duration::from_secs(10))
+            .await
+            .expect("the watch reads");
+        live = frame.request_id == 1 && matches!(frame.event, Some(Event::ChangeEvents(_)));
+        assert!(
+            !(frame.request_id == 30 && matches!(frame.event, Some(Event::Error(_)))),
+            "the live watch's credit was refused: {frame:?}"
+        );
+    }
+    drop(s);
+    proc.stop().await;
+}

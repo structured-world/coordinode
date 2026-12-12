@@ -640,6 +640,80 @@ async fn a_stopped_ordinary_consumer_learns_its_history_is_gone() {
     );
 }
 
+/// A session watch whose read finds its history gone ends with
+/// RETENTION_LOST, and its session is told the subscription ended before the
+/// error reaches the client: a client reading the error and naming the
+/// subscription again finds it gone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_watch_ended_by_lost_history_is_let_go_before_its_error() {
+    use crate::proto::session::ServerFrame;
+    use crate::proto::session::server_frame::Event;
+
+    let oplog_dir = tempfile::tempdir().expect("oplog dir");
+    let mut mgr = OplogManager::open(oplog_dir.path(), 0, 64 * 1024 * 1024, 50_000, 7 * 24 * 3600)
+        .expect("open oplog");
+    for index in 0..10u64 {
+        mgr.append(&unit_entry(index, 1000 + index))
+            .expect("append");
+        if index == 4 {
+            mgr.rotate().expect("seal");
+        }
+    }
+    mgr.rotate().expect("seal");
+    let f = fixture(
+        vec![oplog_dir.path().to_path_buf()],
+        mgr.retained_floor(),
+        Arc::new(|| 10),
+        None,
+        RegistryTuning::default(),
+    );
+    let from = f.cursor_at(0);
+    assert_eq!(mgr.purge_before(5).expect("purge"), 1);
+
+    let (frames, mut sent) =
+        tokio::sync::mpsc::channel::<super::Outgoing<Result<ServerFrame, tonic::Status>>>(4);
+    let (ended_tx, mut ended) = tokio::sync::mpsc::unbounded_channel();
+    let credit = Arc::new(super::delivery::Credit::new(10));
+    f.service
+        .open(
+            coordinode_core::namespace::DEFAULT_NAMESPACE,
+            SubscribeRequest {
+                cursor: from,
+                interest: None,
+                consumer_id: String::new(),
+                incarnation: 0,
+                retention: None,
+            },
+            super::Delivery::Session {
+                frames,
+                request_id: 7,
+                credit: Arc::clone(&credit),
+                end: super::SessionEnd::new(7, Arc::clone(&credit), ended_tx),
+            },
+        )
+        .await
+        .expect("the history is this one: the open goes through");
+
+    let error = tokio::time::timeout(Duration::from_secs(5), sent.recv())
+        .await
+        .expect("the read ends the watch")
+        .expect("a frame")
+        .into_inner()
+        .expect("a frame");
+    let Some(Event::Error(error)) = error.event else {
+        panic!("expected the watch to end with an error, got {error:?}");
+    };
+    assert_eq!(error.code, Code::FailedPrecondition as u32, "{error:?}");
+    let (request_id, ended_credit) = ended
+        .try_recv()
+        .expect("the session was told before the error was sent");
+    assert_eq!(request_id, 7);
+    assert!(
+        Arc::ptr_eq(&ended_credit, &credit),
+        "this subscription ended"
+    );
+}
+
 /// A change stream sends a unit only once this node has applied its entry:
 /// the log also holds entries a later leader may replace.
 #[tokio::test(flavor = "multi_thread")]
@@ -747,6 +821,8 @@ async fn an_unread_session_holds_one_batch_per_subscription() {
     let oplog_dir = tempfile::tempdir().expect("oplog dir");
     let f = one_entry_a_batch(oplog_dir.path());
     let (frames, mut rx) = tokio::sync::mpsc::channel(256);
+    // Nobody reads the ends here: an end told to no session holds nothing.
+    let (ended, _) = tokio::sync::mpsc::unbounded_channel();
     let credits: Vec<Arc<super::Credit>> =
         (0..2).map(|_| Arc::new(super::Credit::new(100))).collect();
     for (request_id, credit) in credits.iter().enumerate() {
@@ -758,6 +834,11 @@ async fn an_unread_session_holds_one_batch_per_subscription() {
                     frames: frames.clone(),
                     request_id: request_id as u64,
                     credit: Arc::clone(credit),
+                    end: super::SessionEnd::new(
+                        request_id as u64,
+                        Arc::clone(credit),
+                        ended.clone(),
+                    ),
                 },
             )
             .await
@@ -1839,10 +1920,15 @@ async fn a_cursor_of_another_history_is_refused_before_the_open() {
         incarnation: 0,
         retention: None,
     };
-    let session = |frames| super::Delivery::Session {
-        frames,
-        request_id: 1,
-        credit: Arc::new(super::delivery::Credit::new(0)),
+    let session = |frames| {
+        let credit = Arc::new(super::delivery::Credit::new(0));
+        let (ended, _) = tokio::sync::mpsc::unbounded_channel();
+        super::Delivery::Session {
+            frames,
+            request_id: 1,
+            end: super::SessionEnd::new(1, Arc::clone(&credit), ended),
+            credit,
+        }
     };
 
     let streamed = f

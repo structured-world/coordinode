@@ -1162,7 +1162,7 @@ fn event_to_proto(
 }
 
 mod delivery;
-pub(crate) use delivery::{Credit, Delivery, Outgoing, session_error};
+pub(crate) use delivery::{Credit, Delivery, Outgoing, SessionEnd, session_error};
 
 #[cfg(test)]
 #[allow(clippy::expect_used, clippy::panic)]
