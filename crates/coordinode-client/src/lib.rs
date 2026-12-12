@@ -1014,7 +1014,9 @@ impl CoordinodeClient {
     }
 
     /// A **linearizable** read on the leader: it sees every write any client
-    /// had answered before the read began, with no token to carry. Use it for
+    /// had committed, its commit answered as successful, before the read
+    /// began, with no token to carry. A write acknowledged earlier than its
+    /// commit (a weaker write concern) is not promised. Use it for
     /// a baseline a change stream continues: opened first, the stream's start
     /// is covered by what this read sees. Returns the read's causal token,
     /// which joins the client's session as every receipt does.

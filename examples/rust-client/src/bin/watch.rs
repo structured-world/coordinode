@@ -56,28 +56,36 @@ fn accounts_of(rows: &[HashMap<String, Value>]) -> BTreeMap<u64, String> {
         .collect()
 }
 
-/// Bring the accounts `batch` touched to their state at or after its last
-/// commit: one that no longer exists, or no longer is an account, leaves the
-/// copy. Reading the state rather than decoding each event keeps the copy
-/// right whatever happened to a node in between. A read the server cannot
-/// serve at that bound fails, and nothing is published.
+/// What a batch changes in the copy, prepared before anything is published.
+enum Change {
+    /// The label's whole scope moved: the copy is replaced.
+    Replace(BTreeMap<u64, String>),
+    /// The touched accounts: the email of each still an account, `None` for
+    /// one gone. Empty for a batch that only moves the cursor.
+    Keys(Vec<(u64, Option<String>)>),
+}
+
+/// The change `batch` makes, read at or after its last commit: an account
+/// that no longer exists, or no longer is one, leaves the copy. Reading the
+/// state rather than decoding each event keeps the copy right whatever
+/// happened to a node in between. A read the server cannot serve at that
+/// bound fails, and nothing is published.
 async fn refresh(
     reader: &mut CoordinodeClient,
-    accounts: &BTreeMap<u64, String>,
     batch: &ChangeBatch,
-) -> Result<BTreeMap<u64, String>, ClientError> {
+) -> Result<Change, ClientError> {
     // Every later read of the reader sees the batch's commits.
     if let Some(last) = batch.units.iter().map(|unit| unit.commit_ts).max() {
         reader.advance_causal_bookmark(CausalToken::from(last));
     }
-    let mut next = accounts.clone();
     let mut touched = BTreeSet::new();
     for event in batch.units.iter().flat_map(|unit| &unit.events) {
         match (&event.action, &event.target) {
             // What a type implies changed: nodes moved in or out of the
             // label with no event of their own. Read it all again.
             (ChangeAction::ScopeChange | ChangeAction::Drop, _) => {
-                return Ok(accounts_of(&reader.execute_cypher(EVERY_ACCOUNT).await?));
+                let rows = reader.execute_cypher(EVERY_ACCOUNT).await?;
+                return Ok(Change::Replace(accounts_of(&rows)));
             }
             (_, Some(ChangeTarget::Node { node_id, .. })) => {
                 touched.insert(*node_id);
@@ -85,30 +93,30 @@ async fn refresh(
             _ => {}
         }
     }
+    let mut keys = Vec::with_capacity(touched.len());
     for id in touched {
         let Ok(param) = i64::try_from(id) else {
             continue;
         };
+        // A point read by id.
         let rows = reader
             .execute_cypher_with_params(
-                "MATCH (a:Account) WHERE id(a) = $id RETURN a.email AS email",
+                "MATCH (a:Account) WHERE id(a) = $id RETURN a.email AS email LIMIT 1",
                 HashMap::from([("id".to_owned(), Value::Int(param))]),
             )
             .await?;
-        match rows.first().and_then(|row| row.get("email")) {
-            Some(Value::String(email)) => {
-                next.insert(id, email.clone());
-            }
-            _ => {
-                next.remove(&id);
-            }
-        }
+        let email = match rows.first().and_then(|row| row.get("email")) {
+            Some(Value::String(email)) => Some(email.clone()),
+            _ => None,
+        };
+        keys.push((id, email));
     }
-    Ok(next)
+    Ok(Change::Keys(keys))
 }
 
 /// Read batches into `copy` until `done` holds for its accounts. A batch is
-/// published, with its cursor, only once its refresh succeeded.
+/// published, with its cursor, only once its refresh succeeded: a failed
+/// one leaves the copy and its cursor as they were.
 async fn follow(
     watch: &mut Subscription,
     reader: &mut CoordinodeClient,
@@ -120,11 +128,18 @@ async fn follow(
             .await
             .expect("the watch delivers the writes")?
             .ok_or(ClientError::SessionClosed)?;
-        let accounts = refresh(reader, &copy.accounts, &batch).await?;
-        *copy = Published {
-            accounts,
-            through: batch.cursor,
-        };
+        match refresh(reader, &batch).await? {
+            Change::Replace(accounts) => copy.accounts = accounts,
+            Change::Keys(keys) => {
+                for (id, email) in keys {
+                    match email {
+                        Some(email) => copy.accounts.insert(id, email),
+                        None => copy.accounts.remove(&id),
+                    };
+                }
+            }
+        }
+        copy.through = batch.cursor;
     }
     Ok(())
 }
@@ -166,6 +181,12 @@ async fn main() -> Result<(), ClientError> {
         emails(&copy.accounts).contains("first@example.com"),
         "the baseline holds what was written before the watch"
     );
+
+    // The raced account reaches the copy, from the baseline or the watch.
+    follow(&mut watch, &mut reader, &mut copy, |a| {
+        emails(a).contains("race@example.com")
+    })
+    .await?;
 
     // A new account and the deletion of the raced one reach the copy.
     writer
