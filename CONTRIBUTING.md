@@ -19,15 +19,24 @@ cd coordinode
 # Build
 cargo build
 
-# Run tests (the same selection CI runs, so local builds reuse its artefacts).
-# The multi-node cluster schemes are left out of this run.
+# Run the common gate: the short scenarios of critical behaviour every pull
+# request and every push to main runs (the same selection CI runs, so local
+# builds reuse its artefacts).
 cargo nextest run --workspace --all-features
 cargo test --doc --all-features
 
-# Run the multi-node cluster schemes, when a change touches clustering. They
-# time Raft elections; the generous timeouts keep them from electing
+# Run what only the release PR runs on its own: every case the common gate
+# leaves out (cluster schemes with partitions and churn, process kills, power
+# cuts and journal replay, stress and large recall sweeps). The cluster
+# schemes time Raft elections; the generous timeouts keep them from electing
 # spuriously on a busy machine.
+COORDINODE_TEST_RAFT_GENEROUS_TIMEOUTS=1 cargo nextest run --workspace --all-features \
+  --ignore-default-filter -E 'not default()'
+
+# Or one part of it, to reproduce a failure or check a change to it:
 COORDINODE_TEST_RAFT_GENEROUS_TIMEOUTS=1 cargo nextest run -P cluster --workspace --all-features
+cargo nextest run -P slow --workspace --all-features
+cargo nextest run --workspace --all-features --ignore-default-filter -E 'test(=<name>)'
 
 # Run with Clippy (must pass with zero warnings)
 cargo clippy --workspace --all-targets --all-features -- -D warnings
@@ -100,7 +109,7 @@ cargo nextest run --cargo-profile debugger -E 'test(name)'
 4. Ensure all checks pass:
    - `cargo fmt -- --check` (without `--all`, which would also reformat the vendored sources under `vendor/`)
    - `cargo clippy --workspace --all-targets --all-features -- -D warnings` (zero warnings)
-   - `cargo nextest run --workspace --all-features` and `cargo test --doc --all-features` (all tests pass); for a change to clustering, also `COORDINODE_TEST_RAFT_GENEROUS_TIMEOUTS=1 cargo nextest run -P cluster --workspace --all-features`
+   - `cargo nextest run --workspace --all-features` and `cargo test --doc --all-features` (all tests pass); the release PR runs the rest of the suite, and a change to clustering, recovery or scale is worth the part of it that covers the change (see above)
    - `cargo hakari generate --diff` and `cargo hakari manage-deps --dry-run` (workspace-hack up to date)
 5. Write a clear commit message following [Conventional Commits](https://www.conventionalcommits.org/)
 6. Open a pull request with a description of what changed and why

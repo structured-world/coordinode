@@ -9,8 +9,10 @@
 # added (a filter and a stress count to chase a flaky test, for example:
 # COORDINODE_CHECK_NEXTEST="-E 'test(name)' --stress-count 20"; the host's
 # shell parses the arguments again, so a filter keeps its own quotes).
-# The multi-node cluster schemes are left out of the default run; they run
-# with COORDINODE_CHECK_NEXTEST='-P cluster'.
+# The default run is the common gate. The rest of the suite, which the release
+# PR runs, goes with
+# COORDINODE_CHECK_NEXTEST="--ignore-default-filter -E 'not default()'", or
+# one part of it with '-P cluster' or '-P slow'.
 #
 # With COORDINODE_CHECK_BENCH set, only that `cargo bench` runs, with those
 # arguments (a task's bounded measurement, for example:

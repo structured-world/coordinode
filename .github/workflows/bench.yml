@@ -3,12 +3,17 @@
 # coordinode-lsm-tree and structured-zstd. The label names the purpose, not a
 # machine, and every result records the host it ran on.
 #
-# Each per-commit cell (one dataset at one thread count and shard count) is a
+# Each release cell (one dataset at one thread count and shard count) is a
 # job of its own, held to fifteen minutes, so the cells run side by side on as
 # many bench runners as are free. The manual opt-in probes share one job. Every
-# job uploads its JSONs as an artifact; one publishing job then writes the
-# whole batch to the bench-data branch, which is replaced on every push and so
-# takes a single writer. One concurrency lock keeps two batches apart.
+# job uploads its JSONs as an artifact and holds only read access: the
+# results reach the bench-data branch through the separate publishing
+# workflow (bench-publish.yml), which trusts no code these jobs ran.
+#
+# The release qualification calls this workflow for every revision of the
+# release PR; a maintainer can run it by hand. A push runs nothing here, and
+# no concurrency group holds runs together, so no run displaces another: the
+# bench hosts queue them.
 #
 # Competitor benches are NOT in this workflow: they run manually on the same
 # runners per release (see benches/vector-ann/README.md).
@@ -16,22 +21,7 @@
 name: bench
 
 on:
-  push:
-    branches: [main]
-    paths:
-      # Any modality engine code, the shared harness, or any bench
-      # binary triggers a full re-bench. Result-only commits don't
-      # match (bench-results/ deliberately excluded).
-      - 'crates/coordinode-core/**'
-      - 'crates/coordinode-storage/**'
-      - 'crates/coordinode-modality/**'
-      - 'crates/coordinode-vector/**'
-      - 'crates/coordinode-search/**'
-      - 'crates/coordinode-query/**'
-      - 'crates/coordinode-bench/**'
-      - 'benches/*/src/**'
-      - 'benches/*/Cargo.toml'
-      - '.github/workflows/bench.yml'
+  workflow_call:
   workflow_dispatch:
     inputs:
       modalities:
@@ -83,23 +73,15 @@ on:
         required: false
         default: ''
 
-concurrency:
-  group: bench
-  cancel-in-progress: false  # bench runs are minutes-to-hours; never abort an in-flight batch
-
 permissions:
-  contents: write  # post-bench JSON commit to bench-results/
+  contents: read
 
 jobs:
   plan:
     name: Plan the cells
-    # Skip guard: commits whose message carries `[skip bench]` do not
-    # queue a bench run. Use for yml-only / docs-only / non-perf edits
-    # so the bench runners' queue is not serialised behind benches that
-    # would measure identical engine code. The guard only applies to push
-    # triggers; workflow_dispatch always runs. A fork has no access to the
-    # self-hosted runners, so its runs would only wait in a queue.
-    if: ${{ github.repository_owner == 'structured-world' && (github.event_name != 'push' || !contains(github.event.head_commit.message, '[skip bench]')) }}
+    # A fork has no access to the self-hosted runners. The release
+    # qualification calls this workflow for the release candidate alone.
+    if: ${{ github.repository_owner == 'structured-world' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
@@ -143,13 +125,9 @@ jobs:
       # own when there is one, since its numbers are not comparable.
       - Linux
     # The private host serves only these steady benchmarks, and each cell is
-    # held to fifteen minutes.
+    # held to fifteen minutes. A cell that fails, times out or never gets a
+    # host fails the run: the release qualification needs every one.
     timeout-minutes: 15
-    # Benches need the reference machine, so when it is down this job cannot
-    # run and there is nothing to fix in the code. Let it time out and report
-    # without turning the commit red: a missing bench is a gap in measurement,
-    # not a defect.
-    continue-on-error: true
 
     env:
       # Dataset root path is provided via GH Actions repo variable
@@ -713,91 +691,3 @@ jobs:
         run: |
           cargo clean --manifest-path benches/vector-ann/Cargo.toml
           cargo clean
-
-  publish:
-    name: Publish results
-    needs: [vector, probes]
-    # A cell that failed or ran out of time still leaves the others' results.
-    if: ${{ always() && (needs.vector.result != 'skipped' || needs.probes.result != 'skipped') }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
-      - name: Collect the jobs' results
-        uses: actions/download-artifact@v4
-        with:
-          pattern: bench-${{ github.sha }}-*
-          path: bench-results
-          merge-multiple: true
-
-      - name: Push results to bench-data branch
-        # Bench JSONs land on a dedicated orphan branch (`bench-data`)
-        # — NOT on `main`. `main` is branch-protected; auto-bot commits
-        # are forbidden. The docs workflow pulls bench-data on every
-        # run via `git checkout bench-data -- bench-results/`. This
-        # decouples the heavyweight bench data history from the source
-        # tree on main.
-        #
-        # bench-data is an orphan branch: each push replaces the entire
-        # tree, so history never compounds (we keep a few generations
-        # via the GH workflow artifact upload step for forensic
-        # reproducibility, not in git).
-        #
-        # The commit is built out of a scratch index and pushed by object
-        # id, so the working tree is never switched to bench-data.
-        run: |
-          set -euo pipefail
-          if [ -z "$(find bench-results -name '*.json' -print -quit 2>/dev/null)" ]; then
-            echo "no new bench-results files produced — skipping push"
-            exit 0
-          fi
-
-          # Snapshot the new files outside the working tree.
-          SNAPSHOT=$(mktemp -d)
-          # If bench-data already exists, pull its current contents first
-          # so we APPEND rather than replace.
-          if git ls-remote --exit-code --heads origin bench-data > /dev/null 2>&1; then
-            git fetch origin bench-data:bench-data
-            git -C "$GITHUB_WORKSPACE" archive bench-data -- bench-results/ 2>/dev/null \
-              | tar -x -C "$SNAPSHOT" 2>/dev/null \
-              || echo "::notice::bench-data archive empty — starting fresh"
-          fi
-          # Overlay the new files on top of the snapshot. The directory is
-          # created first because the archive above leaves none when the
-          # branch is new, and the copy is what carries this run's results.
-          mkdir -p "$SNAPSHOT/bench-results"
-          cp -R bench-results/. "$SNAPSHOT/bench-results/"
-
-          git config user.name  "coordinode-bench-bot"
-          git config user.email "bench-bot@users.noreply.github.com"
-
-          # The archive above has read everything the local branch was
-          # fetched for, and it must not survive the run: the remote one
-          # is replaced wholesale every time, so the next fetch into a
-          # local branch left behind here would be a non-fast-forward.
-          git branch -D bench-data 2>/dev/null || true
-
-          MODALITIES=$(find "$SNAPSHOT/bench-results" -mindepth 1 -maxdepth 1 -type d \
-            -exec basename {} \; | sort -u | xargs)
-
-          # Stage the snapshot through an index of its own, so the real
-          # index and working tree are untouched.
-          GIT_INDEX_FILE=$(mktemp -u)
-          export GIT_INDEX_FILE
-          git --work-tree="$SNAPSHOT" add -A bench-results
-          TREE=$(git write-tree)
-          # No parent: the commit carries the whole tree, which is what
-          # makes each push a replacement rather than a growing history.
-          COMMIT=$(git commit-tree "$TREE" \
-            -m "chore(bench): results @ ${{ github.sha }}" \
-            -m "Modalities: $MODALITIES" \
-            -m "Auto-committed by .github/workflows/bench.yml (Linux bench runner)")
-          unset GIT_INDEX_FILE
-
-          # Force-push by object id — overwrites history every run, which
-          # is the intended pattern for this branch.
-          git push --force origin "$COMMIT:refs/heads/bench-data"

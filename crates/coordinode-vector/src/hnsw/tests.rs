@@ -582,11 +582,11 @@ fn high_dimensional() {
 /// becomes large enough that lost back-edges become visible as recall
 /// drift. Override scale with `RECALL_N=<n>`.
 ///
-/// `#[ignore]` so default `cargo nextest run` stays fast; invoke via
-/// `cargo nextest run hnsw::tests::recall_mid_scale_l2_10k --run-ignored only`
-/// before any PR that touches HNSW insert or search.
+/// Ignored by every ordinary run; the release qualification runs it by name,
+/// and so can a change to the HNSW insert or search path:
+/// `cargo nextest run -p coordinode-vector --run-ignored only -E 'test(=hnsw::tests::recall_mid_scale_l2_10k)'`.
 #[test]
-#[ignore = "mid-scale recall regression — run manually before HNSW PRs"]
+#[ignore = "mid-scale recall regression: run by the release qualification"]
 fn recall_mid_scale_l2_10k() {
     // Use the same M parameters as the SIFT1M bench so we exercise the
     // `max_conn == M_MAX0` saturation path on layer 0. With smaller `m`

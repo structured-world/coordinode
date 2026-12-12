@@ -6,15 +6,127 @@ dir = "target/nextest"
 
 [profile.default]
 fail-fast = false
-# Multi-node cluster schemes run only when asked for (`-P cluster`). Each
-# brings up real Raft groups with gRPC and election timeouts, and one at a
-# time they hold the run for minutes; the default run stays fast. The set is
-# the same binaries as the raft-cluster group below.
+# Two schedules come from this one inventory.
 #
-# The power-cut sweeps run only when asked for too (`-P slow`): each one cuts
-# power at every write or sync of a workload and recovers, and takes minutes
-# on its own and ten under a loaded host.
-default-filter = "not (binary(raft_cluster) + binary(cluster) + binary(follower_reads) + binary(shutdown_without_quorum) + binary(derived_index) + binary(jepsen) + binary(standalone_growth) + binary(node_identity) + binary(cluster_vector_replication) + binary(restore_in_a_group) + binary(write_forwarding) + binary(version_moves) + binary(disk_stall) + binary(hosted_groups) + binary(out_of_space) + binary(replicated) + binary(nearest_reads) + test(/a_power_cut_/))"
+# The common gate (this default filter) runs on every change: short,
+# deterministic scenarios of critical database behaviour, among them a real
+# replicated majority (the server's follower sessions, the embedded group
+# tests). The release qualification runs the complement, every case the
+# filter leaves out, once per configuration:
+#
+#   cargo nextest run --workspace --all-features --ignore-default-filter -E 'not default()'
+#
+# plus the ignored cases named in the release workflow. Each case runs in
+# exactly one of the two. The complement holds what needs a crash, a scale or
+# a disrupted cluster to show its failure:
+#
+# - the multi-node cluster schemes: partitions, heals, stalls, churn and the
+#   Jepsen suite, one group at a time (see the raft-cluster group below);
+# - process kills, power cuts, torn writes, failed syncs and the journal
+#   replay campaign over the durability model, with the children those
+#   kills run;
+# - stress, kill fuzz, wide worker pools, large builds and full f32 recall
+#   and brute-force sweeps, whose small counterexamples stay in the common
+#   gate.
+#
+# A case joins the complement by its binary or module, or by its exact name
+# where a module is mixed; a duration never moves a case by itself.
+default-filter = '''not (
+  binary(raft_cluster) + binary(cluster) + binary(follower_reads)
+  + binary(shutdown_without_quorum) + binary(derived_index) + binary(jepsen)
+  + binary(standalone_growth) + binary(node_identity)
+  + binary(cluster_vector_replication) + binary(restore_in_a_group)
+  + binary(write_forwarding) + binary(version_moves) + binary(disk_stall)
+  + binary(hosted_groups) + binary(out_of_space) + binary(replicated)
+  + binary(nearest_reads)
+  + test(/a_power_cut_/)
+  + binary_id(coordinode-storage::mixed_io_stress)
+  + binary_id(coordinode-raft::purge_gate)
+  + (binary_id(coordinode-storage) & (
+      test(/^engine::core::oplog_journal_recovery_tests::/)
+      + test(=engine::core::tests::a_background_flush_failed_at_any_step_keeps_its_rows_across_a_power_cut)
+      + test(=engine::core::tests::a_persist_after_a_failed_one_keeps_the_write_across_a_power_cut)
+      + test(=engine::core::tests::power_loss_recovery_replays_journal_over_rolled_back_trees)
+      + test(=engine::core::tests::a_torn_manifest_tail_opens_without_a_repair)
+      + test(=engine::core::namespace_tests::a_unit_spanning_two_namespaces_replays_into_both)
+      + test(=engine::core::namespace_tests::columnar_tables_of_one_name_stay_apart_through_a_crash)
+      + test(=engine::core::namespace_tests::rows_of_a_dropped_namespace_are_left_out_on_apply_and_replay)
+      + test(=engine::promise::tests::a_crash_at_any_step_of_a_write_leaves_a_whole_record)
+      + test(=engine::promise::tests::a_crash_after_a_failed_write_and_its_retry_keeps_the_last_success)
+      + test(=engine::promise::tests::a_torn_slot_leaves_the_previous_record)
+      + test(=engine::promise::tests::a_spent_slot_that_cannot_be_removed_stays_until_a_later_write)
+      + test(=engine::promise::tests::the_copy_peaks_one_slot_above_what_it_held_and_the_opens_that_failed)
+      + test(=blob::gc::tests::a_crash_after_collection_loses_nothing_and_resurrects_nothing)
+      + test(=blob::tests::a_written_blob_survives_a_crash_right_after)
+      + test(=oplog::manager::tests::a_crash_before_the_boundary_cut_leaves_a_prefix_the_next_cut_finishes)
+      + test(=oplog::manager::tests::a_crash_while_resealing_the_boundary_keeps_the_entries_below_the_cut)
+      + test(=oplog::manager::tests::append_replaces_a_header_only_segment_left_by_a_crash)
+      + test(=oplog::manager::tests::appends_after_crash_recovery_continue_the_log)
+      + test(=oplog::manager::tests::reopen_after_crash_discards_an_entryless_tail)
+      + test(=oplog::manager::tests::reopen_after_crash_drops_a_torn_final_frame)
+      + test(=oplog::manager::tests::reopen_after_crash_mid_seal_recovers_the_segment)
+      + test(=oplog::manager::tests::reopen_after_crash_recovers_the_unsealed_tail)
+    ))
+  + (binary_id(coordinode-raft) & (
+      test(=storage::tests::a_purge_survives_a_crash)
+      + test(=storage::tests::a_registration_lost_before_flush_replays_to_the_same_ids)
+      + test(=storage::tests::a_saved_vote_survives_a_crash)
+      + test(=storage::tests::an_entry_one_tree_flushed_is_replayed_only_into_the_other)
+      + test(=storage::tests::the_log_reopens_at_its_durable_end_after_a_crash)
+    ))
+  + (binary_id(coordinode-query) & (
+      test(=index::registry::tests::a_failed_sync_leaves_the_mark_of_unknown_durability)
+      + test(=index::registry::tests::a_finding_during_the_removal_returns_only_once_stored_again)
+      + test(=index::registry::tests::a_finding_survives_power_loss_before_any_maintenance)
+      + test(=index::registry::tests::a_mark_whose_flush_failed_is_not_retried_and_keeps_the_guard)
+      + test(=index::registry::tests::an_unclosed_guard_makes_its_copy_unfit_at_the_next_open)
+      + test(=index::vector_build::tests::a_build_finishes_under_writes_that_never_pause)
+    ))
+  + (binary_id(coordinode-embed) & test(=repair::tests::database_open_finishes_an_interrupted_rebuild))
+  + (binary_id(coordinode-embed::integration) & (
+      test(/^integration::kill_fuzz::/)
+      + test(=integration::crash::crash_child_writes_then_aborts)
+      + test(=integration::crash::acknowledged_write_survives_process_kill)
+      + test(=integration::crash::crash_child_moves_an_indexed_node_then_aborts)
+      + test(=integration::crash::an_indexed_node_is_found_after_replay_behind_a_create)
+      + test(=integration::crash::crash_child_registers_a_consumer_then_aborts)
+      + test(=integration::crash::a_consumer_registration_holds_the_journal_across_a_kill)
+      + test(=integration::crash::a_consumer_cancelled_before_a_kill_stays_cancelled)
+      + test(=integration::constraints::interrupted_child_publishes_a_constraint_then_aborts)
+      + test(=integration::constraints::a_kill_between_publication_and_activation_is_finished_on_open)
+      + test(=integration::constraints::replay_child_creates_constraints_then_aborts)
+      + test(=integration::constraints::constraint_ddl_survives_a_kill_and_replay)
+      + test(=integration::index_profiles::derived_crash_child_writes_then_aborts)
+      + test(=integration::index_profiles::derived_entries_are_derived_again_after_a_kill)
+      + test(=integration::index_repair::guard_child_uses_an_index_then_aborts)
+      + test(=integration::index_repair::a_copy_in_use_when_the_process_died_is_checked_before_it_serves)
+      + test(=integration::label_lookup::crash_child_changes_labels_then_aborts)
+      + test(=integration::label_lookup::label_scans_after_a_crash_match_the_records)
+      + test(=integration::label_lookup::crash_child_scans_labels_then_aborts)
+      + test(=integration::label_lookup::a_lookup_in_use_at_a_kill_serves_after_the_restart)
+      + test(=integration::owned_footprint::footprint_child_fills_then_aborts)
+      + test(=integration::owned_footprint::a_full_store_killed_reopens_inside_the_cap_with_its_writes)
+      + test(=integration::temporal_node_reads::temporal_ownership_crash_child_writes_then_aborts)
+      + test(=integration::temporal_node_reads::temporal_ownership_is_restored_after_a_kill)
+      + test(=integration::state_cut::power_lost_on_either_side_of_the_publication_leaves_one_projection)
+      + test(=integration::hnsw::sq8_hnsw_cosine_768_dims)
+    ))
+  + (binary_id(coordinode-integration::restart) & (
+      test(=a_vector_property_survives_a_crash)
+      + test(=properties_named_by_a_map_survive_a_crash)
+      + test(=index_copies_in_use_are_checked_after_a_crash_only)
+      + test(=sigkill_restart_survives_without_crash)
+      + test(=a_crash_never_reissues_a_live_node_id)
+      + test(=a_unique_constraint_survives_a_crash)
+      + test(=acknowledged_writes_survive_every_kind_of_stop)
+    ))
+  + (binary_id(coordinode-vector) & (
+      test(=hnsw::tests::a_build_batch_on_a_wide_pool_leaves_no_node_unreachable)
+      + test(=hnsw::tests::traversal_recall_holds_across_the_f32_range)
+      + test(=hnsw::tests::quantized_traversal_recall_holds_across_the_f32_range)
+    ))
+  + (binary_id(coordinode-server) & test(=services::vector::tests::vector_top_k_large_hnsw_matches_brute_force))
+)'''
 # A leak is a child process still holding the test's stdout/stderr after the
 # test exits. Under a loaded run nextest itself can see the pipe close more
 # than the default 100ms after exit, which flags pure tests that spawn

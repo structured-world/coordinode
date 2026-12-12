@@ -1,0 +1,104 @@
+name: Publish bench results
+
+# Writes the JSON results a trusted bench run left as artifacts to the
+# bench-data branch. The bench jobs themselves hold only read access; this
+# workflow runs from the default branch, executes nothing those runs built
+# and only copies their JSON files.
+#
+# Trusted runs: a maintainer's manual bench run on this repository, and the
+# release qualification of a release PR, whose bench jobs run only for the
+# release candidate (see release-qualification.yml). Any other qualification
+# run leaves no bench artifacts and so publishes nothing.
+#
+# No concurrency group: two publications racing each other both land. Each
+# rebuilds the branch from its current tip and pushes only if that tip has
+# not moved, trying again from the new tip when it has.
+
+on:
+  workflow_run:
+    workflows: [bench, Release qualification]
+    types: [completed]
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  publish:
+    name: Publish results
+    if: >-
+      github.event.workflow_run.head_repository.full_name == github.repository
+      && (github.event.workflow_run.event == 'workflow_dispatch'
+          || github.event.workflow_run.event == 'pull_request')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Collect the run's results
+        # A cell that failed or ran out of time still leaves the others'
+        # results, and a run without bench jobs leaves none.
+        uses: actions/download-artifact@v4
+        with:
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+          pattern: bench-*
+          path: bench-results
+          merge-multiple: true
+
+      - name: Push results to bench-data branch
+        # Bench JSONs land on a dedicated orphan branch (`bench-data`), not
+        # on `main`, which is branch-protected. The docs workflow pulls
+        # bench-data on every run via `git checkout bench-data --
+        # bench-results/`. Each push replaces the whole tree, so its history
+        # never compounds; the artifacts keep a few generations.
+        env:
+          SOURCE_SHA: ${{ github.event.workflow_run.head_sha }}
+          SOURCE_RUN: ${{ github.event.workflow_run.html_url }}
+        run: |
+          set -euo pipefail
+          if [ -z "$(find bench-results -name '*.json' -print -quit 2>/dev/null)" ]; then
+            echo "the run left no bench results"
+            exit 0
+          fi
+          git config user.name  "coordinode-bench-bot"
+          git config user.email "bench-bot@users.noreply.github.com"
+
+          for attempt in 1 2 3 4 5 6; do
+            # The branch's tip now, empty while it does not exist yet.
+            base="$(git ls-remote origin refs/heads/bench-data | cut -f1)"
+            snapshot="$(mktemp -d)"
+            if [ -n "$base" ]; then
+              git fetch -q origin "$base"
+              git archive "$base" -- bench-results/ | tar -x -C "$snapshot"
+            fi
+            # This run's files over the branch's.
+            mkdir -p "$snapshot/bench-results"
+            cp -R bench-results/. "$snapshot/bench-results/"
+            modalities="$(find "$snapshot/bench-results" -mindepth 1 -maxdepth 1 -type d \
+              -exec basename {} \; | sort -u | xargs)"
+
+            # Staged through an index of its own, so the working tree is never
+            # switched to bench-data.
+            index="$(mktemp -u)"
+            tree="$(GIT_INDEX_FILE="$index" git --work-tree="$snapshot" add -A bench-results \
+              && GIT_INDEX_FILE="$index" git write-tree)"
+            # No parent: the commit carries the whole tree, which makes each
+            # push a replacement rather than a growing history.
+            commit="$(git commit-tree "$tree" \
+              -m "chore(bench): results @ $SOURCE_SHA" \
+              -m "Modalities: $modalities" \
+              -m "From $SOURCE_RUN")"
+
+            # Replaces the branch only where this rebuild started from.
+            if git push --force-with-lease="refs/heads/bench-data:$base" origin "$commit:refs/heads/bench-data"; then
+              exit 0
+            fi
+            echo "bench-data moved during attempt $attempt; rebuilding from its new tip"
+            sleep $((attempt * 5))
+          done
+          echo "::error::bench-data kept moving; the results stay in the run's artifacts"
+          exit 1
