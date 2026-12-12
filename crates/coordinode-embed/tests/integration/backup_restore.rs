@@ -1002,8 +1002,12 @@ fn copy_under_writes<E: std::fmt::Debug + Send>(
             let mut i = 0u64;
             while writing.load(Ordering::Relaxed) {
                 write(i)?;
-                if let Some(tx) = first.take() {
-                    let _ = tx.send(());
+                // No one waits for the first write any more: the copy side
+                // has ended, and so does the writer.
+                if let Some(tx) = first.take()
+                    && tx.send(()).is_err()
+                {
+                    break;
                 }
                 i += 1;
             }
