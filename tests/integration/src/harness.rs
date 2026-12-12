@@ -958,6 +958,36 @@ impl CoordinodeProcess {
         }
     }
 
+    /// Stop the process as a service manager does and remove its data
+    /// directory: the end of a scenario. The wait yields to the runtime, so
+    /// the connections the test opened close and the server's drain ends;
+    /// a blocking wait (the drop path) holds them open until the grace runs
+    /// out and the process has to be killed.
+    ///
+    /// # Panics
+    ///
+    /// When the process does not exit within [`STOP_GRACE`] of the request
+    /// and has to be killed: a stop that never completed is a failure, not a
+    /// stop.
+    pub async fn stop(mut self) {
+        if has_exited(&mut self.child) {
+            return;
+        }
+        send_sigterm(&self.child);
+        let asked = Instant::now();
+        while asked.elapsed() < STOP_GRACE && !has_exited(&mut self.child) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let stopped = has_exited(&mut self.child);
+        reap(&mut self.child).await;
+        assert!(
+            stopped,
+            "coordinode on port {} was still running {STOP_GRACE:?} after it was asked to \
+             stop, and was killed",
+            self.port
+        );
+    }
+
     /// Stop the process and hand the data directory over, so a test can start
     /// something else against the same bytes. The directory lives as long as
     /// the returned handle.
@@ -1113,18 +1143,22 @@ fn drain(pipe: Option<impl std::io::Read + Send + 'static>) -> std::thread::Join
     })
 }
 
+/// How long a stop waits for the process to exit by itself before killing it.
+const STOP_GRACE: Duration = Duration::from_secs(5);
+
 impl Drop for CoordinodeProcess {
     fn drop(&mut self) {
-        // Graceful shutdown first (SIGTERM so StorageEngine::Drop can flush
-        // memtables), SIGKILL after a 5 s grace. This is a synchronous
-        // destructor, so the poll blocks; the child is reaped on every path
-        // (see `force_reap`), so no coordinode process can outlive the test
-        // that spawned it.
+        // The insurance for a test that panicked or was cancelled before its
+        // `stop`: SIGTERM, then SIGKILL after the grace. This is a synchronous
+        // destructor, so the poll blocks the runtime, the test's connections
+        // stay open and the server usually runs into the kill; the child is
+        // reaped on every path (see `force_reap`), so no coordinode process
+        // can outlive the test that spawned it.
         if has_exited(&mut self.child) {
             return; // restart() / restart_unclean() already reaped it
         }
         send_sigterm(&self.child);
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + STOP_GRACE;
         while Instant::now() < deadline && !has_exited(&mut self.child) {
             std::thread::sleep(Duration::from_millis(50));
         }

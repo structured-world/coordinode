@@ -174,6 +174,7 @@ async fn vector_write_to_grpc_declared_property_succeeds() {
         result.err()
     );
     assert_eq!(result.unwrap().len(), 1, "should return 1 created node");
+    proc.stop().await;
 }
 
 /// The dimensions=0 schema persists on disk; after a restart it is reloaded
@@ -215,6 +216,7 @@ async fn vector_zero_dimensions_survives_restart() {
         .await
         .expect("match after restart");
     assert_eq!(rows.len(), 2, "both nodes must survive restart");
+    proc.stop().await;
 }
 
 /// A vector written before a crash is there after it: the write was
@@ -246,6 +248,7 @@ async fn a_vector_property_survives_a_crash() {
         Some(PvKind::VectorValue(v)) => assert_eq!(v.values, [1.0, 0.0, 0.0]),
         other => panic!("the vector did not survive the crash: {other:?}"),
     }
+    proc.stop().await;
 }
 
 /// Property names a statement learns only while it runs, from the keys of a
@@ -288,6 +291,7 @@ async fn properties_named_by_a_map_survive_a_crash() {
         "colour after the crash"
     );
     assert_eq!(rows[0]["size"], pv_string("large"), "size after the crash");
+    proc.stop().await;
 }
 
 // ── MERGE on a unique key ─────────────────────────────────────────────────────
@@ -329,6 +333,7 @@ async fn merge_on_existing_unique_key_matches() {
         result.err()
     );
     assert_eq!(result.unwrap().len(), 1, "should return 1 matched node");
+    proc.stop().await;
 }
 
 /// An index copy a server used is closed by a graceful stop: the next start
@@ -376,6 +381,7 @@ async fn index_copies_in_use_are_checked_after_a_crash_only() {
         1,
         "answered while and after the copy is checked"
     );
+    proc.stop().await;
 }
 
 /// Same as above across a restart, through the schema reload path.
@@ -417,6 +423,7 @@ async fn merge_on_existing_unique_key_matches_after_restart() {
         result.err()
     );
     assert_eq!(result.unwrap().len(), 1, "should return 1 matched node");
+    proc.stop().await;
 }
 
 // ── Vector search on a FLEXIBLE label across a restart ────────────────────────
@@ -512,6 +519,7 @@ async fn flexible_vector_search_survives_restart() {
         rows_before.len(),
         "result count must be same before and after restart"
     );
+    proc.stop().await;
 }
 
 // ── SIGKILL restart: crash recovery (no graceful shutdown) ───────────────────
@@ -548,6 +556,7 @@ async fn sigkill_restart_survives_without_crash() {
          got error: {:?}",
         result.err()
     );
+    proc.stop().await;
 }
 
 /// A server killed mid-life must never hand out a NodeId that a live node
@@ -601,6 +610,7 @@ async fn a_crash_never_reissues_a_live_node_id() {
     ids.sort_unstable();
     ids.dedup();
     assert_eq!(ids.len(), 6, "six distinct ids");
+    proc.stop().await;
 }
 
 // ── MATCH visibility in FLEXIBLE mode across a restart ────────────────────────
@@ -697,6 +707,7 @@ async fn flexible_match_visible_after_restart() {
         "CREATE with same unique key must fail after restart (unique constraint). \
          Got: Ok: node is query-invisible AND constraint-invisible (data lost entirely)"
     );
+    proc.stop().await;
 }
 
 /// A unique constraint holds across a crash: the index entry an acknowledged
@@ -736,6 +747,7 @@ async fn a_unique_constraint_survives_a_crash() {
         dup.is_err(),
         "a duplicate of a key written before the crash must be refused"
     );
+    proc.stop().await;
 }
 
 // ── Acknowledged writes across restarts ───────────────────────────────────────
@@ -1021,4 +1033,7 @@ async fn a_durable_consumer_resumes_its_registration_after_a_restart() {
     let written = written_nodes(&next);
     assert_eq!(written.len(), 1, "the next write only: {next:?}");
     assert_ne!(written, acknowledged, "not the acknowledged one again");
+    drop(resumed);
+    drop(client);
+    proc.stop().await;
 }

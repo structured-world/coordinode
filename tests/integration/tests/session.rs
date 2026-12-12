@@ -258,6 +258,7 @@ async fn session_runs_a_real_query_and_pages_its_rows() {
         }
         other => panic!("request 1 got {other:?}"),
     }
+    proc.stop().await;
 }
 
 #[tokio::test]
@@ -305,6 +306,7 @@ async fn session_pages_a_label_scan_through_the_keyset_cursor() {
         }
         other => panic!("scan request got {other:?}"),
     }
+    proc.stop().await;
 }
 
 /// Drive a controlled session: Begin, run `write` inside the transaction, then
@@ -390,6 +392,7 @@ async fn in_session_transaction_commit_persists_writes() {
         }
         other => panic!("verify scan got {other:?}"),
     }
+    proc.stop().await;
 }
 
 #[tokio::test]
@@ -408,6 +411,7 @@ async fn in_session_transaction_rollback_discards_writes() {
         [] => {}
         other => panic!("verify scan got {other:?}"),
     }
+    proc.stop().await;
 }
 
 #[tokio::test]
@@ -463,6 +467,7 @@ async fn in_session_transaction_aborts_on_a_failed_statement() {
         [] => {}
         other => panic!("verify scan got {other:?}"),
     }
+    proc.stop().await;
 }
 
 #[tokio::test]
@@ -514,6 +519,7 @@ async fn a_pipelined_transaction_runs_in_the_order_it_was_sent() {
         vec![Some(Pv::IntValue(10))],
         "the second statement ran after the first"
     );
+    proc.stop().await;
 }
 
 #[tokio::test]
@@ -581,6 +587,7 @@ async fn show_transactions_lists_an_open_transaction_with_a_countdown() {
         matches!(&cells[col("timeout_outcome")].value, Some(Pv::StringValue(o)) if o == "rollback"),
         "the server's default outcome"
     );
+    proc.stop().await;
 }
 
 #[tokio::test]
@@ -627,6 +634,7 @@ async fn session_runs_concurrent_writes_without_deadlocking_the_runtime() {
         }
         other => panic!("scan got {other:?}"),
     }
+    proc.stop().await;
 }
 
 #[tokio::test]
@@ -694,6 +702,7 @@ async fn session_interleaves_a_transaction_with_independent_queries() {
         1,
         "the commit included the statement sent before it"
     );
+    proc.stop().await;
 }
 
 /// A transaction outlives the stream that began it: the first stream closes
@@ -751,6 +760,7 @@ async fn a_transaction_continues_on_another_stream() {
         row_count(scan.get(&1).map(Vec::as_slice).unwrap_or_default()),
         1
     );
+    proc.stop().await;
 }
 
 #[tokio::test]
@@ -772,6 +782,7 @@ async fn session_correlates_a_burst_of_concurrent_queries() {
             other => panic!("request {rid} got {other:?}"),
         }
     }
+    proc.stop().await;
 }
 
 /// A Configure is answered with the connection's status, and a change to one
@@ -818,4 +829,5 @@ async fn session_reports_connection_status_and_confirms_settings() {
         }
         other => panic!("request 1 (configure) got {other:?}"),
     }
+    proc.stop().await;
 }

@@ -91,6 +91,8 @@ async fn a_client_is_served_its_services_and_refused_every_peer_service() {
         "Exchange",
         handshake.exchange(HandshakeRecord::default()).await,
     );
+    drop((cypher, raft, segments, handshake));
+    member.stop().await;
 }
 
 /// `items` as a request stream.

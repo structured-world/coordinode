@@ -29,55 +29,58 @@ use coordinode_integration::harness::CoordinodeProcess;
 #[tokio::test]
 async fn causal_write_returns_token_and_causal_read_sees_write() {
     let server = CoordinodeProcess::start().await;
+    // The scenario's clients end with it, before the server is stopped.
+    {
+        // Causal write: CREATE a node with a unique marker.
+        let mut client = causal_client(&server).await;
+        let (rows, token) = client
+            .execute_causal_write(
+                "CREATE (n:CausalTest {marker: 'causal_round_trip'}) RETURN n.marker AS m",
+            )
+            .await
+            .expect("causal write must succeed");
 
-    // Causal write: CREATE a node with a unique marker.
-    let mut client = causal_client(&server).await;
-    let (rows, token) = client
-        .execute_causal_write(
-            "CREATE (n:CausalTest {marker: 'causal_round_trip'}) RETURN n.marker AS m",
-        )
-        .await
-        .expect("causal write must succeed");
+        // The write returns the projected column.
+        assert_eq!(rows.len(), 1, "expected 1 row from CREATE...RETURN");
+        let marker_val = rows[0].get("m").expect("column 'm' must be present");
+        assert_eq!(
+            *marker_val,
+            Value::String("causal_round_trip".into()),
+            "returned marker must match"
+        );
 
-    // The write returns the projected column.
-    assert_eq!(rows.len(), 1, "expected 1 row from CREATE...RETURN");
-    let marker_val = rows[0].get("m").expect("column 'm' must be present");
-    assert_eq!(
-        *marker_val,
-        Value::String("causal_round_trip".into()),
-        "returned marker must match"
-    );
+        // The token is the write's commit timestamp, never zero.
+        assert!(
+            token.as_u64() > 0,
+            "CausalToken must be the write's commit time, got {token:?}"
+        );
 
-    // The token is the write's commit timestamp, never zero.
-    assert!(
-        token.as_u64() > 0,
-        "CausalToken must be the write's commit time, got {token:?}"
-    );
+        // Causal read: bounded by the token, must observe the write we just made.
+        let (read_rows, after_read) = client
+            .execute_causal_read(
+                "MATCH (n:CausalTest {marker: 'causal_round_trip'}) RETURN n.marker AS m",
+                token,
+            )
+            .await
+            .expect("causal read must succeed");
 
-    // Causal read: bounded by the token, must observe the write we just made.
-    let (read_rows, after_read) = client
-        .execute_causal_read(
-            "MATCH (n:CausalTest {marker: 'causal_round_trip'}) RETURN n.marker AS m",
-            token,
-        )
-        .await
-        .expect("causal read must succeed");
-
-    assert_eq!(
-        read_rows.len(),
-        1,
-        "causal read must find the node written before the token"
-    );
-    assert_eq!(
-        read_rows[0].get("m").expect("column 'm'"),
-        &Value::String("causal_round_trip".into()),
-    );
-    // Monotonic reads: the session's token never goes back, and the read's
-    // own view is at or after the write it observed.
-    assert!(
-        after_read >= token,
-        "a causal read never lowers the session's token: {after_read:?} < {token:?}"
-    );
+        assert_eq!(
+            read_rows.len(),
+            1,
+            "causal read must find the node written before the token"
+        );
+        assert_eq!(
+            read_rows[0].get("m").expect("column 'm'"),
+            &Value::String("causal_round_trip".into()),
+        );
+        // Monotonic reads: the session's token never goes back, and the read's
+        // own view is at or after the write it observed.
+        assert!(
+            after_read >= token,
+            "a causal read never lowers the session's token: {after_read:?} < {token:?}"
+        );
+    }
+    server.stop().await;
 }
 
 /// The session's token after a read is that read's view, which the next
@@ -86,22 +89,26 @@ async fn causal_write_returns_token_and_causal_read_sees_write() {
 #[tokio::test]
 async fn causal_reads_are_monotonic() {
     let server = CoordinodeProcess::start().await;
-    let mut client = causal_client(&server).await;
+    // The scenario's clients end with it, before the server is stopped.
+    {
+        let mut client = causal_client(&server).await;
 
-    let (_, written) = client
-        .execute_causal_write("CREATE (n:Monotonic {v: 1})")
-        .await
-        .expect("write");
-    let (first, after_first) = client
-        .execute_causal_read("MATCH (n:Monotonic) RETURN count(n) AS c", written)
-        .await
-        .expect("first read");
-    let (second, after_second) = client
-        .execute_causal_read("MATCH (n:Monotonic) RETURN count(n) AS c", after_first)
-        .await
-        .expect("second read");
-    assert_eq!(first, second, "the second read sees what the first saw");
-    assert!(after_second >= after_first, "the token never goes back");
+        let (_, written) = client
+            .execute_causal_write("CREATE (n:Monotonic {v: 1})")
+            .await
+            .expect("write");
+        let (first, after_first) = client
+            .execute_causal_read("MATCH (n:Monotonic) RETURN count(n) AS c", written)
+            .await
+            .expect("first read");
+        let (second, after_second) = client
+            .execute_causal_read("MATCH (n:Monotonic) RETURN count(n) AS c", after_first)
+            .await
+            .expect("second read");
+        assert_eq!(first, second, "the second read sees what the first saw");
+        assert!(after_second >= after_first, "the token never goes back");
+    }
+    server.stop().await;
 }
 
 /// A token past anything this server committed (another database's clock,
@@ -112,36 +119,40 @@ async fn causal_reads_are_monotonic() {
 #[tokio::test]
 async fn a_token_from_another_clock_is_refused_as_not_ready() {
     let server = CoordinodeProcess::start().await;
-    let mut immediate = CoordinodeClient::builder(server.endpoint())
-        .namespace(coordinode_integration::harness::NAMESPACE)
-        .immediate_reads()
-        .build()
-        .await
-        .expect("connect coordinode-client");
-    let err = immediate
-        .execute_causal_read("MATCH (n) RETURN n LIMIT 1", CausalToken::from(u64::MAX))
-        .await
-        .expect_err("a bound never met here");
-    let status = err.server().expect("a server refusal");
-    assert_eq!(status.code(), tonic::Code::Unavailable, "{status:?}");
-    assert_eq!(
-        status.reason(),
-        Some(coordinode_client::Reason::ReadNotReady),
-        "{status:?}"
-    );
+    // The scenario's clients end with it, before the server is stopped.
+    {
+        let mut immediate = CoordinodeClient::builder(server.endpoint())
+            .namespace(coordinode_integration::harness::NAMESPACE)
+            .immediate_reads()
+            .build()
+            .await
+            .expect("connect coordinode-client");
+        let err = immediate
+            .execute_causal_read("MATCH (n) RETURN n LIMIT 1", CausalToken::from(u64::MAX))
+            .await
+            .expect_err("a bound never met here");
+        let status = err.server().expect("a server refusal");
+        assert_eq!(status.code(), tonic::Code::Unavailable, "{status:?}");
+        assert_eq!(
+            status.reason(),
+            Some(coordinode_client::Reason::ReadNotReady),
+            "{status:?}"
+        );
 
-    let mut ordinary = CoordinodeClient::builder(server.endpoint())
-        .namespace(coordinode_integration::harness::NAMESPACE)
-        .statement_timeout(std::time::Duration::from_millis(300))
-        .build()
-        .await
-        .expect("connect coordinode-client");
-    let err = ordinary
-        .execute_causal_read("MATCH (n) RETURN n LIMIT 1", CausalToken::from(u64::MAX))
-        .await
-        .expect_err("a bound never met here");
-    let status = err.server().expect("a server refusal");
-    assert_eq!(status.code(), tonic::Code::DeadlineExceeded, "{status:?}");
+        let mut ordinary = CoordinodeClient::builder(server.endpoint())
+            .namespace(coordinode_integration::harness::NAMESPACE)
+            .statement_timeout(std::time::Duration::from_millis(300))
+            .build()
+            .await
+            .expect("connect coordinode-client");
+        let err = ordinary
+            .execute_causal_read("MATCH (n) RETURN n LIMIT 1", CausalToken::from(u64::MAX))
+            .await
+            .expect_err("a bound never met here");
+        let status = err.server().expect("a server refusal");
+        assert_eq!(status.code(), tonic::Code::DeadlineExceeded, "{status:?}");
+    }
+    server.stop().await;
 }
 
 /// The unary transport keeps the same readiness contract as the session: an
@@ -184,6 +195,7 @@ async fn the_unary_transport_keeps_readiness_and_the_statement_time() {
         Some(tonic::Code::DeadlineExceeded),
         "{err:?}"
     );
+    server.stop().await;
 }
 
 /// A read this client routes itself (a preference that lets a follower
@@ -219,6 +231,7 @@ async fn a_routed_read_keeps_the_clients_statement_time() {
         "{err:?}"
     );
     assert!(started.elapsed() >= limit, "{:?}", started.elapsed());
+    server.stop().await;
 }
 
 /// A transaction begun under a causal bound keeps the client's settings: an
@@ -269,6 +282,7 @@ async fn a_transaction_keeps_the_clients_readiness_and_statement_time() {
         "{err:?}"
     );
     assert!(started.elapsed() >= limit, "{:?}", started.elapsed());
+    server.stop().await;
 }
 
 /// A transaction that wrote nothing leaves its session readable, for a client
@@ -338,6 +352,7 @@ async fn an_empty_commit_leaves_its_session_readable() {
             );
         }
     }
+    server.stop().await;
 }
 
 /// `call`, failed as a client error if it has not ended within ten seconds:
@@ -379,41 +394,45 @@ async fn causal_client(server: &CoordinodeProcess) -> CoordinodeClient {
 #[tokio::test]
 async fn causal_write_with_params_round_trip() {
     let server = CoordinodeProcess::start().await;
-    let mut client = causal_client(&server).await;
+    // The scenario's clients end with it, before the server is stopped.
+    {
+        let mut client = causal_client(&server).await;
 
-    let mut params = std::collections::HashMap::new();
-    params.insert("id".to_string(), Value::Int(8901));
+        let mut params = std::collections::HashMap::new();
+        params.insert("id".to_string(), Value::Int(8901));
 
-    let (rows, token) = client
-        .execute_causal_write_with_params(
-            "CREATE (n:CausalParam {id: $id}) RETURN n.id AS id",
-            params,
-        )
-        .await
-        .expect("causal write with params must succeed");
+        let (rows, token) = client
+            .execute_causal_write_with_params(
+                "CREATE (n:CausalParam {id: $id}) RETURN n.id AS id",
+                params,
+            )
+            .await
+            .expect("causal write with params must succeed");
 
-    assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].get("id").expect("column 'id'"), &Value::Int(8901));
-    assert!(token.as_u64() > 0, "token must be non-zero");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].get("id").expect("column 'id'"), &Value::Int(8901));
+        assert!(token.as_u64() > 0, "token must be non-zero");
 
-    // Read back with params.
-    let mut read_params = std::collections::HashMap::new();
-    read_params.insert("id".to_string(), Value::Int(8901));
+        // Read back with params.
+        let mut read_params = std::collections::HashMap::new();
+        read_params.insert("id".to_string(), Value::Int(8901));
 
-    let (read_rows, _) = client
-        .execute_causal_read_with_params(
-            "MATCH (n:CausalParam {id: $id}) RETURN n.id AS id",
-            read_params,
-            token,
-        )
-        .await
-        .expect("causal read with params must succeed");
+        let (read_rows, _) = client
+            .execute_causal_read_with_params(
+                "MATCH (n:CausalParam {id: $id}) RETURN n.id AS id",
+                read_params,
+                token,
+            )
+            .await
+            .expect("causal read with params must succeed");
 
-    assert_eq!(read_rows.len(), 1);
-    assert_eq!(
-        read_rows[0].get("id").expect("column 'id'"),
-        &Value::Int(8901)
-    );
+        assert_eq!(read_rows.len(), 1);
+        assert_eq!(
+            read_rows[0].get("id").expect("column 'id'"),
+            &Value::Int(8901)
+        );
+    }
+    server.stop().await;
 }
 
 /// The default token bounds nothing: the first read of a session that has
@@ -421,17 +440,20 @@ async fn causal_write_with_params_round_trip() {
 #[tokio::test]
 async fn zero_token_causal_read_is_accepted() {
     let server = CoordinodeProcess::start().await;
+    // The scenario's clients end with it, before the server is stopped.
+    {
+        let mut client = named_client(&server).await;
 
-    let mut client = named_client(&server).await;
+        let (rows, token) = client
+            .execute_causal_read("MATCH (n) RETURN n LIMIT 0", CausalToken::default())
+            .await
+            .expect("zero-token causal read must succeed");
 
-    let (rows, token) = client
-        .execute_causal_read("MATCH (n) RETURN n LIMIT 0", CausalToken::default())
-        .await
-        .expect("zero-token causal read must succeed");
-
-    // LIMIT 0 always returns empty rows regardless.
-    assert!(rows.is_empty(), "LIMIT 0 must return no rows");
-    assert!(token.as_u64() > 0, "the read reports the time it read at");
+        // LIMIT 0 always returns empty rows regardless.
+        assert!(rows.is_empty(), "LIMIT 0 must return no rows");
+        assert!(token.as_u64() > 0, "the read reports the time it read at");
+    }
+    server.stop().await;
 }
 
 /// Creating a namespace that exists is refused with a typed reason the
@@ -440,22 +462,26 @@ async fn zero_token_causal_read_is_accepted() {
 #[tokio::test]
 async fn creating_a_namespace_that_exists_is_refused_typed() {
     let server = CoordinodeProcess::start().await;
-    let mut client = named_client(&server).await;
-    client
-        .execute_cypher("CREATE NAMESPACE twice_created")
-        .await
-        .expect("the first creation");
-    let err = client
-        .execute_cypher("CREATE NAMESPACE twice_created")
-        .await
-        .expect_err("the second creation is refused");
-    assert_eq!(
-        err.reason(),
-        Some(coordinode_client::Reason::NamespaceExists),
-        "{err}"
-    );
-    assert_eq!(
-        err.server().and_then(|e| e.meta("namespace")),
-        Some("twice_created")
-    );
+    // The scenario's clients end with it, before the server is stopped.
+    {
+        let mut client = named_client(&server).await;
+        client
+            .execute_cypher("CREATE NAMESPACE twice_created")
+            .await
+            .expect("the first creation");
+        let err = client
+            .execute_cypher("CREATE NAMESPACE twice_created")
+            .await
+            .expect_err("the second creation is refused");
+        assert_eq!(
+            err.reason(),
+            Some(coordinode_client::Reason::NamespaceExists),
+            "{err}"
+        );
+        assert_eq!(
+            err.server().and_then(|e| e.meta("namespace")),
+            Some("twice_created")
+        );
+    }
+    server.stop().await;
 }

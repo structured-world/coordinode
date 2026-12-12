@@ -212,4 +212,5 @@ async fn set_updates_hnsw_graph_position() {
          (B scores cos≈0.8 vs A's cos=0). Got: {:?}",
         top_up
     );
+    proc.stop().await;
 }

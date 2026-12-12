@@ -97,6 +97,7 @@ async fn the_removed_schema_rpc_is_unknown_and_changes_nothing() {
         constraints.is_empty(),
         "no constraint was created: {constraints:?}"
     );
+    proc.stop().await;
 }
 
 /// The removed schema routes are absent from the REST surface: not found,
@@ -119,6 +120,7 @@ async fn the_removed_schema_routes_are_absent() {
         constraints.is_empty(),
         "no constraint was created: {constraints:?}"
     );
+    proc.stop().await;
 }
 
 /// A type definition and a uniqueness constraint are created apart and read
@@ -216,4 +218,5 @@ async fn types_and_constraints_are_created_and_inspected_apart() {
     let (labels, constraints) = catalog(&proc).await;
     assert_eq!(labels, ["Acct"], "dropping constraints keeps the type");
     assert!(constraints.is_empty(), "{constraints:?}");
+    proc.stop().await;
 }

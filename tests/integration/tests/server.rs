@@ -86,6 +86,7 @@ async fn node_info_headers_present_in_grpc_response() {
         meta.get("x-coordinode-shard-hint").is_none(),
         "x-coordinode-shard-hint is EE-only — must not appear in CE responses"
     );
+    server.stop().await;
 }
 
 /// The `x-coordinode-node` header must contain the numeric node ID.
@@ -118,6 +119,7 @@ async fn x_coordinode_node_value_matches_default_node_id() {
         node_id, 1,
         "default single-node startup must report node_id=1, got {node_id}"
     );
+    server.stop().await;
 }
 
 /// NodeInfoLayer headers must be injected on WRITE responses too — not just reads.
@@ -141,6 +143,7 @@ async fn node_info_headers_present_on_write_response() {
         meta.get("x-coordinode-hops").is_some(),
         "x-coordinode-hops must be present on write responses too"
     );
+    server.stop().await;
 }
 
 // ── CE/EE mode validation tests ───────────────────────────────────────────────
@@ -335,4 +338,5 @@ async fn mode_full_starts_and_accepts_queries() {
         matches!(val.value, Some(PvKind::IntValue(42))),
         "expected IntValue(42), got: {val:?}"
     );
+    server.stop().await;
 }

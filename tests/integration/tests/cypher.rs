@@ -152,6 +152,7 @@ async fn causal_write_without_concern_uses_the_majority_default() {
         "a causal write at the default write concern must be accepted, got: {:?}",
         result.err()
     );
+    server.stop().await;
 }
 
 /// Causal write with `w: 1` is rejected end-to-end (gRPC path).
@@ -186,6 +187,7 @@ async fn causal_write_with_w1_rejected() {
         status.code(),
         status.message()
     );
+    server.stop().await;
 }
 
 /// Causal write with WriteConcern=MAJORITY succeeds end-to-end (gRPC path).
@@ -218,6 +220,7 @@ async fn causal_write_with_majority_accepted() {
         "causal write with MAJORITY must succeed in standalone, got: {:?}",
         result.err()
     );
+    server.stop().await;
 }
 
 /// A volatile journal level asked of more than the leader is refused at the
@@ -256,6 +259,7 @@ async fn write_concern_volatile_journal_above_leader_rejected() {
         "the message names the offending concern, got: {}",
         status.message()
     );
+    server.stop().await;
 }
 
 /// Read queries in causal sessions do not require write_concern (gRPC path).
@@ -283,6 +287,7 @@ async fn causal_read_without_majority_accepted() {
         "causal read without write_concern must succeed, got: {:?}",
         result.err()
     );
+    server.stop().await;
 }
 
 /// A majority read concern with a causal bound every member meets: a
@@ -374,6 +379,7 @@ async fn a_causal_read_bounded_by_a_write_receipt_sees_the_write() {
         .await
         .expect_err("a bound never met here");
     assert_eq!(status.code(), tonic::Code::DeadlineExceeded, "{status:?}");
+    server.stop().await;
 }
 
 /// The HTTP surface of ExecuteCypher keeps the readiness contract of the
@@ -436,6 +442,7 @@ async fn the_http_surface_keeps_readiness_and_the_statement_time() {
     );
     assert_eq!(status, 200, "a met bound is served: {body}");
     assert!(body.contains("\"v\""), "{body}");
+    server.stop().await;
 }
 
 // ── MATCH+SET property change must persist across query boundaries ────────────
@@ -486,6 +493,7 @@ async fn match_set_persists_across_queries() {
          expected 'removed', got {:?}",
         str_val(&step3[0], "s")
     );
+    server.stop().await;
 }
 
 // ── RETURN must not show a value when the write was not applied ───────────────
@@ -573,6 +581,7 @@ async fn set_after_delete_must_not_show_unwritten_value() {
         "node must be gone after DELETE — expected 0 rows, got {:?}",
         after.iter().map(|r| str_val(r, "s")).collect::<Vec<_>>()
     );
+    server.stop().await;
 }
 
 /// Regression test: MATCH+SET must persist when a B-tree index is present.
@@ -626,6 +635,7 @@ async fn match_set_persists_with_btree_index() {
          expected 'removed', got {:?}",
         str_val(&step3[0], "s")
     );
+    server.stop().await;
 }
 
 // ── Temporal edges ───────────────────────────────────────────────────────────
@@ -732,6 +742,7 @@ async fn temporal_edge_alice_works_at_three_companies() {
         Some(t_2023_jun),
         "valid_from must round-trip through temporal traversal"
     );
+    server.stop().await;
 }
 
 /// CREATE on a TEMPORAL edge type without a `valid_from` property must fail
@@ -772,6 +783,7 @@ async fn temporal_create_without_valid_from_rejected() {
         "rejection message must mention valid_from or temporal, got: {}",
         status.message()
     );
+    server.stop().await;
 }
 
 /// A temporal version can be created already-closed: provide `valid_to` at
@@ -833,6 +845,7 @@ async fn temporal_closed_version_inactive_after_valid_to() {
         "must NOT be active after close, got {} rows",
         inactive.len()
     );
+    server.stop().await;
 }
 
 /// `temporal_overlaps(r, t0, t1)` returns versions whose validity interval
@@ -885,6 +898,7 @@ async fn temporal_overlaps_filters_by_window() {
         vec![100, 200],
         "overlapping versions are valid_from=100 and 200"
     );
+    server.stop().await;
 }
 
 /// SET r.valid_to closes the matched temporal version in place. The row
@@ -960,6 +974,7 @@ async fn temporal_set_valid_to_soft_closes_version() {
         "must NOT be active after close, got {} rows",
         inactive.len()
     );
+    server.stop().await;
 }
 
 /// DELETE r on a temporal edge is a hard delete: every version of the
@@ -1012,6 +1027,7 @@ async fn temporal_delete_removes_all_versions() {
         "DELETE on temporal edge must remove every version, got {} rows",
         after.len()
     );
+    server.stop().await;
 }
 
 /// SET r.<prop> on a non-temporal edge updates the single edgeprop entry.
@@ -1046,6 +1062,7 @@ async fn set_on_non_temporal_edge_property() {
             _ => None,
         });
     assert_eq!(weight, Some(5.5), "SET on edge property must update value");
+    server.stop().await;
 }
 
 /// SET r.valid_to = NULL re-opens a closed temporal version: the row goes back
@@ -1109,6 +1126,7 @@ async fn temporal_set_valid_to_null_reopens_version() {
         "after SET valid_to=null version must be active again, got {} rows",
         reopened.len()
     );
+    server.stop().await;
 }
 
 /// SET r.valid_from on a temporal edge is rejected with a clear message —
@@ -1150,6 +1168,7 @@ async fn temporal_set_valid_from_rejected() {
         "rejection must mention valid_from, got: {}",
         status.message()
     );
+    server.stop().await;
 }
 
 /// Temporal CREATE with valid_to <= valid_from is rejected.
@@ -1181,6 +1200,7 @@ async fn temporal_invalid_interval_rejected() {
         "rejection must mention timestamps, got: {}",
         status.message()
     );
+    server.stop().await;
 }
 
 /// DETACH DELETE on a node with temporal edges removes every version of every
@@ -1226,6 +1246,7 @@ async fn detach_delete_cascades_temporal_versions() {
         "DETACH DELETE must remove every temporal version, got {} survivors",
         after.len()
     );
+    server.stop().await;
 }
 
 /// MERGE on a temporal edge type is rejected with a clear message pointing to
@@ -1258,6 +1279,7 @@ async fn temporal_merge_rejected() {
         "rejection must mention temporal + merge, got: {}",
         status.message()
     );
+    server.stop().await;
 }
 
 /// temporal_overlaps with bound parameter still pushes down (after substitution).
@@ -1314,6 +1336,7 @@ async fn temporal_overlaps_with_parameters() {
         2,
         "parameter-bound temporal_overlaps must return the two overlapping versions"
     );
+    server.stop().await;
 }
 
 /// Self-loop temporal edge: same node as src and tgt. Adjacency, prefix scan,
@@ -1350,6 +1373,7 @@ async fn temporal_self_loop() {
         2,
         "self-loop temporal must enumerate both versions"
     );
+    server.stop().await;
 }
 
 /// Calling `temporal_active_at` on a non-temporal edge returns false rather
@@ -1374,6 +1398,7 @@ async fn temporal_active_at_on_non_temporal_edge_returns_false() {
         "temporal_active_at on non-temporal edge must filter out the row, got {} rows",
         rows.len()
     );
+    server.stop().await;
 }
 
 /// Two overlapping open versions on the same pair: engine accepts; reads
@@ -1408,6 +1433,7 @@ async fn temporal_overlapping_open_versions_engine_permissive() {
         2,
         "two open versions both match temporal_active_at — engine is permissive"
     );
+    server.stop().await;
 }
 
 /// MATCH without binding the relationship variable must NOT fan out across
@@ -1443,6 +1469,7 @@ async fn temporal_match_without_edge_variable_does_not_fan_out() {
         "without edge variable must NOT fan out, got {} rows",
         without_r.len()
     );
+    server.stop().await;
 }
 
 /// Wildcard relationship pattern `MATCH (a)-[r]-(b)` traverses every registered
@@ -1483,6 +1510,7 @@ async fn wildcard_mixed_temporal_and_non_temporal() {
         "wildcard must fan out per-version for temporal and once per pair for non-temporal, got {}",
         rows.len()
     );
+    server.stop().await;
 }
 
 /// Backward traversal `(a)<-[r:T]-(b)` enumerates temporal versions like the
@@ -1515,6 +1543,7 @@ async fn temporal_backward_traversal() {
         "backward traversal must enumerate all versions, got {}",
         rows.len()
     );
+    server.stop().await;
 }
 
 /// Two temporal traversals in one query, each with their own time predicate.
@@ -1556,6 +1585,7 @@ async fn multiple_temporal_traversals() {
     )
     .await;
     assert_eq!(rows.len(), 1, "both temporal predicates must apply");
+    server.stop().await;
 }
 
 /// SET multiple properties in a single SET clause on a temporal edge.
@@ -1588,6 +1618,7 @@ async fn temporal_set_multi_property() {
     assert_eq!(rows.len(), 1);
     assert_eq!(int_val(&rows[0], "vt"), Some(200));
     assert_eq!(str_val(&rows[0], "lab").as_deref(), Some("done"));
+    server.stop().await;
 }
 
 /// Compound predicate `temporal_active_at(r, T) AND other_filter`: planner
@@ -1630,6 +1661,7 @@ async fn temporal_predicate_in_and_chain() {
         "AND-chain must combine temporal + property predicates"
     );
     assert_eq!(str_val(&rows[0], "repo").as_deref(), Some("r1"));
+    server.stop().await;
 }
 
 /// temporal_active_at(r, NULL) returns false rather than erroring.
@@ -1654,6 +1686,7 @@ async fn temporal_active_at_with_null_returns_false() {
     )
     .await;
     assert!(rows.is_empty(), "NULL timestamp must filter out everything");
+    server.stop().await;
 }
 
 /// Duplicate CREATE on the exact same `(src, tgt, valid_from)`: the second
@@ -1690,6 +1723,7 @@ async fn temporal_duplicate_valid_from_overwrites() {
         Some("second"),
         "second write wins on duplicate key"
     );
+    server.stop().await;
 }
 
 /// Negative valid_from (pre-epoch) round-trips and orders correctly.
@@ -1724,6 +1758,7 @@ async fn temporal_negative_valid_from_works() {
     let mut vfs: Vec<i64> = rows.iter().filter_map(|r| int_val(r, "vf")).collect();
     vfs.sort();
     assert_eq!(vfs, vec![-1_000, 0, 1_000]);
+    server.stop().await;
 }
 
 /// Temporal edges survive process restart (graceful kill + respawn against
@@ -1778,6 +1813,7 @@ async fn temporal_survives_restart() {
     .await;
     assert_eq!(at_250.len(), 1);
     assert_eq!(str_val(&at_250[0], "role").as_deref(), Some("B"));
+    server.stop().await;
 }
 
 /// i64::MAX and far-future valid_from values round-trip through the sortable
@@ -1814,6 +1850,7 @@ async fn temporal_boundary_valid_from() {
     let mut vfs: Vec<i64> = rows.iter().filter_map(|r| int_val(r, "vf")).collect();
     vfs.sort();
     assert_eq!(vfs, vec![0, big], "boundary values survive round-trip");
+    server.stop().await;
 }
 
 /// temporal_overlaps with an inverted window (t0 > t1) yields no matches —
@@ -1839,6 +1876,7 @@ async fn temporal_overlaps_inverted_window_returns_empty() {
     )
     .await;
     assert!(rows.is_empty(), "inverted window must produce no matches");
+    server.stop().await;
 }
 
 /// AS OF TIMESTAMP + temporal_active_at: transaction-time snapshot first, then
@@ -1894,4 +1932,5 @@ async fn as_of_timestamp_composes_with_temporal_active_at() {
         1,
         "AS OF (current snapshot) + temporal_active_at(150) must surface the version"
     );
+    server.stop().await;
 }

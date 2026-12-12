@@ -215,6 +215,7 @@ async fn a_subscription_is_sent_what_its_credit_allows() {
     }
     assert!(entries_for(&frames, 1) > 7, "the rest of the log");
     assert!(!last_more(&frames, 1), "drained to what was applied");
+    proc.stop().await;
 }
 
 /// Acknowledging and cancelling ride the session: an acknowledgement is
@@ -296,6 +297,7 @@ async fn acknowledging_and_cancelling_ride_the_session() {
         }
         other => panic!("expected the subscription to end, got {other:?}"),
     }
+    proc.stop().await;
 }
 
 /// The driver's subscription drains a backlog larger than its window by
@@ -371,6 +373,8 @@ async fn the_driver_drains_and_resumes_after_its_acknowledgement() {
         "resumed past the acknowledged cursor"
     );
     resumed.cancel_registration().await.expect("cancel");
+    drop(client);
+    proc.stop().await;
 }
 
 /// Cancelling a subscription's request ends only its delivery: the
@@ -405,4 +409,5 @@ async fn the_registration_outlives_the_subscription() {
         Event::Subscribed(sub) => assert_eq!(sub.incarnation, incarnation),
         other => panic!("expected the incarnation resumed, got {other:?}"),
     }
+    proc.stop().await;
 }
