@@ -309,10 +309,35 @@ fn a_landed_commit_holds_nothing_back_while_its_caller_waits() {
     );
     drop(hold);
     assert_eq!(pending.stamp_closed_below(|| 100), 30);
+
+    // A task waiting for the unrelated commit, registered now.
+    let woken = Arc::new(WakeCount::default());
+    let waker = std::task::Waker::from(Arc::clone(&woken));
+    let mut waiting = Box::pin(pending.complete_at(30));
+    let polled = waiting
+        .as_mut()
+        .poll(&mut std::task::Context::from_waker(&waker));
+    assert!(polled.is_pending(), "the unrelated commit is in flight");
     drop(admission);
     assert_eq!(pending.in_flight(), 1, "its release found nothing left");
+    assert_eq!(
+        woken.0.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "a release that withdrew nothing wakes no one"
+    );
     drop(unrelated);
+    assert_eq!(woken.0.load(std::sync::atomic::Ordering::SeqCst), 1);
     assert_eq!(pending.stamp_closed_below(|| 100), 101);
+}
+
+/// A waker counting how often it is woken.
+#[derive(Default)]
+struct WakeCount(std::sync::atomic::AtomicUsize);
+
+impl std::task::Wake for WakeCount {
+    fn wake(self: Arc<Self>) {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 /// A commit with no exclusive writes still registers: a reader at its

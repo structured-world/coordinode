@@ -1013,12 +1013,14 @@ impl PendingCommits {
     fn withdraw(&self, id: u64) {
         let mut table = self.inner.lock();
         table.sealed.remove(&id);
+        // One already landed ([`Self::land_sealed`]) changes nothing a waiter
+        // waits on: no one is woken for it.
         if let Some(admitted) = table.admitted.remove(&id) {
             table.unindex(id, &admitted);
             table.max_released = table.max_released.max(admitted.commit_ts);
             table.withdrawals += 1;
+            self.wake_all(table);
         }
-        self.wake_all(table);
     }
 
     /// Whether a commit admitted or not yet logged below `ts` still holds the

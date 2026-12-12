@@ -423,12 +423,16 @@ impl RaftProposalPipeline {
         let (request, hold) = self.entry(proposal, 0).await?;
         let spawn = self.spawn_handle()?;
         // The commit registered for this proposal, to withdraw once its
-        // entry applied here, while the caller may still wait for more
-        // members to hold it.
-        let pending = self
-            .closure
-            .as_ref()
-            .map(|engine| Arc::clone(engine.pending_commits()));
+        // entry applied here, while the caller still waits for more members
+        // to hold it than commit it. A caller answered by a majority or
+        // fewer withdraws it itself when it is answered.
+        let pending = (n > majority)
+            .then(|| {
+                self.closure
+                    .as_ref()
+                    .map(|engine| Arc::clone(engine.pending_commits()))
+            })
+            .flatten();
         let id = proposal.id;
         let mut commit = spawn.spawn(async move {
             let written = raft.client_write(request).await;
