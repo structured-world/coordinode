@@ -700,6 +700,36 @@ pub trait IndexStore {
         version: Option<u64>,
     ) -> StoreResult<()>;
 
+    /// [`Self::put_build_txn`] over the record [`Self::load_build`] read
+    /// whole at `version`: the commit builds on it while it is still at
+    /// `version`, even when that write is newer than the transaction's
+    /// snapshot. Only for a move computed from that read.
+    ///
+    /// # Errors
+    ///
+    /// A storage or encoding failure.
+    fn move_build_txn(
+        &self,
+        txn: &mut Transaction,
+        record: &IndexBuildRecord,
+        version: u64,
+    ) -> StoreResult<()>;
+
+    /// [`Self::expect_definition_txn`] for the definition of `id` read whole
+    /// at `version` ([`Self::definition_version_as`]), which the transaction
+    /// may write: it builds on that definition while it is still at
+    /// `version`, even when that write is newer than its snapshot.
+    ///
+    /// # Errors
+    ///
+    /// A storage failure.
+    fn build_on_definition_txn(
+        &self,
+        txn: &mut Transaction,
+        id: IndexId,
+        version: u64,
+    ) -> StoreResult<()>;
+
     /// The record of the certification `generation` with the version of the
     /// same write, read together.
     ///
@@ -2065,6 +2095,35 @@ impl IndexStore for LocalIndexStore<'_> {
             &encode("index build record", record)?,
         )?;
         Ok(())
+    }
+
+    fn move_build_txn(
+        &self,
+        txn: &mut Transaction,
+        record: &IndexBuildRecord,
+        version: u64,
+    ) -> StoreResult<()> {
+        let key = IndexBuildRecord::key_of(record.generation);
+        txn.accept_condition_written_at(Partition::Schema, &key, version)?;
+        txn.put(
+            Partition::Schema,
+            &key,
+            &encode("index build record", record)?,
+        )?;
+        Ok(())
+    }
+
+    fn build_on_definition_txn(
+        &self,
+        txn: &mut Transaction,
+        id: IndexId,
+        version: u64,
+    ) -> StoreResult<()> {
+        Ok(txn.accept_condition_written_at(
+            Partition::Schema,
+            &IndexDefinition::schema_key_of(id),
+            version,
+        )?)
     }
 
     fn load_certification(

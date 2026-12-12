@@ -1377,10 +1377,13 @@ impl Shared {
             let committed = {
                 let mut txn = begin(env);
                 match &def {
+                    // The record as just read, whole: the move builds on it
+                    // while its version stands, even when that write is
+                    // newer than the snapshot a commit in flight holds back.
                     Some(_) => {
                         record.state = BuildState::Running { executor: token };
                         store
-                            .put_build_txn(&mut txn, &record, Some(version))
+                            .move_build_txn(&mut txn, &record, version)
                             .map_err(text)?;
                     }
                     // The index was dropped or moved to another generation:
@@ -1551,13 +1554,16 @@ impl Shared {
                 let mut txn = begin(env);
                 // Conditions before the writes they guard: a direct-mode
                 // engine decides a condition when it is stated and applies
-                // each write as it is staged.
+                // each write as it is staged. Both records were just read
+                // whole: the move builds on them while their versions
+                // stand, even when those writes are newer than the
+                // snapshot a commit in flight holds back.
                 store
-                    .expect_definition_txn(&mut txn, taken.def.id, Some(def_version))
+                    .build_on_definition_txn(&mut txn, taken.def.id, def_version)
                     .map_err(text)?;
                 stage(&mut txn, &mut record).map_err(text)?;
                 store
-                    .put_build_txn(&mut txn, &record, Some(version))
+                    .move_build_txn(&mut txn, &record, version)
                     .map_err(text)?;
                 env.commit_catalog(&mut txn)
             };

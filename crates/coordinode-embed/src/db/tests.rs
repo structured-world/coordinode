@@ -479,6 +479,64 @@ fn a_refused_statement_resumes_on_its_own_holder_not_an_older_unrelated_one() {
     assert_eq!(rows[0].get("v"), Some(&Value::Int(7)));
 }
 
+/// An index created while an unrelated commit is in flight below it is
+/// built and published without a false conflict: the build's moves build on
+/// its record and definition as they read them now, whole and conditioned
+/// on their versions, not as of the snapshot the commit in flight holds
+/// below them. Once that commit lands, the index answers. Bug prevented: an
+/// index creation failed with "kept moving while it was being taken"
+/// whenever any commit of the deployment was slow to land.
+#[test]
+fn an_index_is_created_while_an_unrelated_commit_is_in_flight() {
+    use coordinode_core::graph::types::Value;
+    use coordinode_storage::engine::partition::Partition;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut db = Database::open(dir.path()).expect("open");
+    let pending = Arc::clone(db.engine().pending_commits());
+    let (held_at, unrelated) = pending
+        .admit_allocated(
+            || db.oracle.next().as_raw(),
+            vec![(db.engine().tree_id(Partition::Node), b"unrelated".to_vec())],
+            Vec::new(),
+            None,
+        )
+        .expect("hold an unrelated key");
+    let (outcome, finished, still_held) = std::thread::scope(|scope| {
+        let create = scope.spawn(|| {
+            db.execute_cypher_shared("CREATE INDEX probe_k ON :Probe(k)", None, None, None, None)
+                .map(drop)
+        });
+        // A guard against a hang only: the commit is released after it.
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !create.is_finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let finished = create.is_finished();
+        let still_held = pending.in_flight_at(held_at) == Some(held_at);
+        drop(unrelated);
+        let outcome = create.join().expect("the creating thread");
+        (outcome, finished, still_held)
+    });
+    assert!(outcome.is_ok(), "the index is created: {outcome:?}");
+    assert!(
+        finished,
+        "the creation returned while the commit was in flight"
+    );
+    assert!(
+        still_held,
+        "the commit was still in flight when it returned"
+    );
+
+    db.execute_cypher("CREATE (:Probe {k: 1}), (:Probe {k: 2})")
+        .expect("write through the index");
+    let rows = db
+        .execute_cypher("MATCH (n:Probe) WHERE n.k = 2 RETURN n.k AS k")
+        .expect("read through the index");
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].get("k"), Some(&Value::Int(2)));
+}
+
 /// A statement timeout ends an ordinary read waiting for a commit still in
 /// flight, with no deadline from its caller: the database's timeout for a
 /// statement that names none, and a statement's own over the database's.
