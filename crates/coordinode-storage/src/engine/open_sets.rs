@@ -146,8 +146,8 @@ impl SetTrees {
     /// Note that the set was reached.
     #[inline]
     pub(crate) fn touch(&self) {
-        // Relaxed: a hint for the idle pass, which decides under the open
-        // lock and the set's handle count, not on this flag alone.
+        // Relaxed: a hint for the idle pass, which decides under the
+        // namespace's turn and the set's handle count, not on this flag alone.
         self.touched
             .store(true, std::sync::atomic::Ordering::Relaxed);
     }

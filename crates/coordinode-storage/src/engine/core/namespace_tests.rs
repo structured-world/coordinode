@@ -239,6 +239,143 @@ fn an_idle_namespace_closes_and_opens_again_with_its_rows() {
     }
 }
 
+/// While one namespace's set is held opening or closing, every other
+/// namespace's set opens, and another namespace is created, opened and
+/// dropped, without waiting for it; the held one opens with its rows once
+/// let go. Bug prevented: one slow open or close of a namespace held every
+/// other namespace's first use and every drop applied meanwhile.
+#[test]
+fn a_namespace_held_opening_holds_no_other_namespace_back() {
+    let dir = TempDir::new().expect("tmp");
+    let (deployment, oracle) = open_deployment(&durable_cfg(&dir));
+    let a = deployment.create_namespace("a").expect("create a");
+    let b = deployment.create_namespace("b").expect("create b");
+    for id in [a, b] {
+        let engine = deployment.engine(id).expect("bind");
+        commit(&engine, &oracle, vec![put(b"k", b"kept")]);
+    }
+    close_idle(&deployment, &[a, b]);
+
+    let (done, finished) = std::sync::mpsc::channel();
+    // What arrived while `a` was held, taken before it is let go: a result
+    // arriving only after the release is a wait, not a pass.
+    let while_held = std::thread::scope(|scope| {
+        let held = deployment.hold_namespace_opening(a);
+        scope.spawn(|| {
+            let b = deployment.engine(b).expect("b opens");
+            let kept = node(&b, b"k");
+            let c = deployment.create_namespace("c").expect("create c");
+            drop(deployment.engine(c).expect("c opens"));
+            deployment.drop_namespace("c").expect("drop c");
+            // The receiver may have stopped waiting already.
+            let _ = done.send(kept);
+        });
+        let arrived = finished.recv_timeout(std::time::Duration::from_secs(10));
+        drop(held);
+        arrived
+    });
+    let kept = while_held.expect("the other namespaces' work waited for the held one");
+    assert_eq!(kept.as_deref(), Some(&b"kept"[..]));
+    let again = deployment.engine(a).expect("a opens once let go");
+    assert_eq!(node(&again, b"k").as_deref(), Some(&b"kept"[..]));
+}
+
+/// Close every namespace of `ids` for being idle.
+fn close_idle(deployment: &Deployment, ids: &[NamespaceId]) {
+    let open = |id| deployment.coordinator.sets().namespace(id).is_some();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while ids.iter().any(|&id| open(id)) {
+        assert!(std::time::Instant::now() < deadline, "never closed");
+        deployment.close_idle_namespaces().expect("pass");
+    }
+}
+
+/// Open namespace `id`'s set as its first use does, up to its publication.
+fn open_unpublished(deployment: &Deployment, id: NamespaceId) -> Arc<SetTrees> {
+    let (set, _) = deployment
+        .opener
+        .open_namespace(
+            id,
+            deployment
+                .system_tree(Partition::Deployment)
+                .expect("records"),
+        )
+        .expect("open");
+    if let (Some(idx), Some(installations)) = (set.get(Partition::Idx), set.installations()) {
+        installations
+            .settle(idx, deployment.next_seqno())
+            .expect("settle");
+    }
+    Arc::new(set)
+}
+
+/// Storage settings committed after a namespace's trees opened with the
+/// earlier ones and before its set is published apply to what it writes
+/// next. Bug prevented: the change found no open set, was skipped, and the
+/// set published with the settings read before it.
+#[test]
+fn a_storage_change_during_an_open_applies_to_the_published_set() {
+    use coordinode_core::namespace::{BlockCodec, NamespaceStorage};
+    let dir = TempDir::new().expect("tmp");
+    let (deployment, oracle) = open_deployment(&durable_cfg(&dir));
+    let hot = |codec| NamespaceStorage {
+        compression: Some(codec),
+        ..NamespaceStorage::default()
+    };
+    let a = deployment
+        .create_namespace_with("a", hot(BlockCodec::None))
+        .expect("create a");
+    drop(deployment.engine(a).expect("a opens"));
+    close_idle(&deployment, &[a]);
+
+    let mut turn = deployment.namespace_turn(a);
+    let set = open_unpublished(&deployment, a);
+    deployment
+        .set_namespace_storage("a", hot(BlockCodec::Lz4))
+        .expect("alter while a opens");
+    turn.publish(set).expect("publish");
+    drop(turn);
+
+    let engine = deployment.engine(a).expect("a");
+    write_rows(&engine, &oracle, "a", 0..200);
+    let codecs: Vec<_> = node_tables(&engine).iter().map(|t| t.codec).collect();
+    assert_eq!(codecs, vec![lsm_tree::CompressionType::Lz4]);
+}
+
+/// A namespace dropped while its set opens is never published: the open
+/// fails as for any unknown namespace, the drop returns without waiting for
+/// it, and the directories go once the opened trees close. Bug prevented: a
+/// drop applied during an open removed nothing and the open published a set
+/// of a namespace the catalog no longer holds.
+#[test]
+fn a_namespace_dropped_while_it_opens_is_not_published_and_its_dirs_go() {
+    let dir = TempDir::new().expect("tmp");
+    let (deployment, oracle) = open_deployment(&durable_cfg(&dir));
+    let a = deployment.create_namespace("a").expect("create a");
+    {
+        let engine = deployment.engine(a).expect("a");
+        commit(&engine, &oracle, vec![put(b"k", b"v")]);
+        engine.persist().expect("persist");
+    }
+    close_idle(&deployment, &[a]);
+    let a_dir = dir.path().join(Scope::Namespace(a).dir());
+
+    let mut turn = deployment.namespace_turn(a);
+    let set = open_unpublished(&deployment, a);
+    deployment.drop_namespace("a").expect("drop while a opens");
+    assert!(matches!(
+        turn.publish(set),
+        Err(StorageError::UnknownNamespace { .. })
+    ));
+    drop(turn);
+    assert!(deployment.coordinator.sets().namespace(a).is_none());
+    assert!(
+        removed_once_closed(&a_dir),
+        "the dropped namespace's trees stay: {:?}",
+        walk(&a_dir)
+    );
+}
+
 /// One unit writing two namespaces lands in both trees at one timestamp, and
 /// a crash before any flush brings both back from the journal.
 #[test]

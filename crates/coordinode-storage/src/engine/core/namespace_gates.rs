@@ -1,0 +1,270 @@
+//! The turns at opening and closing each namespace's set of trees. One
+//! namespace's slow open, close or wait for its closed trees holds back only
+//! that namespace's next open or close, never another namespace's, and a
+//! drop or a settings change applied meanwhile never waits for it: the turn
+//! in flight takes it over.
+
+use std::sync::Arc;
+
+use coordinode_core::namespace::{NamespaceId, NamespaceStorage};
+
+use super::{Deployment, namespace_dirs};
+use crate::engine::open_sets::SetTrees;
+use crate::error::{StorageError, StorageResult};
+
+/// One namespace's opens and closes in flight.
+#[derive(Default)]
+struct Gate {
+    /// An open or close of the set runs; the next one waits for its turn.
+    taken: bool,
+    /// Turns asked for and not ended, those still waiting included.
+    in_flight: usize,
+    /// The namespace was dropped while a turn was in flight: the turn that
+    /// holds its trees hands them the removal, or the last turn to end
+    /// removes the directories.
+    dropped: bool,
+    /// Storage settings committed while the set was out of the engine: the
+    /// turn applies them before it publishes the set.
+    storage: Option<NamespaceStorage>,
+    /// The closing signals of the trees closed for being idle, which the
+    /// next open waits for: until then the closed trees may still touch
+    /// their directories.
+    closing: Vec<lsm_tree::TreeClose>,
+}
+
+#[derive(Default)]
+struct GateTable {
+    by_namespace: rustc_hash::FxHashMap<NamespaceId, Gate>,
+    /// Counts the scan read-ahead changes: a turn that opened its trees
+    /// under an earlier one applies the limit before it publishes.
+    scan_epoch: u64,
+}
+
+/// Every namespace's turns.
+#[derive(Default)]
+pub(super) struct NamespaceGates {
+    /// Held only to read or change the table, never over a tree's open,
+    /// flush, close or wait. no-std: spin::Mutex
+    table: parking_lot::Mutex<GateTable>,
+    /// Signalled whenever a turn ends.
+    turn_ended: parking_lot::Condvar,
+    /// Orders the scan read-ahead changes among themselves, so the last
+    /// limit set is the one every tree keeps. no-std: spin::Mutex
+    scan_change: parking_lot::Mutex<()>,
+}
+
+/// A namespace's turn at opening or closing its set: until it drops, no
+/// other open or close of that namespace runs.
+pub(crate) struct Turn<'a> {
+    deployment: &'a Deployment,
+    namespace: NamespaceId,
+    /// The scan read-ahead change the turn's trees took their limit under.
+    scan_epoch: u64,
+}
+
+impl Deployment {
+    /// Namespace `namespace`'s turn, once no other open or close of it runs.
+    pub(super) fn namespace_turn(&self, namespace: NamespaceId) -> Turn<'_> {
+        let gates = &self.namespace_gates;
+        let mut table = gates.table.lock();
+        table.by_namespace.entry(namespace).or_default().in_flight += 1;
+        loop {
+            let scan_epoch = table.scan_epoch;
+            let gate = table.by_namespace.entry(namespace).or_default();
+            if !gate.taken {
+                gate.taken = true;
+                return Turn {
+                    deployment: self,
+                    namespace,
+                    scan_epoch,
+                };
+            }
+            gates.turn_ended.wait(&mut table);
+        }
+    }
+
+    /// Namespace `namespace`'s turn, or none while an open or close of it
+    /// runs.
+    pub(super) fn try_namespace_turn(&self, namespace: NamespaceId) -> Option<Turn<'_>> {
+        let mut table = self.namespace_gates.table.lock();
+        let scan_epoch = table.scan_epoch;
+        let gate = table.by_namespace.entry(namespace).or_default();
+        if gate.taken {
+            return None;
+        }
+        gate.taken = true;
+        gate.in_flight += 1;
+        Some(Turn {
+            deployment: self,
+            namespace,
+            scan_epoch,
+        })
+    }
+
+    /// Have trees opened from now on scan at most `bytes` ahead, and the
+    /// turns in flight apply it before they publish. Returns the guard that
+    /// orders this change before the next one.
+    pub(super) fn begin_scan_change(&self, bytes: u32) -> parking_lot::MutexGuard<'_, ()> {
+        let change = self.namespace_gates.scan_change.lock();
+        let mut table = self.namespace_gates.table.lock();
+        self.opener.tuning.set_scan_read_ahead(bytes);
+        // One per change an operator makes: never near u64::MAX.
+        table.scan_epoch += 1;
+        change
+    }
+
+    /// Note namespace `id`'s committed storage settings: the open set
+    /// returned takes them; with the set out of the engine, the turn in
+    /// flight takes them before it publishes, and a later open reads them
+    /// from the catalog.
+    pub(super) fn note_namespace_storage(
+        &self,
+        id: NamespaceId,
+        storage: NamespaceStorage,
+    ) -> Option<Arc<SetTrees>> {
+        let mut table = self.namespace_gates.table.lock();
+        if let Some(set) = self.coordinator.sets().namespace(id) {
+            return Some(set);
+        }
+        if let Some(gate) = table.by_namespace.get_mut(&id) {
+            gate.storage = Some(storage);
+        }
+        None
+    }
+
+    /// Take namespace `id`'s set out of the engine and have its directories
+    /// removed once nothing works in them, without waiting for it: a turn in
+    /// flight takes the removal over.
+    pub(super) fn retire_namespace(&self, id: NamespaceId) {
+        let dirs = namespace_dirs(&self.endpoints, id);
+        let closing = {
+            let mut table = self.namespace_gates.table.lock();
+            if let Some(set) = self.coordinator.sets().remove(id) {
+                drop(table);
+                set.retire_on_drop(dirs, self.footprints.clone());
+                return;
+            }
+            match table.by_namespace.get_mut(&id) {
+                Some(gate) if gate.in_flight > 0 => {
+                    gate.dropped = true;
+                    return;
+                }
+                Some(_) => table
+                    .by_namespace
+                    .remove(&id)
+                    .map(|gate| gate.closing)
+                    .unwrap_or_default(),
+                None => Vec::new(),
+            }
+        };
+        super::remove_namespace_dirs_once_closed(closing, dirs, self.footprints.clone());
+    }
+}
+
+impl Turn<'_> {
+    /// The closing signals of the trees last closed for being idle, which an
+    /// open waits for before it opens them again.
+    pub(super) fn take_closing(&self) -> Vec<lsm_tree::TreeClose> {
+        let mut table = self.deployment.namespace_gates.table.lock();
+        table
+            .by_namespace
+            .get_mut(&self.namespace)
+            .map(|gate| std::mem::take(&mut gate.closing))
+            .unwrap_or_default()
+    }
+
+    /// Keep `closing`, the signals of the trees just closed, for the next
+    /// open, or the removal of a namespace dropped meanwhile.
+    pub(super) fn put_closing(&self, closing: Vec<lsm_tree::TreeClose>) {
+        let mut table = self.deployment.namespace_gates.table.lock();
+        table
+            .by_namespace
+            .entry(self.namespace)
+            .or_default()
+            .closing
+            .extend(closing);
+    }
+
+    /// Put `set` into the engine with the settings committed while it was
+    /// out: the storage settings and scan limit changed since its trees
+    /// opened apply before anything reaches it.
+    ///
+    /// # Errors
+    ///
+    /// [`StorageError::UnknownNamespace`] when the namespace was dropped
+    /// meanwhile; its directories go once the set does. A tree refuses the
+    /// scan limit.
+    pub(super) fn publish(&mut self, set: Arc<SetTrees>) -> StorageResult<Arc<SetTrees>> {
+        let deployment = self.deployment;
+        loop {
+            let (storage, scan_epoch) = {
+                let mut table = deployment.namespace_gates.table.lock();
+                let scan_epoch = table.scan_epoch;
+                let gate = table.by_namespace.entry(self.namespace).or_default();
+                if gate.dropped {
+                    // The set holds the trees: its drop removes the
+                    // directories once they let go, not the turn's end.
+                    gate.dropped = false;
+                    drop(table);
+                    set.retire_on_drop(
+                        namespace_dirs(&deployment.endpoints, self.namespace),
+                        deployment.footprints.clone(),
+                    );
+                    return Err(StorageError::UnknownNamespace {
+                        namespace: self.namespace,
+                    });
+                }
+                let storage = gate.storage.take();
+                if storage.is_none() && scan_epoch == self.scan_epoch {
+                    deployment.coordinator.sets().insert(Arc::clone(&set));
+                    return Ok(set);
+                }
+                (storage, scan_epoch)
+            };
+            if let Some(storage) = storage {
+                deployment.apply_storage_to(self.namespace, &set, storage);
+            }
+            if scan_epoch != self.scan_epoch {
+                super::retune_scan_read_ahead(&set, deployment.opener.tuning.scan_read_ahead())?;
+                self.scan_epoch = scan_epoch;
+            }
+        }
+    }
+}
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        let gates = &self.deployment.namespace_gates;
+        let removal = {
+            let mut table = gates.table.lock();
+            let gate = table.by_namespace.entry(self.namespace).or_default();
+            gate.taken = false;
+            // This turn counted itself in when it was asked for.
+            gate.in_flight -= 1;
+            if gate.in_flight > 0 {
+                None
+            } else if gate.dropped {
+                table
+                    .by_namespace
+                    .remove(&self.namespace)
+                    .map(|gate| gate.closing)
+            } else {
+                // Settings noted for a publication that did not happen: the
+                // next open reads them from the catalog.
+                gate.storage = None;
+                if gate.closing.is_empty() {
+                    table.by_namespace.remove(&self.namespace);
+                }
+                None
+            }
+        };
+        gates.turn_ended.notify_all();
+        if let Some(closing) = removal {
+            super::remove_namespace_dirs_once_closed(
+                closing,
+                namespace_dirs(&self.deployment.endpoints, self.namespace),
+                self.deployment.footprints.clone(),
+            );
+        }
+    }
+}

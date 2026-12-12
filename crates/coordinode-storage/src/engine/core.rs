@@ -442,13 +442,10 @@ pub struct Deployment {
     me: std::sync::OnceLock<std::sync::Weak<Deployment>>,
     /// What opening a namespace's set takes, for one created after the open.
     opener: namespace_open::TreeOpener,
-    /// Held while a namespace's set is opened or closed, so two first uses
-    /// of one namespace open its trees once and no use opens them while
-    /// they close. Holds the closing signals of the trees of each namespace
-    /// closed for being idle, which its next open waits for: until then the
-    /// closed trees may still touch their directories. no-std: spin::Mutex
-    namespace_opening:
-        parking_lot::Mutex<rustc_hash::FxHashMap<NamespaceId, Vec<lsm_tree::TreeClose>>>,
+    /// Each namespace's turn at opening or closing its set, so two first
+    /// uses of one namespace open its trees once and no use opens them while
+    /// they close, without one namespace's turn holding back another's.
+    namespace_gates: namespace_gates::NamespaceGates,
     /// The holds on the data directories. Last, so they are released only
     /// once every tree above is closed.
     _directory_locks: crate::format::DirectoryLocks,
@@ -2383,7 +2380,7 @@ impl Deployment {
             group_history,
             me: std::sync::OnceLock::new(),
             opener,
-            namespace_opening: parking_lot::Mutex::new(rustc_hash::FxHashMap::default()),
+            namespace_gates: namespace_gates::NamespaceGates::default(),
             _directory_locks: directory_locks,
         };
         engine.drain_local_journal()?;
@@ -3339,32 +3336,12 @@ impl Deployment {
     ///
     /// A tree refuses the change; the trees before it keep the new limit.
     pub fn set_scan_read_ahead(&self, bytes: u32) -> StorageResult<()> {
-        // Held so no namespace opens its trees between the new limit and the
-        // pass below: one that opens after takes the limit as it opens.
-        let _opening = self.namespace_opening.lock();
-        self.opener.tuning.set_scan_read_ahead(bytes);
-        let retune = |tree: &lsm_tree::AnyTree| -> StorageResult<()> {
-            let inner = match tree {
-                lsm_tree::AnyTree::Standard(t) => t,
-                lsm_tree::AnyTree::Blob(bt) => &bt.index,
-            };
-            inner.update_runtime_config(|cfg| cfg.scan_read_ahead = bytes)?;
-            Ok(())
-        };
-        for (_, tree) in self.coordinator.sets().list() {
-            retune(&tree)?;
-        }
-        #[cfg(feature = "columnar")]
+        // A namespace whose trees open meanwhile either is in the engine for
+        // the pass below or applies the limit before it publishes.
+        let _change = self.begin_scan_change(bytes);
+        retune_scan_read_ahead(self.coordinator.sets().system(), bytes)?;
         for set in self.coordinator.sets().namespace_sets() {
-            let Some(registry) = set.columnar() else {
-                continue;
-            };
-            for table_id in registry.table_ids() {
-                // A table dropped since the listing has no scans to retune.
-                registry
-                    .with_live(&table_id, |tree| retune(tree))
-                    .transpose()?;
-            }
+            retune_scan_read_ahead(&set, bytes)?;
         }
         Ok(())
     }
@@ -3429,6 +3406,14 @@ impl Deployment {
             .ok_or_else(|| StorageError::PartitionNotFound { name: id.name() })
     }
 
+    /// Hold the opening and closing of namespace `namespace`'s set until the
+    /// returned guard drops: what a slow open or close of it holds. For
+    /// tests of what such a hold leaves free.
+    #[cfg(any(test, feature = "test-faults"))]
+    pub fn hold_namespace_opening(&self, namespace: NamespaceId) -> impl Drop + '_ {
+        self.namespace_turn(namespace)
+    }
+
     /// Namespace `namespace`'s set of trees, opened now when the catalog
     /// holds the namespace live and its set is not open yet.
     ///
@@ -3441,7 +3426,9 @@ impl Deployment {
             set.touch();
             return Ok(set);
         }
-        let mut opening = self.namespace_opening.lock();
+        // Counted in before the catalog is read: a drop applied from here on
+        // leaves the removal to this turn.
+        let mut turn = self.namespace_turn(namespace);
         if let Some(set) = self.coordinator.sets().namespace(namespace) {
             set.touch();
             return Ok(set);
@@ -3455,10 +3442,8 @@ impl Deployment {
         }
         // Trees closed for being idle are opened again only once nothing of
         // the closed handles touches their directories.
-        if let Some(closing) = opening.remove(&namespace) {
-            for tree in closing {
-                tree.wait();
-            }
+        for tree in turn.take_closing() {
+            tree.wait();
         }
         let (set, repairs) = self
             .opener
@@ -3475,8 +3460,7 @@ impl Deployment {
         if let (Some(idx), Some(installations)) = (set.get(Partition::Idx), set.installations()) {
             installations.settle(idx, self.next_seqno())?;
         }
-        let set = Arc::new(set);
-        self.coordinator.sets().insert(Arc::clone(&set));
+        let set = turn.publish(Arc::new(set))?;
         // Brought up to the clock the settle moved, the window held all
         // along, as the store's own open does.
         self.coordinator.advance_gc_watermark();
@@ -8188,15 +8172,25 @@ impl Deployment {
     /// flush or compaction on, and tables opened later too: a committed
     /// change applies where it lands, without a rewrite. Data already
     /// written keeps the codec its tables recorded until compaction rewrites
-    /// it. A namespace not open takes the settings when it opens.
+    /// it. A namespace not open takes the settings when it opens, one being
+    /// opened or closed before it publishes its set.
     fn apply_namespace_storage(
         &self,
         id: NamespaceId,
         storage: coordinode_core::namespace::NamespaceStorage,
     ) {
-        let Some(set) = self.coordinator.sets().namespace(id) else {
-            return;
-        };
+        if let Some(set) = self.note_namespace_storage(id, storage) {
+            self.apply_storage_to(id, &set, storage);
+        }
+    }
+
+    /// Have `set`, namespace `id`'s, write with `storage`.
+    fn apply_storage_to(
+        &self,
+        id: NamespaceId,
+        set: &SetTrees,
+        storage: coordinode_core::namespace::NamespaceStorage,
+    ) {
         set.set_storage(storage);
         let retune = |part: Partition, tree: &lsm_tree::AnyTree| {
             let policy = match self
@@ -8231,24 +8225,6 @@ impl Deployment {
         }
     }
 
-    /// Take namespace `id`'s set out of the engine and have its trees, on
-    /// every endpoint, removed once the last holder lets go of them.
-    fn retire_namespace(&self, id: NamespaceId) {
-        let dirs = namespace_dirs(&self.endpoints, id);
-        let closing = self.namespace_opening.lock().remove(&id);
-        match (self.coordinator.sets().remove(id), closing) {
-            (Some(set), _) => set.retire_on_drop(dirs, self.footprints.clone()),
-            // A namespace closed for being idle: its directories go once the
-            // last of its closed trees no longer touches them, without the
-            // apply waiting for that.
-            (None, closing) => remove_namespace_dirs_once_closed(
-                closing.unwrap_or_default(),
-                dirs,
-                self.footprints.clone(),
-            ),
-        }
-    }
-
     /// Close the trees of every namespace that nothing holds and nothing
     /// reached since the previous call: a namespace's trees hold memtables,
     /// open files and compaction bookkeeping, which grow with the namespaces
@@ -8261,7 +8237,6 @@ impl Deployment {
     ///
     /// A flush failure; the namespace it struck stays open.
     pub fn close_idle_namespaces(&self) -> StorageResult<usize> {
-        let mut opening = self.namespace_opening.lock();
         let mut closed = 0;
         for namespace in self.coordinator.sets().namespace_ids() {
             let Some(set) = self.coordinator.sets().namespace(namespace) else {
@@ -8276,8 +8251,13 @@ impl Deployment {
             if set.columnar().is_some_and(|r| Arc::strong_count(r) > 1) {
                 continue;
             }
+            // An open or close of it runs: in use.
+            let Some(mut turn) = self.try_namespace_turn(namespace) else {
+                continue;
+            };
             // Out of the map first: from here no use reaches the set but
-            // through the open, which waits on this lock.
+            // through the open, which waits for this turn. Gone already:
+            // dropped meanwhile.
             let Some(taken) = self.coordinator.sets().remove(namespace) else {
                 continue;
             };
@@ -8286,7 +8266,7 @@ impl Deployment {
                 Ok(set) => set,
                 // A handle taken between the look and the removal.
                 Err(shared) => {
-                    self.coordinator.sets().insert(shared);
+                    republish(&mut turn, shared);
                     continue;
                 }
             };
@@ -8295,13 +8275,13 @@ impl Deployment {
             let flushed = set
                 .iter()
                 .try_for_each(|(_, tree)| self.flush_memtables_in_order(tree))
-                .and_then(|()| self.flush_tables_of(&set));
+                .and_then(|()| self.flush_tables_of(&set))
+                .and_then(|()| self.sync_endpoint_devices());
             if let Err(e) = flushed {
-                self.coordinator.sets().insert(Arc::new(set));
+                republish(&mut turn, Arc::new(set));
                 return Err(e);
             }
-            self.sync_endpoint_devices()?;
-            opening.entry(namespace).or_default().extend(set.close());
+            turn.put_closing(set.close());
             tracing::debug!(%namespace, "idle namespace closed");
             closed += 1;
         }
@@ -11998,14 +11978,31 @@ pub(crate) fn remove_namespace_dirs(
 /// `closing`, its closed trees, no longer touches them: a tree's background
 /// work (its file pool, its deleter, a handle a pass still holds) writes in
 /// its directory until then, and a removal racing it leaves files behind.
-/// Nothing waits meanwhile; the last tree to close removes them.
+/// Nothing waits meanwhile: the last tree to close removes them, or, with
+/// none closing, a thread of their own, so a drop applied never waits for
+/// the files to go.
 pub(crate) fn remove_namespace_dirs_once_closed(
     closing: Vec<lsm_tree::TreeClose>,
     dirs: Vec<PathBuf>,
     footprints: crate::engine::footprint::Footprints,
 ) {
     if closing.is_empty() {
-        remove_namespace_dirs(&dirs, &footprints);
+        let removal = Arc::new(parking_lot::Mutex::new(Some((dirs, footprints))));
+        let theirs = Arc::clone(&removal);
+        let spawned = std::thread::Builder::new()
+            .name("namespace-removal".into())
+            .spawn(move || {
+                if let Some((dirs, footprints)) = theirs.lock().take() {
+                    remove_namespace_dirs(&dirs, &footprints);
+                }
+            });
+        if let Err(e) = spawned {
+            // No thread to hand it to: removed here rather than left behind.
+            tracing::warn!(error = %e, "namespace removal runs in place");
+            if let Some((dirs, footprints)) = removal.lock().take() {
+                remove_namespace_dirs(&dirs, &footprints);
+            }
+        }
         return;
     }
     let left = Arc::new(std::sync::atomic::AtomicUsize::new(closing.len()));
@@ -12019,6 +12016,47 @@ pub(crate) fn remove_namespace_dirs_once_closed(
                 remove_namespace_dirs(&removal.0, &removal.1);
             }
         });
+    }
+}
+
+/// Have every scan opened from now on in `set`'s trees, its namespace's
+/// tables included, read at most `bytes` ahead.
+///
+/// # Errors
+///
+/// A tree refuses the change; the trees before it keep the new limit.
+fn retune_scan_read_ahead(set: &SetTrees, bytes: u32) -> StorageResult<()> {
+    let retune = |tree: &lsm_tree::AnyTree| -> StorageResult<()> {
+        let inner = match tree {
+            lsm_tree::AnyTree::Standard(t) => t,
+            lsm_tree::AnyTree::Blob(bt) => &bt.index,
+        };
+        inner.update_runtime_config(|cfg| cfg.scan_read_ahead = bytes)?;
+        Ok(())
+    };
+    for (_, tree) in set.iter() {
+        retune(tree)?;
+    }
+    #[cfg(feature = "columnar")]
+    if let Some(registry) = set.columnar() {
+        for table_id in registry.table_ids() {
+            // A table dropped since the listing has no scans to retune.
+            registry
+                .with_live(&table_id, |tree| retune(tree))
+                .transpose()?;
+        }
+    }
+    Ok(())
+}
+
+/// Put `set`, which an idle pass took out and could not close, back into
+/// the engine under `turn`.
+fn republish(turn: &mut namespace_gates::Turn<'_>, set: Arc<SetTrees>) {
+    match turn.publish(set) {
+        // Dropped meanwhile: the set removes the directories as it goes.
+        Ok(_) | Err(StorageError::UnknownNamespace { .. }) => {}
+        // The set is gone with the error; the next use opens it again.
+        Err(e) => tracing::warn!(error = %e, "an idle namespace's set was not put back"),
     }
 }
 
@@ -13341,6 +13379,7 @@ fn apply_columnar_row(
 }
 
 mod deployment_bootstrap;
+mod namespace_gates;
 mod namespace_open;
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
