@@ -2584,6 +2584,12 @@ async fn a_watch_left_before_its_first_batch_resumes_on_another_member() {
     let there = first_unit(&mut resumed).await;
     let events: Vec<_> = there.units.iter().flat_map(|u| &u.events).collect();
     assert_eq!(events.len(), 1, "the one write, nothing older: {there:?}");
+    assert_eq!(there.units.len(), 1, "{there:?}");
+    assert_eq!(
+        there.units[0].commit_ts, written,
+        "the write made while the watch was away"
+    );
+    assert_ne!(there.units[0].commit_ts, before, "not the earlier write");
     assert_eq!(events[0].action, ChangeAction::Put as i32);
     assert!(
         matches!(events[0].target, Some(logical_change::Target::Node(_))),
