@@ -215,6 +215,8 @@ async fn a_subscription_is_sent_what_its_credit_allows() {
     }
     assert!(entries_for(&frames, 1) > 7, "the rest of the log");
     assert!(!last_more(&frames, 1), "drained to what was applied");
+    // The session ends before the server: an open stream holds its stop.
+    drop(s);
     proc.stop().await;
 }
 
@@ -297,6 +299,7 @@ async fn acknowledging_and_cancelling_ride_the_session() {
         }
         other => panic!("expected the subscription to end, got {other:?}"),
     }
+    drop(s);
     proc.stop().await;
 }
 
@@ -409,5 +412,6 @@ async fn the_registration_outlives_the_subscription() {
         Event::Subscribed(sub) => assert_eq!(sub.incarnation, incarnation),
         other => panic!("expected the incarnation resumed, got {other:?}"),
     }
+    drop(again);
     proc.stop().await;
 }
