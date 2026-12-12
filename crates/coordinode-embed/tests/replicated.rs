@@ -2990,6 +2990,141 @@ async fn a_role_taken_by_another_machine_holds_across_a_leader_change() {
     assert!(result.is_ok(), "TIMED OUT");
 }
 
+/// A commit applied on the leader that still waits for a third member to
+/// hold it (`w:3`, the third cut off) holds no later commit back: a majority
+/// write after it is answered, and is readable at its own commit timestamp,
+/// before the third member returns. Once it does, the first commit is
+/// answered too. Bug prevented: one write waiting for an extra
+/// acknowledgement kept every later write's effects unreadable on the
+/// leader until that acknowledgement came.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_commit_waiting_for_more_acks_holds_no_later_commit_back() {
+    use coordinode_core::txn::read_concern::{ReadConcernLevel, Readiness};
+    use coordinode_core::txn::write_concern::WriteConcern;
+
+    let result = tokio::time::timeout(TEST_TIMEOUT, async {
+        let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+        let (members, _ports) = group(&dirs, None).await;
+        followers_reach_the_leader(&members).await;
+        nemesis::isolate(3, &[1, 2]);
+
+        {
+        let slow = members[0].ingress().execute(Statement {
+            requested: Requested {
+                write_concern: Some(WriteConcern::acks(3)),
+                ..Requested::default()
+            },
+            ..Statement::new("CREATE (:Slow {k: 1})")
+        });
+        tokio::pin!(slow);
+        // Applied by the majority, the leader included, still unanswered.
+        tokio::select! {
+            answered = &mut slow => panic!("w:3 answered with the third member cut off: {answered:?}"),
+            () = wait_until("member 2 applies the w:3 write", || count(&members[1], "Slow") == 1) => {}
+        }
+
+        let quick = tokio::select! {
+            answered = &mut slow => panic!("w:3 answered with the third member cut off: {answered:?}"),
+            written = members[0].ingress().execute(Statement::new("CREATE (:Quick {k: 1})")) => {
+                written.expect("the majority write is answered")
+            }
+        };
+        let quick_ts = quick.value.stats.commit_ts;
+        assert!(quick_ts > 0, "the majority write's commit timestamp");
+        let read = Statement {
+            requested: Requested {
+                read_concern: Some(ReadConcernLevel::Majority),
+                after_ts: quick_ts,
+                readiness: Readiness::Await,
+                read_preference: Some(ReadPreference::Primary),
+                deadline: Some(Instant::now() + Duration::from_secs(10)),
+                ..Requested::default()
+            },
+            ..Statement::new("MATCH (n:Quick) RETURN n.k AS k")
+        };
+        let seen = tokio::select! {
+            answered = &mut slow => panic!("w:3 answered with the third member cut off: {answered:?}"),
+            seen = members[0].ingress().execute(read) => {
+                seen.expect("the majority write is readable at its own timestamp")
+            }
+        };
+        assert_eq!(seen.value.rows.len(), 1, "the read sees the majority write");
+
+        nemesis::heal();
+        slow.await
+            .expect("the w:3 write is answered once the third member holds it");
+        }
+        for m in members.into_iter().rev() {
+            m.shutdown().await.unwrap();
+        }
+    })
+    .await;
+    nemesis::heal();
+    assert!(result.is_ok(), "TIMED OUT");
+}
+
+/// A read only the leader may serve, reaching the leader while the leader
+/// itself is still below the read's bound, waits there within the
+/// command's time: it is never sent to a follower, which may not serve it.
+/// Bug prevented: the leader sent such a read to a follower, which refused
+/// it naming the leader, and the caller got a not-leader refusal from the
+/// leader.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_leader_behind_a_primary_reads_bound_waits_for_it_there() {
+    use coordinode_core::budget::BudgetStop;
+    use coordinode_core::txn::read_concern::{ReadConcernLevel, Readiness};
+    use coordinode_storage::engine::partition::Partition;
+
+    let result = tokio::time::timeout(TEST_TIMEOUT, async {
+        let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+        let (members, _ports) = group(&dirs, None).await;
+        followers_reach_the_leader(&members).await;
+        let outcome = {
+            // A commit in flight on the leader that never lands holds its
+            // closed bound below every later write.
+            let engine = members[0].database().read().engine_shared();
+            let oracle = engine.oracle().expect("an oracle");
+            let (_, held) = engine
+                .pending_commits()
+                .admit_allocated(
+                    || oracle.next().as_raw(),
+                    vec![(engine.tree_id(Partition::Node), b"held".to_vec())],
+                    Vec::new(),
+                    None,
+                )
+                .expect("a commit in flight");
+            let written = members[0]
+                .ingress()
+                .execute(Statement::new("CREATE (:Later {k: 1})"))
+                .await
+                .expect("a later write");
+            let read = Statement {
+                requested: Requested {
+                    read_concern: Some(ReadConcernLevel::Majority),
+                    after_ts: written.value.stats.commit_ts,
+                    readiness: Readiness::Await,
+                    read_preference: Some(ReadPreference::Primary),
+                    deadline: Some(Instant::now() + Duration::from_secs(1)),
+                    ..Requested::default()
+                },
+                ..Statement::new("MATCH (n:Later) RETURN n.k AS k")
+            };
+            let outcome = members[0].ingress().execute(read).await;
+            drop(held);
+            outcome
+        };
+        assert!(
+            matches!(outcome, Err(DatabaseError::Budget(BudgetStop::Deadline))),
+            "the leader waits for its own bound: {outcome:?}"
+        );
+        for m in members.into_iter().rev() {
+            m.shutdown().await.unwrap();
+        }
+    })
+    .await;
+    assert!(result.is_ok(), "TIMED OUT");
+}
+
 /// A causal read reaching a member held below its bound is sent once,
 /// before it runs, to a member its preference permits, and served there in
 /// one call: to the leader for a read anyone may serve, with no wait at all;

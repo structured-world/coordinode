@@ -409,8 +409,24 @@ impl RaftProposalPipeline {
         let raft = Arc::clone(&self.raft);
         let (request, hold) = self.entry(proposal, 0).await?;
         let spawn = self.spawn_handle()?;
+        // The commit registered for this proposal, to withdraw once its
+        // entry applied here, while the caller may still wait for more
+        // members to hold it.
+        let pending = self
+            .closure
+            .as_ref()
+            .map(|engine| Arc::clone(engine.pending_commits()));
+        let id = proposal.id;
         let mut commit = spawn.spawn(async move {
             let written = raft.client_write(request).await;
+            // Applied on this leader: the commit's writes are its state now,
+            // so it holds no later view or bound back for the acks still to
+            // come. Only this attempt's own apply says so.
+            if written.is_ok()
+                && let Some(pending) = &pending
+            {
+                pending.land_sealed(id);
+            }
             // Handed to the log (or refused) by now.
             drop(hold);
             drop(room);

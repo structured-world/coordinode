@@ -638,6 +638,26 @@ fn an_attempt_is_confined_to_its_namespace_unless_it_writes_shared_state() {
         .put(Partition::Deployment, b"deployment-record", b"v")
         .unwrap();
     assert_eq!(shared.effect_owner(), EffectOwner::Shared);
+
+    // A field binding is decided in the namespace's own Schema tree.
+    let mut fields = mvcc_txn(&engine, &oracle);
+    fields.put(Partition::Node, b"row", b"v").unwrap();
+    fields.stage_catalog_change(MetadataCommand::RegisterFields {
+        names: vec!["name".into()],
+    });
+    assert_eq!(
+        fields.effect_owner(),
+        EffectOwner::Namespace(engine.namespace()),
+        "a binding of this namespace's fields stays its own"
+    );
+    // A namespace of the deployment's catalog is everyone's.
+    let mut catalog = mvcc_txn(&engine, &oracle);
+    catalog.stage_catalog_change(MetadataCommand::CreateNamespace {
+        name: "other".into(),
+        token: [7; coordinode_core::namespace::NAMESPACE_TOKEN_LEN],
+        storage: Default::default(),
+    });
+    assert_eq!(catalog.effect_owner(), EffectOwner::Shared);
 }
 
 /// Two namespaces of one deployment keep keys of the same bytes in trees of

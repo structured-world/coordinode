@@ -1071,8 +1071,8 @@ impl<'a> Transaction<'a> {
     /// everything staged before it is admitted. Every row of the unit is the
     /// engine's namespace's (the unit names it first), so it is confined to
     /// that namespace unless it also changes state the deployment holds for
-    /// every namespace: a catalog command, or a write to a deployment
-    /// partition. The operation binding it carries is read only by the
+    /// every namespace: a command of the deployment's catalog, or a write to
+    /// a deployment partition. The operation binding it carries is read only by the
     /// operation's own resolution, from the deployment's present state, so
     /// it changes no namespace's view. An engine bound to no namespace writes
     /// the deployment's state alone.
@@ -1081,7 +1081,13 @@ impl<'a> Transaction<'a> {
         let ViewScope::Namespace(namespace) = self.engine.view_scope() else {
             return EffectOwner::Shared;
         };
-        let shared = !self.catalog_changes.is_empty()
+        // A catalog command decided in this namespace's Schema tree (a
+        // field or label binding) stays this namespace's; one of the
+        // deployment's catalog is shared.
+        let shared = self
+            .catalog_changes
+            .iter()
+            .any(|command| Partition::from(command.partition()).is_deployment())
             || self
                 .write_buffer
                 .keys()

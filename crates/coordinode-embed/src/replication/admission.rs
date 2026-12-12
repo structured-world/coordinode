@@ -875,8 +875,10 @@ fn behind_route(node: &RaftNode, preference: ReadPreference) -> Option<u64> {
     };
     match preference {
         ReadPreference::Secondary => other(leader),
-        ReadPreference::Primary
-        | ReadPreference::PrimaryPreferred
+        // Only the leader may serve it: the leader itself waits for its own
+        // bound, since no follower may take the read.
+        ReadPreference::Primary => leader,
+        ReadPreference::PrimaryPreferred
         | ReadPreference::SecondaryPreferred
         | ReadPreference::Nearest => leader.or_else(|| other(None)),
     }

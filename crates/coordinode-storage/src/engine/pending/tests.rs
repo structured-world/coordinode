@@ -279,6 +279,42 @@ fn a_namespace_view_waits_for_its_own_and_shared_commits_only() {
     assert_eq!(pending.snapshot_floor(|| 100), 100);
 }
 
+/// A commit whose entry applied here stops holding views, its keys and the
+/// closed bound once it lands, though its caller still waits for more
+/// members; its own release afterwards changes nothing, and a not-yet-logged
+/// hold sealed into the same proposal stays until its holder lets it go.
+/// Bug prevented: a write waiting for an extra acknowledgement held every
+/// later commit's bound and view below it until the acknowledgement came.
+#[test]
+fn a_landed_commit_holds_nothing_back_while_its_caller_waits() {
+    let pending = Arc::new(table());
+    let proposal = coordinode_core::txn::proposal::ProposalId::from_raw(77);
+    let admission = admit_at(&pending, 10, key(Partition::Node, b"k")).expect("admit");
+    admission.seal(proposal);
+    let hold = pending.hold(10);
+    hold.seal(proposal);
+    let other = coordinode_core::txn::proposal::ProposalId::from_raw(78);
+    let unrelated = admit_at(&pending, 30, key(Partition::Node, b"u")).expect("admit");
+    unrelated.seal(other);
+
+    pending.land_sealed(proposal);
+    assert_eq!(pending.in_flight(), 1, "only the unrelated commit is left");
+    admit_at(&pending, 11, key(Partition::Node, b"k"))
+        .map(drop)
+        .expect("the landed commit's key is free");
+    assert_eq!(
+        pending.stamp_closed_below(|| 100),
+        10,
+        "the hold not yet logged still holds the bound"
+    );
+    drop(hold);
+    assert_eq!(pending.stamp_closed_below(|| 100), 30);
+    drop(admission);
+    assert_eq!(pending.in_flight(), 1, "its release found nothing left");
+    drop(unrelated);
+    assert_eq!(pending.stamp_closed_below(|| 100), 101);
+}
+
 /// A commit with no exclusive writes still registers: a reader at its
 /// timestamp still has to account for it, and its merge operands still land.
 #[test]
