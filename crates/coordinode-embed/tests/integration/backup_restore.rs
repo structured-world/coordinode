@@ -973,8 +973,87 @@ fn physical_backups_taken_under_writes_reopen_after_their_own_writes() {
     backups_taken_under_writes_reopen(10);
 }
 
-fn backups_taken_under_writes_reopen(rounds: u32) {
+/// Run `copy` while `write` goes on with growing numbers: the copy starts
+/// once the first write has landed and the writes stop when it ends. A failed
+/// write or copy ends both and returns its error; neither can leave the other
+/// running or waiting.
+fn copy_under_writes<E: std::fmt::Debug + Send>(
+    write: impl Fn(u64) -> Result<(), E> + Sync,
+    copy: impl FnOnce() -> Result<(), E>,
+) -> Result<(), E> {
     use std::sync::atomic::{AtomicBool, Ordering};
+    /// Stops the writer when dropped: after the copy, on its error, and when
+    /// a panic unwinds past it.
+    struct StopWriting<'a>(&'a AtomicBool);
+    impl Drop for StopWriting<'_> {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Relaxed);
+        }
+    }
+
+    let writing = AtomicBool::new(true);
+    let (first_tx, first_rx) = std::sync::mpsc::sync_channel::<()>(1);
+    std::thread::scope(|s| {
+        let (write, writing) = (&write, &writing);
+        // The writer owns the only sender: a writer that ends before its
+        // first write lands drops it, and the wait below ends.
+        let writer = s.spawn(move || -> Result<(), E> {
+            let mut first = Some(first_tx);
+            let mut i = 0u64;
+            while writing.load(Ordering::Relaxed) {
+                write(i)?;
+                if let Some(tx) = first.take() {
+                    let _ = tx.send(());
+                }
+                i += 1;
+            }
+            Ok(())
+        });
+        let stop = StopWriting(writing);
+        // The writer is under way before the copy starts and keeps writing
+        // through it, so entries land during the backup.
+        let copied = match first_rx.recv() {
+            Ok(()) => copy(),
+            Err(_) => Ok(()),
+        };
+        drop(stop);
+        let written = writer.join().expect("the writer does not panic");
+        written.and(copied)
+    })
+}
+
+/// A first write that fails ends the run with its error: the copy never
+/// starts and nothing waits for the write that never landed.
+#[test]
+fn a_copy_under_writes_ends_when_the_first_write_fails() {
+    let copied = std::sync::atomic::AtomicBool::new(false);
+    let outcome = copy_under_writes(
+        |_| Err("the write was refused"),
+        || {
+            copied.store(true, std::sync::atomic::Ordering::Relaxed);
+            Ok(())
+        },
+    );
+    assert_eq!(outcome, Err("the write was refused"));
+    assert!(!copied.load(std::sync::atomic::Ordering::Relaxed));
+}
+
+/// A copy that fails stops the writer and returns its own error.
+#[test]
+fn a_failed_copy_under_writes_stops_the_writer_with_its_error() {
+    let writes = std::sync::atomic::AtomicU64::new(0);
+    let outcome = copy_under_writes(
+        |_| {
+            writes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(())
+        },
+        || Err("the copy failed"),
+    );
+    assert_eq!(outcome, Err("the copy failed"));
+    assert!(writes.load(std::sync::atomic::Ordering::Relaxed) >= 1);
+}
+
+fn backups_taken_under_writes_reopen(rounds: u32) {
     for round in 0..rounds {
         let dir = tempfile::tempdir().unwrap();
         let db = Database::open(dir.path()).unwrap();
@@ -982,33 +1061,20 @@ fn backups_taken_under_writes_reopen(rounds: u32) {
             .unwrap();
         let backups = tempfile::tempdir().unwrap();
         let target = backups.path().join("backup");
-        let writing = AtomicBool::new(true);
-        let (first_tx, first_rx) = std::sync::mpsc::sync_channel::<()>(1);
-        std::thread::scope(|s| {
-            let writer = s.spawn(|| {
-                let mut i = 0u64;
-                while writing.load(Ordering::Relaxed) {
-                    db.execute_cypher_shared(
-                        &format!("CREATE (:Busy {{i: {i}}})"),
-                        None,
-                        None,
-                        None,
-                        None,
-                    )
-                    .unwrap();
-                    if i == 0 {
-                        first_tx.send(()).unwrap();
-                    }
-                    i += 1;
-                }
-            });
-            // The writer is under way before the copy starts and keeps
-            // writing through it, so entries land during the backup.
-            first_rx.recv().unwrap();
-            db.physical_backup(&target).unwrap();
-            writing.store(false, Ordering::Relaxed);
-            writer.join().unwrap();
-        });
+        copy_under_writes(
+            |i| {
+                db.execute_cypher_shared(
+                    &format!("CREATE (:Busy {{i: {i}}})"),
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .map(drop)
+            },
+            || db.physical_backup(&target).map(drop),
+        )
+        .unwrap();
         drop(db);
 
         let mut backup = Database::open(&target).unwrap();
