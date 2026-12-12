@@ -4,7 +4,7 @@
 // Run: node --test scripts/collect-bench-results.test.ts
 
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
@@ -13,7 +13,24 @@ import assert from "node:assert/strict";
 
 import { RELEASE_MATRIX, collect, releaseGaps, type Measurement } from "./collect-bench-results.ts";
 
-const SCRIPT = join(dirname(fileURLToPath(import.meta.url)), "collect-bench-results.ts");
+const HERE = dirname(fileURLToPath(import.meta.url));
+const SCRIPT = join(HERE, "collect-bench-results.ts");
+
+/**
+ * The release candidate's required check, as the `Test` verdict in ci.yml
+ * runs it over the run's artifacts; throws when it refuses.
+ */
+function requiredCheck(downloaded: string, out: string): void {
+  execFileSync("node", [SCRIPT, downloaded, out, SHA, "--release"], { stdio: "pipe" });
+}
+
+test("the required Test verdict runs this check on the release candidate", () => {
+  const ci = readFileSync(join(HERE, "..", ".github", "workflows", "ci.yml"), "utf8");
+  const step = ci.slice(ci.indexOf("  test-result:"), ci.indexOf("- name: Every part passed"));
+  assert.match(step, /name: Test\n/);
+  assert.match(step, /node scripts\/collect-bench-results\.ts "\$RUNNER_TEMP\/downloaded" "\$RUNNER_TEMP\/results"\s+"\$HEAD_SHA" --release/);
+  assert.match(step, /pattern: bench-\$\{\{ github\.event\.pull_request\.head\.sha \}\}-\*/);
+});
 const SHA = "0123456789abcdef0123456789abcdef01234567";
 const OLD = "feedfacefeedfacefeedfacefeedfacefeedface";
 const SIFT = "sift-128-50k-euclidean";
@@ -103,18 +120,23 @@ test("a second M16 in place of M24 is no release run", () => {
     `${SIFT} M24 none threads=1 shards=1: 0 results, expected 1`,
     `${SIFT} M24 none threads=4 shards=1: 0 results, expected 1`,
   ]);
-  assert.throws(
-    () => execFileSync("node", [SCRIPT, downloaded, join(work, "again"), SHA, "--release"], { stdio: "pipe" }),
-    /release matrix is not exact/,
-  );
+  assert.throws(() => requiredCheck(downloaded, join(work, "again")), /release matrix is not exact/);
+});
+
+test("the required check passes the whole release run", () => {
+  const { downloaded, out } = dirs();
+  releaseRun(downloaded);
+
+  requiredCheck(downloaded, out);
 });
 
 test("a report of another revision in a rightly named artifact fails", () => {
-  const { downloaded, out } = dirs();
+  const { work, downloaded, out } = dirs();
   releaseRun(downloaded);
   put(downloaded, "vector-glove-t4-s1", GLOVE, `${SHA}-coordinode-M16-1780000000.json`, report(at(GLOVE, 16, 4), OLD));
 
   assert.throws(() => collect(downloaded, out, SHA), new RegExp(`measured ${OLD}, not ${SHA}`));
+  assert.throws(() => requiredCheck(downloaded, join(work, "again")), new RegExp(`measured ${OLD}`));
 });
 
 test("a report filed under another dataset fails", () => {

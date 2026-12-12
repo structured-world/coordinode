@@ -426,6 +426,33 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
+      # On the release candidate the benchmark results of this run must be
+      # the release matrix exactly, of the candidate's own revision, as the
+      # reports record it: a cell can write its count of files and still
+      # miss a measurement. The publisher repeats the check before writing.
+      # Any other run does none of this.
+      - uses: actions/checkout@v4
+        if: needs.candidate.outputs.release == 'true' && needs.release-bench.result == 'success'
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          sparse-checkout: scripts
+      - uses: actions/setup-node@v4
+        if: needs.candidate.outputs.release == 'true' && needs.release-bench.result == 'success'
+        with:
+          node-version: current
+      - uses: actions/download-artifact@v4
+        if: needs.candidate.outputs.release == 'true' && needs.release-bench.result == 'success'
+        with:
+          pattern: bench-${{ github.event.pull_request.head.sha }}-*
+          path: ${{ runner.temp }}/downloaded
+          merge-multiple: false
+      - name: The benchmarks measured the release matrix
+        if: needs.candidate.outputs.release == 'true' && needs.release-bench.result == 'success'
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: >-
+          node scripts/collect-bench-results.ts "$RUNNER_TEMP/downloaded" "$RUNNER_TEMP/results"
+          "$HEAD_SHA" --release
       - name: Every part passed
         env:
           RELEASE: ${{ needs.candidate.outputs.release }}
