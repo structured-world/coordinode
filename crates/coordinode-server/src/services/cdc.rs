@@ -419,6 +419,21 @@ fn consumer_key(engine: &StorageEngine, consumer_id: &str) -> String {
     format!("{}:{consumer_id}", engine.namespace().as_raw())
 }
 
+/// Refuse a cursor of another history than `engine`'s: a deployment's
+/// positions mean nothing in another's.
+fn same_history(engine: &StorageEngine, cursor: &ChangeCursor) -> Result<(), Status> {
+    let history = engine
+        .cut_history()
+        .map_err(|e| Status::internal(format!("history: {e}")))?;
+    if history == Some(cursor.history()) {
+        Ok(())
+    } else {
+        Err(Status::invalid_argument(
+            CursorError::OtherHistory.to_string(),
+        ))
+    }
+}
+
 /// Refuse a cursor read in another namespace than `engine`'s.
 fn same_namespace(engine: &StorageEngine, cursor: &ChangeCursor) -> Result<(), Status> {
     match cursor.interest().namespace() {
@@ -477,6 +492,9 @@ impl ChangeEventServiceImpl {
         } else {
             let cursor = ChangeCursor::from_bytes(&req.cursor)
                 .map_err(|e| Status::invalid_argument(format!("cursor: {e}")))?;
+            // Checked before anything is confirmed or registered: a stream
+            // waiting for credit would otherwise accept it until it reads.
+            same_history(&engine, &cursor)?;
             same_namespace(&engine, &cursor)?;
             if !read_with(&engine, &cursor, req.interest)? {
                 return Err(Status::invalid_argument(
@@ -624,14 +642,7 @@ impl ChangeEventServiceImpl {
         let cursor = ChangeCursor::from_bytes(&req.cursor)
             .map_err(|e| Status::invalid_argument(format!("cursor: {e}")))?;
         same_namespace(&engine, &cursor)?;
-        let history = engine
-            .cut_history()
-            .map_err(|e| Status::internal(format!("history: {e}")))?;
-        if history != Some(cursor.history()) {
-            return Err(Status::invalid_argument(
-                CursorError::OtherHistory.to_string(),
-            ));
-        }
+        same_history(&engine, &cursor)?;
         let index = cursor.position();
         // Nothing past what this node applied was sent, so a cursor beyond
         // it is not a statement about held units and releases nothing.

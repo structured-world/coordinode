@@ -1810,6 +1810,96 @@ async fn a_batch_dropped_unread_is_sent_again_on_resume() {
     );
 }
 
+/// A cursor of another history, with the request's namespace and interest,
+/// is refused before the open is confirmed: on the streaming RPC before the
+/// stream, on a session with no credit before Subscribed, and for a named
+/// registration before anything is registered. A valid cursor on a quiet
+/// session opens at once with it as the start.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cursor_of_another_history_is_refused_before_the_open() {
+    use crate::proto::session::ServerFrame;
+
+    let oplog_dir = tempfile::tempdir().expect("oplog dir");
+    let floor = write_oplog(oplog_dir.path(), 3);
+    let f = fixture(
+        vec![oplog_dir.path().to_path_buf()],
+        floor,
+        Arc::new(|| 3),
+        None,
+        RegistryTuning::default(),
+    );
+    let valid = f.cursor_at(1);
+    // A cursor of another deployment: its history byte range differs.
+    let mut foreign = valid.clone();
+    foreign[2] ^= 0xFF;
+    let watch = |cursor: Vec<u8>| SubscribeRequest {
+        cursor,
+        interest: None,
+        consumer_id: String::new(),
+        incarnation: 0,
+        retention: None,
+    };
+    let session = |frames| super::Delivery::Session {
+        frames,
+        request_id: 1,
+        credit: Arc::new(super::delivery::Credit::new(0)),
+    };
+
+    let streamed = f
+        .service
+        .subscribe(named(watch(foreign.clone())))
+        .await
+        .err()
+        .expect("the streaming open refuses another history");
+    assert_eq!(streamed.code(), Code::InvalidArgument, "{streamed:?}");
+
+    let (frames, mut sent) =
+        tokio::sync::mpsc::channel::<super::Outgoing<Result<ServerFrame, tonic::Status>>>(4);
+    let quiet = f
+        .service
+        .open(
+            coordinode_core::namespace::DEFAULT_NAMESPACE,
+            watch(foreign.clone()),
+            session(frames),
+        )
+        .await
+        .err()
+        .expect("a session open with no credit refuses another history");
+    assert_eq!(quiet.code(), Code::InvalidArgument, "{quiet:?}");
+    assert!(
+        sent.try_recv().is_err(),
+        "nothing was sent for the refused open"
+    );
+
+    let registered = f
+        .service
+        .subscribe(named(SubscribeRequest {
+            cursor: foreign,
+            ..register("named", strict())
+        }))
+        .await
+        .err()
+        .expect("a registration from another history is refused");
+    assert_eq!(registered.code(), Code::InvalidArgument, "{registered:?}");
+    assert!(
+        state_of(&f.registry, "named").is_none(),
+        "nothing was registered for the refused open"
+    );
+
+    let (frames, _sent) =
+        tokio::sync::mpsc::channel::<super::Outgoing<Result<ServerFrame, tonic::Status>>>(4);
+    let opened = f
+        .service
+        .open(
+            coordinode_core::namespace::DEFAULT_NAMESPACE,
+            watch(valid.clone()),
+            session(frames),
+        )
+        .await
+        .expect("a valid cursor opens at once with no credit");
+    assert_eq!(opened.cursor, valid, "it starts where its cursor stands");
+}
+
 /// Only a cursor the client could have received releases history: one past
 /// what this node applied is refused, one of another history or no cursor
 /// at all too, an earlier one than already acknowledged changes nothing,
