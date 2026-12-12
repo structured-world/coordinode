@@ -1,0 +1,98 @@
+{
+  "schema_version": 1,
+  "timestamp": "2026-12-09T12:26:30.78701031Z",
+  "git": {
+    "sha": "c5788a802b91a542624d65665dc3cac948e1c2d2",
+    "sha_short": "c5788a8",
+    "branch": "main",
+    "dirty": true,
+    "commit_date": "2026-12-09T14:14:08+02:00"
+  },
+  "hardware": {
+    "cpu_brand": "Intel(R) Xeon(R) CPU E5-2697 v4 @ 2.30GHz",
+    "cpu_cores": 8,
+    "cpu_threads": 8,
+    "ram_gb": 31,
+    "os_name": "Fedora Linux",
+    "os_version": "45",
+    "arch": "x86_64"
+  },
+  "modality": "vector",
+  "benchmark": "ann-benchmarks",
+  "dataset": "sift-128-50k-euclidean",
+  "subject": "coordinode",
+  "codec": "none",
+  "version": "0.4.3",
+  "metrics": {
+    "build_secs": 15.233814962,
+    "dataset_dim": 128,
+    "dataset_n_test": 10000,
+    "dataset_n_train": 50000,
+    "hnsw_alpha_pruning": 1.0,
+    "hnsw_ef_construction": 200,
+    "hnsw_m": 24,
+    "hnsw_rerank_mode": "inline",
+    "hnsw_rerank_oversample": 1.0,
+    "k": 10,
+    "n_shards": 1,
+    "qps_at_recall_0_95": 10039.26134045718,
+    "qps_at_recall_peak": 1656.0092803899408,
+    "quantization": "none",
+    "rayon_threads": 1,
+    "rayon_threads_effective": 1,
+    "recall_at_k_peak": 0.99996,
+    "rss_kib_after_build": 791148,
+    "rss_kib_before_build": 513488,
+    "rss_kib_peak": 792676,
+    "search_threads": 1,
+    "shard_routing": "modulo",
+    "subset_size": 50000,
+    "sweep": [
+      {
+        "ef_search": 40,
+        "latency_us_mean": 98.4639,
+        "latency_us_p50": 96.0,
+        "latency_us_p95": 132.0,
+        "latency_us_p99": 197.0,
+        "qps": 10039.26134045718,
+        "recall_at_k": 0.98572
+      },
+      {
+        "ef_search": 80,
+        "latency_us_mean": 160.30299,
+        "latency_us_p50": 162.0,
+        "latency_us_p95": 212.0,
+        "latency_us_p99": 241.0,
+        "qps": 6192.710049940625,
+        "recall_at_k": 0.99765
+      },
+      {
+        "ef_search": 135,
+        "latency_us_mean": 244.73404,
+        "latency_us_p50": 248.0,
+        "latency_us_p95": 321.0,
+        "latency_us_p99": 362.0,
+        "qps": 4065.2041932406937,
+        "recall_at_k": 0.99954
+      },
+      {
+        "ef_search": 200,
+        "latency_us_mean": 339.02099,
+        "latency_us_p50": 342.0,
+        "latency_us_p95": 450.0,
+        "latency_us_p99": 519.0,
+        "qps": 2938.480273976235,
+        "recall_at_k": 0.99987
+      },
+      {
+        "ef_search": 400,
+        "latency_us_mean": 602.49504,
+        "latency_us_p50": 606.0,
+        "latency_us_p95": 801.0,
+        "latency_us_p99": 908.0,
+        "qps": 1656.0092803899408,
+        "recall_at_k": 0.99996
+      }
+    ]
+  }
+}
