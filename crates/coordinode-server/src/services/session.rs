@@ -468,7 +468,10 @@ fn serve_subscription_op(
                     credit: Arc::clone(&credit),
                 };
                 let frame = match service.open(&namespace, request, delivery).await {
-                    Ok(incarnation) => reply(Event::Subscribed(Subscribed { incarnation })),
+                    Ok(opened) => reply(Event::Subscribed(Subscribed {
+                        incarnation: opened.incarnation.unwrap_or(0),
+                        cursor: opened.cursor,
+                    })),
                     Err(status) => {
                         credit.cancel();
                         reply(Event::Error(session_error(&status)))

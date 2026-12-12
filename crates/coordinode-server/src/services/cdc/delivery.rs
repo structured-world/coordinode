@@ -127,6 +127,22 @@ impl Delivery {
         }
     }
 
+    /// Hand the client the cursor the stream starts at, before any batch: on
+    /// a server stream as a first batch with no unit; a session carries it in
+    /// its Subscribed answer instead. Uses no credit and no slot.
+    pub(crate) async fn start_at(&self, cursor: Vec<u8>) -> Result<(), ()> {
+        match self {
+            Self::Stream { tx } => tx
+                .send(Outgoing::free(Ok(ChangeBatch {
+                    units: Vec::new(),
+                    cursor,
+                })))
+                .await
+                .map_err(|_| ()),
+            Self::Session { .. } => Ok(()),
+        }
+    }
+
     /// Resolves once the client can take nothing more.
     pub(crate) async fn closed(&self) {
         match self {

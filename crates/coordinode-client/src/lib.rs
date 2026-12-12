@@ -390,30 +390,44 @@ impl CoordinodeClient {
 
     /// Open a change-stream subscription on the client's persistent session.
     ///
+    /// An ordinary watch ([`SubscribeOptions::watch`]) is a read: it names
+    /// only what it follows, registers nothing and owns nothing on the
+    /// server. Save a batch's cursor with what you did with its units, and
+    /// open again [`from`](SubscribeOptions::from) it to continue:
+    ///
     /// ```no_run
     /// # tokio_test::block_on(async {
-    /// use coordinode_client::{CoordinodeClient, Retention, SubscribeOptions};
+    /// use coordinode_client::{CoordinodeClient, SubscribeOptions};
     ///
     /// let mut client = CoordinodeClient::connect("http://localhost:7080").await.unwrap();
-    /// let mut sub = client
-    ///     .subscribe(SubscribeOptions::register("audit-sink", Retention::Strict))
+    /// let mut watch = client
+    ///     .subscribe(SubscribeOptions::watch().labels(["Order"]))
     ///     .await
     ///     .unwrap();
-    /// while let Some(batch) = sub.next().await.unwrap() {
+    /// // Where the watch starts, before any event: resuming from it misses
+    /// // nothing committed after the open.
+    /// let mut processed = watch.start().clone();
+    /// while let Some(batch) = watch.next().await.unwrap() {
     ///     for unit in &batch.units {
     ///         println!("{} events at {}", unit.events.len(), unit.log_index);
     ///     }
-    ///     // Held: the stream may release what comes before the cursor.
-    ///     sub.acknowledge(&batch.cursor).await.unwrap();
+    ///     // Saved together with the effects the units had.
+    ///     processed = batch.cursor;
     /// }
+    /// # let _ = processed;
     /// # })
     /// ```
+    ///
+    /// A named registration ([`SubscribeOptions::register`]) is an explicit
+    /// choice for a consumer whose position the server keeps, with
+    /// [`Subscription::acknowledge`], or whose history it protects
+    /// ([`Retention::Strict`]).
     ///
     /// # Errors
     ///
     /// The session could not be opened, or the server refused the
-    /// subscription (an already live consumer id, an ended incarnation, a
-    /// position it no longer holds).
+    /// subscription (a cursor read with another interest, a position it no
+    /// longer holds, an already live consumer id, an ended incarnation).
     pub async fn subscribe(
         &mut self,
         options: SubscribeOptions,

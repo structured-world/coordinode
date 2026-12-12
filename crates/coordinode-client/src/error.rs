@@ -88,6 +88,11 @@ pub enum ClientError {
     #[error("invalid argument: {0}")]
     InvalidArgument(String),
 
+    /// Acknowledging or cancelling a registration on an ordinary watch,
+    /// which registers nothing: its progress is the cursor the caller saves.
+    #[error("an ordinary watch has no registration to acknowledge or cancel")]
+    NotRegistered,
+
     /// Persisting operation allocation state before a send failed; nothing
     /// was sent.
     #[error("operation state could not be persisted: {0}")]

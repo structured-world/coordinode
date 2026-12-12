@@ -1,12 +1,23 @@
 //! Change-stream subscriptions over the client's persistent session.
 //!
-//! A subscription reads as a consumer registered on the server with a
-//! retention policy; the registration outlives the subscription and the
-//! connection, so a consumer resumes it later by its incarnation. Committed
-//! transactions arrive as units of logical events, in batches with the
-//! cursor after them. The driver grants the server credit as the caller takes
-//! batches, so a caller that stops reading stops the server sending, and
-//! drains at once when the server says applied entries are waiting.
+//! An ordinary watch ([`SubscribeOptions::watch`]) is a read: it names what
+//! it follows, registers nothing and owns nothing on the server, and
+//! dropping it ends it. It starts at the end of what the server has applied
+//! when it opens, or at a cursor the caller saved, and hands back the
+//! cursor it starts at before any event. A consumer that recovers after a
+//! crash saves each batch's cursor with the effects it took from the batch;
+//! receiving a batch, or granting the server credit, is not that progress.
+//!
+//! A named registration ([`SubscribeOptions::register`]) is an explicit
+//! choice: the server keeps the consumer's acknowledged position and, with
+//! [`Retention::Strict`], protects the history it still needs. It outlives
+//! the subscription and the connection, so the consumer resumes it later by
+//! its incarnation.
+//!
+//! Committed transactions arrive as units of logical events, in batches with
+//! the cursor after them. The driver grants the server credit as the caller
+//! takes batches, so a caller that stops reading stops the server sending,
+//! and drains at once when the server says applied entries are waiting.
 
 use std::sync::Arc;
 
@@ -37,11 +48,13 @@ pub enum Retention {
     Ordinary,
 }
 
-/// Which consumer a subscription reads as, what it follows and from where.
+/// What a subscription follows, from where, and for a named registration
+/// which consumer it reads as.
 #[derive(Debug, Clone)]
 pub struct SubscribeOptions {
+    /// Empty for an ordinary watch.
     consumer_id: String,
-    /// `None` resumes `incarnation`.
+    /// `None` for a watch, or to resume `incarnation`.
     retention: Option<Retention>,
     incarnation: u64,
     from: Option<Cursor>,
@@ -52,18 +65,29 @@ pub struct SubscribeOptions {
 }
 
 impl SubscribeOptions {
-    /// Register `consumer_id` anew with `retention`, following every change
-    /// from the oldest the server holds.
-    pub fn register(consumer_id: impl Into<String>, retention: Retention) -> Self {
+    /// An ordinary watch following every change from the end of what the
+    /// server has applied when it opens, or from [`Self::from`] a saved
+    /// cursor. It registers nothing on the server.
+    pub fn watch() -> Self {
         Self {
-            consumer_id: consumer_id.into(),
-            retention: Some(retention),
+            consumer_id: String::new(),
+            retention: None,
             incarnation: 0,
             from: None,
             labels: None,
             edge_types: None,
             blobs: false,
             window: DEFAULT_WINDOW,
+        }
+    }
+
+    /// Register `consumer_id` anew with `retention`, following every change
+    /// from the oldest the server holds.
+    pub fn register(consumer_id: impl Into<String>, retention: Retention) -> Self {
+        Self {
+            consumer_id: consumer_id.into(),
+            retention: Some(retention),
+            ..Self::watch()
         }
     }
 
@@ -136,9 +160,9 @@ impl SubscribeOptions {
 }
 
 /// Where a stream continues after a batch: pass it to
-/// [`Subscription::acknowledge`] once the batch is held, or to
-/// [`SubscribeOptions::from`] to read from there. Opaque bytes to save with
-/// what the caller built.
+/// [`SubscribeOptions::from`] to read from there, and for a named
+/// registration to [`Subscription::acknowledge`] once the batch is held.
+/// Opaque bytes to save with what the caller built.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cursor(Vec<u8>);
 
@@ -404,13 +428,16 @@ impl ChangeBatch {
     }
 }
 
-/// An open subscription. Dropping it ends delivery; the registration stays.
+/// An open subscription. Dropping it ends delivery; a named registration
+/// stays.
 pub struct Subscription {
     link: Arc<SessionLink>,
     request_id: u64,
     frames: mpsc::Receiver<crate::proto::session::ServerFrame>,
-    consumer_id: String,
-    incarnation: u64,
+    /// The registration it reads as; `None` for an ordinary watch.
+    registration: Option<(String, u64)>,
+    /// The cursor it starts at.
+    start: Cursor,
     window: u32,
     /// Credit granted and not yet used by a batch taken.
     outstanding: u32,
@@ -433,8 +460,8 @@ impl Subscription {
             }),
         )
         .await?;
-        let incarnation = match frames.recv().await.and_then(|f| f.event) {
-            Some(Event::Subscribed(subscribed)) => subscribed.incarnation,
+        let subscribed = match frames.recv().await.and_then(|f| f.event) {
+            Some(Event::Subscribed(subscribed)) => subscribed,
             Some(Event::Error(error)) => {
                 link.forget(request_id);
                 return Err(error_status(error).into());
@@ -445,21 +472,33 @@ impl Subscription {
             }
             None => return Err(ClientError::SessionClosed),
         };
+        let registration = (!options.consumer_id.is_empty())
+            .then(|| (options.consumer_id.clone(), subscribed.incarnation));
         Ok(Self {
             link,
             request_id,
             frames,
-            consumer_id: options.consumer_id.clone(),
-            incarnation,
+            registration,
+            start: Cursor(subscribed.cursor),
             window: options.window,
             outstanding: options.window,
         })
     }
 
+    /// The cursor the subscription starts at, known before any event: a
+    /// caller that saves it and resumes [`from`](SubscribeOptions::from) it
+    /// misses nothing committed after the open.
+    pub fn start(&self) -> &Cursor {
+        &self.start
+    }
+
     /// The incarnation of the registration this subscription reads as: pass
-    /// it to [`SubscribeOptions::resume`] to continue it later.
-    pub fn incarnation(&self) -> u64 {
-        self.incarnation
+    /// it to [`SubscribeOptions::resume`] to continue it later. `None` for an
+    /// ordinary watch.
+    pub fn incarnation(&self) -> Option<u64> {
+        self.registration
+            .as_ref()
+            .map(|(_, incarnation)| *incarnation)
     }
 
     /// The next batch, waiting until one arrives. `Ok(None)` when the
@@ -503,20 +542,26 @@ impl Subscription {
         }
     }
 
-    /// Record that the caller holds every unit before `cursor` durably: the
-    /// server may stop keeping them, and a resumed subscription starts there.
+    /// Record, for a named registration, that the caller holds every unit
+    /// before `cursor` durably: a strict registration may stop keeping them,
+    /// and a resumed registration starts there.
     ///
     /// # Errors
     ///
-    /// The server refused it: a cursor past what it applied or of another
-    /// history, or an ended registration.
+    /// [`ClientError::NotRegistered`] on an ordinary watch; the server
+    /// refused it: a cursor past what it applied or of another history, or an
+    /// ended registration.
     pub async fn acknowledge(&self, cursor: &Cursor) -> Result<(), ClientError> {
+        let (consumer_id, incarnation) = self
+            .registration
+            .clone()
+            .ok_or(ClientError::NotRegistered)?;
         let answer = self
             .link
             .call(client_frame::Op::Acknowledge(
                 AcknowledgeSubscriptionRequest {
-                    consumer_id: self.consumer_id.clone(),
-                    incarnation: self.incarnation,
+                    consumer_id,
+                    incarnation,
                     cursor: cursor.0.clone(),
                 },
             ))
@@ -528,19 +573,25 @@ impl Subscription {
         }
     }
 
-    /// End the registration on the server: it stops keeping history for the
-    /// consumer, and its incarnation cannot be resumed.
+    /// End the named registration on the server: it stops keeping history
+    /// for the consumer, and its incarnation cannot be resumed. An ordinary
+    /// watch ends by being dropped.
     ///
     /// # Errors
     ///
-    /// The server refused it, for an already ended registration.
+    /// [`ClientError::NotRegistered`] on an ordinary watch; the server
+    /// refused it, for an already ended registration.
     pub async fn cancel_registration(self) -> Result<(), ClientError> {
+        let (consumer_id, incarnation) = self
+            .registration
+            .clone()
+            .ok_or(ClientError::NotRegistered)?;
         let answer = self
             .link
             .call(client_frame::Op::CancelSubscription(
                 CancelSubscriptionRequest {
-                    consumer_id: self.consumer_id.clone(),
-                    incarnation: self.incarnation,
+                    consumer_id,
+                    incarnation,
                 },
             ))
             .await?;

@@ -312,20 +312,22 @@ impl ChangeStreamService for ChangeEventServiceImpl {
         // The stream's slot keeps one batch on its way at a time; the
         // channel holds it, or the error that ends the stream.
         let (tx, rx) = mpsc::channel::<Outgoing<Result<ChangeBatch, Status>>>(1);
-        let incarnation = self
+        let opened = self
             .open(&namespace, request.into_inner(), Delivery::Stream { tx })
             .await?;
         // The transport takes each message here, which returns its slot.
         let stream: Pin<Box<dyn tokio_stream::Stream<Item = Result<ChangeBatch, Status>> + Send>> =
             Box::pin(ReceiverStream::new(rx).map(Outgoing::into_inner));
         let mut response = Response::new(stream);
-        response.metadata_mut().insert(
-            INCARNATION_METADATA,
-            incarnation
-                .to_string()
-                .parse()
-                .map_err(|e| Status::internal(format!("incarnation metadata: {e}")))?,
-        );
+        if let Some(incarnation) = opened.incarnation {
+            response.metadata_mut().insert(
+                INCARNATION_METADATA,
+                incarnation
+                    .to_string()
+                    .parse()
+                    .map_err(|e| Status::internal(format!("incarnation metadata: {e}")))?,
+            );
+        }
         Ok(response)
     }
 
@@ -442,9 +444,11 @@ impl ChangeEventServiceImpl {
         }
     }
 
-    /// Register or resume the consumer `req` names in `namespace` and start
-    /// delivering its units to `delivery`. Returns the registration's
-    /// incarnation.
+    /// Open the stream `req` asks for in `namespace` and start delivering
+    /// its units to `delivery`: an ordinary watch, which registers nothing,
+    /// or, for a request naming a consumer, a stream read as that
+    /// registration, registered or resumed here. The client gets the cursor
+    /// the stream starts at before any batch.
     ///
     /// # Errors
     ///
@@ -456,11 +460,13 @@ impl ChangeEventServiceImpl {
         namespace: &str,
         req: SubscribeRequest,
         delivery: Delivery,
-    ) -> Result<u64, Status> {
+    ) -> Result<Opened, Status> {
         let shard_id = self.shard_id;
-        if req.consumer_id.is_empty() {
+        let ordinary = req.consumer_id.is_empty();
+        if ordinary && (req.incarnation != 0 || req.retention.is_some()) {
             return Err(Status::invalid_argument(
-                "a change stream needs a consumer_id",
+                "an incarnation or a retention policy belongs to a named registration: \
+                 name the consumer, or open an ordinary watch with neither",
             ));
         }
         let engine = self.engine_in(namespace)?;
@@ -480,6 +486,19 @@ impl ChangeEventServiceImpl {
             let interest = cursor.interest().clone();
             (Some(cursor), interest)
         };
+
+        if ordinary {
+            // A fresh watch starts after everything this node has applied
+            // now: a commit racing the open is behind it or delivered after
+            // it, and nothing older is replayed.
+            let cursor = match start {
+                Some(cursor) => cursor,
+                None => engine
+                    .change_cursor_at((self.applied)(), interest)
+                    .map_err(|e| Status::internal(format!("change cursor: {e}")))?,
+            };
+            return self.start(engine, cursor, None, delivery).await;
+        }
 
         let registry = self.registry.clone();
         let consumer_id = consumer_key(&engine, &req.consumer_id);
@@ -519,13 +538,36 @@ impl ChangeEventServiceImpl {
             }
         };
 
-        let incarnation = handle.incarnation();
-        let follower = engine.follow_changes_log(&self.oplog_dirs, cursor.interest());
-        tokio::spawn(stream_consumer(StreamState {
-            engine,
+        let registration = Registration {
             watch: registry.watch(&handle),
             registry,
             handle,
+        };
+        self.start(engine, cursor, Some(registration), delivery)
+            .await
+    }
+
+    /// Hand the client the cursor the stream starts at and start reading
+    /// from it.
+    async fn start(
+        &self,
+        engine: Arc<StorageEngine>,
+        cursor: ChangeCursor,
+        registration: Option<Registration>,
+        delivery: Delivery,
+    ) -> Result<Opened, Status> {
+        let opened = Opened {
+            incarnation: registration.as_ref().map(|r| r.handle.incarnation()),
+            cursor: cursor.to_bytes(),
+        };
+        if delivery.start_at(opened.cursor.clone()).await.is_err() {
+            // The client left during the open: nothing to deliver.
+            return Ok(opened);
+        }
+        let follower = engine.follow_changes_log(&self.oplog_dirs, cursor.interest());
+        tokio::spawn(stream_consumer(StreamState {
+            engine,
+            registration,
             cursor,
             follower,
             oplog_dirs: Arc::from(self.oplog_dirs.as_slice()),
@@ -535,7 +577,7 @@ impl ChangeEventServiceImpl {
             applied_changes: self.applied_changes.clone(),
             tuning: self.tuning,
         }));
-        Ok(incarnation)
+        Ok(opened)
     }
 
     /// End the registration `req` names.
@@ -608,14 +650,40 @@ impl ChangeEventServiceImpl {
     }
 }
 
-/// Everything one stream's task owns.
-struct StreamState {
-    engine: Arc<StorageEngine>,
+/// What an opened stream tells its client before any batch.
+pub(crate) struct Opened {
+    /// The registration's incarnation; `None` for an ordinary watch.
+    pub(crate) incarnation: Option<u64>,
+    /// The cursor the stream starts at.
+    pub(crate) cursor: Vec<u8>,
+}
+
+/// The registration an explicitly named stream reads as.
+struct Registration {
     registry: ShardConsumerRegistry,
     handle: RegisteredHandle,
     /// Tells when a write to the registration applied, the only time it
     /// can have ended.
     watch: RegistrationWatch,
+}
+
+impl Registration {
+    /// Wait until a write to the registration applies; never for a stream
+    /// without one.
+    async fn changed(registration: &mut Option<Self>) {
+        match registration {
+            Some(registration) => registration.watch.wait().await,
+            None => std::future::pending().await,
+        }
+    }
+}
+
+/// Everything one stream's task owns.
+struct StreamState {
+    engine: Arc<StorageEngine>,
+    /// The registration a named stream reads as; `None` for an ordinary
+    /// watch, which owns nothing on the source.
+    registration: Option<Registration>,
     /// Where the stream reads next.
     cursor: ChangeCursor,
     /// The stream follows its cursor's interest while it runs: the streams
@@ -655,10 +723,13 @@ async fn stream_consumer(mut s: StreamState) {
         // An ended registration is a clean refusal rather than a silent gap.
         // It ends only through a write to its record, so the record is read
         // again only after one applied; history the log no longer holds is
-        // refused by the read itself.
-        if s.watch.changed() {
+        // refused by the read itself, the only check an ordinary watch needs.
+        if let Some(registration) = s.registration.as_mut()
+            && registration.watch.changed()
+        {
             let check = {
-                let (registry, handle) = (s.registry.clone(), s.handle.clone());
+                let (registry, handle) =
+                    (registration.registry.clone(), registration.handle.clone());
                 blocking(move || registry.check_retention(&handle)).await
             };
             if let Err(status) = check {
@@ -766,11 +837,11 @@ async fn stream_consumer(mut s: StreamState) {
                             s.applied_changes = None;
                         }
                     }
-                    () = s.watch.wait() => {}
+                    () = Registration::changed(&mut s.registration) => {}
                     () = s.delivery.closed() => break,
                 },
                 None => tokio::select! {
-                    () = s.watch.wait() => {}
+                    () = Registration::changed(&mut s.registration) => {}
                     () = s.delivery.closed() => break,
                 },
             }

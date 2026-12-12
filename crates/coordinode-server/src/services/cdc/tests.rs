@@ -278,6 +278,21 @@ async fn next_batch(
         .map(|batch| batch.expect("batch"))
 }
 
+/// The cursor a stream starts at: its first message, which carries no unit.
+async fn started(
+    stream: &mut <ChangeEventServiceImpl as ChangeStreamService>::SubscribeStream,
+) -> Vec<u8> {
+    let first = next_batch(stream, Duration::from_secs(5))
+        .await
+        .expect("the starting cursor comes first");
+    assert!(
+        first.units.is_empty(),
+        "the first message is the start: {first:?}"
+    );
+    assert!(!first.cursor.is_empty(), "the start carries a cursor");
+    first.cursor
+}
+
 /// The log indexes of the next `count` units received, each within
 /// `within`; fewer when none arrives in time.
 async fn next_units(
@@ -713,6 +728,9 @@ async fn an_unread_stream_holds_one_batch() {
         )
         .await
         .expect("open");
+    // The starting cursor comes first and holds no slot.
+    let start = rx.recv().await.expect("the start").into_inner();
+    assert!(start.expect("start").units.is_empty());
     assert_eq!(settled(&rx, 1).await, 1, "one batch on its way");
     // The transport takes it: the stream reads its next one.
     let taken = rx.recv().await.expect("a batch").into_inner();
@@ -868,6 +886,7 @@ async fn a_large_transaction_goes_out_in_fragments_that_resume_inside_it() {
         .await
         .expect("subscribe")
         .into_inner();
+    started(&mut stream).await;
     let mut fragments = Vec::new();
     let mut cursors = Vec::new();
     let mut covered = 0;
@@ -901,6 +920,11 @@ async fn a_large_transaction_goes_out_in_fragments_that_resume_inside_it() {
         .await
         .expect("subscribe")
         .into_inner();
+    assert_eq!(
+        started(&mut resumed).await,
+        cursors[0],
+        "a resumed stream starts at its cursor"
+    );
     let batch = next_batch(&mut resumed, Duration::from_secs(5))
         .await
         .expect("a fragment");
@@ -1567,6 +1591,7 @@ async fn a_name_that_cannot_be_read_ends_the_stream_with_its_cause() {
         .await
         .expect("subscribe")
         .into_inner();
+    started(&mut stream).await;
     let ended = tokio::time::timeout(Duration::from_secs(5), stream.next())
         .await
         .expect("the stream ends")
@@ -1648,6 +1673,7 @@ async fn a_label_created_behind_a_pending_write_is_named_at_once() {
         .await
         .expect("subscribe")
         .into_inner();
+    started(&mut stream).await;
     let batch = next_batch(&mut stream, Duration::from_secs(5))
         .await
         .expect("a batch while the earlier write is still landing");
@@ -1710,6 +1736,7 @@ async fn an_interest_taking_nothing_still_moves_a_cursor_the_client_can_acknowle
         .await
         .expect("subscribe")
         .into_inner();
+    started(&mut stream).await;
 
     let batch = next_batch(&mut stream, Duration::from_secs(5))
         .await
@@ -2089,6 +2116,7 @@ async fn cancelling_ends_the_registration_and_its_stream() {
         .await
         .expect("subscribe")
         .into_inner();
+    started(&mut stream).await;
 
     f.service
         .cancel_subscription(named(CancelSubscriptionRequest {
@@ -2175,6 +2203,7 @@ async fn a_parked_stream_learns_of_its_end_as_the_end_applies() {
         .await
         .expect("subscribe")
         .into_inner();
+    started(&mut stream).await;
     // Let the stream reach its caught-up wait.
     tokio::time::sleep(Duration::from_millis(300)).await;
 
@@ -2446,5 +2475,85 @@ async fn an_open_change_stream_writes_nothing_to_the_log() {
         pipeline.entered.load(Ordering::Acquire),
         registered,
         "the stream's end or the registry's stop wrote to the log"
+    );
+}
+
+/// An ordinary watch is a read: a request with an interest alone, no
+/// consumer, incarnation or retention, opens on a quiet log and hands the
+/// client the cursor it starts at before any event. From the open on,
+/// through idle waits and the client leaving, it hands nothing to the log
+/// and leaves no registration behind. The count starts before the open.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_ordinary_watch_opens_without_registering_and_writes_nothing() {
+    let window = Duration::from_millis(100);
+    let oplog_dir = tempfile::tempdir().expect("oplog dir");
+    let dirs = vec![oplog_dir.path().to_path_buf()];
+    let (engine, _engine_dir) = open_engine();
+    let local: Arc<dyn ProposalPipeline> = Arc::new(OwnedLocalProposalPipeline::new(&engine));
+    found_history(&engine, &*local);
+    let (applied, signal) = tokio::sync::watch::channel(0);
+    let pipeline = Arc::new(SignallingPipeline {
+        inner: local,
+        applied,
+        entered: AtomicU64::new(0),
+    });
+    let frontier: super::AppliedFrontier = Arc::new(|| 0);
+    let source = Arc::new(LogRetentionSource::new(
+        Arc::clone(&engine),
+        dirs.clone(),
+        empty_log(oplog_dir.path()),
+        Arc::clone(&frontier),
+    ));
+    let (registry, _bg) = build_consumer_registry(
+        Arc::clone(&engine),
+        Arc::clone(&pipeline) as Arc<dyn ProposalPipeline>,
+        source,
+        RegistryTuning {
+            heartbeat_window_ms: Some(u64::try_from(window.as_millis()).expect("ms")),
+        },
+    )
+    .expect("registry");
+    let service =
+        ChangeEventServiceImpl::new(0, engine, dirs, registry.clone(), frontier, Some(signal));
+    let before = pipeline.entered.load(Ordering::Acquire);
+
+    let mut stream = service
+        .subscribe(named(SubscribeRequest {
+            cursor: Vec::new(),
+            interest: None,
+            consumer_id: String::new(),
+            incarnation: 0,
+            retention: None,
+        }))
+        .await
+        .expect("an ordinary watch opens without a consumer")
+        .into_inner();
+    let opened = tokio::time::timeout(Duration::from_secs(5), stream.next())
+        .await
+        .expect("the starting cursor comes without an event")
+        .expect("an item")
+        .expect("a batch");
+    assert!(opened.units.is_empty(), "nothing was committed: {opened:?}");
+    assert!(
+        !opened.cursor.is_empty(),
+        "the batch carries where the watch starts"
+    );
+
+    tokio::time::sleep(6 * window).await;
+    assert_eq!(
+        pipeline.entered.load(Ordering::Acquire),
+        before,
+        "an ordinary watch wrote to the log"
+    );
+    assert!(
+        registry.list_consumers().is_empty(),
+        "an ordinary watch registered a consumer"
+    );
+    drop(stream);
+    tokio::time::sleep(2 * window).await;
+    assert_eq!(
+        pipeline.entered.load(Ordering::Acquire),
+        before,
+        "the watch's end wrote to the log"
     );
 }

@@ -255,7 +255,7 @@ async fn a_refresh_then_acknowledge_consumer_publishes_before_it_acknowledges() 
         .subscribe(SubscribeOptions::register("refresher", Retention::Strict))
         .await
         .expect("a subscription");
-    let incarnation = subscription.incarnation();
+    let incarnation = subscription.incarnation().expect("a named registration");
 
     // What the consumer publishes: the refreshed value per key.
     let mut published: HashMap<i64, i64> = HashMap::new();

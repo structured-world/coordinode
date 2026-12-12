@@ -339,7 +339,7 @@ async fn the_driver_drains_and_resumes_after_its_acknowledgement() {
         .subscribe(SubscribeOptions::register("driver", Retention::Strict).window(4))
         .await
         .expect("subscribe");
-    let incarnation = sub.incarnation();
+    let incarnation = sub.incarnation().expect("a named registration");
     let mut seen = Vec::new();
     let mut cursor = None;
     while node_puts(&seen) < 20 {
