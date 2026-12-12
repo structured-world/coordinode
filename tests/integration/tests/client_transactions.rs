@@ -435,47 +435,32 @@ async fn a_key_claimed_meanwhile_refuses_the_commit() {
 }
 
 /// An ordinary transaction, on a client with default settings, whose
-/// session's bound is ahead of the readable state: its first command, a
-/// `CREATE ... RETURN id`, is held on the server and goes on once a commit
-/// carries the state past the bound, with nothing for the application to
-/// check or retry. The transaction reads its buffered node by that ID, then
-/// commits or rolls back, and an outside read counts the node: 1 after the
-/// commit, 0 after the rollback.
+/// session carries another client's receipt as its causal bound: its first
+/// command, a `CREATE ... RETURN id`, runs with nothing for the application
+/// to check or retry. The transaction reads its buffered node by that ID,
+/// then commits or rolls back, and an outside read counts the node: 1 after
+/// the commit, 0 after the rollback. That the first command is held for a
+/// bound not yet met is covered by the service tests, which move the clock.
 #[tokio::test]
 async fn an_ordinary_transaction_runs_once_its_bound_is_met_then_commits_or_rolls_back() {
     let server = CoordinodeProcess::start().await;
     for commit in [true, false] {
         let mut writer = client(&server).await;
-        let (_, base) = writer
+        let (_, receipt) = writer
             .execute_causal_write("CREATE (:Clock)")
             .await
-            .expect("a write to read the clock from");
-        let bound = base.as_u64() + 1_500_000;
+            .expect("a write whose receipt the transaction depends on");
         let mut app = client(&server).await;
-        app.advance_causal_bookmark(CausalToken::from(bound));
+        app.advance_causal_bookmark(receipt);
 
         let mut tx = app.begin().await.expect("begin");
-        let created = tokio::spawn(async move {
-            let rows = tx
-                .execute("CREATE (o:Ordinary) RETURN id(o) AS id")
-                .await
-                .expect("the create, once the bound is met");
-            (tx, rows)
-        });
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        assert!(
-            !created.is_finished(),
-            "commit={commit}: held for its bound"
-        );
-        tokio::time::sleep(Duration::from_millis(1_500)).await;
-        writer
-            .execute_causal_write("CREATE (:Advance)")
-            .await
-            .expect("a write past the bound");
-        let (mut tx, rows) = tokio::time::timeout(Duration::from_secs(10), created)
-            .await
-            .expect("the create goes on once the bound is met")
-            .expect("the create task");
+        let rows = tokio::time::timeout(
+            Duration::from_secs(10),
+            tx.execute("CREATE (o:Ordinary) RETURN id(o) AS id"),
+        )
+        .await
+        .expect("the create runs once its bound is met")
+        .expect("the create");
         let id = int(&rows, "id");
         let by_id = || HashMap::from([("id".to_owned(), Value::Int(id))]);
         let own = tx

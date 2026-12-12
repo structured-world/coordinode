@@ -52,6 +52,10 @@ pub struct StatementExecutor {
     statement_timeout_ms: Arc<std::sync::atomic::AtomicU64>,
     /// The query metrics' handles, shared by every clone.
     metrics: Arc<QueryMetrics>,
+    /// Told the causal bound of each transaction start that has to wait for
+    /// it, as the wait begins: a test then knows the start is waiting.
+    #[cfg(test)]
+    start_waiting: Option<tokio::sync::mpsc::UnboundedSender<u64>>,
 }
 
 impl StatementExecutor {
@@ -64,7 +68,20 @@ impl StatementExecutor {
             slots: CheckedRoutingLimits::default().command_slots(),
             statement_timeout_ms: default_statement_timeout(),
             metrics: Arc::default(),
+            #[cfg(test)]
+            start_waiting: None,
         }
+    }
+
+    /// Tell `waiting` the causal bound of each transaction start that has to
+    /// wait for it, once its wait begins.
+    #[cfg(test)]
+    pub(crate) fn telling_start_waits(
+        mut self,
+        waiting: tokio::sync::mpsc::UnboundedSender<u64>,
+    ) -> Self {
+        self.start_waiting = Some(waiting);
+        self
     }
 
     /// An executor over the databases a member serves: its own, and a
@@ -85,6 +102,8 @@ impl StatementExecutor {
             slots: CheckedRoutingLimits::default().command_slots(),
             statement_timeout_ms: default_statement_timeout(),
             metrics: Arc::default(),
+            #[cfg(test)]
+            start_waiting: None,
         })
     }
 
@@ -207,9 +226,25 @@ impl StatementExecutor {
         deadline: Option<Instant>,
         cancel: Option<&coordinode_core::budget::CancelFlag>,
     ) -> Result<(), DatabaseError> {
-        self.admitter
-            .await_start_bound(after_ts, level, readiness, deadline, cancel)
-            .await
+        let wait = self
+            .admitter
+            .await_start_bound(after_ts, level, readiness, deadline, cancel);
+        #[cfg(test)]
+        if let (Some(waiting), Some(bound)) = (&self.start_waiting, after_ts) {
+            let mut wait = std::pin::pin!(wait);
+            let mut told = false;
+            return std::future::poll_fn(|cx| {
+                let polled = wait.as_mut().poll(cx);
+                if polled.is_pending() && !told {
+                    told = true;
+                    // A test that stopped listening needs no word.
+                    waiting.send(bound).ok();
+                }
+                polled
+            })
+            .await;
+        }
+        wait.await
     }
 
     /// Whether a fence has to wait on the consensus node, which needs a

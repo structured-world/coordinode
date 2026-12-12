@@ -5387,106 +5387,251 @@ async fn a_client_commit_dropped_while_it_waits_its_turn_is_cancelled_on_the_ser
     );
 }
 
-/// A plain transaction of a client carries the client's causal session: its
-/// first read is held on the server until every commit up to the session's
-/// bound is applied, and then sees a write committed while it waited. The
-/// bound lies far past the clock, so only the test moves the clock across
-/// it: the probe written while the read waits lands below it, and the read
-/// goes on only once a write past it commits. Without the bound on the wire
-/// the read runs at once, before the probe, and finds nothing.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_transaction_waits_for_its_sessions_causal_bound() {
-    use coordinode_client::{CausalToken, CoordinodeClient};
-    use coordinode_core::txn::timestamp::Timestamp;
-    use tokio::net::TcpListener;
-    use tokio_stream::wrappers::TcpListenerStream;
+/// A single-node Raft member serving the Cypher and Session services over
+/// TCP, whose clock only the test moves past a far causal bound, and which
+/// tells the test each transaction start that waits for its bound.
+struct CausalBoundMember {
+    addr: std::net::SocketAddr,
+    engine: Arc<coordinode_storage::engine::core::StorageEngine>,
+    oracle: Arc<coordinode_core::txn::timestamp::TimestampOracle>,
+    waiting: tokio::sync::mpsc::UnboundedReceiver<u64>,
+    _node: Arc<RaftNode>,
+    _dir: tempfile::TempDir,
+}
 
-    let (svc, _node, _dir) = test_service_raft().await;
-    let executor = svc.executor.clone();
-    let oracle = executor
-        .database()
-        .read()
-        .engine_handle()
-        .oracle()
-        .expect("an oracle");
-    let sessions = crate::services::session::SessionSvc::new(
-        executor,
-        Arc::new(coordinode_session::SessionRegistry::new()),
-    );
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let addr = listener.local_addr().expect("local_addr");
-    tokio::spawn(
-        tonic::transport::Server::builder()
-            .add_service(crate::proto::query::cypher_service_server::CypherServiceServer::new(svc))
-            .add_service(
-                crate::proto::session::session_service_server::SessionServiceServer::new(sessions),
-            )
-            .serve_with_incoming(TcpListenerStream::new(listener)),
-    );
-    let connect = || async {
-        CoordinodeClient::builder(format!("http://{addr}"))
+impl CausalBoundMember {
+    async fn start() -> Self {
+        use tokio::net::TcpListener;
+        use tokio_stream::wrappers::TcpListenerStream;
+
+        let (svc, node, dir) = test_service_raft().await;
+        let (told, waiting) = tokio::sync::mpsc::unbounded_channel();
+        let executor = svc.executor.clone().telling_start_waits(told);
+        let engine = executor.database().read().engine_handle();
+        let oracle = engine.oracle().expect("an oracle");
+        let sessions = crate::services::session::SessionSvc::new(
+            executor,
+            Arc::new(coordinode_session::SessionRegistry::new()),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(
+                    crate::proto::query::cypher_service_server::CypherServiceServer::new(svc),
+                )
+                .add_service(
+                    crate::proto::session::session_service_server::SessionServiceServer::new(
+                        sessions,
+                    ),
+                )
+                .serve_with_incoming(TcpListenerStream::new(listener)),
+        );
+        Self {
+            addr,
+            engine,
+            oracle,
+            waiting,
+            _node: node,
+            _dir: dir,
+        }
+    }
+
+    async fn client(&self) -> coordinode_client::CoordinodeClient {
+        coordinode_client::CoordinodeClient::builder(format!("http://{}", self.addr))
             .namespace(coordinode_core::namespace::DEFAULT_NAMESPACE)
             .build()
             .await
             .expect("connect")
-    };
+    }
 
-    let mut writer = connect().await;
+    /// A bound an hour past `receipt`: the clock does not reach it while a
+    /// test runs, so no closing entry covers it until the test moves the
+    /// clock there.
+    fn far_bound(receipt: coordinode_client::CausalToken) -> u64 {
+        receipt.as_u64() + 3_600_000_000
+    }
+
+    /// Wait until a transaction start waits for `bound`, failing if
+    /// `command` answers first: a command not held for its bound.
+    async fn until_waiting_for<T>(&mut self, bound: u64, command: &mut tokio::task::JoinHandle<T>) {
+        let deadline = tokio::time::sleep(std::time::Duration::from_secs(10));
+        tokio::pin!(deadline);
+        loop {
+            tokio::select! {
+                waited = self.waiting.recv() => match waited {
+                    Some(waited) if waited == bound => return,
+                    Some(_) => {}
+                    None => panic!("the member stopped telling its waits"),
+                },
+                _ = &mut *command => {
+                    panic!("the command answered without waiting for its bound")
+                }
+                () = &mut deadline => panic!("no start waited for its bound within 10 s"),
+            }
+        }
+    }
+
+    /// Wait until everything committed up to `ts` is closed here, the
+    /// probe's closing entry applied.
+    async fn until_closed_through(&self, ts: u64) {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        while self.engine.complete_cut().is_none_or(|cut| cut < ts) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the probe was not closed within 10 s"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    }
+
+    /// Move the clock across `bound`, then commit a write past it, which
+    /// closes everything below.
+    async fn cross(&self, writer: &mut coordinode_client::CoordinodeClient, bound: u64) {
+        self.oracle
+            .advance_to(coordinode_core::txn::timestamp::Timestamp::from_raw(bound));
+        let (_, advanced) = writer
+            .execute_causal_write("CREATE (:Advance)")
+            .await
+            .expect("a write past the bound");
+        assert!(
+            advanced.as_u64() >= bound,
+            "the advancing write is past the bound"
+        );
+    }
+}
+
+/// A row's integer column.
+fn int_at(rows: &[coordinode_client::Row], column: &str) -> i64 {
+    match rows.first().and_then(|row| row.get(column)) {
+        Some(coordinode_client::Value::Int(value)) => *value,
+        other => panic!("an integer {column}, got {other:?} in {rows:?}"),
+    }
+}
+
+/// A plain transaction of a client carries the client's causal session: its
+/// first read is held on the server until every commit up to the session's
+/// bound is applied, and then sees a write committed while it waited. The
+/// probe written while the read waits lands below the bound and is closed,
+/// and the read still waits; it goes on only once the test moves the clock
+/// across the bound and a write past it commits. Without the bound on the
+/// wire the read answers at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_transaction_waits_for_its_sessions_causal_bound() {
+    use coordinode_client::CausalToken;
+
+    let mut member = CausalBoundMember::start().await;
+    let mut writer = member.client().await;
     let (_, base) = writer
         .execute_causal_write("CREATE (:Clock)")
         .await
         .expect("a write to read the clock from");
-    // An hour past anything committed: the clock does not reach it while
-    // the test runs, so no closing entry covers it before the test moves
-    // the clock there.
-    let bound = base.as_u64() + 3_600_000_000;
+    let bound = CausalBoundMember::far_bound(base);
 
     // The reader's session depends on the bound, as on a bookmark handed
     // over from another client; its transaction names none.
-    let mut reader = connect().await;
+    let mut reader = member.client().await;
     reader.advance_causal_bookmark(CausalToken::from(bound));
     let mut tx = reader.begin().await.expect("begin");
-    let read = tokio::spawn(async move {
+    let mut read = tokio::spawn(async move {
         let rows = tx
             .execute("MATCH (p:Probe) RETURN count(p) AS c")
             .await
             .expect("the bounded read");
-        tx.rollback().await.expect("rollback");
-        rows
+        (tx, rows)
     });
 
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-    assert!(!read.is_finished(), "the read waits for its bound");
+    member.until_waiting_for(bound, &mut read).await;
     let (_, probe) = writer
         .execute_causal_write("CREATE (:Probe)")
         .await
         .expect("the write the read must see");
     assert!(probe.as_u64() < bound, "the probe lands before the bound");
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    member.until_closed_through(probe.as_u64()).await;
     assert!(
         !read.is_finished(),
-        "still waiting: nothing reached the bound"
+        "still waiting: the probe closed, nothing reached the bound"
     );
 
-    // The clock crosses the bound, and a commit past it closes everything
-    // below: the read goes on, with the probe in its view.
-    oracle.advance_to(Timestamp::from_raw(bound));
-    let (_, advanced) = writer
-        .execute_causal_write("CREATE (:Advance)")
-        .await
-        .expect("a write past the bound");
-    assert!(
-        advanced.as_u64() >= bound,
-        "the advancing write is past the bound"
-    );
-    let rows = tokio::time::timeout(std::time::Duration::from_secs(30), read)
+    member.cross(&mut writer, bound).await;
+    let (tx, rows) = tokio::time::timeout(std::time::Duration::from_secs(10), read)
         .await
         .expect("the read goes on once the bound is met")
         .expect("the read task");
-    assert_eq!(rows.len(), 1, "one row: {rows:?}");
     assert_eq!(
-        rows[0].get("c"),
-        Some(&coordinode_client::Value::Int(1)),
-        "the read sees the probe committed while it waited: {rows:?}"
+        int_at(&rows, "c"),
+        1,
+        "the read sees the probe committed while it waited"
     );
+    tx.rollback().await.expect("rollback");
+}
+
+/// An ordinary transaction whose session's bound is ahead of the readable
+/// state: its first command, a `CREATE ... RETURN id`, is held on the server
+/// and goes on once a write past the bound commits, with nothing for the
+/// application to check or retry. The transaction reads its buffered node
+/// by that ID, then commits or rolls back, and an outside read counts the
+/// node: 1 after the commit, 0 after the rollback. Without the bound on the
+/// wire the create answers at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_ordinary_transactions_first_create_waits_for_its_bound() {
+    use coordinode_client::{CausalToken, CommitOptions, Value};
+    use std::collections::HashMap;
+
+    let mut member = CausalBoundMember::start().await;
+    for commit in [true, false] {
+        let mut writer = member.client().await;
+        let (_, base) = writer
+            .execute_causal_write("CREATE (:Clock)")
+            .await
+            .expect("a write to read the clock from");
+        let bound = CausalBoundMember::far_bound(base);
+        let mut app = member.client().await;
+        app.advance_causal_bookmark(CausalToken::from(bound));
+
+        let mut tx = app.begin().await.expect("begin");
+        let mut created = tokio::spawn(async move {
+            let rows = tx
+                .execute("CREATE (o:Ordinary) RETURN id(o) AS id")
+                .await
+                .expect("the create, once the bound is met");
+            (tx, rows)
+        });
+        member.until_waiting_for(bound, &mut created).await;
+        member.cross(&mut writer, bound).await;
+        let (mut tx, rows) = tokio::time::timeout(std::time::Duration::from_secs(10), created)
+            .await
+            .expect("the create goes on once the bound is met")
+            .expect("the create task");
+        let id = int_at(&rows, "id");
+        let by_id = || HashMap::from([("id".to_owned(), Value::Int(id))]);
+        let own = tx
+            .execute_with_params(
+                "MATCH (o:Ordinary) WHERE id(o) = $id RETURN count(o) AS c",
+                by_id(),
+            )
+            .await
+            .expect("read its own write");
+        assert_eq!(
+            int_at(&own, "c"),
+            1,
+            "commit={commit}: the buffered node by its ID"
+        );
+        if commit {
+            tx.commit(CommitOptions::default()).await.expect("commit");
+        } else {
+            tx.rollback().await.expect("rollback");
+        }
+
+        let mut outside = member.client().await;
+        outside.advance_causal_bookmark(app.causal_bookmark());
+        let rows = outside
+            .execute_cypher_with_params(
+                "MATCH (o:Ordinary) WHERE id(o) = $id RETURN count(o) AS c",
+                by_id(),
+            )
+            .await
+            .expect("an outside read");
+        assert_eq!(int_at(&rows, "c"), i64::from(commit), "commit={commit}");
+    }
 }
