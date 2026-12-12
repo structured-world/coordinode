@@ -85,6 +85,15 @@ fn namespace_gone(status: &tonic::Status) -> bool {
 /// a minute for a record that would never move.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn namespaces_churned_at_once_never_stop_the_member() {
+    // What the member logs about its connections and its warnings, kept with
+    // the test's output: a call cut off is matched to why its connection
+    // ended (refused, a handshake out of time, a server-side error).
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::new(
+            "warn,coordinode_wire=debug",
+        ))
+        .with_test_writer()
+        .try_init();
     let port = alloc_port();
     let node = members::open_node(1, port, None).await;
     while !node.raft.is_leader().await {
