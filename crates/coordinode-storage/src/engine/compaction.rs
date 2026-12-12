@@ -163,9 +163,10 @@ impl CompactionScheduler {
         for i in 0..num_workers {
             let rx = receiver.clone();
             let compacted = Arc::clone(&wake);
+            let stopping = Arc::clone(&shutdown);
             let handle = std::thread::Builder::new()
                 .name(format!("coord-compact-worker-{i}"))
-                .spawn(move || compaction_worker_loop(rx, &compacted))
+                .spawn(move || compaction_worker_loop(rx, &compacted, &stopping))
                 .map_err(|e| {
                     StorageError::InvalidConfig(format!("compaction worker spawn: {e}"))
                 })?;
@@ -203,6 +204,17 @@ impl CompactionScheduler {
             wake,
             sender: Some(sender),
         })
+    }
+
+    /// Start no compaction from now on, without waiting: the monitor ends
+    /// its passes and the workers take no queued request into work, while a
+    /// compaction already running finishes. For an engine about to close,
+    /// whose stop would otherwise share the disk with compactions it does not
+    /// need: nothing judges backpressure any more, so the engine must not
+    /// take writes after this.
+    pub(crate) fn stop_starting(&self) {
+        self.shutdown.store(true, Ordering::Release);
+        self.wake.notify();
     }
 }
 
@@ -483,8 +495,13 @@ fn record_pressure(label: &'static str, tier: u8, debt: u64) {
 ///
 /// Blocks on the channel with no timeout: the scheduler's drop closes the
 /// channel, which is what ends the loop. A compaction that did work wakes the
-/// monitor, because the result can make another level due.
-fn compaction_worker_loop(receiver: flume::Receiver<CompactionRequest>, compacted: &Wake) {
+/// monitor, because the result can make another level due. Once `stopping`
+/// is set, requests still queued are taken off and not run.
+fn compaction_worker_loop(
+    receiver: flume::Receiver<CompactionRequest>,
+    compacted: &Wake,
+    stopping: &AtomicBool,
+) {
     // The thread runs compactions only.
     let _maintenance = crate::engine::footprint::MaintenanceScope::enter();
     while let Ok(CompactionRequest {
@@ -499,6 +516,11 @@ fn compaction_worker_loop(receiver: flume::Receiver<CompactionRequest>, compacte
         // Cleared before the compaction, so a change it does not see queues
         // the tree again.
         queued.store(false, Ordering::Release);
+        // The engine is closing: a request queued before the stop, by a pass
+        // that ran on, is taken off without being started.
+        if stopping.load(Ordering::Acquire) {
+            continue;
+        }
         let started = std::time::Instant::now();
         // A table dropped since the request was queued has nothing to compact.
         let Some(result) = tree.with_live(|tree| tree.compact(strategy, gc_watermark)) else {

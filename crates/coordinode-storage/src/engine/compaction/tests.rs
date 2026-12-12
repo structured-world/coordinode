@@ -202,7 +202,9 @@ fn a_compaction_that_did_work_is_counted_for_its_partition() {
     }
     drop(sender);
     let compacted = Wake::default();
-    metrics::with_local_recorder(&recorder, || compaction_worker_loop(receiver, &compacted));
+    metrics::with_local_recorder(&recorder, || {
+        compaction_worker_loop(receiver, &compacted, &AtomicBool::new(false));
+    });
 
     let seen = seen.0.lock().expect("seen");
     let node = |name: &str| {
@@ -227,6 +229,134 @@ fn a_compaction_that_did_work_is_counted_for_its_partition() {
     assert_eq!(
         node("coordinode_storage_compaction_duration_seconds"),
         total
+    );
+}
+
+/// A tree of its own with overlapping L0 tables, enough for the leveled
+/// strategy to merge them; the tree, its runs and the seqno it reached.
+fn tree_with_due_merge(dir: &std::path::Path, name: &str) -> (lsm_tree::AnyTree, u64) {
+    let seqno: lsm_tree::SharedSequenceNumberGenerator =
+        Arc::new(lsm_tree::SequenceNumberCounter::default());
+    let tree = lsm_tree::Config::new_with_generators(
+        dir.join(name),
+        Arc::clone(&seqno),
+        Arc::clone(&seqno),
+    )
+    .open()
+    .expect("open tree");
+    for round in 0_u64..8 {
+        for i in 0_u64..20 {
+            tree.insert(
+                format!("key{i:04}").as_bytes(),
+                round.to_le_bytes(),
+                seqno.next(),
+            );
+        }
+        tree.rotate_memtable();
+        let lock = tree.get_flush_lock();
+        tree.flush(&lock, 0).expect("flush");
+    }
+    let at = seqno.get();
+    (tree, at)
+}
+
+/// Once the engine stops starting compactions, a worker busy with one
+/// finishes it and takes no request still queued into work. The first
+/// compaction is held at its end (its metric) while the stop is asked; the
+/// second tree's merge, queued behind it, must not run.
+#[test]
+fn a_stop_lets_the_running_compaction_end_and_starts_no_queued_one() {
+    use metrics::{CounterFn, HistogramFn, Key, KeyName, Metadata, Recorder, SharedString, Unit};
+    use std::sync::Mutex;
+    use std::sync::mpsc;
+
+    /// Holds the worker at its first counted compaction until released.
+    struct Hold {
+        reached: Mutex<Option<mpsc::Sender<()>>>,
+        release: Mutex<mpsc::Receiver<()>>,
+    }
+    struct Handle(Arc<Hold>);
+    impl CounterFn for Handle {
+        fn increment(&self, _: u64) {
+            if let Some(reached) = self.0.reached.lock().expect("reached").take() {
+                reached.send(()).expect("reached");
+                self.0
+                    .release
+                    .lock()
+                    .expect("release")
+                    .recv()
+                    .expect("release");
+            }
+        }
+        fn absolute(&self, _: u64) {}
+    }
+    impl HistogramFn for Handle {
+        fn record(&self, _: f64) {}
+    }
+    struct Holding(Arc<Hold>);
+    impl Recorder for Holding {
+        fn describe_counter(&self, _: KeyName, _: Option<Unit>, _: SharedString) {}
+        fn describe_gauge(&self, _: KeyName, _: Option<Unit>, _: SharedString) {}
+        fn describe_histogram(&self, _: KeyName, _: Option<Unit>, _: SharedString) {}
+        fn register_counter(&self, _: &Key, _: &Metadata<'_>) -> metrics::Counter {
+            metrics::Counter::from_arc(Arc::new(Handle(Arc::clone(&self.0))))
+        }
+        fn register_gauge(&self, _: &Key, _: &Metadata<'_>) -> metrics::Gauge {
+            metrics::Gauge::noop()
+        }
+        fn register_histogram(&self, _: &Key, _: &Metadata<'_>) -> metrics::Histogram {
+            metrics::Histogram::from_arc(Arc::new(Handle(Arc::clone(&self.0))))
+        }
+    }
+
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    let (first, first_at) = tree_with_due_merge(dir.path(), "first");
+    let (second, second_at) = tree_with_due_merge(dir.path(), "second");
+    let second_runs = second.l0_run_count();
+    let request = |tree: &lsm_tree::AnyTree, at: u64| CompactionRequest {
+        tree: TreeRef::Partition(tree.downgrade()),
+        source: CompactionSource::Partition(crate::engine::scope::TreeId::namespace(
+            crate::engine::scope::NamespaceId::from_raw(1),
+            Partition::Node,
+        )),
+        strategy: CompactionStrategyKind::Leveled.for_tree(),
+        priority: CompactionPriority::Urgent,
+        gc_watermark: at,
+        queued: Arc::default(),
+    };
+    let (sender, receiver) = flume::unbounded();
+    sender.send(request(&first, first_at)).expect("queue");
+    sender.send(request(&second, second_at)).expect("queue");
+    drop(sender);
+
+    let (reached_tx, reached) = mpsc::channel();
+    let (release, release_rx) = mpsc::channel();
+    let hold = Arc::new(Hold {
+        reached: Mutex::new(Some(reached_tx)),
+        release: Mutex::new(release_rx),
+    });
+    let stopping = Arc::new(AtomicBool::new(false));
+    let worker = {
+        let (hold, stopping) = (Arc::clone(&hold), Arc::clone(&stopping));
+        std::thread::spawn(move || {
+            metrics::with_local_recorder(&Holding(hold), || {
+                compaction_worker_loop(receiver, &Wake::default(), &stopping);
+            });
+        })
+    };
+
+    reached
+        .recv_timeout(Duration::from_secs(30))
+        .expect("the first compaction ran to its end");
+    stopping.store(true, Ordering::Release);
+    release.send(()).expect("release");
+    worker.join().expect("worker");
+
+    assert!(first.l0_run_count() < 8, "the running compaction finished");
+    assert_eq!(
+        second.l0_run_count(),
+        second_runs,
+        "a compaction queued before the stop was started after it"
     );
 }
 

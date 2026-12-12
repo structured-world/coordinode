@@ -10134,6 +10134,16 @@ impl Deployment {
         self.persist_columnar_and_devices()
     }
 
+    /// Start no compaction from now on, without waiting for the one running:
+    /// for a server whose engine closes at the end of this stop, so the
+    /// stop's flushes do not share the disk with compactions. Backpressure is
+    /// judged no more after it, so no writes are taken from then on.
+    pub fn stop_starting_compactions(&self) {
+        if let Some(scheduler) = &self.compaction_scheduler {
+            scheduler.stop_starting();
+        }
+    }
+
     /// The tail of a persist: the columnar tables, then the device caches.
     fn persist_columnar_and_devices(&self) -> StorageResult<()> {
         // A table dropped meanwhile has nothing left to persist.

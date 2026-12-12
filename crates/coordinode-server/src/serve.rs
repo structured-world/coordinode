@@ -1503,12 +1503,19 @@ pub(crate) async fn serve(
     // The member stops taking work once, on the stop request or when the
     // serving ends otherwise: /ready turns a balancer away, and new commands,
     // from clients or routed by peers, are refused while those running end
-    // as they do.
+    // as they do. The engine closes at the end of this stop, so it starts no
+    // compaction either: the stop's flushes then wait on no compaction's
+    // syncs, and closing waits only for the one already running.
     let stop_taking_work = {
-        let (readiness, slots) = (shutdown_readiness, member.command_slots().clone());
+        let (readiness, slots, engine) = (
+            shutdown_readiness,
+            member.command_slots().clone(),
+            Arc::clone(member.engine()),
+        );
         move || {
             readiness.set(false);
             slots.close();
+            engine.stop_starting_compactions();
         }
     };
     let stop_taking_work_on_signal = stop_taking_work.clone();
