@@ -23,7 +23,8 @@ on:
 
 permissions:
   contents: write
-  actions: read
+  # Read the run's artifacts; dispatch the site rebuild once results land.
+  actions: write
   pull-requests: read
 
 jobs:
@@ -95,7 +96,7 @@ jobs:
           run-id: ${{ github.event.workflow_run.id }}
           github-token: ${{ github.token }}
           pattern: bench-${{ github.event.workflow_run.head_sha }}-*
-          path: downloaded
+          path: ${{ runner.temp }}/downloaded
           merge-multiple: false
 
       - uses: actions/setup-node@v4
@@ -106,8 +107,10 @@ jobs:
       - name: Keep only the expected result files
         if: env.PUBLISH == 'true'
         # The default branch's own script: each `vector/<dataset>/<name>.json`
-        # that parses, named with its cell; the release candidate's run must
-        # hold the release matrix whole.
+        # report of the run's revision, named with its cell, into an empty
+        # directory outside the checkout (whose own bench-results/ holds
+        # tracked files that are no results). The release candidate's run
+        # must hold the release matrix exactly, as its reports record it.
         env:
           SOURCE_SHA: ${{ github.event.workflow_run.head_sha }}
           RELEASE: ${{ github.event.workflow_run.event == 'pull_request' }}
@@ -115,7 +118,8 @@ jobs:
           set -euo pipefail
           flags=()
           if [ "$RELEASE" = true ]; then flags+=(--release); fi
-          node scripts/collect-bench-results.ts downloaded bench-results "$SOURCE_SHA" "${flags[@]}"
+          node scripts/collect-bench-results.ts "$RUNNER_TEMP/downloaded" "$RUNNER_TEMP/results" \
+            "$SOURCE_SHA" "${flags[@]}"
 
       - name: Push results to bench-data branch
         if: env.PUBLISH == 'true'
@@ -124,6 +128,7 @@ jobs:
         # bench-data on every run via `git checkout bench-data --
         # bench-results/`. Each push replaces the whole tree, so its history
         # never compounds; the artifacts keep a few generations.
+        id: push
         env:
           SOURCE_SHA: ${{ github.event.workflow_run.head_sha }}
           SOURCE_RUN: ${{ github.event.workflow_run.html_url }}
@@ -140,9 +145,9 @@ jobs:
               git fetch -q origin "$base"
               git archive "$base" -- bench-results/ | tar -x -C "$snapshot"
             fi
-            # This run's files over the branch's.
+            # This run's results, and nothing else, over the branch's.
             mkdir -p "$snapshot/bench-results"
-            cp -R bench-results/. "$snapshot/bench-results/"
+            cp -R "$RUNNER_TEMP/results/." "$snapshot/bench-results/"
             modalities="$(find "$snapshot/bench-results" -mindepth 1 -maxdepth 1 -type d \
               -exec basename {} \; | sort -u | xargs)"
 
@@ -167,3 +172,13 @@ jobs:
           done
           echo "::error::bench-data kept moving; the results stay in the run's artifacts"
           exit 1
+
+      - name: Rebuild the site over the new results
+        # Only after results actually landed, and from the default branch: the
+        # site reads bench-data when it builds. A dispatch by this workflow's
+        # token is the one event that token may start a workflow with.
+        if: env.PUBLISH == 'true' && steps.push.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: gh workflow run docs.yml --repo "$GITHUB_REPOSITORY" --ref "$DEFAULT_BRANCH"

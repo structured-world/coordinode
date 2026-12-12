@@ -1,5 +1,6 @@
-// Two cells of one run writing one report name both reach publication, the
-// release matrix is checked whole, and a run with no results publishes none.
+// Two cells of one run writing one report name both reach publication; the
+// release matrix is checked against what the reports themselves measured; a
+// report of another revision fails; a run with no results publishes none.
 // Run: node --test scripts/collect-bench-results.test.ts
 
 import { execFileSync } from "node:child_process";
@@ -10,103 +11,147 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import assert from "node:assert/strict";
 
-import { RELEASE_CELLS, collect, releaseGaps } from "./collect-bench-results.ts";
+import { RELEASE_MATRIX, collect, releaseGaps, type Measurement } from "./collect-bench-results.ts";
 
 const SCRIPT = join(dirname(fileURLToPath(import.meta.url)), "collect-bench-results.ts");
 const SHA = "0123456789abcdef0123456789abcdef01234567";
+const OLD = "feedfacefeedfacefeedfacefeedfacefeedface";
+const SIFT = "sift-128-50k-euclidean";
+const GLOVE = "glove-100-50k-angular";
 
-/** An artifact of `cell` holding `names` under vector/<dataset>/. */
-function artifact(root: string, cell: string, dataset: string, names: string[]): void {
+/** A report as the vector bench writes it. */
+function report(m: Measurement, sha = SHA): string {
+  return JSON.stringify({
+    schema_version: 1,
+    git: { sha },
+    modality: "vector",
+    dataset: m.dataset,
+    subject: "coordinode",
+    metrics: {
+      hnsw_m: m.m,
+      quantization: m.quantization,
+      search_threads: m.threads,
+      n_shards: m.shards,
+    },
+  });
+}
+
+/** Files `name` holding `body` in the artifact of `cell`. */
+function put(root: string, cell: string, dataset: string, name: string, body: string): void {
   const dir = join(root, `bench-${SHA}-${cell}`, "vector", dataset);
   mkdirSync(dir, { recursive: true });
-  for (const name of names) {
-    writeFileSync(join(dir, name), JSON.stringify({ schema_version: 1, cell, name }));
+  writeFileSync(join(dir, name), body);
+}
+
+function at(dataset: string, m: number, threads: number): Measurement {
+  return { dataset, m, quantization: "none", threads, shards: 1 };
+}
+
+/** The bench workflow's release run: every cell writes its reports. */
+function releaseRun(root: string, sift = (threads: number) => [16, 24].map((m) => at(SIFT, m, threads))): void {
+  for (const threads of [1, 4]) {
+    // Each run of the bench stamps its own second into the name.
+    sift(threads).forEach((m, i) => {
+      put(root, `vector-sift-t${threads}-s1`, SIFT, `${SHA}-coordinode-M${m.m}-178000000${i}.json`, report(m));
+    });
+    put(root, `vector-glove-t${threads}-s1`, GLOVE, `${SHA}-coordinode-M16-1780000000.json`, report(at(GLOVE, 16, threads)));
   }
 }
 
-/** The whole release matrix, every cell writing the same report names. */
-function releaseRun(root: string): void {
-  for (const threads of [1, 4]) {
-    artifact(root, `vector-sift-t${threads}-s1`, "sift-128-euclidean", [
-      `${SHA}-coordinode-M16-1780000000.json`,
-      `${SHA}-coordinode-M24-1780000000.json`,
-    ]);
-    artifact(root, `vector-glove-t${threads}-s1`, "glove-100-angular", [
-      `${SHA}-coordinode-M16-1780000000.json`,
-    ]);
-  }
+function dirs(): { downloaded: string; out: string; work: string } {
+  const work = mkdtempSync(join(tmpdir(), "bench-collect-"));
+  return { work, downloaded: join(work, "downloaded"), out: join(work, "out") };
 }
 
 test("two cells writing one name both stay", () => {
-  const work = mkdtempSync(join(tmpdir(), "bench-collect-"));
-  const [downloaded, out] = [join(work, "downloaded"), join(work, "out")];
+  const { downloaded, out } = dirs();
   const name = `${SHA}-coordinode-M16-1780000000.json`;
-  artifact(downloaded, "vector-sift-t1-s1", "sift-128-euclidean", [name]);
-  artifact(downloaded, "vector-sift-t4-s1", "sift-128-euclidean", [name]);
+  put(downloaded, "vector-sift-t1-s1", SIFT, name, report(at(SIFT, 16, 1)));
+  put(downloaded, "vector-sift-t4-s1", SIFT, name, report(at(SIFT, 16, 4)));
 
   const kept = collect(downloaded, out, SHA);
 
-  assert.deepEqual(Object.fromEntries(kept), { "vector-sift-t1-s1": 1, "vector-sift-t4-s1": 1 });
-  assert.deepEqual(readdirSync(join(out, "vector", "sift-128-euclidean")).sort(), [
+  assert.equal(kept.length, 2);
+  assert.deepEqual(readdirSync(join(out, "vector", SIFT)).sort(), [
     `${SHA}-coordinode-M16-1780000000--vector-sift-t1-s1.json`,
     `${SHA}-coordinode-M16-1780000000--vector-sift-t4-s1.json`,
   ]);
 });
 
-test("the whole release matrix keeps all six results", () => {
-  const work = mkdtempSync(join(tmpdir(), "bench-collect-"));
-  const [downloaded, out] = [join(work, "downloaded"), join(work, "out")];
+test("the release run keeps all six measurements", () => {
+  const { downloaded, out } = dirs();
   releaseRun(downloaded);
 
   const kept = collect(downloaded, out, SHA);
 
+  assert.equal(RELEASE_MATRIX.length, 6, "sift M16 and M24 and glove M16, at one and four threads");
+  assert.equal(kept.length, 6);
   assert.deepEqual(releaseGaps(kept), []);
-  assert.equal([...kept.values()].reduce((a, b) => a + b, 0), 6);
-  assert.equal(
-    Object.values(RELEASE_CELLS).reduce((a, b) => a + b, 0),
-    6,
-    "sift M16 and M24 and glove M16, at one and four threads",
-  );
 });
 
-test("a release run missing a cell or a result is refused", () => {
-  const work = mkdtempSync(join(tmpdir(), "bench-collect-"));
-  const [downloaded, out] = [join(work, "downloaded"), join(work, "out")];
-  artifact(downloaded, "vector-sift-t1-s1", "sift-128-euclidean", [`${SHA}-a.json`]);
-  artifact(downloaded, "vector-glove-t1-s1", "glove-100-angular", [`${SHA}-b.json`]);
+test("a second M16 in place of M24 is no release run", () => {
+  const { work, downloaded, out } = dirs();
+  // Two files, both M16: the count of files matches, the measurements do not.
+  releaseRun(downloaded, (threads) => [at(SIFT, 16, threads), at(SIFT, 16, threads)]);
 
   const kept = collect(downloaded, out, SHA);
 
-  assert.deepEqual(releaseGaps(kept).sort(), [
-    "vector-glove-t4-s1: 0 of 1",
-    "vector-sift-t1-s1: 1 of 2",
-    "vector-sift-t4-s1: 0 of 2",
+  assert.equal(kept.length, 6);
+  assert.deepEqual(releaseGaps(kept), [
+    `${SIFT} M16 none threads=1 shards=1: 2 results, expected 1`,
+    `${SIFT} M16 none threads=4 shards=1: 2 results, expected 1`,
+    `${SIFT} M24 none threads=1 shards=1: 0 results, expected 1`,
+    `${SIFT} M24 none threads=4 shards=1: 0 results, expected 1`,
   ]);
   assert.throws(
     () => execFileSync("node", [SCRIPT, downloaded, join(work, "again"), SHA, "--release"], { stdio: "pipe" }),
-    /release matrix is not whole/,
+    /release matrix is not exact/,
   );
+});
+
+test("a report of another revision in a rightly named artifact fails", () => {
+  const { downloaded, out } = dirs();
+  releaseRun(downloaded);
+  put(downloaded, "vector-glove-t4-s1", GLOVE, `${SHA}-coordinode-M16-1780000000.json`, report(at(GLOVE, 16, 4), OLD));
+
+  assert.throws(() => collect(downloaded, out, SHA), new RegExp(`measured ${OLD}, not ${SHA}`));
+});
+
+test("a report filed under another dataset fails", () => {
+  const { downloaded, out } = dirs();
+  put(downloaded, "vector-sift-t1-s1", SIFT, `${SHA}-a.json`, report(at(GLOVE, 16, 1)));
+
+  assert.throws(() => collect(downloaded, out, SHA), /filed under/);
 });
 
 test("a run without results publishes nothing", () => {
-  const work = mkdtempSync(join(tmpdir(), "bench-collect-"));
-  mkdirSync(join(work, "downloaded"));
+  const { work, downloaded, out } = dirs();
+  mkdirSync(downloaded);
   assert.throws(
-    () => execFileSync("node", [SCRIPT, join(work, "downloaded"), join(work, "out"), SHA], { stdio: "pipe" }),
+    () => execFileSync("node", [SCRIPT, downloaded, out, SHA], { stdio: "pipe" }),
     /held no result/,
   );
+  assert.deepEqual(readdirSync(work), ["downloaded"]);
 });
 
-test("files outside a result path, or of another revision, stay out", () => {
-  const work = mkdtempSync(join(tmpdir(), "bench-collect-"));
-  const [downloaded, out] = [join(work, "downloaded"), join(work, "out")];
-  artifact(downloaded, "vector-sift-t1-s1", "sift-128-euclidean", [`${SHA}-a.json`]);
+test("the output must start empty", () => {
+  const { downloaded, out } = dirs();
+  put(downloaded, "vector-sift-t1-s1", SIFT, `${SHA}-a.json`, report(at(SIFT, 16, 1)));
+  mkdirSync(out);
+  writeFileSync(join(out, "README.md"), "tracked");
+
+  assert.throws(() => collect(downloaded, out, SHA), /is not empty/);
+});
+
+test("files outside a result path, or artifacts of another revision, stay out", () => {
+  const { downloaded, out } = dirs();
+  put(downloaded, "vector-sift-t1-s1", SIFT, `${SHA}-a.json`, report(at(SIFT, 16, 1)));
   writeFileSync(join(downloaded, `bench-${SHA}-vector-sift-t1-s1`, "extra.sh"), "echo");
-  const stray = join(downloaded, "bench-feedfacefeedfacefeedfacefeedfacefeedface-vector-sift-t1-s1", "vector", "x");
+  const stray = join(downloaded, `bench-${OLD}-vector-sift-t1-s1`, "vector", SIFT);
   mkdirSync(stray, { recursive: true });
-  writeFileSync(join(stray, "y.json"), "{}");
+  writeFileSync(join(stray, "y.json"), report(at(SIFT, 16, 1), OLD));
 
   const kept = collect(downloaded, out, SHA);
 
-  assert.deepEqual(Object.fromEntries(kept), { "vector-sift-t1-s1": 1 });
+  assert.equal(kept.length, 1);
 });

@@ -14,14 +14,9 @@ on:
       - 'yarn.lock'
       - '.yarnrc.yml'
       - '.github/workflows/docs.yml'
-  # Re-run when bench-data branch updates (new bench JSONs arrive).
-  # The bench-data branch is auto-pushed by .github/workflows/bench.yml
-  # after each main-push bench run; the docs build merges its
-  # bench-results/ tree before vitepress build.
-  workflow_run:
-    workflows: [bench]
-    types: [completed]
-    branches: [main]
+  # Also dispatched by the bench publisher once new results have landed on
+  # the bench-data branch; the build merges its bench-results/ tree before
+  # the vitepress build.
   workflow_dispatch:
 
 permissions:
