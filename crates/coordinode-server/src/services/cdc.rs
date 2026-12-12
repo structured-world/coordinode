@@ -6,8 +6,8 @@
 //! events (puts, patches and removals of nodes and relationships) by the
 //! storage engine's change feed, filtered by the subscription's interest and
 //! streamed in batches with the cursor after them. A caught-up stream sleeps
-//! until this node applies another entry, waking only to heartbeat its
-//! registration.
+//! until this node applies another entry or its registration changes; a
+//! stream reads and writes nothing to the log.
 //!
 //! Every stream reads as a consumer registered in the
 //! [`ShardConsumerRegistry`] with the retention policy its client chose. The

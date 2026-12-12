@@ -74,10 +74,11 @@ async fn a_host_holding_the_database_does_not_hold_the_shutdown_back() {
     // Let go before judging, so a shutdown held back does not hang the test.
     release.send(()).unwrap();
     holder.join().unwrap();
-    assert!(
-        stopped.is_ok(),
-        "the consensus did not stop while the host held the database"
-    );
+    match stopped {
+        Ok(None) => {}
+        Ok(Some(fatal)) => panic!("the consensus stopped on a fatal error: {fatal}"),
+        Err(_) => panic!("the consensus did not stop while the host held the database"),
+    }
     drop(node);
     tokio::time::timeout(std::time::Duration::from_secs(30), shutdown)
         .await

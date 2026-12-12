@@ -658,7 +658,7 @@ async fn stream_sends_only_applied_entries() {
             .is_none(),
         "entries 3 and 4 are not applied yet"
     );
-    // Only the signal can wake the stream: the heartbeat is far beyond this.
+    // Only the signal wakes the stream: it has no timer of its own.
     applied.store(5, Ordering::Release);
     applies.send(5).expect("stream listens");
     assert_eq!(
@@ -2160,7 +2160,7 @@ async fn cancelling_ends_the_registration_and_its_stream() {
 /// applies: the stream has no timer of its own, and the registry relays the
 /// write to its record on another thread, so it wakes on that.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_parked_stream_learns_of_its_end_without_waiting_for_a_heartbeat() {
+async fn a_parked_stream_learns_of_its_end_as_the_end_applies() {
     let oplog_dir = tempfile::tempdir().expect("oplog dir");
     let f = fixture(
         vec![oplog_dir.path().to_path_buf()],
@@ -2187,7 +2187,7 @@ async fn a_parked_stream_learns_of_its_end_without_waiting_for_a_heartbeat() {
         .expect("cancel");
     let ended = tokio::time::timeout(Duration::from_secs(5), stream.next())
         .await
-        .expect("told well before the heartbeat")
+        .expect("told as the end applies")
         .expect("an item");
     let status = ended.expect_err("the stream ends with the refusal");
     assert_eq!(status.code(), Code::FailedPrecondition, "{status:?}");
