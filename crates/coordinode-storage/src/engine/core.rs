@@ -218,6 +218,9 @@ pub struct Deployment {
     /// How the trees sync their files: under a barrier a flush is ordered,
     /// and durable once the device caches are flushed.
     tree_sync: lsm_tree::fs::SyncMode,
+    /// How many trees' barriers a persist runs at once: the flush workers'
+    /// bound.
+    barrier_workers: usize,
     /// The version of the deployment tree whose blocks the open verified
     /// before it read the tree, when it did.
     deployment_verified: Option<u64>,
@@ -2317,6 +2320,7 @@ impl Deployment {
             data_dir: config.data_dir().to_path_buf(),
             fs,
             tree_sync: config.oplog_sync_method.tree_sync_mode(),
+            barrier_workers: config.flush_workers.max(1),
             deployment_verified,
             ledger_owed: std::sync::atomic::AtomicBool::new(schema_owed),
             maintenance,
@@ -10095,9 +10099,7 @@ impl Deployment {
     /// performed after the SST flush.  This keeps the WAL small: all data
     /// that was in the WAL is now in SST, so the journal can be truncated.
     pub fn persist(&self) -> StorageResult<()> {
-        for (_, tree) in self.coordinator.trees() {
-            self.flush_memtables_in_order(&tree)?;
-        }
+        self.flush_trees_in_order()?;
         // A table dropped meanwhile has nothing left to persist.
         #[cfg(feature = "columnar")]
         for set in self.coordinator.sets().namespace_sets() {
@@ -10126,10 +10128,60 @@ impl Deployment {
     ///
     /// A flush or device flush failure.
     pub(crate) fn flush_partition_trees(&self) -> StorageResult<()> {
-        for (_, tree) in self.coordinator.trees() {
-            self.flush_memtables_in_order(&tree)?;
-        }
+        self.flush_trees_in_order()?;
         self.sync_endpoint_devices()
+    }
+
+    /// [`Self::flush_memtables_in_order`] over every partition tree: each
+    /// tree's tables written one tree after another, then the trees' barriers
+    /// run side by side, at most [`Self::barrier_workers`] at once. A barrier
+    /// syncs one tree's tables and manifest, independent of every other
+    /// tree's, so the trees wait on their syncs together instead of in turn;
+    /// within a tree the barrier still follows its own flush. Every barrier
+    /// started ends before this returns, and the first failure is returned.
+    fn flush_trees_in_order(&self) -> StorageResult<()> {
+        let trees: Vec<lsm_tree::AnyTree> = self
+            .coordinator
+            .trees()
+            .into_iter()
+            .map(|(_, tree)| tree)
+            .collect();
+        for tree in &trees {
+            self.write_memtables_in_order(tree)?;
+        }
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let barrier_of = |_worker: usize| -> StorageResult<()> {
+            let mut failed = None;
+            loop {
+                let at = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(tree) = trees.get(at) else {
+                    break;
+                };
+                if let Err(e) = tree.persist_flushes() {
+                    failed.get_or_insert(StorageError::from(e));
+                }
+            }
+            failed.map_or(Ok(()), Err)
+        };
+        let workers = self.barrier_workers.min(trees.len());
+        if workers <= 1 {
+            return barrier_of(0);
+        }
+        std::thread::scope(|scope| {
+            let others: Vec<_> = (1..workers)
+                .map(|worker| scope.spawn(move || barrier_of(worker)))
+                .collect();
+            let mut result = barrier_of(0);
+            for other in others {
+                let joined = other
+                    .join()
+                    .unwrap_or_else(|_| Err(StorageError::Io("a tree barrier panicked".into())));
+                if result.is_ok() {
+                    result = joined;
+                }
+            }
+            result
+        })
     }
 
     /// Make durable what the trees synced only in order: flush the device
@@ -10171,6 +10223,18 @@ impl Deployment {
     /// synced in the trees' mode, durable under a full sync, ordered under a
     /// barrier until [`Self::sync_endpoint_devices`].
     fn flush_memtables_in_order<T: AbstractTree + ?Sized>(&self, tree: &T) -> StorageResult<()> {
+        self.write_memtables_in_order(tree)?;
+        // The barrier: this flush and every one the flush workers left
+        // unsynced reach the manifest before a caller drops the journal they
+        // hold or promises a write. A tree whose flushes are synced has
+        // nothing pending.
+        tree.persist_flushes()?;
+        Ok(())
+    }
+
+    /// [`Self::flush_memtables_in_order`] up to its barrier: the memtables
+    /// sealed, the journal synced, the tables written.
+    fn write_memtables_in_order<T: AbstractTree + ?Sized>(&self, tree: &T) -> StorageResult<()> {
         let lock = tree.get_flush_lock();
         if tree.rotate_memtable().is_some() {
             self.memtable_flushes
@@ -10186,11 +10250,6 @@ impl Deployment {
             // A new table may need compacting.
             self.compaction_wake.notify();
         }
-        // The barrier: this flush and every one the flush workers left
-        // unsynced reach the manifest before a caller drops the journal they
-        // hold or promises a write. A tree whose flushes are synced has
-        // nothing pending.
-        tree.persist_flushes()?;
         Ok(())
     }
 
