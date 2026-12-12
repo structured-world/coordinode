@@ -1105,6 +1105,18 @@ impl LogicalOp {
         )
     }
 
+    /// Whether this statement reports the live operations of the member it
+    /// runs on (its sessions, transactions, change streams): it answers there,
+    /// never on another member, whatever its read preference says, and reads
+    /// no data a fence would have to bring up to date.
+    #[must_use]
+    pub fn inspects_this_member(&self) -> bool {
+        matches!(
+            self,
+            Self::ShowSessions | Self::ShowTransactions | Self::ShowChangeStreams
+        )
+    }
+
     /// The operator's name, as EXPLAIN shows it.
     pub fn operator_name(&self) -> &'static str {
         match self {

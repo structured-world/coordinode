@@ -2535,6 +2535,42 @@ async fn first_unit(
     }
 }
 
+/// `SHOW CHANGE STREAMS` answers on the member it is sent to: a watch open on
+/// a follower is listed there, by a plain statement with the default read
+/// preference, and not on the leader, which delivers no stream.
+#[tokio::test(flavor = "multi_thread")]
+async fn show_change_streams_answers_on_the_member_asked() {
+    let (n1, n2, n3) = three_member_group().await;
+    let written = cypher_write_on(&n1, "CREATE (:Watched {n: 0})")
+        .await
+        .expect("the label");
+    cypher_after_on(&n2, "MATCH (w:Watched) RETURN w.n", written)
+        .await
+        .expect("the follower has applied the label");
+    let mut opened = n2
+        .change_stream_client()
+        .await
+        .subscribe(watch_request(Vec::new(), &["Watched"]))
+        .await
+        .expect("a watch on the follower")
+        .into_inner();
+    tokio::time::timeout(Duration::from_secs(15), opened.message())
+        .await
+        .expect("the start in time")
+        .expect("reads")
+        .expect("the start");
+
+    let here = cypher_on(&n2, "SHOW CHANGE STREAMS")
+        .await
+        .expect("SHOW on the follower");
+    assert_eq!(here.len(), 1, "the follower lists its watch: {here:?}");
+    let there = cypher_on(&n1, "SHOW CHANGE STREAMS")
+        .await
+        .expect("SHOW on the leader");
+    assert!(there.is_empty(), "the leader delivers none: {there:?}");
+    drop((opened, n1, n2, n3));
+}
+
 /// An ordinary watch that leaves before its first batch resumes on another
 /// member from the cursor it started at: the write committed in between
 /// arrives there, once, with nothing older replayed, and is the same

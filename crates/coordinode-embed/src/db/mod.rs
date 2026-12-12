@@ -70,6 +70,23 @@ impl ReadHold {
     }
 }
 
+/// What admitting a statement needs to know before it runs
+/// ([`Database::statement_traits`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StatementTraits {
+    /// It writes: a member that does not lead sends it to the leader rather
+    /// than run it to have consensus refuse it.
+    pub writes: bool,
+    /// It reads a view every modality resolves at one timestamp
+    /// (`read_consistency` `snapshot` or `exact`), which on a replicated
+    /// member stands on its closed bound.
+    pub aligned: bool,
+    /// It reports the live operations of the member it runs on (`SHOW
+    /// SESSIONS`, `SHOW TRANSACTIONS`, `SHOW CHANGE STREAMS`), and answers
+    /// wherever it is sent.
+    pub inspects_this_member: bool,
+}
+
 /// One page of a keyset-resumable server-side cursor.
 ///
 /// A cursor pins `read_ts` once and feeds it back into every subsequent
@@ -3394,25 +3411,18 @@ impl Database {
         })
     }
 
-    /// Whether `query` reads a view every modality resolves at one timestamp
-    /// (`read_consistency` `snapshot` or `exact`), which on a replicated
-    /// member stands on its closed bound; `None` when it does not parse.
-    pub fn statement_reads_aligned_view(&self, query: &str) -> Option<bool> {
+    /// What admitting `query` needs to know before it runs, from one lookup of
+    /// its plan; `None` when the query does not parse, and it fails where it
+    /// runs.
+    pub fn statement_traits(&self, query: &str) -> Option<StatementTraits> {
         let cached = self.cached_plan(query).ok()?;
-        Some(cached.plan.read_consistency.requires_aligned_view())
-    }
-
-    /// Whether `query` writes, known before it runs: a member that does not
-    /// lead sends such a statement to the leader rather than run it to have
-    /// consensus refuse it. `None` when the query does not parse; it fails
-    /// where it runs.
-    pub fn statement_writes(&self, query: &str) -> Option<bool> {
-        let cached = self.cached_plan(query).ok()?;
-        Some(
-            cached
+        Some(StatementTraits {
+            writes: cached
                 .writes
                 .resolve(&|name| self.procedures().writes(name)),
-        )
+            aligned: cached.plan.read_consistency.requires_aligned_view(),
+            inspects_this_member: cached.plan.root.inspects_this_member(),
+        })
     }
 
     /// `query` parsed, validated and lowered, from the plan cache or into

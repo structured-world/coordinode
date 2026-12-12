@@ -69,8 +69,8 @@ pub use db::{
     GranteeName, Intent, LabelConstraint, LabelDeclaration, MAX_SCHEMA_PACKAGE_DECLARATIONS,
     MissingRight, NamespaceRole, PackageConstraint, PeerFailure, Principal, PrincipalId,
     PublishedObject, ReadFenceFailure, Readiness, ResumedIndexBuilds, SchemaPackage,
-    SchemaPublication, SchemaReadiness, StorageFailure, TransactionEnd, TransactionId,
-    TransactionOptions, TriggerDispatchConfig,
+    SchemaPublication, SchemaReadiness, StatementTraits, StorageFailure, TransactionEnd,
+    TransactionId, TransactionOptions, TriggerDispatchConfig,
 };
 #[cfg(feature = "tenancy")]
 pub use db::{DeploymentAdmin, GrantView, RoleView};

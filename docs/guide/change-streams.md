@@ -107,10 +107,17 @@ batch; null when the member does not know what it applied), `credit` (null
 for a server stream) and `waiting` (`credit`, `transport`, `applied` or
 `none`). A batch counts once its transport takes it, not when it is queued;
 a closed stream's row is gone. Delivery is not application: nothing here
-says what the client has applied. A principal sees its namespace's streams,
+says what the client has applied. The statement answers on the member it is
+sent to, whatever its read preference, and lists that member's streams only.
+
+Who sees what follows the caller's identity. A statement run for a
+principal (an embedded host acting for one) sees its namespace's streams,
 and the peer, principal and registration only of its own unless it
 administers the namespace; the deployment's administrator sees every
-namespace. Each member reports its own streams.
+namespace. The server's network connections do not carry an authenticated
+principal yet: a statement sent over them runs as the trusted host and sees
+every stream of the member, with `principal` null. Restrict access to the
+server's ports accordingly.
 
 ## Errors
 

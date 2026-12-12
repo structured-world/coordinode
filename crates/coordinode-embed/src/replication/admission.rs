@@ -93,6 +93,9 @@ pub struct Checked {
     /// The statement reads a view every modality resolves at one timestamp,
     /// which stands on the member's closed bound.
     aligned: bool,
+    /// The statement reports this member's own live operations: it runs
+    /// here, unfenced and never routed.
+    inspects_member: bool,
 }
 
 /// A statement this member may run, with what the fence learned about it.
@@ -278,11 +281,10 @@ impl Admitter {
         let causal = requested.after_ts > 0 || requested.after_position.is_some();
         // Known before it runs, from the parse execution reuses. A query that
         // does not parse runs on and fails there with the richer error.
-        let (writes, aligned, deadline) = {
+        let (traits, deadline) = {
             let database = self.database()?.read();
             (
-                database.statement_writes(query) == Some(true),
-                database.statement_reads_aligned_view(query) == Some(true),
+                database.statement_traits(query),
                 // Its time counts from its admission: every wait below is
                 // within it.
                 database.statement_deadline(
@@ -292,6 +294,16 @@ impl Admitter {
                 ),
             )
         };
+        // A query that does not parse is none of these.
+        let crate::db::StatementTraits {
+            writes,
+            aligned,
+            inspects_this_member: inspects_member,
+        } = traits.unwrap_or(crate::db::StatementTraits {
+            writes: false,
+            aligned: false,
+            inspects_this_member: false,
+        });
 
         // A causal read is bounded by what a majority committed. A LOCAL
         // read promises nothing about majority, so a bound on top of it is
@@ -366,6 +378,7 @@ impl Admitter {
             operation: requested.operation,
             writes,
             aligned,
+            inspects_member,
         })
     }
 
@@ -414,6 +427,16 @@ impl Admitter {
             }
             return Ok(Admission::Run(Box::new(self.admit_standalone(checked))));
         };
+        // A statement reporting this member's live operations answers here:
+        // what it reports lives on this member, and it reads no data a fence
+        // would bring up to date, so no preference or lag sends it elsewhere.
+        if checked.inspects_member {
+            let mut admitted = self.admit_standalone(checked);
+            admitted.served_by_leader = node.current_leader() == Some(node.node_id());
+            admitted.applied_index = node.read_fence().applied_index();
+            admitted.history = node.history();
+            return Ok(Admission::Run(Box::new(admitted)));
+        }
         // A write only the leader can take goes there before anything of it
         // runs here, whatever the read preference says: run here, it would be
         // refused by consensus after doing all its work.
