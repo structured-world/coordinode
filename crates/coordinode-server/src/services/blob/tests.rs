@@ -169,6 +169,139 @@ async fn an_upload_retried_under_its_operation_names_its_blob() {
     );
 }
 
+/// Holds every upload naming an operation once it is admitted until `parties`
+/// of them are, then lets them all publish; removed when dropped.
+struct HeldAfterAdmission;
+
+impl HeldAfterAdmission {
+    fn install(parties: usize) -> Self {
+        let barrier = Arc::new(std::sync::Barrier::new(parties));
+        *coordinode_embed::db::AFTER_UPLOAD_ADMISSION.lock() = Some(Arc::new(move || {
+            barrier.wait();
+        }));
+        Self
+    }
+}
+
+impl Drop for HeldAfterAdmission {
+    fn drop(&mut self) {
+        *coordinode_embed::db::AFTER_UPLOAD_ADMISSION.lock() = None;
+    }
+}
+
+/// Upload `first` and `second` at once over gRPC under one operation, both
+/// admitted before either publishes. Returns each answer and the service.
+async fn race_one_operation(
+    first: Vec<u8>,
+    second: Vec<u8>,
+) -> (
+    [Result<graph::UploadBlobResponse, tonic::Status>; 2],
+    BlobServiceImpl,
+    tempfile::TempDir,
+) {
+    use graph::blob_service_client::BlobServiceClient;
+    use tokio_stream::wrappers::TcpListenerStream;
+
+    let (service, database, dir) = open_service();
+    let issuer = database
+        .read()
+        .enroll_issuer(IssuerId([0x62; 16]))
+        .expect("enroll");
+    let descriptor = issuer.next().expect("descriptor");
+    let reference = crate::proto::operation::OperationRef {
+        issuer: descriptor.op.issuer.0.to_vec(),
+        incarnation: descriptor.op.incarnation,
+        sequence: descriptor.op.sequence,
+        deployment: descriptor.deployment.as_bytes().to_vec(),
+    };
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("local_addr");
+    let served = BlobServiceImpl::new(Arc::clone(&database));
+    tokio::spawn(
+        tonic::transport::Server::builder()
+            .add_service(graph::blob_service_server::BlobServiceServer::new(served))
+            .serve_with_incoming(TcpListenerStream::new(listener)),
+    );
+    let channel = tonic::transport::Endpoint::from_shared(format!("http://{addr}"))
+        .expect("endpoint")
+        .connect()
+        .await
+        .expect("connect");
+    let call = |data: Vec<u8>| {
+        let mut client = BlobServiceClient::new(channel.clone());
+        let parts: Vec<graph::BlobChunk> = messages(&data, Some(reference.clone()))
+            .into_iter()
+            .map(|part| part.expect("part"))
+            .collect();
+        async move {
+            let mut request = tonic::Request::new(tokio_stream::iter(parts));
+            request.metadata_mut().insert(
+                crate::services::namespace::NAMESPACE_HEADER,
+                coordinode_core::namespace::DEFAULT_NAMESPACE
+                    .parse()
+                    .expect("namespace header"),
+            );
+            client
+                .upload_blob(request)
+                .await
+                .map(tonic::Response::into_inner)
+        }
+    };
+
+    let held = HeldAfterAdmission::install(2);
+    let answers = tokio::join!(call(first), call(second));
+    drop(held);
+    ([answers.0, answers.1], service, dir)
+}
+
+/// Two attempts of one upload operation both admitted before either
+/// publishes: one publishes, and the other is told the operation settled
+/// with the outcome it has, never a server failure. Same bytes: the original
+/// blob, intent the same. Other bytes of the same length: intent differs,
+/// and those bytes are stored nowhere. Either way one blob, the winner's
+/// bytes read back, and the loser's staged upload is given up.
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_attempts_of_one_upload_publish_once_and_report_the_outcome() {
+    let original = vec![0x41_u8; 300_000];
+    let mut other = original.clone();
+    other[150_000] = 0x42;
+    for (second, differs) in [(original.clone(), false), (other, true)] {
+        let ([a, b], service, _dir) = race_one_operation(original.clone(), second.clone()).await;
+        let (stored, refused, stored_bytes) = match (a, b) {
+            (Ok(stored), Err(refused)) => (stored, refused, original.clone()),
+            (Err(refused), Ok(stored)) => (stored, refused, second.clone()),
+            other => panic!("one attempt publishes, one is refused: {other:?}"),
+        };
+        assert_eq!(
+            refused.code(),
+            tonic::Code::FailedPrecondition,
+            "differs={differs}: {refused:?}"
+        );
+        let info = tonic_types::StatusExt::get_details_error_info(&refused).expect("error info");
+        assert_eq!(info.reason, "OPERATION_SETTLED", "differs={differs}");
+        let field = |name: &str| info.metadata.get(name).map(String::as_str);
+        assert_eq!(field("outcome"), Some("COMMITTED"), "differs={differs}");
+        assert_eq!(
+            field("intent_differs"),
+            Some(if differs { "true" } else { "false" })
+        );
+        assert_eq!(field("blob_id"), Some(stored.blob_id.as_str()));
+        assert_eq!(
+            download(&service, &stored.blob_id).await.expect("read"),
+            stored_bytes,
+            "differs={differs}: the published bytes read back"
+        );
+        let status = own(&service).read().blob_gc_status().expect("gc status");
+        assert_eq!(
+            status.staged_uploads, 0,
+            "differs={differs}: the loser's staged upload was given up"
+        );
+    }
+}
+
 /// An operation named on a later message than the first is refused.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_operation_on_a_later_message_is_refused() {

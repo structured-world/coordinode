@@ -206,6 +206,8 @@ impl Database {
                 let intent = upload_intent(data);
                 // The host's own upload: no principal's issuer to check.
                 self.admit_operation(None, descriptor, &intent)?;
+                #[cfg(any(test, feature = "test-hooks"))]
+                after_upload_admission();
                 (
                     BlobId::for_operation(descriptor),
                     Some((descriptor.op, intent)),
@@ -213,15 +215,27 @@ impl Database {
             }
             None => (BlobId::fresh(self.oracle.next().as_raw()), None),
         };
-        let outcome = store
-            .put(
-                &id.owner_key(),
-                SharingScope::STORE,
-                data,
-                OwnerWrite::Create,
-                bound,
-            )
-            .map_err(blob_error)?;
+        let outcome = match store.put(
+            &id.owner_key(),
+            SharingScope::STORE,
+            data,
+            OwnerWrite::Create,
+            bound,
+        ) {
+            Ok(outcome) => outcome,
+            // Another attempt of the operation published while this one was
+            // past admission: its owner record committed with the
+            // operation's, so admission now tells this attempt the outcome
+            // it has, and whether its bytes are the ones stored. Should it
+            // still admit, the collision is not proven to be the operation's.
+            Err(BlobError::OwnerExists) => {
+                if let (Some(descriptor), Some((_, intent))) = (operation, bound.as_ref()) {
+                    self.admit_operation(None, descriptor, intent)?;
+                }
+                return Err(blob_error(BlobError::OwnerExists));
+            }
+            Err(e) => return Err(blob_error(e)),
+        };
         Ok(UploadedBlob {
             id,
             record: outcome.record,
@@ -276,6 +290,27 @@ impl Database {
              other members"
                 .into(),
         ))
+    }
+}
+
+/// A step every upload naming an operation runs once the operation is
+/// admitted and before anything is published: the window two attempts of one
+/// operation race in. A test installs it and removes it when done.
+#[cfg(any(test, feature = "test-hooks"))]
+pub type UploadAdmittedHook = Arc<dyn Fn() + Send + Sync>;
+
+/// The step [`UploadAdmittedHook`] names, run by every admitted upload while
+/// it is installed.
+#[cfg(any(test, feature = "test-hooks"))]
+pub static AFTER_UPLOAD_ADMISSION: parking_lot::Mutex<Option<UploadAdmittedHook>> =
+    parking_lot::Mutex::new(None);
+
+#[cfg(any(test, feature = "test-hooks"))]
+fn after_upload_admission() {
+    // Cloned out first: the step may block until another upload runs it too.
+    let hook = AFTER_UPLOAD_ADMISSION.lock().clone();
+    if let Some(hook) = hook {
+        hook();
     }
 }
 

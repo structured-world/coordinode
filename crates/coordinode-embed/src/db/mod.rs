@@ -5337,6 +5337,8 @@ mod state_cut;
 #[cfg(feature = "tenancy")]
 pub use access::{CatalogScope, DeploymentAdmin, GrantView, RoleView};
 pub use after_commit::{AfterCommitDispatchReport, TriggerDispatchConfig};
+#[cfg(any(test, feature = "test-hooks"))]
+pub use blob::{AFTER_UPLOAD_ADMISSION, UploadAdmittedHook};
 pub use blob::{BlobId, GroupMembers, UploadedBlob};
 pub use catalog::{ConstraintDeclaration, LabelConstraint};
 pub use changes::{ChangeFollower, ChangeInterest, ChangePage};
