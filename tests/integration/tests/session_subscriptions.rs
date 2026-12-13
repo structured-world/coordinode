@@ -427,6 +427,80 @@ async fn a_registration_out_of_credit_is_cancelled_beside_an_ordinary_watch() {
     proc.stop().await;
 }
 
+/// In one long-lived session, opens refused under distinct request IDs
+/// leave nothing behind: once each refusal is seen, credit for its ID gets
+/// the same NOT_FOUND as credit for an ID never used, and a valid watch on
+/// the same session goes on receiving writes. Bug prevented: a refused open
+/// keeping a per-request entry the client would have to cancel, so a long
+/// session accumulated them.
+#[tokio::test(flavor = "multi_thread")]
+async fn refused_opens_leave_nothing_on_a_long_session() {
+    let proc = CoordinodeProcess::start().await;
+    let mut s = Session::open(&proc).await;
+    s.send(1, ordinary_watch(1_000)).await;
+    assert!(
+        matches!(s.answer(1, |_| {}).await, Event::Subscribed(_)),
+        "the valid watch opens"
+    );
+    let (unknown, _) = {
+        s.send(
+            2,
+            client_frame::Op::Credit(Credit {
+                target_request_id: 999,
+                events: 1,
+            }),
+        )
+        .await;
+        error_of(&s.answer(2, |_| {}).await)
+    };
+    assert_eq!(unknown, tonic::Code::NotFound as i32);
+
+    for request_id in 10..20 {
+        // A cursor no history wrote: refused before anything opens.
+        s.send(
+            request_id,
+            client_frame::Op::Subscribe(Subscribe {
+                request: Some(SubscribeRequest {
+                    cursor: vec![0xff; 16],
+                    interest: None,
+                    consumer_id: String::new(),
+                    incarnation: 0,
+                    retention: None,
+                }),
+                credit: 10,
+            }),
+        )
+        .await;
+        let (code, _) = error_of(&s.answer(request_id, |_| {}).await);
+        assert_ne!(code, 0, "the open is refused");
+        s.send(
+            100 + request_id,
+            client_frame::Op::Credit(Credit {
+                target_request_id: request_id,
+                events: 1,
+            }),
+        )
+        .await;
+        let (code, _) = error_of(&s.answer(100 + request_id, |_| {}).await);
+        assert_eq!(
+            code, unknown,
+            "credit for a refused open is credit for nothing"
+        );
+    }
+
+    let mut after = Vec::new();
+    s.run(300, "CREATE (:Item {n: 7})", &mut after).await;
+    while let Some(frame) = s.next(Duration::from_millis(500)).await {
+        after.push(frame);
+    }
+    assert!(
+        after.iter().any(|f| f.request_id == 1 && puts_an_item(f)),
+        "the valid watch goes on receiving writes"
+    );
+    drop(s);
+    proc.stop().await;
+}
+
 /// The driver's subscription drains a backlog larger than its window by
 /// granting credit as batches are taken, each node written arriving as a
 /// node put, and a subscription resumed after an acknowledgement starts
