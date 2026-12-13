@@ -2644,3 +2644,174 @@ async fn a_watch_left_before_its_first_batch_resumes_on_another_member() {
     assert_eq!(here.units, there.units, "the same logical event");
     drop((resumed, again, n1, n2, n3));
 }
+
+/// One Session on a member: frames go out on `tx`, come back on `inbound`.
+struct MemberSession {
+    tx: tokio::sync::mpsc::Sender<coordinode_integration::proto::session::ClientFrame>,
+    inbound: tonic::Streaming<coordinode_integration::proto::session::ServerFrame>,
+}
+
+impl MemberSession {
+    async fn open(node: &CoordinodeProcess) -> Self {
+        use coordinode_integration::proto::session::session_service_client::SessionServiceClient;
+        let channel = tonic::transport::Endpoint::from_shared(node.endpoint())
+            .expect("endpoint")
+            .connect()
+            .await
+            .expect("connect");
+        let (tx, rx) = tokio::sync::mpsc::channel(32);
+        let inbound = SessionServiceClient::with_interceptor(
+            channel,
+            coordinode_integration::harness::NameNamespace,
+        )
+        .session(tokio_stream::wrappers::ReceiverStream::new(rx))
+        .await
+        .expect("open session")
+        .into_inner();
+        Self { tx, inbound }
+    }
+
+    async fn send(
+        &self,
+        request_id: u64,
+        op: coordinode_integration::proto::session::client_frame::Op,
+    ) {
+        self.tx
+            .send(coordinode_integration::proto::session::ClientFrame {
+                request_id,
+                op: Some(op),
+            })
+            .await
+            .expect("send frame");
+    }
+
+    /// The next frame, or `None` when none arrives within `within`.
+    async fn next(
+        &mut self,
+        within: Duration,
+    ) -> Option<coordinode_integration::proto::session::ServerFrame> {
+        tokio::time::timeout(within, self.inbound.message())
+            .await
+            .ok()
+            .map(|frame| frame.expect("frame").expect("session open"))
+    }
+}
+
+/// The same through the Session: a watch opened on a follower with no credit
+/// is answered with the cursor it starts at before any data; the session
+/// leaves, a write commits, and a watch on another member from that cursor
+/// sends nothing until credit arrives, then the write, once, nothing older,
+/// the same unit the server stream delivers from that cursor. No
+/// registration and no acknowledgement on the way.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_watch_left_before_its_first_batch_resumes_on_another_member() {
+    use coordinode_integration::proto::replication::{ChangeAction, ChangeUnit, logical_change};
+    use coordinode_integration::proto::session::server_frame::Event;
+    use coordinode_integration::proto::session::{Credit, Subscribe, client_frame};
+
+    let watch = |cursor: Vec<u8>| {
+        client_frame::Op::Subscribe(Subscribe {
+            request: Some(watch_request(cursor, &["Watched"])),
+            credit: 0,
+        })
+    };
+    let (n1, n2, n3) = three_member_group().await;
+    let before = cypher_write_on(&n1, "CREATE (:Watched {n: 0})")
+        .await
+        .expect("a write before the watch");
+    cypher_after_on(&n2, "MATCH (w:Watched) RETURN w.n", before)
+        .await
+        .expect("the member opened on has applied the label");
+
+    // Opened on a follower with no credit: the answer carries the start.
+    let mut first = MemberSession::open(&n2).await;
+    first.send(1, watch(Vec::new())).await;
+    let start = loop {
+        let frame = first
+            .next(Duration::from_secs(15))
+            .await
+            .expect("the open is answered without credit");
+        match (frame.request_id, frame.event) {
+            (1, Some(Event::Subscribed(sub))) => {
+                assert_eq!(sub.incarnation, 0, "an ordinary watch registers nothing");
+                break sub.cursor;
+            }
+            (1, other) => panic!("expected Subscribed, got {other:?}"),
+            _ => {}
+        }
+    };
+    assert!(!start.is_empty(), "the start cursor comes with the answer");
+    drop(first);
+
+    let written = cypher_write_on(&n1, "CREATE (:Watched {n: 7})")
+        .await
+        .expect("the write while the watch is away");
+    cypher_after_on(&n3, "MATCH (w:Watched) RETURN w.n", written)
+        .await
+        .expect("the member resumed on has applied the write");
+
+    let mut resumed = MemberSession::open(&n3).await;
+    resumed.send(1, watch(start.clone())).await;
+    let mut units: Vec<ChangeUnit> = Vec::new();
+    let mut subscribed = false;
+    // Without credit nothing but the answer arrives.
+    while let Some(frame) = resumed.next(Duration::from_millis(500)).await {
+        match (frame.request_id, frame.event) {
+            (1, Some(Event::Subscribed(sub))) => {
+                assert_eq!(sub.incarnation, 0);
+                subscribed = true;
+            }
+            (1, Some(Event::ChangeEvents(batch))) => panic!("a batch without credit: {batch:?}"),
+            (1, other) => panic!("the resume is refused: {other:?}"),
+            _ => {}
+        }
+    }
+    assert!(subscribed, "the resume is answered");
+    resumed
+        .send(
+            2,
+            client_frame::Op::Credit(Credit {
+                target_request_id: 1,
+                events: 1_000,
+            }),
+        )
+        .await;
+    // Everything the credit releases, until the stream is quiet.
+    while let Some(frame) = resumed.next(Duration::from_secs(2)).await {
+        match (frame.request_id, frame.event) {
+            (1, Some(Event::ChangeEvents(batch))) => {
+                units.extend(batch.batch.expect("a batch").units);
+            }
+            (1 | 2, Some(other)) => panic!("the resumed watch ended: {other:?}"),
+            _ => {}
+        }
+    }
+    let with_events: Vec<_> = units.iter().filter(|u| !u.events.is_empty()).collect();
+    assert_eq!(with_events.len(), 1, "the one write, once: {units:?}");
+    let unit = with_events[0];
+    assert_eq!(unit.commit_ts, written, "the write made while away");
+    assert_ne!(unit.commit_ts, before, "not the earlier write");
+    assert_eq!(unit.events.len(), 1, "{unit:?}");
+    assert_eq!(unit.events[0].action, ChangeAction::Put as i32);
+    assert!(
+        matches!(unit.events[0].target, Some(logical_change::Target::Node(_))),
+        "{unit:?}"
+    );
+
+    // The server stream delivers the same unit from the same cursor.
+    let mut streamed = n2
+        .change_stream_client()
+        .await
+        .subscribe(watch_request(start, &["Watched"]))
+        .await
+        .expect("the server stream opens from the cursor")
+        .into_inner();
+    let there = loop {
+        let batch = first_unit(&mut streamed).await;
+        if let Some(found) = batch.units.into_iter().find(|u| !u.events.is_empty()) {
+            break found;
+        }
+    };
+    assert_eq!(&there, unit, "the same logical event");
+    drop((resumed, streamed, n1, n2, n3));
+}
