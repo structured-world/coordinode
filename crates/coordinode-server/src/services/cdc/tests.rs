@@ -3048,6 +3048,28 @@ async fn an_ordinary_watch_opens_without_registering_and_writes_nothing() {
         before,
         "the watch's end wrote to the log"
     );
+
+    // Resumed from the cursor it was handed, then left again: still a read.
+    let resumed = service
+        .subscribe(named(SubscribeRequest {
+            cursor: opened.cursor,
+            ..resume("", 0)
+        }))
+        .await
+        .expect("the watch resumes from its cursor")
+        .into_inner();
+    tokio::time::sleep(2 * window).await;
+    drop(resumed);
+    tokio::time::sleep(2 * window).await;
+    assert_eq!(
+        pipeline.entered.load(Ordering::Acquire),
+        before,
+        "the watch's resume or end wrote to the log"
+    );
+    assert!(
+        registry.list_consumers().is_empty(),
+        "a resumed ordinary watch registered a consumer"
+    );
 }
 
 /// The log indexes the session frames in `rx` carry for `request_id`, read
@@ -3069,6 +3091,58 @@ async fn session_units(
         }
     }
     indexes
+}
+
+/// A member that has not yet applied up to a valid cursor waits for its
+/// apply instead of declaring the history lost: the watch reports no error
+/// while the member is behind, and reads on from the cursor once it catches
+/// up. Bug prevented: a lagging member refusing a cursor another member
+/// handed out as lost history, sending the client to resync for nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_member_behind_a_valid_cursor_waits_instead_of_declaring_it_lost() {
+    let oplog_dir = tempfile::tempdir().expect("oplog dir");
+    let floor = write_oplog(oplog_dir.path(), 6);
+    let applied_to = Arc::new(AtomicU64::new(3));
+    let frontier: AppliedFrontier = {
+        let applied_to = Arc::clone(&applied_to);
+        Arc::new(move || applied_to.load(Ordering::Acquire))
+    };
+    let (applied, signal) = tokio::sync::watch::channel(3);
+    let f = fixture(
+        vec![oplog_dir.path().to_path_buf()],
+        floor,
+        frontier,
+        Some(signal),
+        RegistryTuning::default(),
+    );
+    let mut stream = f
+        .service
+        .subscribe(named(SubscribeRequest {
+            cursor: f.cursor_at(5),
+            ..resume("", 0)
+        }))
+        .await
+        .expect("a cursor past the member's apply is not refused")
+        .into_inner();
+    // Behind the cursor: no error and no event, only (at most) the start.
+    while let Some(item) = tokio::time::timeout(Duration::from_millis(500), stream.next())
+        .await
+        .ok()
+        .flatten()
+    {
+        let batch = item.expect("no error while the member is behind");
+        assert!(
+            batch.units.is_empty(),
+            "nothing past the cursor yet: {batch:?}"
+        );
+    }
+    applied_to.store(6, Ordering::Release);
+    applied.send(6).expect("signal");
+    assert_eq!(
+        next_units(&mut stream, 1, Duration::from_secs(5)).await,
+        [5],
+        "caught up, the watch reads on from its cursor"
+    );
 }
 
 /// Two ordinary watches of one shard progress apart: one out of credit
