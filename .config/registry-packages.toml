@@ -13,12 +13,17 @@ packages = [
 ]
 
 [bindings]
+# Every file a crate takes from its build output: the generated Rust and the
+# descriptor sets its servers name their methods from (`include_bytes!`).
 coordinode-raft = [
   "coordinode.v1.replication.rs",
   "coordinode.internode.rs",
   "coordinode.internode.routing.rs",
+  "raft.descriptor.bin",
+  "handshake.descriptor.bin",
+  "routing.descriptor.bin",
 ]
-coordinode-replicate = ["coordinode.v1.replication.rs"]
+coordinode-replicate = ["coordinode.v1.replication.rs", "transfer.descriptor.bin"]
 coordinode-client = [
   "coordinode.v1.common.rs",
   "coordinode.v1.graph.rs",
