@@ -1536,10 +1536,8 @@ impl SegmentWriter {
         Ok(self.sync_handle.insert(handle).clone())
     }
 
-    /// Seal the segment: write the 32-byte footer, flush, and fsync.
-    ///
-    /// Returns the path of the sealed file.
-    pub fn seal(mut self) -> StorageResult<PathBuf> {
+    /// Write the 32-byte footer and hand it to the kernel.
+    fn write_footer_out(&mut self) -> StorageResult<()> {
         let footer = SegmentFooter {
             entry_count: self.entry_count,
             first_ts: self.first_ts,
@@ -1555,7 +1553,25 @@ impl SegmentWriter {
         }
         write_footer(&mut self.file, &footer)
             .map_err(|e| StorageError::Io(format!("write footer: {e}")))?;
-        self.flush_buffer()?;
+        self.flush_buffer()
+    }
+
+    /// Seal the segment of a log that closes with every entry it
+    /// acknowledged synced already: the footer goes to the kernel without a
+    /// sync of its own. A crash that loses it leaves a segment the open cuts
+    /// back to its complete entries and seals again; a rotation, which lists
+    /// the segment as sealed at once, syncs it ([`Self::seal`]).
+    pub(crate) fn seal_at_close(mut self) -> StorageResult<()> {
+        self.write_footer_out()?;
+        self.settle_charge();
+        Ok(())
+    }
+
+    /// Seal the segment: write the 32-byte footer, flush, and fsync.
+    ///
+    /// Returns the path of the sealed file.
+    pub fn seal(mut self) -> StorageResult<PathBuf> {
+        self.write_footer_out()?;
         // Also sync on seal — the footer must be durable before we remove
         // the active-writer reference and add the path to sealed[].
         sync_file(self.file.get_ref(), self.sync)

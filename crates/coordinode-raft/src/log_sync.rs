@@ -455,6 +455,11 @@ impl Shared {
                     "raft log write or sync failed; no append is acknowledged from here until the log is reopened"
                 );
                 queue.failed = Some(e.clone());
+                // The segment's tail is unknown: the log stops, so closing it
+                // leaves the tail for the open to recover rather than seal.
+                if let Ok(mut oplog) = self.oplog.lock() {
+                    oplog.stop_after_failed_sync(e);
+                }
                 // Nothing more reaches the segments: release every waiter.
                 self.written_tx.send_replace(Some(u64::MAX));
             }

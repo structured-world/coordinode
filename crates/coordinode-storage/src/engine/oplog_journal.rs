@@ -536,6 +536,9 @@ impl EmbeddedOplog {
             error = %reason,
             "oplog journal sync failed; the store takes no more writes until reopened"
         );
+        // The segment's tail is unknown: its log stops, so closing it leaves
+        // the tail for the open to recover rather than seal.
+        self.manager.stop_after_failed_sync(&reason);
         self.failed.get_or_insert(reason);
         e
     }

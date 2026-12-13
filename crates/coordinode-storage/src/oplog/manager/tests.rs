@@ -1096,6 +1096,95 @@ fn reopen_after_crash_mid_seal_recovers_the_segment() {
     assert_eq!(indexes_of(&entries), vec![0, 1, 2, 3]);
 }
 
+/// The time dropping a manager holding four flushed entries takes while
+/// every sync takes `stall_ms`, `ack_only_synced` saying whether its owner
+/// acknowledges only synced entries; the segment it leaves.
+fn drop_under_stalled_syncs(
+    dir: &Path,
+    ack_only_synced: bool,
+    stall_ms: u64,
+) -> (std::time::Duration, PathBuf) {
+    use std::sync::atomic::Ordering;
+    let mut mgr = OplogManager::open(dir, 0, 64 * 1024 * 1024, 50, 3600).expect("open");
+    if ack_only_synced {
+        mgr = mgr.acknowledging_only_synced();
+    }
+    for i in 0..4u64 {
+        mgr.append(&make_entry(i, 100 + i)).expect("append");
+    }
+    mgr.flush().expect("flush");
+    crate::oplog::segment::SYNC_STALL_MS.store(stall_ms, Ordering::Relaxed);
+    let started = std::time::Instant::now();
+    drop(mgr);
+    let took = started.elapsed();
+    crate::oplog::segment::SYNC_STALL_MS.store(0, Ordering::Relaxed);
+    (took, segment_path(dir, 0))
+}
+
+/// A log whose owner acknowledges an entry only once it is synced seals its
+/// active segment on drop without waiting on a sync: what it acknowledged
+/// is durable, and an open cuts away a footer a crash lost and seals the
+/// segment again (see `reopen_after_crash_mid_seal_recovers_the_segment`).
+/// On a disk whose syncs take a second, every stop waited one more here.
+#[test]
+fn a_dropped_manager_seals_without_waiting_on_a_sync() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (took, path) = drop_under_stalled_syncs(dir.path(), true, 2_000);
+    assert!(
+        took < std::time::Duration::from_secs(1),
+        "the drop waited {took:?} on a sync"
+    );
+    assert_eq!(
+        SegmentWriter::inspect_tail(&path, 0).expect("inspect"),
+        TailState::Sealed,
+        "the drop sealed the segment"
+    );
+    assert_eq!(reopened_indices(dir.path()), vec![0, 1, 2, 3]);
+}
+
+/// A log whose owner may acknowledge an entry before it is synced still
+/// syncs as it closes: a clean close makes durable what it acknowledged.
+#[test]
+fn a_log_acknowledging_before_its_sync_syncs_as_it_closes() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (took, path) = drop_under_stalled_syncs(dir.path(), false, 300);
+    assert!(
+        took >= std::time::Duration::from_millis(300),
+        "the close synced: it took {took:?}"
+    );
+    assert_eq!(
+        SegmentWriter::inspect_tail(&path, 0).expect("inspect"),
+        TailState::Sealed
+    );
+    assert_eq!(reopened_indices(dir.path()), vec![0, 1, 2, 3]);
+}
+
+/// A log stopped after a sync its owner ran outside it failed is not sealed
+/// as it closes, its segment still open: no footer vouches for a tail whose
+/// durability is unknown. The open recovers the segment's complete entries.
+#[test]
+fn a_log_stopped_by_a_failed_sync_is_left_unsealed() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    {
+        let mut mgr = OplogManager::open(dir.path(), 0, 64 * 1024 * 1024, 50, 3600)
+            .expect("open")
+            .acknowledging_only_synced();
+        for i in 0..4u64 {
+            mgr.append(&make_entry(i, 100 + i)).expect("append");
+        }
+        mgr.flush().expect("flush");
+        mgr.stop_after_failed_sync("injected");
+        assert!(mgr.current.is_some(), "the segment is still open");
+    }
+    let path = segment_path(dir.path(), 0);
+    assert_ne!(
+        SegmentWriter::inspect_tail(&path, 0).expect("inspect"),
+        TailState::Sealed,
+        "a stopped log was sealed"
+    );
+    assert_eq!(reopened_indices(dir.path()), vec![0, 1, 2, 3]);
+}
+
 /// A purge that fails on one segment keeps every segment it has not removed:
 /// the manager used to empty its list before the failure and then forgot
 /// segments still on disk, so later reads and purges skipped them.
