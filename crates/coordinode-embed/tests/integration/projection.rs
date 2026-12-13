@@ -374,3 +374,161 @@ fn a_fragment_after_a_skipped_one_is_refused() {
     assert!(!called);
     assert_eq!(stands(&dst, "people"), before);
 }
+
+/// The scope changes among `units`: each one's type label and activation.
+fn scope_changes(units: &[UnitChanges]) -> Vec<(u32, u64)> {
+    units
+        .iter()
+        .flat_map(|u| &u.events)
+        .filter_map(|e| match e.target {
+            OwnedTarget::Scope { label, activation } => Some((label.get(), activation)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A projection copying the nodes in `Thing`'s scope receives an activation
+/// of `Task IMPLIES (Thing)`: an unchanged `Task` row enters the scope with
+/// no node event, so the host reconciles the type's nodes itself. While the
+/// reconciliation fails, the published copy and the progress stay before the
+/// activation; the next attempt copies the row and moves past it. Read
+/// again from the saved cursor after the table is dropped and created
+/// again, its old row versions collected and the source reopened, the
+/// activation keeps the type label and the identity it was committed with,
+/// not the table that now has the name.
+#[test]
+fn a_scope_change_is_reconciled_or_held_and_keeps_its_identity() {
+    use coordinode_core::txn::timestamp::Timestamp;
+    use coordinode_storage::engine::partition::Partition;
+
+    let src_dir = tempfile::tempdir().expect("tempdir");
+    let dst_dir = tempfile::tempdir().expect("tempdir");
+    let mut dst = Database::open(dst_dir.path()).expect("open destination");
+    let thing = ChangeInterest {
+        labels: Some(vec!["Thing".to_string()]),
+        edge_types: None,
+        blobs: false,
+    };
+    let (saved, committed) = {
+        let mut src = Database::open(src_dir.path()).expect("open source");
+        src.set_retention_window(std::time::Duration::from_secs(2));
+        for statement in [
+            "CREATE NODE TYPE Thing WITH (title: STRING)",
+            "CREATE TABLE Task (id BIGINT PRIMARY KEY, title STRING)",
+            "CREATE (:Task {id: 1, title: 't'})",
+        ] {
+            run(&mut src, statement);
+        }
+        let start = src.change_cursor(&thing).expect("cursor");
+        dst.start_projection("things", &start).expect("start");
+        run(&mut src, "ALTER NODE TYPE Task SET IMPLIES (Thing)");
+        let batch = read(&src, &start);
+        let committed = scope_changes(&batch.units);
+        assert_eq!(committed.len(), 1, "one activation: {:?}", batch.units);
+        let activated_at = batch
+            .units
+            .iter()
+            .find(|u| !scope_changes(std::slice::from_ref(u)).is_empty())
+            .expect("the activation's unit")
+            .commit_ts;
+
+        // The host cannot reconcile yet: nothing is published, the progress
+        // stays before the activation.
+        let failed = dst.apply_changes("things", &batch, |_, unit| {
+            if scope_changes(std::slice::from_ref(unit)).is_empty() {
+                Ok(())
+            } else {
+                Err(DatabaseError::Other("the source is out of reach".into()))
+            }
+        });
+        assert!(failed.is_err());
+        let copies = |dst: &mut Database| {
+            dst.execute_cypher("MATCH (c:Copy) RETURN c.title AS title")
+                .expect("copies")
+                .len()
+        };
+        assert_eq!(copies(&mut dst), 0, "nothing published");
+        let held = dst
+            .projection_progress("things")
+            .expect("read")
+            .expect("kept");
+        assert_eq!(held.applied, start, "held before the activation");
+        assert_eq!(held.received, start);
+
+        // It reconciles the type's nodes: the unchanged row is copied.
+        let titles: Vec<Value> = src
+            .execute_cypher("MATCH (n:Thing) RETURN n.title AS title")
+            .expect("the scope now")
+            .into_iter()
+            .map(|row| row.get("title").cloned().expect("title"))
+            .collect();
+        let applied = dst
+            .apply_changes("things", &batch, |tx, unit| {
+                if !scope_changes(std::slice::from_ref(unit)).is_empty() {
+                    for title in &titles {
+                        let params = HashMap::from([("title".to_string(), title.clone())]);
+                        tx.execute("MERGE (:Copy {title: $title})", Some(params))?;
+                    }
+                }
+                Ok(())
+            })
+            .expect("reconciled");
+        assert_eq!(applied.applied, batch.cursor, "past the activation");
+        assert_eq!(copies(&mut dst), 1, "the unchanged row");
+
+        // The table goes and comes back under its name; the row versions
+        // of the activation's time are collected.
+        for statement in [
+            "MATCH (n:Task) DELETE n",
+            "DROP TABLE Task",
+            "CREATE TABLE Task (id BIGINT PRIMARY KEY, title STRING)",
+        ] {
+            run(&mut src, statement);
+        }
+        let oracle = src
+            .engine()
+            .oracle()
+            .expect("embedded engine has an oracle");
+        oracle.advance_to(Timestamp::from_raw(oracle.current().as_raw() + 10_000_000));
+        run(&mut src, "CREATE (:Thing {title: 'later'})");
+        for part in [Partition::Node, Partition::Schema, Partition::Idx] {
+            src.engine().force_compaction(part).expect("compact");
+        }
+        // The rows as they stood at the activation are no longer readable.
+        let read = src.execute_cypher(&format!(
+            "MATCH (n:Thing) RETURN n.title AS title AS OF TIMESTAMP {activated_at}"
+        ));
+        assert!(
+            matches!(&read, Err(DatabaseError::OutsideRetention { .. })),
+            "the activation's row versions are collected: {read:?}"
+        );
+        (start.to_bytes(), committed)
+    };
+    let src = Database::open(src_dir.path()).expect("reopen source");
+    let saved = ChangeCursor::from_bytes(&saved).expect("cursor bytes");
+    let budget = QueryBudget::new(1 << 24);
+    let replayed = src
+        .read_changes(&saved, 64, &budget, None)
+        .expect("replay")
+        .batch()
+        .clone();
+    let replayed = scope_changes(&replayed.units);
+    assert_eq!(
+        replayed.first(),
+        committed.first(),
+        "the activation as committed: {replayed:?}"
+    );
+    let task_now = src
+        .change_cursor(&ChangeInterest {
+            labels: Some(vec!["Task".to_string()]),
+            edge_types: None,
+            blobs: false,
+        })
+        .expect("cursor");
+    let task_now = task_now.interest().labels().expect("labels")[0];
+    assert_ne!(
+        task_now.get(),
+        committed[0].0,
+        "the table declared again is another label"
+    );
+}
