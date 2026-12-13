@@ -392,45 +392,31 @@ async fn a_refresh_then_acknowledge_consumer_publishes_before_it_acknowledges() 
 }
 
 /// An ordinary copy kept by a plain watch (an interest and a cursor, no
-/// registration, no acknowledgement) whose reads go through a member held
-/// behind consensus. The baseline, read there bounded by the last write
-/// before the watch opened, holds that row; each batch is refreshed there
-/// bounded by its commits, so a row written while it lags arrives and a
-/// deleted one leaves. A refresh no member can serve publishes nothing:
-/// the copy and its cursor stay, and no stale empty answer removes a row.
-/// Stopped there and reopened from the published cursor, the watch
-/// delivers the same unit again, and the row written before it opened is
-/// still in the copy with its first value.
+/// registration, no acknowledgement) whose reader reaches the group only
+/// through a member cut off from consensus before anything is written, so
+/// its own state never holds the rows. The baseline is the copy's ordinary
+/// one, a linearizable read with no token of the writer's; each batch is
+/// refreshed bounded by the commits it delivered, so a row written while
+/// the member lags arrives and a deleted one leaves. Success and failure go
+/// through one publication of the copy with its cursor: while no member
+/// with room can serve a refresh, the pair published before stays, no stale
+/// empty answer removes a row, and the watch reopened from that cursor
+/// delivers the same unit again.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_ordinary_copy_refreshed_through_a_lagging_member_keeps_its_rows() {
     use coordinode_client::{
-        CausalToken, ChangeUnit, ClientError, CoordinodeClient, ReadPreference, Row,
+        CausalToken, ChangeUnit, ClientError, CoordinodeClient, Cursor, ReadPreference, Row,
         SubscribeOptions, Value,
     };
-    use std::collections::BTreeMap;
-    use std::collections::HashMap;
+    use coordinode_embed::replication::routing::{CommandSlots, SlotCount};
+    use std::collections::{BTreeMap, HashMap};
 
-    let members = three_members().await;
-    let (leader_port, near_port) = (members[0].1, members[2].1);
-    let url = |port: u16| format!("http://127.0.0.1:{port}");
-    let connect = |endpoint: String| async move {
-        CoordinodeClient::builder(endpoint)
-            .namespace("default")
-            .build()
-            .await
-            .unwrap()
-    };
-    let mut writer = connect(url(leader_port)).await;
-    let mut watcher = connect(url(leader_port)).await;
-    // A refresh that cannot be served ends within its statement time.
-    let mut reader = CoordinodeClient::builder(url(near_port))
-        .namespace("default")
-        .endpoints([url(leader_port)])
-        .transport(coordinode_client::Transport::Unary)
-        .statement_timeout(Duration::from_secs(3))
-        .build()
-        .await
-        .unwrap();
+    /// The copy a reader serves and the cursor it is current through.
+    #[derive(Debug, Clone, PartialEq)]
+    struct Published {
+        rows: BTreeMap<i64, i64>,
+        through: Cursor,
+    }
     fn int(value: &Value) -> i64 {
         match value {
             Value::Int(i) => *i,
@@ -442,24 +428,36 @@ async fn an_ordinary_copy_refreshed_through_a_lagging_member_keeps_its_rows() {
             .map(|row| (int(&row["id"]), int(&row["v"])))
             .collect()
     }
-    // Every Doc as of `at` or later, read through the lagging member.
-    async fn read(client: &mut CoordinodeClient, at: u64) -> Result<Vec<Row>, ClientError> {
-        client
-            .execute_causal_read_with_preference(
-                "MATCH (d:Doc) RETURN d.id AS id, d.v AS v",
-                HashMap::new(),
-                CausalToken::from(at),
-                ReadPreference::Nearest,
-            )
-            .await
-            .map(|(rows, _)| rows)
+    const EVERY_DOC: &str = "MATCH (d:Doc) RETURN d.id AS id, d.v AS v";
+    // Refresh the copy from the units a batch delivered, at or after their
+    // last commit, and publish it with the batch's cursor; a refresh that
+    // fails publishes nothing.
+    async fn publish(
+        reader: &mut CoordinodeClient,
+        copy: &mut Published,
+        units: &[ChangeUnit],
+        cursor: Cursor,
+    ) -> Result<(), ClientError> {
+        if let Some(bound) = units.iter().map(|u| u.commit_ts).max() {
+            let (rows, _) = reader
+                .execute_causal_read_with_preference(
+                    EVERY_DOC,
+                    HashMap::new(),
+                    CausalToken::from(bound),
+                    ReadPreference::Nearest,
+                )
+                .await?;
+            copy.rows = rows_of(&rows);
+        }
+        copy.through = cursor;
+        Ok(())
     }
     // The units of the watch until one committed at `ts`, and the cursor
     // past them.
     async fn through(
         watch: &mut coordinode_client::Subscription,
         ts: u64,
-    ) -> (Vec<ChangeUnit>, coordinode_client::subscription::Cursor) {
+    ) -> (Vec<ChangeUnit>, Cursor) {
         let mut units = Vec::new();
         loop {
             let batch = tokio::time::timeout(Duration::from_secs(30), watch.next())
@@ -474,43 +472,92 @@ async fn an_ordinary_copy_refreshed_through_a_lagging_member_keeps_its_rows() {
         }
     }
 
-    // A row written before the watch opens, never changed again.
-    let (_, first) = writer
-        .execute_causal_write("CREATE (:Doc {id: 0, v: 0})")
+    // The leader runs commands in one place and queues none: taking it is
+    // how the test makes a fresh answer unavailable.
+    let one = SlotCount::new(1).unwrap();
+    let slots = CommandSlots::new(one, one, 0);
+    let members = members::three_members_with_leader_slots(Some(slots.clone())).await;
+    let (leader_port, near_port) = (members[0].1, members[2].1);
+    let url = |port: u16| format!("http://127.0.0.1:{port}");
+    // Member 3 hears nothing of consensus before the first write; the
+    // members' command channel still reaches it.
+    nemesis::isolate(3, &[1, 2]);
+
+    let connect = |endpoint: String| async move {
+        CoordinodeClient::builder(endpoint)
+            .namespace("default")
+            .build()
+            .await
+            .unwrap()
+    };
+    let mut writer = connect(url(leader_port)).await;
+    let mut watcher = connect(url(leader_port)).await;
+    // The reader knows member 3 alone; a refresh that cannot be served
+    // ends within its statement time.
+    let mut reader = CoordinodeClient::builder(url(near_port))
+        .namespace("default")
+        .transport(coordinode_client::Transport::Unary)
+        .statement_timeout(Duration::from_secs(3))
+        .build()
         .await
         .unwrap();
-    // The reader's member hears nothing of consensus from here on.
-    nemesis::isolate(3, &[1, 2]);
+
+    // A row written before the watch opens, never changed again.
+    writer
+        .execute_cypher("CREATE (:Doc {id: 0, v: 0})")
+        .await
+        .unwrap();
+    // Member 3's own state does not hold it: a read it serves itself.
+    let local = client(near_port)
+        .await
+        .execute_cypher(coordinode_test_fixtures::client::named(
+            query::ExecuteCypherRequest {
+                query: EVERY_DOC.to_string(),
+                read_preference: replication::ReadPreference::Nearest as i32,
+                ..Default::default()
+            },
+        ))
+        .await
+        .expect("a local read");
+    assert_eq!(hops(local.metadata()), None, "served by member 3 itself");
+    assert!(local.into_inner().rows.is_empty(), "member 3 has no row");
+
     let interest = || SubscribeOptions::watch().labels(["Doc"]);
     let mut watch = watcher.subscribe(interest()).await.expect("a watch");
-    let start = watch.start().clone();
     assert_eq!(
         watch.incarnation(),
         None,
         "an ordinary watch registers nothing"
     );
-
-    // The baseline, through the lagging member, bounded by the last write
-    // before the watch opened.
-    let mut copy = rows_of(
-        &read(&mut reader, first.as_u64())
-            .await
-            .expect("the baseline"),
+    // The baseline after the watch opened: a linearizable read.
+    let (rows, _) = reader
+        .execute_linearizable_read(EVERY_DOC, HashMap::new())
+        .await
+        .expect("the baseline");
+    let mut copy = Published {
+        rows: rows_of(&rows),
+        through: watch.start().clone(),
+    };
+    assert_eq!(
+        copy.rows.get(&0),
+        Some(&0),
+        "the row written before the watch"
     );
-    let mut published = start;
-    assert_eq!(copy.get(&0), Some(&0), "the row written before the watch");
 
-    // A row written while the member lags reaches the copy.
+    // A row written while member 3 lags reaches the copy.
     let (_, c1) = writer
         .execute_causal_write("CREATE (:Doc {id: 1, v: 1})")
         .await
         .unwrap();
     let (units, cursor) = through(&mut watch, c1.as_u64()).await;
-    let at = units.iter().map(|u| u.commit_ts).max().expect("a unit");
-    copy = rows_of(&read(&mut reader, at).await.expect("the refresh"));
-    assert_ne!(cursor, published, "the batch moves the cursor");
-    published = cursor;
-    assert_eq!(copy.get(&1), Some(&1), "the row written while it lagged");
+    publish(&mut reader, &mut copy, &units, cursor)
+        .await
+        .expect("the refresh");
+    assert_eq!(
+        copy.rows.get(&1),
+        Some(&1),
+        "the row written while it lagged"
+    );
 
     // Its deletion leaves the copy; the first row stays.
     let (_, c2) = writer
@@ -518,38 +565,35 @@ async fn an_ordinary_copy_refreshed_through_a_lagging_member_keeps_its_rows() {
         .await
         .unwrap();
     let (units, cursor) = through(&mut watch, c2.as_u64()).await;
-    let at = units.iter().map(|u| u.commit_ts).max().expect("a unit");
-    copy = rows_of(&read(&mut reader, at).await.expect("the refresh"));
-    assert_ne!(cursor, published, "the batch moves the cursor");
-    published = cursor;
-    assert!(!copy.contains_key(&1), "the deletion: {copy:?}");
-    assert_eq!(copy.get(&0), Some(&0));
+    publish(&mut reader, &mut copy, &units, cursor)
+        .await
+        .expect("the refresh");
+    assert!(!copy.rows.contains_key(&1), "the deletion: {copy:?}");
+    assert_eq!(copy.rows.get(&0), Some(&0));
 
-    // A batch whose refresh no member can serve: nothing is published.
+    // A write, and then no member with room meets its bound: the leader's
+    // one place is taken, member 3 never applies it.
     let (_, c3) = writer
         .execute_causal_write("CREATE (:Doc {id: 2, v: 2})")
         .await
         .unwrap();
-    let (units, _unpublished) = through(&mut watch, c3.as_u64()).await;
+    let (units, cursor) = through(&mut watch, c3.as_u64()).await;
     let pending = units
         .iter()
         .find(|u| u.commit_ts == c3.as_u64())
         .expect("the write")
         .clone();
-    let before = (copy.clone(), published.clone());
-    let refused = read(&mut reader, u64::MAX).await;
-    assert!(refused.is_err(), "no member can serve the bound");
-    assert_eq!(
-        (copy.clone(), published.clone()),
-        before,
-        "the copy and its cursor stay"
-    );
-    drop(watch);
+    let held = slots.take().expect("the leader's one place");
+    let before = copy.clone();
+    let refused = publish(&mut reader, &mut copy, &units, cursor).await;
+    assert!(refused.is_err(), "no fresh answer: {refused:?}");
+    assert_eq!(copy, before, "the copy and its cursor stay as published");
+    drop((watch, held));
 
     // Reopened from the published cursor: the same unit again, refreshed
     // and published; the first row keeps its first value.
     let mut watch = watcher
-        .subscribe(interest().from(published.clone()))
+        .subscribe(interest().from(copy.through.clone()))
         .await
         .expect("the watch reopens from its cursor");
     let (units, cursor) = through(&mut watch, c3.as_u64()).await;
@@ -562,16 +606,17 @@ async fn an_ordinary_copy_refreshed_through_a_lagging_member_keeps_its_rows() {
         (pending.log_index, pending.unit, &pending.events),
         "the same unit, the same events"
     );
-    copy = rows_of(
-        &read(&mut reader, again.commit_ts)
-            .await
-            .expect("the refresh"),
+    publish(&mut reader, &mut copy, &units, cursor)
+        .await
+        .expect("the refresh");
+    assert_eq!(copy.rows.get(&2), Some(&2));
+    assert_eq!(
+        copy.rows.get(&0),
+        Some(&0),
+        "the row written before the watch"
     );
-    published = cursor;
-    assert_eq!(copy.get(&2), Some(&2));
-    assert_eq!(copy.get(&0), Some(&0), "the row written before the watch");
-    assert!(!copy.contains_key(&1));
-    drop((watch, published));
+    assert!(!copy.rows.contains_key(&1));
+    drop(watch);
     nemesis::heal();
 }
 
