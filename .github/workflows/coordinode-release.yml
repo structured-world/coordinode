@@ -194,6 +194,15 @@ jobs:
           npm ci --ignore-scripts --prefix scripts/release
           (cd scripts/release && node --test)
           node scripts/release/pr_config.ts --checkout "$GITHUB_WORKSPACE"
+      # The API comparison builds the newest published release as its
+      # baseline. Resolved afresh, its requirements can take a later storage
+      # engine it never built against; this builds the verified published
+      # archives with the engine version that release locked.
+      - name: Prepare the published release as the API baseline
+        id: baseline
+        run: |
+          node scripts/release/baseline.ts --checkout "$GITHUB_WORKSPACE" \
+            --out "$RUNNER_TEMP/registry-baseline" --github-output "$GITHUB_OUTPUT"
       - uses: actions/create-github-app-token@v3
         id: app
         with:
@@ -205,8 +214,10 @@ jobs:
         env:
           GIT_TOKEN: ${{ steps.app.outputs.token }}
           CARGO_PROFILE_DEV_DEBUG: "0"
+          BASELINE: ${{ steps.baseline.outputs.manifest }}
         run: |
           release-plz release-pr --forge github --config target/release-pr-config.toml \
+            ${BASELINE:+--registry-manifest-path "$BASELINE"} \
             --output json > target/release-pr.json
           cat target/release-pr.json
       # The example builds from registry packages, outside the workspace that
