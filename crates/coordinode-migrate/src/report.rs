@@ -12,6 +12,15 @@ use anyhow::Context as _;
 /// Directories whose files a tree never changes once written.
 const IMMUTABLE_DIRS: &[&str] = &["tables", "blobs"];
 
+/// Whether the file at `relative` (to a data directory) is never rewritten
+/// once written: a table or blob file. Any other may be written in place.
+pub(crate) fn immutable(relative: &Path) -> bool {
+    relative.parent().is_some_and(|dir| {
+        dir.components()
+            .any(|part| IMMUTABLE_DIRS.iter().any(|name| part.as_os_str() == *name))
+    })
+}
+
 /// A working copy of a data directory, removed when dropped.
 pub(crate) struct ReportCopy {
     data: PathBuf,

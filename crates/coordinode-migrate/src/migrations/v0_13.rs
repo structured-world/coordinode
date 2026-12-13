@@ -181,64 +181,108 @@ fn apply(finding: &Finding, backup: &Backup) -> anyhow::Result<()> {
     };
     let engines = namespace_engines(&finding.path)?;
     for engine in &engines {
-        let versions = temporal_versions(engine)?;
-        copy_versions(engine, &versions)?;
+        copy_versions(engine)?;
         rewrite_assertions(engine)?;
         persist(engine)?;
-        remove_versions(engine, &versions)?;
+        remove_versions(engine)?;
         persist(engine)?;
     }
     Ok(())
 }
 
-/// Every version of a temporal node in the node partition: key and value.
-fn temporal_versions(engine: &StorageEngine) -> anyhow::Result<Vec<(Vec<u8>, Vec<u8>)>> {
-    let mut versions = Vec::new();
+/// Bytes of keys and values one batch of the step carries at most: a store
+/// of any size goes through in batches this size, never held whole.
+#[cfg(not(test))]
+const BATCH_BYTES: usize = 4 << 20;
+/// A few rows a batch, so tests go through many batches.
+#[cfg(test)]
+const BATCH_BYTES: usize = 64;
+
+/// Write every version of a temporal node into the timeline under the same
+/// key, in batches of at most [`BATCH_BYTES`]. A scan reads at the point it
+/// starts, so the writes behind it never come back to it.
+fn copy_versions(engine: &StorageEngine) -> anyhow::Result<()> {
+    let mut batch = engine.write_batch();
+    let mut bytes = 0;
     for row in engine.prefix_scan(Partition::Node, b"node:")? {
         let (key, value) = row.into_inner().context("read a node row")?;
-        if decode_temporal_node_key(&key).is_some() {
-            versions.push((key.to_vec(), value.to_vec()));
+        if decode_temporal_node_key(&key).is_none() {
+            continue;
+        }
+        bytes += key.len() + value.len();
+        batch.put(Partition::NodeHistory, key.to_vec(), value.to_vec());
+        if bytes >= BATCH_BYTES {
+            before_write()?;
+            std::mem::replace(&mut batch, engine.write_batch())
+                .commit()
+                .context("copy versions into the timeline")?;
+            bytes = 0;
         }
     }
-    Ok(versions)
+    before_write()?;
+    batch.commit().context("copy versions into the timeline")
 }
 
-/// Write `versions` into the timeline under the same keys.
-fn copy_versions(engine: &StorageEngine, versions: &[(Vec<u8>, Vec<u8>)]) -> anyhow::Result<()> {
+/// Remove every version of a temporal node from the node partition, in
+/// batches of at most [`BATCH_BYTES`]; the timeline copies are durable.
+fn remove_versions(engine: &StorageEngine) -> anyhow::Result<()> {
     let mut batch = engine.write_batch();
-    for (key, value) in versions {
-        batch.put(Partition::NodeHistory, key.as_slice(), value.as_slice());
+    let mut bytes = 0;
+    for row in engine.prefix_scan(Partition::Node, b"node:")? {
+        let (key, _) = row.into_inner().context("read a node row")?;
+        if decode_temporal_node_key(&key).is_none() {
+            continue;
+        }
+        bytes += key.len();
+        batch.delete(Partition::Node, key.to_vec());
+        if bytes >= BATCH_BYTES {
+            before_write()?;
+            std::mem::replace(&mut batch, engine.write_batch())
+                .commit()
+                .context("remove versions from the node partition")?;
+            bytes = 0;
+        }
     }
     before_write()?;
     batch
         .commit()
-        .context("copy the versions into the timeline")
+        .context("remove versions from the node partition")
 }
 
-/// Remove `versions` from the node partition, their timeline copies durable.
-fn remove_versions(engine: &StorageEngine, versions: &[(Vec<u8>, Vec<u8>)]) -> anyhow::Result<()> {
-    let mut batch = engine.write_batch();
-    for (key, _) in versions {
-        batch.delete(Partition::Node, key.as_slice());
+/// The error a test interrupts a run with, told apart from a real failure.
+#[cfg(test)]
+#[derive(Debug)]
+pub(crate) struct Interrupted;
+
+#[cfg(test)]
+impl std::fmt::Display for Interrupted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("interrupted by the test")
     }
-    before_write()?;
-    batch
-        .commit()
-        .context("remove the versions from the node partition")
 }
+
+#[cfg(test)]
+impl std::error::Error for Interrupted {}
 
 #[cfg(test)]
 thread_local! {
     /// Batches a test lets the run write before it interrupts it; `None`
     /// runs through.
     static WRITES_LEFT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    /// The interruption kills the process instead of returning an error.
+    static ABORT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// One batch of the step is about to land: a test interrupts the run here.
 fn before_write() -> anyhow::Result<()> {
     #[cfg(test)]
     if let Some(left) = WRITES_LEFT.get() {
-        anyhow::ensure!(left > 0, "interrupted");
+        if left == 0 {
+            if ABORT.get() {
+                std::process::abort();
+            }
+            return Err(anyhow::Error::new(Interrupted));
+        }
         WRITES_LEFT.set(Some(left - 1));
     }
     Ok(())
@@ -248,9 +292,13 @@ fn before_write() -> anyhow::Result<()> {
 type CommitStates = BTreeMap<i64, OldAssertion>;
 
 /// Rewrite every assertion held as a full record into a block entry of its
-/// commit, the record's key now naming that entry.
+/// commit, the record's key now naming that entry. The history is read one
+/// node at a time (a node's assertions are adjacent), so what is held is
+/// one node's history, never the store's.
 fn rewrite_assertions(engine: &StorageEngine) -> anyhow::Result<()> {
-    let mut by_commit: BTreeMap<(u16, NodeId, u64), CommitStates> = BTreeMap::new();
+    let mut owner: Option<(u16, NodeId)> = None;
+    let mut owner_prefix: Option<Vec<u8>> = None;
+    let mut by_commit: BTreeMap<u64, CommitStates> = BTreeMap::new();
     for row in engine.prefix_scan(
         Partition::NodeHistory,
         coordinode_core::graph::node::NODE_HISTORY_PREFIX,
@@ -259,14 +307,46 @@ fn rewrite_assertions(engine: &StorageEngine) -> anyhow::Result<()> {
         let Some(id) = decode_node_history_key(&key) else {
             continue;
         };
-        if let Some(old) = decode_old(&value)? {
-            by_commit
-                .entry((id.shard_id, id.node_id, id.commit))
-                .or_default()
-                .insert(id.valid_from, old);
+        let Some(old) = decode_old(&value)? else {
+            continue;
+        };
+        let this = (id.shard_id, id.node_id);
+        if owner != Some(this) {
+            // A commit rewritten from part of its assertions would name the
+            // wrong entries: a node met again after another is refused.
+            let prefix = coordinode_core::graph::node::node_history_id_prefix(this.0, this.1);
+            anyhow::ensure!(
+                owner_prefix
+                    .as_ref()
+                    .is_none_or(|previous| *previous < prefix),
+                "the history of node {:?} is not adjacent",
+                id.node_id
+            );
+            if let Some((shard, node)) = owner {
+                write_node(engine, shard, node, std::mem::take(&mut by_commit))?;
+            }
+            owner = Some(this);
+            owner_prefix = Some(prefix);
         }
+        by_commit
+            .entry(id.commit)
+            .or_default()
+            .insert(id.valid_from, old);
     }
-    for ((shard, node, commit), states) in by_commit {
+    if let Some((shard, node)) = owner {
+        write_node(engine, shard, node, by_commit)?;
+    }
+    Ok(())
+}
+
+/// Write every commit of one node's history, each in its own batch.
+fn write_node(
+    engine: &StorageEngine,
+    shard: u16,
+    node: NodeId,
+    by_commit: BTreeMap<u64, CommitStates>,
+) -> anyhow::Result<()> {
+    for (commit, states) in by_commit {
         write_commit(engine, shard, node, commit, &states)?;
     }
     Ok(())
@@ -332,5 +412,5 @@ fn write_commit(
 }
 
 #[cfg(test)]
-#[allow(clippy::expect_used, clippy::unwrap_used)]
+#[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 mod tests;

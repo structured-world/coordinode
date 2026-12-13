@@ -76,8 +76,9 @@ impl Backup {
     }
 
     /// Keep `file` (inside the data directory) under the backup, at its path
-    /// relative to the data directory: a hard link, or a copy where the
-    /// filesystem has none.
+    /// relative to the data directory: a table or blob file, which nothing
+    /// rewrites, as a hard link where the filesystem has them; any other
+    /// file as a copy, since the engine may append to it in place.
     ///
     /// # Errors
     ///
@@ -92,22 +93,30 @@ impl Backup {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("create {}", parent.display()))?;
         }
-        match std::fs::hard_link(file, &kept) {
-            Ok(()) => {}
-            // Kept by an earlier pass of this run: that copy holds the
-            // original, and writing onto the name could truncate `file`
-            // itself through the shared link.
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-            // No links on this filesystem: a copy, into a new file only.
-            Err(_) => {
-                let mut source = std::fs::File::open(file)
-                    .with_context(|| format!("open {}", file.display()))?;
-                let mut target = std::fs::File::create_new(&kept)
-                    .with_context(|| format!("create {}", kept.display()))?;
-                std::io::copy(&mut source, &mut target)
-                    .with_context(|| format!("keep {} as {}", file.display(), kept.display()))?;
+        if report::immutable(relative) {
+            match std::fs::hard_link(file, &kept) {
+                Ok(()) => return Ok(kept),
+                // Kept by an earlier pass of this run: that one holds the
+                // original.
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(kept),
+                // No links on this filesystem: a copy.
+                Err(_) => {}
             }
         }
+        // A copy, into a new file only: one kept by an earlier pass of this
+        // run holds the original.
+        let mut target = match std::fs::File::create_new(&kept) {
+            Ok(target) => target,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(kept),
+            Err(e) => return Err(e).with_context(|| format!("create {}", kept.display())),
+        };
+        let mut source =
+            std::fs::File::open(file).with_context(|| format!("open {}", file.display()))?;
+        std::io::copy(&mut source, &mut target)
+            .with_context(|| format!("keep {} as {}", file.display(), kept.display()))?;
+        target
+            .sync_all()
+            .with_context(|| format!("sync {}", kept.display()))?;
         Ok(kept)
     }
 }
@@ -246,7 +255,8 @@ pub fn refusals<'f>(
 /// the backup, the ones after it are untouched.
 pub fn apply(data: &Path, run: &str) -> anyhow::Result<Vec<(&'static Migration, Vec<Finding>)>> {
     let backup = Backup::new(data, run);
-    let found = survey_in(data)?;
+    // Found without opening `data`: each store is kept before it is opened.
+    let found = survey(data)?;
     for (migration, findings) in &found {
         for finding in findings {
             (migration.apply)(finding, &backup)?;

@@ -264,6 +264,36 @@ fn assert_same_tree(
     assert!(changed.is_empty(), "the directory changed: {changed:?}");
 }
 
+/// The backup a run keeps is the store as it was before the run: every
+/// file with the bytes it had, and a copy of it still reads as the 0.13
+/// store. Bug prevented: the backup holding hard links to files the run
+/// then appends to in place (a tree's edit log), so the kept store changed
+/// with the migrated one and named tables it never had.
+#[test]
+fn the_backup_of_a_run_is_the_store_as_it_was() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let data = dir.path().join("data");
+    write_013_store(&data);
+    let before = snapshot_tree(&data);
+
+    crate::apply(&data, "run").expect("apply");
+
+    let backup = data.join(crate::BACKUP_DIR).join("run");
+    let kept = snapshot_tree(&backup);
+    assert_same_tree(&before, &kept);
+    let restored = dir.path().join("restored");
+    copy_tree(&backup, &restored);
+    let found = crate::survey(&restored).expect("the kept store opens");
+    let findings: Vec<_> = found.iter().flat_map(|(_, f)| f).collect();
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    assert!(
+        findings[0].detail.contains("2 temporal node versions")
+            && findings[0].detail.contains("4 history assertions"),
+        "the kept store is the 0.13 store: {}",
+        findings[0].detail
+    );
+}
+
 /// A run interrupted before any one of its writes, then run again, ends
 /// where an uninterrupted run ends: every version in the timeline and the
 /// history answering as before. Bug prevented: a second run after an
@@ -280,7 +310,11 @@ fn a_run_interrupted_at_any_write_ends_as_one_that_was_not() {
         super::WRITES_LEFT.set(Some(at));
         let first = crate::apply(&data, "first");
         super::WRITES_LEFT.set(None);
-        let interrupted = first.is_err();
+        let interrupted = match first {
+            Ok(_) => false,
+            Err(e) if e.downcast_ref::<super::Interrupted>().is_some() => true,
+            Err(e) => panic!("a real failure, not the interruption: {e:#}"),
+        };
         if interrupted {
             crate::apply(&data, "second").expect("the run again");
         }
@@ -354,6 +388,72 @@ fn a_commit_larger_than_a_block_keeps_every_state() {
         .filter_map(|(start, state)| state.map(|(bounds, label)| (*start, bounds, label)))
         .collect();
     assert_eq!(known_at(&engine, node, commit), expected);
+}
+
+/// Environment naming the store a killed run works on, and the batch it
+/// dies before.
+const KILL_DATA: &str = "COORDINODE_MIGRATE_KILL_DATA";
+const KILL_AT: &str = "COORDINODE_MIGRATE_KILL_AT";
+
+/// The run [`a_run_killed_at_any_write_is_finished_by_the_next`] kills: it
+/// aborts the process before the batch named, with no unwinding, no drop of
+/// the open store and no flush. Run only as that test's child.
+#[test]
+#[ignore = "run as a child process by a_run_killed_at_any_write_is_finished_by_the_next"]
+fn killed_run() {
+    let data = std::env::var(KILL_DATA).expect("the store");
+    let at = std::env::var(KILL_AT)
+        .expect("the batch")
+        .parse()
+        .expect("a number");
+    super::WRITES_LEFT.set(Some(at));
+    super::ABORT.set(true);
+    crate::apply(Path::new(&data), "killed").expect("ran through");
+}
+
+/// A run killed before any one of its batches (the process aborted: no
+/// error path, no drop, nothing flushed after the last persist), then run
+/// again, ends where an uninterrupted run ends. This qualifies a killed
+/// process; a power cut, which can also lose what the kernel had not yet
+/// written, is not exercised here.
+#[test]
+fn a_run_killed_at_any_write_is_finished_by_the_next() {
+    let exe = std::env::current_exe().expect("this test binary");
+    let mut at = 0;
+    loop {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data = dir.path().join("data");
+        write_013_store(&data);
+        let status = std::process::Command::new(&exe)
+            .args([
+                "--exact",
+                "migrations::v0_13::tests::killed_run",
+                "--ignored",
+                "--test-threads=1",
+            ])
+            .env(KILL_DATA, &data)
+            .env(KILL_AT, at.to_string())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .expect("run the child");
+        let killed = !status.success();
+        if killed {
+            // Windows reports an abort as an exit code.
+            #[cfg(unix)]
+            assert!(
+                status.code().is_none(),
+                "the child ended by a signal, not a failure: {status}"
+            );
+            crate::apply(&data, "after").expect("the run again");
+        }
+        assert_converted(&data);
+        if !killed {
+            break;
+        }
+        at += 1;
+    }
+    assert!(at > 0, "the run was killed at least once");
 }
 
 /// A store a release before the supported chain wrote (v0.6.0, embedded

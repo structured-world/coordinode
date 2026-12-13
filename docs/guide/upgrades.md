@@ -91,11 +91,16 @@ A report changes nothing: every file of the directory keeps its name and its
 bytes, the trees' manifests included. It opens the stores in a working copy
 under `<dir>/migrate-backup/`, which it removes when done; table and blob
 files are linked into it, the rest is copied. A report that finds a refused
-store says so and exits with a failure. Before `--apply` writes a store,
-every file of it is kept as a hard link under `<dir>/migrate-backup/<run>/`;
-a moved tree is moved back by renaming its directory. A run stopped part way
-(killed, out of space, power lost) leaves the directory in a shape the next
-run finishes: run `--apply` again. A second run finds nothing to do.
+store says so and exits with a failure. `--apply` finds what to rewrite the
+same way, without opening the stores themselves; before it opens a store,
+every file of it is kept under `<dir>/migrate-backup/<run>/`, table and blob
+files as hard links and the rest (manifests, edit logs, the journal) as
+copies, so the kept store stays as the release left it. A moved tree is moved
+back by renaming its directory. The step writes in batches of a few
+megabytes and holds one node's history at a time, so a store of any size
+goes through. A run stopped part way, by an error, a full disk or the
+process being killed, leaves the directory in a shape the next run
+finishes: run `--apply` again. A second run finds nothing to do.
 
 An index definition of unknown version gets a version of its own once, by
 writing the definition again as it stands: a store the server alone writes
