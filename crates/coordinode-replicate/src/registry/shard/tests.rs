@@ -910,28 +910,37 @@ async fn floors_are_split_by_consumer_space() {
         .expect("register oplog consumer");
     assert_eq!(f.reg.oplog_retention_floor(), 42);
     assert_eq!(f.reg.shard_floor(), u64::MAX);
-    // A short window lets collection run: only an MVCC consumer holds it.
-    f.engine.set_retention_window(Duration::from_millis(1));
-    let collected = f.engine.gc_watermark();
-    assert!(
-        collected > 42,
-        "the oplog consumer held MVCC collection back"
-    );
 
+    // Registered while the whole history is kept, at a point the engine
+    // still holds: the engine's clock is real, so a point read off a running
+    // watermark can be collected before the registration lands.
+    let held = 100;
     let seqno_h = f
         .reg
         .register(registration(
             "backup",
-            collected,
+            held,
             ConsumerRetentionPolicy::Strict,
         ))
         .expect("register seqno consumer");
-    assert_eq!(f.reg.shard_floor(), collected);
-    assert_eq!(f.engine.gc_watermark(), collected);
+    // A short window lets collection run: only the MVCC consumer holds it.
+    f.engine.set_retention_window(Duration::from_millis(1));
+    assert_eq!(f.reg.shard_floor(), held);
+    assert_eq!(f.engine.gc_watermark(), held);
+    assert_eq!(f.reg.oplog_retention_floor(), 42);
+
+    // The MVCC consumer gone, the oplog consumer alone holds no MVCC history:
+    // collection moves past the point, while the oplog floor stays.
+    f.reg.unregister(seqno_h).expect("cancel");
+    assert_eq!(f.reg.shard_floor(), u64::MAX);
+    let collected = f.engine.gc_watermark();
+    assert!(
+        collected > held,
+        "the oplog consumer held MVCC collection back at {collected}"
+    );
     assert_eq!(f.reg.oplog_retention_floor(), 42);
 
     f.reg.unregister(oplog_h).expect("cancel");
-    f.reg.unregister(seqno_h).expect("cancel");
     assert_eq!(f.reg.oplog_retention_floor(), u64::MAX);
     assert_eq!(f.reg.shard_floor(), u64::MAX);
     f.node.shutdown().await.expect("shutdown");
