@@ -296,7 +296,7 @@ fn a_copied_table_history_reads_the_same_at_every_snapshot() {
 
         let copy = engine.create_columnar_table("copy").unwrap();
         for event in crate::engine::rebuild::tree_history(&source).unwrap() {
-            crate::engine::rebuild::replay_event(&copy, event);
+            crate::engine::rebuild::replay_event(&copy, event).unwrap();
         }
         for flush_copy in [false, true] {
             if flush_copy {

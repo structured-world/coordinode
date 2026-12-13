@@ -4514,7 +4514,12 @@ impl StorageEngine {
             }
             ScanSinceEvent::Insert { key, value, seqno } => {
                 self.reinstall_point(partition, source_bindings, &mut addressing, &key, |key| {
-                    tree.insert(key, value.clone(), seqno)
+                    Ok(tree.insert(key, value.clone(), seqno))
+                })?
+            }
+            ScanSinceEvent::InsertCells { key, cells, seqno } => {
+                self.reinstall_point(partition, source_bindings, &mut addressing, &key, |key| {
+                    rebuild::insert_cells(tree, &key, &cells, seqno)
                 })?
             }
             ScanSinceEvent::MergeOperand {
@@ -4523,17 +4528,17 @@ impl StorageEngine {
                 seqno,
             } => {
                 self.reinstall_point(partition, source_bindings, &mut addressing, &key, |key| {
-                    tree.merge(key, operand.clone(), seqno)
+                    Ok(tree.merge(key, operand.clone(), seqno))
                 })?
             }
             ScanSinceEvent::PointTombstone { key, seqno } => {
                 self.reinstall_point(partition, source_bindings, &mut addressing, &key, |key| {
-                    tree.remove(key, seqno)
+                    Ok(tree.remove(key, seqno))
                 })?
             }
             ScanSinceEvent::WeakTombstone { key, seqno } => {
                 self.reinstall_point(partition, source_bindings, &mut addressing, &key, |key| {
-                    tree.remove_weak(key, seqno)
+                    Ok(tree.remove_weak(key, seqno))
                 })?
             }
         };
@@ -4555,7 +4560,7 @@ impl StorageEngine {
         source_bindings: Option<&crate::engine::installation::Bindings>,
         addressing: &mut crate::engine::installation::Addressing<'_>,
         key: &[u8],
-        write: impl Fn(Vec<u8>) -> (u64, u64),
+        write: impl Fn(Vec<u8>) -> StorageResult<(u64, u64)>,
     ) -> StorageResult<Option<(u64, u64)>> {
         if coverage::is_reserved(key) {
             return Ok(None);
@@ -4572,9 +4577,9 @@ impl StorageEngine {
         }
         let stored = addressing.point(&logical)?.to_vec();
         let staging = addressing.staging_point(&logical).map(<[u8]>::to_vec);
-        let (mut added, mut memtable) = write(stored);
+        let (mut added, mut memtable) = write(stored)?;
         if let Some(staging) = staging {
-            let (more, size) = write(staging);
+            let (more, size) = write(staging)?;
             added += more;
             memtable = size;
         }
@@ -4672,7 +4677,7 @@ impl StorageEngine {
         }
         let mut versions = 0;
         for event in rebuild::tree_history(&source)? {
-            let (added, memtable) = rebuild::replay_event(&tree, event);
+            let (added, memtable) = rebuild::replay_event(&tree, event)?;
             self.coordinator
                 .flush_trigger()
                 .wrote(Partition::Node, added, memtable);
@@ -10622,6 +10627,7 @@ impl StorageEngine {
                 // consumer it is indistinguishable from a regular delete,
                 // since the caller re-reads the merged current value per key.
                 ScanSinceEvent::Insert { key, .. }
+                | ScanSinceEvent::InsertCells { key, .. }
                 | ScanSinceEvent::MergeOperand { key, .. }
                 | ScanSinceEvent::PointTombstone { key, .. }
                 | ScanSinceEvent::WeakTombstone { key, .. } => {

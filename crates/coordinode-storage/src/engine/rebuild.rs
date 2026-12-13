@@ -325,6 +325,13 @@ pub fn scan_tree_versions(
                 seqno,
                 operand: true,
             })?,
+            // A version is visited as one stored value; no tree of this
+            // engine writes rows as cells.
+            ScanSinceEvent::InsertCells { .. } => {
+                return Err(StorageError::RowAsCells(
+                    "a stored version is read as one value",
+                ));
+            }
             ScanSinceEvent::PointTombstone { .. }
             | ScanSinceEvent::WeakTombstone { .. }
             | ScanSinceEvent::RangeTombstone { .. } => {}
@@ -413,6 +420,13 @@ pub fn rewrite_tree_values(
                 rewritten += 1;
                 target.insert(key, value, seqno)
             }
+            // `rewrite` takes one value a version; no tree of this engine
+            // writes rows as cells.
+            ScanSinceEvent::InsertCells { .. } => {
+                return Err(StorageError::RowAsCells(
+                    "a rewrite takes one value a version",
+                ));
+            }
             ScanSinceEvent::MergeOperand {
                 key,
                 operand,
@@ -456,10 +470,17 @@ mod tests;
 
 /// Write one event of a tree's history into `tree` at its original seqno.
 /// Returns the bytes the write added and the memtable's size after it.
+///
+/// # Errors
+///
+/// A row written as cells that `tree` cannot keep, or its write fails.
 #[cfg(feature = "columnar")]
-pub(crate) fn replay_event(tree: &AnyTree, event: ScanSinceEvent) -> (u64, u64) {
-    match event {
+pub(crate) fn replay_event(tree: &AnyTree, event: ScanSinceEvent) -> StorageResult<(u64, u64)> {
+    Ok(match event {
         ScanSinceEvent::Insert { key, value, seqno } => tree.insert(key, value, seqno),
+        ScanSinceEvent::InsertCells { key, cells, seqno } => {
+            return insert_cells(tree, key.as_ref(), &cells, seqno);
+        }
         ScanSinceEvent::MergeOperand {
             key,
             operand,
@@ -475,5 +496,29 @@ pub(crate) fn replay_event(tree: &AnyTree, event: ScanSinceEvent) -> (u64, u64) 
             let added = tree.remove_range(start_key, end_key, seqno);
             (added, tree.active_memtable().size())
         }
-    }
+    })
+}
+
+/// Write a row its source wrote as cells into `tree` at `seqno`, field by
+/// field as it was written, so a later operand merges onto it there as it
+/// does at the source. Returns the bytes the write added and the memtable's
+/// size after it.
+///
+/// # Errors
+///
+/// [`StorageError::RowAsCells`] when `tree` keeps no rows as cells (only a
+/// tree that separates values does), or the write fails.
+pub(crate) fn insert_cells(
+    tree: &AnyTree,
+    key: &[u8],
+    cells: &[lsm_tree::ScanSinceCell],
+    seqno: lsm_tree::SeqNo,
+) -> StorageResult<(u64, u64)> {
+    let AnyTree::Blob(tree) = tree else {
+        return Err(StorageError::RowAsCells(
+            "the tree written to keeps no rows as cells",
+        ));
+    };
+    let fields: Vec<_> = cells.iter().map(lsm_tree::ScanSinceCell::field).collect();
+    Ok(tree.insert_cells(key, &fields, seqno)?)
 }

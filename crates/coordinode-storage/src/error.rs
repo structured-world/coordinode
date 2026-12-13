@@ -180,6 +180,12 @@ pub enum StorageError {
         runs: u32,
     },
 
+    /// A tree's history holds a row written as cells where only whole
+    /// values can be carried: a tree that keeps no cells, or a step that
+    /// reads or rewrites one value per version. Nothing was written for it.
+    #[error("a row written as cells cannot be carried here: {0}")]
+    RowAsCells(&'static str),
+
     /// The data directory keeps a tree outside the system set and the
     /// namespace sets: it was written before trees had sets, a layout this
     /// release does not open. Opening it changes nothing.

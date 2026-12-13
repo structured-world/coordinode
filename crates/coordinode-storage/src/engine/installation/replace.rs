@@ -572,10 +572,12 @@ impl Installations {
                             seqno,
                         });
                     }
-                    ScanSinceEvent::MergeOperand { .. } | ScanSinceEvent::WeakTombstone { .. } => {
+                    ScanSinceEvent::MergeOperand { .. }
+                    | ScanSinceEvent::WeakTombstone { .. }
+                    | ScanSinceEvent::InsertCells { .. } => {
                         return Err(StorageError::InstallationCatalog(format!(
-                            "generation {generation} holds a merge operand or single delete, \
-                             which its history cannot carry"
+                            "generation {generation} holds a merge operand, a single delete \
+                             or a row written as cells, which its history cannot carry"
                         )));
                     }
                     ScanSinceEvent::RangeTombstone {

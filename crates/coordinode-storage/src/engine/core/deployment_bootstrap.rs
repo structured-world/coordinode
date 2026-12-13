@@ -293,7 +293,7 @@ impl DeploymentRebuild {
         //    member's own.
         let mut versions = 0usize;
         for event in tree_history(&source)? {
-            versions += usize::from(reinstall(records, event));
+            versions += usize::from(reinstall(records, event)?);
         }
         drop(source);
         let at = seqno.next();
@@ -475,7 +475,11 @@ fn member_rows(records: &AnyTree) -> StorageResult<Rows> {
 /// own seqno. Returns whether it belongs to the rebuilt tree: the copy's
 /// coverage record does not (the rebuilt tree's is written once proved),
 /// nor do the records of the member the copy was taken on.
-fn reinstall(records: &AnyTree, event: ScanSinceEvent) -> bool {
+///
+/// # Errors
+///
+/// A row written as cells that `records` cannot keep, or its write fails.
+fn reinstall(records: &AnyTree, event: ScanSinceEvent) -> StorageResult<bool> {
     let own = |key: &[u8]| {
         coverage::is_reserved(key)
             || super::raft_coverage::is_node_local(Partition::Deployment, key)
@@ -488,15 +492,21 @@ fn reinstall(records: &AnyTree, event: ScanSinceEvent) -> bool {
         } => {
             let start = coverage::clamp_user_start(&start_key);
             if start >= end_key.as_ref() {
-                return false;
+                return Ok(false);
             }
             records.remove_range(start, end_key.as_ref(), seqno);
         }
         ScanSinceEvent::Insert { key, value, seqno } => {
             if own(&key) {
-                return false;
+                return Ok(false);
             }
             records.insert(key, value, seqno);
+        }
+        ScanSinceEvent::InsertCells { key, cells, seqno } => {
+            if own(&key) {
+                return Ok(false);
+            }
+            crate::engine::rebuild::insert_cells(records, &key, &cells, seqno)?;
         }
         ScanSinceEvent::MergeOperand {
             key,
@@ -504,24 +514,24 @@ fn reinstall(records: &AnyTree, event: ScanSinceEvent) -> bool {
             seqno,
         } => {
             if own(&key) {
-                return false;
+                return Ok(false);
             }
             records.merge(key, operand, seqno);
         }
         ScanSinceEvent::PointTombstone { key, seqno } => {
             if own(&key) {
-                return false;
+                return Ok(false);
             }
             records.remove(key, seqno);
         }
         ScanSinceEvent::WeakTombstone { key, seqno } => {
             if own(&key) {
-                return false;
+                return Ok(false);
             }
             records.remove_weak(key, seqno);
         }
     }
-    true
+    Ok(true)
 }
 
 /// Copy the directory `from` to `to`, file by file, each charged to
