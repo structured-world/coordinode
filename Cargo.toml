@@ -48,10 +48,11 @@ publish = false
 # Storage: coordinode-lsm-tree from crates.io, the sole LSM engine.
 # 6.0 and later read and write only the 6.0 on-disk format (7.0 keeps it), so a
 # store written through 5.x is refused at open (the engine format marker names
-# it first). The floor is the oldest release the code actually needs: 7.4,
-# whose flushes can leave their durability to a barrier (`persist_flushes`)
-# for trees a journal already covers.
-lsm-tree = { package = "coordinode-lsm-tree", version = "8", default-features = false }
+# it first). The floor is the oldest release the code actually needs: 8.1,
+# whose clean close of a tree without level routes leaves its durability to
+# the flushes it already persisted (`persist_flushes`) instead of syncing its
+# edit log again, which a stop on a slow disk paid once per tree.
+lsm-tree = { package = "coordinode-lsm-tree", version = "8.1", default-features = false }
 
 # Consensus. The floor is 0.10.2, the first release that cancels an abandoned
 # stream_append producer and a pending snapshot acquisition.
@@ -122,7 +123,7 @@ metrics-exporter-prometheus = { version = "0.19", default-features = false }
 # The Cypher parser is generated ahead of time (tools/pest-codegen); a build
 # needs pest's runtime only. Without default features: pest's `std` feature
 # pulls its native stack guard (stacker / psm, which need a C compiler).
-pest = { version = "2.9.5", default-features = false, features = ["memchr"] }
+pest = { version = "2.9.7", default-features = false, features = ["memchr"] }
 # SQL parser for the SQL QueryFrontend, pure Rust, Apache-2.0.
 sqlparser = { version = "0.64", default-features = false, features = ["std"] }
 

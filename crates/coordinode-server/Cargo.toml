@@ -136,7 +136,7 @@ tracking-allocator = { version = "0.4", default-features = false }
 # enable the optional vector service in production builds.
 coordinode-vector = { workspace = true }
 tokio-stream = { version = "0.1", features = ["sync"] }
-tokio-postgres = "0.7.18"
+tokio-postgres = "0.7.19"
 
 [lints]
 workspace = true

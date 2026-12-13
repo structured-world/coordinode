@@ -37,9 +37,7 @@ bitpacking = { version = "0.9", default-features = false, features = ["bitpacker
 block-buffer = { version = "0.12", default-features = false }
 bon = { version = "3" }
 byteorder = { version = "1" }
-byteorder-lite = { version = "0.1" }
 bytes = { version = "1" }
-byteview = { version = "0.10" }
 cast = { version = "0.3", default-features = false }
 census = { version = "0.4", default-features = false }
 cfg-if = { version = "1", default-features = false }
@@ -68,7 +66,6 @@ crunchy = { version = "0.2" }
 crypto-common = { version = "0.2", default-features = false, features = ["getrandom"] }
 ctr = { version = "0.10", default-features = false }
 ctutils = { version = "0.4", default-features = false }
-dashmap = { version = "6", default-features = false }
 datasketches = { version = "0.5", features = ["hll"] }
 deranged = { version = "0.5", features = ["serde"] }
 digest = { version = "0.11", features = ["alloc", "mac", "oid"] }
@@ -96,7 +93,6 @@ getrandom-9fbad63c4bcf4a8f = { package = "getrandom", version = "0.4", default-f
 ghash = { version = "0.6", default-features = false }
 half = { version = "2", default-features = false }
 hashbrown-3575ec1268b04181 = { package = "hashbrown", version = "0.15" }
-hashbrown-582f2526e08bb6a0 = { package = "hashbrown", version = "0.14", default-features = false, features = ["raw"] }
 hashbrown-9067fe90e8c1f593 = { package = "hashbrown", version = "0.17", default-features = false, features = ["default-hasher", "inline-more", "raw-entry"] }
 hmac = { version = "0.13", default-features = false }
 htmlescape = { version = "0.3", default-features = false }
@@ -139,8 +135,7 @@ ordered-float = { version = "5" }
 ownedbytes = { version = "0.9", default-features = false }
 page_size = { version = "0.6", default-features = false }
 parking_lot = { version = "0.13" }
-parking_lot_core-274715c4dabd11b0 = { package = "parking_lot_core", version = "0.9", default-features = false }
-parking_lot_core-93f6ce9d446188ac = { package = "parking_lot_core", version = "0.10", default-features = false }
+parking_lot_core = { version = "0.10", default-features = false }
 pest = { version = "2", default-features = false, features = ["memchr"] }
 pin-project-lite = { version = "0.2", default-features = false }
 plotters = { version = "0.3", default-features = false, features = ["area_series", "line_series", "svg_backend"] }
@@ -191,7 +186,7 @@ stable_deref_trait = { version = "1" }
 stats_alloc = { version = "0.1" }
 streamvbyte64 = { version = "0.2", default-features = false }
 structured-stemmers = { version = "1", default-features = false }
-structured-zstd = { version = "0.4" }
+structured-zstd = { version = "0.5" }
 tantivy = { version = "0.27", default-features = false, features = ["lz4-compression", "mmap", "stemmer", "stopwords"] }
 tantivy-bitpacker = { version = "0.27", default-features = false }
 tantivy-columnar = { version = "0.27", default-features = false }
@@ -260,9 +255,7 @@ block-buffer = { version = "0.12", default-features = false }
 bon = { version = "3" }
 bon-macros = { version = "3", features = ["alloc", "std"] }
 byteorder = { version = "1" }
-byteorder-lite = { version = "0.1" }
 bytes = { version = "1" }
-byteview = { version = "0.10" }
 cast = { version = "0.3", default-features = false }
 census = { version = "0.4", default-features = false }
 cfg-if = { version = "1", default-features = false }
@@ -294,7 +287,6 @@ ctutils = { version = "0.4", default-features = false }
 darling = { version = "0.24" }
 darling_core = { version = "0.24", default-features = false, features = ["suggestions"] }
 darling_macro = { version = "0.24", default-features = false }
-dashmap = { version = "6", default-features = false }
 datasketches = { version = "0.5", features = ["hll"] }
 deranged = { version = "0.5", features = ["serde"] }
 digest = { version = "0.11", features = ["alloc", "mac", "oid"] }
@@ -323,7 +315,6 @@ getrandom-9fbad63c4bcf4a8f = { package = "getrandom", version = "0.4", default-f
 ghash = { version = "0.6", default-features = false }
 half = { version = "2", default-features = false }
 hashbrown-3575ec1268b04181 = { package = "hashbrown", version = "0.15" }
-hashbrown-582f2526e08bb6a0 = { package = "hashbrown", version = "0.14", default-features = false, features = ["raw"] }
 hashbrown-9067fe90e8c1f593 = { package = "hashbrown", version = "0.17", default-features = false, features = ["default-hasher", "inline-more", "raw-entry"] }
 hmac = { version = "0.13", default-features = false }
 htmlescape = { version = "0.3", default-features = false }
@@ -367,8 +358,7 @@ ordered-float = { version = "5" }
 ownedbytes = { version = "0.9", default-features = false }
 page_size = { version = "0.6", default-features = false }
 parking_lot = { version = "0.13" }
-parking_lot_core-274715c4dabd11b0 = { package = "parking_lot_core", version = "0.9", default-features = false }
-parking_lot_core-93f6ce9d446188ac = { package = "parking_lot_core", version = "0.10", default-features = false }
+parking_lot_core = { version = "0.10", default-features = false }
 pest = { version = "2", default-features = false, features = ["memchr"] }
 pin-project-lite = { version = "0.2", default-features = false }
 plotters = { version = "0.3", default-features = false, features = ["area_series", "line_series", "svg_backend"] }
@@ -427,9 +417,9 @@ stats_alloc = { version = "0.1" }
 streamvbyte64 = { version = "0.2", default-features = false }
 strsim = { version = "0.11", default-features = false }
 structured-stemmers = { version = "1", default-features = false }
-structured-zstd = { version = "0.4" }
+structured-zstd = { version = "0.5" }
 syn-7b89eefb6aaa9bf3 = { package = "syn", version = "3", features = ["extra-traits", "full", "visit", "visit-mut"] }
-syn-f595c2ba2a3f28df = { package = "syn", version = "2", features = ["extra-traits", "full", "visit-mut"] }
+syn-f595c2ba2a3f28df = { package = "syn", version = "2", features = ["full"] }
 tantivy = { version = "0.27", default-features = false, features = ["lz4-compression", "mmap", "stemmer", "stopwords"] }
 tantivy-bitpacker = { version = "0.27", default-features = false }
 tantivy-columnar = { version = "0.27", default-features = false }
