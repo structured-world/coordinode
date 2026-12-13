@@ -2090,8 +2090,9 @@ fn a_routed_statement_queued_past_its_deadline_ends_unrun_on_the_member() {
                 .expect("sent");
         };
         // A call that is never answered never is, so the bound only limits how
-        // long the test waits to tell; it sits past what a commit's sync takes
-        // on a loaded host, with this runtime's one blocking thread.
+        // long the test waits to tell. A loaded host once left a call of this
+        // test unanswered for 10 s; which one, and why, is not known yet, so a
+        // timeout names the call and how long it waited.
         async fn answer(replies: &mut tonic::Streaming<wire::RoutedReply>, call: u64) -> Event {
             let started = std::time::Instant::now();
             tokio::time::timeout(Duration::from_secs(60), async {
