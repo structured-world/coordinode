@@ -69,7 +69,7 @@ fn tokenize_simple(text: &str) -> Vec<Token> {
 }
 
 /// Stemmed tokenization using tantivy's SimpleTokenizer + lowercase + Snowball.
-fn tokenize_stemmed(text: &str, algorithm: rust_stemmers::Algorithm) -> Vec<Token> {
+fn tokenize_stemmed(text: &str, algorithm: frostem::Algorithm) -> Vec<Token> {
     run_tantivy_tokenizer(text, Some(algorithm))
 }
 
@@ -77,10 +77,10 @@ fn tokenize_stemmed(text: &str, algorithm: rust_stemmers::Algorithm) -> Vec<Toke
 ///
 /// This ensures that tokens produced for PreTokenizedString exactly match
 /// what tantivy's QueryParser would produce, preventing index/query mismatch.
-fn run_tantivy_tokenizer(text: &str, stemmer_algo: Option<rust_stemmers::Algorithm>) -> Vec<Token> {
+fn run_tantivy_tokenizer(text: &str, stemmer_algo: Option<frostem::Algorithm>) -> Vec<Token> {
     let mut tokenizer = SimpleTokenizer::default();
     let mut stream = tokenizer.token_stream(text);
-    let stemmer = stemmer_algo.map(rust_stemmers::Stemmer::create);
+    let stemmer = stemmer_algo.map(frostem::Stemmer::new);
     let mut tokens = Vec::new();
 
     while stream.advance() {

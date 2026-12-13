@@ -45,13 +45,13 @@ pub const COMMIT_TS_FIELD: &str = "commit_ts";
 use crate::cjk;
 use crate::stem;
 
-/// Custom Snowball stemmer token filter using our rust-stemmers fork.
+/// Snowball stemmer token filter over frostem.
 ///
-/// Replaces tantivy's built-in `Stemmer` filter. Supports all 20 languages
-/// from our fork including Ukrainian — a single code path for all languages.
+/// Replaces tantivy's built-in `Stemmer` filter, whose Snowball build lacks
+/// Ukrainian: one code path for all 20 supported languages.
 #[derive(Clone)]
 struct SnowballFilter {
-    algorithm: rust_stemmers::Algorithm,
+    algorithm: frostem::Algorithm,
 }
 
 impl TokenFilter for SnowballFilter {
@@ -68,7 +68,7 @@ impl TokenFilter for SnowballFilter {
 #[derive(Clone)]
 struct SnowballFilterWrapper<T> {
     inner: T,
-    algorithm: rust_stemmers::Algorithm,
+    algorithm: frostem::Algorithm,
 }
 
 impl<T: Tokenizer> Tokenizer for SnowballFilterWrapper<T> {
@@ -77,14 +77,14 @@ impl<T: Tokenizer> Tokenizer for SnowballFilterWrapper<T> {
     fn token_stream<'a>(&'a mut self, text: &'a str) -> Self::TokenStream<'a> {
         SnowballTokenStream {
             inner: self.inner.token_stream(text),
-            stemmer: rust_stemmers::Stemmer::create(self.algorithm),
+            stemmer: frostem::Stemmer::new(self.algorithm),
         }
     }
 }
 
 struct SnowballTokenStream<T> {
     inner: T,
-    stemmer: rust_stemmers::Stemmer,
+    stemmer: frostem::Stemmer,
 }
 
 impl<T: tantivy::tokenizer::TokenStream> tantivy::tokenizer::TokenStream
@@ -522,7 +522,7 @@ impl TextIndex {
         // Register language-specific tokenizer.
         // - "none" → whitespace + lowercase, no stemming/stop words
         // - CJK → dictionary-based segmenters (lindera/jieba)
-        // - Others → Snowball stemming via rust-stemmers fork
+        // - Others → Snowball stemming via frostem
         if let Some(lang) = language {
             Self::register_language_tokenizer(&index, lang, &tokenizer_name);
         }

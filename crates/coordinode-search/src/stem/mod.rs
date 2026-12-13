@@ -1,15 +1,16 @@
-//! 30+ language stemmers via Snowball (rust-stemmers).
+//! Language stemmers via Snowball (frostem, built from Snowball's own
+//! algorithms).
 //!
 //! Provides per-language stemmer selection and a convenience function
 //! to stem text using a named language. The `"auto"` language uses
 //! whatlang-rs to detect the language automatically.
 
-use rust_stemmers::{Algorithm, Stemmer};
+use frostem::{Algorithm, Stemmer};
 use std::borrow::Cow;
 
 /// Supported stemmer language names.
 ///
-/// Maps string names (as used in analyzer config) to rust-stemmers Algorithm.
+/// Maps string names (as used in analyzer config) to a Snowball algorithm.
 /// Returns `None` for unknown languages or CJK (which need tokenizers, not stemmers).
 pub fn algorithm_for_language(lang: &str) -> Option<Algorithm> {
     match lang.to_lowercase().as_str() {
@@ -43,7 +44,7 @@ pub fn algorithm_for_language(lang: &str) -> Option<Algorithm> {
 /// is not supported.
 pub fn stem_word<'a>(word: &'a str, lang: &str) -> Cow<'a, str> {
     match algorithm_for_language(lang) {
-        Some(algo) => Stemmer::create(algo).stem(word),
+        Some(algo) => Stemmer::new(algo).stem(word),
         None => Cow::Borrowed(word),
     }
 }

@@ -82,7 +82,8 @@ flume = { version = "0.12", default-features = false }
 fnv = { version = "1" }
 foldhash-6f8ce4dd05d13bba = { package = "foldhash", version = "0.2", default-features = false }
 foldhash-c65f7effa3be6d31 = { package = "foldhash", version = "0.1", default-features = false }
-frostem = { version = "1", default-features = false, features = ["arabic", "danish", "dutch", "english", "finnish", "french", "german", "greek", "hungarian", "italian", "norwegian", "portuguese", "romanian", "russian", "spanish", "swedish", "tamil", "turkish"] }
+frostem-dff4ba8e3ae991db = { package = "frostem", version = "1", default-features = false, features = ["arabic", "danish", "dutch", "english", "finnish", "french", "german", "greek", "hungarian", "italian", "norwegian", "portuguese", "romanian", "russian", "spanish", "swedish", "tamil", "turkish"] }
+frostem-f595c2ba2a3f28df = { package = "frostem", version = "2", default-features = false, features = ["arabic", "armenian", "danish", "dutch", "english", "finnish", "french", "german", "greek", "hungarian", "italian", "norwegian", "portuguese", "romanian", "russian", "spanish", "swedish", "tamil", "turkish", "ukrainian"] }
 fs4-594e8ee84c453af0 = { package = "fs4", version = "0.13" }
 fs4-dff4ba8e3ae991db = { package = "fs4", version = "1" }
 futures-core = { version = "0.3", default-features = false, features = ["std"] }
@@ -185,7 +186,6 @@ sqlparser = { version = "0.64", default-features = false, features = ["std"] }
 stable_deref_trait = { version = "1" }
 stats_alloc = { version = "0.1" }
 streamvbyte64 = { version = "0.2", default-features = false }
-structured-stemmers = { version = "1", default-features = false }
 structured-zstd = { version = "0.5" }
 tantivy = { version = "0.27", default-features = false, features = ["lz4-compression", "mmap", "stemmer", "stopwords"] }
 tantivy-bitpacker = { version = "0.27", default-features = false }
@@ -303,7 +303,8 @@ flume = { version = "0.12", default-features = false }
 fnv = { version = "1" }
 foldhash-6f8ce4dd05d13bba = { package = "foldhash", version = "0.2", default-features = false }
 foldhash-c65f7effa3be6d31 = { package = "foldhash", version = "0.1", default-features = false }
-frostem = { version = "1", default-features = false, features = ["arabic", "danish", "dutch", "english", "finnish", "french", "german", "greek", "hungarian", "italian", "norwegian", "portuguese", "romanian", "russian", "spanish", "swedish", "tamil", "turkish"] }
+frostem-dff4ba8e3ae991db = { package = "frostem", version = "1", default-features = false, features = ["arabic", "danish", "dutch", "english", "finnish", "french", "german", "greek", "hungarian", "italian", "norwegian", "portuguese", "romanian", "russian", "spanish", "swedish", "tamil", "turkish"] }
+frostem-f595c2ba2a3f28df = { package = "frostem", version = "2", default-features = false, features = ["arabic", "armenian", "danish", "dutch", "english", "finnish", "french", "german", "greek", "hungarian", "italian", "norwegian", "portuguese", "romanian", "russian", "spanish", "swedish", "tamil", "turkish", "ukrainian"] }
 fs4-594e8ee84c453af0 = { package = "fs4", version = "0.13" }
 fs4-dff4ba8e3ae991db = { package = "fs4", version = "1" }
 futures-core = { version = "0.3", default-features = false, features = ["std"] }
@@ -416,7 +417,6 @@ stable_deref_trait = { version = "1" }
 stats_alloc = { version = "0.1" }
 streamvbyte64 = { version = "0.2", default-features = false }
 strsim = { version = "0.11", default-features = false }
-structured-stemmers = { version = "1", default-features = false }
 structured-zstd = { version = "0.5" }
 syn-7b89eefb6aaa9bf3 = { package = "syn", version = "3", features = ["extra-traits", "full", "visit", "visit-mut"] }
 syn-f595c2ba2a3f28df = { package = "syn", version = "2", features = ["full"] }

@@ -1053,14 +1053,17 @@ below).
 
 ### Analyzer upgrades
 
-This release pins `structured-stemmers` 1.2.0, generated from Snowball main
-at [`6389c79f`](https://github.com/snowballstem/snowball/commit/6389c79f91cd67ed2de3ebdcf84ec8c2d2d23c11).
-Its algorithms differ from the previous Git dependency: for example, English
-`added` now stems to `add` instead of `ad`. When upgrading existing data, rebuild
-full-text indexes and regenerate encrypted stem tokens from their source text
-before serving them with this analyzer. Do not mix analyzer revisions within an
-index generation or assume that old postings become compatible by reopening
-the database. Package installation does not perform this data migration.
+This release stems with `frostem` 2.20261212.0, built from Snowball main at
+[`cefacf56`](https://github.com/snowballstem/snowball/commit/cefacf56bca8496b89b26091cca3b19b60a4f558),
+Snowball's own algorithms, Ukrainian included. The previous release used
+`structured-stemmers` 1.2, generated from Snowball main at
+[`6389c79f`](https://github.com/snowballstem/snowball/commit/6389c79f91cd67ed2de3ebdcf84ec8c2d2d23c11);
+the algorithms changed between the two revisions, Ukrainian above all, so
+some words stem differently. When upgrading existing data, rebuild full-text
+indexes and regenerate encrypted stem tokens from their source text before
+serving them with this analyzer. Do not mix analyzer revisions within an index
+generation or assume that old postings become compatible by reopening the
+database. Package installation does not perform this data migration.
 
 ## SQL admission and host stack
 
