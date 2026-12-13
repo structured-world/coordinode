@@ -294,6 +294,47 @@ fn the_backup_of_a_run_is_the_store_as_it_was() {
     );
 }
 
+/// A history entry that is neither a 0.13 assertion nor one this build
+/// writes, beside a sound 0.13 store, is refused by the report and by a run
+/// before anything changes: a value with an unknown flag, one cut short, a
+/// key under the history's prefix that names no assertion. Bug prevented: a
+/// run rewriting the sound entries, passing over the broken one as already
+/// moved, and reporting success over a history no reader can read.
+#[test]
+fn a_history_entry_of_no_known_shape_is_refused_before_any_change() {
+    let node = temporal_node();
+    let broken: [(Vec<u8>, Vec<u8>); 3] = [
+        (assertion_key(node, 20, 100), vec![1, 4]),
+        (assertion_key(node, 30, 100), vec![0x10]),
+        (
+            b"nhist:no-assertion".to_vec(),
+            old_state(VersionBounds::default(), &record(1)),
+        ),
+    ];
+    for (key, value) in broken {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data = dir.path().join("data");
+        write_013_store(&data);
+        {
+            let engine = StorageEngine::open(&config(&data)).expect("open");
+            engine
+                .put(Partition::NodeHistory, &key, &value)
+                .expect("a broken entry");
+            engine.persist().expect("persist");
+        }
+        let before = snapshot_tree(&data);
+        assert!(
+            crate::survey(&data).is_err(),
+            "the report refuses {value:?}"
+        );
+        assert!(
+            crate::apply(&data, "run").is_err(),
+            "a run refuses {value:?}"
+        );
+        assert_same_tree(&before, &snapshot_tree(&data));
+    }
+}
+
 /// A run named like one whose backup was cut short (killed while copying a
 /// file) refuses before it changes anything: it never takes the partial
 /// copy for the kept original, and never writes over it. Bug prevented: a

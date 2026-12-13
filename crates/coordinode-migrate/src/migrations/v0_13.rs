@@ -119,11 +119,39 @@ fn old_shape(engine: &StorageEngine) -> anyhow::Result<(u64, u64)> {
         coordinode_core::graph::node::NODE_HISTORY_PREFIX,
     )? {
         let (key, value) = row.into_inner().context("read a history assertion")?;
-        if decode_node_history_key(&key).is_some() && decode_old(&value)?.is_some() {
+        if history_entry(&key, &value)?.is_some() {
             assertions += 1;
         }
     }
     Ok((versions, assertions))
+}
+
+/// One entry under the history's prefix: the 0.13 assertion it holds, or
+/// `None` for a directory entry this build wrote (already moved).
+///
+/// # Errors
+///
+/// A key that names no assertion (the reader refuses one under this
+/// prefix), or a value that is neither shape: the step cannot tell what it
+/// states, so it refuses the store before writing anything.
+fn history_entry(
+    key: &[u8],
+    value: &[u8],
+) -> anyhow::Result<Option<(coordinode_core::graph::node::AssertionId, OldAssertion)>> {
+    let id = decode_node_history_key(key)
+        .with_context(|| format!("a history key names no assertion: {key:?}"))?;
+    if let Some(old) = decode_old(value)? {
+        return Ok(Some((id, old)));
+    }
+    DirectoryValue::decode(value).map_err(|_| {
+        anyhow::anyhow!(
+            "a history entry of node {:?} at {} is neither a 0.13 assertion nor this \
+             build's: {value:?}",
+            id.node_id,
+            id.commit
+        )
+    })?;
+    Ok(None)
 }
 
 fn survey(data: &Path) -> anyhow::Result<Vec<Finding>> {
@@ -307,10 +335,7 @@ fn rewrite_assertions(engine: &StorageEngine) -> anyhow::Result<()> {
         coordinode_core::graph::node::NODE_HISTORY_PREFIX,
     )? {
         let (key, value) = row.into_inner().context("read a history assertion")?;
-        let Some(id) = decode_node_history_key(&key) else {
-            continue;
-        };
-        let Some(old) = decode_old(&value)? else {
+        let Some((id, old)) = history_entry(&key, &value)? else {
             continue;
         };
         let this = (id.shard_id, id.node_id);
