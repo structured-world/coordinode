@@ -2,6 +2,22 @@
 
 All notable changes to this crate are documented in this file.
 
+## v0.14.0 - 2026-12-13
+
+### Added
+
+- *(cdc)* open an ordinary watch without registering a consumer
+- *(client)* read for update within a transaction
+- *(client)* keep a DOCUMENT a document across a read and a write
+
+### Documentation
+
+- *(client)* publish only the touched accounts, after the race is seen
+
+### Fixed
+
+- *(query)* let a linearizable read wait for its view to hold its barrier
+
 ## v0.13.0 - 2026-12-09
 
 ### Added

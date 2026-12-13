@@ -2,6 +2,12 @@
 
 All notable changes to this crate are documented in this file.
 
+## v0.14.0 - 2026-12-13
+
+### Testing
+
+- keep a small vector build and reinsert case in the common gate
+
 ## v0.12.0 - 2026-12-07
 
 ### Testing

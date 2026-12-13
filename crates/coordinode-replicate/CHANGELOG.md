@@ -2,6 +2,18 @@
 
 All notable changes to this crate are documented in this file.
 
+## v0.14.0 - 2026-12-13
+
+### Fixed
+
+- *(server)* a change stream writes nothing to the log
+- *(replicate)* drop change stream heartbeats once a member stops
+- *(server)* count unrouted gRPC paths under one label
+
+### Testing
+
+- *(replicate)* register the MVCC consumer at a point the engine holds
+
 ## v0.11.0 - 2026-12-03
 
 ### Added
