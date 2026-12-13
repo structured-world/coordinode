@@ -4,23 +4,16 @@
 // and writes markdown pages to docs/api/: one page per service, one for the
 // types shared across services, and an index page. Run by docs:build.
 //
-//   node scripts/gen-api-docs.ts [--proto-dir <dir>] [--out-dir <dir>]
+//   node scripts/gen-api-docs.ts
 
 import { mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
-import { dirname, join, relative, resolve, sep } from "node:path";
+import { dirname, join, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { parseArgs } from "node:util";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 
-const { values: cli } = parseArgs({
-  options: {
-    "proto-dir": { type: "string" },
-    "out-dir": { type: "string" },
-  },
-});
-const PROTO_DIR = resolve(cli["proto-dir"] ?? join(ROOT, "proto", "coordinode"));
-const DOCS_API_DIR = resolve(cli["out-dir"] ?? join(ROOT, "docs", "api"));
+const PROTO_DIR = join(ROOT, "proto", "coordinode");
+const DOCS_API_DIR = join(ROOT, "docs", "api");
 
 const GITHUB_PROTO_BASE = "https://github.com/structured-world/coordinode-proto-ce/blob/main/coordinode";
 
@@ -135,7 +128,8 @@ const RPC_RE = /^\s*rpc\s+(\w+)\s*\((stream\s+)?([\w.]+)\)\s*returns\s*\((stream
 const MESSAGE_RE = /^\s*message\s+(\w+)\s*\{/;
 const ENUM_RE = /^\s*enum\s+(\w+)\s*\{/;
 const ONEOF_RE = /^\s*oneof\s+(\w+)\s*\{/;
-const FIELD_RE = /^\s*(repeated\s+|optional\s+)?(.+?)\s+(\w+)\s*=\s*(\d+)\s*;/;
+// A field type is a dotted name or `map<K, V>`; either ends where the name begins.
+const FIELD_RE = /^\s*(repeated\s+|optional\s+)?([\w.]+|map\s*<[^>]*>)\s+(\w+)\s*=\s*(\d+)\s*;/;
 const ENUM_VALUE_RE = /^\s*(\w+)\s*=\s*(\d+)\s*;/;
 const HTTP_LINE_RE = new RegExp(`^\\s*(${HTTP_METHODS.join("|")})\\s*:\\s*"([^"]+)"`);
 

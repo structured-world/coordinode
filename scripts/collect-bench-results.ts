@@ -141,7 +141,7 @@ export function releaseGaps(kept: Measurement[]): string[] {
   for (const k of count.keys()) {
     if (!want.has(k)) gaps.push(`${k}: not in the release matrix`);
   }
-  return gaps.sort();
+  return gaps.sort((a, b) => a.localeCompare(b));
 }
 
 if (process.argv[1] && import.meta.url.endsWith(process.argv[1].split(sep).join("/"))) {
