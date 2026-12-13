@@ -46,7 +46,7 @@ fn keeping_a_file_twice_leaves_the_file_and_its_backup_intact() {
     let path = data.join("oplog/0/oplog-00000000000000000001.bin");
     write_segment(&path, &[journal_record(1, named_frame(1, 101))], true);
     let before = std::fs::read(&path).expect("read");
-    let backup = crate::Backup::new(data, "run1");
+    let backup = crate::Backup::create(data, "run1").expect("the run's backup");
     let kept = backup.keep(&path).expect("keep");
     backup.keep(&path).expect("keep again");
     assert_eq!(

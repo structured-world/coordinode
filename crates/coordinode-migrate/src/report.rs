@@ -36,13 +36,21 @@ impl ReportCopy {
     ///
     /// A file cannot be listed, linked or copied.
     pub(crate) fn new(data: &Path) -> anyhow::Result<Self> {
-        let backup = data.join(crate::BACKUP_DIR);
-        let made_backup_dir = !backup.exists();
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
             .as_nanos();
-        let root = backup.join(format!("report-{}-{nanos}", std::process::id()));
-        std::fs::create_dir_all(&root).with_context(|| format!("create {}", root.display()))?;
+        Self::named(data, &format!("report-{}-{nanos}", std::process::id()))
+    }
+
+    /// [`Self::new`] into the directory `name` under the backup directory.
+    pub(crate) fn named(data: &Path, name: &str) -> anyhow::Result<Self> {
+        let backup = data.join(crate::BACKUP_DIR);
+        let made_backup_dir = !backup.exists();
+        let root = backup.join(name);
+        std::fs::create_dir_all(&backup).with_context(|| format!("create {}", backup.display()))?;
+        // Created here, exclusively: only a directory this report made is
+        // its to remove.
+        std::fs::create_dir(&root).with_context(|| format!("create {}", root.display()))?;
         let copy = Self {
             data: data.to_path_buf(),
             root,
@@ -82,6 +90,10 @@ impl Drop for ReportCopy {
         }
     }
 }
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests;
 
 /// Copy the entries of `from` into `to`, leaving out `skip`; `immutable` once
 /// inside a directory whose files are never rewritten.

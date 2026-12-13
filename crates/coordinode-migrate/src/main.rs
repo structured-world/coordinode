@@ -7,8 +7,10 @@ use std::process::ExitCode;
 
 const USAGE: &str = "usage: coordinode-migrate --data <dir> [--apply | --check | --journal-stats]\n\n\
     Reports what in the data directory an earlier build wrote in a shape this\n\
-    build no longer reads and a migration knows. --apply rewrites it; every\n\
-    replaced file is kept as a hard link under <dir>/migrate-backup/<run>/.\n\
+    build no longer reads and a migration knows. --apply rewrites it; first\n\
+    every file of a store is kept under <dir>/migrate-backup/<run>/, table\n\
+    and blob files as hard links where the filesystem has them, the rest as\n\
+    copies.\n\
     --check decodes every catalog record of the store and its checkpoints and\n\
     lists the ones this build cannot read, migrated or not. --journal-stats\n\
     totals what the store's journal holds, by kind of write and key prefix.\n\

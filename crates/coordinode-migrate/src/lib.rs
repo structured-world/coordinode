@@ -7,10 +7,12 @@
 //! and rewrites what it recognises. Code that reads a retired encoding lives
 //! in this crate, never in the engine.
 //!
-//! A run only reports by default; [`apply`] changes files. Every file it
-//! replaces is kept first as a hard link under `migrate-backup/<run>/` in the
-//! data directory, so a run costs no space for the copy and can be undone by
-//! moving the files back.
+//! A run only reports by default; [`apply`] changes files. Before it opens a
+//! store, every file of it is kept under `migrate-backup/<run>/` in the data
+//! directory, a directory each run creates for itself: table and blob files,
+//! which nothing rewrites, as hard links (a copy where the filesystem has
+//! none), and every other file as a copy, since the engine writes those in
+//! place. The run can be undone by moving the kept files back.
 
 pub mod check;
 pub mod journal_stats;
@@ -67,8 +69,8 @@ pub struct Backup {
 }
 
 impl Backup {
-    /// The backup of a run over `data` named `run`.
-    pub fn new(data: &Path, run: &str) -> Self {
+    /// Where the backup of a run over `data` named `run` lives.
+    fn at(data: &Path, run: &str) -> Self {
         Self {
             data: data.to_path_buf(),
             root: data.join(BACKUP_DIR).join(run),
@@ -85,17 +87,18 @@ impl Backup {
     /// The directory exists already or cannot be created.
     pub fn create(data: &Path, run: &str) -> anyhow::Result<Self> {
         use anyhow::Context as _;
-        let backup = Self::new(data, run);
+        let backup = Self::at(data, run);
         let parent = data.join(BACKUP_DIR);
         std::fs::create_dir_all(&parent).with_context(|| format!("create {}", parent.display()))?;
-        std::fs::create_dir(&backup.root).with_context(|| {
-            format!(
-                "create the backup {} of this run (a run of that name was started before; \
-                 run again under another name)",
+        match std::fs::create_dir(&backup.root) {
+            Ok(()) => Ok(backup),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(anyhow::anyhow!(
+                "the backup {} exists: a run of that name was started before; run again \
+                 under another name",
                 backup.root.display()
-            )
-        })?;
-        Ok(backup)
+            )),
+            Err(e) => Err(e).with_context(|| format!("create {}", backup.root.display())),
+        }
     }
 
     /// Keep `file` (inside the data directory) under the backup, at its path

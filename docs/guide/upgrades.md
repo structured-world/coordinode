@@ -89,13 +89,20 @@ nothing to rewrite.
 
 A report changes nothing: every file of the directory keeps its name and its
 bytes, the trees' manifests included. It opens the stores in a working copy
-under `<dir>/migrate-backup/`, which it removes when done; table and blob
-files are linked into it, the rest is copied. A report that finds a refused
-store says so and exits with a failure. `--apply` finds what to rewrite the
-same way, without opening the stores themselves; before it opens a store,
-every file of it is kept under `<dir>/migrate-backup/<run>/`, table and blob
-files as hard links and the rest (manifests, edit logs, the journal) as
-copies, so the kept store stays as the release left it. A moved tree is moved
+in a directory of its own under `<dir>/migrate-backup/`, which it removes
+when done; table and blob files are linked into it, the rest is copied. A
+report that finds a refused store says so and exits with a failure. `--apply`
+finds what to rewrite the same way, without opening the stores themselves;
+before it opens a store, every file of it is kept under
+`<dir>/migrate-backup/<run>/`, table and blob files as hard links and the
+rest (manifests, edit logs, the journal) as copies, so the kept store stays
+as the release left it.
+
+Plan free space on the data directory's filesystem for these copies: the
+manifests, edit logs and journal of the stores for a report, and the same
+again for each `--apply` run, whose backup stays until you remove it. Where
+the filesystem has no hard links, table and blob files are copied too, and
+a report or a run then needs about the size of the stores again. A moved tree is moved
 back by renaming its directory. Each run keeps its backup in a directory of
 its own; a run never reuses one an earlier attempt left. The step moves
 versions in batches of about 4 MiB and reads the history one node at a
