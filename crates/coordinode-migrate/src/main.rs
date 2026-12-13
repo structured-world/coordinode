@@ -67,11 +67,14 @@ fn main() -> ExitCode {
 
 fn migrate(data: &Path, apply: bool) -> anyhow::Result<bool> {
     let found = if apply {
+        // Each attempt its own backup directory, never one an earlier
+        // attempt left.
+        let since_epoch = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
         let run = format!(
-            "{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)?
-                .as_secs()
+            "{}-{:09}-{}",
+            since_epoch.as_secs(),
+            since_epoch.subsec_nanos(),
+            std::process::id()
         );
         coordinode_migrate::apply(data, &run)?
     } else {

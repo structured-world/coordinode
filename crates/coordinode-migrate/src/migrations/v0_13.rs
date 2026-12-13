@@ -190,8 +190,9 @@ fn apply(finding: &Finding, backup: &Backup) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Bytes of keys and values one batch of the step carries at most: a store
-/// of any size goes through in batches this size, never held whole.
+/// Bytes of keys and values at which a batch of the step is committed: a
+/// batch holds this much plus the row that reached it, so the versions of
+/// a store go through in batches of about this size, never all at once.
 #[cfg(not(test))]
 const BATCH_BYTES: usize = 4 << 20;
 /// A few rows a batch, so tests go through many batches.
@@ -199,7 +200,7 @@ const BATCH_BYTES: usize = 4 << 20;
 const BATCH_BYTES: usize = 64;
 
 /// Write every version of a temporal node into the timeline under the same
-/// key, in batches of at most [`BATCH_BYTES`]. A scan reads at the point it
+/// key, a batch committed each time it reaches [`BATCH_BYTES`]. A scan reads at the point it
 /// starts, so the writes behind it never come back to it.
 fn copy_versions(engine: &StorageEngine) -> anyhow::Result<()> {
     let mut batch = engine.write_batch();
@@ -224,7 +225,8 @@ fn copy_versions(engine: &StorageEngine) -> anyhow::Result<()> {
 }
 
 /// Remove every version of a temporal node from the node partition, in
-/// batches of at most [`BATCH_BYTES`]; the timeline copies are durable.
+/// batches committed as each reaches [`BATCH_BYTES`]; the timeline copies
+/// are durable.
 fn remove_versions(engine: &StorageEngine) -> anyhow::Result<()> {
     let mut batch = engine.write_batch();
     let mut bytes = 0;
@@ -294,7 +296,8 @@ type CommitStates = BTreeMap<i64, OldAssertion>;
 /// Rewrite every assertion held as a full record into a block entry of its
 /// commit, the record's key now naming that entry. The history is read one
 /// node at a time (a node's assertions are adjacent), so what is held is
-/// one node's history, never the store's.
+/// one node's history in the 0.13 shape, not the store's; each commit of it
+/// is written as one batch.
 fn rewrite_assertions(engine: &StorageEngine) -> anyhow::Result<()> {
     let mut owner: Option<(u16, NodeId)> = None;
     let mut owner_prefix: Option<Vec<u8>> = None;

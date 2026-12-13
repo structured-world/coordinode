@@ -96,9 +96,11 @@ same way, without opening the stores themselves; before it opens a store,
 every file of it is kept under `<dir>/migrate-backup/<run>/`, table and blob
 files as hard links and the rest (manifests, edit logs, the journal) as
 copies, so the kept store stays as the release left it. A moved tree is moved
-back by renaming its directory. The step writes in batches of a few
-megabytes and holds one node's history at a time, so a store of any size
-goes through. A run stopped part way, by an error, a full disk or the
+back by renaming its directory. Each run keeps its backup in a directory of
+its own; a run never reuses one an earlier attempt left. The step moves
+versions in batches of about 4 MiB and reads the history one node at a
+time, so its memory follows the largest single node's history, not the
+store's size. A run stopped part way, by an error, a full disk or the
 process being killed, leaves the directory in a shape the next run
 finishes: run `--apply` again. A second run finds nothing to do.
 

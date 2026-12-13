@@ -75,6 +75,29 @@ impl Backup {
         }
     }
 
+    /// The backup of a new run over `data` named `run`, its directory
+    /// created here and by this attempt alone: a directory of that name
+    /// left by an earlier attempt, whose copies may have been cut short, is
+    /// refused rather than taken for a whole backup.
+    ///
+    /// # Errors
+    ///
+    /// The directory exists already or cannot be created.
+    pub fn create(data: &Path, run: &str) -> anyhow::Result<Self> {
+        use anyhow::Context as _;
+        let backup = Self::new(data, run);
+        let parent = data.join(BACKUP_DIR);
+        std::fs::create_dir_all(&parent).with_context(|| format!("create {}", parent.display()))?;
+        std::fs::create_dir(&backup.root).with_context(|| {
+            format!(
+                "create the backup {} of this run (a run of that name was started before; \
+                 run again under another name)",
+                backup.root.display()
+            )
+        })?;
+        Ok(backup)
+    }
+
     /// Keep `file` (inside the data directory) under the backup, at its path
     /// relative to the data directory: a table or blob file, which nothing
     /// rewrites, as a hard link where the filesystem has them; any other
@@ -254,9 +277,12 @@ pub fn refusals<'f>(
 /// finding that cannot be rewritten; the ones before it are done and kept in
 /// the backup, the ones after it are untouched.
 pub fn apply(data: &Path, run: &str) -> anyhow::Result<Vec<(&'static Migration, Vec<Finding>)>> {
-    let backup = Backup::new(data, run);
     // Found without opening `data`: each store is kept before it is opened.
     let found = survey(data)?;
+    if found.iter().all(|(_, findings)| findings.is_empty()) {
+        return Ok(found);
+    }
+    let backup = Backup::create(data, run)?;
     for (migration, findings) in &found {
         for finding in findings {
             (migration.apply)(finding, &backup)?;

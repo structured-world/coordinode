@@ -294,6 +294,32 @@ fn the_backup_of_a_run_is_the_store_as_it_was() {
     );
 }
 
+/// A run named like one whose backup was cut short (killed while copying a
+/// file) refuses before it changes anything: it never takes the partial
+/// copy for the kept original, and never writes over it. Bug prevented: a
+/// second run of the same name finding the truncated file, counting it as
+/// kept and migrating the store with no whole copy of what it was.
+#[test]
+fn a_run_never_reuses_the_backup_of_an_earlier_attempt() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let data = dir.path().join("data");
+    write_013_store(&data);
+    let (relative, bytes) = snapshot_tree(&data)
+        .into_iter()
+        .find(|(path, bytes)| !crate::report::immutable(path) && bytes.len() > 1)
+        .expect("a file the engine writes in place");
+    let partial = data.join(crate::BACKUP_DIR).join("run").join(&relative);
+    std::fs::create_dir_all(partial.parent().expect("a parent")).expect("create");
+    std::fs::write(&partial, &bytes[..bytes.len() / 2]).expect("a cut copy");
+    let before = snapshot_tree(&data);
+
+    assert!(
+        crate::apply(&data, "run").is_err(),
+        "a run refuses the backup an earlier attempt left"
+    );
+    assert_same_tree(&before, &snapshot_tree(&data));
+}
+
 /// A run interrupted before any one of its writes, then run again, ends
 /// where an uninterrupted run ends: every version in the timeline and the
 /// history answering as before. Bug prevented: a second run after an
