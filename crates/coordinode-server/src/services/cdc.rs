@@ -486,13 +486,17 @@ fn same_history(engine: &StorageEngine, cursor: &ChangeCursor) -> Result<(), Sta
     }
 }
 
-/// Refuse a cursor read in another namespace than `engine`'s.
+/// Refuse a cursor read in another namespace than `engine`'s, or bound to
+/// none: every cursor this service hands out names its namespace, and one
+/// naming none would follow every namespace's units. Cursor bytes are not
+/// sealed, so a client can write either.
 fn same_namespace(engine: &StorageEngine, cursor: &ChangeCursor) -> Result<(), Status> {
-    match cursor.interest().namespace() {
-        Some(namespace) if namespace != engine.namespace() => Err(Status::invalid_argument(
-            "the cursor was read in another namespace than the call names",
-        )),
-        _ => Ok(()),
+    if cursor.interest().namespace() == Some(engine.namespace()) {
+        Ok(())
+    } else {
+        Err(Status::invalid_argument(
+            "the cursor was not read in the namespace the call names",
+        ))
     }
 }
 

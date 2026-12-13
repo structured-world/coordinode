@@ -142,10 +142,13 @@ fn fixture(
 
 impl Fixture {
     /// A cursor at `position` with the interest a request naming none has:
-    /// every node and relationship, no blob object.
+    /// every node and relationship of the store's namespace, no blob object.
     fn cursor_at(&self, position: u64) -> Vec<u8> {
         self.engine
-            .change_cursor_at(position, Interest::new(None, None))
+            .change_cursor_at(
+                position,
+                Interest::new(None, None).in_namespace(self.engine.namespace()),
+            )
             .expect("cursor")
             .to_bytes()
     }
@@ -1248,7 +1251,8 @@ async fn a_label_a_type_implies_receives_its_nodes_and_scope_changes() {
                 Interest::new(
                     Some(vec![schemas.label_id(label).expect("id").expect("bound")]),
                     Some(Vec::new()),
-                ),
+                )
+                .in_namespace(f.engine.namespace()),
             )
             .expect("cursor")
             .to_bytes(),
@@ -1352,7 +1356,10 @@ async fn a_label_dropped_and_created_again_is_another_label_on_the_wire() {
     // A reader of the label as it is now.
     let old_cursor = f
         .engine
-        .change_cursor_at(0, Interest::new(Some(vec![old]), Some(Vec::new())))
+        .change_cursor_at(
+            0,
+            Interest::new(Some(vec![old]), Some(Vec::new())).in_namespace(f.engine.namespace()),
+        )
         .expect("cursor")
         .to_bytes();
     {
@@ -1508,7 +1515,10 @@ async fn a_label_dropped_and_created_again_is_another_label_on_the_wire() {
     // A stream opened by the name now reads the new label.
     let new_cursor = f
         .engine
-        .change_cursor_at(0, Interest::new(Some(vec![new]), Some(Vec::new())))
+        .change_cursor_at(
+            0,
+            Interest::new(Some(vec![new]), Some(Vec::new())).in_namespace(f.engine.namespace()),
+        )
         .expect("cursor")
         .to_bytes();
     let new_events = events_of(
@@ -2037,10 +2047,13 @@ async fn a_batch_dropped_unread_is_sent_again_on_resume() {
 /// A cursor of another history, with the request's namespace and interest,
 /// is refused before the open is confirmed: on the streaming RPC before the
 /// stream, on a session with no credit before Subscribed, and for a named
-/// registration before anything is registered. A valid cursor on a quiet
+/// registration before anything is registered. A watch resuming a cursor
+/// read in another namespace, bound to none (which would read every
+/// namespace's units), or read with another interest than it names, is
+/// refused the same way on both transports. A valid cursor on a quiet
 /// session opens at once with it as the start.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_cursor_of_another_history_is_refused_before_the_open() {
+async fn a_cursor_of_another_history_namespace_or_interest_is_refused_before_the_open() {
     use crate::proto::session::ServerFrame;
 
     let oplog_dir = tempfile::tempdir().expect("oplog dir");
@@ -2113,6 +2126,78 @@ async fn a_cursor_of_another_history_is_refused_before_the_open() {
     assert!(
         state_of(&f.registry, "named").is_none(),
         "nothing was registered for the refused open"
+    );
+
+    // A cursor this deployment wrote, but read in another of its namespaces.
+    f.engine
+        .deployment()
+        .create_namespace("other")
+        .expect("create other");
+    let other = f
+        .engine
+        .deployment()
+        .engine_named("other")
+        .expect("the other namespace's store");
+    let elsewhere = other
+        .change_cursor_at(1, Interest::new(None, None).in_namespace(other.namespace()))
+        .expect("cursor in the other namespace")
+        .to_bytes();
+    // Cursor bytes are not sealed: a client can name no namespace at all,
+    // which would follow the units of every namespace of the deployment.
+    let everywhere = other
+        .change_cursor_at(1, Interest::new(None, None))
+        .expect("cursor bound to no namespace")
+        .to_bytes();
+    let knows = ChangeInterest {
+        labels: None,
+        edge_types: Some(NameList {
+            names: vec!["KNOWS".into()],
+        }),
+        blobs: false,
+    };
+    let mismatched = [
+        (watch(elsewhere), "a cursor read in another namespace"),
+        (watch(everywhere), "a cursor bound to no namespace"),
+        (
+            SubscribeRequest {
+                interest: Some(knows),
+                ..watch(valid.clone())
+            },
+            "a cursor read with another interest",
+        ),
+    ];
+    for (request, what) in mismatched {
+        let streamed = f
+            .service
+            .subscribe(named(request.clone()))
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("the streaming watch accepted {what}"));
+        assert_eq!(
+            streamed.code(),
+            Code::InvalidArgument,
+            "{what}: {streamed:?}"
+        );
+
+        let (frames, mut sent) =
+            tokio::sync::mpsc::channel::<super::Outgoing<Result<ServerFrame, tonic::Status>>>(4);
+        let refused = f
+            .service
+            .open(
+                coordinode_core::namespace::DEFAULT_NAMESPACE,
+                "",
+                request,
+                session(frames),
+            )
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("the session watch accepted {what}"));
+        assert_eq!(refused.code(), Code::InvalidArgument, "{what}: {refused:?}");
+        assert!(sent.try_recv().is_err(), "nothing was sent for {what}");
+    }
+    assert!(
+        f.registry.list_consumers().is_empty(),
+        "a refused watch registered something"
     );
 
     let (frames, _sent) =
