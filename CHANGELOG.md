@@ -1,5 +1,179 @@
 # Changelog
 
+## v0.14.0 - 2026-12-13
+
+### Added
+
+- *(cdc)* SHOW CHANGE STREAMS lists the live readers of a member
+- *(cdc)* open an ordinary watch without registering a consumer
+- *(client)* read for update within a transaction
+- *(client)* keep a DOCUMENT a document across a read and a write
+- *(server)* trace slow calls in stage-timing builds
+- *(server)* report a call's own interval in diagnostic builds
+- *(storage)* verified copies of temporal node states
+- *(storage)* write temporal history in time and both layouts
+- *(storage)* keep temporal node versions in their timeline
+- *(modality)* keep temporal node history in per-commit blocks
+- *(core)* let one commit write several history blocks of a node
+- *(core)* codec of temporal node history blocks and layouts
+- *(query)* move a temporal type's history on a layout change
+- *(storage)* hold node copies to a bounded working set
+- *(modality)* apply a supplied temporal timeline plan atomically
+- *(query)* ALTER LABEL SET history.layout
+- *(modality)* read a temporal node's timeline and the end of its state
+- *(storage)* let a point write end its value with its commit
+- *(storage)* read back and withdraw a transaction's stamped writes
+
+### Documentation
+
+- *(storage)* say which compactions a stop still waits for and what still writes
+- *(client)* publish only the touched accounts, after the race is seen
+- *(integration)* keep the stop's documentation off a private item
+- *(embed)* keep the routed test's timeout comment to what is known
+- *(storage)* state what the held-namespace timeout showed
+- *(storage)* name no private item in persist_at_stop's documentation
+- *(storage)* say a barrier's panic is a failure only where panics unwind
+- *(storage)* point intra-doc links at the methods' owners
+
+### Fixed
+
+- *(embed)* tell a racing upload attempt the outcome of its operation
+- *(server)* refuse a change cursor bound to no namespace
+- *(cdc)* list a batch ending between two transactions as not inside one
+- *(query)* refuse a paged read whose view is below its causal bound
+- *(cdc)* end a registered stream waiting for credit when its registration ends
+- *(session)* remove an ended subscription from the session itself
+- *(session)* let a subscription go once it ends on the server
+- *(cdc)* refuse a cursor of another history at the open
+- *(server)* a change stream writes nothing to the log
+- *(replicate)* drop change stream heartbeats once a member stops
+- *(server)* write a change stream's heartbeat once per interval
+- *(server)* start no compaction once the server stops
+- *(storage)* tell namespaces apart in commits in flight
+- *(query)* protect every node a read for update yields
+- *(query)* end a dropped namespace's builds as cancelled
+- *(storage)* accept catalog changes only in timestamp order
+- *(server)* count unrouted gRPC paths under one label
+- *(query)* let a linearizable read wait for its view to hold its barrier
+- *(query)* answer member introspection on the member asked
+- *(storage)* bind catalog changes to the namespaces they resolved
+- *(storage)* decide a dropped namespace's skip at its command
+- *(raft)* tell a proposer its namespace was dropped
+- *(core)* take a node value for a copy only when its header reads
+- *(core)* read every label schema field in the implication views
+- *(storage)* run a copy count without timers or tree passes
+- *(storage)* count stored copies in maintenance, encode copies once
+- *(storage)* close and remove dropped namespaces on a reaper thread
+- *(storage)* remove dropped namespaces' files off the apply
+- *(raft)* let an applied commit stop holding later ones back
+- *(storage)* keep a namespace's views clear of others' commits
+- *(query)* move an index build on the records as read
+- *(query)* protect only nodes a read for update read
+- *(query)* answer a dropped namespace's statements as unknown
+- *(embed)* classify keyset paging after index selection
+- *(embed)* classify keyset paging on the plan that runs
+- *(embed)* give a namespace its label lookup before it serves
+- *(ci)* bring the side lockfiles along and wait for a held copy book
+- *(modality)* build an allocation on the allocator as read
+- *(modality)* serve a temporal node copy for its own revision
+- *(storage)* count stored copies on demand, owning nothing
+- *(storage)* make node copy upkeep bounded and never waiting
+- *(query)* a node copy covers only its own version
+- *(query)* build node copies from the read that resolved them
+- *(storage)* close the consensus log without a sync of its own
+- *(storage)* wake no one for a commit already landed
+- *(raft)* give a waiting write's proposal permit back at its commit
+- *(storage)* carry rows written as cells through lsm-tree 8.1 history
+- *(storage)* bound the threads a stop runs its tree barriers on
+- *(storage)* read nothing of the disk on a namespace drop's apply
+- *(storage)* keep a slow namespace removal from holding later closes
+- *(storage)* hand the reaper only drops whose files remain
+- *(storage)* give each namespace its own open and close turn
+- *(storage)* resolve access changes in builds without tenancy
+- *(storage)* wait only for a namespace's own open transactions
+- *(storage)* keep a skipped unit's answer on replay
+- *(storage)* skip a dropped namespace's command at apply
+- *(storage)* take a stage's elapsed time before the series lookup
+- *(storage)* lose no copy count request to a running portion
+- *(migrate)* refuse a history entry of no known shape before any change
+- *(migrate)* a report only removes the copy it created
+- *(migrate)* give every run its own backup directory
+- *(migrate)* keep the store as it was and stream the 0.13 step
+- *(migrate)* finish an interrupted 0.13 step and report untouched
+
+### Performance
+
+- *(server)* read the history only for a commit frame
+- *(server)* keep query metric handles instead of per-call lookups
+- *(session)* answer held rows without the blocking pool
+- *(server)* record gRPC call metrics through kept handles
+- *(embed)* take a warm point template as the keyset answer
+- *(query)* classify keyset paging from the borrowed plan
+- *(embed)* give a point slot only to one-equality reads
+- *(embed)* keep the point-read slot only for point shapes
+- *(embed)* reuse the optimized form of a cached point read
+- *(query)* pick an index and keep a lookup without copies
+- *(storage)* probe an empty write buffer without a key copy
+- *(storage)* read a stored value where it is held
+- *(query)* resolve an index's scopes without decoding its descriptor
+- *(query)* name projected columns once per statement
+- *(query)* rewrite plan operators in place
+- *(storage)* keep side-by-side barriers to a member's stop
+- *(session)* watch the closed stream in place of a task per command
+- *(storage)* run every tree's barrier at once when a member stops
+- *(storage)* run the trees' persist barriers side by side
+
+### Refactored
+
+- *(storage)* keep history block bounds internal
+- *(modality)* pass a temporal version's record and bounds together
+- *(storage)* name the log close by what its owner does before it
+
+### Testing
+
+- *(cdc)* a lagging member waits for a valid cursor; resume writes nothing
+- *(cdc)* cover readers out of credit beside an ordinary watch
+- *(server)* keep the member's connection log with the churn test's output
+- tell a fatal stop from a clean one, and drop the stream heartbeat wording
+- *(server)* synchronize the causal-bound tests on the start's wait
+- *(server)* drive the causal-bound session test by the oracle, not the host clock
+- *(server)* form the session_begin group on a full blocking pool
+- *(cdc)* refused opens leave nothing on a long session
+- *(cdc)* match the resumed unit to the write made while away
+- *(cdc)* resume an ordinary watch on another member with no gap
+- *(integration)* close each subscription session before the stop
+- leave the backup race series and cost measurements to the release
+- *(integration)* count only a clean exit on request as a stop
+- *(integration)* stop each server gracefully at the end of its scenario
+- *(embed)* name the routed call a slow host left unanswered
+- *(embed)* fill a capped store in bulk rows, then small ones
+- *(embed)* check the first refused write in the common gate
+- *(embed)* show why a fold is late in the there-and-back case
+- *(embed)* name the change and the parts left when a fold is late
+- *(embed)* end the writer when no one waits for its first write
+- *(embed)* end a backup taken under writes on either side's failure
+- keep a small vector build and reinsert case in the common gate
+- *(embed)* catch a vector read past its budget at a small size
+- *(embed)* a held namespace holds no other namespace's work back
+- *(embed)* check a namespace serves with its label lookup in place
+- *(embed)* time a point read at the leader of a replicated group
+- *(embed)* time point reads on the shared path a server takes
+- *(embed)* a history layout survives a reopen
+- *(embed)* label lookup provisioning failure paths
+- *(modality)* look at the copy count and ask for it under one hold
+- *(modality)* wait for the copy count without asking for another
+- *(modality)* history reads from cold and refuses damaged bases
+- *(modality)* a history move survives a stop around its commit
+- *(modality)* a plan refused for memory publishes nothing
+- *(query)* fold one past a whole chunk in the common gate's build case
+- *(query)* give node copy tests a snapshot per read
+- *(replicate)* register the MVCC consumer at a point the engine holds
+- *(session)* hold the cancelled statement to check its slot
+- *(storage)* open a namespace's set as its first use does, after its close
+- *(storage)* tell a held namespace's dependants from slow opens
+- *(storage)* name the step the other namespaces' work reached when held
+- *(storage)* race a copy count request against a portion's end
+
 ## v0.13.0 - 2026-12-09
 
 ### Added

@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## v0.14.0 - 2026-12-13
+
+### Added
+
+- *(storage)* verified copies of temporal node states
+- *(storage)* keep temporal node versions in their timeline
+
+### Fixed
+
+- *(migrate)* refuse a history entry of no known shape before any change
+- *(migrate)* a report only removes the copy it created
+- *(migrate)* give every run its own backup directory
+- *(migrate)* keep the store as it was and stream the 0.13 step
+- *(migrate)* finish an interrupted 0.13 step and report untouched
+
+### Refactored
+
+- *(storage)* keep history block bounds internal
+
 ## v0.12.0 - 2026-12-07
 
 ### Added

@@ -2,6 +2,28 @@
 
 All notable changes to this crate are documented in this file.
 
+## v0.14.0 - 2026-12-13
+
+### Fixed
+
+- *(storage)* close the consensus log without a sync of its own
+- *(storage)* wake no one for a commit already landed
+- *(raft)* give a waiting write's proposal permit back at its commit
+- *(raft)* let an applied commit stop holding later ones back
+- *(storage)* bind catalog changes to the namespaces they resolved
+- *(storage)* accept catalog changes only in timestamp order
+- *(storage)* decide a dropped namespace's skip at its command
+- *(raft)* tell a proposer its namespace was dropped
+- *(server)* count unrouted gRPC paths under one label
+
+### Performance
+
+- *(storage)* keep side-by-side barriers to a member's stop
+
+### Refactored
+
+- *(storage)* name the log close by what its owner does before it
+
 ## v0.13.0 - 2026-12-09
 
 ### Fixed
