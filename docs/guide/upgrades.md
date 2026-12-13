@@ -76,14 +76,26 @@ Only the step from the release just before this one ships: a directory of an
 older release goes through each release in turn. Directories are carried
 forward from release 0.11 on, the first written in the storage format of
 lsm-tree 8.0; a directory an earlier release wrote is not, and is refused by
-name. This release has no step to apply.
+name before anything in it is changed.
+
+This release ships the step from 0.13. It moves each stored version of a
+temporal node out of the node partition into the node's timeline, under the
+same key, and rewrites the history of what each commit stated of a version
+from one full record per statement into the blocks of that commit. What the
+history answers is unchanged: every version known at a commit, with its
+valid end and deleted flag, a correction from its own commit on, a removal
+from its commit on. A directory 0.13 wrote that holds no temporal nodes has
+nothing to rewrite.
 
 A report changes nothing: every file of the directory keeps its name and its
-bytes, the trees' manifests included. A report that finds a refused store
-says so and exits with a failure. Every journal segment and tree file `--apply`
-rewrites is kept as a hard link under `<dir>/migrate-backup/<run>/`; a moved
-tree is moved back by renaming its directory. A second run finds nothing to
-do.
+bytes, the trees' manifests included. It opens the stores in a working copy
+under `<dir>/migrate-backup/`, which it removes when done; table and blob
+files are linked into it, the rest is copied. A report that finds a refused
+store says so and exits with a failure. Before `--apply` writes a store,
+every file of it is kept as a hard link under `<dir>/migrate-backup/<run>/`;
+a moved tree is moved back by renaming its directory. A run stopped part way
+(killed, out of space, power lost) leaves the directory in a shape the next
+run finishes: run `--apply` again. A second run finds nothing to do.
 
 An index definition of unknown version gets a version of its own once, by
 writing the definition again as it stands: a store the server alone writes

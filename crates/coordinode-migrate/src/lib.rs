@@ -17,6 +17,7 @@ pub mod journal_stats;
 pub mod migrations;
 pub mod node_sizes;
 pub mod oplog;
+mod report;
 
 use std::path::{Path, PathBuf};
 
@@ -119,12 +120,36 @@ impl Backup {
 ///
 /// # Errors
 ///
-/// A directory cannot be listed.
+/// A directory cannot be listed, or `data` holds a store without a marker.
 pub fn stores(data: &Path) -> anyhow::Result<Vec<PathBuf>> {
+    refuse_unmarked(data)?;
     let mut stores = Vec::new();
     find_stores(data, &data.join(BACKUP_DIR), &mut stores)?;
     stores.sort();
     Ok(stores)
+}
+
+/// Refuse `data` when it holds anything but a backup and no engine format
+/// marker: the store of a release before the first carried forward (0.11),
+/// which wrote none.
+fn refuse_unmarked(data: &Path) -> anyhow::Result<()> {
+    use anyhow::Context as _;
+    if data.join(coordinode_storage::format::MARKER_FILE).is_file() {
+        return Ok(());
+    }
+    let mut entries =
+        std::fs::read_dir(data).with_context(|| format!("list {}", data.display()))?;
+    let holds_data = entries.try_fold(false, |found, entry| {
+        let entry = entry.with_context(|| format!("list {}", data.display()))?;
+        anyhow::Ok(found || entry.file_name() != std::ffi::OsStr::new(BACKUP_DIR))
+    })?;
+    anyhow::ensure!(
+        !holds_data,
+        "{} holds a store without an engine format marker, written by a release before \
+         0.11: this build does not bring it forward, and nothing of it was changed",
+        data.display()
+    );
+    Ok(())
 }
 
 fn find_stores(dir: &Path, backup: &Path, out: &mut Vec<PathBuf>) -> anyhow::Result<()> {
@@ -161,12 +186,34 @@ pub fn open_store(dir: &Path) -> anyhow::Result<coordinode_storage::engine::core
 /// Everything every migration finds in `data`, in migration order, up to
 /// and including the first that refuses the directory: what the ones after
 /// it would rewrite is then beside the point, and they are not asked.
-/// Nothing in `data` is changed, created or renamed.
+/// Nothing in `data` is changed: the stores are opened in a working copy
+/// under the backup directory, which is removed again.
 ///
 /// # Errors
 ///
-/// A migration cannot read what it surveys.
+/// `data` is refused, cannot be copied, or a migration cannot read what it
+/// surveys.
 pub fn survey(data: &Path) -> anyhow::Result<Vec<(&'static Migration, Vec<Finding>)>> {
+    refuse_unmarked(data)?;
+    let copy = report::ReportCopy::new(data)?;
+    let found = survey_in(copy.path())?;
+    Ok(found
+        .into_iter()
+        .map(|(migration, findings)| {
+            let findings = findings
+                .into_iter()
+                .map(|finding| Finding {
+                    path: copy.original(&finding.path),
+                    detail: finding.detail,
+                })
+                .collect();
+            (migration, findings)
+        })
+        .collect())
+}
+
+/// [`survey`] of the stores in `data` themselves, which opening them changes.
+fn survey_in(data: &Path) -> anyhow::Result<Vec<(&'static Migration, Vec<Finding>)>> {
     let mut found = Vec::new();
     for migration in migrations() {
         let findings = (migration.survey)(data)?;
@@ -199,7 +246,7 @@ pub fn refusals<'f>(
 /// the backup, the ones after it are untouched.
 pub fn apply(data: &Path, run: &str) -> anyhow::Result<Vec<(&'static Migration, Vec<Finding>)>> {
     let backup = Backup::new(data, run);
-    let found = survey(data)?;
+    let found = survey_in(data)?;
     for (migration, findings) in &found {
         for finding in findings {
             (migration.apply)(finding, &backup)?;

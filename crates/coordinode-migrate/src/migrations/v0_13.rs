@@ -168,34 +168,78 @@ fn keep_store(dir: &Path, backup: &Backup) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Every write is one atomic batch that leaves the store in a shape a second
+/// run finishes: a version leaves the node partition only once its copy in
+/// the timeline is durable, and a commit's assertions are rewritten all at
+/// once, so a run stopped anywhere is completed by running it again.
 fn apply(finding: &Finding, backup: &Backup) -> anyhow::Result<()> {
     keep_store(&finding.path, backup)?;
-    let engines = namespace_engines(&finding.path)?;
-    for engine in &engines {
-        move_versions(engine)?;
-        rewrite_assertions(engine)?;
-    }
-    for engine in &engines {
+    let persist = |engine: &StorageEngine| {
         engine
             .persist()
-            .with_context(|| format!("persist {}", finding.path.display()))?;
+            .with_context(|| format!("persist {}", finding.path.display()))
+    };
+    let engines = namespace_engines(&finding.path)?;
+    for engine in &engines {
+        let versions = temporal_versions(engine)?;
+        copy_versions(engine, &versions)?;
+        rewrite_assertions(engine)?;
+        persist(engine)?;
+        remove_versions(engine, &versions)?;
+        persist(engine)?;
     }
     Ok(())
 }
 
-/// Move every version of a temporal node from the node partition into the
-/// timeline, under the same key.
-fn move_versions(engine: &StorageEngine) -> anyhow::Result<()> {
-    let mut moved: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+/// Every version of a temporal node in the node partition: key and value.
+fn temporal_versions(engine: &StorageEngine) -> anyhow::Result<Vec<(Vec<u8>, Vec<u8>)>> {
+    let mut versions = Vec::new();
     for row in engine.prefix_scan(Partition::Node, b"node:")? {
         let (key, value) = row.into_inner().context("read a node row")?;
         if decode_temporal_node_key(&key).is_some() {
-            moved.push((key.to_vec(), value.to_vec()));
+            versions.push((key.to_vec(), value.to_vec()));
         }
     }
-    for (key, value) in moved {
-        engine.put(Partition::NodeHistory, &key, &value)?;
-        engine.delete(Partition::Node, &key)?;
+    Ok(versions)
+}
+
+/// Write `versions` into the timeline under the same keys.
+fn copy_versions(engine: &StorageEngine, versions: &[(Vec<u8>, Vec<u8>)]) -> anyhow::Result<()> {
+    let mut batch = engine.write_batch();
+    for (key, value) in versions {
+        batch.put(Partition::NodeHistory, key.as_slice(), value.as_slice());
+    }
+    before_write()?;
+    batch
+        .commit()
+        .context("copy the versions into the timeline")
+}
+
+/// Remove `versions` from the node partition, their timeline copies durable.
+fn remove_versions(engine: &StorageEngine, versions: &[(Vec<u8>, Vec<u8>)]) -> anyhow::Result<()> {
+    let mut batch = engine.write_batch();
+    for (key, _) in versions {
+        batch.delete(Partition::Node, key.as_slice());
+    }
+    before_write()?;
+    batch
+        .commit()
+        .context("remove the versions from the node partition")
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Batches a test lets the run write before it interrupts it; `None`
+    /// runs through.
+    static WRITES_LEFT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// One batch of the step is about to land: a test interrupts the run here.
+fn before_write() -> anyhow::Result<()> {
+    #[cfg(test)]
+    if let Some(left) = WRITES_LEFT.get() {
+        anyhow::ensure!(left > 0, "interrupted");
+        WRITES_LEFT.set(Some(left - 1));
     }
     Ok(())
 }
@@ -267,20 +311,24 @@ fn write_commit(
             },
         ));
     }
+    // One batch: a second run rebuilds a commit's blocks from the assertions
+    // still in the 0.13 shape, so none may be rewritten without the rest.
+    let mut batch = engine.write_batch();
     for (part, builder) in parts.iter().enumerate() {
         let part = u16::try_from(part).context("too many blocks for one commit")?;
-        engine.put(
+        batch.put(
             Partition::NodeHistory,
-            &block_key(shard, node, part, commit),
-            &builder.encode().map_err(block_err)?,
-        )?;
+            block_key(shard, node, part, commit),
+            builder.encode().map_err(block_err)?,
+        );
     }
     for (start, value) in directory {
         let mut key = coordinode_core::graph::node::encode_node_history_prefix(shard, node, start);
         key.extend_from_slice(&commit.to_be_bytes());
-        engine.put(Partition::NodeHistory, &key, &value.encode())?;
+        batch.put(Partition::NodeHistory, key, value.encode());
     }
-    Ok(())
+    before_write()?;
+    batch.commit().context("rewrite a commit's assertions")
 }
 
 #[cfg(test)]
