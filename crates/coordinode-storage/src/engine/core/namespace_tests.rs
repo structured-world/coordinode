@@ -318,8 +318,17 @@ fn close_idle(deployment: &Deployment, ids: &[NamespaceId]) {
     }
 }
 
-/// Open namespace `id`'s set as its first use does, up to its publication.
-fn open_unpublished(deployment: &Deployment, id: NamespaceId) -> Arc<SetTrees> {
+/// Open namespace `id`'s set as its first use does, up to its publication,
+/// within `turn`: the trees an idle close left closing let go of their files
+/// first, as the first use waits for them.
+fn open_unpublished(
+    deployment: &Deployment,
+    turn: &super::namespace_gates::Turn<'_>,
+    id: NamespaceId,
+) -> Arc<SetTrees> {
+    for tree in turn.take_closing() {
+        tree.wait();
+    }
     let (set, _) = deployment
         .opener
         .open_namespace(
@@ -357,7 +366,7 @@ fn a_storage_change_during_an_open_applies_to_the_published_set() {
     close_idle(&deployment, &[a]);
 
     let mut turn = deployment.namespace_turn(a);
-    let set = open_unpublished(&deployment, a);
+    let set = open_unpublished(&deployment, &turn, a);
     deployment
         .set_namespace_storage("a", hot(BlockCodec::Lz4))
         .expect("alter while a opens");
@@ -389,7 +398,7 @@ fn a_namespace_dropped_while_it_opens_is_not_published_and_its_dirs_go() {
     let a_dir = dir.path().join(Scope::Namespace(a).dir());
 
     let mut turn = deployment.namespace_turn(a);
-    let set = open_unpublished(&deployment, a);
+    let set = open_unpublished(&deployment, &turn, a);
     deployment.drop_namespace("a").expect("drop while a opens");
     assert!(matches!(
         turn.publish(set),
@@ -614,7 +623,7 @@ fn a_drop_during_a_reopen_after_a_failed_open_leaves_no_entry() {
     std::fs::remove_file(&in_the_way).expect("clear the way");
 
     let mut turn = deployment.namespace_turn(a);
-    let set = open_unpublished(&deployment, a);
+    let set = open_unpublished(&deployment, &turn, a);
     deployment.drop_namespace("a").expect("drop while a opens");
     assert!(matches!(
         turn.publish(set),
