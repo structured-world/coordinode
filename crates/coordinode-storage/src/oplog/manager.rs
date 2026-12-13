@@ -313,10 +313,11 @@ pub struct OplogManager {
     /// is written or acknowledged past an entry that may be lost. Cleared
     /// only by reopening, whose recovery cuts the log to what is durable.
     stopped: Option<String>,
-    /// Whether the log's owner acknowledges an entry only once a sync has
-    /// made it durable: closing such a log needs no sync of its own, since
-    /// nothing it acknowledged waits on one. Off unless the owner says so.
-    acknowledges_only_synced: bool,
+    /// Whether the log's owner, on a clean close, syncs every entry handed to
+    /// it before letting go of the log and stops it on a failed sync:
+    /// closing such a log needs no sync of its own. Off unless the owner
+    /// says so ([`Self::synced_by_owner_before_close`]).
+    synced_by_owner: bool,
     /// Directory syncs made for created segments, for the tests that check
     /// a new segment's name is durable before its entries are.
     #[cfg(test)]
@@ -439,18 +440,20 @@ impl OplogManager {
             sync: SyncMethod::default(),
             footprints: crate::engine::footprint::Footprints::default(),
             stopped: None,
-            acknowledges_only_synced: false,
+            synced_by_owner: false,
             #[cfg(test)]
             dir_syncs: 0,
         })
     }
 
-    /// Refused once the log stopped.
-    /// Mark this log's owner as acknowledging an entry only once a sync has
-    /// made it durable: the log then closes without a sync of its own.
+    /// Mark this log's owner as one that, on a clean close, writes and syncs
+    /// every entry handed to it before it lets go of the log, and stops the
+    /// log ([`Self::stop_after_failed_sync`]) when a sync fails: the log then
+    /// closes without a sync of its own. Its acknowledgements are unchanged:
+    /// an entry may be answered once written, its sync still owed.
     #[must_use]
-    pub fn acknowledging_only_synced(mut self) -> Self {
-        self.acknowledges_only_synced = true;
+    pub fn synced_by_owner_before_close(mut self) -> Self {
+        self.synced_by_owner = true;
         self
     }
 
@@ -462,6 +465,7 @@ impl OplogManager {
             .get_or_insert_with(|| format!("a sync of the log failed: {cause}"));
     }
 
+    /// Refused once the log stopped.
     fn check_running(&self) -> StorageResult<()> {
         match &self.stopped {
             Some(cause) => Err(StorageError::LogStopped {
@@ -748,19 +752,19 @@ impl OplogManager {
 
 impl Drop for OplogManager {
     /// Seal the active segment on drop so a restart reads it as it reads any
-    /// sealed one. A log whose owner acknowledges only synced entries seals
-    /// without a sync: what it acknowledged is durable, and an open that
-    /// finds the footer lost to a crash cuts it away and seals the segment
-    /// again. Any other log syncs, so what it acknowledged before a sync is
-    /// made durable by a clean close. A stopped log is left as it is: its
-    /// tail is unknown, and the open cuts it back to what is durable. Errors
-    /// are ignored: `Drop` cannot report them, and the open recovers the
-    /// same way.
+    /// sealed one. A log whose owner synced every entry before letting go of
+    /// it ([`Self::synced_by_owner_before_close`]) seals without a sync: its
+    /// entries are durable, and an open that finds the footer lost to a
+    /// crash cuts it away and seals the segment again. Any other log syncs,
+    /// so a clean close makes durable what it holds. A stopped log is left as
+    /// it is: its tail is unknown, and the open cuts it back to what is
+    /// durable. Errors are ignored: `Drop` cannot report them, and the open
+    /// recovers the same way.
     fn drop(&mut self) {
         if self.stopped.is_some() {
             return;
         }
-        if self.acknowledges_only_synced {
+        if self.synced_by_owner {
             if let Some(writer) = self.current.take() {
                 let _ = writer.seal_at_close();
             }

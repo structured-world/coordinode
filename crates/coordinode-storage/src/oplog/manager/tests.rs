@@ -1097,17 +1097,17 @@ fn reopen_after_crash_mid_seal_recovers_the_segment() {
 }
 
 /// The time dropping a manager holding four flushed entries takes while
-/// every sync takes `stall_ms`, `ack_only_synced` saying whether its owner
-/// acknowledges only synced entries; the segment it leaves.
+/// every sync takes `stall_ms`, `synced_by_owner` saying whether its owner
+/// syncs every entry before letting go of it; the segment it leaves.
 fn drop_under_stalled_syncs(
     dir: &Path,
-    ack_only_synced: bool,
+    synced_by_owner: bool,
     stall_ms: u64,
 ) -> (std::time::Duration, PathBuf) {
     use std::sync::atomic::Ordering;
     let mut mgr = OplogManager::open(dir, 0, 64 * 1024 * 1024, 50, 3600).expect("open");
-    if ack_only_synced {
-        mgr = mgr.acknowledging_only_synced();
+    if synced_by_owner {
+        mgr = mgr.synced_by_owner_before_close();
     }
     for i in 0..4u64 {
         mgr.append(&make_entry(i, 100 + i)).expect("append");
@@ -1121,9 +1121,9 @@ fn drop_under_stalled_syncs(
     (took, segment_path(dir, 0))
 }
 
-/// A log whose owner acknowledges an entry only once it is synced seals its
-/// active segment on drop without waiting on a sync: what it acknowledged
-/// is durable, and an open cuts away a footer a crash lost and seals the
+/// A log whose owner synced every entry before letting go of it seals its
+/// active segment on drop without waiting on a sync: its entries are
+/// durable, and an open cuts away a footer a crash lost and seals the
 /// segment again (see `reopen_after_crash_mid_seal_recovers_the_segment`).
 /// On a disk whose syncs take a second, every stop waited one more here.
 #[test]
@@ -1142,10 +1142,10 @@ fn a_dropped_manager_seals_without_waiting_on_a_sync() {
     assert_eq!(reopened_indices(dir.path()), vec![0, 1, 2, 3]);
 }
 
-/// A log whose owner may acknowledge an entry before it is synced still
-/// syncs as it closes: a clean close makes durable what it acknowledged.
+/// A log whose owner does not sync it before letting go of it still syncs as
+/// it closes: a clean close makes durable what it holds.
 #[test]
-fn a_log_acknowledging_before_its_sync_syncs_as_it_closes() {
+fn a_log_its_owner_leaves_unsynced_syncs_as_it_closes() {
     let dir = tempfile::tempdir().expect("tempdir");
     let (took, path) = drop_under_stalled_syncs(dir.path(), false, 300);
     assert!(
@@ -1168,7 +1168,7 @@ fn a_log_stopped_by_a_failed_sync_is_left_unsealed() {
     {
         let mut mgr = OplogManager::open(dir.path(), 0, 64 * 1024 * 1024, 50, 3600)
             .expect("open")
-            .acknowledging_only_synced();
+            .synced_by_owner_before_close();
         for i in 0..4u64 {
             mgr.append(&make_entry(i, 100 + i)).expect("append");
         }

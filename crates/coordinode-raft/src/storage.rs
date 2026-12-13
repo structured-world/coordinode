@@ -1187,9 +1187,10 @@ impl LogStore {
         )
         .map_err(|e| io::Error::other(e.to_string()))?
         .with_sync_method(settings.sync_method)
-        // Consensus is told an append is written only once its sync ended
-        // (`log_sync`), so closing the log waits on no sync of its own.
-        .acknowledging_only_synced()
+        // Its writer (`log_sync`) writes, syncs and answers every queued
+        // append before it lets go of the log, and stops the log on a failed
+        // sync, so closing the log waits on no sync of its own.
+        .synced_by_owner_before_close()
         .with_footprints(footprints)
         .map_err(|e| io::Error::other(e.to_string()))?;
         // The store's change feeds read this log: they learn where it starts
