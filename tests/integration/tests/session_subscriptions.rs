@@ -303,6 +303,130 @@ async fn acknowledging_and_cancelling_ride_the_session() {
     proc.stop().await;
 }
 
+/// An ordinary watch: an interest alone, no consumer, incarnation or
+/// retention.
+fn ordinary_watch(credit: u32) -> client_frame::Op {
+    client_frame::Op::Subscribe(Subscribe {
+        request: Some(SubscribeRequest {
+            cursor: Vec::new(),
+            interest: None,
+            consumer_id: String::new(),
+            incarnation: 0,
+            retention: None,
+        }),
+        credit,
+    })
+}
+
+/// The `google.rpc.Status` code and `ErrorInfo` reason of an error event.
+fn error_of(event: &Event) -> (i32, String) {
+    let Event::Error(e) = event else {
+        panic!("expected an error, got {event:?}");
+    };
+    let status = e.status.as_ref().expect("the canonical status");
+    let reason = tonic::Status::with_details(
+        tonic::Code::from_i32(status.code),
+        status.message.clone(),
+        prost::Message::encode_to_vec(status).into(),
+    )
+    .get_details_error_info()
+    .map(|info| info.reason)
+    .unwrap_or_default();
+    (status.code, reason)
+}
+
+/// In one session, an explicit registration whose reader used up its credit
+/// is cancelled without more credit or new data: the cancellation is
+/// answered, the reader ends with CONSUMER_TERMINATED, credit for it then
+/// finds nothing, and an ordinary watch beside it receives the next write.
+/// Bug prevented: a reader parked for credit never hearing of its end, so
+/// its request held the session until the client granted credit again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_registration_out_of_credit_is_cancelled_beside_an_ordinary_watch() {
+    let proc = CoordinodeProcess::start().await;
+    let mut s = Session::open(&proc).await;
+    let mut frames = Vec::new();
+    for i in 0..3 {
+        s.run(100 + i, &format!("CREATE (:Item {{n: {i}}})"), &mut frames)
+            .await;
+    }
+
+    s.send(1, subscribe("spent", 1)).await;
+    let incarnation = match s.answer(1, |f| frames.push(f)).await {
+        Event::Subscribed(sub) => sub.incarnation,
+        other => panic!("expected Subscribed, got {other:?}"),
+    };
+    s.send(2, ordinary_watch(1_000)).await;
+    assert!(
+        matches!(s.answer(2, |f| frames.push(f)).await, Event::Subscribed(_)),
+        "the ordinary watch opens"
+    );
+    while let Some(frame) = s.next(Duration::from_millis(500)).await {
+        frames.push(frame);
+    }
+    assert_eq!(entries_for(&frames, 1), 1, "the reader used its credit");
+    assert!(last_more(&frames, 1), "more is waiting past its credit");
+
+    s.send(
+        3,
+        client_frame::Op::CancelSubscription(CancelSubscriptionRequest {
+            consumer_id: "spent".to_string(),
+            incarnation,
+        }),
+    )
+    .await;
+    let mut ended = None;
+    let mut cancelled = false;
+    while ended.is_none() || !cancelled {
+        let frame = s
+            .next(Duration::from_secs(10))
+            .await
+            .expect("the cancellation and the reader's end, without more credit");
+        match (frame.request_id, frame.event) {
+            (3, Some(event)) => {
+                assert!(
+                    matches!(event, Event::SubscriptionCancelled(_)),
+                    "the cancellation is answered: {event:?}"
+                );
+                cancelled = true;
+            }
+            (1, Some(Event::ChangeEvents(_))) => panic!("the spent reader was sent more"),
+            (1, Some(event)) => ended = Some(event),
+            _ => {}
+        }
+    }
+    let (_, reason) = error_of(&ended.expect("the reader ended"));
+    assert_eq!(reason, "CONSUMER_TERMINATED");
+
+    s.send(
+        4,
+        client_frame::Op::Credit(Credit {
+            target_request_id: 1,
+            events: 10,
+        }),
+    )
+    .await;
+    let (code, _) = error_of(&s.answer(4, |_| {}).await);
+    assert_eq!(
+        code,
+        tonic::Code::NotFound as i32,
+        "credit for an ended reader"
+    );
+
+    // The ordinary watch receives the next write.
+    let mut after = Vec::new();
+    s.run(200, "CREATE (:Item {n: 99})", &mut after).await;
+    while let Some(frame) = s.next(Duration::from_millis(500)).await {
+        after.push(frame);
+    }
+    assert!(
+        after.iter().any(|f| f.request_id == 2 && puts_an_item(f)),
+        "the ordinary watch receives the next write"
+    );
+    drop(s);
+    proc.stop().await;
+}
+
 /// The driver's subscription drains a backlog larger than its window by
 /// granting credit as batches are taken, each node written arriving as a
 /// node put, and a subscription resumed after an acknowledgement starts

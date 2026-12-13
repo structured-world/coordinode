@@ -35,6 +35,7 @@ use crate::proto::replication::cdc::{
     ConsumerRetention, NameList, OrdinaryRetention, StrictRetention, SubscribeRequest,
     consumer_retention, logical_change,
 };
+use crate::proto::session::{ServerFrame, server_frame};
 use crate::registry::{RegistryTuning, background_config};
 
 /// A registry over `source`, its background service started with
@@ -3046,5 +3047,85 @@ async fn an_ordinary_watch_opens_without_registering_and_writes_nothing() {
         pipeline.entered.load(Ordering::Acquire),
         before,
         "the watch's end wrote to the log"
+    );
+}
+
+/// The log indexes the session frames in `rx` carry for `request_id`, read
+/// until none arrives for a moment.
+async fn session_units(
+    rx: &mut tokio::sync::mpsc::Receiver<super::Outgoing<Result<ServerFrame, tonic::Status>>>,
+    request_id: u64,
+) -> Vec<u64> {
+    let mut indexes = Vec::new();
+    while let Ok(Some(outgoing)) = tokio::time::timeout(Duration::from_millis(500), rx.recv()).await
+    {
+        let frame = outgoing.into_inner().expect("a frame");
+        if frame.request_id != request_id {
+            continue;
+        }
+        if let Some(server_frame::Event::ChangeEvents(events)) = frame.event {
+            let batch = events.batch.expect("a batch");
+            indexes.extend(batch.units.iter().map(|u| u.log_index));
+        }
+    }
+    indexes
+}
+
+/// Two ordinary watches of one shard progress apart: one out of credit
+/// stops where its credit ended while the other reads the whole log, and
+/// once granted more it goes on from where it stopped. Neither registers
+/// anything. Bug prevented: a reader out of credit holding back the other,
+/// or the readers sharing one position.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_ordinary_watches_progress_apart_when_one_runs_out_of_credit() {
+    let oplog_dir = tempfile::tempdir().expect("oplog dir");
+    let f = one_entry_a_batch(oplog_dir.path());
+    let subscriptions = super::Subscriptions::default();
+    let watch = |request_id: u64, credit: &Arc<super::Credit>, frames| super::Delivery::Session {
+        frames,
+        request_id,
+        credit: Arc::clone(credit),
+        end: super::SessionEnd::new(request_id, Arc::clone(credit), Arc::clone(&subscriptions)),
+    };
+    let ordinary_from_start = || SubscribeRequest {
+        cursor: f.cursor_at(0),
+        ..resume("", 0)
+    };
+    // Each reader's own session, so one's unread frames cannot hold the other.
+    let (short_frames, mut short_rx) = tokio::sync::mpsc::channel(64);
+    let (long_frames, mut long_rx) = tokio::sync::mpsc::channel(64);
+    let short = Arc::new(super::Credit::new(1));
+    let long = Arc::new(super::Credit::new(100));
+    for (request_id, credit, frames) in [(1, &short, short_frames), (2, &long, long_frames)] {
+        f.service
+            .open(
+                coordinode_core::namespace::DEFAULT_NAMESPACE,
+                "",
+                ordinary_from_start(),
+                watch(request_id, credit, frames),
+            )
+            .await
+            .expect("an ordinary watch opens");
+    }
+
+    assert_eq!(
+        session_units(&mut long_rx, 2).await,
+        (0..6).collect::<Vec<_>>(),
+        "the reader with credit reads the whole log"
+    );
+    assert_eq!(
+        session_units(&mut short_rx, 1).await,
+        [0],
+        "the reader out of credit stops where its credit ended"
+    );
+    short.grant(100);
+    assert_eq!(
+        session_units(&mut short_rx, 1).await,
+        (1..6).collect::<Vec<_>>(),
+        "granted more, it goes on from where it stopped"
+    );
+    assert!(
+        f.registry.list_consumers().is_empty(),
+        "an ordinary watch registered a consumer"
     );
 }
