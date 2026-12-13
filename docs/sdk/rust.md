@@ -21,7 +21,7 @@ or Git dependency:
 
 ```toml
 [dependencies]
-coordinode-client = "0.13"
+coordinode-client = "0.14"
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 ```
 
