@@ -2089,8 +2089,12 @@ fn a_routed_statement_queued_past_its_deadline_ends_unrun_on_the_member() {
                 })
                 .expect("sent");
         };
+        // A call that is never answered never is, so the bound only limits how
+        // long the test waits to tell; it sits past what a commit's sync takes
+        // on a loaded host, with this runtime's one blocking thread.
         async fn answer(replies: &mut tonic::Streaming<wire::RoutedReply>, call: u64) -> Event {
-            tokio::time::timeout(Duration::from_secs(10), async {
+            let started = std::time::Instant::now();
+            tokio::time::timeout(Duration::from_secs(60), async {
                 loop {
                     let reply = replies.message().await.expect("stream").expect("a reply");
                     if reply.call != call {
@@ -2110,7 +2114,7 @@ fn a_routed_statement_queued_past_its_deadline_ends_unrun_on_the_member() {
                 }
             })
             .await
-            .expect("answered")
+            .unwrap_or_else(|_| panic!("call {call} not answered after {:?}", started.elapsed()))
         }
 
         let (release, held) = std::sync::mpsc::channel::<()>();
