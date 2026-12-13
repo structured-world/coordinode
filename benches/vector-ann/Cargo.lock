@@ -547,9 +547,9 @@ dependencies = [
 
 [[package]]
 name = "coordinode-lsm-tree"
-version = "8.1.0"
+version = "8.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5a7b69e2c3c3ec8cd858680cae5cc2c1f63d9e583d0012c933fc839b46b95544"
+checksum = "f68cdad3dfb864c9fb1502046db7deac7e033f1c54ce9c77fb649f32c991767f"
 dependencies = [
  "arc-swap",
  "cpufeatures",
