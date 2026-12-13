@@ -282,7 +282,11 @@ fn a_namespace_held_opening_holds_no_other_namespace_back() {
             step("c dropped");
             let _ = done.send(Progress::Done(kept));
         });
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        // Work that waits for `a` never finishes while `a` is held, so this
+        // bound only limits how long the test waits to tell; it is set past
+        // what opening a namespace takes on a loaded host with slow syncs,
+        // where a fresh namespace's open alone ran past ten seconds.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         let mut steps = Vec::new();
         let arrived = loop {
             let left = deadline.saturating_duration_since(std::time::Instant::now());
