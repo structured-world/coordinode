@@ -135,29 +135,90 @@ fn a_node_is_put_changed_and_removed() {
     assert!(events[3].payload.is_none());
 }
 
-/// A removal reaches the readers of every label the node stored, from a
-/// cursor saved before and read back after a reopen: what routes it is the
-/// unit's own, not a read of a row the deletion removed.
+/// The commit timestamp of a write of a node no test interest follows.
+fn mark(db: &mut Database) -> u64 {
+    let tx = db.begin_transaction().expect("begin");
+    db.execute_in_transaction(tx, "CREATE (:Org {name: 'mark'})", None)
+        .expect("mark");
+    db.commit_transaction(tx)
+        .expect("commit")
+        .commit_ts
+        .as_raw()
+}
+
+/// Move the clock past the retention window and compact, so row versions
+/// older than now are collected.
+fn collect_history(db: &mut Database) {
+    use coordinode_core::txn::timestamp::Timestamp;
+    use coordinode_storage::engine::partition::Partition;
+    let oracle = db.engine().oracle().expect("embedded engine has an oracle");
+    oracle.advance_to(Timestamp::from_raw(oracle.current().as_raw() + 10_000_000));
+    mark(db);
+    for part in [Partition::Node, Partition::Schema, Partition::Idx] {
+        db.engine().force_compaction(part).expect("compact");
+    }
+}
+
+/// The removal a reader from `saved` receives, with its source identity.
+fn removal(db: &Database, saved: &[u8]) -> Vec<ChangeEvent> {
+    let mut cursor = ChangeCursor::from_bytes(saved).expect("cursor bytes");
+    events(&read_all(db, &mut cursor))
+        .into_iter()
+        .filter(|e| matches!(e.target, OwnedTarget::Node(_)))
+        .collect()
+}
+
+/// A removal reaches the readers of every label the node stored after the
+/// row version the deletion removed is collected and the journal still holds
+/// the unit: read from cursors saved before the deletion once the version is
+/// gone, and again after a reopen, both readers get the one source event as
+/// a removal leaving their scope. What routes it is the unit's own, not a
+/// read of the row.
 #[test]
-fn a_removed_multi_labelled_node_reaches_each_label_after_a_reopen() {
+fn a_removed_multi_labelled_node_reaches_each_label_after_its_row_is_collected() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let saved = {
+    let (person, admin, collected) = {
         let mut db = open(dir.path());
+        db.set_retention_window(std::time::Duration::from_secs(2));
         run(&mut db, "CREATE (:Person:Admin {name: 'a'})");
-        let saved = db
+        let person = db
+            .change_cursor(&interest(Some(&["Person"]), None))
+            .expect("cursor")
+            .to_bytes();
+        let admin = db
             .change_cursor(&interest(Some(&["Admin"]), None))
             .expect("cursor")
             .to_bytes();
+        let before = mark(&mut db);
         run(&mut db, "MATCH (n:Admin) DETACH DELETE n");
-        saved
+        collect_history(&mut db);
+        // The node's row before the deletion is no longer readable.
+        let read = db.execute_cypher(&format!(
+            "MATCH (n:Person) RETURN n.name AS name AS OF TIMESTAMP {before}"
+        ));
+        assert!(
+            matches!(
+                &read,
+                Err(coordinode_embed::DatabaseError::OutsideRetention { .. })
+            ),
+            "the old version is collected: {read:?}"
+        );
+        let collected = [removal(&db, &person), removal(&db, &admin)];
+        (person, admin, collected)
     };
     let db = Database::open(dir.path()).expect("reopen");
-    let mut cursor = ChangeCursor::from_bytes(&saved).expect("cursor bytes");
-    let events = events(&read_all(&db, &mut cursor));
-    assert_eq!(
-        node_deliveries(&events),
-        vec![(Action::Remove, Delivery::Leave)],
-        "{events:?}"
+    let reopened = [removal(&db, &person), removal(&db, &admin)];
+    for events in collected.iter().chain(&reopened) {
+        assert_eq!(
+            node_deliveries(events),
+            vec![(Action::Remove, Delivery::Leave)],
+            "{events:?}"
+        );
+    }
+    let ids: Vec<_> = collected.iter().chain(&reopened).map(|e| e[0].id).collect();
+    assert!(
+        ids.iter().all(|id| *id == ids[0]),
+        "one source event for both labels, before and after the reopen: {ids:?}"
     );
 }
 
