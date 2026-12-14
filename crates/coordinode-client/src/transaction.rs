@@ -247,7 +247,7 @@ impl Transaction {
     ///   unknown: one stopped while it ran ended the transaction, one that
     ///   ran to its end left it open, and such an error does not say which.
     ///   A dropped call tries to queue a Cancel without waiting; on a full or
-    ///   closed stream none is sent and the statement runs to its end.
+    ///   closed stream it cannot, and the outcome stays unknown.
     ///
     /// After any of these but the busy refusal, and on a transaction already
     /// failed or ended, only a rollback is accepted here.
@@ -309,7 +309,7 @@ impl Transaction {
     ) -> Result<Vec<Row>, ClientError> {
         if self.state != State::Open {
             return Err(ClientError::InvalidArgument(
-                "the transaction ended; only a rollback is accepted".into(),
+                "cannot continue after a failed or interrupted statement; only a rollback is available on this handle".into(),
             ));
         }
         let execute = Execute {

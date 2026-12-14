@@ -206,8 +206,8 @@ impl SessionLink {
 /// One request's hold on its answer, for a caller that may stop waiting: when
 /// dropped, its answer is no longer routed, and a request already sent and
 /// not answered to its end is cancelled at the server, if the outbound queue
-/// has room. Not queued (a full or closed stream), the request runs to its
-/// end, as one whose stream went away does.
+/// has room. On a full or closed stream the Cancel cannot be sent, and the
+/// request's outcome stays unknown.
 pub(crate) struct Unanswered<'a> {
     link: &'a SessionLink,
     id: u64,
