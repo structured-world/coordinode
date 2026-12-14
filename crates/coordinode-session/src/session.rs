@@ -304,20 +304,21 @@ impl Session {
                     send_error(out, request_id, self.engine.busy()).await;
                     return;
                 };
+                let settings = self.settings.lock().under(&settings);
+                let until = self.engine.statement_deadline(received, &settings);
                 let statement = Statement {
                     request_id,
                     query,
                     params,
-                    settings: self.settings.lock().under(&settings),
+                    settings,
                     source,
                     operation,
                     cancel: self.cancels.register(request_id),
-                    received,
+                    until,
                 };
                 match transaction {
                     None => self.spawn(out, |engine, _, out| async move {
                         let request_id = statement.request_id;
-                        let until = engine.statement_deadline(received, &statement.settings);
                         let slot = match seated(&engine, &out, claim, until, &statement.cancel.flag)
                             .await
                         {
@@ -358,7 +359,6 @@ impl Session {
                             }
                             // Its turn first, then its slot: a slot never sits
                             // with a command waiting for the one before it.
-                            let until = engine.statement_deadline(received, &statement.settings);
                             let slot =
                                 match seated(&engine, &out, claim, until, &statement.cancel.flag)
                                     .await
@@ -979,8 +979,9 @@ struct Statement {
     operation: Option<OperationDescriptor>,
     /// Its registration as cancellable, from the moment it is received.
     cancel: CancelGuard,
-    /// When it was received: its statement timeout counts from here.
-    received: std::time::Instant,
+    /// When its time runs out, fixed at its receipt: its wait for a slot, its
+    /// run and its answer all end there, whatever the defaults become.
+    until: Option<std::time::Instant>,
 }
 
 /// Open a server-side cursor for one statement and page it into a
@@ -1013,11 +1014,8 @@ async fn execute(
         source,
         operation,
         cancel,
-        received,
+        until,
     } = statement;
-    // One end for the whole command, from its receipt: a read whose answer
-    // waits for the client to make room ends there too.
-    let until = engine.statement_deadline(received, &settings);
     // The stream going away stops the statement, a wait for its causal bound
     // included: its answer has nowhere to go.
     let mut call = Some(StatementCall {
@@ -1028,7 +1026,7 @@ async fn execute(
         source,
         operation,
         cancel: cancel.flag.clone(),
-        received,
+        until,
     });
     // Admitted on the runtime first, where waiting holds no thread; then
     // opened on the blocking pool, where a write commits through Raft.
@@ -1062,7 +1060,7 @@ async fn execute(
                         call.source.as_deref(),
                         call.operation.as_ref(),
                         &call.cancel,
-                        call.received,
+                        call.until,
                     )?;
                     let columns = cursor.columns();
                     Ok::<_, EngineError>((cursor, columns))
@@ -1080,11 +1078,12 @@ async fn execute(
         Ok(opened) => opened,
         Err(event) => return Some(event),
     };
-    // A statement that changed nothing is a read: its time and its cancel
-    // stop it while its answer waits for room. One that changed data keeps
-    // its outcome and is answered in full.
-    let read = reads_only(&cursor.stats());
-    let stop = read.then_some(Stop {
+    // Its time and its cancel end an answer still waiting for room when
+    // nothing of the statement is lost by it: a read, as its plan said before
+    // it ran, and any statement of a transaction, which is abandoned so that
+    // a change whose answer never reached the client is never committed. An
+    // autonomous write keeps its outcome and is answered in full.
+    let stop = (transaction.is_some() || cursor.reads()).then_some(Stop {
         until,
         cancel: &cancel.flag,
     });
@@ -1098,22 +1097,19 @@ async fn execute(
     {
         Delivery::Delivered => {}
         Delivery::Closed => return None,
-        Delivery::Stopped(failure) => return Some(SessionEvent::Error(failure)),
+        Delivery::Stopped(failure) => return cut_short(engine, transaction, failure).await,
     }
 
     loop {
-        // A cancelled statement stops paging: the rows already sent are not
-        // a complete answer, and the error says so.
-        if cancel.flag.is_cancelled() {
-            return Some(SessionEvent::Error(Failure::new(
-                ErrorCode::Cancelled,
-                "the statement was cancelled",
-            )));
-        }
-        // So does a read past its time, whether or not its next rows are
-        // already held.
-        if let Some(failure) = stop.as_ref().and_then(Stop::expired) {
-            return Some(SessionEvent::Error(failure));
+        // A cancelled statement, or one past its time, stops paging, whether
+        // or not its next rows are already held: the rows already sent are
+        // not a complete answer, and the error says so.
+        if let Some(stop) = &stop {
+            if let Some(failure) = stop.ended() {
+                return cut_short(engine, transaction, failure).await;
+            }
+        } else if cancel.flag.is_cancelled() {
+            return Some(SessionEvent::Error(cancelled()));
         }
         // Rows the cursor already holds, and an end it already knows, are
         // taken here: a trip to the blocking pool and back costs two thread
@@ -1135,7 +1131,7 @@ async fn execute(
                         cursor = returned;
                         batch
                     }
-                    Err(join) => return Some(SessionEvent::Error(lost_call(join))),
+                    Err(join) => return cut_short(engine, transaction, lost_call(join)).await,
                 }
             }
         };
@@ -1146,36 +1142,42 @@ async fn execute(
                 match send_within(out, (request_id, SessionEvent::Rows { rows }), stop).await {
                     Delivery::Delivered => {}
                     Delivery::Closed => return None,
-                    Delivery::Stopped(failure) => return Some(SessionEvent::Error(failure)),
+                    Delivery::Stopped(failure) => {
+                        return cut_short(engine, transaction, failure).await;
+                    }
                 }
             }
-            Err(e) => return Some(SessionEvent::Error(e.0)),
+            // The statement ran: an answer that fails now is cut short.
+            Err(e) => return cut_short(engine, transaction, e.0).await,
         }
     }
 
-    // A read that ran out of time with its last rows sent did not end in
+    // An answer whose time ran out with its last rows sent did not end in
     // time either.
-    if let Some(failure) = stop.as_ref().and_then(Stop::expired) {
-        return Some(SessionEvent::Error(failure));
+    if let Some(failure) = stop.as_ref().and_then(Stop::ended) {
+        return cut_short(engine, transaction, failure).await;
     }
     Some(SessionEvent::CursorEnd {
         stats: cursor.stats(),
     })
 }
 
-/// Whether a statement with `stats` changed nothing: no commit and no
-/// effect counted.
-fn reads_only(stats: &SessionStats) -> bool {
-    stats.commit_ts == 0
-        && stats.nodes_created == 0
-        && stats.nodes_deleted == 0
-        && stats.edges_created == 0
-        && stats.edges_deleted == 0
-        && stats.properties_set == 0
+/// The answer of a statement whose answer `failure` cut short. A statement
+/// of `transaction` already ran in it, and its client never saw it whole:
+/// the transaction is abandoned, so nothing of it is ever committed.
+async fn cut_short(
+    engine: &Arc<dyn CursorEngine>,
+    transaction: Option<&InTransaction>,
+    failure: Failure,
+) -> Option<SessionEvent> {
+    if let Some(transaction) = transaction {
+        abandon(Arc::clone(engine), transaction.id).await;
+    }
+    Some(SessionEvent::Error(failure))
 }
 
-/// What ends a read while its answer waits for the client: its one end and
-/// its cancel.
+/// What ends an answer while it waits for the client: its statement's one
+/// end and its cancel.
 #[derive(Clone, Copy)]
 struct Stop<'a> {
     until: Option<std::time::Instant>,
@@ -1183,20 +1185,29 @@ struct Stop<'a> {
 }
 
 impl Stop<'_> {
-    /// The failure of a read whose end has passed.
-    fn expired(&self) -> Option<Failure> {
+    /// The failure of an answer whose statement was cancelled or whose end
+    /// has passed; `None` while it goes on.
+    fn ended(&self) -> Option<Failure> {
+        if self.cancel.is_cancelled() {
+            return Some(cancelled());
+        }
         self.until
             .is_some_and(|until| std::time::Instant::now() >= until)
-            .then(read_out_of_time)
+            .then(out_of_time)
     }
 }
 
-/// The failure of a read cut short by its end: the rows sent before are not
-/// its whole answer.
-fn read_out_of_time() -> Failure {
+/// The failure of a cancelled statement.
+fn cancelled() -> Failure {
+    Failure::new(ErrorCode::Cancelled, "the statement was cancelled")
+}
+
+/// The failure of an answer cut short by its statement's end: the rows sent
+/// before are not the whole answer.
+fn out_of_time() -> Failure {
     Failure::new(
         ErrorCode::DeadlineExceeded,
-        "the read ran out of time before its answer was complete",
+        "the statement ran out of time before its answer was complete",
     )
 }
 
@@ -1205,12 +1216,13 @@ enum Delivery {
     Delivered,
     /// The stream went away.
     Closed,
-    /// The read's end passed or it was cancelled while the event waited.
+    /// The statement's end passed or it was cancelled before the event went.
     Stopped(Failure),
 }
 
-/// Send `event` once `out` has room. With `stop`, a read waits no longer
-/// than its end and its cancel: the event is not sent and the read stops.
+/// Send `event` once `out` has room. With `stop`, the answer waits no longer
+/// than its end and its cancel, and an end already passed stops it even
+/// when there is room: the event is not sent.
 async fn send_within(
     out: &mpsc::Sender<OutEvent>,
     event: OutEvent,
@@ -1222,17 +1234,25 @@ async fn send_within(
             Err(_) => Delivery::Closed,
         };
     };
+    if let Some(failure) = stop.ended() {
+        return Delivery::Stopped(failure);
+    }
+    // Room at once: no timer to arm.
+    let event = match out.try_send(event) {
+        Ok(()) => return Delivery::Delivered,
+        Err(mpsc::error::TrySendError::Closed(_)) => return Delivery::Closed,
+        Err(mpsc::error::TrySendError::Full(event)) => event,
+    };
+    // Room and the end coming due together: the end wins, so an answer
+    // resumed after its time sends nothing more.
     tokio::select! {
         biased;
+        () = stop.cancel.thrown() => Delivery::Stopped(cancelled()),
+        () = time_out_at(stop.until) => Delivery::Stopped(out_of_time()),
         sent = out.send(event) => match sent {
             Ok(()) => Delivery::Delivered,
             Err(_) => Delivery::Closed,
         },
-        () = stop.cancel.thrown() => Delivery::Stopped(Failure::new(
-            ErrorCode::Cancelled,
-            "the statement was cancelled",
-        )),
-        () = time_out_at(stop.until) => Delivery::Stopped(read_out_of_time()),
     }
 }
 

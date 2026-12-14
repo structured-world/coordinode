@@ -528,25 +528,13 @@ pub fn write_admitted(
         source,
         &acting(admitted, actor),
     )?;
-    let stats = stats(&result.write_stats, admitted);
-    // A statement that changed nothing is a read: its rows wait for the
-    // ingress no longer than its end. A write's outcome reaches it whole.
-    if reads_only(&stats) {
+    // A read's rows wait for the ingress no longer than its end. A write's
+    // outcome reaches it whole.
+    if !admitted.writes {
         answer.read_until(admitted.deadline);
     }
     write_rows(&result.rows, answer);
-    Ok(stats)
-}
-
-/// Whether a statement with `stats` changed nothing: no commit and no
-/// effect counted.
-fn reads_only(stats: &RoutedStats) -> bool {
-    stats.commit_ts == 0
-        && stats.nodes_created == 0
-        && stats.nodes_deleted == 0
-        && stats.edges_created == 0
-        && stats.edges_deleted == 0
-        && stats.properties_set == 0
+    Ok(stats(&result.write_stats, admitted))
 }
 
 /// Runs the commands other members route to an embedded member, on the path

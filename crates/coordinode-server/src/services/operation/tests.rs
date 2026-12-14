@@ -205,7 +205,7 @@ async fn a_repeated_commit_answers_with_the_outcome() {
             None,
             None,
             &coordinode_core::budget::CancelFlag::new(),
-            std::time::Instant::now(),
+            None,
         )
         .unwrap();
     let commit = || {

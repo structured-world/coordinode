@@ -88,8 +88,10 @@ pub struct StatementCall {
     pub operation: Option<OperationDescriptor>,
     /// Thrown when the client cancels it.
     pub cancel: coordinode_core::budget::CancelFlag,
-    /// When the session received it: its time is counted from here.
-    pub received: std::time::Instant,
+    /// When its time runs out, fixed once at its receipt
+    /// ([`CursorEngine::statement_deadline`]): its wait for a slot, its run
+    /// and its answer all end there. `None` for no limit.
+    pub until: Option<std::time::Instant>,
 }
 
 /// A statement [`CursorEngine::prepare`] admitted: what is left of it runs
@@ -162,8 +164,8 @@ impl std::error::Error for EngineError {}
 /// its writes take effect at most once, and a retry of one already settled is
 /// refused with its outcome. `cancel` is thrown when the client cancels the
 /// statement: the engine stops its work at the next check and answers with a
-/// cancellation. `received` is when the session received the statement, from
-/// which its statement timeout is counted.
+/// cancellation. `until` is when the statement's time runs out, fixed once at
+/// its receipt by [`CursorEngine::statement_deadline`].
 #[diagnostic::on_unimplemented(
     message = "`{Self}` cannot serve a session's statements",
     label = "needs `CursorEngine`",
@@ -180,7 +182,7 @@ pub trait CursorEngine: Send + Sync {
         source: Option<&StatementSource>,
         operation: Option<&OperationDescriptor>,
         cancel: &coordinode_core::budget::CancelFlag,
-        received: std::time::Instant,
+        until: Option<std::time::Instant>,
     ) -> Result<Box<dyn QueryCursor>, EngineError>;
 
     /// Admit the statement in `call` on the runtime before it runs: whatever
@@ -343,6 +345,14 @@ pub trait QueryCursor: Send {
 
     /// Final statistics for the statement, valid once the cursor is exhausted.
     fn stats(&self) -> SessionStats;
+
+    /// Whether the statement only reads, as its plan said before it ran: its
+    /// answer then ends with its time, like any of its waits. `false` for a
+    /// write, whose outcome reaches its client whole, and whenever the cursor
+    /// cannot tell.
+    fn reads(&self) -> bool {
+        false
+    }
 }
 
 /// The answer of [`QueryCursor::ready`].

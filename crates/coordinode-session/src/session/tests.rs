@@ -32,11 +32,20 @@ impl QueryCursor for MockCursor {
         self.pos = end;
         Ok(batch)
     }
+    /// Its commit only once its rows ran out: the statistics of a routed
+    /// cursor are not known before the end of its answer.
     fn stats(&self) -> SessionStats {
+        if self.pos < self.rows.len() {
+            return SessionStats::default();
+        }
         SessionStats {
             commit_ts: self.commit_ts,
             ..SessionStats::default()
         }
+    }
+    /// A statement that commits is a write; its plan says so before it runs.
+    fn reads(&self) -> bool {
+        self.commit_ts == 0
     }
 }
 
@@ -97,7 +106,7 @@ impl CursorEngine for MockEngine {
         _source: Option<&StatementSource>,
         _operation: Option<&OperationDescriptor>,
         _cancel: &coordinode_core::budget::CancelFlag,
-        _received: std::time::Instant,
+        _until: Option<std::time::Instant>,
     ) -> Result<Box<dyn QueryCursor>, EngineError> {
         if let Some(message) = &self.fail {
             return Err(EngineError(Failure {
@@ -269,7 +278,7 @@ impl CursorEngine for RecordingEngine {
         source: Option<&StatementSource>,
         operation: Option<&OperationDescriptor>,
         _cancel: &coordinode_core::budget::CancelFlag,
-        _received: std::time::Instant,
+        _until: Option<std::time::Instant>,
     ) -> Result<Box<dyn QueryCursor>, EngineError> {
         self.calls.lock().push(Call::Statement {
             query: query.to_string(),
@@ -413,7 +422,7 @@ async fn a_statement_failing_after_its_first_rows_ends_with_the_error() {
             _source: Option<&StatementSource>,
             _operation: Option<&OperationDescriptor>,
             _cancel: &coordinode_core::budget::CancelFlag,
-            _received: std::time::Instant,
+            _until: Option<std::time::Instant>,
         ) -> Result<Box<dyn QueryCursor>, EngineError> {
             Ok(Box::new(FailsOnSecondPage { pages: 0 }))
         }
@@ -503,7 +512,7 @@ async fn rows_held_in_memory_are_answered_without_pulling() {
             _source: Option<&StatementSource>,
             _operation: Option<&OperationDescriptor>,
             _cancel: &coordinode_core::budget::CancelFlag,
-            _received: std::time::Instant,
+            _until: Option<std::time::Instant>,
         ) -> Result<Box<dyn QueryCursor>, EngineError> {
             Ok(Box::new(Held {
                 batches: vec![vec![vec![Value::Int(1)]], vec![vec![Value::Int(2)]]],
@@ -869,7 +878,7 @@ impl CursorEngine for UntilCancelled {
         _source: Option<&StatementSource>,
         _operation: Option<&OperationDescriptor>,
         cancel: &coordinode_core::budget::CancelFlag,
-        _received: std::time::Instant,
+        _until: Option<std::time::Instant>,
     ) -> Result<Box<dyn QueryCursor>, EngineError> {
         use std::sync::atomic::Ordering;
         self.entered.store(true, Ordering::SeqCst);
@@ -1255,7 +1264,7 @@ async fn a_refused_begin_is_answered() {
             _source: Option<&StatementSource>,
             _operation: Option<&OperationDescriptor>,
             _cancel: &coordinode_core::budget::CancelFlag,
-            _received: std::time::Instant,
+            _until: Option<std::time::Instant>,
         ) -> Result<Box<dyn QueryCursor>, EngineError> {
             Ok(empty_cursor())
         }
@@ -1403,7 +1412,7 @@ impl CursorEngine for Gated {
         _source: Option<&StatementSource>,
         _operation: Option<&OperationDescriptor>,
         _cancel: &coordinode_core::budget::CancelFlag,
-        _received: std::time::Instant,
+        _until: Option<std::time::Instant>,
     ) -> Result<Box<dyn QueryCursor>, EngineError> {
         if query.starts_with("held") {
             // Blocking wait on the blocking pool, as the owner's queue does.
@@ -2947,7 +2956,8 @@ async fn a_transactions_statements_waiting_for_slots_keep_their_order() {
 /// wait for room included: its time runs out while it waits with the stream
 /// still open, and once the client reads again it gets the rows already sent
 /// and then DEADLINE_EXCEEDED, never CursorEnd for a read cut short. A write
-/// whose commit is made keeps its outcome: it still ends with CursorEnd.
+/// whose commit is made keeps its outcome: it still ends with CursorEnd and
+/// its commit, which, as for a routed write, is known only at its end.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_read_waiting_for_its_client_ends_at_its_time() {
     const ROWS: usize = 5 * CURSOR_BATCH;
@@ -3010,12 +3020,192 @@ async fn a_read_waiting_for_its_client_ends_at_its_time() {
             assert!(rows < ROWS, "the read stopped: {rows} of {ROWS} rows");
         } else {
             assert!(
-                matches!(last, SessionEvent::CursorEnd { .. }),
-                "a committed write keeps its outcome: {last:?}"
+                matches!(&last, SessionEvent::CursorEnd { stats } if stats.commit_ts == commit_ts),
+                "a committed write keeps its outcome, its commit included: {last:?}"
             );
             assert_eq!(rows, ROWS, "and its whole answer");
         }
         drop(op_tx);
         run.await.unwrap();
     }
+}
+
+/// An engine for a transaction's statement whose answer is larger than its
+/// client takes: it records the end each statement was handed, how often the
+/// session asked for one, and every transaction it was told to abandon.
+struct StalledEngine {
+    rows: Vec<Vec<Value>>,
+    timeout: std::time::Duration,
+    deadlines_asked: std::sync::atomic::AtomicUsize,
+    handed: parking_lot::Mutex<Vec<Option<std::time::Instant>>>,
+    abandoned: parking_lot::Mutex<Vec<TransactionId>>,
+}
+
+impl CursorEngine for StalledEngine {
+    fn open_cursor(
+        &self,
+        _query: &str,
+        _params: HashMap<String, Value>,
+        transaction: Option<&InTransaction>,
+        _settings: &ConnectionSettings,
+        _source: Option<&StatementSource>,
+        _operation: Option<&OperationDescriptor>,
+        _cancel: &coordinode_core::budget::CancelFlag,
+        until: Option<std::time::Instant>,
+    ) -> Result<Box<dyn QueryCursor>, EngineError> {
+        self.handed.lock().push(until);
+        if let Some(transaction) = transaction {
+            transaction.admission.admitted();
+        }
+        // A write, not a read: only its being in a transaction lets its time
+        // cut its answer.
+        Ok(Box::new(MockCursor {
+            columns: vec!["n".to_string()],
+            rows: self.rows.clone(),
+            pos: 0,
+            commit_ts: 1,
+        }))
+    }
+
+    fn statement_deadline(
+        &self,
+        received: std::time::Instant,
+        _settings: &ConnectionSettings,
+    ) -> Option<std::time::Instant> {
+        self.deadlines_asked
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Some(received + self.timeout)
+    }
+
+    fn begin_transaction(
+        &self,
+        _transaction: TransactionId,
+        _settings: &ConnectionSettings,
+        _operation: Option<&OperationDescriptor>,
+        _until: Option<std::time::Instant>,
+        _cancel: &CancelFlag,
+    ) -> Result<(), EngineError> {
+        Ok(())
+    }
+
+    fn commit_transaction(
+        &self,
+        _transaction: TransactionId,
+        _operation: Option<&OperationDescriptor>,
+        _expect: &[ExpectedVersion],
+        _wait: crate::engine::CommitWait<'_>,
+        admission: &AdmissionSignal,
+    ) -> Result<CommitReceipt, EngineError> {
+        admission.admitted();
+        Ok(MOCK_RECEIPT)
+    }
+
+    fn rollback_transaction(
+        &self,
+        _transaction: TransactionId,
+        admission: &AdmissionSignal,
+    ) -> Result<(), EngineError> {
+        admission.admitted();
+        Ok(())
+    }
+
+    fn abandon_transaction(&self, transaction: TransactionId) -> Result<(), EngineError> {
+        self.abandoned.lock().push(transaction);
+        Ok(())
+    }
+}
+
+/// A transaction's write whose client stops taking its rows ends at its time
+/// as a read does, and its transaction is abandoned: the change already
+/// buffered, whose answer never reached the client whole, is never
+/// committed. Its end is fixed once, at its receipt, and is the one the
+/// engine runs it under.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_transactions_statement_cut_by_its_time_abandons_its_transaction() {
+    const ROWS: usize = 5 * CURSOR_BATCH;
+    const TIMEOUT: std::time::Duration = std::time::Duration::from_millis(200);
+    let engine = Arc::new(StalledEngine {
+        rows: (0..ROWS).map(|n| vec![Value::Int(n as i64)]).collect(),
+        timeout: TIMEOUT,
+        deadlines_asked: std::sync::atomic::AtomicUsize::new(0),
+        handed: parking_lot::Mutex::new(Vec::new()),
+        abandoned: parking_lot::Mutex::new(Vec::new()),
+    });
+    let manager = SessionManager::new(
+        Arc::clone(&engine) as Arc<dyn CursorEngine>,
+        Arc::new(SessionRegistry::new()),
+    );
+    let (op_tx, op_rx) = mpsc::channel(8);
+    // Room for one event: the client that does not read stops the answer at
+    // its first rows.
+    let (ev_tx, mut ev_rx) = mpsc::channel(1);
+    let run = tokio::spawn(manager.open("test".into()).run(op_rx, ev_tx));
+    op_tx
+        .send((
+            1,
+            SessionOp::Begin {
+                transaction: txid(11),
+                operation: None,
+            },
+        ))
+        .await
+        .unwrap();
+    let sent = std::time::Instant::now();
+    op_tx
+        .send((
+            2,
+            SessionOp::Execute {
+                query: "CREATE ... RETURN".into(),
+                params: HashMap::new(),
+                transaction: Some(txid(11)),
+                settings: ConnectionSettings::default(),
+                source: None,
+                operation: None,
+                for_update: false,
+            },
+        ))
+        .await
+        .unwrap();
+    // The statement's time runs out while its answer waits for room.
+    tokio::time::sleep_until(tokio::time::Instant::from_std(sent + 2 * TIMEOUT)).await;
+
+    let mut rows = 0;
+    let last = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            match ev_rx.recv().await.expect("an event") {
+                (2, SessionEvent::Rows { rows: batch }) => rows += batch.len(),
+                (2, event @ (SessionEvent::CursorEnd { .. } | SessionEvent::Error(_))) => {
+                    return event;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("answered once read again");
+    assert!(
+        is_error(&last, ErrorCode::DeadlineExceeded) && rows < ROWS,
+        "cut by its time after {rows} of {ROWS} rows: {last:?}"
+    );
+    assert_eq!(
+        *engine.abandoned.lock(),
+        [txid(11)],
+        "its transaction is abandoned, so the buffered change is never committed"
+    );
+    assert_eq!(
+        engine
+            .deadlines_asked
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "its end is fixed once, at its receipt"
+    );
+    let handed = engine.handed.lock().clone();
+    assert!(
+        matches!(handed.as_slice(), [Some(until)]
+            if *until >= sent + TIMEOUT && *until < sent + TIMEOUT + std::time::Duration::from_secs(1)),
+        "the engine runs it under that end: {handed:?}"
+    );
+    drop(op_tx);
+    while ev_rx.recv().await.is_some() {}
+    run.await.unwrap();
 }

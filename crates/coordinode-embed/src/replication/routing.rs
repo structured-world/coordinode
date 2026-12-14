@@ -940,25 +940,25 @@ impl Credit {
         !self.state.lock().closed
     }
 
-    /// Wait for room for one frame, until `until` at the latest.
+    /// Wait for room for one frame, until `until` at the latest: room that
+    /// comes, or was there, only after `until` is not taken.
     fn take(&self, until: Option<std::time::Instant>) -> Room {
         let mut state = self.state.lock();
         loop {
             if state.closed {
                 return Room::Closed;
             }
+            if until.is_some_and(|until| std::time::Instant::now() >= until) {
+                return Room::OutOfTime;
+            }
             if state.left > 0 {
                 state.left -= 1;
                 return Room::Taken;
             }
             match until {
+                // Woken by a grant, a close or the end: the loop tells which.
                 Some(until) => {
-                    if self.ready.wait_until(&mut state, until).timed_out()
-                        && !state.closed
-                        && state.left == 0
-                    {
-                        return Room::OutOfTime;
-                    }
+                    self.ready.wait_until(&mut state, until);
                 }
                 None => self.ready.wait(&mut state),
             }
@@ -1553,17 +1553,11 @@ impl AnswerWriter {
     }
 
     /// The answer is a read's, which ends at `until`: its rows wait for the
-    /// ingress's credit no longer than that. A write's answer waits for as
+    /// ingress's credit no longer than that, and an answer cut there ends
+    /// with its deadline, not its statistics. A write's answer waits for as
     /// long as the ingress reads it, so its outcome reaches it whole.
-    pub fn read_until(&mut self, until: Option<std::time::Instant>) {
+    pub(crate) fn read_until(&mut self, until: Option<std::time::Instant>) {
         self.read_until = until;
-    }
-
-    /// Whether the read's time ran out while its rows waited for the
-    /// ingress: what was sent is not its whole answer, and it ends with its
-    /// deadline, not its statistics.
-    pub fn ran_out_of_time(&self) -> bool {
-        self.out_of_time
     }
 
     /// An answer nobody reads, for a caller that runs an executor directly

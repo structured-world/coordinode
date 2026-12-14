@@ -82,21 +82,26 @@ impl DatabaseCursorEngine {
 
     /// Check and fence an autonomous statement. The fence waits on the
     /// consensus node, which only a cluster has: the session calls in from
-    /// the blocking pool, where waiting on the runtime is allowed.
-    fn admit(&self, query: &str, requested: &Requested) -> Result<Admission, EngineError> {
+    /// the blocking pool, where waiting on the runtime is allowed. With the
+    /// admission comes whether the statement writes, as its plan says: an
+    /// admission naming another member does not tell.
+    fn admit(&self, query: &str, requested: &Requested) -> Result<(Admission, bool), EngineError> {
         let checked = self
             .executor
             .check(query, requested)
             .map_err(engine_error)?;
+        let writes = checked.writes();
         if !self.executor.needs_fence() {
-            return Ok(Admission::Run(Box::new(
-                self.executor.admit_standalone(checked),
-            )));
+            return Ok((
+                Admission::Run(Box::new(self.executor.admit_standalone(checked))),
+                writes,
+            ));
         }
         let runtime = tokio::runtime::Handle::try_current()
             .map_err(|e| EngineError::internal(format!("no runtime to fence the read on: {e}")))?;
         runtime
             .block_on(self.executor.fence(checked, false))
+            .map(|admission| (admission, writes))
             .map_err(engine_error)
     }
 
@@ -104,12 +109,14 @@ impl DatabaseCursorEngine {
     /// client asks for rows: nothing beyond one received batch is held here.
     /// A Cancel thrown meanwhile drops the call, and with it the statement
     /// there. `admitted` is told when the statement has its place there.
+    /// `reads` is whether the statement only reads, as its plan said here.
     fn routed(
         &self,
         member: u64,
         statement: RoutedStatement,
         admitted: &AdmissionSignal,
         cancel: &coordinode_core::budget::CancelFlag,
+        reads: bool,
     ) -> Result<Box<dyn QueryCursor>, EngineError> {
         let led = statement.transaction.is_none();
         let rows = self.block_on_routed(
@@ -120,6 +127,7 @@ impl DatabaseCursorEngine {
             rows,
             cancel: cancel.clone(),
             led,
+            reads,
             history: self.executor.history(),
         }))
     }
@@ -134,6 +142,7 @@ impl DatabaseCursorEngine {
         statement: RoutedStatement,
         admitted: &AdmissionSignal,
         cancel: coordinode_core::budget::CancelFlag,
+        reads: bool,
     ) -> Result<Box<dyn PreparedStatement>, EngineError> {
         let led = statement.transaction.is_none();
         let rows = unless_cancelled(
@@ -145,6 +154,7 @@ impl DatabaseCursorEngine {
             rows,
             cancel,
             led,
+            reads,
             history: self.executor.history(),
         }))))
     }
@@ -317,7 +327,7 @@ impl CursorEngine for DatabaseCursorEngine {
         source: Option<&StatementSource>,
         operation: Option<&OperationDescriptor>,
         cancel: &coordinode_core::budget::CancelFlag,
-        received: Instant,
+        until: Option<Instant>,
     ) -> Result<Box<dyn QueryCursor>, EngineError> {
         let params = if params.is_empty() {
             None
@@ -325,10 +335,8 @@ impl CursorEngine for DatabaseCursorEngine {
             Some(params)
         };
         let source = source.and_then(source_context);
-        // Counted from its receipt: a session has no call deadline.
-        let deadline = self
-            .executor
-            .statement_deadline(received, settings.statement_timeout, None);
+        // Fixed at its receipt: a session has no call deadline.
+        let deadline = until;
         // A statement of an interactive transaction reads at the snapshot
         // pinned when it began and buffers its writes until the commit: no
         // fence and no commit of its own here. Its session's vector settings
@@ -346,7 +354,9 @@ impl CursorEngine for DatabaseCursorEngine {
                     transaction,
                     deadline,
                 );
-                return self.routed(leader, statement, &transaction.admission, cancel);
+                // The session ends any statement of a transaction with its
+                // time and abandons the transaction; nothing to tell here.
+                return self.routed(leader, statement, &transaction.admission, cancel, false);
             }
             // The transaction's first statement opens it, in the same step.
             if let Some(start) = transaction.start.as_ref() {
@@ -373,13 +383,16 @@ impl CursorEngine for DatabaseCursorEngine {
                 columns,
                 rows: rows.into_iter(),
                 stats: SessionStats::default(),
+                reads: false,
             }));
         }
 
         let start = Instant::now();
         let requested = requested(settings, cancel, operation, deadline);
-        let admission = self.admit(query, &requested)?;
-        self.run_admission(query, params, source, &requested, admission, cancel, start)
+        let (admission, writes) = self.admit(query, &requested)?;
+        self.run_admission(
+            query, params, source, &requested, admission, writes, cancel, start,
+        )
     }
 
     fn prepare(&self, slot: &mut Option<StatementCall>) -> Option<Preparing> {
@@ -411,7 +424,7 @@ impl CursorEngine for DatabaseCursorEngine {
                     settings,
                     source,
                     cancel,
-                    received,
+                    until,
                     ..
                 } = call;
                 let transaction = transaction.ok_or_else(|| {
@@ -419,10 +432,6 @@ impl CursorEngine for DatabaseCursorEngine {
                 })?;
                 let params = (!params.is_empty()).then_some(params);
                 let source = source.as_deref().and_then(source_context);
-                let deadline =
-                    engine
-                        .executor
-                        .statement_deadline(received, settings.statement_timeout, None);
                 let statement = transaction_statement(
                     engine.executor.namespace(),
                     &query,
@@ -430,10 +439,12 @@ impl CursorEngine for DatabaseCursorEngine {
                     &settings,
                     source,
                     &transaction,
-                    deadline,
+                    until,
                 );
+                // The session ends any statement of a transaction with its
+                // time and abandons the transaction; nothing to tell here.
                 engine
-                    .routed_async(leader, statement, &transaction.admission, cancel)
+                    .routed_async(leader, statement, &transaction.admission, cancel, false)
                     .await
             }));
         }
@@ -441,21 +452,17 @@ impl CursorEngine for DatabaseCursorEngine {
             let call = slot.take()?;
             return Some(Box::pin(async move {
                 let start = Instant::now();
-                let deadline = engine.executor.statement_deadline(
-                    call.received,
-                    call.settings.statement_timeout,
-                    None,
-                );
                 let requested = requested(
                     &call.settings,
                     &call.cancel,
                     call.operation.as_ref(),
-                    deadline,
+                    call.until,
                 );
                 let checked = engine
                     .executor
                     .check(&call.query, &requested)
                     .map_err(engine_error)?;
+                let writes = checked.writes();
                 let mut admission = engine
                     .executor
                     .fence(checked, false)
@@ -486,6 +493,8 @@ impl CursorEngine for DatabaseCursorEngine {
                                 rows,
                                 cancel: call.cancel.clone(),
                                 led: true,
+                                // Only a read is forwarded this way.
+                                reads: true,
                                 history: engine.executor.history(),
                             })))
                                 as Box<dyn PreparedStatement>);
@@ -518,7 +527,13 @@ impl CursorEngine for DatabaseCursorEngine {
                     let source = source.as_deref().and_then(source_context);
                     let statement = engine.autonomous(&query, params, &requested, source);
                     return engine
-                        .routed_async(leader, statement, &AdmissionSignal::new(|| {}), cancel)
+                        .routed_async(
+                            leader,
+                            statement,
+                            &AdmissionSignal::new(|| {}),
+                            cancel,
+                            !writes,
+                        )
                         .await;
                 }
                 Ok(Box::new(Fenced {
@@ -526,6 +541,7 @@ impl CursorEngine for DatabaseCursorEngine {
                     call,
                     requested,
                     admission,
+                    writes,
                     start,
                 }) as Box<dyn PreparedStatement>)
             }));
@@ -544,12 +560,8 @@ impl CursorEngine for DatabaseCursorEngine {
         }
         let call = slot.take()?;
         Some(Box::pin(async move {
-            // Within the statement's time, counted from its receipt.
-            let deadline = engine.executor.statement_deadline(
-                call.received,
-                call.settings.statement_timeout,
-                None,
-            );
+            // Within the statement's time, fixed at its receipt.
+            let deadline = call.until;
             engine
                 .executor
                 .await_start_bound(
@@ -733,7 +745,8 @@ impl CursorEngine for DatabaseCursorEngine {
 
 impl DatabaseCursorEngine {
     /// Run an autonomous statement as `admission` says: here, as admitted, or
-    /// at the leader it names.
+    /// at the leader it names. `writes` is whether it writes, as its plan
+    /// said when it was checked.
     #[allow(clippy::too_many_arguments)]
     fn run_admission(
         &self,
@@ -742,6 +755,7 @@ impl DatabaseCursorEngine {
         source: Option<SourceContext>,
         requested: &Requested,
         admission: Admission,
+        writes: bool,
         cancel: &coordinode_core::budget::CancelFlag,
         start: Instant,
     ) -> Result<Box<dyn QueryCursor>, EngineError> {
@@ -749,7 +763,13 @@ impl DatabaseCursorEngine {
             Admission::Run(admitted) => admitted,
             Admission::Forward(leader_id) => {
                 let statement = self.autonomous(query, params, requested, source);
-                return self.routed(leader_id, statement, &AdmissionSignal::new(|| {}), cancel);
+                return self.routed(
+                    leader_id,
+                    statement,
+                    &AdmissionSignal::new(|| {}),
+                    cancel,
+                    !writes,
+                );
             }
             // A read this member is behind for goes once to where its
             // preference permits; proven not sent, it is served here with
@@ -776,6 +796,8 @@ impl DatabaseCursorEngine {
                             rows,
                             cancel: cancel.clone(),
                             led: true,
+                            // Only a read is forwarded this way.
+                            reads: true,
                             history: self.executor.history(),
                         }));
                     }
@@ -841,7 +863,13 @@ impl DatabaseCursorEngine {
             Err(e) => match (leader_hint(&e), retry) {
                 (Some(leader_id), Some(params)) => {
                     let statement = self.autonomous(query, params, requested, source);
-                    return self.routed(leader_id, statement, &AdmissionSignal::new(|| {}), cancel);
+                    return self.routed(
+                        leader_id,
+                        statement,
+                        &AdmissionSignal::new(|| {}),
+                        cancel,
+                        !writes,
+                    );
                 }
                 _ => return Err(engine_error(e)),
             },
@@ -864,6 +892,7 @@ impl DatabaseCursorEngine {
                 read_as_of_ts: fenced.read_as_of_ts,
                 ..written
             },
+            reads: !writes,
         }))
     }
 
@@ -963,6 +992,8 @@ struct Fenced {
     call: StatementCall,
     requested: Requested,
     admission: Admission,
+    /// The statement writes, as its plan said when it was checked.
+    writes: bool,
     start: Instant,
 }
 
@@ -973,6 +1004,7 @@ impl PreparedStatement for Fenced {
             call,
             requested,
             admission,
+            writes,
             start,
         } = *self;
         let params = (!call.params.is_empty()).then_some(call.params);
@@ -983,6 +1015,7 @@ impl PreparedStatement for Fenced {
             source,
             &requested,
             admission,
+            writes,
             &call.cancel,
             start,
         )
@@ -1007,7 +1040,7 @@ impl PreparedStatement for Waited {
             call.source.as_deref(),
             call.operation.as_ref(),
             &call.cancel,
-            call.received,
+            call.until,
         )
     }
 }
@@ -1255,6 +1288,11 @@ impl QueryCursor for KeysetCursor {
     fn stats(&self) -> SessionStats {
         self.stats.clone()
     }
+
+    /// A keyset-paged plan is a read: a write is never paged.
+    fn reads(&self) -> bool {
+        true
+    }
 }
 
 /// Project a single executor row onto the established column order, filling
@@ -1289,6 +1327,9 @@ struct RoutedCursor {
     cancel: coordinode_core::budget::CancelFlag,
     /// The statement ran at the leader on its own, not in a transaction.
     led: bool,
+    /// The statement only reads, as its plan said on this member; its
+    /// statistics arrive only with the end of its answer.
+    reads: bool,
     /// The history the leader's log positions count entries of.
     history: Option<coordinode_core::txn::read_concern::HistoryId>,
 }
@@ -1340,6 +1381,10 @@ impl QueryCursor for RoutedCursor {
             ..SessionStats::default()
         }
     }
+
+    fn reads(&self) -> bool {
+        self.reads
+    }
 }
 
 /// A cursor over a fully-materialized result, paged out by `next_batch`.
@@ -1348,6 +1393,8 @@ struct MaterializedCursor {
     /// The rows not yet paged out, moved out batch by batch.
     rows: std::vec::IntoIter<Vec<Value>>,
     stats: SessionStats,
+    /// The statement only reads, as its plan said before it ran.
+    reads: bool,
 }
 
 impl MaterializedCursor {
@@ -1377,6 +1424,10 @@ impl QueryCursor for MaterializedCursor {
 
     fn stats(&self) -> SessionStats {
         self.stats.clone()
+    }
+
+    fn reads(&self) -> bool {
+        self.reads
     }
 }
 

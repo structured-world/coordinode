@@ -58,7 +58,7 @@ fn keyset_cursor_drains_every_row_across_small_batches() {
             None,
             None,
             &CancelFlag::new(),
-            std::time::Instant::now(),
+            None,
         )
         .expect("open");
 
@@ -91,7 +91,7 @@ fn keyset_cursor_with_filter_still_drains_all_matches() {
             None,
             None,
             &CancelFlag::new(),
-            std::time::Instant::now(),
+            None,
         )
         .expect("open");
 
@@ -126,7 +126,7 @@ fn blocking_plan_routes_to_materialize_and_still_returns_all_rows() {
             None,
             None,
             &CancelFlag::new(),
-            std::time::Instant::now(),
+            None,
         )
         .expect("open");
 
@@ -157,7 +157,7 @@ fn a_cancelled_statement_answers_with_a_cancellation() {
             None,
             None,
             &cancelled,
-            std::time::Instant::now(),
+            None,
         )
         .err()
         .expect("cancelled");
@@ -188,7 +188,7 @@ fn a_cancelled_statement_answers_with_a_cancellation() {
             None,
             None,
             &cancelled,
-            std::time::Instant::now(),
+            None,
         )
         .err()
         .expect("cancelled in a transaction");
@@ -207,7 +207,7 @@ fn keyset_cursor_empty_label_yields_no_rows() {
             None,
             None,
             &CancelFlag::new(),
-            std::time::Instant::now(),
+            None,
         )
         .expect("open");
     assert!(cursor.next_batch(8).expect("batch").is_empty());
@@ -260,6 +260,132 @@ async fn run_execute_with(
     }
     handle.await.expect("session task");
     events
+}
+
+/// A transaction's write ran to its end on this member, its rows held in
+/// memory; its client stops reading them past the statement's time. The
+/// answer ends with DEADLINE_EXCEEDED after part of its rows, and the
+/// transaction is abandoned: the commit that follows is refused and the
+/// change the statement buffered is never committed. Before, the statement
+/// counted as a read for want of statistics of its own, its answer was cut
+/// and the transaction stayed open, so the commit applied a change whose
+/// answer the client never saw whole.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_transactions_write_cut_by_its_time_is_never_committed() {
+    use tokio::sync::mpsc;
+
+    const ROWS: usize = 8 * 1024;
+    const TIMEOUT: std::time::Duration = std::time::Duration::from_millis(300);
+    let database = seeded_db(0);
+    let registry = Arc::new(coordinode_session::SessionRegistry::new());
+    let manager = SessionManager::new(
+        Arc::new(DatabaseCursorEngine::new(Arc::clone(&database))),
+        registry,
+    );
+    let (op_tx, op_rx) = mpsc::channel(8);
+    // Room for two events, the cursor's opening and its first rows: a
+    // client that does not read holds the answer back there.
+    let (ev_tx, mut ev_rx) = mpsc::channel(2);
+    let handle = tokio::spawn(manager.open("test".into()).run(op_rx, ev_tx));
+    let transaction = coordinode_embed::db::draw_transaction_id();
+
+    op_tx
+        .send((
+            1,
+            SessionOp::Begin {
+                transaction,
+                operation: None,
+            },
+        ))
+        .await
+        .expect("send");
+    let sent = std::time::Instant::now();
+    op_tx
+        .send((
+            2,
+            SessionOp::Execute {
+                query: format!(
+                    "CREATE (n:CutTx {{k: 1}}) WITH n UNWIND range(1, {ROWS}) AS i RETURN i"
+                ),
+                params: HashMap::new(),
+                transaction: Some(transaction),
+                settings: ConnectionSettings {
+                    statement_timeout: Some(
+                        coordinode_core::txn::command::StatementTimeout::Limit(TIMEOUT),
+                    ),
+                    ..ConnectionSettings::default()
+                },
+                source: None,
+                operation: None,
+                for_update: false,
+            },
+        ))
+        .await
+        .expect("send");
+    // The statement's time runs out while its answer waits for room.
+    tokio::time::sleep_until(tokio::time::Instant::from_std(sent + 2 * TIMEOUT)).await;
+
+    let mut rows = 0;
+    let last = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            match ev_rx.recv().await.expect("an event") {
+                (2, SessionEvent::Rows { rows: batch }) => rows += batch.len(),
+                (2, event @ (SessionEvent::CursorEnd { .. } | SessionEvent::Error(_))) => {
+                    return event;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("answered once read again");
+    assert!(
+        matches!(&last, SessionEvent::Error(failure)
+            if failure.code == coordinode_session::ErrorCode::DeadlineExceeded),
+        "cut by its time after {rows} of {ROWS} rows: {last:?}"
+    );
+    assert!(
+        rows > 0 && rows < ROWS,
+        "it ran, and its answer was cut: {rows} of {ROWS}"
+    );
+
+    op_tx
+        .send((
+            3,
+            SessionOp::Commit {
+                transaction,
+                operation: None,
+                expect: Vec::new(),
+                overlap_wait: None,
+            },
+        ))
+        .await
+        .expect("send");
+    let committed = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            if let (3, event) = ev_rx.recv().await.expect("an event") {
+                return event;
+            }
+        }
+    })
+    .await
+    .expect("the commit is answered");
+    assert!(
+        matches!(committed, SessionEvent::Error(_)),
+        "the abandoned transaction does not commit: {committed:?}"
+    );
+    let left = database
+        .write()
+        .execute_cypher("MATCH (n:CutTx) RETURN n.k AS k")
+        .expect("read");
+    assert!(
+        left.is_empty(),
+        "the change whose answer was cut is never committed"
+    );
+
+    drop(op_tx);
+    while ev_rx.recv().await.is_some() {}
+    handle.await.expect("session task");
 }
 
 #[tokio::test]
@@ -381,7 +507,7 @@ fn a_session_statement_is_counted_where_it_was_issued() {
                 Some(&source),
                 None,
                 &CancelFlag::new(),
-                std::time::Instant::now(),
+                None,
             )
             .expect("open");
         drain(cursor.as_mut(), 8);
@@ -444,7 +570,7 @@ fn a_cursor_over_pages_is_recorded_once_when_read_to_its_end() {
                 Some(&source),
                 None,
                 &CancelFlag::new(),
-                std::time::Instant::now(),
+                None,
             )
             .expect("open")
     };
@@ -693,6 +819,7 @@ async fn a_cancel_stops_a_statement_waiting_on_the_leader() {
                     statement,
                     &coordinode_core::txn::command::AdmissionSignal::new(|| {}),
                     &cancel,
+                    true,
                 )
                 .err()
         })
@@ -1685,7 +1812,7 @@ fn a_paged_session_read_keeps_its_own_memory_limit() {
         None,
         None,
         &CancelFlag::new(),
-        std::time::Instant::now(),
+        None,
     );
     let refused = match opened {
         Err(e) => Some(e),
@@ -1716,7 +1843,7 @@ fn a_paged_session_read_stops_on_its_cancel_after_its_first_page() {
             None,
             None,
             &cancel,
-            std::time::Instant::now(),
+            None,
         )
         .expect("open, its first page read");
     cancel.cancel();

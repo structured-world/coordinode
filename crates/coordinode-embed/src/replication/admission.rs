@@ -98,6 +98,13 @@ pub struct Checked {
     inspects_member: bool,
 }
 
+impl Checked {
+    /// Whether the statement writes, as its plan says before it runs.
+    pub fn writes(&self) -> bool {
+        self.writes
+    }
+}
+
 /// A statement this member may run, with what the fence learned about it.
 #[derive(Debug, Clone)]
 pub struct Admitted {
@@ -118,6 +125,10 @@ pub struct Admitted {
     pub cancel: Option<CancelFlag>,
     /// The client operation the statement carries out.
     pub operation: Option<OperationDescriptor>,
+    /// The statement writes, as its plan says before it runs: its answer
+    /// carries an outcome that must reach its client whole. One that does
+    /// not is a read, whose answer ends with its time.
+    pub writes: bool,
     /// The applied log index the read was served at; zero outside a group.
     pub applied_index: u64,
     /// The history `applied_index` counts entries of; `None` outside a group.
@@ -394,6 +405,7 @@ impl Admitter {
             deadline: checked.deadline,
             cancel: checked.cancel,
             operation: checked.operation,
+            writes: checked.writes,
             applied_index: 0,
             history: None,
             served_by_leader: false,
@@ -553,6 +565,7 @@ impl Admitter {
             deadline: checked.deadline,
             cancel: checked.cancel,
             operation: checked.operation,
+            writes: checked.writes,
             applied_index,
             history,
             served_by_leader,

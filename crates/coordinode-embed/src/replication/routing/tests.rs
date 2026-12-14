@@ -76,8 +76,8 @@ struct Scripted {
     /// Whether a begin waits before it runs, holding no thread, until it is
     /// cancelled.
     hold_begin: AtomicBool,
-    /// Set when a read's statement returned, with whether its time ran out.
-    read_returned: Mutex<Option<bool>>,
+    /// Told when a read's statement returned.
+    read_returned: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
 }
 
 /// The statement text the scripted executor holds in its admission, as one
@@ -150,6 +150,9 @@ impl CommandExecutor for Scripted {
                 }
                 Ok(RoutedStats::default())
             }
+            // As the member's paged reads do: rows until the answer wants no
+            // more, then its statistics. Whatever ends the answer is the
+            // writer's to tell.
             Script::ManyRead { rows, width } => {
                 answer.read_until(deadline);
                 if answer.columns(&["b".to_owned()]) {
@@ -160,12 +163,8 @@ impl CommandExecutor for Scripted {
                         }
                     }
                 }
-                let out_of_time = answer.ran_out_of_time();
-                *self.read_returned.lock().unwrap() = Some(out_of_time);
-                if out_of_time {
-                    return Err(DatabaseError::Budget(
-                        coordinode_core::budget::BudgetStop::Deadline,
-                    ));
+                if let Some(returned) = self.read_returned.lock().unwrap().take() {
+                    returned.send(()).expect("the test waits for the read");
                 }
                 Ok(RoutedStats::default())
             }
@@ -926,9 +925,10 @@ async fn an_ingress_that_does_not_read_holds_the_member_back() {
 
 /// A read's answer waits for an ingress that does not read no longer than the
 /// statement's end: with the session still open and the answer unread, the
-/// member's statement returns once its time is out, with its deadline rather
-/// than its statistics, instead of holding its thread until the ingress
-/// reads or leaves. Read again, the answer does not end as complete.
+/// member's statement returns once its time is out instead of holding its
+/// thread until the ingress reads or leaves. It returns its statistics, as a
+/// paged read does when its answer wants no more rows; the member's answer
+/// still ends with its deadline, so read again it does not end as complete.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_read_the_ingress_does_not_read_ends_at_its_time_on_the_member() {
     const ROWS: usize = 256;
@@ -939,6 +939,8 @@ async fn a_read_the_ingress_does_not_read_ends_at_its_time_on_the_member() {
         rows: ROWS,
         width: WIDTH,
     });
+    let (returned, read_returned) = tokio::sync::oneshot::channel();
+    *executor.read_returned.lock().unwrap() = Some(returned);
     let router = serve_limited(
         Arc::clone(&executor),
         RoutingLimits {
@@ -957,18 +959,10 @@ async fn a_read_the_ingress_does_not_read_ends_at_its_time_on_the_member() {
 
     // Nothing is read: the member's statement must come back by itself
     // once its time is out, well within a few seconds of it.
-    let returned = tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            if let Some(out_of_time) = *executor.read_returned.lock().unwrap() {
-                return out_of_time;
-            }
-            tokio::task::yield_now().await;
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("the member's read returned while its answer was unread");
-    assert!(returned, "it returned because its time ran out");
+    tokio::time::timeout(Duration::from_secs(5), read_returned)
+        .await
+        .expect("the member's read returned while its answer was unread")
+        .expect("told");
     let written = executor.written.load(Ordering::Acquire);
     assert!(written < ROWS, "it stopped writing: {written} of {ROWS}");
 
@@ -980,9 +974,47 @@ async fn a_read_the_ingress_does_not_read_ends_at_its_time_on_the_member() {
             Err(e) => break Err(e),
         }
     };
+    // The member's own deadline, typed as such, not the ingress's: an ingress
+    // that gave up waiting would report the outcome as unknown.
     assert!(
-        ended.is_err() && rows < ROWS,
-        "the answer does not end as complete: {rows} of {ROWS} rows, {ended:?}"
+        matches!(
+            ended,
+            Err(DatabaseError::Budget(
+                coordinode_core::budget::BudgetStop::Deadline
+            ))
+        ) && rows < ROWS,
+        "the answer ends with the member's deadline: {rows} of {ROWS} rows, {ended:?}"
+    );
+}
+
+/// Room a read's answer finds only once its end has passed is not taken: with
+/// credit to spare and the end already behind it, the wait ends out of time,
+/// so an answer resumed after its time sends nothing more. Before its end the
+/// same credit is taken, and with none left the wait ends at the end.
+#[test]
+fn credit_past_a_reads_end_is_not_taken() {
+    let credit = Credit::new(2);
+    let past = std::time::Instant::now();
+    assert!(
+        matches!(credit.take(Some(past)), Room::OutOfTime),
+        "credit there, but the end has passed"
+    );
+    let ahead = std::time::Instant::now() + Duration::from_secs(60);
+    assert!(matches!(credit.take(Some(ahead)), Room::Taken));
+    assert!(matches!(credit.take(Some(ahead)), Room::Taken));
+    let soon = std::time::Instant::now() + Duration::from_millis(50);
+    assert!(
+        matches!(credit.take(Some(soon)), Room::OutOfTime),
+        "no credit left: the wait ends at the end"
+    );
+    credit.grant(1);
+    assert!(
+        matches!(credit.take(Some(soon)), Room::OutOfTime),
+        "credit granted after the end is not taken"
+    );
+    assert!(
+        matches!(credit.take(None), Room::Taken),
+        "a write's answer takes it"
     );
 }
 

@@ -148,7 +148,7 @@ fn in_txn(
             None,
             None,
             &coordinode_core::budget::CancelFlag::new(),
-            std::time::Instant::now(),
+            None,
         )
         .map_err(|e| crate::services::session::status(e.0))?;
     let mut rows = Vec::new();
