@@ -90,7 +90,7 @@ async fn bootstrap_3node() -> (
         deployment: n1.deployment().expect("the founder knows its deployment"),
         authorities: vec![pki.target(1, format!("127.0.0.1:{p1}"))],
     };
-    let n2 = RaftNode::open_joining(
+    let mut n2 = RaftNode::open_joining(
         2,
         Arc::clone(&e2),
         format!("127.0.0.1:{p2}").parse().expect("a2"),
@@ -99,7 +99,7 @@ async fn bootstrap_3node() -> (
     )
     .await
     .expect("n2");
-    let n3 = RaftNode::open_joining(
+    let mut n3 = RaftNode::open_joining(
         3,
         Arc::clone(&e3),
         format!("127.0.0.1:{p3}").parse().expect("a3"),
@@ -118,7 +118,15 @@ async fn bootstrap_3node() -> (
     n1.change_membership(vec![1, 2, 3])
         .await
         .expect("membership");
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    // The followers are ready once they applied everything the leader has:
+    // the base state they installed and the membership that made them voters.
+    let formed = n1.applied_index();
+    for follower in [&mut n2, &mut n3] {
+        follower
+            .wait_for_applied(formed, CLUSTER_TEST_TIMEOUT)
+            .await
+            .expect("a follower applied the group's formation");
+    }
 
     (d1, d2, d3, n1, n2, n3)
 }
@@ -848,7 +856,7 @@ async fn linearizable_concern_fails_on_follower() {
 #[tokio::test(flavor = "multi_thread")]
 async fn secondary_preference_passes_on_follower() {
     let result = tokio::time::timeout(CLUSTER_TEST_TIMEOUT, async {
-        let (_d1, _d2, _d3, n1, n2, n3) = bootstrap_3node().await;
+        let (_d1, _d2, _d3, n1, mut n2, n3) = bootstrap_3node().await;
 
         // Write one entry so followers have something applied.
         let id_gen = ProposalIdGenerator::new();
@@ -864,7 +872,9 @@ async fn secondary_preference_passes_on_follower() {
             }],
         };
         n1.pipeline().propose_and_wait(&proposal).expect("propose");
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        n2.wait_for_applied(n1.applied_index(), CLUSTER_TEST_TIMEOUT)
+            .await
+            .expect("the follower applied the write");
 
         let mut fence = n2.read_fence();
         fence
