@@ -2,7 +2,9 @@
 //! lost by it. A write a follower carries to the leader commits there before
 //! its client reads its answer: a client that stops reading past the
 //! statement's time still gets every row and the commit once it reads again,
-//! and the write takes effect once.
+//! and the write takes effect once. A transaction's write runs once at the
+//! leader whatever becomes of its answer, and the transaction moves on when
+//! the statement ran, not when its answer was read.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -14,7 +16,7 @@ mod members;
 use std::time::Duration;
 
 use coordinode_server::proto::session::{
-    ClientFrame, Configure, Execute, ServerFrame, client_frame, server_frame::Event,
+    Begin, ClientFrame, Commit, Configure, Execute, ServerFrame, client_frame, server_frame::Event,
     session_service_client::SessionServiceClient,
 };
 use tokio::sync::mpsc;
@@ -151,6 +153,110 @@ async fn a_forwarded_write_whose_client_pauses_past_its_time_is_answered_whole()
         .db
         .write()
         .execute_cypher("MATCH (n:PausedWrite) RETURN n.k AS k")
+        .unwrap();
+    assert_eq!(written.len(), 1, "the write took effect once");
+}
+
+/// The boundary between running a transaction's statement and delivering its
+/// answer, through a follower. Stream A runs a large write in a transaction
+/// and stops reading after its first rows. Before A has read the answer,
+/// stream B, the same caller under the same transaction ID, sees the write at
+/// once: the leader passed the transaction on when the statement ran, not
+/// when its answer was read. A's answer then ends with its original cause,
+/// DEADLINE_EXCEEDED, while its stream is still there, and B commits the
+/// write exactly once. This is the owner's behaviour; a client that lost A's
+/// answer would not continue the transaction itself.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_transactions_write_runs_once_whatever_becomes_of_its_answer() {
+    /// Long enough for the write to run, short against the pause after it.
+    const TX_TIMEOUT_MS: u64 = 4000;
+    let ((leader, _leader_port), (_follower, follower_port)) = leader_and_follower().await;
+    let mut a = Session::open(follower_port).await;
+    let mut b = Session::open(follower_port).await;
+    let txid = vec![0x6c; 16];
+
+    a.send(
+        1,
+        client_frame::Op::Begin(Begin {
+            txid: txid.clone(),
+            ..Begin::default()
+        }),
+    )
+    .await;
+    let sent = std::time::Instant::now();
+    a.send(
+        2,
+        client_frame::Op::Execute(Execute {
+            query: format!(
+                "CREATE (n:LiveCut {{k: 1}}) WITH n UNWIND range(1, {ROWS}) AS i RETURN i"
+            ),
+            txid: txid.clone(),
+            statement_timeout_ms: Some(TX_TIMEOUT_MS),
+            ..Execute::default()
+        }),
+    )
+    .await;
+    // A's first rows: the statement ran. Then A stops reading.
+    let first = tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            let frame = a.frames.message().await.unwrap().expect("a frame");
+            if frame.request_id == 2
+                && let Some(Event::Rows(batch)) = frame.event
+            {
+                return batch.rows.len();
+            }
+        }
+    })
+    .await
+    .expect("A's first rows");
+    assert!(first > 0 && first < ROWS);
+
+    // B sees the write while A's answer is still unread.
+    b.send(
+        1,
+        client_frame::Op::Execute(Execute {
+            query: "MATCH (n:LiveCut) RETURN n.k AS k".into(),
+            txid: txid.clone(),
+            ..Execute::default()
+        }),
+    )
+    .await;
+    let (seen, end) = b.answer(1).await;
+    assert!(matches!(end, Event::CursorEnd(_)), "{end:?}");
+    assert_eq!(seen, 1, "B sees the one node A's statement wrote");
+    assert!(
+        sent.elapsed() < Duration::from_millis(TX_TIMEOUT_MS),
+        "B was answered before A's time ran out, not after A's answer ended"
+    );
+
+    // A's time runs out while its answer waits: it ends with that cause.
+    tokio::time::sleep_until(tokio::time::Instant::from_std(
+        sent + Duration::from_millis(TX_TIMEOUT_MS) + PAUSE,
+    ))
+    .await;
+    let (rows, end) = a.answer(2).await;
+    assert!(
+        matches!(&end, Event::Error(error) if error.code == tonic::Code::DeadlineExceeded as u32),
+        "A's answer ends with its own deadline after {rows} more rows: {end:?}"
+    );
+    assert!(first + rows < ROWS, "A's answer was cut");
+
+    // B commits, and the write lands once.
+    b.send(
+        2,
+        client_frame::Op::Commit(Commit {
+            txid,
+            ..Commit::default()
+        }),
+    )
+    .await;
+    let (_, committed) = b.answer(2).await;
+    assert!(matches!(committed, Event::Committed(_)), "{committed:?}");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let written = leader
+        .db
+        .write()
+        .execute_cypher("MATCH (n:LiveCut) RETURN n.k AS k")
         .unwrap();
     assert_eq!(written.len(), 1, "the write took effect once");
 }
