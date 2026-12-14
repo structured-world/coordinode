@@ -1158,8 +1158,25 @@ async fn execute(
         return cut_short(engine, transaction, failure).await;
     }
     // Nothing cuts the answer any more: a statement of a transaction passes
-    // its turn on, to a commit pipelined behind it among others.
-    if let Err(e) = cursor.settle() {
+    // its turn on, to a commit pipelined behind it among others. Its
+    // transaction's owner may be another member, whose word it waits for on
+    // the blocking pool; any other cursor settles at once.
+    let settled = if transaction.is_some() {
+        let settling = tokio::task::spawn_blocking(move || {
+            let settled = cursor.settle();
+            (cursor, settled)
+        });
+        match settling.await {
+            Ok((returned, settled)) => {
+                cursor = returned;
+                settled
+            }
+            Err(join) => return cut_short(engine, transaction, lost_call(join)).await,
+        }
+    } else {
+        cursor.settle()
+    };
+    if let Err(e) = settled {
         return cut_short(engine, transaction, e.0).await;
     }
     Some(SessionEvent::CursorEnd {

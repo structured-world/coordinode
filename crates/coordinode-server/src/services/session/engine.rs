@@ -1389,6 +1389,22 @@ impl QueryCursor for RoutedCursor {
     fn reads(&self) -> bool {
         self.reads
     }
+
+    /// Tells the member that runs it the answer went out whole, and waits
+    /// until it took that: a statement of a transaction passes its turn on
+    /// there. A statement of a transaction settles from the blocking pool,
+    /// as `next_batch` runs; one on its own has nothing to settle.
+    fn settle(&mut self) -> Result<(), EngineError> {
+        if self.led {
+            return Ok(());
+        }
+        let runtime = tokio::runtime::Handle::try_current().map_err(|e| {
+            EngineError::internal(format!(
+                "no runtime to settle another member's answer on: {e}"
+            ))
+        })?;
+        runtime.block_on(self.rows.settle()).map_err(engine_error)
+    }
 }
 
 /// A cursor over a fully-materialized result, paged out by `next_batch`.

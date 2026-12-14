@@ -582,7 +582,9 @@ pub struct StatementTurn {
     id: TransactionId,
     /// What goes back to the transaction once the answer is settled; `None`
     /// once settled, or for a statement whose transaction already ended.
-    held: Option<(TransactionState, IntentDigest)>,
+    /// Boxed: a turn sits in every answer's cursor and writer, and only a
+    /// statement of a transaction has a state to carry.
+    held: Option<Box<(TransactionState, IntentDigest)>>,
 }
 
 impl StatementTurn {
@@ -596,7 +598,10 @@ impl StatementTurn {
     /// cannot continue.
     pub fn settle(mut self) -> Result<(), DatabaseError> {
         match self.held.take() {
-            Some((state, chain)) => self.registry.check_in(&self.id, state, chain),
+            Some(held) => {
+                let (state, chain) = *held;
+                self.registry.check_in(&self.id, state, chain)
+            }
             None => Ok(()),
         }
     }
@@ -1030,7 +1035,7 @@ impl Database {
             StatementTurn {
                 registry: Arc::clone(&self.interactive),
                 id,
-                held: Some((state, chain)),
+                held: Some(Box::new((state, chain))),
             },
         ))
     }

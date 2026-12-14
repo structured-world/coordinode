@@ -2632,3 +2632,97 @@ async fn a_routed_begin_cancelled_before_it_opens_opens_nothing() {
         .await
         .expect("the same ID begins afresh: it stayed unknown");
 }
+
+/// A transaction's short write routed to the member that holds the
+/// transaction, its whole answer (columns, rows and end) sent in one frame:
+/// the member has ended the answer, but only the ingress knows whether its
+/// caller took it. Left unread, the write was not answered: a commit
+/// reaching the member another way is refused and nothing of the write is
+/// committed. Read whole, the commit behind it goes through.
+async fn a_short_routed_write_counts_only_once_its_ingress_takes_it(taken: bool) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let database = Arc::new(parking_lot::RwLock::new(
+        crate::db::Database::open(dir.path()).expect("open"),
+    ));
+    let executor = Arc::new(crate::replication::executor::MemberCommandExecutor::new(
+        crate::replication::admission::Admitter::new(Arc::clone(&database)),
+        tokio::runtime::Handle::current(),
+    ));
+    let router = serve_handler(CommandRoutingHandler::new(executor)).await;
+    let id = crate::db::draw_transaction_id();
+    let namespace = coordinode_core::namespace::DEFAULT_NAMESPACE.to_owned();
+    router
+        .begin(RoutedBegin {
+            namespace: namespace.clone(),
+            transaction: id,
+            actor: ActingContext::Trusted,
+            read_concern: None,
+            write_concern: None,
+            timeout_outcome: None,
+            operation: None,
+            after_ts: None,
+            readiness: Readiness::Immediate,
+            deadline: None,
+        })
+        .await
+        .expect("begun");
+    let rows = router
+        .execute_rows(
+            RoutedStatement {
+                namespace,
+                actor: ActingContext::Trusted,
+                query: "CREATE (n:ShortWrite {k: 1}) RETURN n.k AS k".into(),
+                params: HashMap::new(),
+                settings: RoutedSettings::default(),
+                transaction: Some(id),
+                operation: None,
+                deadline: None,
+                source: None,
+                start: None,
+                for_update: false,
+            },
+            &AdmissionSignal::new(|| {}),
+        )
+        .await
+        .expect("answering");
+    if taken {
+        let answer = rows.collect().await.expect("read whole");
+        assert_eq!(answer.rows, vec![vec![Value::Int(1)]]);
+    } else {
+        // The ingress's caller never takes it.
+        drop(rows);
+    }
+
+    // The commit reaches the member directly, not through this ingress.
+    let committed = tokio::task::spawn_blocking({
+        let database = Arc::clone(&database);
+        move || database.read().commit_transaction(id)
+    })
+    .await
+    .expect("commit ran");
+    let written = database
+        .write()
+        .execute_cypher("MATCH (n:ShortWrite) RETURN n.k AS k")
+        .expect("read")
+        .len();
+    if taken {
+        assert!(committed.is_ok(), "the commit goes through: {committed:?}");
+        assert_eq!(written, 1, "the write is committed");
+    } else {
+        assert!(
+            committed.is_err(),
+            "the commit behind an answer never taken is refused: {committed:?}"
+        );
+        assert_eq!(written, 0, "nothing of the write is committed");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_short_routed_write_left_unread_is_never_committed() {
+    a_short_routed_write_counts_only_once_its_ingress_takes_it(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_short_routed_write_read_whole_is_committed() {
+    a_short_routed_write_counts_only_once_its_ingress_takes_it(true).await;
+}
