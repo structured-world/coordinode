@@ -1390,20 +1390,18 @@ impl QueryCursor for RoutedCursor {
         self.reads
     }
 
-    /// Tells the member that runs it the answer went out whole, and waits
-    /// until it took that: a statement of a transaction passes its turn on
-    /// there. A statement of a transaction settles from the blocking pool,
-    /// as `next_batch` runs; one on its own has nothing to settle.
-    fn settle(&mut self) -> Result<(), EngineError> {
+    /// Tells the member that runs a transaction's statement its answer went
+    /// out whole, and waits, within the statement's time and its cancel, for
+    /// the member to say the statement stands. One on its own has nothing
+    /// to settle.
+    fn settle(&mut self) -> coordinode_session::Settling<'_> {
         if self.led {
-            return Ok(());
+            return coordinode_session::Settling::Done(Ok(()));
         }
-        let runtime = tokio::runtime::Handle::try_current().map_err(|e| {
-            EngineError::internal(format!(
-                "no runtime to settle another member's answer on: {e}"
-            ))
-        })?;
-        runtime.block_on(self.rows.settle()).map_err(engine_error)
+        let (rows, cancel) = (&mut self.rows, &self.cancel);
+        coordinode_session::Settling::Wait(Box::pin(async move {
+            rows.settle(Some(cancel)).await.map_err(engine_error)
+        }))
     }
 }
 
@@ -1453,11 +1451,12 @@ impl QueryCursor for MaterializedCursor {
         self.reads
     }
 
-    fn settle(&mut self) -> Result<(), EngineError> {
-        match self.turn.take() {
+    /// Its transaction is held here: settled at once, no thread handoff.
+    fn settle(&mut self) -> coordinode_session::Settling<'_> {
+        coordinode_session::Settling::Done(match self.turn.take() {
             Some(turn) => turn.settle().map_err(engine_error),
             None => Ok(()),
-        }
+        })
     }
 }
 

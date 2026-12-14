@@ -1388,6 +1388,41 @@ struct Gated {
     abandoned: mpsc::UnboundedSender<TransactionId>,
 }
 
+/// An empty cursor whose transaction's owner learns, as a real one does,
+/// that it was let go unsettled: its transaction is then aborted.
+struct OwnedCursor {
+    transaction: Option<TransactionId>,
+    settled: bool,
+    told: mpsc::UnboundedSender<TransactionId>,
+}
+
+impl QueryCursor for OwnedCursor {
+    fn columns(&self) -> Vec<String> {
+        Vec::new()
+    }
+    fn next_batch(&mut self, _max: usize) -> Result<Vec<Vec<Value>>, EngineError> {
+        Ok(Vec::new())
+    }
+    fn stats(&self) -> SessionStats {
+        SessionStats::default()
+    }
+    fn settle(&mut self) -> crate::engine::Settling<'_> {
+        self.settled = true;
+        crate::engine::Settling::Done(Ok(()))
+    }
+}
+
+impl Drop for OwnedCursor {
+    fn drop(&mut self) {
+        if let Some(transaction) = self.transaction.filter(|_| !self.settled) {
+            // The test may have stopped listening.
+            if self.told.send(transaction).is_err() {
+                tracing::trace!("nobody listens for an abandoned transaction");
+            }
+        }
+    }
+}
+
 impl Gated {
     fn new() -> (Arc<Self>, mpsc::UnboundedReceiver<TransactionId>) {
         let (abandoned, told) = mpsc::unbounded_channel();
@@ -1425,7 +1460,11 @@ impl CursorEngine for Gated {
         if let Some(transaction) = transaction {
             transaction.admission.admitted();
         }
-        Ok(empty_cursor())
+        Ok(Box::new(OwnedCursor {
+            transaction: transaction.map(|t| t.id),
+            settled: false,
+            told: self.abandoned.clone(),
+        }))
     }
 
     fn begin_transaction(
@@ -2389,7 +2428,8 @@ async fn a_stream_keeps_its_order_for_each_transaction() {
 
 /// A statement of a transaction whose stream goes away while it runs cannot
 /// tell its client what it did, and a statement never runs twice: the
-/// session tells the engine to abandon the transaction. An autonomous
+/// session lets its cursor go unsettled, which tells the transaction's owner
+/// to abort the transaction, once, with no separate rollback. An autonomous
 /// statement in the same situation abandons nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_statement_whose_stream_goes_away_abandons_its_transaction() {
@@ -3030,15 +3070,63 @@ async fn a_read_waiting_for_its_client_ends_at_its_time() {
     }
 }
 
+/// What became of a stalled engine's cursors and transactions.
+#[derive(Default)]
+struct StalledRecord {
+    /// Cursors whose answer the session settled.
+    settled: std::sync::atomic::AtomicUsize,
+    /// Cursors let go unsettled: their transaction's owner aborts it.
+    dropped_unsettled: std::sync::atomic::AtomicUsize,
+    /// Transactions the session asked to abandon on its own.
+    abandoned: std::sync::atomic::AtomicUsize,
+}
+
+/// A transaction statement's cursor that tells whether its answer was
+/// settled before it was let go, as the owner of its transaction learns.
+struct StalledCursor {
+    inner: MockCursor,
+    settled: bool,
+    record: Arc<StalledRecord>,
+}
+
+impl QueryCursor for StalledCursor {
+    fn columns(&self) -> Vec<String> {
+        self.inner.columns()
+    }
+    fn next_batch(&mut self, max: usize) -> Result<Vec<Vec<Value>>, EngineError> {
+        self.inner.next_batch(max)
+    }
+    fn stats(&self) -> SessionStats {
+        self.inner.stats()
+    }
+    fn settle(&mut self) -> crate::engine::Settling<'_> {
+        self.settled = true;
+        self.record
+            .settled
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        crate::engine::Settling::Done(Ok(()))
+    }
+}
+
+impl Drop for StalledCursor {
+    fn drop(&mut self) {
+        if !self.settled {
+            self.record
+                .dropped_unsettled
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+}
+
 /// An engine for a transaction's statement whose answer is larger than its
 /// client takes: it records the end each statement was handed, how often the
-/// session asked for one, and every transaction it was told to abandon.
+/// session asked for one, and what became of its cursors.
 struct StalledEngine {
     rows: Vec<Vec<Value>>,
     timeout: std::time::Duration,
     deadlines_asked: std::sync::atomic::AtomicUsize,
     handed: parking_lot::Mutex<Vec<Option<std::time::Instant>>>,
-    abandoned: parking_lot::Mutex<Vec<TransactionId>>,
+    record: Arc<StalledRecord>,
 }
 
 impl CursorEngine for StalledEngine {
@@ -3059,11 +3147,15 @@ impl CursorEngine for StalledEngine {
         }
         // A write, not a read: only its being in a transaction lets its time
         // cut its answer.
-        Ok(Box::new(MockCursor {
-            columns: vec!["n".to_string()],
-            rows: self.rows.clone(),
-            pos: 0,
-            commit_ts: 1,
+        Ok(Box::new(StalledCursor {
+            inner: MockCursor {
+                columns: vec!["n".to_string()],
+                rows: self.rows.clone(),
+                pos: 0,
+                commit_ts: 1,
+            },
+            settled: false,
+            record: Arc::clone(&self.record),
         }))
     }
 
@@ -3109,17 +3201,20 @@ impl CursorEngine for StalledEngine {
         Ok(())
     }
 
-    fn abandon_transaction(&self, transaction: TransactionId) -> Result<(), EngineError> {
-        self.abandoned.lock().push(transaction);
+    fn abandon_transaction(&self, _transaction: TransactionId) -> Result<(), EngineError> {
+        self.record
+            .abandoned
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(())
     }
 }
 
 /// A transaction's write whose client stops taking its rows ends at its time
-/// as a read does, and its transaction is abandoned: the change already
-/// buffered, whose answer never reached the client whole, is never
-/// committed. Its end is fixed once, at its receipt, and is the one the
-/// engine runs it under.
+/// as a read does, and its cursor is let go unsettled: the transaction's
+/// owner aborts the transaction then, so the change already buffered, whose
+/// answer never reached the client whole, is never committed, with no
+/// separate rollback for the session to wait on. Its end is fixed once, at
+/// its receipt, and is the one the engine runs it under.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_transactions_statement_cut_by_its_time_abandons_its_transaction() {
     const ROWS: usize = 5 * CURSOR_BATCH;
@@ -3129,7 +3224,7 @@ async fn a_transactions_statement_cut_by_its_time_abandons_its_transaction() {
         timeout: TIMEOUT,
         deadlines_asked: std::sync::atomic::AtomicUsize::new(0),
         handed: parking_lot::Mutex::new(Vec::new()),
-        abandoned: parking_lot::Mutex::new(Vec::new()),
+        record: Arc::default(),
     });
     let manager = SessionManager::new(
         Arc::clone(&engine) as Arc<dyn CursorEngine>,
@@ -3187,10 +3282,19 @@ async fn a_transactions_statement_cut_by_its_time_abandons_its_transaction() {
         is_error(&last, ErrorCode::DeadlineExceeded) && rows < ROWS,
         "cut by its time after {rows} of {ROWS} rows: {last:?}"
     );
+    let count = |n: &std::sync::atomic::AtomicUsize| n.load(std::sync::atomic::Ordering::SeqCst);
     assert_eq!(
-        *engine.abandoned.lock(),
-        [txid(11)],
-        "its transaction is abandoned, so the buffered change is never committed"
+        (
+            count(&engine.record.settled),
+            count(&engine.record.dropped_unsettled)
+        ),
+        (0, 1),
+        "its cursor is let go unsettled, which aborts the transaction at its owner"
+    );
+    assert_eq!(
+        count(&engine.record.abandoned),
+        0,
+        "and no separate rollback is waited on"
     );
     assert_eq!(
         engine

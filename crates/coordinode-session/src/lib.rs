@@ -17,7 +17,7 @@ mod types;
 
 pub use engine::{
     BeginReady, BeginStep, CommitWait, CursorEngine, EngineError, InTransaction, PreparedStatement,
-    Preparing, QueryCursor, Ready, StatementCall, TransactionStart,
+    Preparing, QueryCursor, Ready, Settling, StatementCall, TransactionStart,
 };
 pub use registry::SessionRegistry;
 pub use session::{InOp, OutEvent, Session, SessionManager};

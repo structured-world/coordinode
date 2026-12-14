@@ -379,9 +379,12 @@ impl Session {
                                 for_update,
                             };
                             let last = execute(&engine, statement, Some(&transaction), &out).await;
-                            if !finish(&out, slot, request_id, last).await {
-                                abandon(engine, id).await;
-                            }
+                            // A statement whose answer was cut left its cursor
+                            // unsettled, which aborted the transaction at its
+                            // owner; one settled may be continued already, a
+                            // commit after it among others: its last event
+                            // lost on the way leaves it as it stands.
+                            finish(&out, slot, request_id, last).await;
                             lane.mine.release();
                         });
                     }
@@ -1080,9 +1083,10 @@ async fn execute(
     };
     // Its time and its cancel end an answer still waiting for room when
     // nothing of the statement is lost by it: a read, as its plan said before
-    // it ran, and any statement of a transaction, which is abandoned so that
-    // a change whose answer never reached the client is never committed. An
-    // autonomous write keeps its outcome and is answered in full.
+    // it ran, and any statement of a transaction, whose cursor, let go
+    // unsettled, makes the transaction's owner abort it, so a change whose
+    // answer never reached the client is never committed. An autonomous
+    // write keeps its outcome and is answered in full.
     let stop = (transaction.is_some() || cursor.reads()).then_some(Stop {
         until,
         cancel: &cancel.flag,
@@ -1096,8 +1100,8 @@ async fn execute(
     .await
     {
         Delivery::Delivered => {}
-        Delivery::Closed => return gone(engine, transaction).await,
-        Delivery::Stopped(failure) => return cut_short(engine, transaction, failure).await,
+        Delivery::Closed => return None,
+        Delivery::Stopped(failure) => return Some(SessionEvent::Error(failure)),
     }
 
     loop {
@@ -1106,7 +1110,7 @@ async fn execute(
         // not a complete answer, and the error says so.
         if let Some(stop) = &stop {
             if let Some(failure) = stop.ended() {
-                return cut_short(engine, transaction, failure).await;
+                return Some(SessionEvent::Error(failure));
             }
         } else if cancel.flag.is_cancelled() {
             return Some(SessionEvent::Error(cancelled()));
@@ -1131,7 +1135,7 @@ async fn execute(
                         cursor = returned;
                         batch
                     }
-                    Err(join) => return cut_short(engine, transaction, lost_call(join)).await,
+                    Err(join) => return Some(SessionEvent::Error(lost_call(join))),
                 }
             }
         };
@@ -1141,74 +1145,33 @@ async fn execute(
             Ok(rows) => {
                 match send_within(out, (request_id, SessionEvent::Rows { rows }), stop).await {
                     Delivery::Delivered => {}
-                    Delivery::Closed => return gone(engine, transaction).await,
-                    Delivery::Stopped(failure) => {
-                        return cut_short(engine, transaction, failure).await;
-                    }
+                    Delivery::Closed => return None,
+                    Delivery::Stopped(failure) => return Some(SessionEvent::Error(failure)),
                 }
             }
-            // The statement ran: an answer that fails now is cut short.
-            Err(e) => return cut_short(engine, transaction, e.0).await,
+            Err(e) => return Some(SessionEvent::Error(e.0)),
         }
     }
 
     // An answer whose time ran out with its last rows sent did not end in
     // time either.
     if let Some(failure) = stop.as_ref().and_then(Stop::ended) {
-        return cut_short(engine, transaction, failure).await;
+        return Some(SessionEvent::Error(failure));
     }
     // Nothing cuts the answer any more: a statement of a transaction passes
-    // its turn on, to a commit pipelined behind it among others. Its
-    // transaction's owner may be another member, whose word it waits for on
-    // the blocking pool; any other cursor settles at once.
-    let settled = if transaction.is_some() {
-        let settling = tokio::task::spawn_blocking(move || {
-            let settled = cursor.settle();
-            (cursor, settled)
-        });
-        match settling.await {
-            Ok((returned, settled)) => {
-                cursor = returned;
-                settled
-            }
-            Err(join) => return cut_short(engine, transaction, lost_call(join)).await,
-        }
-    } else {
-        cursor.settle()
+    // its turn on, to a commit pipelined behind it among others. A cursor
+    // whose transaction another member holds waits for its word, within the
+    // statement's time and its cancel; any other settles here at once.
+    let settled = match cursor.settle() {
+        crate::engine::Settling::Done(settled) => settled,
+        crate::engine::Settling::Wait(waiting) => waiting.await,
     };
     if let Err(e) = settled {
-        return cut_short(engine, transaction, e.0).await;
+        return Some(SessionEvent::Error(e.0));
     }
     Some(SessionEvent::CursorEnd {
         stats: cursor.stats(),
     })
-}
-
-/// The answer of a statement whose answer `failure` cut short. A statement
-/// of `transaction` already ran in it, and its client never saw it whole:
-/// the transaction is abandoned, so nothing of it is ever committed.
-async fn cut_short(
-    engine: &Arc<dyn CursorEngine>,
-    transaction: Option<&InTransaction>,
-    failure: Failure,
-) -> Option<SessionEvent> {
-    if let Some(transaction) = transaction {
-        abandon(Arc::clone(engine), transaction.id).await;
-    }
-    Some(SessionEvent::Error(failure))
-}
-
-/// The stream went away before a statement's answer was whole: a statement
-/// of `transaction` already ran, and its transaction is abandoned before its
-/// cursor is let go.
-async fn gone(
-    engine: &Arc<dyn CursorEngine>,
-    transaction: Option<&InTransaction>,
-) -> Option<SessionEvent> {
-    if let Some(transaction) = transaction {
-        abandon(Arc::clone(engine), transaction.id).await;
-    }
-    None
 }
 
 /// What ends an answer while it waits for the client: its statement's one
@@ -1385,15 +1348,6 @@ async fn finish<H>(
     drop(held);
     room.send((request_id, event));
     true
-}
-
-/// Abort `transaction`, whose statement's answer did not reach the client.
-/// One its failed statement already ended is refused, which is the outcome
-/// wanted.
-async fn abandon(engine: Arc<dyn CursorEngine>, transaction: TransactionId) {
-    if let Err(failure) = blocking(move || engine.abandon_transaction(transaction)).await {
-        tracing::debug!(%transaction, reason = %failure.message, "abandoned transaction already ended");
-    }
 }
 
 /// Emit a single `Error` event for a failed request. Returns whether it was

@@ -2726,3 +2726,218 @@ async fn a_short_routed_write_left_unread_is_never_committed() {
 async fn a_short_routed_write_read_whole_is_committed() {
     a_short_routed_write_counts_only_once_its_ingress_takes_it(true).await;
 }
+
+/// A short write of transaction `id` routed through `router`, run with
+/// `deadline`: its answer, sent whole in one frame, not read yet.
+async fn short_write_in(
+    router: &CommandRouter,
+    id: TransactionId,
+    deadline: Option<Duration>,
+) -> RoutedRows {
+    router
+        .execute_rows(
+            RoutedStatement {
+                namespace: coordinode_core::namespace::DEFAULT_NAMESPACE.to_owned(),
+                actor: ActingContext::Trusted,
+                query: "CREATE (n:ShortWrite {k: 1}) RETURN n.k AS k".into(),
+                params: HashMap::new(),
+                settings: RoutedSettings::default(),
+                transaction: Some(id),
+                operation: None,
+                deadline,
+                source: None,
+                start: None,
+                for_update: false,
+            },
+            &AdmissionSignal::new(|| {}),
+        )
+        .await
+        .expect("answering")
+}
+
+/// The member holding a transaction loses it after a short write's answer
+/// went out and before its ingress settles it: the member's tenure moves
+/// on, which drops its open transactions. The settlement cannot put the
+/// statement back, so the ingress's caller gets that failure, as a cursor
+/// on the member itself does, never the answer as if it stood.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_settlement_after_the_transaction_was_lost_fails() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let database = Arc::new(parking_lot::RwLock::new(
+        crate::db::Database::open(dir.path()).expect("open"),
+    ));
+    let executor = Arc::new(crate::replication::executor::MemberCommandExecutor::new(
+        crate::replication::admission::Admitter::new(Arc::clone(&database)),
+        tokio::runtime::Handle::current(),
+    ));
+    let router = serve_handler(CommandRoutingHandler::new(executor)).await;
+    let id = crate::db::draw_transaction_id();
+    router
+        .begin(RoutedBegin {
+            namespace: coordinode_core::namespace::DEFAULT_NAMESPACE.to_owned(),
+            transaction: id,
+            actor: ActingContext::Trusted,
+            read_concern: None,
+            write_concern: None,
+            timeout_outcome: None,
+            operation: None,
+            after_ts: None,
+            readiness: Readiness::Immediate,
+            deadline: None,
+        })
+        .await
+        .expect("begun");
+    let rows = short_write_in(&router, id, None).await;
+    // A new tenure of the same member: every open transaction is dropped.
+    database.read().set_execution_tenure(0, Some(0), 2);
+
+    let collected = tokio::time::timeout(Duration::from_secs(10), rows.collect())
+        .await
+        .expect("the settlement is answered");
+    assert!(
+        matches!(collected, Err(DatabaseError::UnknownTransaction(lost)) if lost == id),
+        "the caller learns the statement does not stand: {collected:?}"
+    );
+}
+
+/// A member that answers a statement whole in one frame and then never
+/// says it took the ingress's settlement, its session left open.
+struct SilentMember;
+
+#[tonic::async_trait]
+impl CommandRoutingService for SilentMember {
+    type SessionStream = tokio_stream::wrappers::ReceiverStream<Result<wire::RoutedReply, Status>>;
+
+    async fn session(
+        &self,
+        request: Request<tonic::Streaming<wire::RoutedRequest>>,
+    ) -> Result<Response<Self::SessionStream>, Status> {
+        let mut requests = request.into_inner();
+        let (replies, stream) = tokio::sync::mpsc::channel(16);
+        tokio::spawn(async move {
+            while let Ok(Some(request)) = requests.message().await {
+                if let Some(wire::routed_request::Request::Execute(_)) = request.request {
+                    let frame = wire::RoutedStatementFrame {
+                        events: vec![
+                            wire::RoutedStatementEvent {
+                                event: Some(Event::Columns(wire::Columns {
+                                    names: vec!["k".into()],
+                                })),
+                            },
+                            wire::RoutedStatementEvent {
+                                event: Some(Event::End(stats_to_wire(RoutedStats::default()))),
+                            },
+                        ],
+                    };
+                    let reply = wire::RoutedReply {
+                        call: request.call,
+                        reply: Some(wire::routed_reply::Reply::Frame(frame)),
+                    };
+                    if replies.send(Ok(reply)).await.is_err() {
+                        return;
+                    }
+                }
+                // Anything else, the settlement among it, is never answered.
+            }
+            // Held open until the ingress goes away.
+            replies.closed().await;
+        });
+        Ok(Response::new(tokio_stream::wrappers::ReceiverStream::new(
+            stream,
+        )))
+    }
+}
+
+/// A router to a [`SilentMember`] on a local port.
+async fn serve_silent() -> CommandRouter {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("address");
+    let incoming = tonic::transport::server::TcpIncoming::from(listener);
+    tokio::spawn(async move {
+        tonic::transport::Server::builder()
+            .add_service(CommandRoutingServiceServer::new(SilentMember))
+            .serve_with_incoming(incoming)
+            .await
+            .expect("serve");
+    });
+    let channel = tonic::transport::Endpoint::from_shared(format!("http://{addr}"))
+        .expect("endpoint")
+        .connect()
+        .await
+        .expect("connect");
+    CommandRouter::new(MEMBER, channel)
+}
+
+/// A statement of a transaction with no time of its own, whose member never
+/// acknowledges its settlement, the connection staying open: its cancel
+/// ends the wait, and its caller gets the statement's outcome as unknown,
+/// the settlement having gone out, never a hung wait or a rollback promised.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_settlement_left_unanswered_ends_with_its_cancel() {
+    let router = serve_silent().await;
+    let mut rows = short_write_in(&router, crate::db::draw_transaction_id(), None).await;
+    while !rows.next_rows(64).await.expect("rows").is_empty() {}
+    let cancel = CancelFlag::new();
+    let thrower = {
+        let cancel = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            cancel.cancel();
+        })
+    };
+    let settled = tokio::time::timeout(Duration::from_secs(5), rows.settle(Some(&cancel)))
+        .await
+        .expect("the settlement wait ends with the cancel");
+    assert!(
+        matches!(settled, Err(DatabaseError::PeerOutcomeUnknown { .. })),
+        "its outcome is unknown: {settled:?}"
+    );
+    thrower.await.expect("thrown");
+}
+
+/// A statement of a transaction whose member never acknowledges its
+/// settlement, the connection staying open, ends with its own time: its
+/// caller gets the statement's outcome as unknown within its deadline,
+/// never a hung wait or the answer as if it stood.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_settlement_left_unanswered_ends_with_the_statements_time() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("address");
+    let incoming = tonic::transport::server::TcpIncoming::from(listener);
+    tokio::spawn(async move {
+        tonic::transport::Server::builder()
+            .add_service(CommandRoutingServiceServer::new(SilentMember))
+            .serve_with_incoming(incoming)
+            .await
+            .expect("serve");
+    });
+    let channel = tonic::transport::Endpoint::from_shared(format!("http://{addr}"))
+        .expect("endpoint")
+        .connect()
+        .await
+        .expect("connect");
+    let router = CommandRouter::new(MEMBER, channel);
+    let rows = short_write_in(
+        &router,
+        crate::db::draw_transaction_id(),
+        Some(Duration::from_millis(300)),
+    )
+    .await;
+    let collected = tokio::time::timeout(Duration::from_secs(5), rows.collect())
+        .await
+        .expect("the settlement wait ends with the statement's time");
+    assert!(
+        matches!(
+            collected,
+            Err(DatabaseError::PeerOutcomeUnknown {
+                failure: PeerFailure::Deadline,
+                ..
+            })
+        ),
+        "its outcome is unknown: {collected:?}"
+    );
+}

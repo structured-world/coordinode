@@ -984,8 +984,11 @@ struct Running {
     /// cancel, or the session's end, before that abandons the transaction:
     /// the answer is not known to have been taken.
     turn: Option<crate::db::StatementTurn>,
-    /// The ingress said it delivered the answer whole before the turn was
-    /// put here.
+    /// A statement of a transaction whose answer ended and went out: it waits
+    /// for its settlement, a turn held or not.
+    answered: bool,
+    /// The ingress said it delivered the answer whole before it was answered
+    /// here.
     settled: bool,
 }
 
@@ -996,14 +999,19 @@ impl Running {
     }
 }
 
-/// Pass on the transaction turn a statement's settled answer held. One whose
-/// transaction ended meanwhile has nothing to pass on.
-fn settle(turn: Option<crate::db::StatementTurn>) {
-    if let Some(turn) = turn
-        && let Err(err) = turn.settle()
-    {
-        tracing::debug!(%err, "a settled statement's transaction already ended");
-    }
+/// Pass on the transaction turn a statement's settled answer held, and say
+/// how that went: the statement stands, or why it does not (its transaction
+/// ended before the settlement reached it). A statement its executor ran
+/// with no turn to hold stands as it is.
+fn settlement(turn: Option<crate::db::StatementTurn>) -> wire::routed_reply::Reply {
+    settled_reply(turn.map_or(Ok(()), crate::db::StatementTurn::settle))
+}
+
+/// The answer to a settlement that ended with `settled`.
+fn settled_reply(settled: Result<(), DatabaseError>) -> wire::routed_reply::Reply {
+    wire::routed_reply::Reply::Settled(wire::RoutedSettlement {
+        error: settled.err().map(errors::encode).unwrap_or_default(),
+    })
 }
 
 /// The statements a session has running, by the ingress's number.
@@ -1121,7 +1129,7 @@ impl<E: CommandExecutor> ServedSession<E> {
                 let mut running = self.commands.running.lock();
                 // After its end the ingress let the answer go untaken: the
                 // turn it held is dropped, which abandons its transaction.
-                if running.get(&call).is_some_and(|r| r.turn.is_some()) {
+                if running.get(&call).is_some_and(|r| r.answered) {
                     let left = running.remove(&call);
                     drop(running);
                     drop(left);
@@ -1132,24 +1140,31 @@ impl<E: CommandExecutor> ServedSession<E> {
             }
             Some(R::Settled(_)) => {
                 let mut running = self.commands.running.lock();
-                match running.get_mut(&call) {
-                    // Its turn is not put there yet: it passes on, and is
-                    // acknowledged, as it is.
-                    Some(entry) if entry.turn.is_none() => entry.settled = true,
-                    // Delivered whole: the transaction's turn passes on. The
-                    // ingress learns the statement stays in its transaction.
-                    held => {
-                        let turn = held.and_then(|r| r.turn.take());
+                let reply = match running.get_mut(&call) {
+                    // Its answer is still being put out: it is settled, and
+                    // acknowledged, once it is.
+                    Some(entry) if !entry.answered => {
+                        entry.settled = true;
+                        return;
+                    }
+                    // Delivered whole: the transaction's turn passes on, and
+                    // the ingress learns whether the statement stands.
+                    Some(entry) => {
+                        let turn = entry.turn.take();
                         running.remove(&call);
                         drop(running);
-                        settle(turn);
-                        queue(
-                            &self.commands.replies,
-                            call,
-                            wire::routed_reply::Reply::Settled(wire::RoutedSettled {}),
-                        );
+                        settlement(turn)
                     }
-                }
+                    // A command this session does not run: nothing says its
+                    // statement stands.
+                    None => {
+                        drop(running);
+                        settled_reply(Err(DatabaseError::Other(
+                            "the member runs no answer of this command to settle".to_owned(),
+                        )))
+                    }
+                };
+                queue(&self.commands.replies, call, reply);
                 return;
             }
             _ => {}
@@ -1269,6 +1284,7 @@ impl<E: CommandExecutor> SessionCommands<E> {
                 cancel: cancel.clone(),
                 credit: Arc::clone(&credit),
                 turn: None,
+                answered: false,
                 settled: false,
             },
         );
@@ -1480,8 +1496,9 @@ impl<E: CommandExecutor> SessionCommands<E> {
         });
         let executor = Arc::clone(&self.executor);
         let replies = self.replies.clone();
-        // The settlement's acknowledgement goes out on its own.
-        let acknowledge = self.replies.clone();
+        // A transaction's statement answers its settlement on its own; no
+        // other statement has one.
+        let acknowledge = abandon.is_some().then(|| self.replies.clone());
         let running = Arc::clone(&self.running);
         let row_batch_bytes = self.limits.row_batch_bytes;
         // Admitted on the runtime first, where waiting for a fence or a
@@ -1519,25 +1536,21 @@ impl<E: CommandExecutor> SessionCommands<E> {
                 let (delivered, turn) = answer.finish(result);
                 {
                     let mut calls = running.lock();
-                    match turn {
-                        // The answer ended there: the transaction's turn is
-                        // held until the ingress says it delivered the
-                        // answer whole. Said already, it passes on now; let
-                        // go untaken, or the session gone, it is dropped,
-                        // which abandons the transaction.
-                        Some(turn) if delivered => match calls.get_mut(&call) {
+                    match (&acknowledge, delivered) {
+                        // A transaction's statement whose answer ended there:
+                        // the transaction's turn is held until the ingress
+                        // says it delivered the answer whole. Said already,
+                        // it passes on now; let go untaken, or the session
+                        // gone, it is dropped, which abandons the transaction.
+                        (Some(acknowledge), true) => match calls.get_mut(&call) {
                             Some(entry) if entry.settled => {
                                 calls.remove(&call);
                                 drop(calls);
-                                settle(Some(turn));
-                                queue(
-                                    &acknowledge,
-                                    call,
-                                    wire::routed_reply::Reply::Settled(wire::RoutedSettled {}),
-                                );
+                                queue(acknowledge, call, settlement(turn));
                             }
                             Some(entry) if !entry.cancel.is_cancelled() => {
-                                entry.turn = Some(turn);
+                                entry.turn = turn;
+                                entry.answered = true;
                             }
                             _ => {
                                 calls.remove(&call);
@@ -1545,8 +1558,8 @@ impl<E: CommandExecutor> SessionCommands<E> {
                                 drop(turn);
                             }
                         },
-                        // Not delivered: dropped, the turn abandons the
-                        // transaction.
+                        // Not delivered, or no transaction's: a turn held is
+                        // dropped, which abandons its transaction.
                         _ => {
                             calls.remove(&call);
                         }
@@ -2487,27 +2500,64 @@ impl Call {
 
     /// The whole answer, its end included, is here for the caller: a
     /// statement of a transaction passes its turn on at the member, which
-    /// says so. Returns once it did; the answer is then the caller's.
+    /// says whether the statement stands. Returns once it did; the answer is
+    /// then the caller's. Within the statement's time and until `cancel` is
+    /// thrown.
     ///
     /// # Errors
     ///
-    /// The session was lost before the member took the settlement: it
-    /// aborts the transaction, and the statement's outcome is unknown here.
-    async fn settle(&mut self) -> Result<(), DatabaseError> {
+    /// Stopped before the settlement is sent, the statement's time or its
+    /// cancel: the call is let go unsettled, which aborts the transaction
+    /// there. The member's own failure: the statement does not stand. Any
+    /// end after the settlement was sent leaves the statement's outcome
+    /// unknown: the member may have passed its turn on, a commit may have
+    /// followed, so nothing here says it was rolled back.
+    async fn settle(&mut self, cancel: Option<&CancelFlag>) -> Result<(), DatabaseError> {
         if self.open || !self.releases {
             return Ok(());
+        }
+        if self
+            .deadline
+            .is_some_and(|deadline| tokio::time::Instant::now() >= deadline)
+        {
+            return Err(DatabaseError::Budget(
+                coordinode_core::budget::BudgetStop::Deadline,
+            ));
+        }
+        if cancel.is_some_and(CancelFlag::is_cancelled) {
+            return Err(DatabaseError::Budget(
+                coordinode_core::budget::BudgetStop::Cancelled,
+            ));
         }
         self.session.send(
             self.id,
             wire::routed_request::Request::Settled(wire::RoutedSettled {}),
         );
-        // The answer is whole here already: its time no longer bounds the
-        // member's word, which follows at once.
-        self.deadline = None;
-        match self.next().await? {
-            wire::routed_reply::Reply::Settled(_) => {
-                self.releases = false;
-                Ok(())
+        // Sent: leaving the call now must not read as letting it go untaken.
+        self.releases = false;
+        let answered = match cancel {
+            Some(cancel) => tokio::select! {
+                biased;
+                () = cancel.thrown() => Err(DatabaseError::PeerOutcomeUnknown {
+                    member: self.member,
+                    failure: PeerFailure::Transport,
+                    message: "the caller stopped waiting for the member's word on its settlement"
+                        .to_owned(),
+                }),
+                answered = self.next() => answered,
+            },
+            None => self.next().await,
+        };
+        match answered? {
+            wire::routed_reply::Reply::Settled(settlement) if settlement.error.is_empty() => Ok(()),
+            wire::routed_reply::Reply::Settled(settlement) => {
+                Err(errors::decode(&settlement.error).unwrap_or_else(|e| {
+                    DatabaseError::PeerOutcomeUnknown {
+                        member: self.member,
+                        failure: PeerFailure::Protocol,
+                        message: e,
+                    }
+                }))
             }
             _ => Err(DatabaseError::PeerOutcomeUnknown {
                 member: self.member,
@@ -2601,17 +2651,21 @@ impl RoutedRows {
 
     /// Every row and the end were read and go to the caller whole: a
     /// statement of a transaction passes its turn on at the member, and
-    /// this returns once the member took that. Without it, the rows dropped
-    /// after their end abort the transaction there. Does nothing before the
-    /// end is read, or for a statement outside a transaction.
+    /// this returns once the member said the statement stands. Without it,
+    /// the rows dropped after their end abort the transaction there. Does
+    /// nothing before the end is read, or for a statement outside a
+    /// transaction. Within the statement's time and until `cancel` is
+    /// thrown.
     ///
     /// # Errors
     ///
-    /// The session was lost before the member took the settlement: the
-    /// transaction is aborted there, and the statement's outcome is unknown.
-    pub async fn settle(&mut self) -> Result<(), DatabaseError> {
+    /// The statement's time or `cancel` before the settlement went out: the
+    /// transaction is aborted there. The member's failure: the statement
+    /// does not stand. Any end after the settlement went out: the
+    /// statement's outcome is unknown.
+    pub async fn settle(&mut self, cancel: Option<&CancelFlag>) -> Result<(), DatabaseError> {
         if self.stats.is_some() && self.buffered.is_empty() {
-            self.call.settle().await?;
+            self.call.settle(cancel).await?;
         }
         Ok(())
     }
@@ -2630,8 +2684,9 @@ impl RoutedRows {
             }
             rows.extend(piece);
         }
-        // The whole answer is in hand and goes to the caller.
-        self.settle().await?;
+        // The whole answer is in hand and goes to the caller; a caller that
+        // stops waiting drops this, as it drops any wait for the member.
+        self.settle(None).await?;
         Ok(RoutedAnswer {
             columns: self.columns,
             rows,

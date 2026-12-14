@@ -162,10 +162,16 @@ fn in_txn(
         rows.extend(batch);
     }
     // Read whole, as a session settles an answer it delivered: the
-    // transaction's turn passes on to its next command.
-    cursor
-        .settle()
-        .map_err(|e| crate::services::session::status(e.0))?;
+    // transaction's turn passes on to its next command. The transaction is
+    // held here, so it settles at once.
+    match cursor.settle() {
+        coordinode_session::Settling::Done(settled) => {
+            settled.map_err(|e| crate::services::session::status(e.0))?;
+        }
+        coordinode_session::Settling::Wait(_) => {
+            panic!("a transaction held on this member settles at once")
+        }
+    }
     Ok((rows, cursor.stats()))
 }
 
