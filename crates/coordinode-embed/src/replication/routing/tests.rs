@@ -18,6 +18,9 @@ enum Script {
     /// `rows` rows of one value, [`noise`] `width` bytes long, made as they
     /// are written.
     Many { rows: usize, width: usize },
+    /// The same rows as a read's answer, which ends at the statement's end
+    /// as the member's paged reads do.
+    ManyRead { rows: usize, width: usize },
 }
 
 /// `width` bytes that do not compress, the same for the same `seed`: an
@@ -73,6 +76,8 @@ struct Scripted {
     /// Whether a begin waits before it runs, holding no thread, until it is
     /// cancelled.
     hold_begin: AtomicBool,
+    /// Set when a read's statement returned, with whether its time ran out.
+    read_returned: Mutex<Option<bool>>,
 }
 
 /// The statement text the scripted executor holds in its admission, as one
@@ -142,6 +147,25 @@ impl CommandExecutor for Scripted {
                             break;
                         }
                     }
+                }
+                Ok(RoutedStats::default())
+            }
+            Script::ManyRead { rows, width } => {
+                answer.read_until(deadline);
+                if answer.columns(&["b".to_owned()]) {
+                    for k in 0..rows {
+                        self.written.fetch_add(1, Ordering::AcqRel);
+                        if !answer.row(&[noise(k as u64 + 1, width)]) {
+                            break;
+                        }
+                    }
+                }
+                let out_of_time = answer.ran_out_of_time();
+                *self.read_returned.lock().unwrap() = Some(out_of_time);
+                if out_of_time {
+                    return Err(DatabaseError::Budget(
+                        coordinode_core::budget::BudgetStop::Deadline,
+                    ));
                 }
                 Ok(RoutedStats::default())
             }
@@ -898,6 +922,68 @@ async fn an_ingress_that_does_not_read_holds_the_member_back() {
     }
     assert_eq!(read, ROWS);
     assert!(answer.stats().is_some());
+}
+
+/// A read's answer waits for an ingress that does not read no longer than the
+/// statement's end: with the session still open and the answer unread, the
+/// member's statement returns once its time is out, with its deadline rather
+/// than its statistics, instead of holding its thread until the ingress
+/// reads or leaves. Read again, the answer does not end as complete.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_the_ingress_does_not_read_ends_at_its_time_on_the_member() {
+    const ROWS: usize = 256;
+    const WIDTH: usize = 4 << 10;
+    const TIME: Duration = Duration::from_millis(300);
+    let executor = Arc::new(Scripted::default());
+    *executor.answer.lock().unwrap() = Some(Script::ManyRead {
+        rows: ROWS,
+        width: WIDTH,
+    });
+    let router = serve_limited(
+        Arc::clone(&executor),
+        RoutingLimits {
+            frames_ahead: 2,
+            row_batch_bytes: 16 << 10,
+            ..RoutingLimits::default()
+        },
+    )
+    .await;
+    let mut read = statement(None);
+    read.deadline = Some(TIME);
+    let mut answer = router
+        .execute_rows(read, &AdmissionSignal::new(|| {}))
+        .await
+        .expect("answering");
+
+    // Nothing is read: the member's statement must come back by itself
+    // once its time is out, well within a few seconds of it.
+    let returned = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(out_of_time) = *executor.read_returned.lock().unwrap() {
+                return out_of_time;
+            }
+            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the member's read returned while its answer was unread");
+    assert!(returned, "it returned because its time ran out");
+    let written = executor.written.load(Ordering::Acquire);
+    assert!(written < ROWS, "it stopped writing: {written} of {ROWS}");
+
+    let mut rows = 0;
+    let ended = loop {
+        match answer.next_rows(64).await {
+            Ok(piece) if piece.is_empty() => break Ok(()),
+            Ok(piece) => rows += piece.len(),
+            Err(e) => break Err(e),
+        }
+    };
+    assert!(
+        ended.is_err() && rows < ROWS,
+        "the answer does not end as complete: {rows} of {ROWS} rows, {ended:?}"
+    );
 }
 
 /// A session dropped before it could finish, as its runtime shutting down

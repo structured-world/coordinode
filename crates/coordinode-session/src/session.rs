@@ -1015,6 +1015,9 @@ async fn execute(
         cancel,
         received,
     } = statement;
+    // One end for the whole command, from its receipt: a read whose answer
+    // waits for the client to make room ends there too.
+    let until = engine.statement_deadline(received, &settings);
     // The stream going away stops the statement, a wait for its causal bound
     // included: its answer has nowhere to go.
     let mut call = Some(StatementCall {
@@ -1077,13 +1080,25 @@ async fn execute(
         Ok(opened) => opened,
         Err(event) => return Some(event),
     };
+    // A statement that changed nothing is a read: its time and its cancel
+    // stop it while its answer waits for room. One that changed data keeps
+    // its outcome and is answered in full.
+    let read = reads_only(&cursor.stats());
+    let stop = read.then_some(Stop {
+        until,
+        cancel: &cancel.flag,
+    });
 
-    if out
-        .send((request_id, SessionEvent::CursorOpen { columns }))
-        .await
-        .is_err()
+    match send_within(
+        out,
+        (request_id, SessionEvent::CursorOpen { columns }),
+        stop,
+    )
+    .await
     {
-        return None;
+        Delivery::Delivered => {}
+        Delivery::Closed => return None,
+        Delivery::Stopped(failure) => return Some(SessionEvent::Error(failure)),
     }
 
     loop {
@@ -1094,6 +1109,11 @@ async fn execute(
                 ErrorCode::Cancelled,
                 "the statement was cancelled",
             )));
+        }
+        // So does a read past its time, whether or not its next rows are
+        // already held.
+        if let Some(failure) = stop.as_ref().and_then(Stop::expired) {
+            return Some(SessionEvent::Error(failure));
         }
         // Rows the cursor already holds, and an end it already knows, are
         // taken here: a trip to the blocking pool and back costs two thread
@@ -1123,21 +1143,97 @@ async fn execute(
             // Empty batch = exhausted.
             Ok(rows) if rows.is_empty() => break,
             Ok(rows) => {
-                if out
-                    .send((request_id, SessionEvent::Rows { rows }))
-                    .await
-                    .is_err()
-                {
-                    return None;
+                match send_within(out, (request_id, SessionEvent::Rows { rows }), stop).await {
+                    Delivery::Delivered => {}
+                    Delivery::Closed => return None,
+                    Delivery::Stopped(failure) => return Some(SessionEvent::Error(failure)),
                 }
             }
             Err(e) => return Some(SessionEvent::Error(e.0)),
         }
     }
 
+    // A read that ran out of time with its last rows sent did not end in
+    // time either.
+    if let Some(failure) = stop.as_ref().and_then(Stop::expired) {
+        return Some(SessionEvent::Error(failure));
+    }
     Some(SessionEvent::CursorEnd {
         stats: cursor.stats(),
     })
+}
+
+/// Whether a statement with `stats` changed nothing: no commit and no
+/// effect counted.
+fn reads_only(stats: &SessionStats) -> bool {
+    stats.commit_ts == 0
+        && stats.nodes_created == 0
+        && stats.nodes_deleted == 0
+        && stats.edges_created == 0
+        && stats.edges_deleted == 0
+        && stats.properties_set == 0
+}
+
+/// What ends a read while its answer waits for the client: its one end and
+/// its cancel.
+#[derive(Clone, Copy)]
+struct Stop<'a> {
+    until: Option<std::time::Instant>,
+    cancel: &'a CancelFlag,
+}
+
+impl Stop<'_> {
+    /// The failure of a read whose end has passed.
+    fn expired(&self) -> Option<Failure> {
+        self.until
+            .is_some_and(|until| std::time::Instant::now() >= until)
+            .then(read_out_of_time)
+    }
+}
+
+/// The failure of a read cut short by its end: the rows sent before are not
+/// its whole answer.
+fn read_out_of_time() -> Failure {
+    Failure::new(
+        ErrorCode::DeadlineExceeded,
+        "the read ran out of time before its answer was complete",
+    )
+}
+
+/// How sending one event of an answer ended.
+enum Delivery {
+    Delivered,
+    /// The stream went away.
+    Closed,
+    /// The read's end passed or it was cancelled while the event waited.
+    Stopped(Failure),
+}
+
+/// Send `event` once `out` has room. With `stop`, a read waits no longer
+/// than its end and its cancel: the event is not sent and the read stops.
+async fn send_within(
+    out: &mpsc::Sender<OutEvent>,
+    event: OutEvent,
+    stop: Option<Stop<'_>>,
+) -> Delivery {
+    let Some(stop) = stop else {
+        return match out.send(event).await {
+            Ok(()) => Delivery::Delivered,
+            Err(_) => Delivery::Closed,
+        };
+    };
+    tokio::select! {
+        biased;
+        sent = out.send(event) => match sent {
+            Ok(()) => Delivery::Delivered,
+            Err(_) => Delivery::Closed,
+        },
+        () = stop.cancel.thrown() => Delivery::Stopped(Failure::new(
+            ErrorCode::Cancelled,
+            "the statement was cancelled",
+        )),
+        () = time_out_at(stop.until) => Delivery::Stopped(read_out_of_time()),
+    }
 }
 
 /// What a command holds toward its slot from its receipt until it runs.

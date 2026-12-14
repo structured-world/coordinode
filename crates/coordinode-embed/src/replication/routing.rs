@@ -940,21 +940,39 @@ impl Credit {
         !self.state.lock().closed
     }
 
-    /// Wait for room for one frame; `false` once the answer is no longer
-    /// read.
-    fn take(&self) -> bool {
+    /// Wait for room for one frame, until `until` at the latest.
+    fn take(&self, until: Option<std::time::Instant>) -> Room {
         let mut state = self.state.lock();
         loop {
             if state.closed {
-                return false;
+                return Room::Closed;
             }
             if state.left > 0 {
                 state.left -= 1;
-                return true;
+                return Room::Taken;
             }
-            self.ready.wait(&mut state);
+            match until {
+                Some(until) => {
+                    if self.ready.wait_until(&mut state, until).timed_out()
+                        && !state.closed
+                        && state.left == 0
+                    {
+                        return Room::OutOfTime;
+                    }
+                }
+                None => self.ready.wait(&mut state),
+            }
         }
     }
+}
+
+/// How a wait for one frame's credit ended.
+enum Room {
+    Taken,
+    /// The ingress no longer reads the answer.
+    Closed,
+    /// The wait's end passed first.
+    OutOfTime,
 }
 
 /// A statement running for a session: how to stop it.
@@ -1513,6 +1531,11 @@ pub struct AnswerWriter {
     gone: bool,
     /// A row that could not be encoded: the answer ends with this failure.
     broken: Option<String>,
+    /// For a read: when its time runs out, a wait for the ingress's credit
+    /// included.
+    read_until: Option<std::time::Instant>,
+    /// The read's time ran out while its answer waited for credit.
+    out_of_time: bool,
 }
 
 impl AnswerWriter {
@@ -1524,7 +1547,23 @@ impl AnswerWriter {
             columns: false,
             gone: false,
             broken: None,
+            read_until: None,
+            out_of_time: false,
         }
+    }
+
+    /// The answer is a read's, which ends at `until`: its rows wait for the
+    /// ingress's credit no longer than that. A write's answer waits for as
+    /// long as the ingress reads it, so its outcome reaches it whole.
+    pub fn read_until(&mut self, until: Option<std::time::Instant>) {
+        self.read_until = until;
+    }
+
+    /// Whether the read's time ran out while its rows waited for the
+    /// ingress: what was sent is not its whole answer, and it ends with its
+    /// deadline, not its statistics.
+    pub fn ran_out_of_time(&self) -> bool {
+        self.out_of_time
     }
 
     /// An answer nobody reads, for a caller that runs an executor directly
@@ -1572,7 +1611,7 @@ impl AnswerWriter {
     }
 
     fn wanted(&self) -> bool {
-        !self.gone && self.broken.is_none()
+        !self.gone && self.broken.is_none() && !self.out_of_time
     }
 
     /// The rows written so far become one pending event.
@@ -1597,7 +1636,16 @@ impl AnswerWriter {
             return;
         };
         let room = if wait {
-            out.credit.take()
+            match out.credit.take(self.read_until) {
+                Room::Taken => true,
+                Room::Closed => false,
+                Room::OutOfTime => {
+                    // Not gone: the ingress still reads, and the read's
+                    // deadline goes to it in the answer's last frame.
+                    self.out_of_time = true;
+                    return;
+                }
+            }
         } else {
             out.credit.open()
         };
@@ -1619,6 +1667,15 @@ impl AnswerWriter {
     /// stay delivered. `false` when the ingress left before it had all of
     /// it.
     fn finish(mut self, result: Result<RoutedStats, DatabaseError>) -> bool {
+        // A read cut short by its time is not a complete answer, whatever
+        // its statement returned.
+        let result = if self.out_of_time && result.is_ok() {
+            Err(DatabaseError::Budget(
+                coordinode_core::budget::BudgetStop::Deadline,
+            ))
+        } else {
+            result
+        };
         if let Some(broken) = self.broken.take() {
             // What the statement did is not what the ingress is told: its
             // outcome is unknown there, as for any answer lost on the way.

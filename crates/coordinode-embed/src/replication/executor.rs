@@ -140,6 +140,8 @@ pub fn write_paged(
     // The statement's one budget for all its pages: its memory limit, its
     // deadline and its cancel, as when it runs in one call.
     let budget = database.read().statement_budget(&admitted.options())?;
+    // A read's rows wait for the ingress no longer than its end.
+    answer.read_until(admitted.deadline);
     loop {
         // The paging call takes the parameters by value for every page.
         let started = std::time::Instant::now();
@@ -526,8 +528,25 @@ pub fn write_admitted(
         source,
         &acting(admitted, actor),
     )?;
+    let stats = stats(&result.write_stats, admitted);
+    // A statement that changed nothing is a read: its rows wait for the
+    // ingress no longer than its end. A write's outcome reaches it whole.
+    if reads_only(&stats) {
+        answer.read_until(admitted.deadline);
+    }
     write_rows(&result.rows, answer);
-    Ok(stats(&result.write_stats, admitted))
+    Ok(stats)
+}
+
+/// Whether a statement with `stats` changed nothing: no commit and no
+/// effect counted.
+fn reads_only(stats: &RoutedStats) -> bool {
+    stats.commit_ts == 0
+        && stats.nodes_created == 0
+        && stats.nodes_deleted == 0
+        && stats.edges_created == 0
+        && stats.edges_deleted == 0
+        && stats.properties_set == 0
 }
 
 /// Runs the commands other members route to an embedded member, on the path

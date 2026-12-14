@@ -18,6 +18,8 @@ struct MockCursor {
     columns: Vec<String>,
     rows: Vec<Vec<Value>>,
     pos: usize,
+    /// The commit its statement made; zero for a read.
+    commit_ts: u64,
 }
 
 impl QueryCursor for MockCursor {
@@ -31,7 +33,10 @@ impl QueryCursor for MockCursor {
         Ok(batch)
     }
     fn stats(&self) -> SessionStats {
-        SessionStats::default()
+        SessionStats {
+            commit_ts: self.commit_ts,
+            ..SessionStats::default()
+        }
     }
 }
 
@@ -40,6 +45,7 @@ fn empty_cursor() -> Box<dyn QueryCursor> {
         columns: Vec::new(),
         rows: Vec::new(),
         pos: 0,
+        commit_ts: 0,
     })
 }
 
@@ -77,6 +83,8 @@ struct MockEngine {
     rows: Vec<Vec<Value>>,
     /// When set, every `open_cursor` fails with this message.
     fail: Option<String>,
+    /// The commit each statement reports making; zero for a read.
+    commit_ts: u64,
 }
 
 impl CursorEngine for MockEngine {
@@ -105,6 +113,7 @@ impl CursorEngine for MockEngine {
             columns: self.columns.clone(),
             rows: self.rows.clone(),
             pos: 0,
+            commit_ts: self.commit_ts,
         }))
     }
 
@@ -150,6 +159,7 @@ fn engine(columns: &[&str], rows: Vec<Vec<Value>>) -> Arc<dyn CursorEngine> {
         columns: columns.iter().map(|s| s.to_string()).collect(),
         rows,
         fail: None,
+        commit_ts: 0,
     })
 }
 
@@ -1093,6 +1103,7 @@ async fn execute_surfaces_an_engine_error() {
         columns: vec![],
         rows: vec![],
         fail: Some("boom".to_string()),
+        commit_ts: 0,
     });
     let events = run_one(engine, exec()).await;
     match events.as_slice() {
@@ -2930,4 +2941,81 @@ async fn a_transactions_statements_waiting_for_slots_keep_their_order() {
     while ev_rx.recv().await.is_some() {}
     run.await.unwrap();
     assert_eq!(slots.available(), 1);
+}
+
+/// A read whose client stops taking its rows ends at its statement time, the
+/// wait for room included: its time runs out while it waits with the stream
+/// still open, and once the client reads again it gets the rows already sent
+/// and then DEADLINE_EXCEEDED, never CursorEnd for a read cut short. A write
+/// whose commit is made keeps its outcome: it still ends with CursorEnd.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_read_waiting_for_its_client_ends_at_its_time() {
+    const ROWS: usize = 5 * CURSOR_BATCH;
+    const TIMEOUT: std::time::Duration = std::time::Duration::from_millis(200);
+
+    for (commit_ts, ends_with_deadline) in [(0u64, true), (4242, false)] {
+        let engine: Arc<dyn CursorEngine> = Arc::new(MockEngine {
+            columns: vec!["n".to_string()],
+            rows: (0..ROWS).map(|n| vec![Value::Int(n as i64)]).collect(),
+            fail: None,
+            commit_ts,
+        });
+        let manager = SessionManager::new(engine, Arc::new(SessionRegistry::new()));
+        let (op_tx, op_rx) = mpsc::channel(8);
+        // Room for one event: the client that does not read stops the
+        // answer at its first rows.
+        let (ev_tx, mut ev_rx) = mpsc::channel(1);
+        let run = tokio::spawn(manager.open("test".into()).run(op_rx, ev_tx));
+        let sent = std::time::Instant::now();
+        op_tx
+            .send((
+                1,
+                SessionOp::Execute {
+                    query: "read".into(),
+                    params: HashMap::new(),
+                    transaction: None,
+                    settings: ConnectionSettings {
+                        statement_timeout: Some(StatementTimeout::Limit(TIMEOUT)),
+                        ..ConnectionSettings::default()
+                    },
+                    source: None,
+                    operation: None,
+                    for_update: false,
+                },
+            ))
+            .await
+            .unwrap();
+        // The statement's time runs out while its answer waits for room.
+        tokio::time::sleep_until(tokio::time::Instant::from_std(sent + 2 * TIMEOUT)).await;
+
+        let mut rows = 0;
+        let last = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                match ev_rx.recv().await.expect("an event") {
+                    (1, SessionEvent::Rows { rows: batch }) => rows += batch.len(),
+                    (1, event @ (SessionEvent::CursorEnd { .. } | SessionEvent::Error(_))) => {
+                        return event;
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("answered once read again");
+        if ends_with_deadline {
+            assert!(
+                is_error(&last, ErrorCode::DeadlineExceeded),
+                "a read cut short by its time ends with DEADLINE_EXCEEDED after {rows} of {ROWS} rows: {last:?}"
+            );
+            assert!(rows < ROWS, "the read stopped: {rows} of {ROWS} rows");
+        } else {
+            assert!(
+                matches!(last, SessionEvent::CursorEnd { .. }),
+                "a committed write keeps its outcome: {last:?}"
+            );
+            assert_eq!(rows, ROWS, "and its whole answer");
+        }
+        drop(op_tx);
+        run.await.unwrap();
+    }
 }
