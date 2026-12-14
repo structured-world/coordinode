@@ -234,12 +234,13 @@ impl Transaction {
     ///
     /// The server's refusal ([`ClientError::Server`]), after which the
     /// transaction is ended on the server and only a rollback is accepted;
-    /// [`ClientError::SessionClosed`] when the stream ended while the
-    /// statement ran, which also ends the transaction; a call on a
-    /// transaction already failed or ended. A call dropped before its answer
-    /// ended (a `select!`, a timeout) leaves what the statement did unknown:
-    /// it is cancelled at the server, and the transaction then accepts only
-    /// a rollback.
+    /// [`ClientError::SessionClosed`] when the stream ended before the
+    /// answer did; a call on a transaction already failed or ended. An answer
+    /// that did not end whole (the stream lost, or the call dropped by a
+    /// `select!` or a timeout, which also cancels it at the server) leaves
+    /// what the statement did unknown: one stopped while it ran ended the
+    /// transaction, one that ran to its end left it open. Either way only a
+    /// rollback is accepted here after it.
     #[track_caller]
     pub fn execute_with_params(
         &mut self,
@@ -378,13 +379,12 @@ impl Transaction {
         // queue has room: one still waiting its turn on its keys then stops
         // before it is submitted; otherwise it runs to its end, and its
         // outcome is resolved by its operation.
-        let link = Arc::clone(&self.link);
-        let mut pending = crate::session::Unanswered::new(&link, id);
-        // Sent or not, the transaction ends here: never queued, nothing was
-        // submitted and the server ends the transaction of a lost stream
-        // itself; queued, the commit may be submitted, so no rollback on drop.
-        self.state = State::Ended;
+        let mut pending = crate::session::Unanswered::new(&self.link, id);
+        // Not queued yet, the commit was never sent: a drop or a closed
+        // stream still leaves the rollback to try.
         pending.send(client_frame::Op::Commit(commit)).await?;
+        // Queued: it may be submitted, so the drop asks for no rollback.
+        self.state = State::Ended;
         let answer = answers.recv().await;
         pending.answered();
         drop(pending);
@@ -413,10 +413,11 @@ impl Transaction {
     ///
     /// # Errors
     ///
-    /// [`ClientError::SessionClosed`] when the stream ended first; the
-    /// server then ends the transaction itself.
+    /// [`ClientError::SessionClosed`] when the stream ended first: the
+    /// rollback was not sent, and the transaction ends at the server's idle
+    /// timeout with its timeout outcome, which for a `COMMIT` outcome commits
+    /// it under its operation.
     pub async fn rollback(mut self) -> Result<(), ClientError> {
-        self.state = State::Ended;
         self.link
             .send(
                 self.link.fresh_id(),
@@ -424,7 +425,9 @@ impl Transaction {
                     txid: self.txid.to_vec(),
                 }),
             )
-            .await
+            .await?;
+        self.state = State::Ended;
+        Ok(())
     }
 }
 
@@ -433,9 +436,10 @@ impl Drop for Transaction {
         if self.state == State::Ended {
             return;
         }
-        // Early exit before the commit was sent: ask for a rollback without
-        // waiting. Not queued (a full or closed stream) leaves it to the
-        // server's idle expiry; either way nothing of it is applied.
+        // Early exit before a commit or rollback was queued: ask for a
+        // rollback without waiting. Not queued (a full or closed stream), the
+        // transaction ends at the server's idle timeout with its timeout
+        // outcome, which for a `COMMIT` outcome commits it.
         let _queued = self.link.try_send(
             self.link.fresh_id(),
             client_frame::Op::Rollback(Rollback {

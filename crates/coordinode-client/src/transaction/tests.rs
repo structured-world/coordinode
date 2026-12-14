@@ -206,6 +206,45 @@ async fn a_commit_after_an_interrupted_statement_sends_no_commit() {
     assert_eq!(link.open_routes(), 0, "its answer is no longer routed");
 }
 
+/// A commit dropped while the outbound queue has not taken it yet was never
+/// sent: the dropped transaction still asks for its rollback. One the queue
+/// took asks for none: it may be submitted, and its operation resolves it.
+#[tokio::test]
+async fn a_commit_dropped_before_it_was_queued_still_rolls_back() {
+    let (link, mut frames) = SessionLink::detached(1);
+    let tx = open_on(Arc::clone(&link));
+    // The queue is full: the commit waits to be queued.
+    assert!(link.try_send(
+        link.fresh_id(),
+        client_frame::Op::Cancel(Default::default())
+    ));
+    {
+        let committing = tx.commit(CommitOptions::default());
+        tokio::pin!(committing);
+        // Polled once: it waits for room.
+        tokio::select! {
+            biased;
+            done = &mut committing => panic!("committed into a full queue: {done:?}"),
+            () = std::future::ready(()) => {}
+        }
+        // Room appears, and the caller stops waiting before the commit is
+        // polled again.
+        let filler = frames.recv().await.expect("the frame that filled it");
+        assert!(matches!(filler.op, Some(client_frame::Op::Cancel(_))));
+    }
+    let ops = sent(&mut frames);
+    assert!(
+        !ops.iter()
+            .any(|op| matches!(op, client_frame::Op::Commit(_))),
+        "{ops:?}"
+    );
+    assert!(
+        ops.iter()
+            .any(|op| matches!(op, client_frame::Op::Rollback(_))),
+        "the unsent commit leaves the rollback: {ops:?}"
+    );
+}
+
 /// A statement answered whole leaves the transaction open: its commit goes
 /// out. So does one refused as busy before it ran.
 #[tokio::test]
