@@ -1158,13 +1158,19 @@ async fn execute(
     if let Some(failure) = stop.as_ref().and_then(Stop::ended) {
         return Some(SessionEvent::Error(failure));
     }
+    // A client gone already never takes the answer: it is not settled, and
+    // its cursor, let go unsettled, aborts a transaction it ran in.
+    if out.is_closed() {
+        return None;
+    }
     // Nothing cuts the answer any more: a statement of a transaction passes
     // its turn on, to a commit pipelined behind it among others. A cursor
     // whose transaction another member holds waits for its word, within the
-    // statement's time and its cancel; any other settles here at once.
+    // statement's time and its cancel, which the stream going away throws;
+    // any other settles here at once.
     let settled = match cursor.settle() {
         crate::engine::Settling::Done(settled) => settled,
-        crate::engine::Settling::Wait(waiting) => waiting.await,
+        crate::engine::Settling::Wait(waiting) => cancel_on_close(out, &cancel.flag, waiting).await,
     };
     if let Err(e) = settled {
         return Some(SessionEvent::Error(e.0));

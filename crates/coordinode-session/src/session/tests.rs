@@ -3313,3 +3313,150 @@ async fn a_transactions_statement_cut_by_its_time_abandons_its_transaction() {
     while ev_rx.recv().await.is_some() {}
     run.await.unwrap();
 }
+
+/// A transaction's cursor whose settlement waits for another member that
+/// says nothing, its wait ended only by the statement's cancel.
+struct SilentSettleCursor {
+    cancel: CancelFlag,
+    entered: mpsc::UnboundedSender<()>,
+    left: mpsc::UnboundedSender<()>,
+}
+
+impl QueryCursor for SilentSettleCursor {
+    fn columns(&self) -> Vec<String> {
+        vec!["n".to_string()]
+    }
+    fn next_batch(&mut self, _max: usize) -> Result<Vec<Vec<Value>>, EngineError> {
+        Ok(Vec::new())
+    }
+    fn stats(&self) -> SessionStats {
+        SessionStats::default()
+    }
+    fn settle(&mut self) -> crate::engine::Settling<'_> {
+        let (cancel, entered, left) = (&self.cancel, &self.entered, &self.left);
+        crate::engine::Settling::Wait(Box::pin(async move {
+            entered.send(()).expect("the test watches the wait");
+            cancel.thrown().await;
+            left.send(()).expect("the test watches the wait");
+            Err(EngineError::internal("the member never answered"))
+        }))
+    }
+}
+
+/// An engine whose transaction statements settle with [`SilentSettleCursor`].
+struct SilentSettleEngine {
+    entered: mpsc::UnboundedSender<()>,
+    left: mpsc::UnboundedSender<()>,
+}
+
+impl CursorEngine for SilentSettleEngine {
+    fn open_cursor(
+        &self,
+        _query: &str,
+        _params: HashMap<String, Value>,
+        transaction: Option<&InTransaction>,
+        _settings: &ConnectionSettings,
+        _source: Option<&StatementSource>,
+        _operation: Option<&OperationDescriptor>,
+        cancel: &coordinode_core::budget::CancelFlag,
+        _until: Option<std::time::Instant>,
+    ) -> Result<Box<dyn QueryCursor>, EngineError> {
+        if let Some(transaction) = transaction {
+            transaction.admission.admitted();
+        }
+        Ok(Box::new(SilentSettleCursor {
+            cancel: cancel.clone(),
+            entered: self.entered.clone(),
+            left: self.left.clone(),
+        }))
+    }
+
+    fn begin_transaction(
+        &self,
+        _transaction: TransactionId,
+        _settings: &ConnectionSettings,
+        _operation: Option<&OperationDescriptor>,
+        _until: Option<std::time::Instant>,
+        _cancel: &CancelFlag,
+    ) -> Result<(), EngineError> {
+        Ok(())
+    }
+
+    fn commit_transaction(
+        &self,
+        _transaction: TransactionId,
+        _operation: Option<&OperationDescriptor>,
+        _expect: &[ExpectedVersion],
+        _wait: crate::engine::CommitWait<'_>,
+        admission: &AdmissionSignal,
+    ) -> Result<CommitReceipt, EngineError> {
+        admission.admitted();
+        Ok(MOCK_RECEIPT)
+    }
+
+    fn rollback_transaction(
+        &self,
+        _transaction: TransactionId,
+        admission: &AdmissionSignal,
+    ) -> Result<(), EngineError> {
+        admission.admitted();
+        Ok(())
+    }
+
+    fn abandon_transaction(&self, _transaction: TransactionId) -> Result<(), EngineError> {
+        Ok(())
+    }
+}
+
+/// A transaction's statement waiting, with no time limit, for another
+/// member's word on its settlement, its client gone with no Cancel: the
+/// stream closing ends the wait as a cancel does, and the statement gives
+/// its slot back, rather than waiting on a member that says nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_settlement_wait_ends_when_its_stream_goes_away() {
+    let (entered, mut entering) = mpsc::unbounded_channel();
+    let (left, mut leaving) = mpsc::unbounded_channel();
+    let one = SlotCount::new(1).expect("one slot");
+    let slots = CommandSlots::new(one, one, 0);
+    let manager = SessionManager::new(
+        Arc::new(SilentSettleEngine { entered, left }) as Arc<dyn CursorEngine>,
+        Arc::new(SessionRegistry::new()),
+    )
+    .with_command_slots(slots.clone());
+    let (op_tx, op_rx) = mpsc::channel(8);
+    let (ev_tx, ev_rx) = mpsc::channel(8);
+    let run = tokio::spawn(manager.open("test".into()).run(op_rx, ev_tx));
+    op_tx
+        .send((
+            1,
+            SessionOp::Begin {
+                transaction: txid(12),
+                operation: None,
+            },
+        ))
+        .await
+        .unwrap();
+    op_tx
+        .send((2, statement("write", Some(txid(12)))))
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), entering.recv())
+        .await
+        .expect("the settlement wait began")
+        .expect("entered");
+
+    // The client goes away; no Cancel is sent and the statement has no time
+    // limit.
+    drop(ev_rx);
+    tokio::time::timeout(std::time::Duration::from_secs(5), leaving.recv())
+        .await
+        .expect("the stream going away ends the settlement wait")
+        .expect("left");
+    // The session ends once its statements have: the slot is back by then.
+    drop(op_tx);
+    tokio::time::timeout(std::time::Duration::from_secs(5), run)
+        .await
+        .expect("the session ends")
+        .unwrap();
+    assert_eq!(slots.available(), 1, "the statement gave its slot back");
+}

@@ -2800,6 +2800,79 @@ async fn a_settlement_after_the_transaction_was_lost_fails() {
     );
 }
 
+/// A settlement that failed stays failed: settling again, or collecting the
+/// answer, gives the same refusal and asks the member nothing more, never
+/// the answer as if it stood. Once after the member refused it (the
+/// transaction lost to a new tenure), once after its word never came (the
+/// statement's time).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_settlement_stays_failed() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let database = Arc::new(parking_lot::RwLock::new(
+        crate::db::Database::open(dir.path()).expect("open"),
+    ));
+    let executor = Arc::new(crate::replication::executor::MemberCommandExecutor::new(
+        crate::replication::admission::Admitter::new(Arc::clone(&database)),
+        tokio::runtime::Handle::current(),
+    ));
+    let router = serve_handler(CommandRoutingHandler::new(executor)).await;
+    let id = crate::db::draw_transaction_id();
+    router
+        .begin(RoutedBegin {
+            namespace: coordinode_core::namespace::DEFAULT_NAMESPACE.to_owned(),
+            transaction: id,
+            actor: ActingContext::Trusted,
+            read_concern: None,
+            write_concern: None,
+            timeout_outcome: None,
+            operation: None,
+            after_ts: None,
+            readiness: Readiness::Immediate,
+            deadline: None,
+        })
+        .await
+        .expect("begun");
+    let mut rows = short_write_in(&router, id, None).await;
+    while !rows.next_rows(64).await.expect("rows").is_empty() {}
+    database.read().set_execution_tenure(0, Some(0), 2);
+    let first = rows.settle(None).await;
+    assert!(
+        matches!(first, Err(DatabaseError::UnknownTransaction(lost)) if lost == id),
+        "{first:?}"
+    );
+    let again = rows.settle(None).await;
+    assert!(
+        matches!(again, Err(DatabaseError::UnknownTransaction(lost)) if lost == id),
+        "settling again keeps the refusal: {again:?}"
+    );
+    let collected = rows.collect().await;
+    assert!(
+        matches!(collected, Err(DatabaseError::UnknownTransaction(lost)) if lost == id),
+        "collecting keeps it too: {collected:?}"
+    );
+
+    let silent = serve_silent().await;
+    let mut rows = short_write_in(
+        &silent,
+        crate::db::draw_transaction_id(),
+        Some(Duration::from_millis(200)),
+    )
+    .await;
+    while !rows.next_rows(64).await.expect("rows").is_empty() {}
+    let first = rows.settle(None).await;
+    assert!(
+        matches!(first, Err(DatabaseError::PeerOutcomeUnknown { .. })),
+        "{first:?}"
+    );
+    let collected = tokio::time::timeout(Duration::from_secs(5), rows.collect())
+        .await
+        .expect("answered at once");
+    assert!(
+        matches!(collected, Err(DatabaseError::PeerOutcomeUnknown { .. })),
+        "the unknown outcome stays: {collected:?}"
+    );
+}
+
 /// A member that answers a statement whole in one frame and then never
 /// says it took the ingress's settlement, its session left open.
 struct SilentMember;

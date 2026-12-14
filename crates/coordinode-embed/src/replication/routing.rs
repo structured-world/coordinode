@@ -2008,13 +2008,17 @@ impl CommandRouter {
     ) -> Result<RoutedRows, DatabaseError> {
         let deadline = statement.deadline;
         let namespace = statement.namespace.clone();
-        let releases = statement.transaction.is_some();
+        let owed = if statement.transaction.is_some() {
+            Owed::Settlement
+        } else {
+            Owed::Nothing
+        };
         let mut call = self.start(
             wire::routed_request::Request::Execute(Box::new(statement_to_wire(statement)?)),
             namespace,
             deadline,
         )?;
-        call.releases = releases;
+        call.owed = owed;
         // The answer opens with its columns, after the admission of a
         // transaction's statement and unless the statement failed. What
         // came in the same frame after them is the start of the rows.
@@ -2346,7 +2350,7 @@ impl Session {
             replies,
             deadline: deadline.map(|d| tokio::time::Instant::now() + d),
             open: statement,
-            releases: false,
+            owed: Owed::Nothing,
         };
         self.requests
             .send(wire::RoutedRequest {
@@ -2389,11 +2393,36 @@ struct Call {
     /// A statement whose answer has not ended: leaving it cancels it at the
     /// member.
     open: bool,
-    /// A statement of a transaction whose answer is not settled: the member
-    /// holds the transaction's turn until this side says it delivered the
-    /// answer whole, so leaving it unsaid, even after the answer's end,
-    /// cancels the call there and aborts the transaction.
-    releases: bool,
+    /// Where a transaction statement's settlement stands.
+    owed: Owed,
+}
+
+/// What a call owes the member for a transaction statement's answer.
+enum Owed {
+    /// Nothing: a statement outside a transaction.
+    Nothing,
+    /// The settlement, not sent: the member holds the transaction's turn
+    /// until it comes, so leaving the call without it, even after the
+    /// answer's end, cancels it there and aborts the transaction.
+    Settlement,
+    /// Sent, and the member said the statement stands.
+    Settled,
+    /// Sent, and it ended without that word. It stays the answer: nothing
+    /// is asked again, and leaving the call cancels nothing, the member
+    /// having had the settlement.
+    Failed(SettleFailure),
+}
+
+/// How a sent settlement ended without the member saying the statement
+/// stands, kept to be read back the same way each time.
+enum SettleFailure {
+    /// The member's refusal, in its wire encoding as it arrived.
+    Refused(Box<[u8]>),
+    /// No word came: the statement's outcome is unknown.
+    Unknown {
+        failure: PeerFailure,
+        message: String,
+    },
 }
 
 impl Call {
@@ -2513,8 +2542,15 @@ impl Call {
     /// unknown: the member may have passed its turn on, a commit may have
     /// followed, so nothing here says it was rolled back.
     async fn settle(&mut self, cancel: Option<&CancelFlag>) -> Result<(), DatabaseError> {
-        if self.open || !self.releases {
-            return Ok(());
+        match &self.owed {
+            Owed::Nothing | Owed::Settled => return Ok(()),
+            Owed::Failed(failure) => return Err(self.failure_of(failure)),
+            Owed::Settlement => {}
+        }
+        if self.open {
+            return Err(DatabaseError::Other(
+                "a statement's answer is settled only once it is read to its end".to_owned(),
+            ));
         }
         if self
             .deadline
@@ -2533,13 +2569,46 @@ impl Call {
             self.id,
             wire::routed_request::Request::Settled(wire::RoutedSettled {}),
         );
-        // Sent: leaving the call now must not read as letting it go untaken.
-        self.releases = false;
+        // Sent: whatever comes of it is the answer from now on, and leaving
+        // the call no longer reads as letting it go untaken.
+        match self.settlement_answer(cancel).await {
+            Ok(()) => {
+                self.owed = Owed::Settled;
+                Ok(())
+            }
+            Err(kept) => {
+                let failure = self.failure_of(&kept);
+                self.owed = Owed::Failed(kept);
+                Err(failure)
+            }
+        }
+    }
+
+    /// A kept settlement failure, read back as the error it was.
+    fn failure_of(&self, kept: &SettleFailure) -> DatabaseError {
+        let unknown = |failure, message| DatabaseError::PeerOutcomeUnknown {
+            member: self.member,
+            failure,
+            message,
+        };
+        match kept {
+            SettleFailure::Refused(bytes) => {
+                errors::decode(bytes).unwrap_or_else(|e| unknown(PeerFailure::Protocol, e))
+            }
+            SettleFailure::Unknown { failure, message } => unknown(*failure, message.clone()),
+        }
+    }
+
+    /// The member's word on a settlement just sent, within the call's time
+    /// and until `cancel` is thrown.
+    async fn settlement_answer(
+        &mut self,
+        cancel: Option<&CancelFlag>,
+    ) -> Result<(), SettleFailure> {
         let answered = match cancel {
             Some(cancel) => tokio::select! {
                 biased;
-                () = cancel.thrown() => Err(DatabaseError::PeerOutcomeUnknown {
-                    member: self.member,
+                () = cancel.thrown() => return Err(SettleFailure::Unknown {
                     failure: PeerFailure::Transport,
                     message: "the caller stopped waiting for the member's word on its settlement"
                         .to_owned(),
@@ -2548,21 +2617,24 @@ impl Call {
             },
             None => self.next().await,
         };
-        match answered? {
-            wire::routed_reply::Reply::Settled(settlement) if settlement.error.is_empty() => Ok(()),
-            wire::routed_reply::Reply::Settled(settlement) => {
-                Err(errors::decode(&settlement.error).unwrap_or_else(|e| {
-                    DatabaseError::PeerOutcomeUnknown {
-                        member: self.member,
-                        failure: PeerFailure::Protocol,
-                        message: e,
-                    }
-                }))
+        match answered {
+            Ok(wire::routed_reply::Reply::Settled(settlement)) if settlement.error.is_empty() => {
+                Ok(())
             }
-            _ => Err(DatabaseError::PeerOutcomeUnknown {
-                member: self.member,
+            Ok(wire::routed_reply::Reply::Settled(settlement)) => {
+                Err(SettleFailure::Refused(settlement.error.into_boxed_slice()))
+            }
+            Ok(_) => Err(SettleFailure::Unknown {
                 failure: PeerFailure::Protocol,
                 message: "a settlement answered as another command".to_owned(),
+            }),
+            // Sent: however the word was lost, the outcome is unknown.
+            Err(DatabaseError::PeerOutcomeUnknown {
+                failure, message, ..
+            }) => Err(SettleFailure::Unknown { failure, message }),
+            Err(lost) => Err(SettleFailure::Unknown {
+                failure: PeerFailure::Transport,
+                message: lost.to_string(),
             }),
         }
     }
@@ -2574,7 +2646,7 @@ impl Drop for Call {
         // Before its end the Cancel stops the statement; after it, for an
         // answer of a transaction's statement never settled, it aborts the
         // transaction: the answer was not taken.
-        if self.open || self.releases {
+        if self.open || matches!(self.owed, Owed::Settlement) {
             self.session.send(
                 self.id,
                 wire::routed_request::Request::Cancel(wire::RoutedCancel {}),
@@ -2652,22 +2724,25 @@ impl RoutedRows {
     /// Every row and the end were read and go to the caller whole: a
     /// statement of a transaction passes its turn on at the member, and
     /// this returns once the member said the statement stands. Without it,
-    /// the rows dropped after their end abort the transaction there. Does
-    /// nothing before the end is read, or for a statement outside a
-    /// transaction. Within the statement's time and until `cancel` is
-    /// thrown.
+    /// the rows dropped after their end abort the transaction there. A
+    /// statement outside a transaction owes nothing. Asked once: a later
+    /// call gives the same result without asking the member again. Within
+    /// the statement's time and until `cancel` is thrown.
     ///
     /// # Errors
     ///
-    /// The statement's time or `cancel` before the settlement went out: the
-    /// transaction is aborted there. The member's failure: the statement
-    /// does not stand. Any end after the settlement went out: the
-    /// statement's outcome is unknown.
+    /// A transaction's answer not read to its end. The statement's time or
+    /// `cancel` before the settlement went out: the transaction is aborted
+    /// there. The member's failure: the statement does not stand. Any end
+    /// after the settlement went out: the statement's outcome is unknown.
     pub async fn settle(&mut self, cancel: Option<&CancelFlag>) -> Result<(), DatabaseError> {
-        if self.stats.is_some() && self.buffered.is_empty() {
-            self.call.settle(cancel).await?;
+        let whole = self.stats.is_some() && self.buffered.is_empty();
+        if !whole && matches!(self.call.owed, Owed::Settlement) {
+            return Err(DatabaseError::Other(
+                "a statement's answer is settled only once it is read to its end".to_owned(),
+            ));
         }
-        Ok(())
+        self.call.settle(cancel).await
     }
 
     /// Every remaining row and the statistics, as one answer.
