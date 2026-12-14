@@ -1442,8 +1442,11 @@ pub(crate) async fn execute_on_session(
     operation: Option<OperationRef>,
 ) -> Result<(Vec<Row>, u64), ClientError> {
     let (id, mut answers) = link.request(batches);
+    // Dropped before its answer ends (a `select!`, a timeout), the statement
+    // is cancelled at the server and its answer is no longer routed.
+    let mut pending = session::Unanswered::new(link, id);
     let collected = async {
-        link.send(id, client_frame::Op::Execute(execute)).await?;
+        pending.send(client_frame::Op::Execute(execute)).await?;
         let mut columns: Vec<String> = Vec::new();
         let mut rows: Vec<Row> = Vec::new();
         loop {
@@ -1481,7 +1484,9 @@ pub(crate) async fn execute_on_session(
         }
     }
     .await;
-    link.forget(id);
+    // Ended one way or another: an answer that broke off mid-way, or a
+    // session lost, leaves nothing to cancel either.
+    pending.answered();
     collected
 }
 

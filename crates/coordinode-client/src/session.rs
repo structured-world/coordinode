@@ -88,6 +88,23 @@ impl SessionLink {
         (link, rx)
     }
 
+    /// Route `frame` as a server's answer would be: `false` when no open
+    /// request takes it.
+    #[cfg(test)]
+    pub(crate) async fn deliver(&self, frame: ServerFrame) -> bool {
+        let route = self.routes.lock().get(&frame.request_id).cloned();
+        match route {
+            Some(route) => route.send(frame).await.is_ok(),
+            None => false,
+        }
+    }
+
+    /// How many requests still have their answers routed.
+    #[cfg(test)]
+    pub(crate) fn open_routes(&self) -> usize {
+        self.routes.lock().len()
+    }
+
     /// Raise the session's causal bound to `after` (a commit timestamp), if
     /// it is not there yet, by a Configure sent on the stream: every command
     /// sent after it, a Begin included, then reads at or after `after`, at
@@ -183,6 +200,64 @@ impl SessionLink {
         };
         self.forget(id);
         answer
+    }
+}
+
+/// One request's hold on its answer, for a caller that may stop waiting: when
+/// dropped, its answer is no longer routed, and a request already sent and
+/// not answered to its end is cancelled at the server, if the outbound queue
+/// has room. Not queued (a full or closed stream), the request runs to its
+/// end, as one whose stream went away does.
+pub(crate) struct Unanswered<'a> {
+    link: &'a SessionLink,
+    id: u64,
+    stage: Stage,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    /// Not queued: the server never saw it.
+    Unsent,
+    /// Queued, its answer not ended.
+    Sent,
+    /// Its answer ended.
+    Answered,
+}
+
+impl<'a> Unanswered<'a> {
+    /// Hold request `id` of `link`, not sent yet.
+    pub(crate) fn new(link: &'a SessionLink, id: u64) -> Self {
+        Self {
+            link,
+            id,
+            stage: Stage::Unsent,
+        }
+    }
+
+    /// Send `op` as the request.
+    pub(crate) async fn send(&mut self, op: client_frame::Op) -> Result<(), ClientError> {
+        self.link.send(self.id, op).await?;
+        self.stage = Stage::Sent;
+        Ok(())
+    }
+
+    /// Its answer ended: nothing is left to cancel.
+    pub(crate) fn answered(&mut self) {
+        self.stage = Stage::Answered;
+    }
+}
+
+impl Drop for Unanswered<'_> {
+    fn drop(&mut self) {
+        self.link.forget(self.id);
+        if self.stage == Stage::Sent {
+            let _queued = self.link.try_send(
+                self.link.fresh_id(),
+                client_frame::Op::Cancel(crate::proto::session::Cancel {
+                    target_request_id: self.id,
+                }),
+            );
+        }
     }
 }
 

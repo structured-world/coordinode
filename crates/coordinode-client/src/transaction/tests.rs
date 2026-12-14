@@ -121,61 +121,222 @@ fn expectations_carry_versions() {
     assert_eq!(Expect::absent(5).to_proto().node_id, 5);
 }
 
+/// An open transaction on a link with no server behind it.
+fn open_on(link: Arc<SessionLink>) -> Transaction {
+    Transaction {
+        link,
+        txid: random_txid(),
+        operation: None,
+        state: State::Open,
+        source_tracking: false,
+        causal: Arc::default(),
+        settings: Settings::default(),
+    }
+}
+
+/// The frames sent so far, without waiting.
+fn sent(
+    frames: &mut tokio::sync::mpsc::Receiver<crate::proto::session::ClientFrame>,
+) -> Vec<client_frame::Op> {
+    let mut ops = Vec::new();
+    while let Ok(frame) = frames.try_recv() {
+        ops.extend(frame.op);
+    }
+    ops
+}
+
+/// A statement whose call is dropped after its Execute left the client and
+/// before its answer ended (a `select!` or a timeout around it): whether it
+/// ran, and what it did, is unknown. The transaction does not continue: a
+/// commit after it is refused here and no Commit leaves the client. The
+/// interrupted statement is cancelled at the server and its answer is no
+/// longer routed, and the dropped transaction asks for its rollback.
+#[tokio::test]
+async fn a_commit_after_an_interrupted_statement_sends_no_commit() {
+    let (link, mut frames) = SessionLink::detached(16);
+    let mut tx = open_on(Arc::clone(&link));
+    let execute_id = {
+        let run = tx.execute("CREATE (n:Interrupted)");
+        tokio::pin!(run);
+        let frame = tokio::select! {
+            ran = &mut run => panic!("answered with no server: {ran:?}"),
+            frame = frames.recv() => frame.expect("the Execute left the client"),
+        };
+        assert!(
+            matches!(frame.op, Some(client_frame::Op::Execute(_))),
+            "{frame:?}"
+        );
+        frame.request_id
+        // The call is dropped here, before any answer.
+    };
+
+    // A commit sent here would wait for an answer that never comes.
+    let committed = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        tx.commit(CommitOptions::default()),
+    )
+    .await;
+    let committed = match committed {
+        Ok(committed) => committed,
+        Err(_) => {
+            let ops = sent(&mut frames);
+            panic!("the commit went out and waited for its answer: {ops:?}");
+        }
+    };
+    assert!(
+        matches!(committed, Err(ClientError::InvalidArgument(_))),
+        "{committed:?}"
+    );
+    let ops = sent(&mut frames);
+    assert!(
+        !ops.iter()
+            .any(|op| matches!(op, client_frame::Op::Commit(_))),
+        "no Commit after an interrupted statement: {ops:?}"
+    );
+    assert!(
+        ops.iter().any(|op| matches!(op,
+            client_frame::Op::Cancel(cancel) if cancel.target_request_id == execute_id)),
+        "the interrupted statement is cancelled: {ops:?}"
+    );
+    assert!(
+        ops.iter()
+            .any(|op| matches!(op, client_frame::Op::Rollback(_))),
+        "the transaction asks for its rollback: {ops:?}"
+    );
+    assert_eq!(link.open_routes(), 0, "its answer is no longer routed");
+}
+
+/// A statement answered whole leaves the transaction open: its commit goes
+/// out. So does one refused as busy before it ran.
+#[tokio::test]
+async fn a_statement_answered_or_refused_before_it_ran_leaves_the_commit_open() {
+    use crate::proto::session::{CursorEnd, CursorOpen, ServerFrame, server_frame::Event};
+
+    let (link, mut frames) = SessionLink::detached(16);
+    let mut tx = open_on(Arc::clone(&link));
+    let answering = Arc::clone(&link);
+    let rows = {
+        let run = tx.execute("RETURN 1");
+        tokio::pin!(run);
+        let frame = tokio::select! {
+            ran = &mut run => panic!("answered with no server: {ran:?}"),
+            frame = frames.recv() => frame.expect("the Execute left the client"),
+        };
+        for event in [
+            Event::CursorOpen(CursorOpen::default()),
+            Event::CursorEnd(CursorEnd::default()),
+        ] {
+            assert!(
+                answering
+                    .deliver(ServerFrame {
+                        request_id: frame.request_id,
+                        event: Some(event),
+                    })
+                    .await
+            );
+        }
+        run.await
+    };
+    assert!(rows.is_ok(), "{rows:?}");
+
+    let busy = {
+        let run = tx.execute("RETURN 2");
+        tokio::pin!(run);
+        let frame = tokio::select! {
+            ran = &mut run => panic!("answered with no server: {ran:?}"),
+            frame = frames.recv() => frame.expect("the Execute left the client"),
+        };
+        let refusal = tonic::Status::with_error_details(
+            tonic::Code::Aborted,
+            "busy",
+            ErrorDetails::with_error_info("TRANSACTION_BUSY", "coordinode.dev", HashMap::new()),
+        );
+        assert!(
+            answering
+                .deliver(ServerFrame {
+                    request_id: frame.request_id,
+                    event: Some(Event::Error(crate::proto::session::SessionError {
+                        code: refusal.code() as u32,
+                        message: refusal.message().to_owned(),
+                        status: Some(
+                            <tonic_types::pb::Status as prost::Message>::decode(refusal.details(),)
+                                .expect("the refusal's canonical status"),
+                        ),
+                    })),
+                })
+                .await
+        );
+        run.await
+    };
+    assert_eq!(
+        busy.as_ref().err().and_then(ClientError::reason),
+        Some(Reason::TransactionBusy),
+        "{busy:?}"
+    );
+
+    let committing = tokio::spawn(tx.commit(CommitOptions::default()));
+    let frame = frames.recv().await.expect("a frame");
+    assert!(
+        matches!(frame.op, Some(client_frame::Op::Commit(_))),
+        "the commit goes out: {frame:?}"
+    );
+    committing.abort();
+}
+
 /// A commit dropped before its answer asks the server to cancel exactly that
 /// request, when the outbound queue has room; one answered asks nothing.
 /// With the queue full the attempt is not queued: the commit then runs to its
 /// end and its outcome is resolved by its operation.
-#[test]
-fn a_commit_dropped_before_its_answer_asks_to_cancel_it() {
+#[tokio::test]
+async fn a_commit_dropped_before_its_answer_asks_to_cancel_it() {
+    use crate::session::Unanswered;
+
     let (link, mut frames) = SessionLink::detached(1);
-    drop(CancelUnanswered {
-        link: &link,
-        id: Some(7),
-    });
-    // A Cancel was queued.
+    let commit = || client_frame::Op::Commit(Commit::default());
+
+    let (id, _answers) = link.request(1);
+    let mut pending = Unanswered::new(&link, id);
+    pending.send(commit()).await.unwrap();
+    assert!(matches!(
+        frames.try_recv().unwrap().op,
+        Some(client_frame::Op::Commit(_))
+    ));
+    drop(pending);
+    // A Cancel was queued, and the answer is no longer routed.
     let frame = frames.try_recv().unwrap();
     assert!(
         matches!(
             frame.op,
-            Some(client_frame::Op::Cancel(crate::proto::session::Cancel {
-                target_request_id: 7
-            }))
+            Some(client_frame::Op::Cancel(crate::proto::session::Cancel { target_request_id }))
+                if target_request_id == id
         ),
         "{frame:?}"
     );
-    assert_ne!(frame.request_id, 7, "the Cancel is a request of its own");
+    assert_ne!(frame.request_id, id, "the Cancel is a request of its own");
+    assert_eq!(link.open_routes(), 0);
 
-    drop(CancelUnanswered {
-        link: &link,
-        id: None,
-    });
+    let (id, _answers) = link.request(1);
+    let mut pending = Unanswered::new(&link, id);
+    pending.send(commit()).await.unwrap();
+    frames.try_recv().unwrap();
+    pending.answered();
+    drop(pending);
     assert!(
         frames.try_recv().is_err(),
         "an answered commit asks nothing"
     );
 
     // A full queue: the attempt is dropped, nothing waits on it.
-    assert!(link.try_send(
-        link.fresh_id(),
-        client_frame::Op::Cancel(Default::default())
-    ));
-    drop(CancelUnanswered {
-        link: &link,
-        id: Some(8),
-    });
-    // The frame that filled the queue.
+    let (id, _answers) = link.request(1);
+    let mut pending = Unanswered::new(&link, id);
+    pending.send(commit()).await.unwrap();
+    drop(pending);
+    // The commit that filled the queue.
     let queued = frames.try_recv().unwrap();
     assert!(
-        !matches!(
-            queued.op,
-            Some(client_frame::Op::Cancel(crate::proto::session::Cancel {
-                target_request_id: 8
-            }))
-        ),
+        matches!(queued.op, Some(client_frame::Op::Commit(_))),
         "{queued:?}"
     );
-    assert!(
-        frames.try_recv().is_err(),
-        "the Cancel for 8 was not queued"
-    );
+    assert!(frames.try_recv().is_err(), "the Cancel was not queued");
+    assert_eq!(link.open_routes(), 0, "its answer is no longer routed");
 }

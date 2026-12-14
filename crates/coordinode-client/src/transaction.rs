@@ -116,8 +116,9 @@ pub struct BeginOptions {
 enum State {
     /// Statements may run.
     Open,
-    /// A statement failed, so the server ended the transaction; only a
-    /// rollback is left to send.
+    /// A statement failed, so the server ended the transaction, or a
+    /// statement's call is in flight or was dropped before its answer ended,
+    /// so what it did is unknown; only a rollback is left to send.
     Failed,
     /// A commit or rollback was sent.
     Ended,
@@ -235,7 +236,10 @@ impl Transaction {
     /// transaction is ended on the server and only a rollback is accepted;
     /// [`ClientError::SessionClosed`] when the stream ended while the
     /// statement ran, which also ends the transaction; a call on a
-    /// transaction already failed or ended.
+    /// transaction already failed or ended. A call dropped before its answer
+    /// ended (a `select!`, a timeout) leaves what the statement did unknown:
+    /// it is cancelled at the server, and the transaction then accepts only
+    /// a rollback.
     #[track_caller]
     pub fn execute_with_params(
         &mut self,
@@ -315,13 +319,21 @@ impl Transaction {
             statement_timeout_ms: self.settings.statement_timeout_ms,
             for_update,
         };
+        // Until its answer ends, the statement may have run or not: a call
+        // dropped meanwhile leaves the transaction unable to continue, so
+        // only its rollback is sent after it, never its commit.
+        self.state = State::Failed;
         match crate::execute_on_session(&self.link, execute, STATEMENT_BATCHES, None).await {
-            Ok((rows, _)) => Ok(rows),
+            Ok((rows, _)) => {
+                self.state = State::Open;
+                Ok(rows)
+            }
             Err(error) => {
-                // Busy: the transaction stays open and the statement can be
-                // sent again. Anything else ended it on the server.
-                if error.reason() != Some(Reason::TransactionBusy) {
-                    self.state = State::Failed;
+                // Busy: refused before it ran, so the transaction stays open
+                // and the statement can be sent again. Anything else ended it
+                // on the server, or leaves what it did unknown.
+                if error.reason() == Some(Reason::TransactionBusy) {
+                    self.state = State::Open;
                 }
                 Err(error)
             }
@@ -346,7 +358,7 @@ impl Transaction {
     pub async fn commit(mut self, options: CommitOptions) -> Result<Committed, ClientError> {
         if self.state != State::Open {
             return Err(ClientError::InvalidArgument(
-                "a statement of the transaction failed; roll it back".into(),
+                "a statement of the transaction failed or was interrupted; roll it back".into(),
             ));
         }
         let operation = options.operation.or(self.operation);
@@ -362,26 +374,20 @@ impl Transaction {
             }),
         };
         let (id, mut answers) = self.link.request(1);
-        if let Err(closed) = self.link.send(id, client_frame::Op::Commit(commit)).await {
-            // Never queued: nothing was submitted, and the server ends the
-            // transaction of a lost stream itself.
-            self.link.forget(id);
-            self.state = State::Ended;
-            return Err(closed);
-        }
-        // From here the commit may be submitted: no rollback on drop.
-        self.state = State::Ended;
         // Dropped before its answer, the commit asks to be cancelled, if the
         // queue has room: one still waiting its turn on its keys then stops
         // before it is submitted; otherwise it runs to its end, and its
         // outcome is resolved by its operation.
-        let mut unanswered = CancelUnanswered {
-            link: &self.link,
-            id: Some(id),
-        };
+        let link = Arc::clone(&self.link);
+        let mut pending = crate::session::Unanswered::new(&link, id);
+        // Sent or not, the transaction ends here: never queued, nothing was
+        // submitted and the server ends the transaction of a lost stream
+        // itself; queued, the commit may be submitted, so no rollback on drop.
+        self.state = State::Ended;
+        pending.send(client_frame::Op::Commit(commit)).await?;
         let answer = answers.recv().await;
-        unanswered.id = None;
-        self.link.forget(id);
+        pending.answered();
+        drop(pending);
         let Some(frame) = answer else {
             return Err(unknown(operation, ClientError::SessionClosed));
         };
@@ -439,30 +445,6 @@ impl Drop for Transaction {
     }
 }
 
-/// Sends a Cancel for the request `id` when dropped while it is still set:
-/// the caller stopped waiting for the answer.
-struct CancelUnanswered<'a> {
-    link: &'a SessionLink,
-    id: Option<u64>,
-}
-
-impl Drop for CancelUnanswered<'_> {
-    fn drop(&mut self) {
-        let Some(id) = self.id else {
-            return;
-        };
-        self.link.forget(id);
-        // Not queued (a full or closed stream): the commit runs to its end,
-        // as one whose stream went away does.
-        let _queued = self.link.try_send(
-            self.link.fresh_id(),
-            client_frame::Op::Cancel(crate::proto::session::Cancel {
-                target_request_id: id,
-            }),
-        );
-    }
-}
-
 /// The error for a commit whose answer did not arrive.
 fn unknown(operation: Option<OperationRef>, cause: ClientError) -> ClientError {
     match operation {
@@ -509,5 +491,5 @@ fn random_txid() -> [u8; 16] {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::panic)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests;
