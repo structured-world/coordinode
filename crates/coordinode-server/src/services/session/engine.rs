@@ -373,12 +373,10 @@ impl CursorEngine for DatabaseCursorEngine {
                 for_update: transaction.for_update,
                 ..StatementOptions::default()
             };
-            // The statement keeps its transaction's turn until its answer
-            // is settled: a commit pipelined behind it waits for that.
-            let (rows, turn) = self
+            let rows = self
                 .database()
                 .read()
-                .execute_in_transaction_held(transaction.id, query, params, &options)
+                .execute_in_transaction_with(transaction.id, query, params, &options)
                 .map_err(engine_error)?;
             let (columns, rows) = columns_and_values(&rows);
             return Ok(Box::new(MaterializedCursor {
@@ -386,7 +384,6 @@ impl CursorEngine for DatabaseCursorEngine {
                 rows: rows.into_iter(),
                 stats: SessionStats::default(),
                 reads: false,
-                turn: Some(turn),
             }));
         }
 
@@ -896,7 +893,6 @@ impl DatabaseCursorEngine {
                 ..written
             },
             reads: !writes,
-            turn: None,
         }))
     }
 
@@ -1389,20 +1385,6 @@ impl QueryCursor for RoutedCursor {
     fn reads(&self) -> bool {
         self.reads
     }
-
-    /// Tells the member that runs a transaction's statement its answer went
-    /// out whole, and waits, within the statement's time and its cancel, for
-    /// the member to say the statement stands. One on its own has nothing
-    /// to settle.
-    fn settle(&mut self) -> coordinode_session::Settling<'_> {
-        if self.led {
-            return coordinode_session::Settling::Done(Ok(()));
-        }
-        let (rows, cancel) = (&mut self.rows, &self.cancel);
-        coordinode_session::Settling::Wait(Box::pin(async move {
-            rows.settle(Some(cancel)).await.map_err(engine_error)
-        }))
-    }
 }
 
 /// A cursor over a fully-materialized result, paged out by `next_batch`.
@@ -1413,9 +1395,6 @@ struct MaterializedCursor {
     stats: SessionStats,
     /// The statement only reads, as its plan said before it ran.
     reads: bool,
-    /// For a statement of a transaction: the transaction's turn, held until
-    /// the answer is settled and given up as abandoned if it never is.
-    turn: Option<coordinode_embed::db::StatementTurn>,
 }
 
 impl MaterializedCursor {
@@ -1449,14 +1428,6 @@ impl QueryCursor for MaterializedCursor {
 
     fn reads(&self) -> bool {
         self.reads
-    }
-
-    /// Its transaction is held here: settled at once, no thread handoff.
-    fn settle(&mut self) -> coordinode_session::Settling<'_> {
-        coordinode_session::Settling::Done(match self.turn.take() {
-            Some(turn) => turn.settle().map_err(engine_error),
-            None => Ok(()),
-        })
     }
 }
 

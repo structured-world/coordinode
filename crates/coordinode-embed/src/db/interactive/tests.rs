@@ -1967,16 +1967,3 @@ fn an_autonomous_read_for_update_is_refused() {
         "{refused:?}"
     );
 }
-
-/// A statement's turn rides in every answer's cursor and writer, a read's
-/// outside any transaction included: it stays a few words, the
-/// transaction's state behind a pointer only a transaction's statement
-/// fills.
-#[test]
-fn a_statement_turn_carries_its_transaction_state_out_of_line() {
-    let words = std::mem::size_of::<Option<super::StatementTurn>>() / std::mem::size_of::<usize>();
-    assert!(
-        words <= 4,
-        "an empty turn takes {words} words beside every answer"
-    );
-}

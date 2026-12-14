@@ -275,9 +275,7 @@ pub fn run_in_transaction(
     admitted: &AdmissionSignal,
     deadline: Option<std::time::Instant>,
 ) -> Result<RoutedAnswer, DatabaseError> {
-    let (rows, turn) = rows_in_transaction(db, statement, cancel, admitted, deadline)?;
-    // The whole answer is in hand: nothing cuts it any more.
-    turn.settle()?;
+    let rows = rows_in_transaction(db, statement, cancel, admitted, deadline)?;
     let (columns, rows) = columns_and_values(&rows);
     Ok(RoutedAnswer {
         columns,
@@ -301,10 +299,7 @@ pub fn write_in_transaction(
     answer: &mut AnswerWriter,
     deadline: Option<std::time::Instant>,
 ) -> Result<RoutedStats, DatabaseError> {
-    let (rows, turn) =
-        rows_in_transaction(&database.read(), statement, cancel, admitted, deadline)?;
-    // The answer holds the transaction's turn until its ingress settles it.
-    answer.hold(turn);
+    let rows = rows_in_transaction(&database.read(), statement, cancel, admitted, deadline)?;
     write_rows(&rows, answer);
     Ok(RoutedStats::default())
 }
@@ -315,7 +310,7 @@ fn rows_in_transaction(
     cancel: &CancelFlag,
     admitted: &AdmissionSignal,
     deadline: Option<std::time::Instant>,
-) -> Result<(Vec<Row>, crate::db::StatementTurn), DatabaseError> {
+) -> Result<Vec<Row>, DatabaseError> {
     let RoutedStatement {
         namespace,
         actor,
@@ -354,7 +349,7 @@ fn rows_in_transaction(
         ..StatementOptions::default()
     };
     let params = (!params.is_empty()).then_some(params);
-    db.execute_in_transaction_held(id, &query, params, &options)
+    db.execute_in_transaction_with(id, &query, params, &options)
 }
 
 /// Open a transaction under the ID the client drew, its start ending by

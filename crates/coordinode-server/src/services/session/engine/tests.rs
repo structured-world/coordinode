@@ -262,16 +262,17 @@ async fn run_execute_with(
     events
 }
 
-/// A transaction's write ran to its end on this member, its rows held in
+/// The boundary between running a statement and delivering its answer. A
+/// transaction's write ran to its end on this member, its rows held in
 /// memory; its client stops reading them past the statement's time. The
-/// answer ends with DEADLINE_EXCEEDED after part of its rows, and the
-/// transaction is abandoned: the commit that follows is refused and the
-/// change the statement buffered is never committed. Before, the statement
-/// counted as a read for want of statistics of its own, its answer was cut
-/// and the transaction stayed open, so the commit applied a change whose
-/// answer the client never saw whole.
+/// answer ends with the original cause, DEADLINE_EXCEEDED, after part of its
+/// rows, and the stream then goes away. Neither abandons the transaction:
+/// the statement ran, and only its answer was lost. The client that lost it
+/// does not continue; a command that reaches the transaction another way,
+/// here a commit on another stream, is not undone by that loss, and the
+/// write is committed once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_transactions_write_cut_by_its_time_is_never_committed() {
+async fn a_write_whose_answer_is_lost_after_it_ran_stays_in_its_transaction() {
     use tokio::sync::mpsc;
 
     const ROWS: usize = 8 * 1024;
@@ -348,44 +349,25 @@ async fn a_transactions_write_cut_by_its_time_is_never_committed() {
         rows > 0 && rows < ROWS,
         "it ran, and its answer was cut: {rows} of {ROWS}"
     );
-
-    op_tx
-        .send((
-            3,
-            SessionOp::Commit {
-                transaction,
-                operation: None,
-                expect: Vec::new(),
-                overlap_wait: None,
-            },
-        ))
-        .await
-        .expect("send");
-    let committed = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        loop {
-            if let (3, event) = ev_rx.recv().await.expect("an event") {
-                return event;
-            }
-        }
-    })
-    .await
-    .expect("the commit is answered");
-    assert!(
-        matches!(committed, SessionEvent::Error(_)),
-        "the abandoned transaction does not commit: {committed:?}"
-    );
-    let left = database
-        .write()
-        .execute_cypher("MATCH (n:CutTx) RETURN n.k AS k")
-        .expect("read");
-    assert!(
-        left.is_empty(),
-        "the change whose answer was cut is never committed"
-    );
-
+    // The stream that lost the answer goes away.
     drop(op_tx);
     while ev_rx.recv().await.is_some() {}
     handle.await.expect("session task");
+
+    let mut other = TestStream::open(&manager, 8);
+    other.send(3, commit(transaction)).await;
+    let (_, committed) = other.terminals(&[3]).await.remove(&3).expect("the commit");
+    assert!(
+        matches!(committed, SessionEvent::Committed { .. }),
+        "the transaction is still open, so its commit goes through: {committed:?}"
+    );
+    let written = database
+        .write()
+        .execute_cypher("MATCH (n:CutTx) RETURN n.k AS k")
+        .expect("read")
+        .len();
+    assert_eq!(written, 1, "the write is committed once");
+    other.close().await;
 }
 
 /// One session stream driven by a test: its commands in, its events out.
@@ -441,162 +423,6 @@ impl TestStream {
         while self.events.recv().await.is_some() {}
         self.run.await.expect("session task");
     }
-}
-
-/// A transaction's write and its commit sent one after the other, the
-/// commit before the client reads anything of the write's answer, as the
-/// session lets a client pipeline them. The commit waits at the
-/// transaction's owner until the write's answer is settled:
-/// - the write's answer cut by its time ends the transaction, so the commit
-///   is refused and nothing of the write is committed;
-/// - the write's answer read whole lets the commit through.
-///
-/// Its commit sent on another stream of the same transaction waits the same
-/// way. Before, the write handed its turn on as soon as it ran, so the
-/// commit applied the write while its answer still waited for the client,
-/// and the answer was then cut.
-async fn a_commit_pipelined_behind_a_write_waits_for_its_answer(cut: bool, other_stream: bool) {
-    const ROWS: usize = 8 * 1024;
-    const TIMEOUT: std::time::Duration = std::time::Duration::from_millis(300);
-    let label = format!("Pipe{}{}", u8::from(cut), u8::from(other_stream));
-    let database = seeded_db(0);
-    let manager = SessionManager::new(
-        Arc::new(DatabaseCursorEngine::new(Arc::clone(&database))),
-        Arc::new(coordinode_session::SessionRegistry::new()),
-    );
-    // Room for two events, the cursor's opening and its first rows: a client
-    // that does not read holds the answer back there.
-    let mut writer = TestStream::open(&manager, 2);
-    let mut committer = other_stream.then(|| TestStream::open(&manager, 8));
-    let transaction = coordinode_embed::db::draw_transaction_id();
-    writer
-        .send(
-            1,
-            SessionOp::Begin {
-                transaction,
-                operation: None,
-            },
-        )
-        .await;
-    let sent = std::time::Instant::now();
-    writer
-        .send(
-            2,
-            SessionOp::Execute {
-                query: format!(
-                    "CREATE (n:{label} {{k: 1}}) WITH n UNWIND range(1, {ROWS}) AS i RETURN i"
-                ),
-                params: HashMap::new(),
-                transaction: Some(transaction),
-                settings: ConnectionSettings {
-                    statement_timeout: cut.then_some(
-                        coordinode_core::txn::command::StatementTimeout::Limit(TIMEOUT),
-                    ),
-                    ..ConnectionSettings::default()
-                },
-                source: None,
-                operation: None,
-                for_update: false,
-            },
-        )
-        .await;
-    let commit = SessionOp::Commit {
-        transaction,
-        operation: None,
-        expect: Vec::new(),
-        overlap_wait: None,
-    };
-    match committer.as_ref() {
-        // Pipelined on the same stream: its order there is the write's, then
-        // the commit's.
-        None => writer.send(3, commit).await,
-        // Another stream joins once the write has run: its cursor is open.
-        Some(committer) => {
-            match writer.events.recv().await.expect("an event") {
-                (2, SessionEvent::CursorOpen { .. }) => {}
-                other => panic!("the write's cursor opens first, got {other:?}"),
-            }
-            committer.send(3, commit).await;
-        }
-    }
-    // The write's answer waits for its client past the statement's time.
-    tokio::time::sleep_until(tokio::time::Instant::from_std(sent + 2 * TIMEOUT)).await;
-
-    let (write, committed) = match committer.as_mut() {
-        None => {
-            let mut ended = writer.terminals(&[2, 3]).await;
-            (
-                ended.remove(&2).expect("the write"),
-                ended.remove(&3).expect("the commit"),
-            )
-        }
-        Some(committer) => {
-            let write = writer.terminals(&[2]).await.remove(&2).expect("the write");
-            let committed = committer
-                .terminals(&[3])
-                .await
-                .remove(&3)
-                .expect("the commit");
-            (write, committed)
-        }
-    };
-    let written = database
-        .write()
-        .execute_cypher(&format!("MATCH (n:{label}) RETURN n.k AS k"))
-        .expect("read")
-        .len();
-    if cut {
-        assert!(
-            matches!(&write.1, SessionEvent::Error(failure)
-                if failure.code == coordinode_session::ErrorCode::DeadlineExceeded),
-            "the write's answer is cut by its time after {} rows: {:?}",
-            write.0,
-            write.1
-        );
-        assert!(
-            matches!(committed.1, SessionEvent::Error(_)),
-            "the commit behind it is refused: {:?}",
-            committed.1
-        );
-        assert_eq!(written, 0, "nothing of the cut write is committed");
-    } else {
-        assert!(
-            matches!(write.1, SessionEvent::CursorEnd { .. }) && write.0 == ROWS,
-            "the write's answer is read whole: {} rows, {:?}",
-            write.0,
-            write.1
-        );
-        assert!(
-            matches!(committed.1, SessionEvent::Committed { .. }),
-            "the commit behind it goes through: {:?}",
-            committed.1
-        );
-        assert_eq!(written, 1, "the write is committed once");
-    }
-    writer.close().await;
-    if let Some(committer) = committer {
-        committer.close().await;
-    }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_commit_pipelined_behind_a_cut_write_is_refused() {
-    a_commit_pipelined_behind_a_write_waits_for_its_answer(true, false).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_commit_pipelined_behind_a_write_read_whole_goes_through() {
-    a_commit_pipelined_behind_a_write_waits_for_its_answer(false, false).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_commit_on_another_stream_behind_a_cut_write_is_refused() {
-    a_commit_pipelined_behind_a_write_waits_for_its_answer(true, true).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_commit_on_another_stream_behind_a_write_read_whole_goes_through() {
-    a_commit_pipelined_behind_a_write_waits_for_its_answer(false, true).await;
 }
 
 #[tokio::test]

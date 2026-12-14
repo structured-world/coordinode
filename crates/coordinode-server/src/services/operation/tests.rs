@@ -191,11 +191,7 @@ async fn a_repeated_commit_answers_with_the_outcome() {
             &coordinode_core::budget::CancelFlag::new(),
         )
         .unwrap();
-    // Answered and settled, as a session settles an answer it delivered:
-    // the transaction's turn passes on to its commit. Held here, it settles
-    // at once.
-    let mut cursor = s
-        .session
+    s.session
         .open_cursor(
             "CREATE (:Purchase {k: 1})",
             std::collections::HashMap::new(),
@@ -212,12 +208,6 @@ async fn a_repeated_commit_answers_with_the_outcome() {
             None,
         )
         .unwrap();
-    match cursor.settle() {
-        coordinode_session::Settling::Done(settled) => settled.unwrap(),
-        coordinode_session::Settling::Wait(_) => {
-            panic!("a transaction held on this member settles at once")
-        }
-    }
     let commit = || {
         s.session
             .commit_transaction(

@@ -379,11 +379,9 @@ impl Session {
                                 for_update,
                             };
                             let last = execute(&engine, statement, Some(&transaction), &out).await;
-                            // A statement whose answer was cut left its cursor
-                            // unsettled, which aborted the transaction at its
-                            // owner; one settled may be continued already, a
-                            // commit after it among others: its last event
-                            // lost on the way leaves it as it stands.
+                            // A statement that ran stays in its transaction
+                            // whether or not its answer gets through: a client
+                            // without it does not continue, and another may.
                             finish(&out, slot, request_id, last).await;
                             lane.mine.release();
                         });
@@ -1083,10 +1081,9 @@ async fn execute(
     };
     // Its time and its cancel end an answer still waiting for room when
     // nothing of the statement is lost by it: a read, as its plan said before
-    // it ran, and any statement of a transaction, whose cursor, let go
-    // unsettled, makes the transaction's owner abort it, so a change whose
-    // answer never reached the client is never committed. An autonomous
-    // write keeps its outcome and is answered in full.
+    // it ran, and any statement of a transaction, whose client does not
+    // continue it after an incomplete answer. An autonomous write keeps its
+    // outcome and is answered in full.
     let stop = (transaction.is_some() || cursor.reads()).then_some(Stop {
         until,
         cancel: &cancel.flag,
@@ -1157,23 +1154,6 @@ async fn execute(
     // time either.
     if let Some(failure) = stop.as_ref().and_then(Stop::ended) {
         return Some(SessionEvent::Error(failure));
-    }
-    // A client gone already never takes the answer: it is not settled, and
-    // its cursor, let go unsettled, aborts a transaction it ran in.
-    if out.is_closed() {
-        return None;
-    }
-    // Nothing cuts the answer any more: a statement of a transaction passes
-    // its turn on, to a commit pipelined behind it among others. A cursor
-    // whose transaction another member holds waits for its word, within the
-    // statement's time and its cancel, which the stream going away throws;
-    // any other settles here at once.
-    let settled = match cursor.settle() {
-        crate::engine::Settling::Done(settled) => settled,
-        crate::engine::Settling::Wait(waiting) => cancel_on_close(out, &cancel.flag, waiting).await,
-    };
-    if let Err(e) = settled {
-        return Some(SessionEvent::Error(e.0));
     }
     Some(SessionEvent::CursorEnd {
         stats: cursor.stats(),

@@ -353,27 +353,6 @@ pub trait QueryCursor: Send {
     fn reads(&self) -> bool {
         false
     }
-
-    /// The answer is settled: every row went to its client and nothing cuts
-    /// it any more. A statement of a transaction holds the transaction's turn
-    /// until then, so a command pipelined behind it, a commit included, runs
-    /// only after its answer is whole; a cursor dropped unsettled leaves its
-    /// transaction abandoned. Called on the async runtime: a cursor that
-    /// must hear from another member returns the wait rather than blocking.
-    fn settle(&mut self) -> Settling<'_> {
-        Settling::Done(Ok(()))
-    }
-}
-
-/// The answer of [`QueryCursor::settle`]: the settlement's result, or the
-/// wait for it, which ends within the statement's time and its cancel. An
-/// error says the statement does not stand, or that its outcome is unknown
-/// once the settlement may have reached its transaction's owner.
-pub enum Settling<'a> {
-    /// Settled here, or refused, at once.
-    Done(Result<(), EngineError>),
-    /// Settled once another member answers.
-    Wait(std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), EngineError>> + Send + 'a>>),
 }
 
 /// The answer of [`QueryCursor::ready`].
