@@ -373,10 +373,12 @@ impl CursorEngine for DatabaseCursorEngine {
                 for_update: transaction.for_update,
                 ..StatementOptions::default()
             };
-            let rows = self
+            // The statement keeps its transaction's turn until its answer
+            // is settled: a commit pipelined behind it waits for that.
+            let (rows, turn) = self
                 .database()
                 .read()
-                .execute_in_transaction_with(transaction.id, query, params, &options)
+                .execute_in_transaction_held(transaction.id, query, params, &options)
                 .map_err(engine_error)?;
             let (columns, rows) = columns_and_values(&rows);
             return Ok(Box::new(MaterializedCursor {
@@ -384,6 +386,7 @@ impl CursorEngine for DatabaseCursorEngine {
                 rows: rows.into_iter(),
                 stats: SessionStats::default(),
                 reads: false,
+                turn: Some(turn),
             }));
         }
 
@@ -893,6 +896,7 @@ impl DatabaseCursorEngine {
                 ..written
             },
             reads: !writes,
+            turn: None,
         }))
     }
 
@@ -1395,6 +1399,9 @@ struct MaterializedCursor {
     stats: SessionStats,
     /// The statement only reads, as its plan said before it ran.
     reads: bool,
+    /// For a statement of a transaction: the transaction's turn, held until
+    /// the answer is settled and given up as abandoned if it never is.
+    turn: Option<coordinode_embed::db::StatementTurn>,
 }
 
 impl MaterializedCursor {
@@ -1428,6 +1435,13 @@ impl QueryCursor for MaterializedCursor {
 
     fn reads(&self) -> bool {
         self.reads
+    }
+
+    fn settle(&mut self) -> Result<(), EngineError> {
+        match self.turn.take() {
+            Some(turn) => turn.settle().map_err(engine_error),
+            None => Ok(()),
+        }
     }
 }
 

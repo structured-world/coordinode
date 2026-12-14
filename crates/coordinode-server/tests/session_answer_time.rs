@@ -2,7 +2,9 @@
 //! lost by it. A write a follower carries to the leader commits there before
 //! its client reads its answer: a client that stops reading past the
 //! statement's time still gets every row and the commit once it reads again,
-//! and the write takes effect once.
+//! and the write takes effect once. A transaction's write whose answer is
+//! held at the follower keeps its transaction's turn at the leader: a commit
+//! pipelined behind it waits there until the answer is settled.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -14,8 +16,8 @@ mod members;
 use std::time::Duration;
 
 use coordinode_server::proto::session::{
-    ClientFrame, Configure, Execute, ServerFrame, client_frame, server_frame::Event,
-    session_service_client::SessionServiceClient,
+    Begin, Cancel, ClientFrame, Commit, Configure, Execute, ServerFrame, client_frame,
+    server_frame::Event, session_service_client::SessionServiceClient,
 };
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
@@ -109,6 +111,37 @@ impl Session {
         .await
         .expect("answered")
     }
+
+    /// Read until each of `requests` has its terminal event, in whatever
+    /// order they come, with the rows each had before it.
+    async fn terminals(
+        &mut self,
+        requests: &[u64],
+    ) -> std::collections::HashMap<u64, (usize, Event)> {
+        let mut rows = std::collections::HashMap::<u64, usize>::new();
+        let mut ended = std::collections::HashMap::new();
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while ended.len() < requests.len() {
+                let frame = self.frames.message().await.unwrap().expect("a frame");
+                if !requests.contains(&frame.request_id) {
+                    continue;
+                }
+                match frame.event.expect("an event") {
+                    Event::CursorOpen(_) => {}
+                    Event::Rows(batch) => {
+                        *rows.entry(frame.request_id).or_default() += batch.rows.len();
+                    }
+                    end => {
+                        let seen = rows.get(&frame.request_id).copied().unwrap_or(0);
+                        ended.insert(frame.request_id, (seen, end));
+                    }
+                }
+            }
+        })
+        .await
+        .expect("every request answered");
+        ended
+    }
 }
 
 /// A write a follower carries to the leader commits there; its client stops
@@ -153,4 +186,107 @@ async fn a_forwarded_write_whose_client_pauses_past_its_time_is_answered_whole()
         .execute_cypher("MATCH (n:PausedWrite) RETURN n.k AS k")
         .unwrap();
     assert_eq!(written.len(), 1, "the write took effect once");
+}
+
+/// A transaction's write and its commit sent through a follower one after
+/// the other, before the client reads anything of the write's answer, which
+/// is too large for the stream to hold. The leader runs the write at once
+/// and keeps the transaction's turn until the follower settles its answer:
+/// - the write cancelled while its answer waits ends the transaction, so the
+///   commit behind it is refused and nothing of the write is committed;
+/// - the write's answer read whole lets the commit through.
+///
+/// Before, the write handed its turn on as soon as it ran at the leader, and
+/// the commit applied it while its answer still waited at the follower.
+async fn a_commit_pipelined_through_a_follower_waits_for_the_writes_answer(cut: bool) {
+    let ((leader, _leader_port), (_follower, follower_port)) = leader_and_follower().await;
+    let mut session = Session::open(follower_port).await;
+    let txid = vec![if cut { 0x61 } else { 0x62 }; 16];
+    let label = if cut { "PipedCut" } else { "PipedWhole" };
+
+    session
+        .send(
+            1,
+            client_frame::Op::Begin(Begin {
+                txid: txid.clone(),
+                ..Begin::default()
+            }),
+        )
+        .await;
+    session
+        .send(
+            2,
+            client_frame::Op::Execute(Execute {
+                query: format!(
+                    "CREATE (n:{label} {{k: 1}}) WITH n UNWIND range(1, {ROWS}) AS i RETURN i"
+                ),
+                txid: txid.clone(),
+                ..Execute::default()
+            }),
+        )
+        .await;
+    session
+        .send(
+            3,
+            client_frame::Op::Commit(Commit {
+                txid,
+                ..Commit::default()
+            }),
+        )
+        .await;
+    // The client reads nothing meanwhile: the write's answer waits for it.
+    tokio::time::sleep(PAUSE).await;
+    if cut {
+        session
+            .send(
+                4,
+                client_frame::Op::Cancel(Cancel {
+                    target_request_id: 2,
+                }),
+            )
+            .await;
+    }
+
+    let mut ended = session.terminals(&[2, 3]).await;
+    let (rows, write) = ended.remove(&2).expect("the write");
+    let (_, committed) = ended.remove(&3).expect("the commit");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let written = leader
+        .db
+        .write()
+        .execute_cypher(&format!("MATCH (n:{label}) RETURN n.k AS k"))
+        .unwrap()
+        .len();
+    if cut {
+        assert!(
+            matches!(&write, Event::Error(error) if error.code == tonic::Code::Cancelled as u32),
+            "the write is cancelled after {rows} rows: {write:?}"
+        );
+        assert!(rows < ROWS, "its answer was cut: {rows} of {ROWS} rows");
+        assert!(
+            matches!(committed, Event::Error(_)),
+            "the commit behind it is refused: {committed:?}"
+        );
+        assert_eq!(written, 0, "nothing of the cut write is committed");
+    } else {
+        assert!(
+            matches!(write, Event::CursorEnd(_)) && rows == ROWS,
+            "the write's answer is read whole: {rows} rows, {write:?}"
+        );
+        assert!(
+            matches!(committed, Event::Committed(_)),
+            "the commit behind it goes through: {committed:?}"
+        );
+        assert_eq!(written, 1, "the write is committed once");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_commit_pipelined_through_a_follower_behind_a_cut_write_is_refused() {
+    a_commit_pipelined_through_a_follower_waits_for_the_writes_answer(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_commit_pipelined_through_a_follower_behind_a_write_read_whole_goes_through() {
+    a_commit_pipelined_through_a_follower_waits_for_the_writes_answer(false).await;
 }

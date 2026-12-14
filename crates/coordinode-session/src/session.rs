@@ -1096,7 +1096,7 @@ async fn execute(
     .await
     {
         Delivery::Delivered => {}
-        Delivery::Closed => return None,
+        Delivery::Closed => return gone(engine, transaction).await,
         Delivery::Stopped(failure) => return cut_short(engine, transaction, failure).await,
     }
 
@@ -1141,7 +1141,7 @@ async fn execute(
             Ok(rows) => {
                 match send_within(out, (request_id, SessionEvent::Rows { rows }), stop).await {
                     Delivery::Delivered => {}
-                    Delivery::Closed => return None,
+                    Delivery::Closed => return gone(engine, transaction).await,
                     Delivery::Stopped(failure) => {
                         return cut_short(engine, transaction, failure).await;
                     }
@@ -1156,6 +1156,11 @@ async fn execute(
     // time either.
     if let Some(failure) = stop.as_ref().and_then(Stop::ended) {
         return cut_short(engine, transaction, failure).await;
+    }
+    // Nothing cuts the answer any more: a statement of a transaction passes
+    // its turn on, to a commit pipelined behind it among others.
+    if let Err(e) = cursor.settle() {
+        return cut_short(engine, transaction, e.0).await;
     }
     Some(SessionEvent::CursorEnd {
         stats: cursor.stats(),
@@ -1174,6 +1179,19 @@ async fn cut_short(
         abandon(Arc::clone(engine), transaction.id).await;
     }
     Some(SessionEvent::Error(failure))
+}
+
+/// The stream went away before a statement's answer was whole: a statement
+/// of `transaction` already ran, and its transaction is abandoned before its
+/// cursor is let go.
+async fn gone(
+    engine: &Arc<dyn CursorEngine>,
+    transaction: Option<&InTransaction>,
+) -> Option<SessionEvent> {
+    if let Some(transaction) = transaction {
+        abandon(Arc::clone(engine), transaction.id).await;
+    }
+    None
 }
 
 /// What ends an answer while it waits for the client: its statement's one

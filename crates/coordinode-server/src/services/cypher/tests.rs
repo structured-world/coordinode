@@ -161,6 +161,11 @@ fn in_txn(
         }
         rows.extend(batch);
     }
+    // Read whole, as a session settles an answer it delivered: the
+    // transaction's turn passes on to its next command.
+    cursor
+        .settle()
+        .map_err(|e| crate::services::session::status(e.0))?;
     Ok((rows, cursor.stats()))
 }
 

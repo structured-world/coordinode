@@ -16,6 +16,7 @@
 //! told no such transaction is known, as the new leader tells it.
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use coordinode_core::operations::{TransactionSnapshot, TransactionsView};
@@ -334,6 +335,23 @@ impl Registry {
         self.end_locked(&mut contexts, id, end);
     }
 
+    /// End `id`'s transaction of `actor` at once, out of its turn: one of its
+    /// statements' answers did not reach its client. The commands waiting
+    /// behind that statement are told it ended. Refused as missing when no
+    /// context of `actor` is held under `id`.
+    fn abandon(&self, id: &TransactionId, actor: &ActingContext) -> Result<(), DatabaseError> {
+        let mut contexts = self.contexts.lock();
+        if !contexts
+            .get(id)
+            .is_some_and(|context| context.actor == *actor)
+        {
+            drop(contexts);
+            return Err(self.missing(id));
+        }
+        self.end_locked(&mut contexts, id, TransactionEnd::StreamLost);
+        Ok(())
+    }
+
     /// Wait for the turn of a command for `id` acting for `actor`, in the
     /// order commands reach the context: the command is handed the next
     /// turn and runs once every command before it has finished. A context of
@@ -552,6 +570,55 @@ struct CheckedOut {
     write_concern: WriteConcern,
 }
 
+/// A statement of an interactive transaction that ran, holding its
+/// transaction's turn until its answer is settled: the commands behind it,
+/// a commit pipelined after it included, wait until then. Its answer reached
+/// its client whole: [`Self::settle`] passes the turn on. Dropped unsettled,
+/// its answer was cut or lost: the transaction ends at once, as abandoned,
+/// so a change whose answer its client never saw whole is never committed.
+#[must_use = "dropped unsettled, the statement's transaction is abandoned"]
+pub struct StatementTurn {
+    registry: Arc<Registry>,
+    id: TransactionId,
+    /// What goes back to the transaction once the answer is settled; `None`
+    /// once settled, or for a statement whose transaction already ended.
+    held: Option<(TransactionState, IntentDigest)>,
+}
+
+impl StatementTurn {
+    /// The statement's answer reached its client whole: put the transaction
+    /// back and pass the turn to the command behind it.
+    ///
+    /// # Errors
+    ///
+    /// The transaction ended meanwhile (its tenure did, or it was
+    /// abandoned): the statement's answer was given, but the transaction
+    /// cannot continue.
+    pub fn settle(mut self) -> Result<(), DatabaseError> {
+        match self.held.take() {
+            Some((state, chain)) => self.registry.check_in(&self.id, state, chain),
+            None => Ok(()),
+        }
+    }
+}
+
+impl Drop for StatementTurn {
+    fn drop(&mut self) {
+        if self.held.take().is_some() {
+            self.registry.end(&self.id, TransactionEnd::StreamLost);
+        }
+    }
+}
+
+impl std::fmt::Debug for StatementTurn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StatementTurn")
+            .field("transaction", &self.id)
+            .field("held", &self.held.is_some())
+            .finish()
+    }
+}
+
 /// A context removed to commit it.
 struct Finished {
     state: TransactionState,
@@ -598,7 +665,7 @@ impl Database {
 
     /// The open transactions this database holds, for introspection.
     pub fn transactions_view(&self) -> &dyn TransactionsView {
-        &self.interactive
+        &*self.interactive
     }
 
     /// Whether this database holds an open interactive transaction, which
@@ -871,6 +938,27 @@ impl Database {
         params: Option<HashMap<String, coordinode_core::graph::types::Value>>,
         options: &StatementOptions,
     ) -> Result<Vec<Row>, DatabaseError> {
+        let (rows, turn) = self.execute_in_transaction_held(id, query, params, options)?;
+        turn.settle()?;
+        Ok(rows)
+    }
+
+    /// [`Self::execute_in_transaction_with`] for a caller whose answer can
+    /// still be cut after the statement ran: the statement keeps its
+    /// transaction's turn until the caller settles the returned
+    /// [`StatementTurn`] once its answer is delivered whole, and the
+    /// transaction is abandoned if it is dropped instead.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::execute_in_transaction_with`].
+    pub fn execute_in_transaction_held(
+        &self,
+        id: TransactionId,
+        query: &str,
+        params: Option<HashMap<String, coordinode_core::graph::types::Value>>,
+        options: &StatementOptions,
+    ) -> Result<(Vec<Row>, StatementTurn), DatabaseError> {
         let actor = host_actor(options.actor.as_ref());
         let params = params.filter(|p| !p.is_empty());
         let intent = crate::operation::statement_intent(query, params.as_ref());
@@ -912,7 +1000,14 @@ impl Database {
             .map_err(failed)?;
         let Some(mut state) = out_state else {
             self.interactive.end(&id, TransactionEnd::StatementFailed);
-            return Ok(rows);
+            return Ok((
+                rows,
+                StatementTurn {
+                    registry: Arc::clone(&self.interactive),
+                    id,
+                    held: None,
+                },
+            ));
         };
         // What it protected stays protected; the next statement reads for
         // update only when it says so.
@@ -928,8 +1023,16 @@ impl Database {
                 limit: self.max_interactive_txn_bytes as u64,
             }));
         }
-        self.interactive.check_in(&id, state, chain)?;
-        Ok(rows)
+        // The context stays out, and the turn with it, until the answer is
+        // settled.
+        Ok((
+            rows,
+            StatementTurn {
+                registry: Arc::clone(&self.interactive),
+                id,
+                held: Some((state, chain)),
+            },
+        ))
     }
 
     /// Commit an interactive transaction: validate the accumulated write
@@ -1252,6 +1355,12 @@ impl Database {
         id: TransactionId,
         options: &RollbackOptions<'_>,
     ) -> Result<(), DatabaseError> {
+        // A statement's answer did not reach its client: the transaction
+        // ends now, ahead of the commands queued behind that statement, a
+        // commit among them, and whatever that statement still holds.
+        if options.end == TransactionEnd::StreamLost {
+            return self.interactive.abandon(&id, &host_actor(options.actor));
+        }
         match self.interactive.take(
             &id,
             &host_actor(options.actor),

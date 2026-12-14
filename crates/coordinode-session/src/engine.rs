@@ -353,6 +353,19 @@ pub trait QueryCursor: Send {
     fn reads(&self) -> bool {
         false
     }
+
+    /// The answer is settled: every row went to its client and nothing cuts
+    /// it any more. A statement of a transaction holds the transaction's turn
+    /// until then, so a command pipelined behind it, a commit included, runs
+    /// only after its answer is whole; a cursor dropped unsettled leaves its
+    /// transaction abandoned.
+    ///
+    /// # Errors
+    ///
+    /// The transaction ended meanwhile and cannot continue.
+    fn settle(&mut self) -> Result<(), EngineError> {
+        Ok(())
+    }
 }
 
 /// The answer of [`QueryCursor::ready`].

@@ -388,6 +388,217 @@ async fn a_transactions_write_cut_by_its_time_is_never_committed() {
     handle.await.expect("session task");
 }
 
+/// One session stream driven by a test: its commands in, its events out.
+struct TestStream {
+    ops: tokio::sync::mpsc::Sender<(u64, SessionOp)>,
+    events: tokio::sync::mpsc::Receiver<(u64, SessionEvent)>,
+    run: tokio::task::JoinHandle<()>,
+}
+
+impl TestStream {
+    /// A stream of `manager` whose client has room for `room` events.
+    fn open(manager: &SessionManager, room: usize) -> Self {
+        let (ops, op_rx) = tokio::sync::mpsc::channel(8);
+        let (ev_tx, events) = tokio::sync::mpsc::channel(room);
+        let run = tokio::spawn(manager.open("test".into()).run(op_rx, ev_tx));
+        Self { ops, events, run }
+    }
+
+    async fn send(&self, request_id: u64, op: SessionOp) {
+        self.ops.send((request_id, op)).await.expect("send");
+    }
+
+    /// Read until each of `requests` has its terminal event, in whatever
+    /// order they come; rows of each are counted on the way.
+    async fn terminals(&mut self, requests: &[u64]) -> HashMap<u64, (usize, SessionEvent)> {
+        let mut rows: HashMap<u64, usize> = HashMap::new();
+        let mut ended = HashMap::new();
+        tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            while ended.len() < requests.len() {
+                let (request, event) = self.events.recv().await.expect("an event");
+                if !requests.contains(&request) {
+                    continue;
+                }
+                match event {
+                    SessionEvent::Rows { rows: batch } => {
+                        *rows.entry(request).or_default() += batch.len();
+                    }
+                    SessionEvent::CursorOpen { .. } => {}
+                    terminal => {
+                        let seen = rows.get(&request).copied().unwrap_or(0);
+                        ended.insert(request, (seen, terminal));
+                    }
+                }
+            }
+        })
+        .await
+        .expect("every request answered");
+        ended
+    }
+
+    async fn close(mut self) {
+        drop(self.ops);
+        while self.events.recv().await.is_some() {}
+        self.run.await.expect("session task");
+    }
+}
+
+/// A transaction's write and its commit sent one after the other, the
+/// commit before the client reads anything of the write's answer, as the
+/// session lets a client pipeline them. The commit waits at the
+/// transaction's owner until the write's answer is settled:
+/// - the write's answer cut by its time ends the transaction, so the commit
+///   is refused and nothing of the write is committed;
+/// - the write's answer read whole lets the commit through.
+///
+/// Its commit sent on another stream of the same transaction waits the same
+/// way. Before, the write handed its turn on as soon as it ran, so the
+/// commit applied the write while its answer still waited for the client,
+/// and the answer was then cut.
+async fn a_commit_pipelined_behind_a_write_waits_for_its_answer(cut: bool, other_stream: bool) {
+    const ROWS: usize = 8 * 1024;
+    const TIMEOUT: std::time::Duration = std::time::Duration::from_millis(300);
+    let label = format!("Pipe{}{}", u8::from(cut), u8::from(other_stream));
+    let database = seeded_db(0);
+    let manager = SessionManager::new(
+        Arc::new(DatabaseCursorEngine::new(Arc::clone(&database))),
+        Arc::new(coordinode_session::SessionRegistry::new()),
+    );
+    // Room for two events, the cursor's opening and its first rows: a client
+    // that does not read holds the answer back there.
+    let mut writer = TestStream::open(&manager, 2);
+    let mut committer = other_stream.then(|| TestStream::open(&manager, 8));
+    let transaction = coordinode_embed::db::draw_transaction_id();
+    writer
+        .send(
+            1,
+            SessionOp::Begin {
+                transaction,
+                operation: None,
+            },
+        )
+        .await;
+    let sent = std::time::Instant::now();
+    writer
+        .send(
+            2,
+            SessionOp::Execute {
+                query: format!(
+                    "CREATE (n:{label} {{k: 1}}) WITH n UNWIND range(1, {ROWS}) AS i RETURN i"
+                ),
+                params: HashMap::new(),
+                transaction: Some(transaction),
+                settings: ConnectionSettings {
+                    statement_timeout: cut.then_some(
+                        coordinode_core::txn::command::StatementTimeout::Limit(TIMEOUT),
+                    ),
+                    ..ConnectionSettings::default()
+                },
+                source: None,
+                operation: None,
+                for_update: false,
+            },
+        )
+        .await;
+    let commit = SessionOp::Commit {
+        transaction,
+        operation: None,
+        expect: Vec::new(),
+        overlap_wait: None,
+    };
+    match committer.as_ref() {
+        // Pipelined on the same stream: its order there is the write's, then
+        // the commit's.
+        None => writer.send(3, commit).await,
+        // Another stream joins once the write has run: its cursor is open.
+        Some(committer) => {
+            match writer.events.recv().await.expect("an event") {
+                (2, SessionEvent::CursorOpen { .. }) => {}
+                other => panic!("the write's cursor opens first, got {other:?}"),
+            }
+            committer.send(3, commit).await;
+        }
+    }
+    // The write's answer waits for its client past the statement's time.
+    tokio::time::sleep_until(tokio::time::Instant::from_std(sent + 2 * TIMEOUT)).await;
+
+    let (write, committed) = match committer.as_mut() {
+        None => {
+            let mut ended = writer.terminals(&[2, 3]).await;
+            (
+                ended.remove(&2).expect("the write"),
+                ended.remove(&3).expect("the commit"),
+            )
+        }
+        Some(committer) => {
+            let write = writer.terminals(&[2]).await.remove(&2).expect("the write");
+            let committed = committer
+                .terminals(&[3])
+                .await
+                .remove(&3)
+                .expect("the commit");
+            (write, committed)
+        }
+    };
+    let written = database
+        .write()
+        .execute_cypher(&format!("MATCH (n:{label}) RETURN n.k AS k"))
+        .expect("read")
+        .len();
+    if cut {
+        assert!(
+            matches!(&write.1, SessionEvent::Error(failure)
+                if failure.code == coordinode_session::ErrorCode::DeadlineExceeded),
+            "the write's answer is cut by its time after {} rows: {:?}",
+            write.0,
+            write.1
+        );
+        assert!(
+            matches!(committed.1, SessionEvent::Error(_)),
+            "the commit behind it is refused: {:?}",
+            committed.1
+        );
+        assert_eq!(written, 0, "nothing of the cut write is committed");
+    } else {
+        assert!(
+            matches!(write.1, SessionEvent::CursorEnd { .. }) && write.0 == ROWS,
+            "the write's answer is read whole: {} rows, {:?}",
+            write.0,
+            write.1
+        );
+        assert!(
+            matches!(committed.1, SessionEvent::Committed { .. }),
+            "the commit behind it goes through: {:?}",
+            committed.1
+        );
+        assert_eq!(written, 1, "the write is committed once");
+    }
+    writer.close().await;
+    if let Some(committer) = committer {
+        committer.close().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_commit_pipelined_behind_a_cut_write_is_refused() {
+    a_commit_pipelined_behind_a_write_waits_for_its_answer(true, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_commit_pipelined_behind_a_write_read_whole_goes_through() {
+    a_commit_pipelined_behind_a_write_waits_for_its_answer(false, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_commit_on_another_stream_behind_a_cut_write_is_refused() {
+    a_commit_pipelined_behind_a_write_waits_for_its_answer(true, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_commit_on_another_stream_behind_a_write_read_whole_goes_through() {
+    a_commit_pipelined_behind_a_write_waits_for_its_answer(false, true).await;
+}
+
 #[tokio::test]
 async fn session_core_streams_keyset_cursor_open_rows_end() {
     // The real keyset cursor, driven through the session core, must stream a

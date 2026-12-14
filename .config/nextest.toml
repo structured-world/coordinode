@@ -36,8 +36,8 @@ default-filter = '''not (
   + binary(shutdown_without_quorum) + binary(derived_index) + binary(jepsen)
   + binary(standalone_growth) + binary(node_identity)
   + binary(cluster_vector_replication) + binary(restore_in_a_group)
-  + binary(write_forwarding) + binary(version_moves) + binary(disk_stall)
-  + binary(hosted_groups) + binary(out_of_space) + binary(replicated)
+  + binary(write_forwarding) + binary(session_answer_time) + binary(version_moves)
+  + binary(disk_stall) + binary(hosted_groups) + binary(out_of_space) + binary(replicated)
   + binary(nearest_reads)
   + test(/a_power_cut_/)
   + binary_id(coordinode-storage::mixed_io_stress)
@@ -180,12 +180,12 @@ period = "30s"
 # schedule. First matching override wins, so this one precedes the general one.
 [[profile.default.overrides]]
 platform = 'cfg(target_os = "macos")'
-filter = "binary(raft_cluster) + binary(cluster) + binary(follower_reads) + binary(shutdown_without_quorum) + binary(derived_index) + binary(jepsen) + binary(standalone_growth) + binary(node_identity) + binary(cluster_vector_replication) + binary(restore_in_a_group) + binary(write_forwarding) + binary(version_moves) + binary(disk_stall) + binary(hosted_groups) + binary(out_of_space) + binary(replicated) + binary(nearest_reads)"
+filter = "binary(raft_cluster) + binary(cluster) + binary(follower_reads) + binary(shutdown_without_quorum) + binary(derived_index) + binary(jepsen) + binary(standalone_growth) + binary(node_identity) + binary(cluster_vector_replication) + binary(restore_in_a_group) + binary(write_forwarding) + binary(session_answer_time) + binary(version_moves) + binary(disk_stall) + binary(hosted_groups) + binary(out_of_space) + binary(replicated) + binary(nearest_reads)"
 threads-required = "num-test-threads"
 test-group = "raft-cluster"
 
 [[profile.default.overrides]]
-filter = "binary(raft_cluster) + binary(cluster) + binary(follower_reads) + binary(shutdown_without_quorum) + binary(derived_index) + binary(jepsen) + binary(standalone_growth) + binary(node_identity) + binary(cluster_vector_replication) + binary(restore_in_a_group) + binary(write_forwarding) + binary(version_moves) + binary(disk_stall) + binary(hosted_groups) + binary(out_of_space) + binary(replicated) + binary(nearest_reads)"
+filter = "binary(raft_cluster) + binary(cluster) + binary(follower_reads) + binary(shutdown_without_quorum) + binary(derived_index) + binary(jepsen) + binary(standalone_growth) + binary(node_identity) + binary(cluster_vector_replication) + binary(restore_in_a_group) + binary(write_forwarding) + binary(session_answer_time) + binary(version_moves) + binary(disk_stall) + binary(hosted_groups) + binary(out_of_space) + binary(replicated) + binary(nearest_reads)"
 threads-required = 3
 test-group = "raft-cluster"
 
@@ -210,7 +210,7 @@ max-threads = 4
 [profile.cluster]
 fail-fast = false
 leak-timeout = "1s"
-default-filter = "binary(raft_cluster) + binary(cluster) + binary(follower_reads) + binary(shutdown_without_quorum) + binary(derived_index) + binary(jepsen) + binary(standalone_growth) + binary(node_identity) + binary(cluster_vector_replication) + binary(restore_in_a_group) + binary(write_forwarding) + binary(version_moves) + binary(disk_stall) + binary(hosted_groups) + binary(out_of_space) + binary(replicated) + binary(nearest_reads)"
+default-filter = "binary(raft_cluster) + binary(cluster) + binary(follower_reads) + binary(shutdown_without_quorum) + binary(derived_index) + binary(jepsen) + binary(standalone_growth) + binary(node_identity) + binary(cluster_vector_replication) + binary(restore_in_a_group) + binary(write_forwarding) + binary(session_answer_time) + binary(version_moves) + binary(disk_stall) + binary(hosted_groups) + binary(out_of_space) + binary(replicated) + binary(nearest_reads)"
 
 [profile.cluster.slow-timeout]
 period = "30s"
@@ -237,7 +237,7 @@ period = "60s"
 path = "junit.xml"
 
 [[profile.ci.overrides]]
-filter = "binary(raft_cluster) + binary(cluster) + binary(follower_reads) + binary(shutdown_without_quorum) + binary(derived_index) + binary(jepsen) + binary(standalone_growth) + binary(node_identity) + binary(cluster_vector_replication) + binary(restore_in_a_group) + binary(write_forwarding) + binary(version_moves) + binary(disk_stall) + binary(hosted_groups) + binary(out_of_space) + binary(replicated) + binary(nearest_reads)"
+filter = "binary(raft_cluster) + binary(cluster) + binary(follower_reads) + binary(shutdown_without_quorum) + binary(derived_index) + binary(jepsen) + binary(standalone_growth) + binary(node_identity) + binary(cluster_vector_replication) + binary(restore_in_a_group) + binary(write_forwarding) + binary(session_answer_time) + binary(version_moves) + binary(disk_stall) + binary(hosted_groups) + binary(out_of_space) + binary(replicated) + binary(nearest_reads)"
 threads-required = 3
 test-group = "raft-cluster"
 

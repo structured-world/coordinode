@@ -482,8 +482,9 @@ pub struct Database {
     plan_cache: Arc<PlanCache>,
     /// Open interactive multi-statement transactions held by this member, and
     /// the leadership tenure they belong to. Ephemeral and never replicated:
-    /// durability happens only at the commit.
-    interactive: interactive::Registry,
+    /// durability happens only at the commit. Shared with the statements
+    /// whose answers still hold their transaction's turn.
+    interactive: Arc<interactive::Registry>,
     /// Idle timeout for interactive transactions: an open
     /// transaction with no activity for this long is auto-rolled-back (it pins
     /// an MVCC snapshot + buffers memory). Set by the server from the
@@ -1706,7 +1707,9 @@ impl Database {
             // bound prevents unbounded growth on adversarial inputs
             // that produce a fresh query string per call.
             plan_cache: Arc::new(PlanCache::new(1024)),
-            interactive: interactive::Registry::new(Self::DEFAULT_INTERACTIVE_TXN_IDLE_TIMEOUT),
+            interactive: Arc::new(interactive::Registry::new(
+                Self::DEFAULT_INTERACTIVE_TXN_IDLE_TIMEOUT,
+            )),
             interactive_idle_timeout: Self::DEFAULT_INTERACTIVE_TXN_IDLE_TIMEOUT,
             autocommit_attempts: Self::DEFAULT_AUTOCOMMIT_ATTEMPTS,
             autocommit_backoff: Self::DEFAULT_AUTOCOMMIT_BACKOFF,
@@ -3934,7 +3937,7 @@ impl Database {
                 scan_paging: scan_paging.clone(),
                 scan_row_cap: None,
                 operations: self.operations.as_deref(),
-                transactions: Some(&self.interactive),
+                transactions: Some(&*self.interactive),
                 adaptive: self.adaptive_config.clone(),
                 dedup_varlen_targets: false,
                 snapshot_ts: named_read_ts,
@@ -5377,7 +5380,8 @@ pub use coordinode_storage::blob::gc::{
 pub use error::{DatabaseError, PeerFailure, ReadFenceFailure, StorageFailure};
 pub use fields::FieldDictionary;
 pub use interactive::{
-    CommitOptions, RollbackOptions, TransactionEnd, TransactionOptions, draw_transaction_id,
+    CommitOptions, RollbackOptions, StatementTurn, TransactionEnd, TransactionOptions,
+    draw_transaction_id,
 };
 pub use namespaces::NamespaceInfo;
 pub use node_cut::{NodeCut, NodeCutBatch, NodeCutPage};

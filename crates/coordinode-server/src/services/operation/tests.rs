@@ -191,6 +191,8 @@ async fn a_repeated_commit_answers_with_the_outcome() {
             &coordinode_core::budget::CancelFlag::new(),
         )
         .unwrap();
+    // Answered and settled, as a session settles an answer it delivered:
+    // the transaction's turn passes on to its commit.
     s.session
         .open_cursor(
             "CREATE (:Purchase {k: 1})",
@@ -207,6 +209,8 @@ async fn a_repeated_commit_answers_with_the_outcome() {
             &coordinode_core::budget::CancelFlag::new(),
             None,
         )
+        .unwrap()
+        .settle()
         .unwrap();
     let commit = || {
         s.session

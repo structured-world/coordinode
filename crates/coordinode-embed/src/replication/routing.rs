@@ -979,12 +979,26 @@ enum Room {
 struct Running {
     cancel: CancelFlag,
     credit: Arc<Credit>,
+    /// A statement of a transaction whose answer ended: the transaction's
+    /// turn, held until the ingress lets the call go, or until the session
+    /// ends: an answer delivered whole leaves no statement running.
+    turn: Option<crate::db::StatementTurn>,
 }
 
 impl Running {
     fn stop(&self) {
         self.cancel.cancel();
         self.credit.close();
+    }
+}
+
+/// Pass on the transaction turn a statement's settled answer held. One whose
+/// transaction ended meanwhile has nothing to pass on.
+fn settle(turn: Option<crate::db::StatementTurn>) {
+    if let Some(turn) = turn
+        && let Err(err) = turn.settle()
+    {
+        tracing::debug!(%err, "a settled statement's transaction already ended");
     }
 }
 
@@ -1010,8 +1024,19 @@ impl<E> Drop for ServedSession<E> {
     /// when its task is dropped unfinished, as a runtime shutting down drops
     /// it; a statement left waiting for credit would otherwise never return.
     fn drop(&mut self) {
-        for (_, running) in self.commands.running.lock().drain() {
+        let drained: Vec<Running> = self
+            .commands
+            .running
+            .lock()
+            .drain()
+            .map(|(_, running)| running)
+            .collect();
+        for mut running in drained {
             running.stop();
+            // An answer that ended there was delivered whole: its statement
+            // no longer runs, and an ingress that cut it abandoned the
+            // transaction before letting the call go. Its turn passes on.
+            settle(running.turn.take());
         }
     }
 }
@@ -1091,7 +1116,14 @@ impl<E: CommandExecutor> ServedSession<E> {
                 return;
             }
             Some(R::Cancel(_)) => {
-                if let Some(running) = self.commands.running.lock().get(&call) {
+                let mut running = self.commands.running.lock();
+                // After its end the ingress has settled the answer: the
+                // statement's transaction turn passes on.
+                if running.get(&call).is_some_and(|r| r.turn.is_some()) {
+                    let turn = running.remove(&call).and_then(|r| r.turn);
+                    drop(running);
+                    settle(turn);
+                } else if let Some(running) = running.get(&call) {
                     running.stop();
                 }
                 return;
@@ -1212,6 +1244,7 @@ impl<E: CommandExecutor> SessionCommands<E> {
             Running {
                 cancel: cancel.clone(),
                 credit: Arc::clone(&credit),
+                turn: None,
             },
         );
         Some((cancel, credit))
@@ -1456,8 +1489,30 @@ impl<E: CommandExecutor> SessionCommands<E> {
                 // point but the rollback of an abandoned transaction, one per
                 // statement that just gave its slot back.
                 drop(slot);
-                let delivered = answer.finish(result);
-                running.lock().remove(&call);
+                let (delivered, turn) = answer.finish(result);
+                {
+                    let mut calls = running.lock();
+                    match turn {
+                        // The answer ended there: the transaction's turn is
+                        // held until the ingress settles it and lets the call
+                        // go. Let go already, it passes on now.
+                        Some(turn) if delivered => match calls.get_mut(&call) {
+                            Some(entry) if !entry.cancel.is_cancelled() => {
+                                entry.turn = Some(turn);
+                            }
+                            _ => {
+                                calls.remove(&call);
+                                drop(calls);
+                                settle(Some(turn));
+                            }
+                        },
+                        // Not delivered: dropped, the turn abandons the
+                        // transaction.
+                        _ => {
+                            calls.remove(&call);
+                        }
+                    }
+                }
                 if !delivered {
                     tracing::debug!("a routed statement's ingress left before its answer");
                     if let Some(rollback) = abandon {
@@ -1536,6 +1591,9 @@ pub struct AnswerWriter {
     read_until: Option<std::time::Instant>,
     /// The read's time ran out while its answer waited for credit.
     out_of_time: bool,
+    /// A statement of a transaction: its transaction's turn, which the
+    /// answer holds until its ingress settles it.
+    turn: Option<crate::db::StatementTurn>,
 }
 
 impl AnswerWriter {
@@ -1549,7 +1607,15 @@ impl AnswerWriter {
             broken: None,
             read_until: None,
             out_of_time: false,
+            turn: None,
         }
+    }
+
+    /// The answer is a transaction statement's, holding `turn`: the commands
+    /// behind the statement wait until the ingress settles the answer, and a
+    /// transaction whose answer is not delivered is abandoned.
+    pub(crate) fn hold(&mut self, turn: crate::db::StatementTurn) {
+        self.turn = Some(turn);
     }
 
     /// The answer is a read's, which ends at `until`: its rows wait for the
@@ -1659,8 +1725,23 @@ impl AnswerWriter {
     /// End the answer with the statement's `result`: its statistics after
     /// the last rows, or its failure after the rows already written, which
     /// stay delivered. `false` when the ingress left before it had all of
-    /// it.
-    fn finish(mut self, result: Result<RoutedStats, DatabaseError>) -> bool {
+    /// it. With it, the transaction turn the answer holds, for a statement
+    /// of a transaction whose answer was delivered whole; any other is
+    /// dropped here, which abandons its transaction.
+    fn finish(
+        mut self,
+        result: Result<RoutedStats, DatabaseError>,
+    ) -> (bool, Option<crate::db::StatementTurn>) {
+        let turn = self.turn.take();
+        // A broken answer is no answer: its ingress cannot know what the
+        // statement did.
+        let whole = self.broken.is_none();
+        let delivered = self.end(result);
+        (delivered, turn.filter(|_| delivered && whole))
+    }
+
+    /// [`Self::finish`] without the turn.
+    fn end(mut self, result: Result<RoutedStats, DatabaseError>) -> bool {
         // A read cut short by its time is not a complete answer, whatever
         // its statement returned.
         let result = if self.out_of_time && result.is_ok() {
@@ -1875,11 +1956,13 @@ impl CommandRouter {
     ) -> Result<RoutedRows, DatabaseError> {
         let deadline = statement.deadline;
         let namespace = statement.namespace.clone();
+        let releases = statement.transaction.is_some();
         let mut call = self.start(
             wire::routed_request::Request::Execute(Box::new(statement_to_wire(statement)?)),
             namespace,
             deadline,
         )?;
+        call.releases = releases;
         // The answer opens with its columns, after the admission of a
         // transaction's statement and unless the statement failed. What
         // came in the same frame after them is the start of the rows.
@@ -2211,6 +2294,7 @@ impl Session {
             replies,
             deadline: deadline.map(|d| tokio::time::Instant::now() + d),
             open: statement,
+            releases: false,
         };
         self.requests
             .send(wire::RoutedRequest {
@@ -2253,6 +2337,11 @@ struct Call {
     /// A statement whose answer has not ended: leaving it cancels it at the
     /// member.
     open: bool,
+    /// A statement of a transaction: the member holds the transaction's turn
+    /// until this side lets the call go, after its answer is settled here
+    /// or its transaction abandoned, so leaving it releases the call at the
+    /// member even after its end.
+    releases: bool,
 }
 
 impl Call {
@@ -2361,7 +2450,11 @@ impl Call {
 impl Drop for Call {
     fn drop(&mut self) {
         self.session.waiting.lock().calls.remove(&self.id);
-        if self.open {
+        // Before its end the Cancel stops the statement; after it, it lets
+        // the member pass the statement's transaction turn on. A caller that
+        // did not settle the answer abandons the transaction before it lets
+        // the call go.
+        if self.open || self.releases {
             self.session.send(
                 self.id,
                 wire::routed_request::Request::Cancel(wire::RoutedCancel {}),
