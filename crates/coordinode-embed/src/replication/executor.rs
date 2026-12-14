@@ -117,8 +117,9 @@ const ANSWER_PAGE: usize = 1024;
 ///
 /// # Errors
 ///
-/// What a page failed with, or the statement's deadline or cancellation
-/// between pages.
+/// What a page failed with, the statement's own memory limit, deadline and
+/// cancellation included: its pages share the one budget it was admitted
+/// with.
 pub fn write_paged(
     database: &RwLock<Database>,
     actor: &ActingContext,
@@ -128,8 +129,6 @@ pub fn write_paged(
     admitted: &Admitted,
     answer: &mut AnswerWriter,
 ) -> Result<RoutedStats, DatabaseError> {
-    use coordinode_core::budget::BudgetStop;
-
     let mut read_ts = admitted.read_concern.at_timestamp;
     let mut resume = None;
     let mut columns: Option<Vec<String>> = None;
@@ -138,20 +137,10 @@ pub fn write_paged(
     // `busy` is the pages' engine time.
     let mut advice = None;
     let mut busy = std::time::Duration::ZERO;
+    // The statement's one budget for all its pages: its memory limit, its
+    // deadline and its cancel, as when it runs in one call.
+    let budget = database.read().statement_budget(&admitted.options())?;
     loop {
-        if admitted
-            .cancel
-            .as_ref()
-            .is_some_and(CancelFlag::is_cancelled)
-        {
-            return Err(DatabaseError::Budget(BudgetStop::Cancelled));
-        }
-        if admitted
-            .deadline
-            .is_some_and(|deadline| std::time::Instant::now() >= deadline)
-        {
-            return Err(DatabaseError::Budget(BudgetStop::Deadline));
-        }
         // The paging call takes the parameters by value for every page.
         let started = std::time::Instant::now();
         let mut page = database.read().execute_cypher_paged_as(
@@ -162,6 +151,7 @@ pub fn write_paged(
             admitted.read_concern.after_ts,
             resume.take(),
             ANSWER_PAGE,
+            Some(std::sync::Arc::clone(&budget)),
         )?;
         busy += started.elapsed();
         read_ts = Some(page.read_ts);

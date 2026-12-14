@@ -3231,7 +3231,7 @@ impl Database {
         resume: Option<Vec<u8>>,
         limit: usize,
     ) -> Result<PagedCypherResult, DatabaseError> {
-        self.execute_cypher_paged_as(None, query, params, read_ts, None, resume, limit)
+        self.execute_cypher_paged_as(None, query, params, read_ts, None, resume, limit, None)
     }
 
     /// [`Self::execute_cypher_paged`] acting for `actor`: every page is read
@@ -3239,12 +3239,18 @@ impl Database {
     /// (`read_ts = None`) bound by the causal `not_below` reads a view holding
     /// every commit at or below it, or is refused before it reads anything.
     ///
+    /// `budget` is the statement's own, from [`Self::statement_budget`] for
+    /// the options it was admitted with, built once and passed to every page:
+    /// its memory limit, its one deadline and its cancel hold for the whole
+    /// cursor. `None` runs each page under the database's defaults.
+    ///
     /// # Errors
     ///
     /// As [`Self::execute_cypher_paged`];
     /// [`DatabaseError::AccessRefused`] for a principal holding no right on
     /// the namespace when a page is read; [`DatabaseError::ReadNotReady`]
-    /// when the view a first page would pin is below `not_below`.
+    /// when the view a first page would pin is below `not_below`;
+    /// [`DatabaseError::Budget`] when a page passes the statement's budget.
     #[allow(clippy::too_many_arguments)]
     pub fn execute_cypher_paged_as(
         &self,
@@ -3255,6 +3261,7 @@ impl Database {
         not_below: Option<u64>,
         resume: Option<Vec<u8>>,
         limit: usize,
+        budget: Option<Arc<coordinode_core::budget::QueryBudget>>,
     ) -> Result<PagedCypherResult, DatabaseError> {
         let actor = self.statement_principal(actor)?;
         // Pin the snapshot once; later pages re-pin to the same timestamp. A
@@ -3295,7 +3302,7 @@ impl Database {
             vector_consistency: self.vector_consistency,
             vector_build_wait: self.vector_build_wait,
             after_commit_generation: 0,
-            budget: self.default_budget(),
+            budget: budget.unwrap_or_else(|| self.default_budget()),
             operation: None,
             actor,
         };
@@ -5242,6 +5249,21 @@ impl Database {
             (Some(own), Some(deadline)) => Some(own.min(deadline)),
             (own, deadline) => own.or(deadline),
         }
+    }
+
+    /// The budget of a statement run under `options`, for a caller that runs
+    /// one statement in several calls (a cursor's pages): its own memory
+    /// limit or the database's, the earlier of its deadline and its timeout
+    /// counted from now, and its cancel.
+    ///
+    /// # Errors
+    ///
+    /// [`DatabaseError`] for a memory limit the database refuses.
+    pub fn statement_budget(
+        &self,
+        options: &StatementOptions,
+    ) -> Result<Arc<coordinode_core::budget::QueryBudget>, DatabaseError> {
+        self.options_budget(options)
     }
 
     /// The budget of a statement run under `options`: its own memory limit

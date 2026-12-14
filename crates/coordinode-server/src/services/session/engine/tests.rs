@@ -1620,3 +1620,109 @@ async fn a_session_read_by_table_key_reads_the_row_not_the_table() {
     );
     assert!(pages > 1, "a partial key is paged as a scan: {pages}");
 }
+
+/// A database holding `:Big` nodes two keyset pages wide, each page well
+/// past one MiB, behind the shared lock the cursor engine expects.
+fn big_pages_db() -> Arc<RwLock<Database>> {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut db = Database::open(dir.path()).expect("open");
+    db.execute_cypher_with_params(
+        &format!(
+            "UNWIND range(1, {}) AS i CREATE (:Big {{i: i, p: $p}})",
+            2 * KEYSET_PAGE
+        ),
+        HashMap::from([("p".to_string(), Value::String("x".repeat(2048)))]),
+    )
+    .expect("seed");
+    // The path stays alive for the test; the OS reclaims it on exit.
+    std::mem::forget(dir);
+    Arc::new(RwLock::new(db))
+}
+
+/// A Session read paged by a keyset cursor runs under its statement's own
+/// memory limit, as the same read in one unary call does: with a limit one
+/// page cannot fit in, both are refused for memory. Before, the cursor's
+/// pages ran under the database's default limit and the read was answered.
+#[test]
+fn a_paged_session_read_keeps_its_own_memory_limit() {
+    use coordinode_core::budget::BudgetStop;
+
+    const LIMIT: u64 = 1 << 20;
+    const QUERY: &str = "MATCH (n:Big) RETURN n.p AS p";
+    let database = big_pages_db();
+    assert!(database.read().keyset_pageable(QUERY), "a paged read");
+
+    let single = database.read().execute_cypher_shared_with(
+        QUERY,
+        None,
+        None,
+        &coordinode_embed::db::StatementOptions {
+            query_memory_limit: Some(LIMIT),
+            ..coordinode_embed::db::StatementOptions::default()
+        },
+    );
+    assert!(
+        matches!(
+            single,
+            Err(DatabaseError::Budget(BudgetStop::Memory {
+                limit: LIMIT,
+                ..
+            }))
+        ),
+        "the read in one call is refused for memory: {single:?}"
+    );
+
+    let settings = ConnectionSettings {
+        query_memory_limit: Some(LIMIT),
+        ..ConnectionSettings::default()
+    };
+    let opened = DatabaseCursorEngine::new(Arc::clone(&database)).open_cursor(
+        QUERY,
+        HashMap::new(),
+        None,
+        &settings,
+        None,
+        None,
+        &CancelFlag::new(),
+        std::time::Instant::now(),
+    );
+    let refused = match opened {
+        Err(e) => Some(e),
+        Ok(mut cursor) => cursor.next_batch(4 * KEYSET_PAGE).err(),
+    };
+    let refused = refused.expect("the paged read is refused under its own limit");
+    assert!(
+        refused.0.message.contains("memory"),
+        "refused for memory: {refused:?}"
+    );
+}
+
+/// A Session read paged by a keyset cursor stops on its statement's cancel
+/// inside the pages that follow its admission: cancelled once its first page
+/// is read, the next page is refused as cancelled, not read on.
+#[test]
+fn a_paged_session_read_stops_on_its_cancel_after_its_first_page() {
+    const QUERY: &str = "MATCH (n:Big) RETURN n.p AS p";
+    let database = big_pages_db();
+    let cancel = CancelFlag::new();
+    let mut cursor = DatabaseCursorEngine::new(Arc::clone(&database))
+        .open_cursor(
+            QUERY,
+            HashMap::new(),
+            None,
+            &unset(),
+            None,
+            None,
+            &cancel,
+            std::time::Instant::now(),
+        )
+        .expect("open, its first page read");
+    cancel.cancel();
+    let refused = cursor
+        .next_batch(4 * KEYSET_PAGE)
+        .expect_err("the page after the cancel is refused");
+    assert!(
+        refused.0.message.to_lowercase().contains("cancel"),
+        "refused as cancelled: {refused:?}"
+    );
+}

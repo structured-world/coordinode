@@ -802,6 +802,13 @@ impl DatabaseCursorEngine {
             // The cursor pins the latest complete snapshot; one below a causal
             // bound is refused before its first page, never served from
             // before it.
+            // The statement's one budget for all its pages: its memory limit,
+            // its deadline and its cancel, as when it runs in one call.
+            let budget = self
+                .database()
+                .read()
+                .statement_budget(&admitted.options())
+                .map_err(engine_error)?;
             let cursor = KeysetCursor::open(
                 Arc::clone(self.database()),
                 query.to_string(),
@@ -810,6 +817,7 @@ impl DatabaseCursorEngine {
                 admitted.read_concern.at_timestamp,
                 admitted.read_concern.after_ts,
                 fenced,
+                budget,
             )?;
             // Counted at its first page; later pages are served as the
             // client asks for them.
@@ -1106,12 +1114,16 @@ struct KeysetCursor {
     fenced: SessionStats,
     /// Time spent reading pages so far.
     busy: std::time::Duration,
+    /// The statement's budget, shared by every page it reads.
+    budget: Arc<coordinode_core::budget::QueryBudget>,
 }
 
 impl KeysetCursor {
     /// Open the cursor, prefetching pages until the first row is found (so the
     /// column header is known) or the scan is exhausted. `at` pins the scan to
-    /// that snapshot; `None` pins a fresh one.
+    /// that snapshot; `None` pins a fresh one. `budget` is the statement's
+    /// own, which every page reads under.
+    #[allow(clippy::too_many_arguments)]
     fn open(
         database: Arc<RwLock<Database>>,
         query: String,
@@ -1120,6 +1132,7 @@ impl KeysetCursor {
         at: Option<u64>,
         not_below: Option<u64>,
         fenced: SessionStats,
+        budget: Arc<coordinode_core::budget::QueryBudget>,
     ) -> Result<Self, EngineError> {
         let mut cursor = Self {
             database,
@@ -1136,6 +1149,7 @@ impl KeysetCursor {
             stats: fenced.clone(),
             fenced,
             busy: std::time::Duration::ZERO,
+            budget,
         };
         // Drive the scan until columns are established. A heavy Filter can empty
         // a leading page while later pages still produce rows, so loop rather
@@ -1163,6 +1177,7 @@ impl KeysetCursor {
                 self.not_below,
                 self.resume.clone(),
                 KEYSET_PAGE,
+                Some(Arc::clone(&self.budget)),
             )
             .map_err(engine_error)?;
         self.busy += started.elapsed();

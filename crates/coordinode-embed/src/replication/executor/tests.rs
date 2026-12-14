@@ -68,6 +68,84 @@ fn a_paged_routed_read_below_its_bound_is_refused_before_any_page() {
     );
 }
 
+/// A routed read answered page by page runs each page under its statement's
+/// own memory limit, as the same read run in one call does: with a limit one
+/// page of the read cannot fit in, it is refused for memory, not read under
+/// the database's larger default.
+#[test]
+fn a_paged_routed_read_runs_its_pages_under_its_own_memory_limit() {
+    use coordinode_core::graph::types::Value;
+    use coordinode_core::txn::read_concern::ReadConcern;
+
+    const LIMIT: u64 = 1 << 20;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let database = RwLock::new(Database::open(dir.path()).expect("open"));
+    database
+        .write()
+        .execute_cypher_with_params(
+            "UNWIND range(1, 2048) AS i CREATE (:Big {i: i, p: $p})",
+            HashMap::from([("p".to_string(), Value::String("x".repeat(2048)))]),
+        )
+        .expect("nodes two pages wide, each page past the limit");
+    let query = "MATCH (n:Big) RETURN n.p AS p";
+    assert!(database.read().keyset_pageable(query), "a paged read");
+
+    let single = database.read().execute_cypher_shared_with(
+        query,
+        None,
+        None,
+        &crate::db::StatementOptions {
+            query_memory_limit: Some(LIMIT),
+            ..crate::db::StatementOptions::default()
+        },
+    );
+    assert!(
+        matches!(
+            single,
+            Err(DatabaseError::Budget(BudgetStop::Memory {
+                limit: LIMIT,
+                ..
+            }))
+        ),
+        "the read in one call is refused for memory: {single:?}"
+    );
+
+    let admitted = super::super::admission::Admitted {
+        read_concern: ReadConcern::default(),
+        write_concern: None,
+        vector_consistency: None,
+        vector_build_wait: None,
+        query_memory_limit: Some(LIMIT),
+        deadline: None,
+        cancel: None,
+        operation: None,
+        applied_index: 0,
+        history: None,
+        served_by_leader: true,
+        read_as_of_ts: 0,
+    };
+    let mut answer = AnswerWriter::unread();
+    let read = super::write_paged(
+        &database,
+        &ActingContext::Trusted,
+        query,
+        None,
+        None,
+        &admitted,
+        &mut answer,
+    );
+    assert!(
+        matches!(
+            read,
+            Err(DatabaseError::Budget(BudgetStop::Memory {
+                limit: LIMIT,
+                ..
+            }))
+        ),
+        "the paged read is refused for memory under its own limit: {read:?}"
+    );
+}
+
 /// A routed transaction's first statement runs every stage on its member by
 /// the one end the member fixed when it arrived, never by the time the wire
 /// carried taken afresh. Here that end has already passed while the wire
