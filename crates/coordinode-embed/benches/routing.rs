@@ -17,7 +17,7 @@ use std::alloc::System;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use coordinode_core::txn::command::{ActingContext, AdmissionSignal};
+use coordinode_core::txn::command::ActingContext;
 use coordinode_core::txn::read_concern::ReadConcernLevel;
 use coordinode_embed::db::draw_transaction_id;
 use coordinode_embed::replication::admission::Requested;
@@ -222,7 +222,6 @@ async fn transaction(member: &ReplicatedDatabase, k: usize) {
                 start: Some(TransactionStart::default()),
                 for_update: false,
             },
-            &AdmissionSignal::new(|| {}),
             &coordinode_core::budget::CancelFlag::new(),
             Placement::Anywhere,
         )
@@ -707,19 +706,11 @@ async fn slow_consumer(leader: &ReplicatedDatabase, follower: &ReplicatedDatabas
     );
     // Once whole first, so the storage's caches are warm and what follows
     // measures the answer, not the cache filling.
-    drop(
-        router
-            .execute(routed(), &AdmissionSignal::new(|| {}))
-            .await
-            .expect("warm-up"),
-    );
+    drop(router.execute(routed()).await.expect("warm-up"));
 
     let region = Region::new(GLOBAL);
     let start = Instant::now();
-    let mut rows = router
-        .execute_rows(routed(), &AdmissionSignal::new(|| {}))
-        .await
-        .expect("answering");
+    let mut rows = router.execute_rows(routed()).await.expect("answering");
     let mut read = 0;
     let mut slow_peak = 0;
     loop {
@@ -744,10 +735,7 @@ async fn slow_consumer(leader: &ReplicatedDatabase, follower: &ReplicatedDatabas
     // For scale: the same answer taken whole holds all of it at once.
     let region = Region::new(GLOBAL);
     let start = Instant::now();
-    let whole = router
-        .execute(routed(), &AdmissionSignal::new(|| {}))
-        .await
-        .expect("answer");
+    let whole = router.execute(routed()).await.expect("answer");
     println!(
         "whole answer collected at the ingress: rows={} elapsed={:?} heap held by it={} KiB",
         whole.rows.len(),

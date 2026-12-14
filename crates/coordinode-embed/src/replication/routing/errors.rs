@@ -215,7 +215,6 @@ fn end_reason(end: TransactionEnd) -> i32 {
         TransactionEnd::IdleCommitRefused => R::IdleCommitRefused,
         TransactionEnd::IdleCommitUnknown => R::IdleCommitUnknown,
         TransactionEnd::RolledBack => R::RolledBack,
-        TransactionEnd::StreamLost => R::StreamLost,
     }
     .into()
 }
@@ -820,7 +819,6 @@ fn transaction_end(end: i32) -> Result<TransactionEnd, String> {
         Ok(R::IdleCommitRefused) => TransactionEnd::IdleCommitRefused,
         Ok(R::IdleCommitUnknown) => TransactionEnd::IdleCommitUnknown,
         Ok(R::RolledBack) => TransactionEnd::RolledBack,
-        Ok(R::StreamLost) => TransactionEnd::StreamLost,
         _ => return Err(format!("a transaction end {end} this member does not know")),
     })
 }

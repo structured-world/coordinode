@@ -101,7 +101,7 @@ impl CursorEngine for MockEngine {
         &self,
         _query: &str,
         _params: HashMap<String, Value>,
-        transaction: Option<&InTransaction>,
+        _transaction: Option<&InTransaction>,
         _settings: &ConnectionSettings,
         _source: Option<&StatementSource>,
         _operation: Option<&OperationDescriptor>,
@@ -114,9 +114,6 @@ impl CursorEngine for MockEngine {
                 message: message.clone(),
                 details: b"opaque".to_vec(),
             }));
-        }
-        if let Some(transaction) = transaction {
-            transaction.admission.admitted();
         }
         Ok(Box::new(MockCursor {
             columns: self.columns.clone(),
@@ -143,22 +140,11 @@ impl CursorEngine for MockEngine {
         _operation: Option<&OperationDescriptor>,
         _expect: &[ExpectedVersion],
         _wait: crate::engine::CommitWait<'_>,
-        admission: &AdmissionSignal,
     ) -> Result<CommitReceipt, EngineError> {
-        admission.admitted();
         Ok(MOCK_RECEIPT)
     }
 
-    fn rollback_transaction(
-        &self,
-        _transaction: TransactionId,
-        admission: &AdmissionSignal,
-    ) -> Result<(), EngineError> {
-        admission.admitted();
-        Ok(())
-    }
-
-    fn abandon_transaction(&self, _transaction: TransactionId) -> Result<(), EngineError> {
+    fn rollback_transaction(&self, _transaction: TransactionId) -> Result<(), EngineError> {
         Ok(())
     }
 }
@@ -228,7 +214,6 @@ enum Call {
         Vec<ExpectedVersion>,
     ),
     Rollback(TransactionId),
-    Abandon(TransactionId),
 }
 
 /// An engine that answers every statement with an empty result and records
@@ -288,9 +273,6 @@ impl CursorEngine for RecordingEngine {
             operation: operation.copied(),
             start: transaction.and_then(|t| t.start.clone()).map(Box::new),
         });
-        if let Some(transaction) = transaction {
-            transaction.admission.admitted();
-        }
         Ok(empty_cursor())
     }
 
@@ -316,9 +298,7 @@ impl CursorEngine for RecordingEngine {
         operation: Option<&OperationDescriptor>,
         expect: &[ExpectedVersion],
         wait: crate::engine::CommitWait<'_>,
-        admission: &AdmissionSignal,
     ) -> Result<CommitReceipt, EngineError> {
-        admission.admitted();
         self.overlap_waits.lock().push(wait.overlap);
         self.commit_untils.lock().push(wait.until);
         self.calls.lock().push(Call::Commit(
@@ -329,18 +309,8 @@ impl CursorEngine for RecordingEngine {
         Ok(MOCK_RECEIPT)
     }
 
-    fn rollback_transaction(
-        &self,
-        transaction: TransactionId,
-        admission: &AdmissionSignal,
-    ) -> Result<(), EngineError> {
-        admission.admitted();
+    fn rollback_transaction(&self, transaction: TransactionId) -> Result<(), EngineError> {
         self.calls.lock().push(Call::Rollback(transaction));
-        Ok(())
-    }
-
-    fn abandon_transaction(&self, transaction: TransactionId) -> Result<(), EngineError> {
-        self.calls.lock().push(Call::Abandon(transaction));
         Ok(())
     }
 }
@@ -442,18 +412,10 @@ async fn a_statement_failing_after_its_first_rows_ends_with_the_error() {
             _operation: Option<&OperationDescriptor>,
             _expect: &[ExpectedVersion],
             _wait: crate::engine::CommitWait<'_>,
-            _admission: &AdmissionSignal,
         ) -> Result<CommitReceipt, EngineError> {
             Ok(MOCK_RECEIPT)
         }
-        fn rollback_transaction(
-            &self,
-            _transaction: TransactionId,
-            _admission: &AdmissionSignal,
-        ) -> Result<(), EngineError> {
-            Ok(())
-        }
-        fn abandon_transaction(&self, _transaction: TransactionId) -> Result<(), EngineError> {
+        fn rollback_transaction(&self, _transaction: TransactionId) -> Result<(), EngineError> {
             Ok(())
         }
     }
@@ -534,18 +496,10 @@ async fn rows_held_in_memory_are_answered_without_pulling() {
             _operation: Option<&OperationDescriptor>,
             _expect: &[ExpectedVersion],
             _wait: crate::engine::CommitWait<'_>,
-            _admission: &AdmissionSignal,
         ) -> Result<CommitReceipt, EngineError> {
             Ok(MOCK_RECEIPT)
         }
-        fn rollback_transaction(
-            &self,
-            _transaction: TransactionId,
-            _admission: &AdmissionSignal,
-        ) -> Result<(), EngineError> {
-            Ok(())
-        }
-        fn abandon_transaction(&self, _transaction: TransactionId) -> Result<(), EngineError> {
+        fn rollback_transaction(&self, _transaction: TransactionId) -> Result<(), EngineError> {
             Ok(())
         }
     }
@@ -921,7 +875,6 @@ impl CursorEngine for UntilCancelled {
         _operation: Option<&OperationDescriptor>,
         _expect: &[ExpectedVersion],
         wait: crate::engine::CommitWait<'_>,
-        _admission: &AdmissionSignal,
     ) -> Result<CommitReceipt, EngineError> {
         // A commit waiting its turn on its keys, as the engine's would.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -938,15 +891,7 @@ impl CursorEngine for UntilCancelled {
         )))
     }
 
-    fn rollback_transaction(
-        &self,
-        _transaction: TransactionId,
-        _admission: &AdmissionSignal,
-    ) -> Result<(), EngineError> {
-        Ok(())
-    }
-
-    fn abandon_transaction(&self, _transaction: TransactionId) -> Result<(), EngineError> {
+    fn rollback_transaction(&self, _transaction: TransactionId) -> Result<(), EngineError> {
         Ok(())
     }
 }
@@ -1287,18 +1232,10 @@ async fn a_refused_begin_is_answered() {
             _operation: Option<&OperationDescriptor>,
             _expect: &[ExpectedVersion],
             _wait: crate::engine::CommitWait<'_>,
-            _admission: &AdmissionSignal,
         ) -> Result<CommitReceipt, EngineError> {
             Ok(MOCK_RECEIPT)
         }
-        fn rollback_transaction(
-            &self,
-            _transaction: TransactionId,
-            _admission: &AdmissionSignal,
-        ) -> Result<(), EngineError> {
-            Ok(())
-        }
-        fn abandon_transaction(&self, _transaction: TransactionId) -> Result<(), EngineError> {
+        fn rollback_transaction(&self, _transaction: TransactionId) -> Result<(), EngineError> {
             Ok(())
         }
     }
@@ -1379,23 +1316,23 @@ async fn a_repeated_commit_is_answered() {
 /// The transaction whose commit [`Gated`] holds after admitting it.
 const HELD_COMMIT: TransactionId = TransactionId::from_raw([0x9c; 16]);
 
-/// An engine that holds a statement before it admits it, until the test
-/// lets it go, and records the order statements and commits got their
-/// place in, and the transactions it was told to abandon.
+/// An engine that holds a statement while it runs, until the test lets it
+/// go, and records the order statements and commits ran in, and the
+/// transactions it was told to roll back.
 struct Gated {
     gate: Arc<tokio::sync::Semaphore>,
     order: parking_lot::Mutex<Vec<String>>,
-    abandoned: mpsc::UnboundedSender<TransactionId>,
+    rolled_back: mpsc::UnboundedSender<TransactionId>,
 }
 
 impl Gated {
     fn new() -> (Arc<Self>, mpsc::UnboundedReceiver<TransactionId>) {
-        let (abandoned, told) = mpsc::unbounded_channel();
+        let (rolled_back, told) = mpsc::unbounded_channel();
         (
             Arc::new(Self {
                 gate: Arc::new(tokio::sync::Semaphore::new(0)),
                 order: parking_lot::Mutex::new(Vec::new()),
-                abandoned,
+                rolled_back,
             }),
             told,
         )
@@ -1407,7 +1344,7 @@ impl CursorEngine for Gated {
         &self,
         query: &str,
         _params: HashMap<String, Value>,
-        transaction: Option<&InTransaction>,
+        _transaction: Option<&InTransaction>,
         _settings: &ConnectionSettings,
         _source: Option<&StatementSource>,
         _operation: Option<&OperationDescriptor>,
@@ -1422,9 +1359,6 @@ impl CursorEngine for Gated {
             drop(permit);
         }
         self.order.lock().push(query.to_string());
-        if let Some(transaction) = transaction {
-            transaction.admission.admitted();
-        }
         Ok(empty_cursor())
     }
 
@@ -1445,10 +1379,8 @@ impl CursorEngine for Gated {
         _operation: Option<&OperationDescriptor>,
         _expect: &[ExpectedVersion],
         _wait: crate::engine::CommitWait<'_>,
-        admission: &AdmissionSignal,
     ) -> Result<CommitReceipt, EngineError> {
         self.order.lock().push("commit".to_string());
-        admission.admitted();
         if transaction == HELD_COMMIT {
             let permit = tokio::runtime::Handle::current()
                 .block_on(Arc::clone(&self.gate).acquire_owned())
@@ -1459,18 +1391,12 @@ impl CursorEngine for Gated {
         Ok(MOCK_RECEIPT)
     }
 
-    fn rollback_transaction(
-        &self,
-        _transaction: TransactionId,
-        _admission: &AdmissionSignal,
-    ) -> Result<(), EngineError> {
+    fn rollback_transaction(&self, transaction: TransactionId) -> Result<(), EngineError> {
+        // The test may have stopped listening.
+        if self.rolled_back.send(transaction).is_err() {
+            tracing::trace!("nobody listens for rollbacks");
+        }
         Ok(())
-    }
-
-    fn abandon_transaction(&self, transaction: TransactionId) -> Result<(), EngineError> {
-        self.abandoned
-            .send(transaction)
-            .map_err(|_| EngineError::internal("the test stopped listening"))
     }
 }
 
@@ -1481,7 +1407,7 @@ impl CursorEngine for Gated {
 /// refused.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_command_past_the_sessions_slots_is_refused_before_it_runs() {
-    let (gated, _abandoned) = Gated::new();
+    let (gated, _rolled_back) = Gated::new();
     let slots = CommandSlots::new(
         SlotCount::new(8).expect("member slots"),
         SlotCount::new(1).expect("session slots"),
@@ -1549,7 +1475,7 @@ async fn three_in_one_transaction() -> (
     tokio::task::JoinHandle<()>,
     Arc<SessionRegistry>,
 ) {
-    let (gated, _abandoned) = Gated::new();
+    let (gated, _rolled_back) = Gated::new();
     let four = SlotCount::new(4).expect("slots");
     let slots = CommandSlots::new(four, four, 0);
     let registry = Arc::new(SessionRegistry::new());
@@ -1644,7 +1570,7 @@ async fn a_statement_waiting_for_its_turn_ends_with_its_cancel() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_commit_waiting_for_its_turn_ends_with_its_cancel_or_its_time() {
     for timed in [false, true] {
-        let (gated, _abandoned) = Gated::new();
+        let (gated, _rolled_back) = Gated::new();
         let _opens = OpensGate(Arc::clone(&gated));
         let four = SlotCount::new(4).expect("slots");
         let slots = CommandSlots::new(four, four, 0);
@@ -1760,7 +1686,7 @@ async fn a_commit_waiting_for_its_turn_ends_with_its_cancel_or_its_time() {
 async fn cancelled_statements_waiting_for_their_turn_leave_nothing_behind() {
     use coordinode_core::operations::OperationsView;
 
-    let (gated, _abandoned) = Gated::new();
+    let (gated, _rolled_back) = Gated::new();
     let _opens = OpensGate(Arc::clone(&gated));
     let two = SlotCount::new(2).expect("slots");
     let slots = CommandSlots::new(two, two, 0);
@@ -1892,7 +1818,7 @@ async fn unread_session() -> (
     Arc<SessionRegistry>,
     tokio::task::JoinHandle<()>,
 ) {
-    let (gated, _abandoned) = Gated::new();
+    let (gated, _rolled_back) = Gated::new();
     let opens = OpensGate(Arc::clone(&gated));
     let three = SlotCount::new(3).expect("slots");
     let slots = CommandSlots::new(three, three, 0);
@@ -2333,7 +2259,7 @@ async fn a_commit_that_opens_its_transaction_runs_in_one_slot() {
 /// none, is not held back by it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_stream_keeps_its_order_for_each_transaction() {
-    let (gated, _abandoned) = Gated::new();
+    let (gated, _rolled_back) = Gated::new();
     let manager = SessionManager::new(
         Arc::clone(&gated) as Arc<dyn CursorEngine>,
         Arc::new(SessionRegistry::new()),
@@ -2388,13 +2314,13 @@ async fn a_stream_keeps_its_order_for_each_transaction() {
 }
 
 /// A statement of a transaction that runs to its end after its stream went
-/// away stays in its transaction: its lost answer abandons nothing. The
-/// client that did not get the answer does not continue the transaction,
-/// while one that reaches it another way is not undone by this loss. An
-/// autonomous statement keeps its outcome too.
+/// away stays in its transaction: the session rolls nothing back for its
+/// lost answer. The client that did not get the answer does not continue
+/// the transaction, while one that reaches it another way is not undone by
+/// this loss. An autonomous statement keeps its outcome too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_statement_that_ran_after_its_stream_went_away_abandons_nothing() {
-    let (gated, mut abandoned) = Gated::new();
+async fn a_statement_that_ran_after_its_stream_went_away_rolls_nothing_back() {
+    let (gated, mut rolled_back) = Gated::new();
     let manager = SessionManager::new(
         Arc::clone(&gated) as Arc<dyn CursorEngine>,
         Arc::new(SessionRegistry::new()),
@@ -2424,17 +2350,17 @@ async fn a_statement_that_ran_after_its_stream_went_away_abandons_nothing() {
         tokio::task::yield_now().await;
     }
     assert!(
-        abandoned.try_recv().is_err(),
-        "a statement that ran abandons nothing for its lost answer"
+        rolled_back.try_recv().is_err(),
+        "a statement that ran rolls nothing back for its lost answer"
     );
 }
 
-/// A COMMIT whose stream goes away while it runs is never abandoned: it may
-/// already have escaped, so it runs to its end and its client resolves the
-/// outcome by its operation.
+/// A COMMIT whose stream goes away while it runs is never rolled back: it
+/// may already have escaped, so it runs to its end and its client resolves
+/// the outcome by its operation.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_commit_whose_stream_goes_away_runs_to_its_end() {
-    let (gated, mut abandoned) = Gated::new();
+    let (gated, mut rolled_back) = Gated::new();
     let manager = SessionManager::new(
         Arc::clone(&gated) as Arc<dyn CursorEngine>,
         Arc::new(SessionRegistry::new()),
@@ -2461,15 +2387,14 @@ async fn a_commit_whose_stream_goes_away_runs_to_its_end() {
         tokio::task::yield_now().await;
     }
     assert!(
-        abandoned.try_recv().is_err(),
-        "a commit in flight is not abandoned"
+        rolled_back.try_recv().is_err(),
+        "a commit in flight is not rolled back"
     );
 }
 
 /// Closing the stream rolls nothing back: the transactions it used stay
-/// open on their owner for another stream to continue, the statements whose
-/// answers reached it abandon nothing, and the session's attachments go
-/// with it.
+/// open on their owner for another stream to continue, and the session's
+/// attachments go with it.
 #[tokio::test]
 async fn closing_the_stream_detaches_its_transactions() {
     let recording = Arc::new(RecordingEngine::default());
@@ -2481,10 +2406,10 @@ async fn closing_the_stream_detaches_its_transactions() {
     )
     .await;
     assert!(
-        !recording.calls().iter().any(|call| matches!(
-            call,
-            Call::Rollback(_) | Call::Commit(..) | Call::Abandon(_)
-        )),
+        !recording
+            .calls()
+            .iter()
+            .any(|call| matches!(call, Call::Rollback(_) | Call::Commit(..))),
         "{:?}",
         recording.calls()
     );
@@ -3027,13 +2952,13 @@ async fn a_read_waiting_for_its_client_ends_at_its_time() {
 
 /// An engine for a transaction's statement whose answer is larger than its
 /// client takes: it records the end each statement was handed, how often the
-/// session asked for one, and every transaction it was told to abandon.
+/// session asked for one, and every transaction it was told to roll back.
 struct StalledEngine {
     rows: Vec<Vec<Value>>,
     timeout: std::time::Duration,
     deadlines_asked: std::sync::atomic::AtomicUsize,
     handed: parking_lot::Mutex<Vec<Option<std::time::Instant>>>,
-    abandoned: parking_lot::Mutex<Vec<TransactionId>>,
+    rolled_back: parking_lot::Mutex<Vec<TransactionId>>,
 }
 
 impl CursorEngine for StalledEngine {
@@ -3041,7 +2966,7 @@ impl CursorEngine for StalledEngine {
         &self,
         _query: &str,
         _params: HashMap<String, Value>,
-        transaction: Option<&InTransaction>,
+        _transaction: Option<&InTransaction>,
         _settings: &ConnectionSettings,
         _source: Option<&StatementSource>,
         _operation: Option<&OperationDescriptor>,
@@ -3049,9 +2974,6 @@ impl CursorEngine for StalledEngine {
         until: Option<std::time::Instant>,
     ) -> Result<Box<dyn QueryCursor>, EngineError> {
         self.handed.lock().push(until);
-        if let Some(transaction) = transaction {
-            transaction.admission.admitted();
-        }
         // A write, not a read: only its being in a transaction lets its time
         // cut its answer.
         Ok(Box::new(MockCursor {
@@ -3089,23 +3011,12 @@ impl CursorEngine for StalledEngine {
         _operation: Option<&OperationDescriptor>,
         _expect: &[ExpectedVersion],
         _wait: crate::engine::CommitWait<'_>,
-        admission: &AdmissionSignal,
     ) -> Result<CommitReceipt, EngineError> {
-        admission.admitted();
         Ok(MOCK_RECEIPT)
     }
 
-    fn rollback_transaction(
-        &self,
-        _transaction: TransactionId,
-        admission: &AdmissionSignal,
-    ) -> Result<(), EngineError> {
-        admission.admitted();
-        Ok(())
-    }
-
-    fn abandon_transaction(&self, transaction: TransactionId) -> Result<(), EngineError> {
-        self.abandoned.lock().push(transaction);
+    fn rollback_transaction(&self, transaction: TransactionId) -> Result<(), EngineError> {
+        self.rolled_back.lock().push(transaction);
         Ok(())
     }
 }
@@ -3113,7 +3024,8 @@ impl CursorEngine for StalledEngine {
 /// A transaction's write whose client stops taking its rows ends at its time
 /// as a read does: its client gets the deadline, not a complete answer, and
 /// does not continue the transaction. The statement ran to its end before
-/// that, so its cut answer abandons nothing. Its end is fixed once, at its
+/// that, so the session rolls nothing back for its cut answer. Its end is
+/// fixed once, at its
 /// receipt, and is the one the engine runs it under.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_transactions_statement_cut_by_its_time_ends_with_its_deadline() {
@@ -3124,7 +3036,7 @@ async fn a_transactions_statement_cut_by_its_time_ends_with_its_deadline() {
         timeout: TIMEOUT,
         deadlines_asked: std::sync::atomic::AtomicUsize::new(0),
         handed: parking_lot::Mutex::new(Vec::new()),
-        abandoned: parking_lot::Mutex::new(Vec::new()),
+        rolled_back: parking_lot::Mutex::new(Vec::new()),
     });
     let manager = SessionManager::new(
         Arc::clone(&engine) as Arc<dyn CursorEngine>,
@@ -3199,7 +3111,7 @@ async fn a_transactions_statement_cut_by_its_time_ends_with_its_deadline() {
     while ev_rx.recv().await.is_some() {}
     run.await.unwrap();
     assert!(
-        engine.abandoned.lock().is_empty(),
-        "the statement ran, so its cut answer abandons nothing"
+        engine.rolled_back.lock().is_empty(),
+        "the statement ran, so its cut answer rolls nothing back"
     );
 }

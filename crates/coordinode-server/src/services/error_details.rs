@@ -76,9 +76,9 @@ pub enum Reason {
     /// new transaction draws a new one.
     TransactionIdInUse,
     /// The transaction ended on its leader before it was committed: a
-    /// statement failed, it stayed idle, it was rolled back, or the stream a
-    /// statement of it ran on was lost (`end` STATEMENT_FAILED, IDLE_EXPIRED,
-    /// ROLLED_BACK, STREAM_LOST). Nothing of it was applied. Metadata
+    /// statement failed or was stopped while it ran, it stayed idle, or it
+    /// was rolled back (`end` STATEMENT_FAILED, IDLE_EXPIRED, ROLLED_BACK).
+    /// Nothing of it was applied. Metadata
     /// carries `transaction` and `end`. Re-running the whole transaction
     /// under a new ID is the intended response.
     TransactionAborted,

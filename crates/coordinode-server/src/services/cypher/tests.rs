@@ -135,7 +135,6 @@ fn in_txn(
     use coordinode_session::CursorEngine;
     let transaction = coordinode_session::InTransaction {
         id: tx,
-        admission: AdmissionSignal::new(|| {}),
         start: None,
         for_update: false,
     };
@@ -206,7 +205,6 @@ fn commit(
             None,
             &expect,
             coordinode_session::CommitWait::new(&coordinode_core::budget::CancelFlag::new()),
-            &AdmissionSignal::new(|| {}),
         )
         .map_err(|e| crate::services::session::status(e.0))
 }
@@ -780,7 +778,7 @@ async fn interactive_transaction_rollback() {
     in_txn(&svc, "CREATE (n:TxNode {id: 2})", tx).expect("statement in txn");
 
     session_engine(&svc)
-        .rollback_transaction(tx, &AdmissionSignal::new(|| {}))
+        .rollback_transaction(tx)
         .expect("rollback");
 
     let rows = svc
@@ -1466,15 +1464,6 @@ fn transaction_failures_carry_distinct_reasons() {
             DatabaseError::TransactionBusy(id),
             tonic::Code::Aborted,
             "TRANSACTION_BUSY",
-            true,
-        ),
-        (
-            DatabaseError::TransactionAborted {
-                id,
-                end: TransactionEnd::StreamLost,
-            },
-            tonic::Code::Aborted,
-            "TRANSACTION_ABORTED",
             true,
         ),
         (

@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use coordinode_core::budget::CancelFlag;
 use coordinode_core::graph::types::Value;
-use coordinode_core::txn::command::{ActingContext, AdmissionSignal, TransactionId};
+use coordinode_core::txn::command::{ActingContext, TransactionId};
 use coordinode_core::txn::write_concern::WriteConcern;
 use coordinode_embed::backup::restore::{RestoreError, RestoreOptions};
 use coordinode_embed::backup::{BackupFormat, export};
@@ -2306,7 +2306,6 @@ async fn run_in(
         .ingress()
         .execute_in_transaction(
             in_transaction(id, query),
-            &AdmissionSignal::new(|| {}),
             &CancelFlag::new(),
             Placement::Anywhere,
         )
@@ -2580,22 +2579,19 @@ async fn a_routed_write_takes_effect_once_across_a_leader_change() {
             .admitter()
             .router(1)
             .expect("a router to member 1")
-            .execute(
-                RoutedStatement {
-                    namespace: NAMESPACE.to_owned(),
-                    actor: ActingContext::Trusted,
-                    query: "CREATE (:Stale {k: 1})".into(),
-                    params: Default::default(),
-                    settings: Default::default(),
-                    transaction: None,
-                    operation: None,
-                    deadline: None,
-                    source: None,
-                    start: None,
-                    for_update: false,
-                },
-                &AdmissionSignal::new(|| {}),
-            )
+            .execute(RoutedStatement {
+                namespace: NAMESPACE.to_owned(),
+                actor: ActingContext::Trusted,
+                query: "CREATE (:Stale {k: 1})".into(),
+                params: Default::default(),
+                settings: Default::default(),
+                transaction: None,
+                operation: None,
+                deadline: None,
+                source: None,
+                start: None,
+                for_update: false,
+            })
             .await;
         assert!(
             matches!(stale, Err(DatabaseError::NotLeader { leader_id: Some(2) })),
@@ -3461,12 +3457,7 @@ async fn a_transaction_answers_only_the_caller_that_opened_it() {
             let ingress = member.ingress().clone();
             async move {
                 ingress
-                    .execute_in_transaction(
-                        statement,
-                        &AdmissionSignal::new(|| {}),
-                        &CancelFlag::new(),
-                        Placement::Anywhere,
-                    )
+                    .execute_in_transaction(statement, &CancelFlag::new(), Placement::Anywhere)
                     .await
             }
         };
@@ -3550,12 +3541,11 @@ async fn a_transaction_answers_only_the_caller_that_opened_it() {
     assert!(result.is_ok(), "TIMED OUT");
 }
 
-/// A transaction's commands pipelined through followers run in the order
-/// they were sent: each is sent once the one before it has its place at the
-/// leader, not once it answered, alternating between two members, and each
-/// sees exactly the commands sent before it.
+/// A transaction moves between members after each successful answer: each
+/// command goes through the other follower once the one before it answered,
+/// and sees exactly the commands sent before it.
 #[tokio::test(flavor = "multi_thread")]
-async fn pipelined_commands_run_in_the_order_they_were_sent() {
+async fn a_transaction_moves_between_members_after_each_answer() {
     let result = tokio::time::timeout(TEST_TIMEOUT, async {
         let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
         let (members, _ports) = group(&dirs, None).await;
@@ -3567,35 +3557,17 @@ async fn pipelined_commands_run_in_the_order_they_were_sent() {
             .await
             .expect("begun");
 
-        let mut answers = Vec::new();
         for k in 0..12_i64 {
-            let ingress = members[1 + (k as usize % 2)].ingress().clone();
-            let placed = Arc::new(tokio::sync::Notify::new());
-            let signal = {
-                let placed = Arc::clone(&placed);
-                AdmissionSignal::new(move || placed.notify_one())
-            };
             let mut statement = in_transaction(
                 id,
                 "MATCH (n:Seq) WITH count(n) AS i CREATE (:Seq {i: i, k: $k})",
             );
             statement.params.insert("k".into(), Value::Int(k));
-            answers.push(tokio::spawn(async move {
-                ingress
-                    .execute_in_transaction(
-                        statement,
-                        &signal,
-                        &CancelFlag::new(),
-                        Placement::Anywhere,
-                    )
-                    .await
-            }));
-            // The next command goes once this one has its place, before it
-            // has answered.
-            placed.notified().await;
-        }
-        for answer in answers {
-            answer.await.unwrap().expect("each command ran");
+            members[1 + (k as usize % 2)]
+                .ingress()
+                .execute_in_transaction(statement, &CancelFlag::new(), Placement::Anywhere)
+                .await
+                .expect("each command ran");
         }
         let order = run_in(
             &members[2],
@@ -4210,7 +4182,6 @@ async fn a_transaction_opens_with_its_first_statement() {
         let first = ingress
             .execute_in_transaction(
                 starting("CREATE (:Started {k: 1})"),
-                &AdmissionSignal::new(|| {}),
                 &CancelFlag::new(),
                 Placement::Anywhere,
             )
@@ -4221,7 +4192,6 @@ async fn a_transaction_opens_with_its_first_statement() {
         let again = ingress
             .execute_in_transaction(
                 starting("CREATE (:Started {k: 2})"),
-                &AdmissionSignal::new(|| {}),
                 &CancelFlag::new(),
                 Placement::Anywhere,
             )

@@ -831,9 +831,6 @@ pub struct StatementOptions {
     /// trusted access. A statement of an open transaction must act for the
     /// caller that began it.
     pub actor: Option<coordinode_core::txn::command::ActingContext>,
-    /// Told when a statement of a transaction has its place in the
-    /// transaction's order. Not read outside a transaction.
-    pub admission: Option<coordinode_core::txn::command::AdmissionSignal>,
     /// Read for update: every node record this statement of an open
     /// transaction reads stays protected until the commit, which is refused
     /// with a conflict when another transaction wrote one after the view it
@@ -5368,7 +5365,7 @@ pub use changes::{ChangeFollower, ChangeInterest, ChangePage};
 pub(crate) use consumers::GroupConsumers;
 pub use coordinode_core::access::{AccessRefusal, MissingRight, NamespaceRole, PrincipalId};
 pub use coordinode_core::txn::command::{
-    ActingContext, AdmissionSignal, ExpectedVersion, Principal, TimeoutOutcome, TransactionId,
+    ActingContext, ExpectedVersion, Principal, TimeoutOutcome, TransactionId,
 };
 pub use coordinode_core::txn::proposal::{AccessChange, GranteeName};
 pub use coordinode_storage::blob::gc::{

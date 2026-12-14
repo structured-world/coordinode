@@ -25,7 +25,7 @@ use coordinode_core::budget::CancelFlag;
 use coordinode_core::graph::node::NodeId;
 use coordinode_core::graph::types::{Value, VectorConsistencyMode};
 use coordinode_core::txn::command::{
-    ActingContext, AdmissionSignal, ExpectedVersion, Principal, TimeoutOutcome, TransactionId,
+    ActingContext, ExpectedVersion, Principal, TimeoutOutcome, TransactionId,
 };
 use coordinode_core::txn::operation::OperationDescriptor;
 use coordinode_core::txn::read_concern::{HistoryId, HistoryPosition, ReadConcernLevel, Readiness};
@@ -44,7 +44,7 @@ use tonic::metadata::MetadataValue;
 use tonic::transport::Channel;
 use tonic::{Code, Request, Response, Status};
 
-use crate::db::{DatabaseError, PeerFailure, TransactionEnd};
+use crate::db::{DatabaseError, PeerFailure};
 use crate::operation::{IssuerId, OperationOutcome, Resolve};
 use coordinode_core::group::DeploymentId;
 use wire::command_routing_service_client::CommandRoutingServiceClient;
@@ -444,20 +444,6 @@ pub struct RoutedRollback {
     pub actor: ActingContext,
     /// The transaction.
     pub transaction: TransactionId,
-    /// The client did not ask for it: the stream a statement of the
-    /// transaction ran on was lost.
-    pub abandoned: bool,
-}
-
-impl RoutedRollback {
-    /// Why the transaction ends.
-    pub fn end(&self) -> TransactionEnd {
-        if self.abandoned {
-            TransactionEnd::StreamLost
-        } else {
-            TransactionEnd::RolledBack
-        }
-    }
 }
 
 /// A call on the records of client operations, decided by the leader's log.
@@ -505,12 +491,11 @@ pub enum RoutedOperationAnswer {
 )]
 pub trait CommandExecutor: Send + Sync + 'static {
     /// Run `statement`, writing its rows to `answer` as they are produced,
-    /// and return its statistics. A statement of a transaction tells
-    /// `admitted` when it has its place in the transaction's order; one that
-    /// ends meanwhile was cancelled through `cancel`, and one whose
-    /// [`AnswerWriter::row`] says the ingress left may stop. Every stage of
-    /// it ends by `deadline`, the end this member fixed when the statement
-    /// arrived; `statement.deadline` is only what crossed the wire.
+    /// and return its statistics. One that ends meanwhile was cancelled
+    /// through `cancel`, and one whose [`AnswerWriter::row`] says the
+    /// ingress left may stop. Every stage of it ends by `deadline`, the end
+    /// this member fixed when the statement arrived; `statement.deadline` is
+    /// only what crossed the wire.
     ///
     /// # Errors
     ///
@@ -519,7 +504,6 @@ pub trait CommandExecutor: Send + Sync + 'static {
         &self,
         statement: RoutedStatement,
         cancel: &CancelFlag,
-        admitted: &AdmissionSignal,
         answer: &mut AnswerWriter,
         deadline: Option<std::time::Instant>,
     ) -> Result<RoutedStats, DatabaseError>;
@@ -605,11 +589,7 @@ pub trait PreparedRouted: Send {
     /// # Errors
     ///
     /// What the statement failed with.
-    fn run(
-        self: Box<Self>,
-        admitted: &AdmissionSignal,
-        answer: &mut AnswerWriter,
-    ) -> Result<RoutedStats, DatabaseError>;
+    fn run(self: Box<Self>, answer: &mut AnswerWriter) -> Result<RoutedStats, DatabaseError>;
 }
 
 /// What [`CommandExecutor::prepare`] returns when it admits a statement.
@@ -1389,28 +1369,6 @@ impl<E: CommandExecutor> SessionCommands<E> {
         (cancel, credit): (CancelFlag, Arc<Credit>),
         until: Option<std::time::Instant>,
     ) {
-        // A statement of a transaction tells the ingress when it has its
-        // place, at once and ahead of any frame, so the next command can
-        // follow. Told twice, it is sent once. An autonomous statement waits
-        // behind nothing and its answer says all there is.
-        let admitted = if statement.transaction.is_some() {
-            let told = Arc::new(AtomicBool::new(false));
-            let replies = self.replies.clone();
-            AdmissionSignal::new(move || {
-                if !told.swap(true, Ordering::AcqRel) {
-                    queue(
-                        &replies,
-                        call,
-                        wire::routed_reply::Reply::Frame(frame(vec![Event::Admitted(
-                            wire::Admitted {},
-                        )])),
-                    );
-                }
-            })
-        } else {
-            AdmissionSignal::new(|| {})
-        };
-
         let executor = Arc::clone(&self.executor);
         let replies = self.replies.clone();
         let running = Arc::clone(&self.running);
@@ -1432,16 +1390,15 @@ impl<E: CommandExecutor> SessionCommands<E> {
                     row_batch_bytes,
                 }));
                 let result = match (prepared, pending) {
-                    (Some(Ok(prepared)), _) => prepared.run(&admitted, &mut answer),
+                    (Some(Ok(prepared)), _) => prepared.run(&mut answer),
                     (Some(Err(refused)), _) => Err(refused),
                     (None, Some(statement)) => {
-                        executor.execute(statement, &cancel, &admitted, &mut answer, until)
+                        executor.execute(statement, &cancel, &mut answer, until)
                     }
                     (None, None) => Err(DatabaseError::Other(
                         "the executor took the statement and admitted nothing".to_owned(),
                     )),
                 };
-                drop(admitted);
                 // Free before the answer ends, as for a short command: the
                 // last frame waits for no credit.
                 drop(slot);
@@ -1828,22 +1785,14 @@ impl CommandRouter {
         Err(errors::decode(bytes).unwrap_or_else(|e| self.unreadable(e)))
     }
 
-    /// Run `statement` at the member and return its whole answer. `admitted`
-    /// is told when the statement has its place there.
+    /// Run `statement` at the member and return its whole answer.
     ///
     /// # Errors
     ///
     /// What the statement failed with at the member, or how its answer was
     /// lost.
-    pub async fn execute(
-        &self,
-        statement: RoutedStatement,
-        admitted: &AdmissionSignal,
-    ) -> Result<RoutedAnswer, DatabaseError> {
-        self.execute_rows(statement, admitted)
-            .await?
-            .collect()
-            .await
+    pub async fn execute(&self, statement: RoutedStatement) -> Result<RoutedAnswer, DatabaseError> {
+        self.execute_rows(statement).await?.collect().await
     }
 
     /// Run `statement` at the member and return its answer as rows read off
@@ -1858,7 +1807,6 @@ impl CommandRouter {
     pub async fn execute_rows(
         &self,
         statement: RoutedStatement,
-        admitted: &AdmissionSignal,
     ) -> Result<RoutedRows, DatabaseError> {
         let deadline = statement.deadline;
         let namespace = statement.namespace.clone();
@@ -1867,9 +1815,8 @@ impl CommandRouter {
             namespace,
             deadline,
         )?;
-        // The answer opens with its columns, after the admission of a
-        // transaction's statement and unless the statement failed. What
-        // came in the same frame after them is the start of the rows.
+        // The answer opens with its columns, unless the statement failed.
+        // What came in the same frame after them is the start of the rows.
         loop {
             let frame = match call.next().await? {
                 wire::routed_reply::Reply::Frame(frame) => frame,
@@ -1883,7 +1830,6 @@ impl CommandRouter {
             let mut events: std::collections::VecDeque<_> = frame.events.into();
             while let Some(event) = events.pop_front() {
                 match event.event {
-                    Some(Event::Admitted(_)) => admitted.admitted(),
                     Some(Event::Columns(columns)) => {
                         return Ok(RoutedRows {
                             router: self.clone(),
@@ -2329,7 +2275,7 @@ impl Call {
                     self.open = false;
                     return;
                 }
-                Some(Event::Admitted(_)) | None => {}
+                None => {}
                 Some(Event::Columns(_) | Event::Rows(_)) => counted = true,
             }
         }
@@ -2416,7 +2362,7 @@ impl RoutedRows {
                         errors::decode(&bytes).unwrap_or_else(|e| self.router.unreadable(e))
                     );
                 }
-                Some(Event::Admitted(_) | Event::Columns(_)) | None => {}
+                Some(Event::Columns(_)) | None => {}
             }
         }
         let take = max.min(self.buffered.len());
@@ -2917,7 +2863,6 @@ fn rollback_to_wire(rollback: RoutedRollback) -> wire::RoutedRollback {
     wire::RoutedRollback {
         actor: Some(actor_to_wire(&rollback.actor)),
         transaction_id: rollback.transaction.to_bytes().to_vec(),
-        abandoned: rollback.abandoned,
     }
 }
 
@@ -2929,7 +2874,6 @@ fn rollback_from_wire(
         namespace: namespace_from_wire(namespace)?,
         actor: actor_from_wire(rollback.actor)?,
         transaction: transaction_id_from_wire(&rollback.transaction_id)?,
-        abandoned: rollback.abandoned,
     })
 }
 

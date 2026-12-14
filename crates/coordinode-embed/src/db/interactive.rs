@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use coordinode_core::operations::{TransactionSnapshot, TransactionsView};
 use coordinode_core::txn::command::{
-    ActingContext, AdmissionSignal, ExpectedVersion, TimeoutOutcome, TransactionId,
+    ActingContext, ExpectedVersion, TimeoutOutcome, TransactionId,
 };
 use coordinode_core::txn::read_concern::{ReadConcernLevel, Readiness};
 use coordinode_core::txn::write_concern::WriteConcern;
@@ -60,9 +60,6 @@ pub enum TransactionEnd {
     /// It was rolled back.
     #[default]
     RolledBack,
-    /// The stream one of its statements ran on was lost before the answer
-    /// reached the client, which cannot know what the statement did.
-    StreamLost,
 }
 
 impl core::fmt::Display for TransactionEnd {
@@ -78,7 +75,6 @@ impl core::fmt::Display for TransactionEnd {
                 "its commit when it stayed idle past the idle timeout has an unknown outcome"
             }
             Self::RolledBack => "it was rolled back",
-            Self::StreamLost => "the stream one of its statements ran on was lost",
         })
     }
 }
@@ -132,9 +128,6 @@ pub struct CommitOptions<'a> {
     pub operation: Option<&'a OperationDescriptor>,
     /// Who the commit acts for; the host's trusted access when `None`.
     pub actor: Option<&'a ActingContext>,
-    /// Told when the commit has its place behind the commands admitted
-    /// before it.
-    pub admission: Option<&'a AdmissionSignal>,
     /// The versions the caller built its statements on: a node that is at
     /// another refuses the whole commit, as
     /// [`Database::expect_node_version`] states for the host.
@@ -172,13 +165,6 @@ struct CommitWait<'a> {
 pub struct RollbackOptions<'a> {
     /// Who the rollback acts for; the host's trusted access when `None`.
     pub actor: Option<&'a ActingContext>,
-    /// Told when the rollback has its place behind the commands admitted
-    /// before it.
-    pub admission: Option<&'a AdmissionSignal>,
-    /// Why the transaction ends: [`TransactionEnd::RolledBack`] for a
-    /// rollback the client asked for, [`TransactionEnd::StreamLost`] for one
-    /// its ingress makes after losing the stream a statement ran on.
-    pub end: TransactionEnd,
 }
 
 /// One open transaction.
@@ -334,23 +320,6 @@ impl Registry {
         self.end_locked(&mut contexts, id, end);
     }
 
-    /// End `id`'s transaction of `actor` at once, out of its turn: one of its
-    /// statements' answers did not reach its client. The commands waiting
-    /// behind that statement are told it ended. Refused as missing when no
-    /// context of `actor` is held under `id`.
-    fn abandon(&self, id: &TransactionId, actor: &ActingContext) -> Result<(), DatabaseError> {
-        let mut contexts = self.contexts.lock();
-        if !contexts
-            .get(id)
-            .is_some_and(|context| context.actor == *actor)
-        {
-            drop(contexts);
-            return Err(self.missing(id));
-        }
-        self.end_locked(&mut contexts, id, TransactionEnd::StreamLost);
-        Ok(())
-    }
-
     /// Wait for the turn of a command for `id` acting for `actor`, in the
     /// order commands reach the context: the command is handed the next
     /// turn and runs once every command before it has finished. A context of
@@ -361,7 +330,6 @@ impl Registry {
         &'a self,
         id: &TransactionId,
         actor: &ActingContext,
-        admission: Option<&AdmissionSignal>,
     ) -> Result<MutexGuard<'a, HashMap<TransactionId, Context>>, DatabaseError> {
         let mut contexts = self.contexts.lock();
         let turn = {
@@ -379,10 +347,6 @@ impl Registry {
             context.next_turn += 1;
             turn
         };
-        // It has its place: the commands after it may follow.
-        if let Some(admission) = admission {
-            admission.admitted();
-        }
         loop {
             match contexts.get(id) {
                 Some(context) if context.serving == turn && context.state.is_some() => {
@@ -403,9 +367,8 @@ impl Registry {
         &self,
         id: &TransactionId,
         actor: &ActingContext,
-        admission: Option<&AdmissionSignal>,
     ) -> Result<CheckedOut, DatabaseError> {
-        let mut contexts = self.await_turn(id, actor, admission)?;
+        let mut contexts = self.await_turn(id, actor)?;
         let context = contexts
             .get_mut(id)
             .ok_or_else(|| DatabaseError::Other("transaction context vanished".into()))?;
@@ -455,9 +418,8 @@ impl Registry {
         id: &TransactionId,
         actor: &ActingContext,
         rollback: Option<TransactionEnd>,
-        admission: Option<&AdmissionSignal>,
     ) -> Result<Option<Finished>, DatabaseError> {
-        let mut contexts = match self.await_turn(id, actor, admission) {
+        let mut contexts = match self.await_turn(id, actor) {
             Ok(contexts) => contexts,
             Err(
                 DatabaseError::UnknownTransaction(_) | DatabaseError::TransactionAborted { .. },
@@ -843,7 +805,7 @@ impl Database {
         ) -> Result<R, DatabaseError>,
     ) -> Result<R, DatabaseError> {
         let actor = host_actor(None);
-        let checked = self.interactive.check_out(&id, &actor, None)?;
+        let checked = self.interactive.check_out(&id, &actor)?;
         let mut txn = coordinode_storage::engine::transaction::Transaction::resume(
             &self.engine,
             Some(&self.oracle),
@@ -891,9 +853,7 @@ impl Database {
         let actor = host_actor(options.actor.as_ref());
         let params = params.filter(|p| !p.is_empty());
         let intent = crate::operation::statement_intent(query, params.as_ref());
-        let checked = self
-            .interactive
-            .check_out(&id, &actor, options.admission.as_ref())?;
+        let checked = self.interactive.check_out(&id, &actor)?;
         let failed = |e: DatabaseError| {
             self.interactive.end(&id, TransactionEnd::StatementFailed);
             e
@@ -1025,10 +985,7 @@ impl Database {
                 return Err(DatabaseError::OperationDiffers(id));
             }
         }
-        let Some(finished) = self
-            .interactive
-            .take(&id, &actor, None, options.admission)?
-        else {
+        let Some(finished) = self.interactive.take(&id, &actor, None)? else {
             // A commit repeated after its reply was lost: the context is gone
             // with the attempt, and the operation's outcome is the answer.
             // The attempt's intent went with its buffer, so it is not
@@ -1260,9 +1217,8 @@ impl Database {
         self.rollback_transaction_with(id, &RollbackOptions::default())
     }
 
-    /// [`Self::rollback_transaction`] as `options` say: acting for its caller
-    /// (the host's trusted access when `None`), and recording why the
-    /// transaction ended.
+    /// [`Self::rollback_transaction`] acting for its caller (the host's
+    /// trusted access when `None`).
     ///
     /// # Errors
     ///
@@ -1272,17 +1228,10 @@ impl Database {
         id: TransactionId,
         options: &RollbackOptions<'_>,
     ) -> Result<(), DatabaseError> {
-        // A statement's answer did not reach its client: the transaction
-        // ends now, ahead of the commands queued behind that statement, a
-        // commit among them, and whatever that statement still holds.
-        if options.end == TransactionEnd::StreamLost {
-            return self.interactive.abandon(&id, &host_actor(options.actor));
-        }
         match self.interactive.take(
             &id,
             &host_actor(options.actor),
-            Some(options.end),
-            options.admission,
+            Some(TransactionEnd::RolledBack),
         )? {
             Some(_) => Ok(()),
             None => Err(self.interactive.missing(&id)),
@@ -1312,9 +1261,7 @@ impl Database {
     ) -> Result<(), DatabaseError> {
         let key = coordinode_core::graph::node::encode_node_key(self.shard_id, node_id);
         // Not a statement: it adds nothing to the chain.
-        let mut checked = self
-            .interactive
-            .check_out(&id, &ActingContext::Trusted, None)?;
+        let mut checked = self.interactive.check_out(&id, &ActingContext::Trusted)?;
         let stated = checked.state.expect_version(
             coordinode_storage::engine::partition::Partition::Node,
             &key,

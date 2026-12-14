@@ -14,7 +14,7 @@ use std::time::Instant;
 
 use coordinode_core::budget::{BudgetStop, CancelFlag};
 use coordinode_core::graph::types::Value;
-use coordinode_core::txn::command::{ActingContext, AdmissionSignal};
+use coordinode_core::txn::command::ActingContext;
 use coordinode_core::txn::transaction::CommitReceipt;
 use coordinode_query::advisor::source::SourceContext;
 // no-std: spin::RwLock (drop-in).
@@ -248,15 +248,14 @@ impl Ingress {
             start: None,
             for_update: false,
         };
-        let admitted = AdmissionSignal::new(|| {});
         let (answer, ran_at) = self
             .at_leader(leader, requested.deadline, |router| {
                 let mut routed = routed.clone();
-                let (cancel, admitted) = (requested.cancel.as_ref(), &admitted);
+                let cancel = requested.cancel.as_ref();
                 async move {
                     // What is left of the caller's time when this attempt goes.
                     routed.deadline = time_left(requested.deadline)?;
-                    cancellable(cancel, router.execute(routed, admitted)).await
+                    cancellable(cancel, router.execute(routed)).await
                 }
             })
             .await?;
@@ -296,9 +295,7 @@ impl Ingress {
             for_update: false,
         };
         let router = self.admitter.router(forward.to)?;
-        let admitted = AdmissionSignal::new(|| {});
-        let answer =
-            cancellable(requested.cancel.as_ref(), router.execute(routed, &admitted)).await?;
+        let answer = cancellable(requested.cancel.as_ref(), router.execute(routed)).await?;
         Ok(self.answered(answer, Some(forward.to)))
     }
 
@@ -391,9 +388,8 @@ impl Ingress {
         Ok(self.answered((), ran_at))
     }
 
-    /// Run a statement of a transaction, at the leader that holds it.
-    /// `admitted` is told when the statement has its place in the
-    /// transaction's order; `cancel` stops it.
+    /// Run a statement of a transaction, at the leader that holds it;
+    /// `cancel` stops it.
     ///
     /// # Errors
     ///
@@ -401,24 +397,17 @@ impl Ingress {
     pub async fn execute_in_transaction(
         &self,
         statement: RoutedStatement,
-        admitted: &AdmissionSignal,
         cancel: &CancelFlag,
         placement: Placement,
     ) -> Result<Routed<RoutedAnswer>, DatabaseError> {
         let (answer, ran_at) = match self.leader_for(placement)? {
             None => {
                 let db = self.database(&statement.namespace)?;
-                let (admitted, cancel) = (admitted.clone(), cancel.clone());
+                let cancel = cancel.clone();
                 // Its end, fixed here, not again on the blocking pool.
                 let deadline = executor::deadline_after(statement.deadline);
                 let answer = blocking(move || {
-                    executor::run_in_transaction(
-                        &db.read(),
-                        statement,
-                        &cancel,
-                        &admitted,
-                        deadline,
-                    )
+                    executor::run_in_transaction(&db.read(), statement, &cancel, deadline)
                 })
                 .await?;
                 (answer, None)
@@ -427,9 +416,7 @@ impl Ingress {
                 let (answer, ran_at) = self
                     .at_leader(leader, None, |router| {
                         let statement = statement.clone();
-                        async move {
-                            cancellable(Some(cancel), router.execute(statement, admitted)).await
-                        }
+                        async move { cancellable(Some(cancel), router.execute(statement)).await }
                     })
                     .await?;
                 (answer, Some(ran_at))

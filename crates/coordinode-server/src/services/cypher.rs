@@ -15,7 +15,7 @@ use coordinode_query::advisor::source::{self, SourceContext, grpc_keys};
 use coordinode_raft::cluster::RaftNode;
 use coordinode_raft::read_fence::ReadPreference;
 
-use coordinode_core::txn::command::{ActingContext, AdmissionSignal, TransactionId};
+use coordinode_core::txn::command::{ActingContext, TransactionId};
 use coordinode_embed::replication::routing::{RoutedAnswer, RoutedStatement};
 
 use super::statement::{
@@ -673,7 +673,6 @@ pub(crate) fn db_error_to_status(err: DatabaseError) -> Status {
                 End::IdleCommitRefused => "IDLE_COMMIT_REFUSED",
                 End::IdleCommitUnknown => "IDLE_COMMIT_UNKNOWN",
                 End::RolledBack => "ROLLED_BACK",
-                End::StreamLost => "STREAM_LOST",
             };
             return status_with_reason(
                 Code::Aborted,
@@ -1326,7 +1325,7 @@ async fn run_at(
         for_update: false,
     };
     let answer = executor
-        .route(leader, statement, &AdmissionSignal::new(|| {}))
+        .route(leader, statement)
         .await
         .map_err(db_error_to_status)?;
     Ok(routed_response(answer, start, executor.history()))
@@ -1573,10 +1572,7 @@ impl query::cypher_service_server::CypherService for CypherServiceImpl {
             Admission::ForwardRead(forward) => {
                 let statement =
                     forwarded_read(&executor, &req, &requested, &forward, source_ctx.clone())?;
-                match executor
-                    .route(forward.to, statement, &AdmissionSignal::new(|| {}))
-                    .await
-                {
+                match executor.route(forward.to, statement).await {
                     Ok(answer) => return Ok(routed_response(answer, start, executor.history())),
                     // Proven not run there (unreachable, or no room for it):
                     // served here after all, with what is left of its wait,

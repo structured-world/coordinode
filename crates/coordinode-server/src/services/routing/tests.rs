@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use coordinode_core::budget::CancelFlag;
 use coordinode_core::group::DeploymentId;
-use coordinode_core::txn::command::{ActingContext, AdmissionSignal, TransactionId};
+use coordinode_core::txn::command::{ActingContext, TransactionId};
 use coordinode_core::txn::operation::{IssuerId, OperationDescriptor, OperationId};
 use coordinode_embed::DatabaseError;
 use coordinode_embed::operation::Resolve;
@@ -75,7 +75,6 @@ async fn locally(executor: &Arc<ServerCommandExecutor>, query: &str) -> Database
             .execute(
                 statement,
                 &CancelFlag::new(),
-                &AdmissionSignal::new(|| {}),
                 &mut AnswerWriter::unread(),
                 deadline,
             )
@@ -111,7 +110,7 @@ async fn a_statement_fails_the_same_way_on_both_paths() {
     ];
     for query in setup {
         router
-            .execute(statement(query), &AdmissionSignal::new(|| {}))
+            .execute(statement(query))
             .await
             .unwrap_or_else(|e| panic!("{query}: {e}"));
     }
@@ -127,10 +126,7 @@ async fn a_statement_fails_the_same_way_on_both_paths() {
         "SET vector_consistency = 'exact'",
     ] {
         let local = locally(&executor, query).await;
-        let routed = router
-            .execute(statement(query), &AdmissionSignal::new(|| {}))
-            .await
-            .expect_err(query);
+        let routed = router.execute(statement(query)).await.expect_err(query);
         assert_same(query, local, routed);
     }
 }
@@ -142,19 +138,15 @@ async fn a_statement_fails_the_same_way_on_both_paths() {
 async fn a_paged_read_answers_every_row_across_pages() {
     let (executor, router, _dir) = both_ways().await;
     router
-        .execute(
-            statement("UNWIND range(1, 2500) AS k CREATE (:Paged {k: k})"),
-            &AdmissionSignal::new(|| {}),
-        )
+        .execute(statement(
+            "UNWIND range(1, 2500) AS k CREATE (:Paged {k: k})",
+        ))
         .await
         .expect("seeded");
     let query = "MATCH (n:Paged) RETURN n.k AS k";
     assert!(executor.executor.database().read().keyset_pageable(query));
 
-    let answer = router
-        .execute(statement(query), &AdmissionSignal::new(|| {}))
-        .await
-        .expect("read");
+    let answer = router.execute(statement(query)).await.expect("read");
     assert_eq!(answer.columns, ["k".to_string()]);
     let mut keys: Vec<i64> = answer
         .rows
@@ -234,7 +226,6 @@ async fn transaction_control_fails_the_same_way_on_both_paths() {
         namespace: NAMESPACE.to_owned(),
         actor: ActingContext::Trusted,
         transaction: unknown,
-        abandoned: false,
     };
     let local = {
         let executor = Arc::clone(&executor);

@@ -322,10 +322,6 @@ fn every_variant() -> Vec<DatabaseError> {
             id: txid(),
             end: TransactionEnd::RolledBack,
         },
-        E::TransactionAborted {
-            id: txid(),
-            end: TransactionEnd::StreamLost,
-        },
         E::TransactionConflict {
             transaction: Some(txid()),
             message: "key k".into(),

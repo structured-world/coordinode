@@ -174,7 +174,6 @@ async fn a_unary_write_retried_runs_once() {
 /// outcome and writes nothing again.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_repeated_commit_answers_with_the_outcome() {
-    use coordinode_core::txn::command::AdmissionSignal;
     use coordinode_session::CursorEngine;
 
     let s = services();
@@ -197,7 +196,6 @@ async fn a_repeated_commit_answers_with_the_outcome() {
             std::collections::HashMap::new(),
             Some(&coordinode_session::InTransaction {
                 id: txn,
-                admission: AdmissionSignal::new(|| {}),
                 start: None,
                 for_update: false,
             }),
@@ -215,7 +213,6 @@ async fn a_repeated_commit_answers_with_the_outcome() {
                 Some(&op),
                 &[],
                 coordinode_session::CommitWait::new(&coordinode_core::budget::CancelFlag::new()),
-                &AdmissionSignal::new(|| {}),
             )
             .map_err(|e| crate::services::session::status(e.0))
     };

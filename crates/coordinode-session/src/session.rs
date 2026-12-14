@@ -22,7 +22,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use coordinode_core::graph::types::Value;
-use coordinode_core::txn::command::{AdmissionSignal, TransactionId};
+use coordinode_core::txn::command::TransactionId;
 use parking_lot::Mutex;
 use tokio::sync::{Notify, mpsc, watch};
 
@@ -374,16 +374,16 @@ impl Session {
                                 };
                             let transaction = InTransaction {
                                 id,
-                                admission: lane.signal(),
                                 start,
                                 for_update,
                             };
-                            let last = execute(&engine, statement, Some(&transaction), &out).await;
+                            let last =
+                                execute(&engine, statement, Some((&transaction, &lane)), &out)
+                                    .await;
                             // A statement that ran stays in its transaction
                             // whether or not its answer gets through: a client
                             // without it does not continue, and another may.
                             finish(&out, slot, request_id, last).await;
-                            lane.mine.release();
                         });
                     }
                 }
@@ -495,7 +495,6 @@ impl Session {
                             return;
                         }
                     };
-                    let admission = lane.signal();
                     // The wait on its keys is part of the command: it ends
                     // with the command's time and a Cancel naming it. The
                     // stream going away does not stop it: a commit runs to
@@ -511,12 +510,11 @@ impl Session {
                                 until,
                                 cancel: &flag,
                             },
-                            &admission,
                         )
                     })
                     .await;
                     drop(cancel);
-                    lane.mine.release();
+                    lane.release();
                     registry.detach(session_id, &transaction);
                     let event = match committed {
                         Ok(receipt) => SessionEvent::Committed { receipt },
@@ -545,11 +543,12 @@ impl Session {
                 let session_id = self.session_id;
                 self.spawn(out, move |engine, registry, _| async move {
                     let _ending = ending;
+                    // After every command sent before it has run, an open
+                    // that has not finished included: it never leaves a
+                    // context it overtook alive.
                     lane.after_previous().await;
-                    let admission = lane.signal();
-                    let _ = blocking(move || engine.rollback_transaction(transaction, &admission))
-                        .await;
-                    lane.mine.release();
+                    let _ = blocking(move || engine.rollback_transaction(transaction)).await;
+                    lane.release();
                     registry.detach(session_id, &transaction);
                 });
             }
@@ -681,7 +680,7 @@ impl Session {
             };
             let begun = cancel_on_close(&out, &cancel, beginning).await;
             drop(registered);
-            lane.mine.release();
+            lane.release();
             finish(&out, slot, request_id, begun.err().map(SessionEvent::Error)).await;
         });
     }
@@ -798,15 +797,14 @@ impl LanePosition {
         self.mine.pass();
     }
 
-    /// The signal the owner tells when this command has its place.
-    fn signal(&self) -> AdmissionSignal {
-        let mine = Arc::clone(&self.mine);
-        AdmissionSignal::new(move || mine.release())
+    /// This command ran: the next one of its transaction may go.
+    fn release(&self) {
+        self.mine.release();
     }
 }
 
-/// One command's place in its lane: released once the owner has placed it,
-/// or once it has answered, whichever comes first. A command that gives its
+/// One command's place in its lane: released once the command has run at
+/// the transaction's owner, whatever becomes of its answer. A command that gives its
 /// turn up passes its place to the one before it, so whoever waits for it
 /// waits for that one instead, and nothing of it is left waiting.
 struct LaneStep {
@@ -998,15 +996,21 @@ struct Statement {
 /// [`spawn_blocking`](tokio::task::spawn_blocking); the cursor (`Send`) moves in
 /// and back out per batch, keeping the stream's per-batch backpressure.
 ///
+/// A statement of a transaction releases its place in `lane` once it has run
+/// (its cursor opened, or its opening failed), not once its answer is read:
+/// the next command of the transaction waits for the statement, never for
+/// the client.
+///
 /// Returns the answer's last event, `CursorEnd` or `Error`, for the caller to
 /// send once the statement's slot is back; `None` when the stream went away
 /// before it.
 async fn execute(
     engine: &Arc<dyn CursorEngine>,
     statement: Statement,
-    transaction: Option<&InTransaction>,
+    transaction: Option<(&InTransaction, &LanePosition)>,
     out: &mpsc::Sender<OutEvent>,
 ) -> Option<SessionEvent> {
+    let (transaction, lane) = transaction.unzip();
     let Statement {
         request_id,
         query,
@@ -1075,7 +1079,11 @@ async fn execute(
             Err(join) => Err(SessionEvent::Error(lost_call(join))),
         }
     };
-    let (mut cursor, columns) = match cancel_on_close(out, &cancel.flag, opening).await {
+    let opened = cancel_on_close(out, &cancel.flag, opening).await;
+    if let Some(lane) = lane {
+        lane.release();
+    }
+    let (mut cursor, columns) = match opened {
         Ok(opened) => opened,
         Err(event) => return Some(event),
     };

@@ -11,7 +11,7 @@ use std::collections::HashMap;
 
 use coordinode_core::budget::CancelFlag;
 use coordinode_core::graph::types::Value;
-use coordinode_core::txn::command::{ActingContext, AdmissionSignal};
+use coordinode_core::txn::command::ActingContext;
 use coordinode_core::txn::read_concern::Readiness;
 use coordinode_core::txn::transaction::CommitReceipt;
 use coordinode_query::advisor::source::SourceContext;
@@ -261,8 +261,7 @@ pub fn deadline_after(left: Option<std::time::Duration>) -> Option<std::time::In
 
 /// Run a statement of a transaction this member holds: it reads at the
 /// transaction's pinned snapshot and buffers its writes, with no fence and no
-/// commit of its own. `admitted` is told when it has its place in the
-/// transaction's order.
+/// commit of its own.
 ///
 /// # Errors
 ///
@@ -272,10 +271,9 @@ pub fn run_in_transaction(
     db: &Database,
     statement: RoutedStatement,
     cancel: &CancelFlag,
-    admitted: &AdmissionSignal,
     deadline: Option<std::time::Instant>,
 ) -> Result<RoutedAnswer, DatabaseError> {
-    let rows = rows_in_transaction(db, statement, cancel, admitted, deadline)?;
+    let rows = rows_in_transaction(db, statement, cancel, deadline)?;
     let (columns, rows) = columns_and_values(&rows);
     Ok(RoutedAnswer {
         columns,
@@ -295,11 +293,10 @@ pub fn write_in_transaction(
     database: &RwLock<Database>,
     statement: RoutedStatement,
     cancel: &CancelFlag,
-    admitted: &AdmissionSignal,
     answer: &mut AnswerWriter,
     deadline: Option<std::time::Instant>,
 ) -> Result<RoutedStats, DatabaseError> {
-    let rows = rows_in_transaction(&database.read(), statement, cancel, admitted, deadline)?;
+    let rows = rows_in_transaction(&database.read(), statement, cancel, deadline)?;
     write_rows(&rows, answer);
     Ok(RoutedStats::default())
 }
@@ -308,7 +305,6 @@ fn rows_in_transaction(
     db: &Database,
     statement: RoutedStatement,
     cancel: &CancelFlag,
-    admitted: &AdmissionSignal,
     deadline: Option<std::time::Instant>,
 ) -> Result<Vec<Row>, DatabaseError> {
     let RoutedStatement {
@@ -344,7 +340,6 @@ fn rows_in_transaction(
         deadline,
         cancel: Some(cancel.clone()),
         actor: Some(actor),
-        admission: Some(admitted.clone()),
         for_update,
         ..StatementOptions::default()
     };
@@ -407,7 +402,6 @@ pub fn commit(
         &CommitOptions {
             operation: commit.operation.as_ref(),
             actor: Some(&commit.actor),
-            admission: None,
             expect: &commit.expect,
             overlap_wait: commit.overlap_wait,
             // Counted from the fixed end at the call itself: whatever the
@@ -429,8 +423,6 @@ pub fn rollback(db: &Database, rollback: RoutedRollback) -> Result<(), DatabaseE
         rollback.transaction,
         &RollbackOptions {
             actor: Some(&rollback.actor),
-            admission: None,
-            end: rollback.end(),
         },
     )
 }
@@ -556,7 +548,6 @@ impl CommandExecutor for MemberCommandExecutor {
         &self,
         statement: RoutedStatement,
         cancel: &CancelFlag,
-        admitted: &AdmissionSignal,
         answer: &mut AnswerWriter,
         deadline: Option<std::time::Instant>,
     ) -> Result<RoutedStats, DatabaseError> {
@@ -574,7 +565,6 @@ impl CommandExecutor for MemberCommandExecutor {
                 self.admitter.database()?,
                 statement,
                 cancel,
-                admitted,
                 answer,
                 deadline,
             );
@@ -733,11 +723,7 @@ struct MemberFenced {
 }
 
 impl PreparedRouted for MemberFenced {
-    fn run(
-        self: Box<Self>,
-        _admitted: &AdmissionSignal,
-        answer: &mut AnswerWriter,
-    ) -> Result<RoutedStats, DatabaseError> {
+    fn run(self: Box<Self>, answer: &mut AnswerWriter) -> Result<RoutedStats, DatabaseError> {
         let Self {
             admitter,
             statement,
@@ -767,25 +753,14 @@ struct MemberStarted {
 }
 
 impl PreparedRouted for MemberStarted {
-    fn run(
-        self: Box<Self>,
-        admitted: &AdmissionSignal,
-        answer: &mut AnswerWriter,
-    ) -> Result<RoutedStats, DatabaseError> {
+    fn run(self: Box<Self>, answer: &mut AnswerWriter) -> Result<RoutedStats, DatabaseError> {
         let Self {
             admitter,
             statement,
             cancel,
             deadline,
         } = *self;
-        write_in_transaction(
-            admitter.database()?,
-            statement,
-            &cancel,
-            admitted,
-            answer,
-            deadline,
-        )
+        write_in_transaction(admitter.database()?, statement, &cancel, answer, deadline)
     }
 }
 

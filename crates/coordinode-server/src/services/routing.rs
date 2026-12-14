@@ -5,7 +5,7 @@
 use std::time::Instant;
 
 use coordinode_core::budget::CancelFlag;
-use coordinode_core::txn::command::{ActingContext, AdmissionSignal};
+use coordinode_core::txn::command::ActingContext;
 use coordinode_core::txn::read_concern::Readiness;
 use coordinode_core::txn::transaction::CommitReceipt;
 use coordinode_embed::DatabaseError;
@@ -70,7 +70,6 @@ impl CommandExecutor for ServerCommandExecutor {
         &self,
         statement: RoutedStatement,
         cancel: &CancelFlag,
-        admitted: &AdmissionSignal,
         answer: &mut AnswerWriter,
         deadline: Option<Instant>,
     ) -> Result<RoutedStats, DatabaseError> {
@@ -89,7 +88,6 @@ impl CommandExecutor for ServerCommandExecutor {
                 bound.database(),
                 statement,
                 cancel,
-                admitted,
                 answer,
                 deadline,
             );
@@ -245,11 +243,7 @@ struct Fenced {
 }
 
 impl PreparedRouted for Fenced {
-    fn run(
-        self: Box<Self>,
-        _admitted: &AdmissionSignal,
-        answer: &mut AnswerWriter,
-    ) -> Result<RoutedStats, DatabaseError> {
+    fn run(self: Box<Self>, answer: &mut AnswerWriter) -> Result<RoutedStats, DatabaseError> {
         let Self {
             executor,
             statement,
@@ -271,25 +265,14 @@ struct Started {
 }
 
 impl PreparedRouted for Started {
-    fn run(
-        self: Box<Self>,
-        admitted: &AdmissionSignal,
-        answer: &mut AnswerWriter,
-    ) -> Result<RoutedStats, DatabaseError> {
+    fn run(self: Box<Self>, answer: &mut AnswerWriter) -> Result<RoutedStats, DatabaseError> {
         let Self {
             executor,
             statement,
             cancel,
             deadline,
         } = *self;
-        executor::write_in_transaction(
-            executor.database(),
-            statement,
-            &cancel,
-            admitted,
-            answer,
-            deadline,
-        )
+        executor::write_in_transaction(executor.database(), statement, &cancel, answer, deadline)
     }
 }
 

@@ -142,33 +142,6 @@ pub struct ExpectedVersion {
     pub version: Option<u64>,
 }
 
-/// Told when a command has its place in its transaction's order: it runs
-/// now, or waits in the owner's queue behind the commands admitted before it.
-/// An ingress that keeps one stream's commands for a transaction in order
-/// sends the next one once this is told, rather than once the command has
-/// answered. It may be told more than once, and is not told for a command
-/// refused before it got a place.
-#[derive(Clone)]
-pub struct AdmissionSignal(Arc<dyn Fn() + Send + Sync>);
-
-impl AdmissionSignal {
-    /// A signal that runs `admitted` each time it is told.
-    pub fn new(admitted: impl Fn() + Send + Sync + 'static) -> Self {
-        Self(Arc::new(admitted))
-    }
-
-    /// Tell the command's sender it has its place.
-    pub fn admitted(&self) {
-        (self.0)();
-    }
-}
-
-impl fmt::Debug for AdmissionSignal {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("AdmissionSignal")
-    }
-}
-
 /// Who a command acts for, as the member that admitted it established.
 ///
 /// Neither a public request field nor a claimed user identifier can produce

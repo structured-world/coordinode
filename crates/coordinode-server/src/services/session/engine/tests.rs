@@ -175,7 +175,6 @@ fn a_cancelled_statement_answers_with_a_cancellation() {
         .expect("begin");
     let transaction = coordinode_session::InTransaction {
         id,
-        admission: AdmissionSignal::new(|| {}),
         start: None,
         for_update: false,
     };
@@ -850,15 +849,7 @@ async fn a_cancel_stops_a_statement_waiting_on_the_leader() {
                 &crate::services::statement::Requested::default(),
                 None,
             );
-            engine
-                .routed(
-                    1,
-                    statement,
-                    &coordinode_core::txn::command::AdmissionSignal::new(|| {}),
-                    &cancel,
-                    true,
-                )
-                .err()
+            engine.routed(1, statement, &cancel, true).err()
         })
     };
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;

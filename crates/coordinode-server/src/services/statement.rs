@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use crate::writer::ReplicatedWriter;
 use coordinode_core::graph::types::Value;
-use coordinode_core::txn::command::{AdmissionSignal, StatementTimeout};
+use coordinode_core::txn::command::StatementTimeout;
 use coordinode_embed::db::CypherResult;
 pub(crate) use coordinode_embed::replication::admission::{
     Admission, Admitted, Checked, ReadForward, Requested, leader_hint,
@@ -380,9 +380,8 @@ impl StatementExecutor {
         &self,
         member: u64,
         statement: RoutedStatement,
-        admitted: &AdmissionSignal,
     ) -> Result<RoutedAnswer, DatabaseError> {
-        self.router(member)?.execute(statement, admitted).await
+        self.router(member)?.execute(statement).await
     }
 
     /// Run `statement` at `member` and return its rows as they arrive, held
@@ -391,9 +390,8 @@ impl StatementExecutor {
         &self,
         member: u64,
         statement: RoutedStatement,
-        admitted: &AdmissionSignal,
     ) -> Result<RoutedRows, DatabaseError> {
-        self.router(member)?.execute_rows(statement, admitted).await
+        self.router(member)?.execute_rows(statement).await
     }
 
     /// A router to `member` over this node's authenticated connection to it.

@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 
 use coordinode_core::graph::types::Value;
-use coordinode_core::txn::command::{AdmissionSignal, ExpectedVersion, TransactionId};
+use coordinode_core::txn::command::{ExpectedVersion, TransactionId};
 use coordinode_core::txn::operation::OperationDescriptor;
 use coordinode_core::txn::transaction::CommitReceipt;
 
@@ -20,9 +20,6 @@ use crate::types::{ConnectionSettings, ErrorCode, Failure, SessionStats, Stateme
 pub struct InTransaction {
     /// The transaction.
     pub id: TransactionId,
-    /// Told when the statement has its place in the transaction's order; the
-    /// session sends this stream's next command for the transaction then.
-    pub admission: AdmissionSignal,
     /// On the transaction's first statement: how it opens. The engine opens
     /// it and runs the statement in it in one step, so a begin costs no
     /// call of its own.
@@ -257,29 +254,19 @@ pub trait CursorEngine: Send + Sync {
     /// with its outcome. `expect` names the node versions the caller built
     /// on. `wait` bounds how long the commit waits its turn on keys and
     /// claims held by commits in flight, and what stops it before it is
-    /// submitted. `admission` is told when the commit has its place.
+    /// submitted.
     fn commit_transaction(
         &self,
         transaction: TransactionId,
         operation: Option<&OperationDescriptor>,
         expect: &[ExpectedVersion],
         wait: CommitWait<'_>,
-        admission: &AdmissionSignal,
     ) -> Result<CommitReceipt, EngineError>;
 
-    /// Roll back an interactive transaction, discarding its buffered writes. No
-    /// proposal is emitted (nothing was durable). `admission` is told when
-    /// the rollback has its place.
-    fn rollback_transaction(
-        &self,
-        transaction: TransactionId,
-        admission: &AdmissionSignal,
-    ) -> Result<(), EngineError>;
-
-    /// Abort an interactive transaction whose statement's answer did not
-    /// reach its client: the client cannot know what the statement did, and
-    /// a statement never runs twice. Later commands for it are told so.
-    fn abandon_transaction(&self, transaction: TransactionId) -> Result<(), EngineError>;
+    /// Roll back an interactive transaction once every command that reached
+    /// it before has run, discarding its buffered writes. No proposal is
+    /// emitted (nothing was durable).
+    fn rollback_transaction(&self, transaction: TransactionId) -> Result<(), EngineError>;
 
     /// The failure of a command refused because the member, or its session,
     /// runs as many commands as it takes and has no room left for more to

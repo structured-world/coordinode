@@ -19,14 +19,11 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use coordinode_core::graph::types::Value;
-use coordinode_core::txn::command::{AdmissionSignal, ExpectedVersion, TransactionId};
+use coordinode_core::txn::command::{ExpectedVersion, TransactionId};
 use coordinode_core::txn::operation::OperationDescriptor;
 use coordinode_core::txn::read_concern::Readiness;
 use coordinode_core::txn::transaction::CommitReceipt;
-use coordinode_embed::db::{
-    CommitOptions, RollbackOptions, SessionSetting, StatementOptions, TransactionEnd,
-    TransactionOptions,
-};
+use coordinode_embed::db::{CommitOptions, SessionSetting, StatementOptions, TransactionOptions};
 use coordinode_embed::{Database, DatabaseError};
 use coordinode_query::advisor::source::{self, SourceContext, grpc_keys};
 use coordinode_query::executor::row::Row;
@@ -108,21 +105,17 @@ impl DatabaseCursorEngine {
     /// Run `statement` at `member` and page its answer off the wire as the
     /// client asks for rows: nothing beyond one received batch is held here.
     /// A Cancel thrown meanwhile drops the call, and with it the statement
-    /// there. `admitted` is told when the statement has its place there.
-    /// `reads` is whether the statement only reads, as its plan said here.
+    /// there. `reads` is whether the statement only reads, as its plan said
+    /// here.
     fn routed(
         &self,
         member: u64,
         statement: RoutedStatement,
-        admitted: &AdmissionSignal,
         cancel: &coordinode_core::budget::CancelFlag,
         reads: bool,
     ) -> Result<Box<dyn QueryCursor>, EngineError> {
         let led = statement.transaction.is_none();
-        let rows = self.block_on_routed(
-            cancel,
-            self.executor.route_rows(member, statement, admitted),
-        )?;
+        let rows = self.block_on_routed(cancel, self.executor.route_rows(member, statement))?;
         Ok(Box::new(RoutedCursor {
             rows,
             cancel: cancel.clone(),
@@ -140,16 +133,11 @@ impl DatabaseCursorEngine {
         &self,
         member: u64,
         statement: RoutedStatement,
-        admitted: &AdmissionSignal,
         cancel: coordinode_core::budget::CancelFlag,
         reads: bool,
     ) -> Result<Box<dyn PreparedStatement>, EngineError> {
         let led = statement.transaction.is_none();
-        let rows = unless_cancelled(
-            &cancel,
-            self.executor.route_rows(member, statement, admitted),
-        )
-        .await?;
+        let rows = unless_cancelled(&cancel, self.executor.route_rows(member, statement)).await?;
         Ok(Box::new(Opened(Box::new(RoutedCursor {
             rows,
             cancel,
@@ -342,8 +330,7 @@ impl CursorEngine for DatabaseCursorEngine {
         // fence and no commit of its own here. Its session's vector settings
         // still apply.
         if let Some(transaction) = transaction {
-            // Another member leads: the statement runs there, and has its
-            // place once the leader says so.
+            // Another member leads: the statement runs there.
             if let Some(leader) = self.transaction_leader()? {
                 let statement = transaction_statement(
                     self.executor.namespace(),
@@ -355,8 +342,8 @@ impl CursorEngine for DatabaseCursorEngine {
                     deadline,
                 );
                 // The session ends any statement of a transaction with its
-                // time and abandons the transaction; nothing to tell here.
-                return self.routed(leader, statement, &transaction.admission, cancel, false);
+                // time; nothing to tell here.
+                return self.routed(leader, statement, cancel, false);
             }
             // The transaction's first statement opens it, in the same step.
             if let Some(start) = transaction.start.as_ref() {
@@ -369,7 +356,6 @@ impl CursorEngine for DatabaseCursorEngine {
                 query_memory_limit: settings.query_memory_limit,
                 deadline,
                 cancel: Some(cancel.clone()),
-                admission: Some(transaction.admission.clone()),
                 for_update: transaction.for_update,
                 ..StatementOptions::default()
             };
@@ -442,10 +428,8 @@ impl CursorEngine for DatabaseCursorEngine {
                     until,
                 );
                 // The session ends any statement of a transaction with its
-                // time and abandons the transaction; nothing to tell here.
-                engine
-                    .routed_async(leader, statement, &transaction.admission, cancel, false)
-                    .await
+                // time; nothing to tell here.
+                engine.routed_async(leader, statement, cancel, false).await
             }));
         }
         let Some(transaction) = slot.as_ref()?.transaction.as_ref() else {
@@ -477,7 +461,6 @@ impl CursorEngine for DatabaseCursorEngine {
                     let source = call.source.as_deref().and_then(source_context);
                     let statement =
                         engine.forwarded(&call.query, params, &requested, &forward, source);
-                    let signal = AdmissionSignal::new(|| {});
                     let routed = tokio::select! {
                         biased;
                         () = call.cancel.thrown() => {
@@ -485,7 +468,7 @@ impl CursorEngine for DatabaseCursorEngine {
                                 coordinode_core::budget::BudgetStop::Cancelled,
                             )));
                         }
-                        routed = engine.executor.route_rows(forward.to, statement, &signal) => routed,
+                        routed = engine.executor.route_rows(forward.to, statement) => routed,
                     };
                     match routed {
                         Ok(rows) => {
@@ -527,13 +510,7 @@ impl CursorEngine for DatabaseCursorEngine {
                     let source = source.as_deref().and_then(source_context);
                     let statement = engine.autonomous(&query, params, &requested, source);
                     return engine
-                        .routed_async(
-                            leader,
-                            statement,
-                            &AdmissionSignal::new(|| {}),
-                            cancel,
-                            !writes,
-                        )
+                        .routed_async(leader, statement, cancel, !writes)
                         .await;
                 }
                 Ok(Box::new(Fenced {
@@ -669,7 +646,6 @@ impl CursorEngine for DatabaseCursorEngine {
         operation: Option<&OperationDescriptor>,
         expect: &[ExpectedVersion],
         wait: coordinode_session::CommitWait<'_>,
-        admission: &AdmissionSignal,
     ) -> Result<CommitReceipt, EngineError> {
         // What is left of the command's time, counted at the hand-off: past
         // it, nothing is left to wait.
@@ -697,7 +673,6 @@ impl CursorEngine for DatabaseCursorEngine {
                 transaction,
                 &CommitOptions {
                     operation,
-                    admission: Some(admission),
                     expect,
                     overlap_wait: wait.overlap,
                     deadline: left,
@@ -708,16 +683,8 @@ impl CursorEngine for DatabaseCursorEngine {
             .map_err(engine_error)
     }
 
-    fn rollback_transaction(
-        &self,
-        transaction: TransactionId,
-        admission: &AdmissionSignal,
-    ) -> Result<(), EngineError> {
-        self.end_transaction(transaction, Some(admission), TransactionEnd::RolledBack)
-    }
-
-    fn abandon_transaction(&self, transaction: TransactionId) -> Result<(), EngineError> {
-        self.end_transaction(transaction, None, TransactionEnd::StreamLost)
+    fn rollback_transaction(&self, transaction: TransactionId) -> Result<(), EngineError> {
+        self.end_transaction(transaction)
     }
 
     fn busy(&self) -> coordinode_session::Failure {
@@ -763,13 +730,7 @@ impl DatabaseCursorEngine {
             Admission::Run(admitted) => admitted,
             Admission::Forward(leader_id) => {
                 let statement = self.autonomous(query, params, requested, source);
-                return self.routed(
-                    leader_id,
-                    statement,
-                    &AdmissionSignal::new(|| {}),
-                    cancel,
-                    !writes,
-                );
+                return self.routed(leader_id, statement, cancel, !writes);
             }
             // A read this member is behind for goes once to where its
             // preference permits; proven not sent, it is served here with
@@ -780,14 +741,13 @@ impl DatabaseCursorEngine {
                 let runtime = tokio::runtime::Handle::try_current().map_err(|e| {
                     EngineError::internal(format!("no runtime to reach another member on: {e}"))
                 })?;
-                let signal = AdmissionSignal::new(|| {});
                 let routed = runtime.block_on(async {
                     tokio::select! {
                         biased;
                         () = cancel.thrown() => Err(DatabaseError::Budget(
                             coordinode_core::budget::BudgetStop::Cancelled,
                         )),
-                        routed = self.executor.route_rows(forward.to, statement, &signal) => routed,
+                        routed = self.executor.route_rows(forward.to, statement) => routed,
                     }
                 });
                 match routed {
@@ -863,13 +823,7 @@ impl DatabaseCursorEngine {
             Err(e) => match (leader_hint(&e), retry) {
                 (Some(leader_id), Some(params)) => {
                     let statement = self.autonomous(query, params, requested, source);
-                    return self.routed(
-                        leader_id,
-                        statement,
-                        &AdmissionSignal::new(|| {}),
-                        cancel,
-                        !writes,
-                    );
+                    return self.routed(leader_id, statement, cancel, !writes);
                 }
                 _ => return Err(engine_error(e)),
             },
@@ -942,20 +896,14 @@ impl DatabaseCursorEngine {
             .map_err(engine_error)
     }
 
-    /// Roll back `transaction` for `end`, at the leader that holds it.
-    fn end_transaction(
-        &self,
-        transaction: TransactionId,
-        admission: Option<&AdmissionSignal>,
-        end: TransactionEnd,
-    ) -> Result<(), EngineError> {
+    /// Roll back `transaction` at the leader that holds it.
+    fn end_transaction(&self, transaction: TransactionId) -> Result<(), EngineError> {
         if let Some(leader) = self.transaction_leader()? {
             let router = self.executor.router(leader).map_err(engine_error)?;
             let rollback = RoutedRollback {
                 namespace: self.executor.namespace(),
                 actor: ActingContext::Trusted,
                 transaction,
-                abandoned: end == TransactionEnd::StreamLost,
             };
             return self.block_on_routed(
                 &coordinode_core::budget::CancelFlag::new(),
@@ -964,14 +912,7 @@ impl DatabaseCursorEngine {
         }
         self.database()
             .read()
-            .rollback_transaction_with(
-                transaction,
-                &RollbackOptions {
-                    admission,
-                    end,
-                    ..RollbackOptions::default()
-                },
-            )
+            .rollback_transaction(transaction)
             .map_err(engine_error)
     }
 }

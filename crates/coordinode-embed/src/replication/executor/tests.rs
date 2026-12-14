@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use coordinode_core::budget::{BudgetStop, CancelFlag};
-use coordinode_core::txn::command::{ActingContext, AdmissionSignal, TransactionId};
+use coordinode_core::txn::command::{ActingContext, TransactionId};
 use coordinode_core::txn::read_concern::Readiness;
 use parking_lot::RwLock;
 
@@ -190,7 +190,6 @@ async fn a_routed_first_statement_ends_by_its_one_deadline_on_the_member() {
             executor.execute(
                 statement,
                 &CancelFlag::new(),
-                &AdmissionSignal::new(|| {}),
                 &mut AnswerWriter::unread(),
                 deadline,
             )

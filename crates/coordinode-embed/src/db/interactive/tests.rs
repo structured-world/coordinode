@@ -68,7 +68,7 @@ fn operation(db: &Database) -> OperationDescriptor {
 /// Take `id`'s context as a command would, to hold it busy.
 fn hold(db: &Database, id: &TransactionId) -> CheckedOut {
     db.interactive
-        .check_out(id, &ActingContext::Trusted, None)
+        .check_out(id, &ActingContext::Trusted)
         .expect("hold the context")
 }
 
@@ -170,39 +170,6 @@ fn a_commit_runs_after_the_commands_that_arrived_before_it() {
     assert_eq!(count(&db, "BeforeCommit"), 1);
 }
 
-/// A statement queued behind a running command is told it has its place
-/// before it runs, so whoever sent it can pass the next command along
-/// without waiting for its answer.
-#[test]
-fn a_queued_statement_is_told_it_has_its_place() {
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    let (db, _dir) = open();
-    let id = db.begin_transaction().expect("begin");
-    let running = hold(&db, &id);
-    let told = Arc::new(AtomicBool::new(false));
-    let options = StatementOptions {
-        admission: Some(AdmissionSignal::new({
-            let told = Arc::clone(&told);
-            move || told.store(true, Ordering::SeqCst)
-        })),
-        ..StatementOptions::default()
-    };
-    std::thread::scope(|s| {
-        let queued =
-            s.spawn(|| db.execute_in_transaction_with(id, "RETURN 1 AS one", None, &options));
-        until_waiting(&db, &id, 1);
-        assert!(
-            told.load(Ordering::SeqCst),
-            "told while still queued, not after it ran"
-        );
-        db.interactive
-            .check_in(&id, running.state, running.chain)
-            .expect("release");
-        queued.join().expect("join").expect("then it runs");
-    });
-}
-
 /// The owner holds a bounded queue: past it a command is refused as busy,
 /// and the transaction stays usable.
 #[test]
@@ -263,8 +230,8 @@ fn a_failed_statement_aborts_the_transaction() {
     assert_eq!(count(&db, "Failed"), 0);
 }
 
-/// After a rollback, a rollback for a lost stream, or the idle sweep, a
-/// command for the transaction says why it ended.
+/// After a rollback or the idle sweep, a command for the transaction says
+/// why it ended.
 #[test]
 fn an_ended_transaction_says_why() {
     let (db, _dir) = open();
@@ -274,23 +241,6 @@ fn an_ended_transaction_says_why() {
         db.execute_in_transaction(rolled, "RETURN 1 AS one", None),
         Err(DatabaseError::TransactionAborted {
             end: TransactionEnd::RolledBack,
-            ..
-        })
-    ));
-
-    let lost = db.begin_transaction().expect("begin");
-    db.rollback_transaction_with(
-        lost,
-        &RollbackOptions {
-            end: TransactionEnd::StreamLost,
-            ..RollbackOptions::default()
-        },
-    )
-    .expect("abandon");
-    assert!(matches!(
-        db.execute_in_transaction(lost, "RETURN 1 AS one", None),
-        Err(DatabaseError::TransactionAborted {
-            end: TransactionEnd::StreamLost,
             ..
         })
     ));
@@ -1107,13 +1057,7 @@ fn another_caller_cannot_use_a_transaction() {
             },
         )
         .map(drop),
-        db.rollback_transaction_with(
-            id,
-            &RollbackOptions {
-                actor: Some(&bob),
-                ..RollbackOptions::default()
-            },
-        ),
+        db.rollback_transaction_with(id, &RollbackOptions { actor: Some(&bob) }),
     ] {
         assert!(
             matches!(refused, Err(DatabaseError::UnknownTransaction(h)) if h == id),

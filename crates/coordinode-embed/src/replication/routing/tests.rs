@@ -2,6 +2,7 @@ use std::sync::Mutex;
 use std::sync::atomic::AtomicUsize;
 
 use super::*;
+use crate::db::TransactionEnd;
 
 /// The deadline the tests' commits are sent with.
 const COMMIT_DEADLINE: Duration = Duration::from_secs(10);
@@ -104,18 +105,14 @@ impl CommandExecutor for Scripted {
         &self,
         statement: RoutedStatement,
         cancel: &CancelFlag,
-        admitted: &AdmissionSignal,
         answer: &mut AnswerWriter,
         deadline: Option<std::time::Instant>,
     ) -> Result<RoutedStats, DatabaseError> {
         let in_transaction = statement.transaction.is_some();
         self.statements.lock().unwrap().push(statement);
         self.deadlines.lock().unwrap().push(deadline);
-        if in_transaction {
-            if let Some(gate) = self.gate.lock().unwrap().take() {
-                gate.recv().expect("the test lets the statement on");
-            }
-            admitted.admitted();
+        if in_transaction && let Some(gate) = self.gate.lock().unwrap().take() {
+            gate.recv().expect("the test lets the statement on");
         }
         // A statement told to stop by its ingress leaving runs until the
         // switch is thrown.
@@ -731,7 +728,6 @@ async fn a_small_answer_is_one_message() {
         .events
         .iter()
         .map(|event| match event.event {
-            Some(Event::Admitted(_)) => "admitted",
             Some(Event::Columns(_)) => "columns",
             Some(Event::Rows(_)) => "rows",
             Some(Event::End(_)) => "end",
@@ -763,10 +759,7 @@ async fn a_statement_and_its_answer_cross_unchanged() {
     let router = serve(Arc::clone(&executor)).await;
 
     let sent = statement(None);
-    let answer = router
-        .execute(sent.clone(), &AdmissionSignal::new(|| {}))
-        .await
-        .expect("answered");
+    let answer = router.execute(sent.clone()).await.expect("answered");
     assert_eq!(answer.columns, vec!["k".to_string()]);
     assert_eq!(answer.rows, rows);
     assert_eq!(answer.stats.applied_index, 41);
@@ -804,10 +797,7 @@ async fn a_large_answer_is_split_and_reassembled_in_order() {
         stats: RoutedStats::default(),
     }));
     let router = serve(executor).await;
-    let answer = router
-        .execute(statement(None), &AdmissionSignal::new(|| {}))
-        .await
-        .expect("answered");
+    let answer = router.execute(statement(None)).await.expect("answered");
     assert_eq!(answer.rows, rows);
 }
 
@@ -832,7 +822,7 @@ async fn an_answer_is_read_in_the_pieces_asked_for() {
     }));
     let router = serve(executor).await;
     let mut answer = router
-        .execute_rows(statement(None), &AdmissionSignal::new(|| {}))
+        .execute_rows(statement(None))
         .await
         .expect("answering");
     assert_eq!(answer.columns(), ["k".to_string(), "pad".to_string()]);
@@ -885,7 +875,7 @@ async fn an_ingress_that_does_not_read_holds_the_member_back() {
     )
     .await;
     let mut answer = router
-        .execute_rows(statement(None), &AdmissionSignal::new(|| {}))
+        .execute_rows(statement(None))
         .await
         .expect("answering");
 
@@ -952,10 +942,7 @@ async fn a_read_the_ingress_does_not_read_ends_at_its_time_on_the_member() {
     .await;
     let mut read = statement(None);
     read.deadline = Some(TIME);
-    let mut answer = router
-        .execute_rows(read, &AdmissionSignal::new(|| {}))
-        .await
-        .expect("answering");
+    let mut answer = router.execute_rows(read).await.expect("answering");
 
     // Nothing is read: the member's statement must come back by itself
     // once its time is out, well within a few seconds of it.
@@ -1046,7 +1033,7 @@ fn a_session_dropped_unfinished_stops_its_statements() {
         )
         .await;
         let answer = router
-            .execute_rows(statement(None), &AdmissionSignal::new(|| {}))
+            .execute_rows(statement(None))
             .await
             .expect("answering");
         let mut seen = executor.written.load(Ordering::Acquire);
@@ -1094,7 +1081,7 @@ async fn a_failure_after_some_rows_follows_them() {
     ));
     let router = serve(executor).await;
     let mut answer = router
-        .execute_rows(statement(None), &AdmissionSignal::new(|| {}))
+        .execute_rows(statement(None))
         .await
         .expect("answering");
     assert_eq!(answer.columns(), ["k".to_string()]);
@@ -1112,42 +1099,8 @@ async fn a_failure_after_some_rows_follows_them() {
     assert_eq!(answer.stats(), None, "the answer never completed");
 
     // Read whole, the failure is the answer.
-    let whole = router
-        .execute(statement(None), &AdmissionSignal::new(|| {}))
-        .await;
+    let whole = router.execute(statement(None)).await;
     assert!(matches!(whole, Err(DatabaseError::Budget(_))), "{whole:?}");
-}
-
-/// A transaction's statement tells the ingress it has its place before its
-/// answer is ready: the ingress passes the next command of the transaction
-/// on at that point, not after the whole statement ran.
-#[tokio::test]
-async fn the_ingress_learns_of_the_admission_before_the_answer() {
-    let executor = Arc::new(Scripted::default());
-    *executor.answer.lock().unwrap() = Some(Script::Rows(RoutedAnswer::default()));
-    let (release, gate) = std::sync::mpsc::channel();
-    *executor.gate.lock().unwrap() = Some(gate);
-    let router = serve(Arc::clone(&executor)).await;
-
-    let admitted = Arc::new(tokio::sync::Notify::new());
-    let signal = {
-        let admitted = Arc::clone(&admitted);
-        AdmissionSignal::new(move || admitted.notify_one())
-    };
-    let call = tokio::spawn(async move { router.execute(statement(Some(txid())), &signal).await });
-    // Not admitted while the executing member holds the statement.
-    assert!(
-        tokio::time::timeout(Duration::from_millis(100), admitted.notified())
-            .await
-            .is_err()
-    );
-    release.send(()).expect("release");
-    tokio::time::timeout(Duration::from_secs(10), admitted.notified())
-        .await
-        .expect("admitted");
-    call.await.expect("joined").expect("answered");
-    let arrived = executor.statements.lock().unwrap().pop().expect("arrived");
-    assert_eq!(arrived.transaction, Some(txid()));
 }
 
 /// An ingress that leaves while a statement still runs stops it at the
@@ -1160,11 +1113,7 @@ async fn an_ingress_that_leaves_mid_statement_cancels_it_and_rolls_back_nothing(
     for transaction in [Some(txid()), None] {
         let executor = Arc::new(Scripted::default());
         let router = serve(Arc::clone(&executor)).await;
-        let call = tokio::spawn(async move {
-            router
-                .execute(statement(transaction), &AdmissionSignal::new(|| {}))
-                .await
-        });
+        let call = tokio::spawn(async move { router.execute(statement(transaction)).await });
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         while executor.statements.lock().unwrap().is_empty() {
             assert!(std::time::Instant::now() < deadline, "never arrived");
@@ -1196,7 +1145,7 @@ async fn a_refusal_crosses_as_the_same_error() {
     }));
     let router = serve(executor).await;
     let err = router
-        .execute(statement(Some(txid())), &AdmissionSignal::new(|| {}))
+        .execute(statement(Some(txid())))
         .await
         .expect_err("refused");
     assert!(
@@ -1270,7 +1219,7 @@ async fn a_session_that_never_opened_ran_nothing() {
     let channel = tonic::transport::Endpoint::from_static("http://127.0.0.1:1").connect_lazy();
     let router = CommandRouter::new(MEMBER, channel);
     let err = router
-        .execute(statement(None), &AdmissionSignal::new(|| {}))
+        .execute(statement(None))
         .await
         .expect_err("nobody listens");
     assert!(
@@ -1317,11 +1266,7 @@ async fn an_unreadable_error_is_an_unknown_outcome() {
 async fn an_ingress_that_leaves_cancels_the_statement() {
     let executor = Arc::new(Scripted::default());
     let router = serve(Arc::clone(&executor)).await;
-    let call = tokio::spawn(async move {
-        router
-            .execute(statement(None), &AdmissionSignal::new(|| {}))
-            .await
-    });
+    let call = tokio::spawn(async move { router.execute(statement(None)).await });
     tokio::time::sleep(Duration::from_millis(100)).await;
     call.abort();
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
@@ -1418,33 +1363,19 @@ async fn transaction_commands_cross_both_ways() {
         [Some(Duration::from_millis(1500))],
         "the commit's overlap wait crosses with it"
     );
-    for abandoned in [false, true] {
-        let err = router
-            .rollback(RoutedRollback {
-                namespace: NAMESPACE.to_owned(),
-                actor: principal(),
-                transaction: txid(),
-                abandoned,
-            })
-            .await
-            .expect_err("refused");
-        assert!(
-            matches!(err, DatabaseError::UnknownTransaction(id) if id == txid()),
-            "{err:?}"
-        );
-    }
-    let arrived: Vec<bool> = executor
-        .rollbacks
-        .lock()
-        .unwrap()
-        .iter()
-        .map(|rollback| rollback.abandoned)
-        .collect();
-    assert_eq!(
-        arrived,
-        [false, true],
-        "the cause crosses with the rollback"
+    let err = router
+        .rollback(RoutedRollback {
+            namespace: NAMESPACE.to_owned(),
+            actor: principal(),
+            transaction: txid(),
+        })
+        .await
+        .expect_err("refused");
+    assert!(
+        matches!(err, DatabaseError::UnknownTransaction(id) if id == txid()),
+        "{err:?}"
     );
+    assert_eq!(executor.rollbacks.lock().unwrap().len(), 1);
 }
 
 /// A command that names nobody is refused rather than run as anyone.
@@ -1495,20 +1426,13 @@ async fn concurrent_commands_share_one_session() {
         },
     }));
     let router = serve(Arc::clone(&executor)).await;
-    router
-        .execute(statement(None), &AdmissionSignal::new(|| {}))
-        .await
-        .expect("first");
+    router.execute(statement(None)).await.expect("first");
     let session = current_session(&router).expect("a session");
 
     let calls: Vec<_> = (0..64)
         .map(|_| {
             let router = router.clone();
-            tokio::spawn(async move {
-                router
-                    .execute(statement(None), &AdmissionSignal::new(|| {}))
-                    .await
-            })
+            tokio::spawn(async move { router.execute(statement(None)).await })
         })
         .collect();
     for call in calls {
@@ -1537,16 +1461,13 @@ async fn an_unread_answer_holds_back_no_other_command() {
     });
     let router = serve(Arc::clone(&executor)).await;
     let mut unread = router
-        .execute_rows(statement(None), &AdmissionSignal::new(|| {}))
+        .execute_rows(statement(None))
         .await
         .expect("answering");
-    let other = tokio::time::timeout(
-        Duration::from_secs(30),
-        router.execute(statement(None), &AdmissionSignal::new(|| {})),
-    )
-    .await
-    .expect("not held back by the unread answer")
-    .expect("answered");
+    let other = tokio::time::timeout(Duration::from_secs(30), router.execute(statement(None)))
+        .await
+        .expect("not held back by the unread answer")
+        .expect("answered");
     assert_eq!(other.rows.len(), ROWS);
 
     let mut read = 0;
@@ -1582,15 +1503,12 @@ async fn every_command_of_an_open_session_is_admitted_again() {
         CommandRoutingHandler::new(Arc::clone(&executor)).admitting(scripted_admission),
     )
     .await;
-    router
-        .execute(statement(None), &AdmissionSignal::new(|| {}))
-        .await
-        .expect("admitted");
+    router.execute(statement(None)).await.expect("admitted");
     let session = current_session(&router).expect("a session");
 
     ADMITTED.store(false, Ordering::Release);
     let err = router
-        .execute(statement(None), &AdmissionSignal::new(|| {}))
+        .execute(statement(None))
         .await
         .expect_err("no longer admitted");
     assert!(
@@ -1711,19 +1629,12 @@ fn ends(reply: &wire::routed_reply::Reply) -> bool {
         if f.events.iter().any(|e| matches!(e.event, Some(Event::End(_)))))
 }
 
-/// Read `call`'s replies up to the one that ends its answer.
+/// The reply that ends `call`'s answer: a short answer is one frame.
 async fn end_of(
     replies: &mut tonic::Streaming<wire::RoutedReply>,
     call: u64,
 ) -> wire::routed_reply::Reply {
-    loop {
-        let reply = reply_to(replies, call).await;
-        if !matches!(reply, wire::routed_reply::Reply::Frame(ref f)
-            if f.events.iter().all(|e| matches!(e.event, Some(Event::Admitted(_)))))
-        {
-            return reply;
-        }
-    }
+    reply_to(replies, call).await
 }
 
 /// Wait until `executor` has taken `count` statements.
@@ -1897,7 +1808,7 @@ async fn a_routed_command_shares_the_members_slots_with_its_own_clients() {
         .expect("a local command holds the member's one slot");
 
     let err = router
-        .execute(statement(None), &AdmissionSignal::new(|| {}))
+        .execute(statement(None))
         .await
         .expect_err("no slot is free");
     assert!(matches!(err, DatabaseError::MemberBusy), "{err:?}");
@@ -1908,7 +1819,7 @@ async fn a_routed_command_shares_the_members_slots_with_its_own_clients() {
 
     drop(local);
     router
-        .execute(statement(None), &AdmissionSignal::new(|| {}))
+        .execute(statement(None))
         .await
         .expect("runs once the slot is free");
 }
@@ -1937,7 +1848,7 @@ async fn a_routed_command_waits_for_a_slot_within_its_time() {
         ..statement(None)
     };
     let err = router
-        .execute(short, &AdmissionSignal::new(|| {}))
+        .execute(short)
         .await
         .expect_err("its time ran out waiting");
     assert!(
@@ -1966,11 +1877,7 @@ async fn a_routed_command_waits_for_a_slot_within_its_time() {
     );
 
     let waiting = router.clone();
-    let pending = tokio::spawn(async move {
-        waiting
-            .execute(statement(None), &AdmissionSignal::new(|| {}))
-            .await
-    });
+    let pending = tokio::spawn(async move { waiting.execute(statement(None)).await });
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     // The waiting place is taken once the member has the command.
     while matches!(slots.claim(), Some(Claim::Waiting(_))) {
@@ -1978,7 +1885,7 @@ async fn a_routed_command_waits_for_a_slot_within_its_time() {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     let refused = router
-        .execute(statement(None), &AdmissionSignal::new(|| {}))
+        .execute(statement(None))
         .await
         .expect_err("no slot and no waiting place");
     assert!(matches!(refused, DatabaseError::MemberBusy), "{refused:?}");
@@ -2027,8 +1934,7 @@ async fn a_routed_command_without_a_time_limit_waits_for_a_slot() {
     // Abandoned while it waits: it never runs and gives its place back.
     let abandoned = router.clone();
     let first = unlimited();
-    let pending =
-        tokio::spawn(async move { abandoned.execute(first, &AdmissionSignal::new(|| {})).await });
+    let pending = tokio::spawn(async move { abandoned.execute(first).await });
     wait_until_queued(slots.clone()).await;
     assert!(!pending.is_finished(), "it waits instead of being refused");
     pending.abort();
@@ -2047,11 +1953,10 @@ async fn a_routed_command_without_a_time_limit_waits_for_a_slot() {
 
     let waiting = router.clone();
     let second = unlimited();
-    let pending =
-        tokio::spawn(async move { waiting.execute(second, &AdmissionSignal::new(|| {})).await });
+    let pending = tokio::spawn(async move { waiting.execute(second).await });
     wait_until_queued(slots.clone()).await;
     let refused = router
-        .execute(unlimited(), &AdmissionSignal::new(|| {}))
+        .execute(unlimited())
         .await
         .expect_err("no slot and no waiting place");
     assert!(matches!(refused, DatabaseError::MemberBusy), "{refused:?}");
@@ -2089,13 +1994,10 @@ async fn a_routed_statement_runs_on_what_its_slot_wait_left() {
     let waiting = router.clone();
     let pending = tokio::spawn(async move {
         waiting
-            .execute(
-                RoutedStatement {
-                    deadline: Some(limit),
-                    ..statement(None)
-                },
-                &AdmissionSignal::new(|| {}),
-            )
+            .execute(RoutedStatement {
+                deadline: Some(limit),
+                ..statement(None)
+            })
             .await
     });
     let queued = std::time::Instant::now() + Duration::from_secs(10);
@@ -2328,7 +2230,6 @@ async fn a_routed_rollback_runs_on_a_member_out_of_slots() {
             namespace: NAMESPACE.to_owned(),
             actor: principal(),
             transaction: txid(),
-            abandoned: false,
         })
         .await
         .expect_err("the scripted executor knows no transaction");
@@ -2340,7 +2241,7 @@ async fn a_routed_rollback_runs_on_a_member_out_of_slots() {
 
     drop(local);
     router
-        .execute(statement(None), &AdmissionSignal::new(|| {}))
+        .execute(statement(None))
         .await
         .expect("runs once the slot is free");
     assert_eq!(slots.available(), 1, "every slot came back");
@@ -2655,22 +2556,19 @@ async fn a_routed_write_whose_answer_is_lost_stays_in_its_transaction() {
         .await
         .expect("begun");
     let rows = router
-        .execute_rows(
-            RoutedStatement {
-                namespace,
-                actor: ActingContext::Trusted,
-                query: "CREATE (n:ShortWrite {k: 1}) RETURN n.k AS k".into(),
-                params: HashMap::new(),
-                settings: RoutedSettings::default(),
-                transaction: Some(id),
-                operation: None,
-                deadline: None,
-                source: None,
-                start: None,
-                for_update: false,
-            },
-            &AdmissionSignal::new(|| {}),
-        )
+        .execute_rows(RoutedStatement {
+            namespace,
+            actor: ActingContext::Trusted,
+            query: "CREATE (n:ShortWrite {k: 1}) RETURN n.k AS k".into(),
+            params: HashMap::new(),
+            settings: RoutedSettings::default(),
+            transaction: Some(id),
+            operation: None,
+            deadline: None,
+            source: None,
+            start: None,
+            for_update: false,
+        })
         .await
         .expect("answering");
     // The ingress's caller never takes it, and the session goes away with
