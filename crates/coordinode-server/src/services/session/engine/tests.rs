@@ -1622,8 +1622,10 @@ async fn a_session_read_by_table_key_reads_the_row_not_the_table() {
 }
 
 /// A database holding `:Big` nodes two keyset pages wide, each page well
-/// past one MiB, behind the shared lock the cursor engine expects.
-fn big_pages_db() -> Arc<RwLock<Database>> {
+/// past one MiB, behind the shared lock the cursor engine expects, with the
+/// directory it lives in: the caller holds that until the database is
+/// dropped, and dropping it removes the directory.
+fn big_pages_db() -> (tempfile::TempDir, Arc<RwLock<Database>>) {
     let dir = tempfile::tempdir().expect("tempdir");
     let mut db = Database::open(dir.path()).expect("open");
     db.execute_cypher_with_params(
@@ -1634,9 +1636,7 @@ fn big_pages_db() -> Arc<RwLock<Database>> {
         HashMap::from([("p".to_string(), Value::String("x".repeat(2048)))]),
     )
     .expect("seed");
-    // The path stays alive for the test; the OS reclaims it on exit.
-    std::mem::forget(dir);
-    Arc::new(RwLock::new(db))
+    (dir, Arc::new(RwLock::new(db)))
 }
 
 /// A Session read paged by a keyset cursor runs under its statement's own
@@ -1649,7 +1649,8 @@ fn a_paged_session_read_keeps_its_own_memory_limit() {
 
     const LIMIT: u64 = 1 << 20;
     const QUERY: &str = "MATCH (n:Big) RETURN n.p AS p";
-    let database = big_pages_db();
+    // Declared first, dropped last: the directory outlives the database.
+    let (_dir, database) = big_pages_db();
     assert!(database.read().keyset_pageable(QUERY), "a paged read");
 
     let single = database.read().execute_cypher_shared_with(
@@ -1703,7 +1704,8 @@ fn a_paged_session_read_keeps_its_own_memory_limit() {
 #[test]
 fn a_paged_session_read_stops_on_its_cancel_after_its_first_page() {
     const QUERY: &str = "MATCH (n:Big) RETURN n.p AS p";
-    let database = big_pages_db();
+    // Declared first, dropped last: the directory outlives the database.
+    let (_dir, database) = big_pages_db();
     let cancel = CancelFlag::new();
     let mut cursor = DatabaseCursorEngine::new(Arc::clone(&database))
         .open_cursor(
