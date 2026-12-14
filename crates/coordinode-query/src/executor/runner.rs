@@ -9558,13 +9558,46 @@ fn scan_by_table_key(
     property_filters: &[(String, crate::plan::expr::Expr)],
     ctx: &mut ExecutionContext<'_>,
 ) -> Result<Option<Vec<Row>>, ExecutionError> {
+    if !point_access_allowed(ctx) {
+        return Ok(None);
+    }
+    let rows = table_key_rows(variable, labels, key_filters, property_filters, ctx)?;
+    if rows.is_some() {
+        end_paged_scan(ctx);
+    }
+    Ok(rows)
+}
+
+/// Whether a scan may be answered by a point read: on a whole scan, and on a
+/// server-side cursor's first page, which the point read then ends since it
+/// holds every row the scan could give. A cursor over the retained history
+/// keeps its refusal of paging.
+fn point_access_allowed(ctx: &ExecutionContext<'_>) -> bool {
+    match &ctx.scan_paging {
+        None => true,
+        Some(paging) => paging.resume.is_none() && ctx.history_at.is_none(),
+    }
+}
+
+/// A point read answered the scan: on a cursor, its page is the last.
+fn end_paged_scan(ctx: &mut ExecutionContext<'_>) {
+    if let Some(paging) = ctx.scan_paging.as_mut() {
+        paging.last_key = None;
+        paging.exhausted = true;
+    }
+}
+
+/// [`scan_by_table_key`]'s lookup, whichever way the scan is delivered.
+fn table_key_rows(
+    variable: &str,
+    labels: &[String],
+    key_filters: &[(String, crate::plan::expr::Expr)],
+    property_filters: &[(String, crate::plan::expr::Expr)],
+    ctx: &mut ExecutionContext<'_>,
+) -> Result<Option<Vec<Row>>, ExecutionError> {
     use coordinode_core::schema::definition::TableKey;
     use coordinode_modality::{LocalTableKeyStore, StoreError, TableKeyStore as _};
 
-    // A server-side cursor pages through the scan's own key order.
-    if ctx.scan_paging.is_some() {
-        return Ok(None);
-    }
     let [label] = labels else {
         return Ok(None);
     };
@@ -9771,15 +9804,10 @@ fn execute_filter_input(
         property_filters,
     } = input
     {
-        // A server-side cursor's first page reads the one node the same way and
-        // is its last page: the node holds every row the scan could give. A
-        // cursor over the retained history keeps its refusal of paging, and a
-        // COLUMNAR table keeps its rows outside the node records.
-        let point = match &ctx.scan_paging {
-            None => true,
-            Some(paging) => paging.resume.is_none() && ctx.history_at.is_none(),
-        };
-        if point && let Some(id) = node_id_filter(predicate, variable) {
+        // A COLUMNAR table keeps its rows outside the node records.
+        if point_access_allowed(ctx)
+            && let Some(id) = node_id_filter(predicate, variable)
+        {
             let columnar = match labels.first() {
                 Some(label) => ctx
                     .load_current_label_schema(label)?
@@ -9788,10 +9816,7 @@ fn execute_filter_input(
             };
             if !columnar {
                 let rows = scan_by_node_id(variable, labels, id, property_filters, ctx)?;
-                if let Some(paging) = ctx.scan_paging.as_mut() {
-                    paging.last_key = None;
-                    paging.exhausted = true;
-                }
+                end_paged_scan(ctx);
                 return Ok(rows);
             }
         }

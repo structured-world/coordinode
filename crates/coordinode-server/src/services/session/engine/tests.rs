@@ -1426,8 +1426,6 @@ async fn a_session_commit_waits_on_its_keys_no_longer_than_its_statement_time() 
 /// to its end, since the point read is skipped under paging.
 #[tokio::test]
 async fn a_session_read_by_node_id_reads_the_node_not_its_label() {
-    use tokio::sync::mpsc;
-
     const NODES: usize = 5 * KEYSET_PAGE;
     const QUERY: &str = "MATCH (n:Page) WHERE id(n) = $id RETURN n.k";
     let dir = tempfile::tempdir().expect("tempdir");
@@ -1451,49 +1449,6 @@ async fn a_session_read_by_node_id_reads_the_node_not_its_label() {
     let absent = last + 1_000_000;
     let database = Arc::new(RwLock::new(db));
 
-    // The Session: CursorOpen, the rows, CursorEnd.
-    let session = |query: &'static str, id: i64| {
-        let engine = DatabaseCursorEngine::new(Arc::clone(&database));
-        async move {
-            let manager = SessionManager::new(
-                Arc::new(engine),
-                Arc::new(coordinode_session::SessionRegistry::new()),
-            );
-            let (op_tx, op_rx) = mpsc::channel(64);
-            let (ev_tx, mut ev_rx) = mpsc::channel(64);
-            let handle = tokio::spawn(manager.open("test".into()).run(op_rx, ev_tx));
-            op_tx
-                .send((
-                    1,
-                    SessionOp::Execute {
-                        query: query.to_string(),
-                        params: HashMap::from([("id".to_string(), Value::Int(id))]),
-                        transaction: None,
-                        settings: unset(),
-                        source: None,
-                        operation: None,
-                        for_update: false,
-                    },
-                ))
-                .await
-                .expect("send");
-            drop(op_tx);
-            let (mut rows, mut ended) = (Vec::new(), false);
-            while let Some((_, event)) = ev_rx.recv().await {
-                match event {
-                    SessionEvent::Rows { rows: batch } => rows.extend(batch),
-                    SessionEvent::CursorEnd { .. } => ended = true,
-                    _ => {}
-                }
-            }
-            handle.await.expect("session task");
-            assert!(ended, "the read ends with CursorEnd");
-            rows
-        }
-    };
-
-    // Pages the Session's own cursor fetched for each read, counted at the
-    // cursor's page boundary while that read alone runs.
     // The node's labels and the rest of the predicate still decide: the
     // last node under another label, or failing the other conjunct, gives
     // nothing.
@@ -1506,17 +1461,162 @@ async fn a_session_read_by_node_id_reads_the_node_not_its_label() {
         (other_label, last, Vec::new()),
         (failing_rest, last, Vec::new()),
     ] {
-        let before = KEYSET_PAGES_FETCHED.load(std::sync::atomic::Ordering::Relaxed);
-        assert_eq!(
-            session(query, id).await,
-            want,
-            "{query} with id {id} through the Session"
-        );
-        let pages = KEYSET_PAGES_FETCHED.load(std::sync::atomic::Ordering::Relaxed) - before;
+        let (rows, pages) = session_read(&database, query, "id", Value::Int(id)).await;
+        assert_eq!(rows, want, "{query} with id {id} through the Session");
         taken.push((query, id, pages));
     }
     assert!(
         taken.iter().all(|&(_, _, pages)| pages <= 1),
         "keyset pages of {KEYSET_PAGE} the Session cursor fetched over {NODES} nodes: {taken:?}"
     );
+}
+
+/// One read through the Session (`Execute` with one parameter, read to
+/// CursorEnd), with the keyset pages its own cursor fetched meanwhile.
+async fn session_read(
+    database: &Arc<RwLock<Database>>,
+    query: &str,
+    name: &str,
+    value: Value,
+) -> (Vec<Vec<Value>>, usize) {
+    use tokio::sync::mpsc;
+
+    let before = KEYSET_PAGES_FETCHED.load(std::sync::atomic::Ordering::Relaxed);
+    let manager = SessionManager::new(
+        Arc::new(DatabaseCursorEngine::new(Arc::clone(database))),
+        Arc::new(coordinode_session::SessionRegistry::new()),
+    );
+    let (op_tx, op_rx) = mpsc::channel(64);
+    let (ev_tx, mut ev_rx) = mpsc::channel(64);
+    let handle = tokio::spawn(manager.open("test".into()).run(op_rx, ev_tx));
+    op_tx
+        .send((
+            1,
+            SessionOp::Execute {
+                query: query.to_string(),
+                params: HashMap::from([(name.to_string(), value)]),
+                transaction: None,
+                settings: unset(),
+                source: None,
+                operation: None,
+                for_update: false,
+            },
+        ))
+        .await
+        .expect("send");
+    drop(op_tx);
+    let (mut rows, mut ended) = (Vec::new(), false);
+    while let Some((_, event)) = ev_rx.recv().await {
+        match event {
+            SessionEvent::Rows { rows: batch } => rows.extend(batch),
+            SessionEvent::CursorEnd { .. } => ended = true,
+            _ => {}
+        }
+    }
+    handle.await.expect("session task");
+    assert!(ended, "{query}: the read ends with CursorEnd");
+    let pages = KEYSET_PAGES_FETCHED.load(std::sync::atomic::Ordering::Relaxed) - before;
+    (rows, pages)
+}
+
+/// A read pinned to a table row by its whole key, inline or in WHERE, reads
+/// that row through the Session rather than the table, as a single call does:
+/// the last key of a table several keyset pages long and a key no row has
+/// each end in one page, and the rest of the statement still applies. A key
+/// of another type than its column, or a composite key named in part, is no
+/// lookup and is paged as a scan, its matches past the first page included.
+/// Before, the Session's keyset cursor paged the table to its end for one
+/// row, since the key lookup is skipped under paging.
+#[tokio::test]
+async fn a_session_read_by_table_key_reads_the_row_not_the_table() {
+    const ROWS: i64 = 5 * KEYSET_PAGE as i64;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut db = Database::open(dir.path()).expect("open");
+    db.execute_cypher("CREATE TABLE Account (id BIGINT PRIMARY KEY, name STRING)")
+        .expect("create");
+    db.execute_cypher(&format!(
+        "UNWIND range(1, {ROWS}) AS i CREATE (:Account {{id: i, name: 'n' + toString(i)}})"
+    ))
+    .expect("seed");
+    db.execute_cypher("CREATE TABLE Pair (a BIGINT PRIMARY KEY, b BIGINT PRIMARY KEY, v INT)")
+        .expect("create a composite key");
+    db.execute_cypher(&format!(
+        "UNWIND range(1, {ROWS}) AS i CREATE (:Pair {{a: i % 2, b: i, v: i}})"
+    ))
+    .expect("seed the composite key");
+    let database = Arc::new(RwLock::new(db));
+
+    let name = |id: i64| vec![vec![Value::String(format!("n{id}"))]];
+    let inline = "MATCH (a:Account {id: $id}) RETURN a.name";
+    let in_where = "MATCH (a:Account) WHERE a.id = $id RETURN a.name";
+    let failing_rest = "MATCH (a:Account) WHERE a.id = $id AND a.name = 'other' RETURN a.name";
+    let mut taken = Vec::new();
+    for (query, id, want) in [
+        (inline, ROWS, name(ROWS)),
+        (in_where, ROWS, name(ROWS)),
+        (inline, ROWS + 1, Vec::new()),
+        (in_where, ROWS + 1, Vec::new()),
+        (failing_rest, ROWS, Vec::new()),
+    ] {
+        let single = database
+            .write()
+            .execute_cypher_with_params(query, HashMap::from([("id".to_string(), Value::Int(id))]))
+            .expect("single call")
+            .len();
+        assert_eq!(
+            single,
+            want.len(),
+            "{query} with id {id} through a single call"
+        );
+        let (rows, pages) = session_read(&database, query, "id", Value::Int(id)).await;
+        assert_eq!(rows, want, "{query} with id {id} through the Session");
+        taken.push((query, id, pages));
+    }
+    assert!(
+        taken.iter().all(|&(_, _, pages)| pages <= 1),
+        "keyset pages of {KEYSET_PAGE} the Session cursor fetched over {ROWS} rows: {taken:?}"
+    );
+
+    // A key of another type answers as the scan does, paged as one.
+    let (rows, pages) = session_read(&database, in_where, "id", Value::Float(ROWS as f64)).await;
+    let scanned = database
+        .write()
+        .execute_cypher_with_params(
+            "MATCH (a:Account) WITH a MATCH (a) WHERE a.id = $id RETURN a.name",
+            HashMap::from([("id".to_string(), Value::Float(ROWS as f64))]),
+        )
+        .expect("scan")
+        .len();
+    assert_eq!(
+        rows.len(),
+        scanned,
+        "a key of another type answers as the scan"
+    );
+    assert!(
+        pages > 1,
+        "a key of another type is paged as a scan: {pages}"
+    );
+
+    // Half of a composite key names many rows, past the first page too.
+    let (rows, pages) = session_read(
+        &database,
+        "MATCH (p:Pair {a: $a}) RETURN p.b",
+        "a",
+        Value::Int(1),
+    )
+    .await;
+    let mut seen: Vec<i64> = rows
+        .iter()
+        .map(|row| match row.first() {
+            Some(Value::Int(b)) => *b,
+            other => panic!("unexpected cell: {other:?}"),
+        })
+        .collect();
+    seen.sort_unstable();
+    assert_eq!(
+        seen,
+        (1..=ROWS).filter(|b| b % 2 == 1).collect::<Vec<_>>(),
+        "every row half the key names"
+    );
+    assert!(pages > 1, "a partial key is paged as a scan: {pages}");
 }
