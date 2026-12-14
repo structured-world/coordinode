@@ -758,16 +758,27 @@ async fn change_stream_never_delivers_what_an_isolated_leader_cannot_commit() {
         let v = await_value_eq(&n1.engine, "node:1:c-maj", b"majority").await;
         assert_eq!(v.as_deref(), Some(b"majority".as_slice()));
 
+        // The engine shows the value before the node publishes the entry as
+        // applied, so a stream may reach it only on a later read. Every read
+        // on the way must still leave the minority's entry out.
         let mut resumed = OplogTailer::new(&dirs, token).expect("tailer");
         for stream in [&mut live, &mut resumed] {
-            let after = stream
-                .read_next(10_000, &all, n1.node.applied_through())
-                .expect("read");
-            assert!(
-                carries(&after, b"node:1:c-maj"),
-                "the committed write after the rewrite"
-            );
-            assert!(!carries(&after, b"node:1:c-mino"));
+            let mut delivered = false;
+            for _ in 0..100 {
+                let after = stream
+                    .read_next(10_000, &all, n1.node.applied_through())
+                    .expect("read");
+                assert!(
+                    !carries(&after, b"node:1:c-mino"),
+                    "the truncated minority entry reached the change stream"
+                );
+                if carries(&after, b"node:1:c-maj") {
+                    delivered = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            assert!(delivered, "the committed write after the rewrite");
         }
 
         nemesis::heal();
