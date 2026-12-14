@@ -1418,3 +1418,105 @@ async fn a_session_commit_waits_on_its_keys_no_longer_than_its_statement_time() 
         "nothing applied"
     );
 }
+
+/// A read pinned to one node id answers the same through the Session as
+/// through a single call, and reads that node rather than its whole label:
+/// the last node of a label several keyset pages long and an id no node has
+/// both end in one page. Before, the Session's keyset cursor paged the label
+/// to its end, since the point read is skipped under paging.
+#[tokio::test]
+async fn a_session_read_by_node_id_reads_the_node_not_its_label() {
+    use tokio::sync::mpsc;
+
+    const NODES: usize = 5 * KEYSET_PAGE;
+    const QUERY: &str = "MATCH (n:Page) WHERE id(n) = $id RETURN n.k";
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut db = Database::open(dir.path()).expect("open");
+    db.execute_cypher(&format!(
+        "UNWIND range(0, {}) AS k CREATE (:Page {{k: k}})",
+        NODES - 1
+    ))
+    .expect("seed");
+    let mut nodes: Vec<(i64, i64)> = db
+        .execute_cypher("MATCH (n:Page) RETURN id(n) AS id, n.k AS k")
+        .expect("ids")
+        .iter()
+        .map(|row| match (row.get("id"), row.get("k")) {
+            (Some(Value::Int(id)), Some(Value::Int(k))) => (*id, *k),
+            other => panic!("unexpected row: {other:?}"),
+        })
+        .collect();
+    nodes.sort_unstable();
+    let (last, last_k) = *nodes.last().expect("seeded");
+    let absent = last + 1_000_000;
+    let database = Arc::new(RwLock::new(db));
+
+    // The Session: CursorOpen, the rows, CursorEnd.
+    let session = |query: &'static str, id: i64| {
+        let engine = DatabaseCursorEngine::new(Arc::clone(&database));
+        async move {
+            let manager = SessionManager::new(
+                Arc::new(engine),
+                Arc::new(coordinode_session::SessionRegistry::new()),
+            );
+            let (op_tx, op_rx) = mpsc::channel(64);
+            let (ev_tx, mut ev_rx) = mpsc::channel(64);
+            let handle = tokio::spawn(manager.open("test".into()).run(op_rx, ev_tx));
+            op_tx
+                .send((
+                    1,
+                    SessionOp::Execute {
+                        query: query.to_string(),
+                        params: HashMap::from([("id".to_string(), Value::Int(id))]),
+                        transaction: None,
+                        settings: unset(),
+                        source: None,
+                        operation: None,
+                        for_update: false,
+                    },
+                ))
+                .await
+                .expect("send");
+            drop(op_tx);
+            let (mut rows, mut ended) = (Vec::new(), false);
+            while let Some((_, event)) = ev_rx.recv().await {
+                match event {
+                    SessionEvent::Rows { rows: batch } => rows.extend(batch),
+                    SessionEvent::CursorEnd { .. } => ended = true,
+                    _ => {}
+                }
+            }
+            handle.await.expect("session task");
+            assert!(ended, "the read ends with CursorEnd");
+            rows
+        }
+    };
+
+    // Pages the Session's own cursor fetched for each read, counted at the
+    // cursor's page boundary while that read alone runs.
+    // The node's labels and the rest of the predicate still decide: the
+    // last node under another label, or failing the other conjunct, gives
+    // nothing.
+    let other_label = "MATCH (n:Other) WHERE id(n) = $id RETURN n.k";
+    let failing_rest = "MATCH (n:Page) WHERE id(n) = $id AND n.k < 0 RETURN n.k";
+    let mut taken = Vec::new();
+    for (query, id, want) in [
+        (QUERY, last, vec![vec![Value::Int(last_k)]]),
+        (QUERY, absent, Vec::new()),
+        (other_label, last, Vec::new()),
+        (failing_rest, last, Vec::new()),
+    ] {
+        let before = KEYSET_PAGES_FETCHED.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(
+            session(query, id).await,
+            want,
+            "{query} with id {id} through the Session"
+        );
+        let pages = KEYSET_PAGES_FETCHED.load(std::sync::atomic::Ordering::Relaxed) - before;
+        taken.push((query, id, pages));
+    }
+    assert!(
+        taken.iter().all(|&(_, _, pages)| pages <= 1),
+        "keyset pages of {KEYSET_PAGE} the Session cursor fetched over {NODES} nodes: {taken:?}"
+    );
+}

@@ -9771,11 +9771,15 @@ fn execute_filter_input(
         property_filters,
     } = input
     {
-        // A server-side cursor pages through the scan's own key order, and a
+        // A server-side cursor's first page reads the one node the same way and
+        // is its last page: the node holds every row the scan could give. A
+        // cursor over the retained history keeps its refusal of paging, and a
         // COLUMNAR table keeps its rows outside the node records.
-        if ctx.scan_paging.is_none()
-            && let Some(id) = node_id_filter(predicate, variable)
-        {
+        let point = match &ctx.scan_paging {
+            None => true,
+            Some(paging) => paging.resume.is_none() && ctx.history_at.is_none(),
+        };
+        if point && let Some(id) = node_id_filter(predicate, variable) {
             let columnar = match labels.first() {
                 Some(label) => ctx
                     .load_current_label_schema(label)?
@@ -9783,7 +9787,12 @@ fn execute_filter_input(
                 None => false,
             };
             if !columnar {
-                return scan_by_node_id(variable, labels, id, property_filters, ctx);
+                let rows = scan_by_node_id(variable, labels, id, property_filters, ctx)?;
+                if let Some(paging) = ctx.scan_paging.as_mut() {
+                    paging.last_key = None;
+                    paging.exhausted = true;
+                }
+                return Ok(rows);
             }
         }
         let mut key_filters = property_filters.clone();

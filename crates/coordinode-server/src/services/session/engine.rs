@@ -57,6 +57,12 @@ use coordinode_embed::replication::executor::routed_settings;
 /// is exhausted.
 const KEYSET_PAGE: usize = 1024;
 
+/// Keyset pages the cursors of this process fetched: a test counts the pages
+/// one Session read took (nextest runs each test in a process of its own).
+#[cfg(test)]
+static KEYSET_PAGES_FETCHED: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 /// A [`CursorEngine`] that runs statements through the embedded [`Database`],
 /// on the same path as the unary RPC: settings, fence, forwarding, execution
 /// and the advisor.
@@ -1143,6 +1149,8 @@ impl KeysetCursor {
     /// Fetch the next keyset page, extend `pending`, and advance the resume
     /// token + exhaustion flag. Establishes `columns` from the first row seen.
     fn fetch_page(&mut self) -> Result<(), EngineError> {
+        #[cfg(test)]
+        KEYSET_PAGES_FETCHED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let started = Instant::now();
         let mut page = self
             .database
