@@ -1392,6 +1392,7 @@ impl CursorEngine for Gated {
     }
 
     fn rollback_transaction(&self, transaction: TransactionId) -> Result<(), EngineError> {
+        self.order.lock().push("rollback".to_string());
         // The test may have stopped listening.
         if self.rolled_back.send(transaction).is_err() {
             tracing::trace!("nobody listens for rollbacks");
@@ -2251,6 +2252,61 @@ async fn a_commit_that_opens_its_transaction_runs_in_one_slot() {
         assert_eq!(begun, 1, "{id:?} opened once: {calls:?}");
     }
     assert_eq!(slots.available(), 1, "every slot came back");
+}
+
+/// A Rollback sent while the transaction's first statement still opens it
+/// (the Begin carried by that statement, held in the engine) waits for that
+/// statement: it never reaches the owner first, where it would find nothing
+/// to roll back and leave the context the statement then opens alive.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rollback_waits_for_the_statement_that_opens_its_transaction() {
+    let (gated, mut rolled_back) = Gated::new();
+    let manager = SessionManager::new(
+        Arc::clone(&gated) as Arc<dyn CursorEngine>,
+        Arc::new(SessionRegistry::new()),
+    );
+    let (op_tx, op_rx) = mpsc::channel(64);
+    let (ev_tx, mut ev_rx) = mpsc::channel(64);
+    let run = tokio::spawn(manager.open("test".into()).run(op_rx, ev_tx));
+
+    op_tx.send((1, begin(txid(3)))).await.unwrap();
+    op_tx
+        .send((2, statement("held open", Some(txid(3)))))
+        .await
+        .unwrap();
+    op_tx
+        .send((
+            3,
+            SessionOp::Rollback {
+                transaction: txid(3),
+            },
+        ))
+        .await
+        .unwrap();
+    // The rollback has had every chance to overtake the held statement.
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let early = rolled_back.try_recv().ok();
+    gated.gate.add_permits(1);
+    let told = match early {
+        Some(early) => Some(early),
+        None => tokio::time::timeout(std::time::Duration::from_secs(10), rolled_back.recv())
+            .await
+            .expect("the rollback ran once the statement had"),
+    };
+    drop(op_tx);
+    while ev_rx.recv().await.is_some() {}
+    run.await.unwrap();
+
+    assert!(
+        early.is_none(),
+        "the rollback overtook the statement opening the transaction"
+    );
+    assert_eq!(told, Some(txid(3)));
+    assert_eq!(
+        *gated.order.lock(),
+        ["held open", "rollback"],
+        "the statement that opens it runs first, then the rollback"
+    );
 }
 
 /// The commands one stream sends for one transaction reach its owner in the
