@@ -139,10 +139,13 @@ pub(crate) struct Settings {
 
 /// One interactive transaction.
 ///
-/// Statements run one at a time in the order sent; a statement that fails
-/// ends the transaction on the server, after which only
-/// [`Transaction::rollback`] is accepted here. Dropping it before its commit
-/// was sent sends a rollback without waiting.
+/// Statements run one at a time, each after the one before it answered. A
+/// statement refused as busy ([`Reason::TransactionBusy`]) did not run and
+/// leaves the transaction open; any other error, or an answer that did not
+/// end whole, leaves only [`Transaction::rollback`] accepted here. Dropping
+/// it before a commit or rollback was queued tries to queue a rollback
+/// without waiting; a full or closed stream leaves it to the server's idle
+/// timeout.
 pub struct Transaction {
     link: Arc<SessionLink>,
     txid: [u8; 16],
@@ -232,15 +235,22 @@ impl Transaction {
     ///
     /// # Errors
     ///
-    /// The server's refusal ([`ClientError::Server`]), after which the
-    /// transaction is ended on the server and only a rollback is accepted;
-    /// [`ClientError::SessionClosed`] when the stream ended before the
-    /// answer did; a call on a transaction already failed or ended. An answer
-    /// that did not end whole (the stream lost, or the call dropped by a
-    /// `select!` or a timeout, which also cancels it at the server) leaves
-    /// what the statement did unknown: one stopped while it ran ended the
-    /// transaction, one that ran to its end left it open. Either way only a
-    /// rollback is accepted here after it.
+    /// - [`ClientError::Server`] with [`Reason::TransactionBusy`]: refused
+    ///   before it ran; the transaction stays open and the statement can be
+    ///   sent again.
+    /// - [`ClientError::Server`] for a statement that failed while it ran: the
+    ///   server ended the transaction.
+    /// - An answer that did not end whole: the stream lost
+    ///   ([`ClientError::SessionClosed`]), its time or a cancel arriving while
+    ///   its rows were delivered (`DEADLINE_EXCEEDED`, `CANCELLED`), or the
+    ///   call dropped by a `select!` or a timeout. What the statement did is
+    ///   unknown: one stopped while it ran ended the transaction, one that
+    ///   ran to its end left it open, and such an error does not say which.
+    ///   A dropped call tries to queue a Cancel without waiting; on a full or
+    ///   closed stream none is sent and the statement runs to its end.
+    ///
+    /// After any of these but the busy refusal, and on a transaction already
+    /// failed or ended, only a rollback is accepted here.
     #[track_caller]
     pub fn execute_with_params(
         &mut self,
