@@ -18,6 +18,14 @@ fn route(endpoint: &str, rtt_ms: u64, node: u64) -> Route {
     }
 }
 
+/// The member a read with `preference` goes to, and whether it goes there
+/// directly.
+fn to(routes: &Routes, preference: ReadPreference) -> Option<(Option<u64>, bool)> {
+    routes
+        .for_read(preference)
+        .map(|(at, direct)| (routes.members()[at].node, direct))
+}
+
 fn answered(hops: &str, leader: Option<&str>) -> MetadataMap {
     let mut metadata = MetadataMap::new();
     metadata.insert(HOPS_HEADER, hops.parse().unwrap());
@@ -48,9 +56,7 @@ async fn each_client_reads_from_its_own_fastest_member() {
             ReadPreference::SecondaryPreferred,
             ReadPreference::PrimaryPreferred,
         ] {
-            let (to, direct) = routes.for_read(preference).expect("a route");
-            assert_eq!(to.node, Some(fastest));
-            assert!(!direct);
+            assert_eq!(to(routes, preference), Some((Some(fastest), false)));
         }
         assert!(routes.for_read(ReadPreference::Primary).is_none());
     }
@@ -70,34 +76,32 @@ async fn a_forwarded_answer_names_where_the_next_read_goes() {
     ]);
     routes.observe(&answered("0", Some("1")));
     assert_eq!(
-        routes.for_read(ReadPreference::Nearest).unwrap().0.node,
-        Some(3),
+        to(&routes, ReadPreference::Nearest),
+        Some((Some(3), false)),
         "a local answer's leader hint moves nothing"
     );
 
     routes.observe(&answered("1", Some("7")));
     assert_eq!(
-        routes.for_read(ReadPreference::Nearest).unwrap().0.node,
-        Some(3),
+        to(&routes, ReadPreference::Nearest),
+        Some((Some(3), false)),
         "a private leader leaves the client on its route"
     );
 
     routes.observe(&answered("1", Some("1")));
-    let (to, direct) = routes.for_read(ReadPreference::Nearest).unwrap();
-    assert_eq!((to.node, direct), (Some(1), true), "straight to the leader");
-    let (to, direct) = routes.for_read(ReadPreference::Primary).unwrap();
-    assert_eq!((to.node, direct), (Some(1), true));
-    let (to, direct) = routes.for_read(ReadPreference::Secondary).unwrap();
     assert_eq!(
-        (to.node, direct),
-        (Some(3), false),
+        to(&routes, ReadPreference::Nearest),
+        Some((Some(1), true)),
+        "straight to the leader"
+    );
+    assert_eq!(to(&routes, ReadPreference::Primary), Some((Some(1), true)));
+    assert_eq!(
+        to(&routes, ReadPreference::Secondary),
+        Some((Some(3), false)),
         "a follower-only read never goes to the leader"
     );
 
     routes.forget_direct();
-    assert_eq!(
-        routes.for_read(ReadPreference::Nearest).unwrap().0.node,
-        Some(3)
-    );
+    assert_eq!(to(&routes, ReadPreference::Nearest), Some((Some(3), false)));
     assert!(routes.for_read(ReadPreference::Primary).is_none());
 }

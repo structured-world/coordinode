@@ -1186,58 +1186,81 @@ impl CoordinodeClient {
             .into_iter()
             .map(|(k, v)| (k, value::to_proto(v)))
             .collect();
+        self.execute_proto_as(
+            query,
+            proto_params,
+            preference,
+            read_concern,
+            write_concern,
+            statement_timeout_ms,
+            location,
+        )
+        .await
+    }
+
+    /// [`Self::execute_request_as`] with the parameters already in their wire
+    /// form, which a read sent again after a lost route reuses as they are.
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_proto_as(
+        &mut self,
+        query: String,
+        proto_params: HashMap<String, proto::common::PropertyValue>,
+        preference: Option<ReadPreference>,
+        read_concern: Option<ReadConcern>,
+        write_concern: Option<WriteConcern>,
+        statement_timeout_ms: Option<u64>,
+        location: Option<&'static Location<'static>>,
+    ) -> Result<(Vec<Row>, u64), ClientError> {
         let read_preference = preference.map_or(0, ReadPreference::to_proto);
 
         let routed = preference.and_then(|preference| {
-            self.routes
-                .as_ref()
-                .and_then(|routes| routes.for_read(preference))
+            self.routes.as_ref().and_then(|routes| {
+                routes
+                    .for_read(preference)
+                    .map(|(at, direct)| (routes.members()[at].cypher.clone(), direct))
+            })
         });
-        if let Some((route, direct)) = routed {
+        if let Some((mut cypher, direct)) = routed {
             let started = std::time::Instant::now();
+            // Only a read sent straight to a named leader may be sent again:
+            // the copy is kept for that case alone.
+            let spare = direct.then(|| (query.clone(), proto_params.clone(), read_concern.clone()));
             let request = ExecuteCypherRequest {
-                query: query.clone(),
-                parameters: proto_params.clone(),
+                query,
+                parameters: proto_params,
                 read_preference,
-                read_concern: read_concern.clone(),
+                read_concern,
                 write_concern,
                 statement_timeout_ms,
                 ..Default::default()
             };
-            let mut cypher = route.cypher;
-            match self.unary(&mut cypher, request, location).await {
+            match (self.unary(&mut cypher, request, location).await, spare) {
                 // A leader named on a forwarded answer that no longer
                 // carries the read: it goes on as if none had been named, to
                 // the fastest endpoint or the one the client was built for,
                 // with what is left of the same statement's time. A refusal
                 // that names its reason (READ_NOT_READY, an unknown write
                 // outcome) is the server's answer, not a lost route.
-                Err(ClientError::Server(status))
-                    if direct
-                        && status.code() == tonic::Code::Unavailable
+                (Err(ClientError::Server(status)), Some((query, proto_params, read_concern)))
+                    if status.code() == tonic::Code::Unavailable
                         && status.reason_str().is_none() =>
                 {
                     if let Some(routes) = self.routes.as_mut() {
                         routes.forget_direct();
                     }
                     let left = remaining_ms(statement_timeout_ms, started)?;
-                    return Box::pin(
-                        self.execute_request_as(
-                            query,
-                            proto_params
-                                .into_iter()
-                                .map(|(k, v)| Ok((k, value::from_proto(v)?)))
-                                .collect::<Result<_, ClientError>>()?,
-                            preference,
-                            read_concern,
-                            write_concern,
-                            left,
-                            location,
-                        ),
-                    )
+                    return Box::pin(self.execute_proto_as(
+                        query,
+                        proto_params,
+                        preference,
+                        read_concern,
+                        write_concern,
+                        left,
+                        location,
+                    ))
                     .await;
                 }
-                answered => return answered,
+                (answered, _) => return answered,
             }
         }
 

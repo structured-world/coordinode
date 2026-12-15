@@ -77,20 +77,20 @@ impl Routes {
     /// read a follower may serve. `None` for a read only the leader may serve
     /// with no leader known, or when nothing answered the probe: it then goes
     /// to the endpoint the client was built for.
-    pub(crate) fn for_read(&self, preference: ReadPreference) -> Option<(Route, bool)> {
+    /// The route is its index in [`Self::members`].
+    pub(crate) fn for_read(&self, preference: ReadPreference) -> Option<(usize, bool)> {
         let direct = self
             .direct
-            .filter(|_| preference != ReadPreference::Secondary)
-            .and_then(|i| self.members.get(i));
-        if let Some(route) = direct {
-            return Some((route.clone(), true));
+            .filter(|&i| preference != ReadPreference::Secondary && i < self.members.len());
+        if let Some(at) = direct {
+            return Some((at, true));
         }
         match preference {
             ReadPreference::Primary => None,
             ReadPreference::PrimaryPreferred
             | ReadPreference::Secondary
             | ReadPreference::SecondaryPreferred
-            | ReadPreference::Nearest => self.members.first().map(|route| (route.clone(), false)),
+            | ReadPreference::Nearest => (!self.members.is_empty()).then_some((0, false)),
         }
     }
 
