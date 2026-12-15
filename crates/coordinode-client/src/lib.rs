@@ -1214,13 +1214,11 @@ impl CoordinodeClient {
         let read_preference = preference.map_or(0, ReadPreference::to_proto);
 
         let routed = preference.and_then(|preference| {
-            self.routes.as_ref().and_then(|routes| {
-                routes
-                    .for_read(preference)
-                    .map(|(at, direct)| (routes.members()[at].cypher.clone(), direct))
-            })
+            self.routes
+                .as_ref()
+                .and_then(|routes| routes.for_read(preference))
         });
-        if let Some((mut cypher, direct)) = routed {
+        if let Some((at, direct)) = routed {
             let started = std::time::Instant::now();
             // Only a read sent straight to a named leader may be sent again:
             // the copy is kept for that case alone.
@@ -1234,7 +1232,7 @@ impl CoordinodeClient {
                 statement_timeout_ms,
                 ..Default::default()
             };
-            match (self.unary(&mut cypher, request, location).await, spare) {
+            match (self.unary(Some(at), request, location).await, spare) {
                 // A leader named on a forwarded answer that can no longer be
                 // connected to: the read never left, so it goes on as if none
                 // had been named, to the fastest endpoint or the one the
@@ -1306,8 +1304,7 @@ impl CoordinodeClient {
             operation: None,
             statement_timeout_ms,
         };
-        let mut cypher = self.cypher.clone();
-        self.unary(&mut cypher, request, location).await
+        self.unary(None, request, location).await
     }
 
     /// An autonomous write carrying `operation`, over the client's transport.
@@ -1354,17 +1351,18 @@ impl CoordinodeClient {
             statement_timeout_ms: self.config.statement_timeout_ms(),
             ..Default::default()
         };
-        let mut cypher = self.cypher.clone();
-        self.unary(&mut cypher, request, location)
+        self.unary(None, request, location)
             .await
             .map_err(|error| classify_unary(operation, error))
     }
 
-    /// Send `request` as one unary call through `cypher`, take the routing
-    /// hints its response carries, and decode its rows and operation time.
+    /// Send `request` as one unary call to the routed member `to` (an index
+    /// into the routes), or to the endpoint the client was built for, take
+    /// the routing hints its response carries, and decode its rows and
+    /// operation time.
     async fn unary(
         &mut self,
-        cypher: &mut CypherServiceClient<tonic::transport::Channel>,
+        to: Option<usize>,
         request: ExecuteCypherRequest,
         location: Option<&'static Location<'static>>,
     ) -> Result<(Vec<Row>, u64), ClientError> {
@@ -1374,6 +1372,15 @@ impl CoordinodeClient {
             source::inject_grpc_metadata(request.metadata_mut(), loc, &self.config);
         }
 
+        // Borrowed for the call alone: the client it names is used in place.
+        debug_assert!(
+            to.is_none() || self.routes.is_some(),
+            "a route without routes"
+        );
+        let cypher = match (to, self.routes.as_mut()) {
+            (Some(at), Some(routes)) => routes.client_mut(at),
+            _ => &mut self.cypher,
+        };
         let response = cypher.execute_cypher(request).await?;
         if let Some(routes) = self.routes.as_mut() {
             routes.observe(response.metadata());

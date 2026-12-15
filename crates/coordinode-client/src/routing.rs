@@ -119,6 +119,11 @@ impl Routes {
         self.direct = None;
     }
 
+    /// The client of the member at `at`, an index [`Self::for_read`] gave.
+    pub(crate) fn client_mut(&mut self, at: usize) -> &mut CypherServiceClient<Channel> {
+        &mut self.members[at].cypher
+    }
+
     /// The endpoints that answered the probe, fastest first.
     pub(crate) fn members(&self) -> &[Route] {
         &self.members
