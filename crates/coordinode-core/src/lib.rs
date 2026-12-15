@@ -10,6 +10,7 @@ extern crate alloc;
 pub const ERROR_DOMAIN: &str = "coordinode.sw.foundation";
 
 pub mod access;
+pub mod blocking;
 pub mod budget;
 pub mod graph;
 pub mod group;

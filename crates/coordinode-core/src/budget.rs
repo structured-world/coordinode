@@ -309,6 +309,9 @@ impl QueryBudget {
     ///
     /// [`BudgetStop::Deadline`] or [`BudgetStop::Cancelled`].
     pub fn check(&self) -> Result<(), BudgetStop> {
+        // Where a statement run in place gives its worker up once it has run
+        // its portion.
+        crate::blocking::checkpoint();
         if self.cancelled.is_cancelled() {
             return Err(BudgetStop::Cancelled);
         }

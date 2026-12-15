@@ -9,6 +9,7 @@ pub mod access;
 pub mod access;
 pub mod applied;
 pub mod batch;
+pub(crate) mod blocking_fs;
 pub mod capacity;
 pub mod cardinality;
 pub mod change_feed;

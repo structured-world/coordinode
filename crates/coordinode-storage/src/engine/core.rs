@@ -1310,6 +1310,22 @@ impl Deployment {
                 )) as Arc<dyn lsm_tree::fs::Fs>);
             &_metered
         };
+        // Every tree reads through one file system whose blocking reads are
+        // marked, so a statement run in place on an asynchronous worker steps
+        // aside where it would wait on a device.
+        let marked = {
+            let inner = config
+                .fs
+                .clone()
+                .unwrap_or_else(|| Arc::new(lsm_tree::fs::StdFs));
+            config
+                .clone()
+                .with_fs(
+                    Arc::new(crate::engine::blocking_fs::BlockingMarkedFs::new(inner))
+                        as Arc<dyn lsm_tree::fs::Fs>,
+                )
+        };
+        let config = &marked;
 
         // Shared block cache across all partition trees.
         let cache = Arc::new(lsm_tree::Cache::with_capacity_bytes(
