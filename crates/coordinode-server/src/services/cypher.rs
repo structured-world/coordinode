@@ -1450,6 +1450,59 @@ pub(crate) fn memory_limit_from_proto(mib: Option<u32>) -> Result<Option<u64>, S
 /// statement finished, it changes nothing.
 struct CancelOnDrop(coordinode_core::budget::CancelFlag);
 
+/// Where an admitted statement handed to the blocking pool stands: waiting
+/// for a thread with its command slot and everything it runs with, started
+/// there, or given up at its deadline before it started, after which it
+/// never runs and holds nothing.
+enum PoolStart<S> {
+    Waiting(S),
+    Running,
+    GivenUp,
+}
+
+/// Held by the call while its statement waits for a blocking thread: dropped
+/// with the call's future when the client leaves, it gives a statement still
+/// waiting up, which frees what it carried and its slot at once. A statement
+/// already running is left to its cancel and keeps its slot until it stops.
+/// Disarmed once the pool's task has joined: nothing waits any more, and the
+/// call ends without touching the state again.
+struct GiveUpOnDrop<S>(Option<Arc<parking_lot::Mutex<PoolStart<S>>>>);
+
+impl<S> GiveUpOnDrop<S> {
+    /// Give the statement up if it still waits for a thread: what it carried
+    /// and its slot are freed now, outside the lock, and the guard disarms.
+    /// `false` when the pool already started it.
+    fn give_up(&mut self) -> bool {
+        let Some(start) = &self.0 else {
+            return false;
+        };
+        let carried = {
+            let mut state = start.lock();
+            match std::mem::replace(&mut *state, PoolStart::GivenUp) {
+                PoolStart::Waiting(carried) => carried,
+                other => {
+                    *state = other;
+                    return false;
+                }
+            }
+        };
+        self.0 = None;
+        drop(carried);
+        true
+    }
+
+    /// The pool's task has joined: nothing waits.
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl<S> Drop for GiveUpOnDrop<S> {
+    fn drop(&mut self) {
+        self.give_up();
+    }
+}
+
 impl Drop for CancelOnDrop {
     fn drop(&mut self) {
         self.0.cancel();
@@ -1536,12 +1589,12 @@ impl query::cypher_service_server::CypherService for CypherServiceImpl {
                     coordinode_session::SlotWaitEnd::Closed => DatabaseError::MemberBusy,
                 })
             })?;
-        let source_ctx = extract_source_context(&request);
+        let mut source_ctx = extract_source_context(&request);
         // The call works in the namespace it names, and only there.
-        let executor = self.bound(request.metadata())?;
+        let mut executor = self.bound(request.metadata())?;
         let cancel = coordinode_core::budget::CancelFlag::new();
         let _cancel_on_drop = CancelOnDrop(cancel.clone());
-        let req = request.into_inner();
+        let mut req = request.into_inner();
         // The deadline, slot and namespace binding, apart from what the
         // transport did before the handler ran.
         #[cfg(feature = "stage-timing")]
@@ -1564,7 +1617,7 @@ impl query::cypher_service_server::CypherService for CypherServiceImpl {
             coordinode_storage::stage_timing::record("grpc.admit", start);
             marks.mark("admitted");
         }
-        let (admitted, requested) = match admitted {
+        let (mut admitted, requested) = match admitted {
             Admission::Run(admitted) => (admitted, requested),
             Admission::Forward(leader_id) => {
                 return run_at(&executor, leader_id, req, &requested, source_ctx, start).await;
@@ -1601,7 +1654,9 @@ impl query::cypher_service_server::CypherService for CypherServiceImpl {
 
         #[cfg(feature = "stage-timing")]
         let executing = std::time::Instant::now();
-        let exec_result = {
+        // The command slot comes back with the result and is held to the end
+        // of the call, as before the statement left the runtime.
+        let (exec_result, _slot) = {
             let params = if req.parameters.is_empty() {
                 None
             } else {
@@ -1609,22 +1664,104 @@ impl query::cypher_service_server::CypherService for CypherServiceImpl {
             };
             #[cfg(feature = "stage-timing")]
             let handing = std::time::Instant::now();
-            match super::blocking(|| {
-                // How long leaving the worker took before the call ran.
+            #[cfg(not(feature = "stage-timing"))]
+            let marks = ();
+            // The admitted statement runs on the blocking pool, as a Session's
+            // does; once started it keeps its slot until it has run there, even
+            // when the client leaves first, and the call takes back what the
+            // rest of it uses. Whichever comes first decides: the pool starting
+            // the statement, or, while it still waits for a thread, its
+            // deadline passing or its client leaving. What the statement
+            // carries waits in the shared state, not in the queued task, so a
+            // statement given up lets go of it and its slot at once; the
+            // emptied task stays queued until a thread finds it given up.
+            #[cfg(test)]
+            let queued = executor.pool_queued();
+            let pool_start = Arc::new(parking_lot::Mutex::new(PoolStart::Waiting(Box::new((
+                _slot, executor, req, params, source_ctx, admitted, marks,
+            )))));
+            let claim = Arc::clone(&pool_start);
+            let mut call = tokio::task::spawn_blocking(move || {
+                let started = {
+                    let mut state = claim.lock();
+                    match std::mem::replace(&mut *state, PoolStart::Running) {
+                        PoolStart::Waiting(started) => started,
+                        given_up => {
+                            *state = given_up;
+                            return None;
+                        }
+                    }
+                };
+                // The same box goes back with the result beside it: only the
+                // parameters, which the statement consumes, are taken out.
+                let mut carried = started;
+                // How long the pool took to start the call.
                 #[cfg(feature = "stage-timing")]
                 {
                     coordinode_storage::stage_timing::record("grpc.handoff", handing);
-                    marks.mark("handed");
+                    carried.6.mark("handed");
                 }
-                executor.execute(&req.query, params, source_ctx.as_ref(), &admitted)
-            }) {
-                Ok(result) => result,
+                let params = carried.3.take();
+                let (_, executor, req, _, source_ctx, admitted, _) = &*carried;
+                let result = executor.execute(&req.query, params, source_ctx.as_ref(), admitted);
+                Some((result, carried))
+            });
+            #[cfg(test)]
+            if let Some(queued) = &queued
+                && queued.send(()).is_err()
+            {
+                tracing::trace!("nobody listens for queued statements");
+            }
+            // Gives the statement up while it still waits, at its deadline or
+            // when the client leaving drops it with the call's future.
+            let mut waiting = GiveUpOnDrop(Some(pool_start));
+            let joined = match deadline {
+                Some(at) => {
+                    match tokio::time::timeout_at(tokio::time::Instant::from_std(at), &mut call)
+                        .await
+                    {
+                        Ok(joined) => joined,
+                        // Not started: it never runs, and what it carried and
+                        // its slot are free now. Started: it ends at its own
+                        // deadline, and how it ended is the answer.
+                        Err(_elapsed) => {
+                            if waiting.give_up() {
+                                return Err(db_error_to_status(DatabaseError::Budget(
+                                    coordinode_core::budget::BudgetStop::Deadline,
+                                )));
+                            }
+                            call.await
+                        }
+                    }
+                }
+                None => call.await,
+            };
+            waiting.disarm();
+            let ran = joined
+                .map_err(|e| Status::internal(format!("the statement's call was lost: {e}")))?
+                .ok_or_else(|| Status::internal("a statement given up before it started ran"))?;
+            let (result, carried) = ran;
+            let (slot, executor_back, req_back, _params, source_back, admitted_back, marks_back) =
+                *carried;
+            executor = executor_back;
+            req = req_back;
+            source_ctx = source_back;
+            admitted = admitted_back;
+            #[cfg(feature = "stage-timing")]
+            {
+                marks = marks_back;
+            }
+            #[cfg(not(feature = "stage-timing"))]
+            let () = marks_back;
+            match result {
+                Ok(result) => (result, slot),
                 Err(e) => {
                     // The write came to a node that cannot replicate it. If we
                     // know who leads, it runs there and its answer is ours:
                     // the client never learns that leadership moved. Nothing
                     // was applied here, so running it there is its first run,
-                    // not a repeat.
+                    // not a repeat. The slot is held while it runs there.
+                    let _slot = slot;
                     match leader_hint(&e) {
                         Some(leader_id) => {
                             return run_at(

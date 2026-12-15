@@ -56,9 +56,20 @@ pub struct StatementExecutor {
     /// it, as the wait begins: a test then knows the start is waiting.
     #[cfg(test)]
     start_waiting: Option<tokio::sync::mpsc::UnboundedSender<u64>>,
+    /// Told when a unary statement is handed to the blocking pool: a test then
+    /// knows it waits there for a thread.
+    #[cfg(test)]
+    pool_queued: Option<tokio::sync::mpsc::UnboundedSender<()>>,
 }
 
 impl StatementExecutor {
+    /// How many clones of this executor are alive, itself included: a test
+    /// sees what a finished call still holds.
+    #[cfg(test)]
+    pub(crate) fn clones(&self) -> usize {
+        Arc::strong_count(&self.metrics)
+    }
+
     /// An executor over `database`, standalone, with the built-in defaults.
     pub fn new(database: Arc<RwLock<Database>>) -> Self {
         Self {
@@ -70,7 +81,26 @@ impl StatementExecutor {
             metrics: Arc::default(),
             #[cfg(test)]
             start_waiting: None,
+            #[cfg(test)]
+            pool_queued: None,
         }
+    }
+
+    /// Tell `queued` each time a unary statement is handed to the blocking
+    /// pool.
+    #[cfg(test)]
+    pub(crate) fn telling_pool_queued(
+        mut self,
+        queued: tokio::sync::mpsc::UnboundedSender<()>,
+    ) -> Self {
+        self.pool_queued = Some(queued);
+        self
+    }
+
+    /// Who is told when a unary statement is handed to the blocking pool.
+    #[cfg(test)]
+    pub(crate) fn pool_queued(&self) -> Option<tokio::sync::mpsc::UnboundedSender<()>> {
+        self.pool_queued.clone()
     }
 
     /// Tell `waiting` the causal bound of each transaction start that has to
@@ -104,6 +134,8 @@ impl StatementExecutor {
             metrics: Arc::default(),
             #[cfg(test)]
             start_waiting: None,
+            #[cfg(test)]
+            pool_queued: None,
         })
     }
 

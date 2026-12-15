@@ -5376,6 +5376,125 @@ async fn a_client_commit_dropped_while_it_waits_its_turn_is_cancelled_on_the_ser
     );
 }
 
+/// End to end over a real unary call: an auto-commit write waiting for a
+/// commit in flight on its key, abandoned by its client (the call dropped),
+/// stops waiting at once while the key is still held, gives its command
+/// slot back, and writes nothing once the key is released. The statement
+/// names no time limit, so nothing but the client leaving ends the wait.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_unary_write_waiting_for_its_key_stops_when_its_client_leaves() {
+    use coordinode_core::graph::node::{NodeId, encode_node_key};
+    use coordinode_session::{CommandSlots, SlotCount};
+    use coordinode_storage::engine::partition::Partition;
+    use tokio::net::TcpListener;
+    use tokio_stream::wrappers::TcpListenerStream;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let database = Arc::new(RwLock::new(
+        Database::open(dir.path()).expect("open database"),
+    ));
+    let node = {
+        let mut db = database.write();
+        let rows = db
+            .execute_cypher("CREATE (n:Setting {level: 0}) RETURN id(n) AS id")
+            .expect("seed");
+        let Some(Value::Int(id)) = rows.first().and_then(|r| r.get("id")) else {
+            panic!("an id, got {rows:?}");
+        };
+        NodeId::from_raw(u64::try_from(*id).expect("id"))
+    };
+    // A commit holding the setting's key, in flight until released.
+    let engine = database.read().engine_handle();
+    let pending = Arc::clone(engine.pending_commits());
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let (held_tx, held_rx) = std::sync::mpsc::channel();
+    let holder = std::thread::spawn(move || {
+        let oracle = engine.oracle().expect("an oracle");
+        let (_, admission) = engine
+            .pending_commits()
+            .admit_allocated(
+                || oracle.next().as_raw(),
+                vec![(engine.tree_id(Partition::Node), encode_node_key(1, node))],
+                Vec::new(),
+                None,
+            )
+            .expect("hold the setting's key");
+        held_tx.send(()).expect("held");
+        let _ = released.recv();
+        drop(admission);
+    });
+    held_rx.recv().expect("the hold is in place");
+
+    let one = SlotCount::new(1).expect("one slot");
+    let executor = StatementExecutor::new(Arc::clone(&database))
+        .with_command_slots(CommandSlots::new(one, one, 0));
+    let slots = executor.command_slots().clone();
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("local_addr");
+    tokio::spawn(
+        tonic::transport::Server::builder()
+            .add_service(
+                crate::proto::query::cypher_service_server::CypherServiceServer::new(
+                    CypherServiceImpl::from_executor(executor),
+                ),
+            )
+            .serve_with_incoming(TcpListenerStream::new(listener)),
+    );
+    let mut client = crate::proto::query::cypher_service_client::CypherServiceClient::connect(
+        format!("http://{addr}"),
+    )
+    .await
+    .expect("connect");
+
+    let call = tokio::spawn(async move {
+        client
+            .execute_cypher(named(query::ExecuteCypherRequest {
+                query: "MATCH (n:Setting) SET n.level = 1".to_string(),
+                // No limit: only the client leaving may end the wait.
+                statement_timeout_ms: Some(0),
+                ..Default::default()
+            }))
+            .await
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while pending.waiting() == 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the write never waited for the held key"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+
+    // The client leaves while the key is still held.
+    call.abort();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let stopped = pending.waiting() == 0;
+        let slot_free = slots.take().is_some();
+        if stopped && slot_free {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "while the key is held, the abandoned write stopped waiting: {stopped}, \
+             gave its slot back: {slot_free}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+
+    release.send(()).expect("release");
+    holder.join().expect("holder");
+    let level = database
+        .write()
+        .execute_cypher("MATCH (n:Setting) RETURN n.level AS level")
+        .expect("read");
+    assert_eq!(
+        level[0].get("level"),
+        Some(&Value::Int(0)),
+        "the abandoned write was never applied"
+    );
+}
+
 /// A single-node Raft member serving the Cypher and Session services over
 /// TCP, whose clock only the test moves past a far causal bound, and which
 /// tells the test each transaction start that waits for its bound.
@@ -5623,4 +5742,276 @@ async fn an_ordinary_transactions_first_create_waits_for_its_bound() {
             .expect("an outside read");
         assert_eq!(int_at(&rows, "c"), i64::from(commit), "commit={commit}");
     }
+}
+
+/// A unary statement admitted while every blocking thread is taken waits for
+/// one no longer than its statement time: it ends with DEADLINE_EXCEEDED /
+/// QUERY_DEADLINE_EXCEEDED while the thread is still held, and once the thread
+/// is free the write it carried never runs.
+#[test]
+fn a_unary_statement_ends_at_its_time_while_no_blocking_thread_is_free() {
+    use tonic_types::StatusExt;
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let database = Arc::new(RwLock::new(
+        Database::open(dir.path()).expect("open database"),
+    ));
+    runtime.block_on(async {
+        let svc = CypherServiceImpl::from_executor(
+            crate::services::statement::StatementExecutor::new(Arc::clone(&database)),
+        );
+        // The one blocking thread, held until the test lets it go.
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let (taken, on_thread) = tokio::sync::oneshot::channel::<()>();
+        let holder = tokio::task::spawn_blocking(move || {
+            taken.send(()).expect("the test waits for the thread");
+            held.recv().ok();
+        });
+        on_thread.await.expect("the blocking thread is held");
+
+        let mut request = cypher_request("CREATE (:Late {v: 1})");
+        request.get_mut().statement_timeout_ms = Some(200);
+        let ended = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            svc.execute_cypher(request),
+        )
+        .await
+        .expect("answered while the thread is still held")
+        .expect_err("its time ran out waiting for a thread");
+        assert_eq!(ended.code(), tonic::Code::DeadlineExceeded, "{ended:?}");
+        assert_eq!(
+            ended
+                .get_error_details()
+                .error_info()
+                .expect("ErrorInfo")
+                .reason,
+            "QUERY_DEADLINE_EXCEEDED"
+        );
+
+        release.send(()).expect("release the thread");
+        holder.await.expect("holder");
+        // Whatever was queued behind the holder has had the thread now.
+        tokio::task::spawn_blocking(|| ())
+            .await
+            .expect("the pool is free");
+        let rows = tokio::task::spawn_blocking(move || {
+            database
+                .write()
+                .execute_cypher("MATCH (n:Late) RETURN count(n) AS c")
+                .expect("count")
+        })
+        .await
+        .expect("count");
+        assert_eq!(
+            rows[0].get("c"),
+            Some(&Value::Int(0)),
+            "the write past its time ran"
+        );
+    });
+}
+
+/// A unary statement given up at its time while it waits for a blocking
+/// thread lets go of everything it carried at once, not when a thread frees
+/// up: with the pool held, a run of statements that time out holds nothing of
+/// theirs (their executor, query, parameters, admission) past their slots.
+/// The executor's live clones show the one each call carried.
+#[test]
+fn a_unary_statement_given_up_waiting_for_a_thread_holds_nothing() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let database = Arc::new(RwLock::new(
+        Database::open(dir.path()).expect("open database"),
+    ));
+    runtime.block_on(async {
+        let executor = crate::services::statement::StatementExecutor::new(Arc::clone(&database));
+        let svc = CypherServiceImpl::from_executor(executor.clone());
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let (taken, on_thread) = tokio::sync::oneshot::channel::<()>();
+        let holder = tokio::task::spawn_blocking(move || {
+            taken.send(()).expect("the test waits for the thread");
+            held.recv().ok();
+        });
+        on_thread.await.expect("the blocking thread is held");
+        let idle = executor.clones();
+
+        for k in 0..3 {
+            let mut request = cypher_request(&format!("CREATE (:Late {{v: {k}}})"));
+            request.get_mut().statement_timeout_ms = Some(100);
+            let ended = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                svc.execute_cypher(request),
+            )
+            .await
+            .expect("answered while the thread is still held")
+            .expect_err("its time ran out waiting for a thread");
+            assert_eq!(ended.code(), tonic::Code::DeadlineExceeded, "{ended:?}");
+        }
+        let held_count = executor.clones();
+
+        release.send(()).expect("release the thread");
+        holder.await.expect("holder");
+        assert_eq!(
+            held_count, idle,
+            "statements given up still hold their executors while the pool is busy"
+        );
+    });
+}
+
+/// A unary statement whose client leaves while it still waits for a blocking
+/// thread, with no time of its own, gives back its command slot and what it
+/// carried at once: with the member's one slot, the next command is
+/// admitted while the thread is still held, and the write never runs.
+#[test]
+fn a_unary_statement_left_waiting_for_a_thread_frees_its_slot() {
+    use coordinode_session::{CommandSlots, SlotCount};
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let database = Arc::new(RwLock::new(
+        Database::open(dir.path()).expect("open database"),
+    ));
+    runtime.block_on(async {
+        let one = SlotCount::new(1).expect("one slot");
+        let (queued, mut on_queue) = tokio::sync::mpsc::unbounded_channel();
+        let executor = crate::services::statement::StatementExecutor::new(Arc::clone(&database))
+            .with_command_slots(CommandSlots::new(one, one, 4))
+            .telling_pool_queued(queued);
+        let svc = CypherServiceImpl::from_executor(executor.clone());
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let (taken, on_thread) = tokio::sync::oneshot::channel::<()>();
+        let holder = tokio::task::spawn_blocking(move || {
+            taken.send(()).expect("the test waits for the thread");
+            held.recv().ok();
+        });
+        on_thread.await.expect("the blocking thread is held");
+        let idle = executor.clones();
+
+        let call = tokio::spawn(async move {
+            svc.execute_cypher(cypher_request("CREATE (:Left {v: 1})"))
+                .await
+        });
+        // Handed to the pool, where the one thread is held: it waits there.
+        tokio::time::timeout(std::time::Duration::from_secs(10), on_queue.recv())
+            .await
+            .expect("queued in time")
+            .expect("queued");
+        // The client leaves.
+        call.abort();
+        let left = call.await.expect_err("the call was aborted");
+        assert!(left.is_cancelled(), "{left:?}");
+
+        // Taken while the thread is still held.
+        let free = executor.command_slots().take();
+        let clones = executor.clones();
+        release.send(()).expect("release the thread");
+        holder.await.expect("holder");
+        tokio::task::spawn_blocking(|| ())
+            .await
+            .expect("the pool is free");
+        assert!(
+            free.is_some(),
+            "the slot is still held while the pool is busy"
+        );
+        drop(free);
+        // The service went with its aborted task; nothing of the call is left.
+        assert_eq!(
+            clones,
+            idle - 1,
+            "the abandoned statement still holds its executor"
+        );
+        let rows = tokio::task::spawn_blocking(move || {
+            database
+                .write()
+                .execute_cypher("MATCH (n:Left) RETURN count(n) AS c")
+                .expect("count")
+        })
+        .await
+        .expect("count");
+        assert_eq!(
+            rows[0].get("c"),
+            Some(&Value::Int(0)),
+            "the abandoned write ran"
+        );
+    });
+}
+
+/// A unary statement already running on the blocking pool when its client
+/// leaves keeps its command slot until it has stopped there, and stops on
+/// the cancel the call's end sends: the slot is not free the moment the
+/// client goes, and the write commits nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_running_unary_statement_keeps_its_slot_and_stops_when_its_client_leaves() {
+    use coordinode_session::{CommandSlots, SlotCount};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let database = Arc::new(RwLock::new(
+        Database::open(dir.path()).expect("open database"),
+    ));
+    let one = SlotCount::new(1).expect("one slot");
+    let executor = crate::services::statement::StatementExecutor::new(Arc::clone(&database))
+        .with_command_slots(CommandSlots::new(one, one, 4));
+    let svc = CypherServiceImpl::from_executor(executor.clone());
+    let call = tokio::spawn(async move {
+        svc.execute_cypher(cypher_request(
+            "UNWIND range(1, 20000000) AS i CREATE (:Gone {i: i})",
+        ))
+        .await
+    });
+    // Long enough for the statement to reach the pool and run there.
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    assert!(
+        executor.command_slots().take().is_none(),
+        "the running statement holds the member's one slot"
+    );
+
+    call.abort();
+    assert!(
+        call.await.is_err_and(|ended| ended.is_cancelled()),
+        "the call ends as its client leaves, before the statement does"
+    );
+    assert!(
+        executor.command_slots().take().is_none(),
+        "the slot is held while the statement still runs on the pool"
+    );
+    let freed = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            if let Some(slot) = executor.command_slots().take() {
+                return slot;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the cancelled statement stops and frees its slot");
+    drop(freed);
+
+    let rows = tokio::task::spawn_blocking(move || {
+        database
+            .write()
+            .execute_cypher("MATCH (n:Gone) RETURN count(n) AS c")
+            .expect("count")
+    })
+    .await
+    .expect("count");
+    assert_eq!(
+        rows[0].get("c"),
+        Some(&Value::Int(0)),
+        "the cancelled write committed"
+    );
 }
