@@ -5868,6 +5868,127 @@ fn a_unary_statement_given_up_waiting_for_a_thread_holds_nothing() {
     });
 }
 
+/// Unary statements given up by their clients while they wait for a blocking
+/// thread leave their place in the pool's queue to the next statement instead
+/// of a task of their own: with the one thread held and one command slot, 64
+/// calls in a row are each handed to the pool and given up, each giving its
+/// slot back at once, and a live call after them takes the same place. When
+/// the thread is free, the live call alone runs, once, with its own arguments
+/// and answer; none of the given-up writes ran.
+#[test]
+fn unary_statements_given_up_for_a_thread_reuse_one_pool_place() {
+    use coordinode_session::{CommandSlots, SlotCount};
+    use std::sync::atomic::Ordering;
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let database = Arc::new(RwLock::new(
+        Database::open(dir.path()).expect("open database"),
+    ));
+    runtime.block_on(async {
+        let one = SlotCount::new(1).expect("one slot");
+        let (queued, mut on_queue) = tokio::sync::mpsc::unbounded_channel();
+        let executor = crate::services::statement::StatementExecutor::new(Arc::clone(&database))
+            .with_command_slots(CommandSlots::new(one, one, 4))
+            .telling_pool_queued(queued);
+        let spawned = Arc::clone(executor.pool_spawned());
+        let svc = Arc::new(CypherServiceImpl::from_executor(executor.clone()));
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let (taken, on_thread) = tokio::sync::oneshot::channel::<()>();
+        let holder = tokio::task::spawn_blocking(move || {
+            taken.send(()).expect("the test waits for the thread");
+            held.recv().ok();
+        });
+        on_thread.await.expect("the blocking thread is held");
+
+        let given_up = 64;
+        for round in 0..given_up {
+            let call = {
+                let svc = Arc::clone(&svc);
+                tokio::spawn(async move {
+                    svc.execute_cypher(cypher_request(&format!(
+                        "CREATE (:Left {{round: {round}}})"
+                    )))
+                    .await
+                })
+            };
+            tokio::time::timeout(std::time::Duration::from_secs(10), on_queue.recv())
+                .await
+                .expect("handed to the pool in time")
+                .expect("handed to the pool");
+            call.abort();
+            assert!(
+                call.await.is_err_and(|ended| ended.is_cancelled()),
+                "round {round}: the client left"
+            );
+            assert!(
+                executor.command_slots().take().is_some(),
+                "round {round}: the given-up statement gave its slot back at once"
+            );
+        }
+
+        let live = {
+            let svc = Arc::clone(&svc);
+            tokio::spawn(async move {
+                let mut request = cypher_request("CREATE (n:Kept {v: $v}) RETURN n.v AS v");
+                request.get_mut().parameters.insert(
+                    "v".to_string(),
+                    common::PropertyValue {
+                        value: Some(common::property_value::Value::IntValue(7)),
+                    },
+                );
+                svc.execute_cypher(request).await
+            })
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(10), on_queue.recv())
+            .await
+            .expect("handed to the pool in time")
+            .expect("handed to the pool");
+        assert_eq!(
+            spawned.load(Ordering::SeqCst),
+            1,
+            "{given_up} given-up statements and the live one share one pool place"
+        );
+
+        release.send(()).expect("release the thread");
+        holder.await.expect("holder");
+        let answer = tokio::time::timeout(std::time::Duration::from_secs(10), live)
+            .await
+            .expect("the live call is answered")
+            .expect("the live call's task")
+            .expect("the live call runs")
+            .into_inner();
+        assert_eq!(answer.rows.len(), 1, "its own answer: {answer:?}");
+        assert_eq!(
+            answer.rows[0].values[0].value,
+            Some(common::property_value::Value::IntValue(7)),
+            "with its own argument"
+        );
+        let counts = tokio::task::spawn_blocking(move || {
+            let mut db = database.write();
+            let left = db
+                .execute_cypher("MATCH (n:Left) RETURN count(n) AS c")
+                .expect("count the given-up writes");
+            let kept = db
+                .execute_cypher("MATCH (n:Kept) RETURN count(n) AS c")
+                .expect("count the live write");
+            (left[0].get("c").cloned(), kept[0].get("c").cloned())
+        })
+        .await
+        .expect("count");
+        assert_eq!(
+            counts,
+            (Some(Value::Int(0)), Some(Value::Int(1))),
+            "none of the given-up writes ran, the live one ran once"
+        );
+    });
+}
+
 /// A unary statement whose client leaves while it still waits for a blocking
 /// thread, with no time of its own, gives back its command slot and what it
 /// carried at once: with the member's one slot, the next command is

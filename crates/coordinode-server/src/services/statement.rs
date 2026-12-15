@@ -60,6 +60,10 @@ pub struct StatementExecutor {
     /// knows it waits there for a thread.
     #[cfg(test)]
     pool_queued: Option<tokio::sync::mpsc::UnboundedSender<()>>,
+    /// Counts the tasks a unary statement actually puts on the blocking
+    /// pool, apart from the statements handed to one already there.
+    #[cfg(test)]
+    pool_spawned: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl StatementExecutor {
@@ -83,7 +87,15 @@ impl StatementExecutor {
             start_waiting: None,
             #[cfg(test)]
             pool_queued: None,
+            #[cfg(test)]
+            pool_spawned: Arc::default(),
         }
+    }
+
+    /// How many tasks unary statements have put on the blocking pool.
+    #[cfg(test)]
+    pub(crate) fn pool_spawned(&self) -> &Arc<std::sync::atomic::AtomicUsize> {
+        &self.pool_spawned
     }
 
     /// Tell `queued` each time a unary statement is handed to the blocking
@@ -136,6 +148,8 @@ impl StatementExecutor {
             start_waiting: None,
             #[cfg(test)]
             pool_queued: None,
+            #[cfg(test)]
+            pool_spawned: Arc::default(),
         })
     }
 

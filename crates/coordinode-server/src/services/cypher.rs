@@ -1254,6 +1254,9 @@ pub struct CypherServiceImpl {
     /// The path every statement takes: settings, fence, forwarding,
     /// execution and the advisor, shared with the session.
     executor: StatementExecutor,
+    /// Places on the blocking pool left by statements given up before a
+    /// thread reached them, for the next statements to take.
+    vacant: VacantPlaces,
 }
 
 impl CypherServiceImpl {
@@ -1263,7 +1266,10 @@ impl CypherServiceImpl {
 
     /// Serve statements through `executor`, the one the session shares.
     pub fn from_executor(executor: StatementExecutor) -> Self {
-        Self { executor }
+        Self {
+            executor,
+            vacant: VacantPlaces::default(),
+        }
     }
 
     /// Fence a request that names no read concern or preference with these
@@ -1450,54 +1456,186 @@ pub(crate) fn memory_limit_from_proto(mib: Option<u32>) -> Result<Option<u64>, S
 /// statement finished, it changes nothing.
 struct CancelOnDrop(coordinode_core::budget::CancelFlag);
 
-/// Where an admitted statement handed to the blocking pool stands: waiting
-/// for a thread with its command slot and everything it runs with, started
-/// there, or given up at its deadline before it started, after which it
-/// never runs and holds nothing.
-enum PoolStart<S> {
-    Waiting(S),
-    Running,
-    GivenUp,
+/// What a unary statement's stage timing carries to the pool: its marks and
+/// when it was handed over.
+#[cfg(feature = "stage-timing")]
+type PoolTiming = (
+    coordinode_storage::stage_timing::slow::Marks,
+    std::time::Instant,
+);
+#[cfg(not(feature = "stage-timing"))]
+type PoolTiming = ();
+
+/// Everything an admitted unary statement runs with on the blocking pool,
+/// its command slot included.
+type Carried = (
+    coordinode_session::CommandSlot,
+    StatementExecutor,
+    query::ExecuteCypherRequest,
+    Option<HashMap<String, Value>>,
+    Option<SourceContext>,
+    Box<Admitted>,
+    PoolTiming,
+);
+
+/// What a pool task answers: the statement it ran, its result beside it in
+/// the box it came in; `None` when it found its place empty.
+type Ran = Option<(
+    Result<coordinode_embed::db::CypherResult, DatabaseError>,
+    Box<Carried>,
+)>;
+
+/// A place in the blocking pool's queue: what its task finds when a thread
+/// reaches it.
+enum PoolStart {
+    /// A statement waits here with everything it runs with.
+    Waiting(Box<Carried>),
+    /// Its statement was given up before a thread reached it; the next
+    /// statement may take the place.
+    Vacant,
+    /// A thread reached it: whatever it found there runs or nothing does,
+    /// and the place is never handed out again.
+    Taken,
 }
 
-/// Held by the call while its statement waits for a blocking thread: dropped
-/// with the call's future when the client leaves, it gives a statement still
-/// waiting up, which frees what it carried and its slot at once. A statement
-/// already running is left to its cancel and keeps its slot until it stops.
-/// Disarmed once the pool's task has joined: nothing waits any more, and the
-/// call ends without touching the state again.
-struct GiveUpOnDrop<S>(Option<Arc<parking_lot::Mutex<PoolStart<S>>>>);
+/// One task on the blocking pool and the place it serves.
+struct PoolPlace {
+    start: Arc<parking_lot::Mutex<PoolStart>>,
+    task: tokio::task::JoinHandle<Ran>,
+}
 
-impl<S> GiveUpOnDrop<S> {
-    /// Give the statement up if it still waits for a thread: what it carried
-    /// and its slot are freed now, outside the lock, and the guard disarms.
-    /// `false` when the pool already started it.
+/// The places of the pool's queue whose statements were given up before a
+/// thread reached them. A statement handed to the pool takes one instead of
+/// queueing a task of its own, so however many give up, the tasks this
+/// service keeps queued are bounded by its command slots: a vacant place
+/// outlives the statement that left it (with nothing waiting, one emptied
+/// task may still be queued), but it is queued only because a statement
+/// holding a slot once needed it. The count keeps the usual path, with
+/// nothing vacant, off the lock.
+#[derive(Default)]
+struct VacantPlaces {
+    count: std::sync::atomic::AtomicUsize,
+    places: parking_lot::Mutex<Vec<PoolPlace>>,
+}
+
+impl VacantPlaces {
+    /// Hand `carried` to the pool: to a vacant place still queued, or to a
+    /// task of its own when none is.
+    fn hand(&self, carried: Box<Carried>) -> PoolPlace {
+        while self.count.load(std::sync::atomic::Ordering::Acquire) > 0 {
+            let Some(place) = self.take() else {
+                break;
+            };
+            let mut start = place.start.lock();
+            if matches!(*start, PoolStart::Vacant) {
+                *start = PoolStart::Waiting(carried);
+                drop(start);
+                return place;
+            }
+            // A thread reached it first: its task ends with nothing, and the
+            // place goes with it.
+        }
+        #[cfg(test)]
+        carried
+            .1
+            .pool_spawned()
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let start = Arc::new(parking_lot::Mutex::new(PoolStart::Waiting(carried)));
+        let claim = Arc::clone(&start);
+        let task = tokio::task::spawn_blocking(move || run_pool_place(&claim));
+        PoolPlace { start, task }
+    }
+
+    /// The count changes under the same lock as the places, so a place kept
+    /// before a statement is handed over is always seen by it.
+    fn keep(&self, place: PoolPlace) {
+        let mut places = self.places.lock();
+        places.push(place);
+        self.count
+            .store(places.len(), std::sync::atomic::Ordering::Release);
+    }
+
+    fn take(&self) -> Option<PoolPlace> {
+        let mut places = self.places.lock();
+        let place = places.pop();
+        self.count
+            .store(places.len(), std::sync::atomic::Ordering::Release);
+        place
+    }
+}
+
+/// A pool task: run the statement waiting in its place, if one is.
+fn run_pool_place(claim: &parking_lot::Mutex<PoolStart>) -> Ran {
+    let mut carried = match std::mem::replace(&mut *claim.lock(), PoolStart::Taken) {
+        PoolStart::Waiting(carried) => carried,
+        PoolStart::Vacant | PoolStart::Taken => return None,
+    };
+    // How long the pool took to start the call.
+    #[cfg(feature = "stage-timing")]
+    {
+        coordinode_storage::stage_timing::record("grpc.handoff", carried.6.1);
+        carried.6.0.mark("handed");
+    }
+    // The same box goes back with the result beside it: only the
+    // parameters, which the statement consumes, are taken out.
+    let params = carried.3.take();
+    let (_, executor, req, _, source_ctx, admitted, _) = &*carried;
+    let result = executor.execute(&req.query, params, source_ctx.as_ref(), admitted);
+    Some((result, carried))
+}
+
+/// Held by the call while its statement waits on the pool: dropped with the
+/// call's future when the client leaves, it gives a statement still waiting
+/// up, which frees what it carried and its slot at once and leaves its place
+/// vacant for the next statement. A statement already running is left to its
+/// cancel and keeps its slot until it stops. Disarmed once the task has
+/// joined: nothing waits any more.
+struct GiveUpOnDrop<'a> {
+    vacant: &'a VacantPlaces,
+    place: Option<PoolPlace>,
+}
+
+impl GiveUpOnDrop<'_> {
+    /// Wait for the task the statement was handed to; a statement already
+    /// given up has nothing to wait for and ran nowhere.
+    async fn join(&mut self) -> Result<Ran, tokio::task::JoinError> {
+        match self.place.as_mut() {
+            Some(place) => (&mut place.task).await,
+            None => Ok(None),
+        }
+    }
+
+    /// Give the statement up if it still waits for a thread: its place goes
+    /// back as vacant first, then what it carried and its slot are freed,
+    /// outside the lock. `false` when the pool already started it.
     fn give_up(&mut self) -> bool {
-        let Some(start) = &self.0 else {
+        let Some(place) = self.place.take() else {
             return false;
         };
         let carried = {
-            let mut state = start.lock();
-            match std::mem::replace(&mut *state, PoolStart::GivenUp) {
+            let mut start = place.start.lock();
+            match std::mem::replace(&mut *start, PoolStart::Vacant) {
                 PoolStart::Waiting(carried) => carried,
                 other => {
-                    *state = other;
+                    *start = other;
+                    drop(start);
+                    self.place = Some(place);
                     return false;
                 }
             }
         };
-        self.0 = None;
+        self.vacant.keep(place);
         drop(carried);
         true
     }
 
-    /// The pool's task has joined: nothing waits.
+    /// The task has joined: nothing waits.
     fn disarm(&mut self) {
-        self.0 = None;
+        self.place = None;
     }
 }
 
-impl<S> Drop for GiveUpOnDrop<S> {
+impl Drop for GiveUpOnDrop<'_> {
     fn drop(&mut self) {
         self.give_up();
     }
@@ -1663,49 +1801,23 @@ impl query::cypher_service_server::CypherService for CypherServiceImpl {
                 Some(convert_params(&req.parameters)?)
             };
             #[cfg(feature = "stage-timing")]
-            let handing = std::time::Instant::now();
+            let timing = (marks, std::time::Instant::now());
             #[cfg(not(feature = "stage-timing"))]
-            let marks = ();
+            let timing = ();
             // The admitted statement runs on the blocking pool, as a Session's
             // does; once started it keeps its slot until it has run there, even
             // when the client leaves first, and the call takes back what the
             // rest of it uses. Whichever comes first decides: the pool starting
             // the statement, or, while it still waits for a thread, its
             // deadline passing or its client leaving. What the statement
-            // carries waits in the shared state, not in the queued task, so a
-            // statement given up lets go of it and its slot at once; the
-            // emptied task stays queued until a thread finds it given up.
+            // carries waits in its place, not in the queued task, so a
+            // statement given up lets go of it and its slot at once, and its
+            // place, still queued, serves the next statement.
             #[cfg(test)]
             let queued = executor.pool_queued();
-            let pool_start = Arc::new(parking_lot::Mutex::new(PoolStart::Waiting(Box::new((
-                _slot, executor, req, params, source_ctx, admitted, marks,
-            )))));
-            let claim = Arc::clone(&pool_start);
-            let mut call = tokio::task::spawn_blocking(move || {
-                let started = {
-                    let mut state = claim.lock();
-                    match std::mem::replace(&mut *state, PoolStart::Running) {
-                        PoolStart::Waiting(started) => started,
-                        given_up => {
-                            *state = given_up;
-                            return None;
-                        }
-                    }
-                };
-                // The same box goes back with the result beside it: only the
-                // parameters, which the statement consumes, are taken out.
-                let mut carried = started;
-                // How long the pool took to start the call.
-                #[cfg(feature = "stage-timing")]
-                {
-                    coordinode_storage::stage_timing::record("grpc.handoff", handing);
-                    carried.6.mark("handed");
-                }
-                let params = carried.3.take();
-                let (_, executor, req, _, source_ctx, admitted, _) = &*carried;
-                let result = executor.execute(&req.query, params, source_ctx.as_ref(), admitted);
-                Some((result, carried))
-            });
+            let place = self.vacant.hand(Box::new((
+                _slot, executor, req, params, source_ctx, admitted, timing,
+            )));
             #[cfg(test)]
             if let Some(queued) = &queued
                 && queued.send(()).is_err()
@@ -1714,11 +1826,17 @@ impl query::cypher_service_server::CypherService for CypherServiceImpl {
             }
             // Gives the statement up while it still waits, at its deadline or
             // when the client leaving drops it with the call's future.
-            let mut waiting = GiveUpOnDrop(Some(pool_start));
+            let mut waiting = GiveUpOnDrop {
+                vacant: &self.vacant,
+                place: Some(place),
+            };
             let joined = match deadline {
                 Some(at) => {
-                    match tokio::time::timeout_at(tokio::time::Instant::from_std(at), &mut call)
-                        .await
+                    match tokio::time::timeout_at(
+                        tokio::time::Instant::from_std(at),
+                        waiting.join(),
+                    )
+                    .await
                     {
                         Ok(joined) => joined,
                         // Not started: it never runs, and what it carried and
@@ -1730,18 +1848,18 @@ impl query::cypher_service_server::CypherService for CypherServiceImpl {
                                     coordinode_core::budget::BudgetStop::Deadline,
                                 )));
                             }
-                            call.await
+                            waiting.join().await
                         }
                     }
                 }
-                None => call.await,
+                None => waiting.join().await,
             };
             waiting.disarm();
             let ran = joined
                 .map_err(|e| Status::internal(format!("the statement's call was lost: {e}")))?
                 .ok_or_else(|| Status::internal("a statement given up before it started ran"))?;
             let (result, carried) = ran;
-            let (slot, executor_back, req_back, _params, source_back, admitted_back, marks_back) =
+            let (slot, executor_back, req_back, _params, source_back, admitted_back, timing_back) =
                 *carried;
             executor = executor_back;
             req = req_back;
@@ -1749,10 +1867,10 @@ impl query::cypher_service_server::CypherService for CypherServiceImpl {
             admitted = admitted_back;
             #[cfg(feature = "stage-timing")]
             {
-                marks = marks_back;
+                marks = timing_back.0;
             }
             #[cfg(not(feature = "stage-timing"))]
-            let () = marks_back;
+            let () = timing_back;
             match result {
                 Ok(result) => (result, slot),
                 Err(e) => {
