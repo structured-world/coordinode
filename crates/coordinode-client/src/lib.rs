@@ -1209,9 +1209,13 @@ impl CoordinodeClient {
                 // A leader named on a forwarded answer that no longer
                 // carries the read: it goes on as if none had been named, to
                 // the fastest endpoint or the one the client was built for,
-                // with what is left of the same statement's time.
+                // with what is left of the same statement's time. A refusal
+                // that names its reason (READ_NOT_READY, an unknown write
+                // outcome) is the server's answer, not a lost route.
                 Err(ClientError::Server(status))
-                    if direct && status.code() == tonic::Code::Unavailable =>
+                    if direct
+                        && status.code() == tonic::Code::Unavailable
+                        && status.reason_str().is_none() =>
                 {
                     if let Some(routes) = self.routes.as_mut() {
                         routes.forget_direct();
