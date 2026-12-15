@@ -193,8 +193,8 @@ fn operation_time_comes_from_the_receipt() {
 }
 
 /// A statement passed on keeps what is left of its time: no limit stays no
-/// limit, a limit not spent loses what passed, and a spent one becomes the
-/// shortest the wire names, never 0, which would lift it.
+/// limit, a limit not spent loses what passed, and a spent one is refused
+/// with DEADLINE_EXCEEDED rather than passed on as 0, which would lift it.
 #[test]
 fn what_is_left_of_a_statements_time() {
     let now = std::time::Instant::now();

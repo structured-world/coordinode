@@ -157,16 +157,24 @@ async fn serve(member: Member) -> u16 {
 struct Relay {
     port: u16,
     cut: tokio::sync::watch::Sender<bool>,
+    /// The task that owns the listener: ended, the port refuses.
+    accept: Option<tokio::task::JoinHandle<()>>,
     /// Connections whose client has not closed its side yet.
     open: Arc<AtomicUsize>,
     closed: Arc<tokio::sync::Notify>,
 }
 
 impl Relay {
-    /// Lose the path; returns once every client that was connected has
-    /// closed its connection, so its next call must connect anew.
-    async fn cut(&self) {
+    /// Lose the path; returns once the port refuses and every client that
+    /// was connected has closed its connection, so its next call must
+    /// connect anew and cannot.
+    async fn cut(&mut self) {
         self.cut.send_replace(true);
+        // The listener goes first: a connection accepted before it did is
+        // counted in `open` by then.
+        if let Some(accept) = self.accept.take() {
+            accept.await.expect("the accept task ends");
+        }
         loop {
             let closed = self.closed.notified();
             if self.open.load(Ordering::SeqCst) == 0 {
@@ -186,13 +194,14 @@ async fn relay(upstream: u16) -> Relay {
     let (cut, watch) = tokio::sync::watch::channel(false);
     let open = Arc::new(AtomicUsize::new(0));
     let closed = Arc::new(tokio::sync::Notify::new());
-    let relay = Relay {
+    let mut relay = Relay {
         port,
         cut,
+        accept: None,
         open: Arc::clone(&open),
         closed: Arc::clone(&closed),
     };
-    tokio::spawn(async move {
+    relay.accept = Some(tokio::spawn(async move {
         let mut lost = watch.clone();
         loop {
             // Lost: the listener is dropped and the port refuses.
@@ -245,7 +254,7 @@ async fn relay(upstream: u16) -> Relay {
                 closed.notify_waiters();
             });
         }
-    });
+    }));
     relay
 }
 
@@ -393,7 +402,7 @@ async fn a_read_whose_direct_route_is_lost_goes_once_where_it_would_have_gone() 
         [served_after_a_hop(), served_here(), served_here()],
     );
     let leader = Member::new(1, Duration::from_millis(80), [served_here()]);
-    let path = relay(serve(leader.clone()).await).await;
+    let mut path = relay(serve(leader.clone()).await).await;
     let mut client = client(serve(near.clone()).await, path.port).await;
 
     assert_eq!(read(&mut client).await.unwrap(), 1);
