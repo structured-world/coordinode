@@ -204,9 +204,12 @@ fn what_is_left_of_a_statements_time() {
         Some(0),
         "no limit stays no limit"
     );
-    let left = remaining_ms(Some(60_000), now).unwrap().unwrap();
+    // Started 20 s ago: the 20 s spent are taken off, so a limit passed on
+    // whole would fail here.
+    let earlier = now - std::time::Duration::from_secs(20);
+    let left = remaining_ms(Some(60_000), earlier).unwrap().unwrap();
     assert!(
-        left > 0 && left <= 60_000,
+        left > 0 && left <= 40_000,
         "what is left is passed on: {left}"
     );
     // A spent limit is refused before anything is sent again.

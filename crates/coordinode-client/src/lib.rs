@@ -1235,15 +1235,15 @@ impl CoordinodeClient {
                 ..Default::default()
             };
             match (self.unary(&mut cypher, request, location).await, spare) {
-                // A leader named on a forwarded answer that no longer
-                // carries the read: it goes on as if none had been named, to
-                // the fastest endpoint or the one the client was built for,
-                // with what is left of the same statement's time. A refusal
-                // that names its reason (READ_NOT_READY, an unknown write
-                // outcome) is the server's answer, not a lost route.
+                // A leader named on a forwarded answer that can no longer be
+                // connected to: the read never left, so it goes on as if none
+                // had been named, to the fastest endpoint or the one the
+                // client was built for, with what is left of the same
+                // statement's time. Any answer the leader gave, an
+                // UNAVAILABLE included, is the caller's: the read may have
+                // run there.
                 (Err(ClientError::Server(status)), Some((query, proto_params, read_concern)))
-                    if status.code() == tonic::Code::Unavailable
-                        && status.reason_str().is_none() =>
+                    if never_connected(status.status()) =>
                 {
                     if let Some(routes) = self.routes.as_mut() {
                         routes.forget_direct();
@@ -1435,6 +1435,20 @@ fn classify_unary(operation: Option<OperationRef>, error: ClientError) -> Client
         };
     }
     transaction::settle(operation, error)
+}
+
+/// Whether a call failed because no connection to its endpoint could be
+/// made, so nothing of it was sent: tonic keeps the connector's error in the
+/// status's source chain.
+fn never_connected(status: &tonic::Status) -> bool {
+    let mut source = std::error::Error::source(status);
+    while let Some(error) = source {
+        if error.is::<tonic::ConnectError>() {
+            return true;
+        }
+        source = error.source();
+    }
+    false
 }
 
 /// What is left of a statement's `limit` (milliseconds, as the wire names
