@@ -994,7 +994,10 @@ struct Statement {
 /// to drive the Raft apply loop the commits wait on, which deadlocks the whole
 /// runtime. So each blocking call runs on the blocking pool via
 /// [`spawn_blocking`](tokio::task::spawn_blocking); the cursor (`Send`) moves in
-/// and back out per batch, keeping the stream's per-batch backpressure.
+/// and back out per batch, keeping the stream's per-batch backpressure. A
+/// statement that [opens in place](crate::PreparedStatement::opens_in_place)
+/// (its cursor already open, or a read whose blocking work steps aside on its
+/// own) opens on this task instead.
 ///
 /// A statement of a transaction releases its place in `lane` once it has run
 /// (its cursor opened, or its opening failed), not once its answer is read:
@@ -1039,6 +1042,10 @@ async fn execute(
     let opening = async {
         let opened = match (preparing, call) {
             (Some(preparing), _) => match preparing.await {
+                Ok(prepared) if prepared.opens_in_place() => Ok(prepared.open().map(|cursor| {
+                    let columns = cursor.columns();
+                    (cursor, columns)
+                })),
                 Ok(prepared) => {
                     tokio::task::spawn_blocking(move || {
                         let cursor = prepared.open()?;

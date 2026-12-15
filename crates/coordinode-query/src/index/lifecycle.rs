@@ -878,11 +878,17 @@ impl IndexBuildService {
                 Some(Slot::Done(outcome)) => return Ok(Some(outcome.clone())),
                 Some(Slot::Running) => match deadline {
                     Some(at) => {
-                        if self.shared.finished.wait_until(&mut slots, at).timed_out() {
+                        if coordinode_core::blocking::may_block(|| {
+                            self.shared.finished.wait_until(&mut slots, at)
+                        })
+                        .timed_out()
+                        {
                             return Ok(None);
                         }
                     }
-                    None => self.shared.finished.wait(&mut slots),
+                    None => coordinode_core::blocking::may_block(|| {
+                        self.shared.finished.wait(&mut slots);
+                    }),
                 },
                 // Another executor finishes it, or no executor of this
                 // process has it: the record answers.
@@ -932,14 +938,14 @@ impl IndexBuildService {
                 return Ok(outcome);
             }
             let Some(at) = deadline else {
-                std::thread::sleep(LOST_POLL);
+                coordinode_core::blocking::may_block(|| std::thread::sleep(LOST_POLL));
                 continue;
             };
             let now = Instant::now();
             if now >= at {
                 return Ok(None);
             }
-            std::thread::sleep(LOST_POLL.min(at - now));
+            coordinode_core::blocking::may_block(|| std::thread::sleep(LOST_POLL.min(at - now)));
         }
     }
 

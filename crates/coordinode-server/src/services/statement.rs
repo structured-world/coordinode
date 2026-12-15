@@ -64,6 +64,11 @@ pub struct StatementExecutor {
     /// pool, apart from the statements handed to one already there.
     #[cfg(test)]
     pool_spawned: Arc<std::sync::atomic::AtomicUsize>,
+    /// Where a statement stops as it starts to execute, until the test lets
+    /// it on, its cancel is thrown or its deadline passes: a wait like any
+    /// other a read meets, marked as one that may block.
+    #[cfg(test)]
+    stop: Option<Arc<tests::Stop>>,
 }
 
 impl StatementExecutor {
@@ -89,7 +94,16 @@ impl StatementExecutor {
             pool_queued: None,
             #[cfg(test)]
             pool_spawned: Arc::default(),
+            #[cfg(test)]
+            stop: None,
         }
+    }
+
+    /// Stop every statement at `stop` as it starts to execute.
+    #[cfg(test)]
+    pub(crate) fn stopping_at(mut self, stop: Arc<tests::Stop>) -> Self {
+        self.stop = Some(stop);
+        self
     }
 
     /// How many tasks unary statements have put on the blocking pool.
@@ -150,6 +164,8 @@ impl StatementExecutor {
             pool_queued: None,
             #[cfg(test)]
             pool_spawned: Arc::default(),
+            #[cfg(test)]
+            stop: None,
         })
     }
 
@@ -367,6 +383,26 @@ impl StatementExecutor {
         self.execute_with(query, params, source, &admitted.options())
     }
 
+    /// Whether `admitted` runs in place on the calling worker rather than on
+    /// the blocking pool: a read served here, on a runtime whose other tasks
+    /// another thread can take over. A write commits through consensus and
+    /// waits for it, so it never does.
+    pub(crate) fn runs_in_place(&self, admitted: &Admitted) -> bool {
+        !admitted.writes && super::in_place::available()
+    }
+
+    /// [`Self::execute`] in place on the calling worker: where the read would
+    /// block, the worker's other tasks move to another thread first.
+    pub(crate) fn execute_in_place(
+        &self,
+        query: &str,
+        params: Option<HashMap<String, Value>>,
+        source: Option<&SourceContext>,
+        admitted: &Admitted,
+    ) -> Result<CypherResult, DatabaseError> {
+        super::in_place::run(|| self.execute(query, params, source, admitted))
+    }
+
     /// [`Self::execute`] for a statement another member routed here, acting
     /// for the caller it names: its commits are applied only where that
     /// principal holds the rights, as on the member it came through.
@@ -392,6 +428,10 @@ impl StatementExecutor {
         source: Option<&SourceContext>,
         options: &coordinode_embed::db::StatementOptions,
     ) -> Result<CypherResult, DatabaseError> {
+        #[cfg(test)]
+        if let Some(stop) = &self.stop {
+            stop.wait(options)?;
+        }
         let started = Instant::now();
         let active = self.metrics.active();
         active.increment(1.0);

@@ -6136,3 +6136,520 @@ async fn a_running_unary_statement_keeps_its_slot_and_stops_when_its_client_leav
         "the cancelled write committed"
     );
 }
+
+// --- reads run in place on the worker that admitted them ---
+
+/// The read a key-value client issues: every node of a label with a given
+/// value of a property a non-unique index covers.
+const KEY_READ: &str =
+    "MATCH (n:Keyed {key: $key}) RETURN n.key AS key, n.r AS r, n.payload AS payload";
+
+/// A 256-byte payload, distinct per `r`.
+fn payload_of(r: i64) -> String {
+    format!("{r:0>256}")
+}
+
+/// Index `:Keyed(key)` and store three nodes under key `k1` and one under
+/// `k2`, so a read of `k1` finds several matches and must skip the others.
+fn seed_keyed(database: &Arc<RwLock<Database>>) {
+    let mut db = database.write();
+    db.execute_cypher("CREATE INDEX keyed_key ON :Keyed(key)")
+        .expect("create the index");
+    for (key, r) in [("k1", 1), ("k1", 2), ("k1", 3), ("k2", 4)] {
+        db.execute_cypher(&format!(
+            "CREATE (:Keyed {{key: '{key}', r: {r}, payload: '{}'}})",
+            payload_of(r)
+        ))
+        .expect("seed a node");
+    }
+}
+
+fn key_read_request(key: &str) -> Request<query::ExecuteCypherRequest> {
+    let mut request = cypher_request(KEY_READ);
+    request.get_mut().parameters.insert(
+        "key".to_string(),
+        common::PropertyValue {
+            value: Some(common::property_value::Value::StringValue(key.to_string())),
+        },
+    );
+    request
+}
+
+/// The `(r, payload)` of each row of a key read of `k1`, which must be all
+/// three of its nodes with their own values.
+fn assert_all_of_k1(rows: Vec<(String, i64, String)>) {
+    let mut rows = rows;
+    rows.sort_by_key(|(_, r, _)| *r);
+    let expected: Vec<(String, i64, String)> = (1..=3)
+        .map(|r| ("k1".to_string(), r, payload_of(r)))
+        .collect();
+    assert_eq!(rows, expected, "every match of k1 and none of k2");
+}
+
+fn unary_rows(answer: &query::ExecuteCypherResponse) -> Vec<(String, i64, String)> {
+    let at = |name: &str| {
+        answer
+            .columns
+            .iter()
+            .position(|c| c == name)
+            .expect("the column")
+    };
+    let (key, r, payload) = (at("key"), at("r"), at("payload"));
+    answer
+        .rows
+        .iter()
+        .map(|row| {
+            let text = |i: usize| match &row.values[i].value {
+                Some(common::property_value::Value::StringValue(s)) => s.clone(),
+                other => panic!("a string: {other:?}"),
+            };
+            let r = match &row.values[r].value {
+                Some(common::property_value::Value::IntValue(v)) => *v,
+                other => panic!("an integer: {other:?}"),
+            };
+            (text(key), r, text(payload))
+        })
+        .collect()
+}
+
+/// Hold the runtime's one blocking thread until the returned sender is
+/// dropped or sent to.
+async fn hold_the_blocking_thread() -> (std::sync::mpsc::Sender<()>, tokio::task::JoinHandle<()>) {
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let (taken, on_thread) = tokio::sync::oneshot::channel::<()>();
+    let holder = tokio::task::spawn_blocking(move || {
+        taken.send(()).expect("the test waits for the thread");
+        held.recv().ok();
+    });
+    on_thread.await.expect("the blocking thread is held");
+    (release, holder)
+}
+
+/// A warm unary read by a non-unique key answers while every blocking thread
+/// is taken: both of its steps, the index search for every match and the read
+/// of each matching record, run in place on the worker, and nothing of it
+/// waits for the pool. It finds all three nodes of its key, with their own
+/// values, and none of another key, and nothing of it waited on a device.
+#[test]
+fn a_warm_unary_key_read_answers_while_the_blocking_pool_is_taken() {
+    use crate::services::in_place::tests_support::{RAN_IN_PLACE, STEPPED_ASIDE};
+    use std::sync::atomic::Ordering;
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let database = Arc::new(RwLock::new(
+        Database::open(dir.path()).expect("open database"),
+    ));
+    runtime.block_on(async {
+        let seeded = Arc::clone(&database);
+        tokio::task::spawn_blocking(move || seed_keyed(&seeded))
+            .await
+            .expect("seed");
+        let svc = CypherServiceImpl::from_executor(
+            crate::services::statement::StatementExecutor::new(Arc::clone(&database)),
+        );
+        // Warmed while the pool is free.
+        let warm = svc
+            .execute_cypher(key_read_request("k1"))
+            .await
+            .expect("the warming read")
+            .into_inner();
+        assert_all_of_k1(unary_rows(&warm));
+
+        let (release, holder) = hold_the_blocking_thread().await;
+        let (ran, stepped) = (
+            RAN_IN_PLACE.load(Ordering::Relaxed),
+            STEPPED_ASIDE.load(Ordering::Relaxed),
+        );
+        let answer = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            svc.execute_cypher(key_read_request("k1")),
+        )
+        .await
+        .expect("answered while the blocking thread is still held")
+        .expect("the read")
+        .into_inner();
+        assert_all_of_k1(unary_rows(&answer));
+        assert_eq!(
+            RAN_IN_PLACE.load(Ordering::Relaxed),
+            ran + 1,
+            "ran in place"
+        );
+        assert_eq!(
+            STEPPED_ASIDE.load(Ordering::Relaxed),
+            stepped,
+            "a warm read meets nothing that may block"
+        );
+
+        release.send(()).expect("release the thread");
+        holder.await.expect("holder");
+    });
+}
+
+/// The session's read by the same key answers the same way while every
+/// blocking thread is taken: opened in place on the task that admitted it,
+/// with its cursor's rows taken where they are.
+#[test]
+fn a_warm_session_key_read_answers_while_the_blocking_pool_is_taken() {
+    use coordinode_session::{
+        ConnectionSettings, SessionEvent, SessionManager, SessionOp, SessionRegistry,
+    };
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let database = Arc::new(RwLock::new(
+        Database::open(dir.path()).expect("open database"),
+    ));
+    runtime.block_on(async {
+        let seeded = Arc::clone(&database);
+        tokio::task::spawn_blocking(move || seed_keyed(&seeded))
+            .await
+            .expect("seed");
+        let svc = CypherServiceImpl::from_executor(
+            crate::services::statement::StatementExecutor::new(Arc::clone(&database)),
+        );
+        let manager = SessionManager::new(
+            Arc::new(session_engine(&svc)),
+            Arc::new(SessionRegistry::new()),
+        );
+        let (op_tx, op_rx) = tokio::sync::mpsc::channel(8);
+        let (ev_tx, mut ev_rx) = tokio::sync::mpsc::channel(8);
+        let session = tokio::spawn(manager.open("test".into()).run(op_rx, ev_tx));
+        let read = || SessionOp::Execute {
+            query: KEY_READ.to_owned(),
+            params: std::collections::HashMap::from([(
+                "key".to_string(),
+                Value::String("k1".into()),
+            )]),
+            transaction: None,
+            settings: ConnectionSettings::default(),
+            source: None,
+            operation: None,
+            for_update: false,
+        };
+        // The rows of request `id`, read to its end.
+        async fn answer_of(
+            ev_rx: &mut tokio::sync::mpsc::Receiver<(u64, SessionEvent)>,
+            id: u64,
+        ) -> Vec<(String, i64, String)> {
+            let mut columns = Vec::new();
+            let mut rows = Vec::new();
+            loop {
+                match ev_rx.recv().await.expect("an event") {
+                    (got, SessionEvent::CursorOpen { columns: c }) if got == id => columns = c,
+                    (got, SessionEvent::Rows { rows: r }) if got == id => rows.extend(r),
+                    (got, SessionEvent::CursorEnd { .. }) if got == id => break,
+                    (got, SessionEvent::Error(failure)) if got == id => {
+                        panic!("the read failed: {failure:?}")
+                    }
+                    _ => {}
+                }
+            }
+            let at = |name: &str| columns.iter().position(|c| c == name).expect("column");
+            let (key, r, payload) = (at("key"), at("r"), at("payload"));
+            rows.into_iter()
+                .map(|row| {
+                    let text = |i: usize| match &row[i] {
+                        Value::String(s) => s.to_string(),
+                        other => panic!("a string: {other:?}"),
+                    };
+                    let r = match &row[r] {
+                        Value::Int(v) => *v,
+                        other => panic!("an integer: {other:?}"),
+                    };
+                    (text(key), r, text(payload))
+                })
+                .collect()
+        }
+
+        op_tx.send((1, read())).await.expect("send");
+        assert_all_of_k1(answer_of(&mut ev_rx, 1).await);
+
+        let (release, holder) = hold_the_blocking_thread().await;
+        op_tx.send((2, read())).await.expect("send");
+        let rows =
+            tokio::time::timeout(std::time::Duration::from_secs(5), answer_of(&mut ev_rx, 2))
+                .await
+                .expect("answered while the blocking thread is still held");
+        assert_all_of_k1(rows);
+
+        release.send(()).expect("release the thread");
+        holder.await.expect("holder");
+        drop(op_tx);
+        while ev_rx.recv().await.is_some() {}
+        session.await.expect("session task");
+    });
+}
+
+/// A read run in place that stops where it may block steps aside: on a
+/// runtime of one worker, a task beside it runs while it waits, the read ends
+/// at its own deadline with DEADLINE_EXCEEDED, and its slot is free once it
+/// has ended. It never answers rows after its time.
+#[test]
+fn a_read_stopped_in_place_lets_its_neighbour_run_and_ends_at_its_deadline() {
+    use crate::services::in_place::tests_support::STEPPED_ASIDE;
+    use coordinode_session::{CommandSlots, SlotCount};
+    use std::sync::atomic::Ordering;
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .max_blocking_threads(4)
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let database = Arc::new(RwLock::new(
+        Database::open(dir.path()).expect("open database"),
+    ));
+    runtime.block_on(async {
+        let seeded = Arc::clone(&database);
+        tokio::task::spawn_blocking(move || seed_keyed(&seeded))
+            .await
+            .expect("seed");
+        let stop = Arc::new(crate::services::statement::tests::Stop::default());
+        let one = SlotCount::new(1).expect("one slot");
+        let executor = crate::services::statement::StatementExecutor::new(Arc::clone(&database))
+            .with_command_slots(CommandSlots::new(one, one, 4))
+            .stopping_at(Arc::clone(&stop));
+        let svc = Arc::new(CypherServiceImpl::from_executor(executor.clone()));
+        let stepped = STEPPED_ASIDE.load(Ordering::Relaxed);
+
+        let call = {
+            let svc = Arc::clone(&svc);
+            tokio::spawn(async move {
+                let mut request = key_read_request("k1");
+                request.get_mut().statement_timeout_ms = Some(1_000);
+                svc.execute_cypher(request).await
+            })
+        };
+        // The neighbour runs on the one worker while the read is stopped.
+        let neighbour = tokio::spawn(async {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        });
+        tokio::time::timeout(std::time::Duration::from_millis(800), neighbour)
+            .await
+            .expect("the neighbour ran while the read was stopped")
+            .expect("the neighbour's task");
+        assert_eq!(
+            stop.reached.load(Ordering::SeqCst),
+            1,
+            "the read reached its stop"
+        );
+        assert!(!call.is_finished(), "the read is still stopped");
+        assert!(
+            STEPPED_ASIDE.load(Ordering::Relaxed) > stepped,
+            "the stopped read stepped aside"
+        );
+
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(10), call)
+            .await
+            .expect("ends at its deadline")
+            .expect("the call's task")
+            .expect_err("its time ran out");
+        assert_eq!(ended.code(), tonic::Code::DeadlineExceeded, "{ended:?}");
+        assert!(
+            executor.command_slots().take().is_some(),
+            "the slot is free once the read has ended"
+        );
+        stop.open();
+    });
+}
+
+/// A read run in place that is still going once its portion is spent gives
+/// its worker up: on a runtime of one worker, with nothing to wait for, a
+/// task beside it runs while it goes on, and it still answers in full.
+#[test]
+fn a_long_read_in_place_gives_its_worker_up_after_its_portion() {
+    use crate::services::in_place::tests_support::GAVE_UP;
+    use std::sync::atomic::Ordering;
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .max_blocking_threads(4)
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let database = Arc::new(RwLock::new(
+        Database::open(dir.path()).expect("open database"),
+    ));
+    runtime.block_on(async {
+        let svc = Arc::new(CypherServiceImpl::from_executor(
+            crate::services::statement::StatementExecutor::new(Arc::clone(&database)),
+        ));
+        let given_up = GAVE_UP.load(Ordering::Relaxed);
+        let call = {
+            let svc = Arc::clone(&svc);
+            tokio::spawn(async move {
+                svc.execute_cypher(cypher_request(
+                    "UNWIND range(1, 300000) AS i WITH i WHERE i % 2 = 0 RETURN count(i) AS c",
+                ))
+                .await
+            })
+        };
+        let neighbour = tokio::spawn(async {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        });
+        tokio::time::timeout(std::time::Duration::from_millis(1_500), neighbour)
+            .await
+            .expect("the neighbour ran while the long read went on")
+            .expect("the neighbour's task");
+        assert!(!call.is_finished(), "the long read is still going");
+        assert!(
+            GAVE_UP.load(Ordering::Relaxed) > given_up,
+            "the long read gave its worker up"
+        );
+        let answer = tokio::time::timeout(std::time::Duration::from_secs(60), call)
+            .await
+            .expect("the long read answers")
+            .expect("the call's task")
+            .expect("the long read")
+            .into_inner();
+        assert_eq!(
+            answer.rows[0].values[0].value,
+            Some(common::property_value::Value::IntValue(150_000)),
+            "the whole of it was read once"
+        );
+    });
+}
+
+/// A session read stopped in place ends on its Cancel, not at its time: the
+/// session reads the Cancel on another thread while the read waits, the read
+/// ends CANCELLED, and the statement sent after it takes its slot and answers.
+#[test]
+fn a_session_read_stopped_in_place_ends_on_its_cancel() {
+    use coordinode_session::{
+        CommandSlots, ConnectionSettings, ErrorCode, SessionEvent, SessionManager, SessionOp,
+        SessionRegistry, SlotCount,
+    };
+    use std::sync::atomic::Ordering;
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .max_blocking_threads(4)
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let database = Arc::new(RwLock::new(
+        Database::open(dir.path()).expect("open database"),
+    ));
+    runtime.block_on(async {
+        let seeded = Arc::clone(&database);
+        tokio::task::spawn_blocking(move || seed_keyed(&seeded))
+            .await
+            .expect("seed");
+        let stop = Arc::new(crate::services::statement::tests::Stop::default());
+        let one = SlotCount::new(1).expect("one slot");
+        let slots = CommandSlots::new(one, one, 4);
+        let executor = crate::services::statement::StatementExecutor::new(Arc::clone(&database))
+            .with_command_slots(slots.clone())
+            .stopping_at(Arc::clone(&stop));
+        let svc = CypherServiceImpl::from_executor(executor);
+        let manager = SessionManager::new(
+            Arc::new(session_engine(&svc)),
+            Arc::new(SessionRegistry::new()),
+        )
+        .with_command_slots(slots);
+        let (op_tx, op_rx) = tokio::sync::mpsc::channel(8);
+        let (ev_tx, mut ev_rx) = tokio::sync::mpsc::channel(8);
+        let session = tokio::spawn(manager.open("test".into()).run(op_rx, ev_tx));
+        let long = ConnectionSettings {
+            statement_timeout: Some(
+                coordinode_core::txn::command::StatementTimeout::from_millis(60_000),
+            ),
+            ..ConnectionSettings::default()
+        };
+        op_tx
+            .send((
+                1,
+                SessionOp::Execute {
+                    query: KEY_READ.to_owned(),
+                    params: std::collections::HashMap::from([(
+                        "key".to_string(),
+                        Value::String("k1".into()),
+                    )]),
+                    transaction: None,
+                    settings: long,
+                    source: None,
+                    operation: None,
+                    for_update: false,
+                },
+            ))
+            .await
+            .expect("send");
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while stop.reached.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the read reached its stop");
+
+        op_tx
+            .send((
+                2,
+                SessionOp::Cancel {
+                    target_request_id: 1,
+                },
+            ))
+            .await
+            .expect("send");
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if let (1, event) = ev_rx.recv().await.expect("an event") {
+                    return event;
+                }
+            }
+        })
+        .await
+        .expect("the cancel ends the stopped read well before its time");
+        assert!(
+            matches!(&ended, SessionEvent::Error(f) if f.code == ErrorCode::Cancelled),
+            "{ended:?}"
+        );
+
+        // The next statement takes the one slot and answers.
+        stop.open();
+        op_tx
+            .send((
+                3,
+                SessionOp::Execute {
+                    query: "RETURN 1 AS one".to_owned(),
+                    params: std::collections::HashMap::new(),
+                    transaction: None,
+                    settings: ConnectionSettings::default(),
+                    source: None,
+                    operation: None,
+                    for_update: false,
+                },
+            ))
+            .await
+            .expect("send");
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                match ev_rx.recv().await.expect("an event") {
+                    (3, SessionEvent::CursorEnd { .. }) => return,
+                    (3, SessionEvent::Error(failure)) => panic!("{failure:?}"),
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("the statement after the cancelled read answers");
+
+        drop(op_tx);
+        while ev_rx.recv().await.is_some() {}
+        session.await.expect("session task");
+    });
+}

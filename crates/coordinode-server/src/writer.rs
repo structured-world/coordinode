@@ -55,9 +55,21 @@ impl ReplicatedWriter {
         source: Option<&SourceContext>,
         options: &StatementOptions,
     ) -> Result<CypherResult, DatabaseError> {
-        self.database
-            .read()
-            .execute_cypher_shared_with(query, params, source, options)
+        // A writer holding or waiting for the handle makes this wait, within
+        // the statement's time.
+        let database = match self.database.try_read() {
+            Some(database) => database,
+            None => match options.deadline {
+                Some(at) => {
+                    coordinode_core::blocking::may_block(|| self.database.try_read_until(at))
+                        .ok_or(DatabaseError::Budget(
+                            coordinode_core::budget::BudgetStop::Deadline,
+                        ))?
+                }
+                None => coordinode_core::blocking::may_block(|| self.database.read()),
+            },
+        };
+        database.execute_cypher_shared_with(query, params, source, options)
     }
 }
 

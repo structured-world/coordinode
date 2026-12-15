@@ -981,7 +981,7 @@ fn wait_on_events(
         else {
             return WaitEnd::TimedOut;
         };
-        std::thread::park_timeout(left);
+        coordinode_core::blocking::may_block(|| std::thread::park_timeout(left));
     }
 }
 

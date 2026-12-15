@@ -382,15 +382,14 @@ impl CursorEngine for DatabaseCursorEngine {
     }
 
     fn prepare(&self, slot: &mut Option<StatementCall>) -> Option<Preparing> {
-        // Standalone only a causal bound the statement, or the start it
-        // carries, waits for waits on others; an immediate read and any
-        // other statement run as one.
-        if !self.executor.needs_fence() {
-            let call = slot.as_ref()?;
-            let settings = match call.transaction.as_ref() {
-                Some(transaction) => &transaction.start.as_ref()?.settings,
-                None => &call.settings,
-            };
+        // Standalone only a causal bound a transaction's start carries waits
+        // on others; a statement of a transaction otherwise runs as one. An
+        // autonomous statement is checked and admitted below either way, so
+        // a read among them opens in place.
+        if !self.executor.needs_fence()
+            && let Some(transaction) = slot.as_ref()?.transaction.as_ref()
+        {
+            let settings = &transaction.start.as_ref()?.settings;
             if settings.after_ts.is_none() || readiness_of(settings) == Readiness::Immediate {
                 return None;
             }
@@ -924,6 +923,11 @@ impl PreparedStatement for Opened {
     fn open(self: Box<Self>) -> Result<Box<dyn QueryCursor>, EngineError> {
         Ok(self.0)
     }
+
+    /// Nothing is left to run: the cursor is handed over where it is.
+    fn opens_in_place(&self) -> bool {
+        true
+    }
 }
 
 /// An autonomous statement whose read was fenced on the runtime: what is left
@@ -940,6 +944,7 @@ struct Fenced {
 
 impl PreparedStatement for Fenced {
     fn open(self: Box<Self>) -> Result<Box<dyn QueryCursor>, EngineError> {
+        let in_place = self.in_place();
         let Self {
             engine,
             call,
@@ -950,16 +955,38 @@ impl PreparedStatement for Fenced {
         } = *self;
         let params = (!call.params.is_empty()).then_some(call.params);
         let source = call.source.as_deref().and_then(source_context);
-        engine.run_admission(
-            &call.query,
-            params,
-            source,
-            &requested,
-            admission,
-            writes,
-            &call.cancel,
-            start,
-        )
+        let run = || {
+            engine.run_admission(
+                &call.query,
+                params,
+                source,
+                &requested,
+                admission,
+                writes,
+                &call.cancel,
+                start,
+            )
+        };
+        if in_place {
+            crate::services::in_place::run(run)
+        } else {
+            run()
+        }
+    }
+
+    /// A read admitted to run here, as the unary path runs it.
+    fn opens_in_place(&self) -> bool {
+        self.in_place()
+    }
+}
+
+impl Fenced {
+    /// Admitted to run here, and a read.
+    fn in_place(&self) -> bool {
+        match &self.admission {
+            Admission::Run(admitted) => self.engine.executor.runs_in_place(admitted),
+            Admission::Forward(_) | Admission::ForwardRead(_) => false,
+        }
     }
 }
 

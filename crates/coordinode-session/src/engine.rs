@@ -92,7 +92,7 @@ pub struct StatementCall {
 }
 
 /// A statement [`CursorEngine::prepare`] admitted: what is left of it runs
-/// on the blocking pool.
+/// on the blocking pool, unless it [opens in place](Self::opens_in_place).
 #[diagnostic::on_unimplemented(
     message = "`{Self}` is not an admitted statement the session can open",
     label = "needs `PreparedStatement`",
@@ -106,6 +106,13 @@ pub trait PreparedStatement: Send {
     ///
     /// What the statement failed with.
     fn open(self: Box<Self>) -> Result<Box<dyn QueryCursor>, EngineError>;
+
+    /// Whether [`open`](Self::open) is called on the task that admitted the
+    /// statement rather than on the blocking pool: it has its cursor already,
+    /// or it is a read whose blocking work steps aside on its own.
+    fn opens_in_place(&self) -> bool {
+        false
+    }
 }
 
 /// What [`CursorEngine::prepare`] returns when it admits a statement itself.

@@ -5,6 +5,53 @@ use coordinode_core::txn::write_concern::WriteConcern;
 use coordinode_raft::read_fence::{ReadConcern, ReadFenceError, ReadPreference};
 use std::time::Duration;
 
+/// Where a statement stops as it starts to execute: it waits there, as a read
+/// waits for a device or for state another thread publishes, until the test
+/// lets it on, its cancel is thrown or its deadline passes. The wait is
+/// marked as one that may block, and reports when it begins.
+#[derive(Default)]
+pub(crate) struct Stop {
+    open: parking_lot::Mutex<bool>,
+    opened: parking_lot::Condvar,
+    /// Statements that reached the stop.
+    pub(crate) reached: std::sync::atomic::AtomicUsize,
+}
+
+impl Stop {
+    /// Let every statement waiting here on, and every later one through.
+    pub(crate) fn open(&self) {
+        *self.open.lock() = true;
+        self.opened.notify_all();
+    }
+
+    pub(super) fn wait(
+        &self,
+        options: &coordinode_embed::db::StatementOptions,
+    ) -> Result<(), DatabaseError> {
+        use coordinode_core::budget::BudgetStop;
+        self.reached
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        coordinode_core::blocking::may_block(|| {
+            let mut open = self.open.lock();
+            loop {
+                if *open {
+                    return Ok(());
+                }
+                if options.cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
+                    return Err(DatabaseError::Budget(BudgetStop::Cancelled));
+                }
+                let now = Instant::now();
+                if options.deadline.is_some_and(|at| now >= at) {
+                    return Err(DatabaseError::Budget(BudgetStop::Deadline));
+                }
+                // A cancel has no way to wake this wait: it is looked at
+                // every few milliseconds.
+                self.opened.wait_for(&mut open, Duration::from_millis(5));
+            }
+        })
+    }
+}
+
 /// A standalone executor over a fresh database.
 pub(crate) fn standalone() -> (StatementExecutor, tempfile::TempDir) {
     let dir = tempfile::tempdir().expect("tempdir");

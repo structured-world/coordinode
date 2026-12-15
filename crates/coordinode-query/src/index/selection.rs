@@ -105,7 +105,7 @@ impl HeldChanges {
     pub fn wait_past(&self, seen: u64, limit: core::time::Duration) -> u64 {
         let mut count = self.count.lock();
         if *count == seen {
-            self.changed.wait_for(&mut count, limit);
+            coordinode_core::blocking::may_block(|| self.changed.wait_for(&mut count, limit));
         }
         *count
     }

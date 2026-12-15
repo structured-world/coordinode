@@ -1792,9 +1792,31 @@ impl query::cypher_service_server::CypherService for CypherServiceImpl {
 
         #[cfg(feature = "stage-timing")]
         let executing = std::time::Instant::now();
-        // The command slot comes back with the result and is held to the end
-        // of the call, as before the statement left the runtime.
-        let (exec_result, _slot) = {
+        // A read runs in place, holding its slot to the end of the call: it
+        // starts at once, so nothing given up before it starts can run late,
+        // and where it would block it steps aside, keeping its snapshot,
+        // cancel switch and deadline. The client leaving throws its cancel
+        // switch, which it sees at its next check.
+        let (exec_result, _slot) = if executor.runs_in_place(&admitted) {
+            let params = if req.parameters.is_empty() {
+                None
+            } else {
+                Some(convert_params(&req.parameters)?)
+            };
+            match executor.execute_in_place(&req.query, params, source_ctx.as_ref(), &admitted) {
+                Ok(result) => (result, _slot),
+                Err(e) => match leader_hint(&e) {
+                    // As on the pool: run at the leader, the slot held.
+                    Some(leader_id) => {
+                        return run_at(&executor, leader_id, req, &requested, source_ctx, start)
+                            .await;
+                    }
+                    None => return Err(db_error_to_status(e)),
+                },
+            }
+        } else {
+            // The command slot comes back with the result and is held to the
+            // end of the call, as before the statement left the runtime.
             let params = if req.parameters.is_empty() {
                 None
             } else {
