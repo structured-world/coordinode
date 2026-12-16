@@ -542,9 +542,23 @@ async fn one_slot_server() -> (
     crate::services::statement::StatementExecutor,
     TempDir,
 ) {
-    use coordinode_session::{CommandSlots, SlotCount};
     let dir = TempDir::new().expect("temp dir");
-    let database = Arc::new(RwLock::new(Database::open(dir.path()).expect("open db")));
+    let database = Database::open(dir.path()).expect("open db");
+    let (client, slots, executor) = one_slot_server_over(database).await;
+    (client, slots, executor, dir)
+}
+
+/// [`one_slot_server`] over `database`: an in-memory one keeps the disk out
+/// of a test that measures time.
+async fn one_slot_server_over(
+    database: Database,
+) -> (
+    tokio_postgres::Client,
+    coordinode_session::CommandSlots,
+    crate::services::statement::StatementExecutor,
+) {
+    use coordinode_session::{CommandSlots, SlotCount};
+    let database = Arc::new(RwLock::new(database));
     let one = SlotCount::new(1).expect("one slot");
     let slots = CommandSlots::new(one, SlotCount::new(4).expect("session slots"), 4);
     let executor = crate::services::statement::StatementExecutor::new(Arc::clone(&database));
@@ -554,7 +568,7 @@ async fn one_slot_server() -> (
         .simple_query("CREATE TABLE Busy (id BIGINT PRIMARY KEY)")
         .await
         .expect("create");
-    (client, slots, executor, dir)
+    (client, slots, executor)
 }
 
 /// The one value a single-row, single-column answer holds.
@@ -697,15 +711,17 @@ async fn a_statement_waits_for_a_slot_within_its_timeout_and_ends_with_57014() {
 #[tokio::test(flavor = "multi_thread")]
 async fn each_statement_of_a_simple_query_has_its_own_timer() {
     use tokio_postgres::error::SqlState;
-    let (client, slots, _executor, _dir) = one_slot_server().await;
+    // In memory: the timer is what is measured, not the disk under the
+    // writes.
+    let (client, slots, _executor) =
+        one_slot_server_over(Database::open_in_memory().expect("open in memory")).await;
     let held = slots.take().expect("the member's one slot");
-    // Holds the slot 1200 ms, lets the first statement have it, then takes it
-    // back before the second for another 1200 ms: each waits under the
-    // 2000 ms timeout with 800 ms left to run its write on a host busy with
-    // other suites' fsyncs, the message's two waits together over it.
+    // Holds the slot 600 ms, lets the first statement have it, then takes it
+    // back before the second for another 600 ms: each waits under the
+    // 1000 ms timeout, the message's two waits together over it.
     let contender = slots.clone();
     let hold = tokio::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
         drop(held);
         let again = contender
             .claim()
@@ -713,16 +729,24 @@ async fn each_statement_of_a_simple_query_has_its_own_timer() {
             .slot(None)
             .await
             .expect("the slot again");
-        tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
         drop(again);
     });
+    let started = std::time::Instant::now();
     client
         .simple_query(
-            "SET statement_timeout TO 2000; INSERT INTO Busy (id) VALUES (1); \
+            "SET statement_timeout TO 1000; INSERT INTO Busy (id) VALUES (1); \
              INSERT INTO Busy (id) VALUES (2)",
         )
         .await
         .expect("each statement waited less than its own timeout");
+    // More than one statement's budget passed in the message: a timer shared
+    // by the message would have ended it.
+    let spent = started.elapsed();
+    assert!(
+        spent > std::time::Duration::from_millis(1000),
+        "the message took {spent:?}, no more than one budget"
+    );
     hold.await.expect("contender");
 
     let held = slots.take().expect("the member's one slot");
@@ -732,6 +756,12 @@ async fn each_statement_of_a_simple_query_has_its_own_timer() {
         .expect_err("the SET applies to the statement after it");
     assert_eq!(err.code(), Some(&SqlState::QUERY_CANCELED), "{err:?}");
     drop(held);
+    // The message below checks the end at the first failure, not timing:
+    // the server's own timeout again, not the 50 ms just set.
+    client
+        .simple_query("RESET statement_timeout")
+        .await
+        .expect("reset");
 
     let err = client
         .simple_query(
