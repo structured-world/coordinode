@@ -2856,17 +2856,25 @@ impl RaftNode {
     /// the shortest election timeout). A voter silent longer has most likely
     /// stopped, and waiting out a transfer to it only delays this stop: with
     /// no voter that fresh the leader stops at once and the group elects. This
-    /// picks a target and proves no failure. A group without heartbeats keeps
-    /// the election-timeout window, as an old acknowledgement there says
-    /// nothing of a peer.
-    pub fn shutdown_transfer_target(&self) -> Option<u64> {
+    /// picks a target and proves no failure. A group whose heartbeat timer is
+    /// off at the moment keeps the election-timeout window, as an old
+    /// acknowledgement there says nothing of a peer.
+    fn shutdown_transfer_target(&self) -> Option<u64> {
         let config = self.raft.config();
-        let live_within = if config.enable_heartbeat {
+        let runtime = self.raft.runtime_config();
+        let live_within = if runtime.is_tick_enabled() && runtime.is_heartbeat_enabled() {
             std::time::Duration::from_millis(config.heartbeat_interval) * 2
         } else {
             std::time::Duration::from_millis(config.election_timeout_max)
         };
         self.transfer_target_acked_within(live_within)
+    }
+
+    /// The target [`graceful_shutdown`](Self::graceful_shutdown) would hand
+    /// leadership to now.
+    #[cfg(feature = "test-faults")]
+    pub fn shutdown_transfer_target_now(&self) -> Option<u64> {
+        self.shutdown_transfer_target()
     }
 
     /// The most caught-up voter, other than this leader, that acknowledged it

@@ -5772,7 +5772,7 @@ async fn a_stopping_leader_hands_over_only_to_a_voter_it_heard_from_lately() {
         n2.shutdown().await.expect("stop 2");
         tokio::time::sleep(stale).await;
         assert_eq!(
-            n1.shutdown_transfer_target(),
+            n1.shutdown_transfer_target_now(),
             Some(3),
             "the running member is the target, not the one that just stopped"
         );
@@ -5781,7 +5781,7 @@ async fn a_stopping_leader_hands_over_only_to_a_voter_it_heard_from_lately() {
         n3.shutdown().await.expect("stop 3");
         tokio::time::sleep(stale).await;
         assert_eq!(
-            n1.shutdown_transfer_target(),
+            n1.shutdown_transfer_target_now(),
             None,
             "a leader whose voters all went silent hands over to none of them"
         );
@@ -6210,9 +6210,9 @@ async fn cluster_read_concern_levels() {
             start_ts: Timestamp::from_raw(99),
             bypass_rate_limiter: false,
         };
-        pipeline.propose_and_wait(&p).expect("propose");
-        // The follower's local read needs the write applied there.
-        let written = n1.commit_index();
+        let outcome = pipeline.propose_and_wait(&p).expect("propose");
+        // The follower's local read needs this write applied there.
+        let written = outcome.applied_index.expect("replicated proposal");
         n2.raft()
             .wait(Some(Duration::from_secs(20)))
             .applied_index_at_least(Some(written), "member 2 applies the write")
