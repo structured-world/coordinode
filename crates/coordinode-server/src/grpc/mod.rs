@@ -36,6 +36,11 @@ const HEADER_LEADER: &str = "x-coordinode-leader";
 /// The call's interval in this layer, in microseconds (diagnostic builds).
 #[cfg(feature = "stage-timing")]
 const HEADER_SERVER_US: &str = "x-coordinode-server-us";
+/// When this layer took the call, in microseconds since the epoch on the
+/// server's wall clock (diagnostic builds): a client on the same host sets it
+/// against its own instants to tell the way in from the way out.
+#[cfg(feature = "stage-timing")]
+const HEADER_SERVER_START_US: &str = "x-coordinode-server-start-us";
 
 /// Who leads the group, as a member sees it when it answers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -283,15 +288,17 @@ where
             Poll::Ready(Ok(mut response)) => {
                 let elapsed = this.started.elapsed();
 
+                // The wall clock stands decades past the epoch, far beyond any
+                // call's length.
+                #[cfg(feature = "stage-timing")]
+                let wall_start = coordinode_storage::stage_timing::slow::wall_us()
+                    - u64::try_from(elapsed.as_micros()).unwrap_or(0);
+
                 // A slow call is printed with the stages its handler marked.
                 #[cfg(feature = "stage-timing")]
                 {
                     use coordinode_storage::stage_timing::slow;
                     if slow::is_slow(elapsed) {
-                        // The wall clock stands decades past the epoch, far
-                        // beyond any call's length.
-                        let wall_start =
-                            slow::wall_us() - u64::try_from(elapsed.as_micros()).unwrap_or(0);
                         let marks = response
                             .extensions()
                             .get::<slow::Marks>()
@@ -313,6 +320,11 @@ where
                 headers.insert(
                     http::header::HeaderName::from_static(HEADER_SERVER_US),
                     http::HeaderValue::from(u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX)),
+                );
+                #[cfg(feature = "stage-timing")]
+                headers.insert(
+                    http::header::HeaderName::from_static(HEADER_SERVER_START_US),
+                    http::HeaderValue::from(wall_start),
                 );
 
                 // x-coordinode-node: this node's numeric ID

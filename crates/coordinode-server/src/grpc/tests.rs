@@ -274,21 +274,42 @@ fn unrouted_paths_share_one_unknown_series() {
 }
 
 /// A diagnostic build tells the client how long this layer held the call,
-/// in microseconds; an ordinary build sends no such header.
+/// in microseconds, and when on the wall clock it took the call; an ordinary
+/// build sends neither header.
 #[tokio::test]
 async fn the_server_interval_is_reported_only_by_a_diagnostic_build() {
+    let before = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("after the epoch")
+        .as_micros();
     let response = call(Respond(Vec::new())).await;
-    let reported = response.headers().get("x-coordinode-server-us");
+    let after = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("after the epoch")
+        .as_micros();
+    let micros = |name: &str| -> Option<u128> {
+        response.headers().get(name).map(|value| {
+            value
+                .to_str()
+                .expect("ascii")
+                .parse()
+                .expect("microseconds")
+        })
+    };
+    let interval = micros("x-coordinode-server-us");
+    let start = micros("x-coordinode-server-start-us");
     if cfg!(feature = "stage-timing") {
-        let micros: u64 = reported
-            .expect("a diagnostic build reports the interval")
-            .to_str()
-            .expect("ascii")
-            .parse()
-            .expect("microseconds");
-        assert!(micros < 60_000_000, "{micros}");
+        let interval = interval.expect("a diagnostic build reports the interval");
+        assert!(interval < 60_000_000, "{interval}");
+        // The start lies within the test's own call, read on the same clock.
+        let start = start.expect("a diagnostic build reports the start");
+        assert!(
+            before <= start && start <= after,
+            "{before} {start} {after}"
+        );
     } else {
-        assert!(reported.is_none());
+        assert!(interval.is_none());
+        assert!(start.is_none());
     }
 }
 
