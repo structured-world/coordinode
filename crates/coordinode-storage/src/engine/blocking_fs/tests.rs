@@ -1,5 +1,5 @@
 use super::*;
-use coordinode_core::blocking::{Hooks, Section};
+use coordinode_core::blocking::Section;
 use std::cell::Cell;
 use std::io::Write as _;
 
@@ -12,19 +12,8 @@ fn step_aside(work: &mut dyn FnMut()) {
     work();
 }
 
-fn stay() {}
-
-fn never() -> u64 {
-    0
-}
-
 fn section() -> Section {
-    Section::enter(Hooks {
-        step_aside,
-        give_up_worker: stay,
-        clock: never,
-        portion_ends: u64::MAX,
-    })
+    Section::enter(step_aside)
 }
 
 fn stepped() -> u32 {

@@ -6465,17 +6465,14 @@ fn a_read_stopped_in_place_lets_its_neighbour_run_and_ends_at_its_deadline() {
     });
 }
 
-/// A read run in place that is still going once its portion is spent gives
-/// its worker up: on a runtime of one worker, with nothing to wait for, a
-/// task beside it runs while it goes on, and it still answers in full.
+/// While a long read runs in place and the one blocking thread is taken, a
+/// neighbouring command (a key read) answers in full on another worker, and
+/// the long read still answers in full: nothing of either waits for the pool.
 #[test]
-fn a_long_read_in_place_gives_its_worker_up_after_its_portion() {
-    use crate::services::in_place::tests_support::GAVE_UP;
-    use std::sync::atomic::Ordering;
-
+fn a_neighbour_answers_while_a_long_read_runs_in_place_and_the_pool_is_taken() {
     let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(1)
-        .max_blocking_threads(4)
+        .worker_threads(2)
+        .max_blocking_threads(1)
         .enable_all()
         .build()
         .expect("runtime");
@@ -6484,10 +6481,14 @@ fn a_long_read_in_place_gives_its_worker_up_after_its_portion() {
         Database::open(dir.path()).expect("open database"),
     ));
     runtime.block_on(async {
+        let seeded = Arc::clone(&database);
+        tokio::task::spawn_blocking(move || seed_keyed(&seeded))
+            .await
+            .expect("seed");
         let svc = Arc::new(CypherServiceImpl::from_executor(
             crate::services::statement::StatementExecutor::new(Arc::clone(&database)),
         ));
-        let given_up = GAVE_UP.load(Ordering::Relaxed);
+        let (release, holder) = hold_the_blocking_thread().await;
         let call = {
             let svc = Arc::clone(&svc);
             tokio::spawn(async move {
@@ -6497,18 +6498,18 @@ fn a_long_read_in_place_gives_its_worker_up_after_its_portion() {
                 .await
             })
         };
-        let neighbour = tokio::spawn(async {
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        });
-        tokio::time::timeout(std::time::Duration::from_millis(1_500), neighbour)
+        let neighbour = {
+            let svc = Arc::clone(&svc);
+            tokio::spawn(async move { svc.execute_cypher(key_read_request("k1")).await })
+        };
+        let answered = tokio::time::timeout(std::time::Duration::from_secs(5), neighbour)
             .await
-            .expect("the neighbour ran while the long read went on")
-            .expect("the neighbour's task");
+            .expect("the neighbour answered while the long read went on")
+            .expect("the neighbour's task")
+            .expect("the neighbour's read")
+            .into_inner();
+        assert_all_of_k1(unary_rows(&answered));
         assert!(!call.is_finished(), "the long read is still going");
-        assert!(
-            GAVE_UP.load(Ordering::Relaxed) > given_up,
-            "the long read gave its worker up"
-        );
         let answer = tokio::time::timeout(std::time::Duration::from_secs(60), call)
             .await
             .expect("the long read answers")
@@ -6520,6 +6521,8 @@ fn a_long_read_in_place_gives_its_worker_up_after_its_portion() {
             Some(common::property_value::Value::IntValue(150_000)),
             "the whole of it was read once"
         );
+        release.send(()).expect("release the thread");
+        holder.await.expect("holder");
     });
 }
 
@@ -6815,72 +6818,5 @@ fn a_session_read_stopped_in_place_is_cancelled_when_its_stream_closes() {
         .await;
         drop(op_tx);
         session.await.expect("session task");
-    });
-}
-
-/// A long read run in place on a runtime of one worker, whose one blocking
-/// thread is taken, answers while that thread is still held: giving its
-/// worker up when no thread can take the worker over does not stop it.
-#[test]
-fn a_long_read_in_place_answers_while_the_blocking_pool_is_taken() {
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(1)
-        .max_blocking_threads(1)
-        .enable_all()
-        .build()
-        .expect("runtime");
-    let dir = tempfile::tempdir().expect("tempdir");
-    let database = Arc::new(RwLock::new(
-        Database::open(dir.path()).expect("open database"),
-    ));
-    runtime.block_on(async {
-        let svc = Arc::new(CypherServiceImpl::from_executor(
-            crate::services::statement::StatementExecutor::new(Arc::clone(&database)),
-        ));
-        let (release, holder) = hold_the_blocking_thread().await;
-        // Lets the thread go after a while whatever happens, on a clock of
-        // its own: the runtime's timers stop while its one worker is lost.
-        let released = Arc::new(AtomicBool::new(false));
-        let (answered, watching) = std::sync::mpsc::channel::<()>();
-        let watchdog = {
-            let released = Arc::clone(&released);
-            let release = release.clone();
-            std::thread::spawn(move || {
-                if watching
-                    .recv_timeout(std::time::Duration::from_secs(15))
-                    .is_err()
-                {
-                    released.store(true, Ordering::SeqCst);
-                    release.send(()).ok();
-                }
-            })
-        };
-        let call = {
-            let svc = Arc::clone(&svc);
-            tokio::spawn(async move {
-                svc.execute_cypher(cypher_request(
-                    "UNWIND range(1, 300000) AS i WITH i WHERE i % 2 = 0 RETURN count(i) AS c",
-                ))
-                .await
-            })
-        };
-        let answer = call
-            .await
-            .expect("the call's task")
-            .expect("the long read")
-            .into_inner();
-        let late = released.load(Ordering::SeqCst);
-        answered.send(()).ok();
-        assert!(!late, "answered only once the blocking thread was let go");
-        assert_eq!(
-            answer.rows[0].values[0].value,
-            Some(common::property_value::Value::IntValue(150_000)),
-            "the whole of it was read once"
-        );
-        release.send(()).ok();
-        holder.await.expect("holder");
-        watchdog.join().expect("watchdog");
     });
 }
