@@ -785,15 +785,26 @@ fn passes_while_the_workers_are_busy_queue_each_tree_once() {
     reached(6);
     assert_eq!(receiver.len(), 1, "the one partition tree queued twice");
 
-    // A worker takes the request: the next pass queues the tree again.
+    // A worker takes the request: a pass after that queues the tree again.
+    // Which pass, the test cannot count: an unpark left over from a notify
+    // that came during a pass lets the monitor make one more pass of its own,
+    // and that pass may run before the request is taken. So it waits for the
+    // tree in the queue, notifying until a pass has seen it taken.
     let taken = receiver.try_recv().expect("the queued request");
     taken.queued.store(false, Ordering::Release);
-    wake.notify();
-    reached(7);
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while receiver.is_empty() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the taken tree was not queued again"
+        );
+        wake.notify();
+        std::thread::sleep(Duration::from_millis(5));
+    }
     shutdown.store(true, Ordering::Relaxed);
     wake.notify();
     monitor.join().expect("monitor");
-    assert_eq!(receiver.len(), 1, "the taken tree was not queued again");
+    assert_eq!(receiver.len(), 1, "the taken tree was queued twice");
 }
 
 #[test]
