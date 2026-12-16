@@ -169,6 +169,35 @@ fn a_reset_backup_keeps_a_private_directorys_mode() {
     }
 }
 
+/// A read-only directory (0555) with files in it is backed up whole: its
+/// copy is filled first and takes the read-only mode only afterwards.
+#[cfg(unix)]
+#[test]
+fn a_reset_backup_copies_a_read_only_directory_with_files() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let from = root.path().join("data");
+    let sealed = from.join("sealed");
+    std::fs::create_dir_all(&sealed).unwrap();
+    std::fs::write(sealed.join("segment.bin"), b"segment").unwrap();
+    std::fs::set_permissions(&sealed, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let to = root.path().join("backup");
+
+    let copied = super::copy_tree(&from, &to);
+
+    let copy = to.join("sealed");
+    let result = copied
+        .map_err(|e| e.to_string())
+        .and_then(|()| std::fs::read(copy.join("segment.bin")).map_err(|e| e.to_string()));
+    let mode = std::fs::metadata(&copy).map(|m| m.permissions().mode() & 0o777);
+    // The temporary directory's removal needs both writable again.
+    for dir in [&sealed, &copy] {
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755));
+    }
+    assert_eq!(result.as_deref(), Ok(&b"segment"[..]));
+    assert_eq!(mode.ok(), Some(0o555));
+}
+
 /// A file every user may read but none may write (0444) is backed up like
 /// any other, its mode kept, the copy still synced.
 #[cfg(unix)]

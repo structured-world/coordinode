@@ -314,14 +314,15 @@ fn copy_tree(
     let permissions = std::fs::metadata(from)
         .map_err(|e| format!("read {}: {e}", from.display()))?
         .permissions();
-    // On Unix with the source's mode from the start: a private data
-    // directory does not become reachable to other local users in its copy.
+    // On Unix private (0700) while it is filled: no other local user reaches
+    // the copy meanwhile, whatever the source's mode, and a read-only source
+    // directory's copy still takes its entries.
     let mut builder = std::fs::DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-        builder.mode(permissions.mode() & 0o7777);
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
     }
     builder
         .create(to)
@@ -338,8 +339,7 @@ fn copy_tree(
             return Err(format!("{} is neither a file nor a directory", source.display()).into());
         }
     }
-    // The source's exact mode, once its entries are in (the umask may have
-    // narrowed it at creation; a read-only source directory takes no entries).
+    // The source's exact mode, once its entries are in.
     std::fs::set_permissions(to, permissions)
         .map_err(|e| format!("set the mode of {}: {e}", to.display()))?;
     // Windows has no directory sync (a directory does not open as a file
