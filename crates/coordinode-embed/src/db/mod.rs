@@ -346,6 +346,11 @@ enum TxnMode {
 }
 
 /// What one run of a statement's plan came to.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "every statement returns `Ran`: boxed, it would allocate once per statement; \
+              the rare `Stopped` is the boxed one"
+)]
 enum Attempt {
     /// It ran: its rows, writes, parked transaction and time in microseconds.
     Ran(
@@ -401,7 +406,7 @@ pub enum FirstStep {
     /// The statement ran whole within the step.
     Done(CypherResult),
     /// It stopped before work the step does not bound; the rest runs on.
-    Rest(StatementRest),
+    Rest(Box<StatementRest>),
 }
 
 /// Embedded database instance.
@@ -3204,7 +3209,7 @@ impl Database {
         let result =
             self.shared_statement(query, params, source, options, None, Some(&mut stopped))?;
         Ok(match stopped {
-            Some(rest) => FirstStep::Rest(*rest),
+            Some(rest) => FirstStep::Rest(rest),
             None => FirstStep::Done(result),
         })
     }

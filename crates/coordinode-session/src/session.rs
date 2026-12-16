@@ -1041,6 +1041,7 @@ async fn execute(
     // Admitted on the runtime first, where waiting holds no thread; then
     // opened on the blocking pool, where a write commits through Raft.
     let preparing = engine.prepare(&mut call);
+    let cancel_flag = cancel.flag.clone();
     let opening = async {
         let opened = match (preparing, call) {
             (Some(preparing), _) => match preparing.await {
@@ -1060,7 +1061,30 @@ async fn execute(
                                 Ok(Ok((cursor, columns)))
                             }
                             Ok(Ok(crate::Opening::Rest(rest))) => {
-                                tokio::task::spawn_blocking(move || open(rest)).await
+                                // The rest waits for a thread in its place,
+                                // not in the queued task: cancelled before a
+                                // thread takes it, it is let go at once with
+                                // all it holds, and the task finds nothing.
+                                let place = Arc::new(Mutex::new(Some(rest)));
+                                let taken = Arc::clone(&place);
+                                let mut task = tokio::task::spawn_blocking(move || {
+                                    taken.lock().take().map(open)
+                                });
+                                let joined = tokio::select! {
+                                    biased;
+                                    joined = &mut task => joined,
+                                    () = cancel_flag.thrown() => {
+                                        let waiting = place.lock().take();
+                                        if waiting.is_some() {
+                                            drop(waiting);
+                                            return Err(SessionEvent::Error(cancelled()));
+                                        }
+                                        task.await
+                                    }
+                                };
+                                joined.map(|opened| {
+                                    opened.unwrap_or_else(|| Err(EngineError(cancelled())))
+                                })
                             }
                             Ok(Err(e)) => Ok(Err(e)),
                             Err(join) => Err(join),

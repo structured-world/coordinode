@@ -965,7 +965,7 @@ fn materialized(
 struct RestOfStatement {
     executor: StatementExecutor,
     query: String,
-    rest: coordinode_embed::db::StatementRest,
+    rest: Box<coordinode_embed::db::StatementRest>,
     admitted: Box<Admitted>,
     fenced: SessionStats,
     writes: bool,
@@ -984,7 +984,7 @@ impl PreparedStatement for RestOfStatement {
             start,
         } = *self;
         let result = executor
-            .run_rest(&query, rest, &admitted)
+            .run_rest(&query, *rest, &admitted)
             .map_err(engine_error)?;
         Ok(materialized(&result, &admitted, fenced, writes, start))
     }

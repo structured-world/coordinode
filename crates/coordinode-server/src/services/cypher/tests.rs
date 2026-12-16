@@ -6465,17 +6465,305 @@ fn a_read_stopped_in_place_lets_its_neighbour_run_and_ends_at_its_deadline() {
     });
 }
 
-/// While a long read runs in place and the one blocking thread is taken, a
-/// neighbouring command (a key read) answers in full on another worker, and
-/// the long read still answers in full: nothing of either waits for the pool.
-#[test]
-fn a_neighbour_answers_while_a_long_read_runs_in_place_and_the_pool_is_taken() {
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
+/// Nodes stored under the hot key: more index entries than one batch of a
+/// read's first step, and an odd count, so the last batch is a partial one.
+const HOT: i64 = 2 * 256 + 17;
+
+/// Store [`HOT`] nodes of `:Keyed` under key `hot`, `r` numbering them.
+fn seed_hot(database: &Arc<RwLock<Database>>) {
+    database
+        .write()
+        .execute_cypher(&format!(
+            "UNWIND range(0, {}) AS i CREATE (:Keyed {{key: 'hot', r: i, payload: 'p'}})",
+            HOT - 1
+        ))
+        .expect("seed the hot key");
+}
+
+/// The `r` of each row of a unary answer, sorted.
+fn sorted_r(answer: &query::ExecuteCypherResponse) -> Vec<i64> {
+    let mut r: Vec<i64> = unary_rows(answer).into_iter().map(|(_, r, _)| r).collect();
+    r.sort_unstable();
+    r
+}
+
+/// The runtime these tests run on: one worker and one blocking thread, the
+/// tightest a server runs with.
+fn one_worker_one_blocking_thread() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
         .max_blocking_threads(1)
         .enable_all()
         .build()
-        .expect("runtime");
+        .expect("runtime")
+}
+
+/// A unary read of a hot key, whose index entries run past one batch, takes
+/// its first batch in place and hands the rest of the read, once, to the
+/// blocking pool. While the rest waits there for the pool's one thread,
+/// held, the runtime's one worker stays free: a read of another key answers
+/// in place before the hot read does. The client of the hot read leaving,
+/// with no deadline, is seen at once: its slot is free before the pool is,
+/// and its rest, given up in the queue, never starts once the pool frees.
+#[test]
+fn a_hot_key_read_hands_its_rest_to_the_pool_and_leaves_its_worker_free() {
+    use crate::services::statement::rests_support::RESTS_RUN;
+    use coordinode_session::{CommandSlots, SlotCount};
+    use std::sync::atomic::Ordering;
+
+    let runtime = one_worker_one_blocking_thread();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let database = Arc::new(RwLock::new(
+        Database::open(dir.path()).expect("open database"),
+    ));
+    runtime.block_on(async {
+        let seeded = Arc::clone(&database);
+        tokio::task::spawn_blocking(move || {
+            seed_keyed(&seeded);
+            seed_hot(&seeded);
+        })
+        .await
+        .expect("seed");
+        let two = SlotCount::new(2).expect("two slots");
+        let slots = CommandSlots::new(two, two, 4);
+        let (queued, mut handed) = tokio::sync::mpsc::unbounded_channel();
+        let executor = crate::services::statement::StatementExecutor::new(Arc::clone(&database))
+            .with_command_slots(slots.clone())
+            .telling_pool_queued(queued);
+        let svc = Arc::new(CypherServiceImpl::from_executor(executor));
+        let (release, holder) = hold_the_blocking_thread().await;
+
+        let hot = {
+            let svc = Arc::clone(&svc);
+            tokio::spawn(async move { svc.execute_cypher(key_read_request("hot")).await })
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), handed.recv())
+            .await
+            .expect("the hot read handed its rest to the pool")
+            .expect("told");
+        let neighbour = {
+            let svc = Arc::clone(&svc);
+            tokio::spawn(async move { svc.execute_cypher(key_read_request("k1")).await })
+        };
+        let answered = tokio::time::timeout(std::time::Duration::from_secs(5), neighbour)
+            .await
+            .expect("the neighbour answered while the hot read's rest waited")
+            .expect("the neighbour's task")
+            .expect("the neighbour's read")
+            .into_inner();
+        assert_all_of_k1(unary_rows(&answered));
+        assert!(
+            !hot.is_finished(),
+            "the hot read is still waiting for the pool"
+        );
+
+        // The client leaves; there is no deadline to end the read.
+        hot.abort();
+        within_five_seconds("the hot read's slot is free before the pool is", || {
+            let first = slots.take();
+            let second = slots.take();
+            first.is_some() && second.is_some()
+        })
+        .await;
+
+        release.send(()).expect("release the thread");
+        holder.await.expect("holder");
+        // A statement through the pool after the given-up place: the pool
+        // has reached that place by the time this answers.
+        svc.execute_cypher(cypher_request(
+            "UNWIND range(1, 3) AS i RETURN count(i) AS c",
+        ))
+        .await
+        .expect("a statement after the pool is free");
+        assert_eq!(
+            RESTS_RUN.load(Ordering::SeqCst),
+            0,
+            "the rest given up in the queue never started"
+        );
+    });
+}
+
+/// The rest of a hot key's read goes on from where its first step stopped,
+/// on the step's snapshot: every node the key held when the read began is in
+/// the answer once, across the batch boundary, and none written or removed
+/// while the rest waited for the pool.
+#[test]
+fn a_hot_key_reads_rest_completes_on_its_first_steps_snapshot() {
+    use crate::services::statement::rests_support::RESTS_RUN;
+    use std::sync::atomic::Ordering;
+
+    let runtime = one_worker_one_blocking_thread();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let database = Arc::new(RwLock::new(
+        Database::open(dir.path()).expect("open database"),
+    ));
+    runtime.block_on(async {
+        let seeded = Arc::clone(&database);
+        tokio::task::spawn_blocking(move || {
+            seed_keyed(&seeded);
+            seed_hot(&seeded);
+        })
+        .await
+        .expect("seed");
+        let (queued, mut handed) = tokio::sync::mpsc::unbounded_channel();
+        let executor = crate::services::statement::StatementExecutor::new(Arc::clone(&database))
+            .telling_pool_queued(queued);
+        let svc = Arc::new(CypherServiceImpl::from_executor(executor));
+        let (release, holder) = hold_the_blocking_thread().await;
+
+        let hot = {
+            let svc = Arc::clone(&svc);
+            tokio::spawn(async move { svc.execute_cypher(key_read_request("hot")).await })
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), handed.recv())
+            .await
+            .expect("the hot read handed its rest to the pool")
+            .expect("told");
+        // Written while the rest waits: one node of the key goes, one comes.
+        database
+            .write()
+            .execute_cypher("MATCH (n:Keyed {key: 'hot', r: 300}) DELETE n")
+            .expect("remove a node of the key");
+        database
+            .write()
+            .execute_cypher("CREATE (:Keyed {key: 'hot', r: 100000, payload: 'p'})")
+            .expect("add a node under the key");
+
+        release.send(()).expect("release the thread");
+        holder.await.expect("holder");
+        let answer = tokio::time::timeout(std::time::Duration::from_secs(30), hot)
+            .await
+            .expect("the hot read answers")
+            .expect("the call's task")
+            .expect("the hot read")
+            .into_inner();
+        assert_eq!(
+            sorted_r(&answer),
+            (0..HOT).collect::<Vec<i64>>(),
+            "every node the key held when the read began, once"
+        );
+        assert_eq!(
+            RESTS_RUN.load(Ordering::SeqCst),
+            1,
+            "its rest ran on the pool"
+        );
+    });
+}
+
+/// A Session read of a hot key takes its first batch in place and hands its
+/// rest to the blocking pool, whose one thread is held: the runtime's one
+/// worker stays free, so another session's read of another key answers. The
+/// hot read's answers stream closing, with no deadline, frees its slot
+/// before the pool is free, and its rest never starts.
+#[test]
+fn a_session_hot_key_read_hands_its_rest_to_the_pool_and_leaves_its_worker_free() {
+    use crate::services::statement::rests_support::RESTS_RUN;
+    use coordinode_session::{
+        CommandSlots, ConnectionSettings, SessionEvent, SessionManager, SessionOp, SessionRegistry,
+        SlotCount,
+    };
+    use std::sync::atomic::Ordering;
+
+    let runtime = one_worker_one_blocking_thread();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let database = Arc::new(RwLock::new(
+        Database::open(dir.path()).expect("open database"),
+    ));
+    runtime.block_on(async {
+        let seeded = Arc::clone(&database);
+        tokio::task::spawn_blocking(move || {
+            seed_keyed(&seeded);
+            seed_hot(&seeded);
+        })
+        .await
+        .expect("seed");
+        let two = SlotCount::new(2).expect("two slots");
+        let slots = CommandSlots::new(two, two, 4);
+        let executor = crate::services::statement::StatementExecutor::new(Arc::clone(&database))
+            .with_command_slots(slots.clone());
+        let svc = CypherServiceImpl::from_executor(executor);
+        let manager = Arc::new(
+            SessionManager::new(
+                Arc::new(session_engine(&svc)),
+                Arc::new(SessionRegistry::new()),
+            )
+            .with_command_slots(slots.clone()),
+        );
+        let key_read = |key: &str| SessionOp::Execute {
+            query: KEY_READ.to_owned(),
+            params: std::collections::HashMap::from([(
+                "key".to_string(),
+                Value::String(key.into()),
+            )]),
+            transaction: None,
+            settings: ConnectionSettings::default(),
+            source: None,
+            operation: None,
+            for_update: false,
+        };
+        let (release, holder) = hold_the_blocking_thread().await;
+
+        let (hot_ops, hot_rx) = tokio::sync::mpsc::channel(8);
+        let (hot_events, hot_answers) = tokio::sync::mpsc::channel(8);
+        let hot_session = tokio::spawn(manager.open("hot".into()).run(hot_rx, hot_events));
+        hot_ops.send((1, key_read("hot"))).await.expect("send");
+        // The hot read holds one slot while its rest waits for the pool.
+        within_five_seconds("the hot read took its slot", || {
+            let first = slots.take();
+            let second = slots.take();
+            !(first.is_some() && second.is_some())
+        })
+        .await;
+
+        let (ops, rx) = tokio::sync::mpsc::channel(8);
+        let (events, mut answers) = tokio::sync::mpsc::channel(8);
+        let session = tokio::spawn(manager.open("other".into()).run(rx, events));
+        ops.send((1, key_read("k1"))).await.expect("send");
+        let rows = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let mut rows = 0;
+            loop {
+                match answers.recv().await.expect("an event") {
+                    (1, SessionEvent::Rows { rows: batch }) => rows += batch.len(),
+                    (1, SessionEvent::CursorEnd { .. }) => return rows,
+                    (1, SessionEvent::Error(failure)) => panic!("{failure:?}"),
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("the other session's read answered while the hot rest waited");
+        assert_eq!(rows, 3, "every match of k1");
+        drop(ops);
+        session.await.expect("the other session");
+
+        // The hot read's answers go nowhere; there is no deadline.
+        drop(hot_answers);
+        within_five_seconds("the hot read's slot is free before the pool is", || {
+            let first = slots.take();
+            let second = slots.take();
+            first.is_some() && second.is_some()
+        })
+        .await;
+        drop(hot_ops);
+        release.send(()).expect("release the thread");
+        holder.await.expect("holder");
+        hot_session.await.expect("the hot session");
+        assert_eq!(
+            RESTS_RUN.load(Ordering::SeqCst),
+            0,
+            "the cancelled rest never started"
+        );
+    });
+}
+
+/// A read of a key whose entries fit one batch answers whole in place: no
+/// rest is handed to the pool.
+#[test]
+fn a_key_read_within_one_batch_answers_in_place_whole() {
+    use crate::services::statement::rests_support::RESTS_RUN;
+    use std::sync::atomic::Ordering;
+
+    let runtime = one_worker_one_blocking_thread();
     let dir = tempfile::tempdir().expect("tempdir");
     let database = Arc::new(RwLock::new(
         Database::open(dir.path()).expect("open database"),
@@ -6485,44 +6773,109 @@ fn a_neighbour_answers_while_a_long_read_runs_in_place_and_the_pool_is_taken() {
         tokio::task::spawn_blocking(move || seed_keyed(&seeded))
             .await
             .expect("seed");
-        let svc = Arc::new(CypherServiceImpl::from_executor(
+        let svc = CypherServiceImpl::from_executor(
             crate::services::statement::StatementExecutor::new(Arc::clone(&database)),
-        ));
+        );
         let (release, holder) = hold_the_blocking_thread().await;
-        let call = {
-            let svc = Arc::clone(&svc);
-            tokio::spawn(async move {
-                svc.execute_cypher(cypher_request(
-                    "UNWIND range(1, 300000) AS i WITH i WHERE i % 2 = 0 RETURN count(i) AS c",
-                ))
-                .await
-            })
-        };
-        let neighbour = {
-            let svc = Arc::clone(&svc);
-            tokio::spawn(async move { svc.execute_cypher(key_read_request("k1")).await })
-        };
-        let answered = tokio::time::timeout(std::time::Duration::from_secs(5), neighbour)
-            .await
-            .expect("the neighbour answered while the long read went on")
-            .expect("the neighbour's task")
-            .expect("the neighbour's read")
-            .into_inner();
-        assert_all_of_k1(unary_rows(&answered));
-        assert!(!call.is_finished(), "the long read is still going");
-        let answer = tokio::time::timeout(std::time::Duration::from_secs(60), call)
-            .await
-            .expect("the long read answers")
-            .expect("the call's task")
-            .expect("the long read")
-            .into_inner();
+        let answer = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            svc.execute_cypher(key_read_request("k1")),
+        )
+        .await
+        .expect("answered while the pool is held")
+        .expect("the read")
+        .into_inner();
+        assert_all_of_k1(unary_rows(&answer));
         assert_eq!(
-            answer.rows[0].values[0].value,
-            Some(common::property_value::Value::IntValue(150_000)),
-            "the whole of it was read once"
+            RESTS_RUN.load(Ordering::SeqCst),
+            0,
+            "nothing of it went to the pool"
         );
         release.send(()).expect("release the thread");
         holder.await.expect("holder");
+    });
+}
+
+/// The client of a unary hot key read leaving through the transport (its
+/// call dropped by the client, so the server sees the stream reset), with no
+/// deadline, is seen while the read's rest waits for the pool's one thread,
+/// held: the read's slot is free before the pool is, and the rest never
+/// starts.
+#[test]
+fn a_hot_key_read_whose_client_leaves_over_the_transport_frees_its_slot() {
+    use crate::services::statement::rests_support::RESTS_RUN;
+    use coordinode_session::{CommandSlots, SlotCount};
+    use std::sync::atomic::Ordering;
+
+    let runtime = one_worker_one_blocking_thread();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let database = Arc::new(RwLock::new(
+        Database::open(dir.path()).expect("open database"),
+    ));
+    runtime.block_on(async {
+        let seeded = Arc::clone(&database);
+        tokio::task::spawn_blocking(move || {
+            seed_keyed(&seeded);
+            seed_hot(&seeded);
+        })
+        .await
+        .expect("seed");
+        let one = SlotCount::new(1).expect("one slot");
+        let slots = CommandSlots::new(one, one, 4);
+        let (queued, mut handed) = tokio::sync::mpsc::unbounded_channel();
+        let executor = crate::services::statement::StatementExecutor::new(Arc::clone(&database))
+            .with_command_slots(slots.clone())
+            .telling_pool_queued(queued);
+        let svc = CypherServiceImpl::from_executor(executor);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(
+                    crate::proto::query::cypher_service_server::CypherServiceServer::new(svc),
+                )
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
+                .await
+                .expect("serve");
+        });
+        let mut client = crate::proto::query::cypher_service_client::CypherServiceClient::connect(
+            format!("http://{addr}"),
+        )
+        .await
+        .expect("connect");
+        let (release, holder) = hold_the_blocking_thread().await;
+
+        let call =
+            tokio::spawn(async move { client.execute_cypher(key_read_request("hot")).await });
+        tokio::time::timeout(std::time::Duration::from_secs(5), handed.recv())
+            .await
+            .expect("the hot read handed its rest to the pool")
+            .expect("told");
+        // The client drops the call: its stream is reset on the wire.
+        call.abort();
+        within_five_seconds("the read's slot is free before the pool is", || {
+            slots.take().is_some()
+        })
+        .await;
+
+        release.send(()).expect("release the thread");
+        holder.await.expect("holder");
+        let svc_check = CypherServiceImpl::from_executor(
+            crate::services::statement::StatementExecutor::new(Arc::clone(&database)),
+        );
+        svc_check
+            .execute_cypher(cypher_request(
+                "UNWIND range(1, 3) AS i RETURN count(i) AS c",
+            ))
+            .await
+            .expect("a statement after the pool is free");
+        assert_eq!(
+            RESTS_RUN.load(Ordering::SeqCst),
+            0,
+            "the rest never started"
+        );
     });
 }
 

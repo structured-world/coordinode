@@ -1864,7 +1864,7 @@ impl query::cypher_service_server::CypherService for CypherServiceImpl {
                     .map_err(|e| Status::internal(format!("the statement's call was lost: {e}")))?;
             match stepped {
                 Ok(coordinode_embed::db::FirstStep::Rest(rest)) => {
-                    carried.3 = Work::Rest(Box::new(rest));
+                    carried.3 = Work::Rest(rest);
                     Err(carried)
                 }
                 Ok(coordinode_embed::db::FirstStep::Done(result)) => Ok((Ok(result), carried)),

@@ -448,6 +448,14 @@ impl StatementExecutor {
         rest: coordinode_embed::db::StatementRest,
         admitted: &Admitted,
     ) -> Result<CypherResult, DatabaseError> {
+        // Cancelled while it waited for a thread: it does not start.
+        if admitted.cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
+            return Err(DatabaseError::Budget(
+                coordinode_core::budget::BudgetStop::Cancelled,
+            ));
+        }
+        #[cfg(test)]
+        rests_support::RESTS_RUN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.observed(
             query,
             || self.writer.run_rest(rest, admitted.deadline),
@@ -715,6 +723,15 @@ pub(crate) fn mismatch_metadata(
         metadata.push(("leader_addr", addr.clone()));
     }
     metadata
+}
+
+/// What tests observe of the rests of reads that stopped in place.
+#[cfg(test)]
+pub(crate) mod rests_support {
+    use std::sync::atomic::AtomicUsize;
+
+    /// Rests that started on the blocking pool.
+    pub(crate) static RESTS_RUN: AtomicUsize = AtomicUsize::new(0);
 }
 
 #[cfg(test)]
