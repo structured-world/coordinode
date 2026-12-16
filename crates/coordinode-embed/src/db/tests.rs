@@ -220,7 +220,8 @@ fn standalone_causal_wait_ends_at_its_deadline_or_cancel(
 /// and its cancellation wakes it while the commit is still held. It wakes
 /// for those events only, a handful of times over a wait of more than half a
 /// second, where a wait polling its budget wakes every few dozen
-/// milliseconds.
+/// milliseconds. The reaction is timed from the event to the wait waking,
+/// once the wait is asleep, apart from the statement around it.
 #[test]
 fn an_ordinary_causal_wait_wakes_on_its_events_not_on_a_timer() {
     use coordinode_core::budget::{BudgetStop, CancelFlag};
@@ -248,16 +249,25 @@ fn an_ordinary_causal_wait_wakes_on_its_events_not_on_a_timer() {
             ..StatementOptions::default()
         };
         let turns = super::CAUSAL_WAIT_TURNS.load(Ordering::Relaxed);
+        let sleeps = super::CAUSAL_WAIT_SLEEPS.load(Ordering::SeqCst);
+        super::CAUSAL_WAIT_WOKE.lock().expect("wakes").clear();
         let (outcome, woke_after) = std::thread::scope(|scope| {
             let read = scope.spawn(|| {
-                let outcome = db.execute_cypher_shared_with(
+                db.execute_cypher_shared_with(
                     "MATCH (n) RETURN count(n) AS c",
                     None,
                     None,
                     &options,
-                );
-                (outcome, Instant::now())
+                )
             });
+            // The wait is asleep with both of its wakers registered before
+            // the event comes, so what is timed is its reaction to the event,
+            // not the statement's planning and execution around it.
+            let asleep_by = Instant::now() + Duration::from_secs(10);
+            while super::CAUSAL_WAIT_SLEEPS.load(Ordering::SeqCst) == sleeps {
+                assert!(Instant::now() < asleep_by, "the read never waited");
+                std::thread::sleep(Duration::from_millis(1));
+            }
             std::thread::sleep(held_for);
             let event = Instant::now();
             if cancelled {
@@ -265,8 +275,15 @@ fn an_ordinary_causal_wait_wakes_on_its_events_not_on_a_timer() {
             } else {
                 drop(admission);
             }
-            let (outcome, ended) = read.join().expect("the read thread");
-            (outcome, ended.duration_since(event))
+            let outcome = read.join().expect("the read thread");
+            let woke = super::CAUSAL_WAIT_WOKE
+                .lock()
+                .expect("wakes")
+                .iter()
+                .find(|at| **at >= event)
+                .copied()
+                .expect("the wait woke after its event");
+            (outcome, woke.duration_since(event))
         });
         let woke = super::CAUSAL_WAIT_TURNS.load(Ordering::Relaxed) - turns;
         if cancelled {
@@ -282,7 +299,7 @@ fn an_ordinary_causal_wait_wakes_on_its_events_not_on_a_timer() {
         }
         assert!(
             woke_after < Duration::from_millis(200),
-            "cancelled={cancelled}: it ended {woke_after:?} after its event"
+            "cancelled={cancelled}: the wait woke {woke_after:?} after its event"
         );
         assert!(
             woke <= 4,

@@ -997,6 +997,18 @@ pub(crate) fn wait_end(wait: Duration, left: Option<Duration>) -> Result<Instant
 pub(crate) static CAUSAL_WAIT_TURNS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
+/// How many times a wait on this thread went to sleep with every future it
+/// waits on registered, for tests that act once a wait is really asleep.
+#[cfg(test)]
+pub(crate) static CAUSAL_WAIT_SLEEPS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// When each sleep of a wait ended, for tests timing how soon a wait reacts
+/// to its event apart from the statement around it.
+#[cfg(test)]
+pub(crate) static CAUSAL_WAIT_WOKE: std::sync::Mutex<Vec<Instant>> =
+    std::sync::Mutex::new(Vec::new());
+
 /// How a wait on this thread ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WaitEnd {
@@ -1053,7 +1065,13 @@ fn wait_on_events(
         else {
             return WaitEnd::TimedOut;
         };
+        #[cfg(test)]
+        CAUSAL_WAIT_SLEEPS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         coordinode_core::blocking::may_block(|| std::thread::park_timeout(left));
+        #[cfg(test)]
+        if let Ok(mut woke) = CAUSAL_WAIT_WOKE.lock() {
+            woke.push(Instant::now());
+        }
     }
 }
 
