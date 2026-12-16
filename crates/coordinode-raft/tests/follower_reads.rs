@@ -683,6 +683,148 @@ async fn a_causal_wait_held_by_a_commit_in_flight_ends_when_it_withdraws() {
     );
 }
 
+/// A single leader whose applied log has closed a bound over one write:
+/// the node, its store and that bound.
+async fn leader_with_a_closed_write(
+    key: &[u8],
+) -> (tempfile::TempDir, Arc<StorageEngine>, RaftNode, u64) {
+    let (dir, engine) = test_engine();
+    let node = RaftNode::single_node(Arc::clone(&engine))
+        .await
+        .expect("bootstrap");
+    for _ in 0..150 {
+        if node.is_leader().await {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(node.is_leader().await, "a single node never became leader");
+    let applied = node.read_fence().applied_index();
+    engine
+        .raise_closure_frontier(1_000, applied + 1)
+        .expect("raise the bound");
+    node.pipeline()
+        .propose_and_wait(&RaftProposal {
+            id: ProposalIdGenerator::new().next(),
+            commit_ts: Timestamp::from_raw(200),
+            start_ts: Timestamp::from_raw(199),
+            bypass_rate_limiter: false,
+            mutations: unit![Mutation::Put {
+                partition: PartitionId::Node,
+                key: key.to_vec(),
+                value: b"v".to_vec(),
+            }],
+        })
+        .expect("propose");
+    // Whatever the write set off applies first (its closing entry), so no
+    // apply is left to come once the test starts waiting.
+    let mut stable = node.read_fence().applied_index();
+    loop {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let now = node.read_fence().applied_index();
+        if now == stable {
+            break;
+        }
+        stable = now;
+    }
+    let bound = node
+        .read_fence()
+        .complete_through()
+        .expect("the write is complete");
+    (dir, engine, node, bound)
+}
+
+/// A commit that withdraws after a causal wait saw its bound not closed, but
+/// before the wait chose what to wait for, does not leave it asleep: nothing
+/// is in flight any more and no apply follows, so the wait looks at the bound
+/// again instead of sleeping on the applies to its deadline.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_commit_withdrawn_before_the_causal_wait_chooses_does_not_strand_it() {
+    let (_dir, engine, node, bound) = leader_with_a_closed_write(b"withdraw:early").await;
+    let held = engine.pending_commits().admit_direct(|| bound);
+
+    // The wait signals once it has seen the bound not closed, then holds
+    // until the test has withdrawn the commit.
+    let (seen_tx, seen_rx) = std::sync::mpsc::channel::<()>();
+    let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+    let go_rx = std::sync::Mutex::new(go_rx);
+    let mut waiting = node.read_fence().on_causal_wait(Arc::new(move || {
+        let _ = seen_tx.send(());
+        let _ = go_rx.lock().expect("go").recv();
+    }));
+    let waiter = tokio::spawn(async move {
+        waiting
+            .await_causal(Some(bound), None, Some(Duration::from_secs(20)))
+            .await
+    });
+    tokio::task::spawn_blocking(move || seen_rx.recv())
+        .await
+        .expect("join")
+        .expect("the wait saw the bound not closed");
+    let released = std::time::Instant::now();
+    drop(held);
+    drop(go_tx);
+    let met = tokio::time::timeout(Duration::from_secs(5), waiter)
+        .await
+        .expect("the wait ends with no apply after the withdrawal")
+        .expect("waiter task");
+    assert_eq!(met.expect("the bound is met"), Some(bound));
+    assert!(
+        released.elapsed() < Duration::from_secs(2),
+        "the wait ended {:?} after the withdrawal",
+        released.elapsed()
+    );
+}
+
+/// A causal bound whose timestamp is closed and whose position is not yet
+/// applied waits for the applies, and is met once the position applies: it
+/// neither refuses while the position is missing nor runs past its wait. The
+/// wait for the position's prefix to close afterwards refuses nothing when
+/// it runs out (a latest view holds the prefix), so the read is answered
+/// within its wait either way.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_closed_timestamp_with_a_position_not_applied_waits_for_the_apply() {
+    let (_dir, _engine, node, bound) = leader_with_a_closed_write(b"position:first").await;
+    let mut fence = node.read_fence();
+    let position = HistoryPosition {
+        history: fence.history().expect("history"),
+        index: fence.applied_index() + 1,
+    };
+    let wait = Duration::from_secs(2);
+    let waiter = tokio::spawn(async move {
+        fence
+            .await_causal(Some(bound), Some(position), Some(wait))
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        !waiter.is_finished(),
+        "the position is not applied yet, so the wait goes on"
+    );
+    node.pipeline()
+        .propose_and_wait(&RaftProposal {
+            id: ProposalIdGenerator::new().next(),
+            commit_ts: Timestamp::from_raw(300),
+            start_ts: Timestamp::from_raw(299),
+            bypass_rate_limiter: false,
+            mutations: unit![Mutation::Put {
+                partition: PartitionId::Node,
+                key: b"position:second".to_vec(),
+                value: b"v".to_vec(),
+            }],
+        })
+        .expect("propose");
+    let met = tokio::time::timeout(wait + Duration::from_secs(3), waiter)
+        .await
+        .expect("the wait ends within its budget")
+        .expect("waiter task")
+        .expect("the bound is met once the position applies");
+    assert!(
+        met.is_some_and(|ts| ts >= bound),
+        "the bound carries the timestamp: {met:?}"
+    );
+}
+
 /// A linearizable read's bound is the commits of the prefix its authority
 /// barrier proved, not of what applied after: a later commit, readable yet
 /// or not, does not hold the read back, so a view covering the barrier

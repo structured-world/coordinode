@@ -306,6 +306,18 @@ pub struct ReadFence {
     /// The read point a linearizable read's authority barrier proved, set by
     /// [`Self::apply`]: the prefix its view must hold, whatever applies after.
     barrier: Option<u64>,
+    /// Run when a causal wait for a timestamp has seen it not closed and is
+    /// about to choose what to wait for: a test withdraws a commit there.
+    #[cfg(feature = "test-faults")]
+    before_causal_wait: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+/// What of a causal bound is not met here yet.
+enum CausalShort {
+    /// The commits at or below this timestamp are not all applied here.
+    Closing(u64),
+    /// The log is not applied through the position yet.
+    Applying,
 }
 
 impl ReadFence {
@@ -326,7 +338,17 @@ impl ReadFence {
             stored_ceilings: None,
             history: None,
             barrier: None,
+            #[cfg(feature = "test-faults")]
+            before_causal_wait: None,
         }
+    }
+
+    /// Run `hook` each time a causal wait for a timestamp has seen it not
+    /// closed and is about to choose what to wait for.
+    #[cfg(feature = "test-faults")]
+    pub fn on_causal_wait(mut self, hook: Arc<dyn Fn() + Send + Sync>) -> Self {
+        self.before_causal_wait = Some(hook);
+        self
     }
 
     /// Judge causal bounds against `engine`'s closed bound and this member's
@@ -634,6 +656,10 @@ impl ReadFence {
                     .ok_or(ReadFenceError::WaitUnrepresentable(wait))
             })
             .transpose()?;
+        // What is applied now counts as seen before the bounds are looked at,
+        // so a wait for the applies wakes on one applied after that look and
+        // not on one the look already took in.
+        self.applied_rx.borrow_and_update();
         loop {
             let missing = match self.causal_gap(after_ts, after_position).await? {
                 Ok(bound) => {
@@ -651,8 +677,9 @@ impl ReadFence {
                     }
                     return Ok(bound);
                 }
-                Err(missing) => missing,
+                Err(gap) => gap,
             };
+            let (missing, short) = missing;
             // A read-only member receives nothing, so a later point never
             // arrives: refuse by name instead of waiting out the bound.
             if let Some(m) = self.read_only() {
@@ -666,10 +693,11 @@ impl ReadFence {
                 });
             };
             // A closed state machine applies nothing more, like a passed
-            // deadline.
-            let progressed = match after_ts {
-                Some(ts) => self.progress_toward(ts, deadline).await,
-                None => matches!(
+            // deadline. A position not applied yet waits for the applies
+            // only; a timestamp not closed yet, for what closes it.
+            let progressed = match short {
+                CausalShort::Closing(ts) => self.progress_toward(ts, deadline).await,
+                CausalShort::Applying => matches!(
                     tokio::time::timeout_at(deadline, self.applied_rx.changed()).await,
                     Ok(Ok(()))
                 ),
@@ -686,10 +714,16 @@ impl ReadFence {
     /// Wait, until `deadline`, for what can next complete the commits at or
     /// below `ts` here; whether it came. While one of those commits is still
     /// registered in flight nothing completes them before it withdraws, and
-    /// no apply need follow its withdrawal, so that is the wait. Otherwise
-    /// the applied log has to close them: the next entry applied, with the
-    /// state machine open.
+    /// no apply need follow its withdrawal, so that is the wait. A commit
+    /// that withdrew since the cut was last read may have completed them
+    /// already, with no apply to wake a sleeper: they are looked at again,
+    /// and only when still not complete does the wait take the next entry
+    /// applied, with the state machine open.
     async fn progress_toward(&mut self, ts: u64, deadline: tokio::time::Instant) -> bool {
+        #[cfg(feature = "test-faults")]
+        if let Some(hook) = &self.before_causal_wait {
+            hook();
+        }
         let withdrawn = self.engine.as_ref().and_then(|engine| {
             let pending = engine.pending_commits();
             pending
@@ -699,6 +733,10 @@ impl ReadFence {
         });
         match withdrawn {
             Some(withdrawn) => tokio::time::timeout_at(deadline, withdrawn).await.is_ok(),
+            // No commit at or below `ts` is in flight, so only an apply can
+            // raise the cut from here, and one applied after this look wakes
+            // the receiver.
+            None if self.complete_through().is_some_and(|through| through >= ts) => true,
             None => matches!(
                 tokio::time::timeout_at(deadline, self.applied_rx.changed()).await,
                 Ok(Ok(()))
@@ -713,26 +751,28 @@ impl ReadFence {
         &self,
         after_ts: Option<u64>,
         after_position: Option<coordinode_core::txn::read_concern::HistoryPosition>,
-    ) -> Result<Result<Option<u64>, String>, ReadFenceError> {
+    ) -> Result<Result<Option<u64>, (String, CausalShort)>, ReadFenceError> {
         if let Some(ts) = after_ts {
             let complete = self.complete_through();
             if complete.is_none_or(|through| through < ts) {
-                return Ok(Err(match complete {
+                let missing = match complete {
                     Some(through) => format!(
                         "commits at or below {ts} are not all applied (complete through {through})"
                     ),
                     None => format!("commits at or below {ts} are not known to be applied"),
-                }));
+                };
+                return Ok(Err((missing, CausalShort::Closing(ts))));
             }
         }
         let mut bound = after_ts;
         if let Some(position) = after_position {
             let applied = *self.applied_rx.borrow();
             if applied < position.index {
-                return Ok(Err(format!(
+                let missing = format!(
                     "the log is applied through {applied}, the read needs {}",
                     position.index
-                )));
+                );
+                return Ok(Err((missing, CausalShort::Applying)));
             }
             // Applied through the position, the prefix is in this member's
             // latest view. A view chosen lower (at the closed bound) holds it
