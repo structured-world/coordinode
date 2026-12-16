@@ -614,6 +614,75 @@ async fn a_wait_for_the_closed_bound_ends_once_one_is_held() {
     assert!(held, "the wait saw the bound once an entry applied");
 }
 
+/// A causal wait whose bound the applied log has already closed, held back
+/// only by a commit still registered below it, ends when that commit lets go
+/// of its registration: no entry applies after it, so the wait cannot hang on
+/// the applies and run out its budget instead.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_causal_wait_held_by_a_commit_in_flight_ends_when_it_withdraws() {
+    let (_dir, engine) = test_engine();
+    let node = RaftNode::single_node(Arc::clone(&engine))
+        .await
+        .expect("bootstrap");
+    for _ in 0..150 {
+        if node.is_leader().await {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(node.is_leader().await, "a single node never became leader");
+    let applied = node.read_fence().applied_index();
+    engine
+        .raise_closure_frontier(1_000, applied + 1)
+        .expect("raise the bound");
+    node.pipeline()
+        .propose_and_wait(&RaftProposal {
+            id: ProposalIdGenerator::new().next(),
+            commit_ts: Timestamp::from_raw(200),
+            start_ts: Timestamp::from_raw(199),
+            bypass_rate_limiter: false,
+            mutations: unit![Mutation::Put {
+                partition: PartitionId::Node,
+                key: b"withdraw:closed".to_vec(),
+                value: b"v".to_vec(),
+            }],
+        })
+        .expect("propose");
+    let mut fence = node.read_fence();
+    let bound = fence.complete_through().expect("the write is complete");
+    fence
+        .await_causal(Some(bound), None, None)
+        .await
+        .expect("the bound is closed and nothing below it is in flight");
+
+    // A commit at the bound is still registered: the bound is not complete
+    // until it withdraws.
+    let held = engine.pending_commits().admit_direct(|| bound);
+    let mut waiting = node.read_fence();
+    let waiter = tokio::spawn(async move {
+        waiting
+            .await_causal(Some(bound), None, Some(Duration::from_secs(20)))
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        !waiter.is_finished(),
+        "the wait goes on while the commit below its bound is in flight"
+    );
+    let released = std::time::Instant::now();
+    drop(held);
+    let met = tokio::time::timeout(Duration::from_secs(5), waiter)
+        .await
+        .expect("the wait ends when the commit withdraws, with no apply after it")
+        .expect("waiter task");
+    assert_eq!(met.expect("the bound is met"), Some(bound));
+    assert!(
+        released.elapsed() < Duration::from_secs(2),
+        "the wait ended {:?} after the withdrawal",
+        released.elapsed()
+    );
+}
+
 /// A linearizable read's bound is the commits of the prefix its authority
 /// barrier proved, not of what applied after: a later commit, readable yet
 /// or not, does not hold the read back, so a view covering the barrier

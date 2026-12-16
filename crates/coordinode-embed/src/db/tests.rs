@@ -1627,6 +1627,49 @@ fn a_vector_search_through_the_index_is_held_to_the_memory_limit() {
     assert_eq!(rows[0].get("i"), Some(&Value::Int(7)));
 }
 
+/// The freshness watermark of a vector index reaches the last write's commit
+/// with no write after it: the writer that compares its commit with the
+/// watermark sees the index caught up instead of lagging until the next
+/// write wakes the index's worker.
+#[test]
+fn the_vector_watermark_reaches_the_last_write_without_another() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = Database::open(dir.path()).expect("open");
+    db.execute_cypher_shared_with(
+        "CREATE VECTOR INDEX item_emb ON :Item(emb) OPTIONS {metric: \"l2\"}",
+        None,
+        None,
+        &StatementOptions::default(),
+    )
+    .expect("index");
+    for i in 0..20 {
+        let written = db
+            .execute_cypher_shared_with(
+                &format!("CREATE (:Item {{i: {i}, emb: [1.0, {i}.0, 0.5]}})"),
+                None,
+                None,
+                &StatementOptions::default(),
+            )
+            .expect("write");
+        let commit = written.commit_ts().expect("a write reports its commit");
+        let watermark = || {
+            db.vector_index_registry()
+                .health_snapshot("Item", "emb")
+                .and_then(|h| h.indexed_hlc())
+                .unwrap_or(0)
+        };
+        let asked = std::time::Instant::now();
+        while watermark() < commit && asked.elapsed() < std::time::Duration::from_secs(5) {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(
+            watermark() >= commit,
+            "write {i}: the watermark {} stays below its commit {commit}",
+            watermark()
+        );
+    }
+}
+
 /// A text search through the index runs against the statement's budget:
 /// the matches it collects and the records it reads are held to the limit,
 /// so a limit smaller than them refuses it with the memory stop, and the

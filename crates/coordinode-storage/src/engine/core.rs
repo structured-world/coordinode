@@ -10869,7 +10869,26 @@ impl Deployment {
     /// here, below which every commit is already in the log before them.
     #[cfg_attr(feature = "stage-timing", track_caller)]
     pub fn complete_cut(&self) -> Option<u64> {
-        let snapshot = self.snapshot();
+        self.complete_cut_below(self.snapshot())
+    }
+
+    /// [`Self::complete_cut`] as it stands now, below the commits in flight,
+    /// without first waiting briefly for them to land. For a caller that
+    /// waits for their withdrawal itself
+    /// ([`PendingCommits::complete_at`](crate::engine::pending::PendingCommits::complete_at)),
+    /// where that brief wait only delays it.
+    pub fn complete_cut_now(&self) -> Option<u64> {
+        self.complete_cut_below(
+            self.pending_commits
+                .snapshot_floor_in(crate::engine::pending::ViewScope::Deployment, || {
+                    self.coordinator.current_seqno()
+                }),
+        )
+    }
+
+    /// The complete cut over a complete snapshot `snapshot`: a member's is
+    /// bounded, besides, by the closed bound of the entries applied here.
+    fn complete_cut_below(&self, snapshot: lsm_tree::SeqNo) -> Option<u64> {
         let bound = if self.raft_fence().is_some() {
             snapshot.min(self.closure_frontier())
         } else {

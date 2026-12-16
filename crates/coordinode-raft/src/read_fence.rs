@@ -345,11 +345,12 @@ impl ReadFence {
     }
 
     /// The last commit timestamp at or below which every commit is applied
-    /// here; `None` while nothing is known complete.
+    /// here; `None` while nothing is known complete. Taken as it stands, below
+    /// the commits in flight: a causal wait waits for their withdrawal itself.
     pub fn complete_through(&self) -> Option<u64> {
         self.engine
             .as_ref()
-            .and_then(|engine| engine.complete_cut())
+            .and_then(|engine| engine.complete_cut_now())
     }
 
     /// Whether this member's applied log has carried a closed bound: until it
@@ -644,10 +645,7 @@ impl ReadFence {
                     // and a lower one is refused where it is chosen.
                     if let (Some(deadline), Some(ts)) = (deadline, bound)
                         && self.complete_through().is_none_or(|through| through < ts)
-                        && matches!(
-                            tokio::time::timeout_at(deadline, self.applied_rx.changed()).await,
-                            Ok(Ok(()))
-                        )
+                        && self.progress_toward(ts, deadline).await
                     {
                         continue;
                     }
@@ -669,15 +667,42 @@ impl ReadFence {
             };
             // A closed state machine applies nothing more, like a passed
             // deadline.
-            match tokio::time::timeout_at(deadline, self.applied_rx.changed()).await {
-                Ok(Ok(())) => {}
-                Ok(Err(_)) | Err(_) => {
-                    return Err(ReadFenceError::NotReady {
-                        missing,
-                        waited: true,
-                    });
-                }
+            let progressed = match after_ts {
+                Some(ts) => self.progress_toward(ts, deadline).await,
+                None => matches!(
+                    tokio::time::timeout_at(deadline, self.applied_rx.changed()).await,
+                    Ok(Ok(()))
+                ),
+            };
+            if !progressed {
+                return Err(ReadFenceError::NotReady {
+                    missing,
+                    waited: true,
+                });
             }
+        }
+    }
+
+    /// Wait, until `deadline`, for what can next complete the commits at or
+    /// below `ts` here; whether it came. While one of those commits is still
+    /// registered in flight nothing completes them before it withdraws, and
+    /// no apply need follow its withdrawal, so that is the wait. Otherwise
+    /// the applied log has to close them: the next entry applied, with the
+    /// state machine open.
+    async fn progress_toward(&mut self, ts: u64, deadline: tokio::time::Instant) -> bool {
+        let withdrawn = self.engine.as_ref().and_then(|engine| {
+            let pending = engine.pending_commits();
+            pending
+                .in_flight_at(ts)
+                .is_some()
+                .then(|| pending.complete_at(ts))
+        });
+        match withdrawn {
+            Some(withdrawn) => tokio::time::timeout_at(deadline, withdrawn).await.is_ok(),
+            None => matches!(
+                tokio::time::timeout_at(deadline, self.applied_rx.changed()).await,
+                Ok(Ok(()))
+            ),
         }
     }
 

@@ -469,6 +469,35 @@ fn gc_watermark_holds_at_minimum_of_two_pins() {
     );
 }
 
+/// The complete cut as it stands answers below a commit still in flight at
+/// once, instead of waiting out the snapshot wait first: its caller waits for
+/// the commit's withdrawal itself. In a replicated group a registration lasts
+/// a whole consensus round, so that wait cost every causal admission the
+/// full snapshot wait.
+#[test]
+fn the_complete_cut_now_answers_below_a_commit_in_flight_without_waiting() {
+    let engine = test_engine_memfs();
+    engine
+        .put(Partition::Node, b"node:00:00000001", b"v1")
+        .expect("put");
+    engine.set_snapshot_wait_ms(2_000);
+    let in_flight_at = engine.next_seqno();
+    let (_, _held) = engine.pending_commits().admit_direct(|| in_flight_at);
+
+    let asked = std::time::Instant::now();
+    let cut = engine.complete_cut_now();
+    assert!(
+        asked.elapsed() < std::time::Duration::from_millis(500),
+        "the cut waited {:?} for a commit in flight",
+        asked.elapsed()
+    );
+    assert_eq!(
+        cut,
+        in_flight_at.checked_sub(1),
+        "the cut stops below the commit in flight"
+    );
+}
+
 #[test]
 fn memfs_engine_snapshot_read() {
     let engine = test_engine_memfs();
