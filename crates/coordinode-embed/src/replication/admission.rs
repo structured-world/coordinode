@@ -96,6 +96,8 @@ pub struct Checked {
     /// The statement reports this member's own live operations: it runs
     /// here, unfenced and never routed.
     inspects_member: bool,
+    /// Shaped as an exact read of one B-tree index.
+    index_point_shape: bool,
 }
 
 impl Checked {
@@ -129,6 +131,9 @@ pub struct Admitted {
     /// carries an outcome that must reach its client whole. One that does
     /// not is a read, whose answer ends with its time.
     pub writes: bool,
+    /// Shaped as an exact read of one B-tree index, as its plan says before
+    /// it runs: a read a first step may answer whole.
+    pub index_point_shape: bool,
     /// The applied log index the read was served at; zero outside a group.
     pub applied_index: u64,
     /// The history `applied_index` counts entries of; `None` outside a group.
@@ -310,10 +315,12 @@ impl Admitter {
             writes,
             aligned,
             inspects_this_member: inspects_member,
+            index_point_shape,
         } = traits.unwrap_or(crate::db::StatementTraits {
             writes: false,
             aligned: false,
             inspects_this_member: false,
+            index_point_shape: false,
         });
 
         // A causal read is bounded by what a majority committed. A LOCAL
@@ -390,6 +397,7 @@ impl Admitter {
             writes,
             aligned,
             inspects_member,
+            index_point_shape,
         })
     }
 
@@ -406,6 +414,7 @@ impl Admitter {
             cancel: checked.cancel,
             operation: checked.operation,
             writes: checked.writes,
+            index_point_shape: checked.index_point_shape,
             applied_index: 0,
             history: None,
             served_by_leader: false,
@@ -566,6 +575,7 @@ impl Admitter {
             cancel: checked.cancel,
             operation: checked.operation,
             writes: checked.writes,
+            index_point_shape: checked.index_point_shape,
             applied_index,
             history,
             served_by_leader,

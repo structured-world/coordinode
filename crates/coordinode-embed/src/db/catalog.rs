@@ -376,6 +376,7 @@ impl Database {
             TxnMode::AutoCommit,
             &mut None,
             None,
+            None,
         )
         .map(|(rows, _, _)| rows)
     }

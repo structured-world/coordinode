@@ -508,6 +508,7 @@ fn make_ctx<'a>(
             coordinode_core::budget::DEFAULT_QUERY_MEMORY_LIMIT,
         )),
         unaccounted_operator: None,
+        step: StatementStep::Whole,
         txn: Transaction::new(
             engine,
             None,

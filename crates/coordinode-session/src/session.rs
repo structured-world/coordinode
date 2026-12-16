@@ -1045,16 +1045,28 @@ async fn execute(
         let opened = match (preparing, call) {
             (Some(preparing), _) => match preparing.await {
                 Ok(prepared) => {
-                    let in_place = prepared.opens_in_place();
-                    let open = move || {
+                    let open = move |prepared: Box<dyn crate::PreparedStatement>| {
                         let cursor = prepared.open()?;
                         let columns = cursor.columns();
                         Ok::<_, EngineError>((cursor, columns))
                     };
-                    if in_place {
-                        tokio::spawn(async move { open() }).await
+                    if prepared.opens_in_place() {
+                        // Opened in place on a task of its own; what it
+                        // leaves of itself opens on the blocking pool, once,
+                        // and the runtime goes on while it waits there.
+                        match tokio::spawn(async move { prepared.open_in_place() }).await {
+                            Ok(Ok(crate::Opening::Opened(cursor))) => {
+                                let columns = cursor.columns();
+                                Ok(Ok((cursor, columns)))
+                            }
+                            Ok(Ok(crate::Opening::Rest(rest))) => {
+                                tokio::task::spawn_blocking(move || open(rest)).await
+                            }
+                            Ok(Err(e)) => Ok(Err(e)),
+                            Err(join) => Err(join),
+                        }
                     } else {
-                        tokio::task::spawn_blocking(open).await
+                        tokio::task::spawn_blocking(move || open(prepared)).await
                     }
                 }
                 Err(e) => return Err(SessionEvent::Error(e.0)),

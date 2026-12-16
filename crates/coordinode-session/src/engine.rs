@@ -113,6 +113,27 @@ pub trait PreparedStatement: Send {
     fn opens_in_place(&self) -> bool {
         false
     }
+
+    /// [`open`](Self::open) on the task that admitted the statement, for one
+    /// that [opens in place](Self::opens_in_place): it may stop before work
+    /// it does not bound and hand back the rest, which the session opens on
+    /// the blocking pool. By default the whole statement opens here.
+    ///
+    /// # Errors
+    ///
+    /// What the statement failed with.
+    fn open_in_place(self: Box<Self>) -> Result<Opening, EngineError> {
+        self.open().map(Opening::Opened)
+    }
+}
+
+/// What opening a statement in place came to.
+pub enum Opening {
+    /// Its cursor.
+    Opened(Box<dyn QueryCursor>),
+    /// The rest of it, which work the place does not bound left to open on
+    /// the blocking pool.
+    Rest(Box<dyn PreparedStatement>),
 }
 
 /// What [`CursorEngine::prepare`] returns when it admits a statement itself.

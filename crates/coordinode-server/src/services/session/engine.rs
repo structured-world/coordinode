@@ -29,7 +29,7 @@ use coordinode_query::advisor::source::{self, SourceContext, grpc_keys};
 use coordinode_query::executor::row::Row;
 use coordinode_query::executor::runner::WriteStats;
 use coordinode_session::{
-    BeginReady, BeginStep, ConnectionSettings, CursorEngine, EngineError, InTransaction,
+    BeginReady, BeginStep, ConnectionSettings, CursorEngine, EngineError, InTransaction, Opening,
     PreparedStatement, Preparing, QueryCursor, SessionStats, StatementCall, StatementSource,
 };
 // no-std: spin::RwLock (drop-in).
@@ -44,7 +44,7 @@ use coordinode_embed::replication::routing::{
 use super::failure;
 use crate::services::cypher::{db_error_to_status, read_concern_level, read_preference};
 use crate::services::statement::{
-    Admission, ReadForward, Requested, StatementExecutor, columns_and_values, leader_hint,
+    Admission, Admitted, ReadForward, Requested, StatementExecutor, columns_and_values, leader_hint,
 };
 use coordinode_embed::replication::executor::routed_settings;
 
@@ -376,9 +376,12 @@ impl CursorEngine for DatabaseCursorEngine {
         let start = Instant::now();
         let requested = requested(settings, cancel, operation, deadline);
         let (admission, writes) = self.admit(query, &requested)?;
-        self.run_admission(
-            query, params, source, &requested, admission, writes, cancel, start,
-        )
+        match self.run_admission(
+            query, params, source, &requested, admission, writes, cancel, start, false,
+        )? {
+            Opening::Opened(cursor) => Ok(cursor),
+            Opening::Rest(rest) => rest.open(),
+        }
     }
 
     fn prepare(&self, slot: &mut Option<StatementCall>) -> Option<Preparing> {
@@ -724,12 +727,15 @@ impl DatabaseCursorEngine {
         writes: bool,
         cancel: &coordinode_core::budget::CancelFlag,
         start: Instant,
-    ) -> Result<Box<dyn QueryCursor>, EngineError> {
+        step: bool,
+    ) -> Result<Opening, EngineError> {
         let admitted = match admission {
             Admission::Run(admitted) => admitted,
             Admission::Forward(leader_id) => {
                 let statement = self.autonomous(query, params, requested, source);
-                return self.routed(leader_id, statement, cancel, !writes);
+                return self
+                    .routed(leader_id, statement, cancel, !writes)
+                    .map(Opening::Opened);
             }
             // A read this member is behind for goes once to where its
             // preference permits; proven not sent, it is served here with
@@ -751,14 +757,14 @@ impl DatabaseCursorEngine {
                 });
                 match routed {
                     Ok(rows) => {
-                        return Ok(Box::new(RoutedCursor {
+                        return Ok(Opening::Opened(Box::new(RoutedCursor {
                             rows,
                             cancel: cancel.clone(),
                             led: true,
                             // Only a read is forwarded this way.
                             reads: true,
                             history: self.executor.history(),
-                        }));
+                        })));
                     }
                     // As above: not run there, served here.
                     Err(DatabaseError::PeerUnreachable { .. } | DatabaseError::MemberBusy) => {
@@ -804,7 +810,7 @@ impl DatabaseCursorEngine {
             // client asks for them.
             self.executor
                 .observe_query(crate::services::statement::QueryKind::Read, start);
-            return Ok(Box::new(cursor));
+            return Ok(Opening::Opened(Box::new(cursor)));
         }
 
         // A write that reaches a follower is refused by consensus and goes to
@@ -814,39 +820,47 @@ impl DatabaseCursorEngine {
         // answered with NOT_LEADER and the leader to retry at.
         let retry =
             (self.executor.needs_fence() && !admitted.served_by_leader).then(|| params.clone());
-        let result = match self
-            .executor
-            .execute(query, params, source.as_ref(), &admitted)
-        {
+        let ran = if step {
+            // A first step that stops before work it does not bound leaves
+            // its rest to the blocking pool, opened there with this answer's
+            // stats.
+            match self
+                .executor
+                .first_step(query, params, source.as_ref(), &admitted)
+            {
+                Ok(coordinode_embed::db::FirstStep::Done(result)) => Ok(result),
+                Ok(coordinode_embed::db::FirstStep::Rest(rest)) => {
+                    return Ok(Opening::Rest(Box::new(RestOfStatement {
+                        executor: self.executor.clone(),
+                        query: query.to_owned(),
+                        rest,
+                        admitted,
+                        fenced,
+                        writes,
+                        start,
+                    })));
+                }
+                Err(e) => Err(e),
+            }
+        } else {
+            self.executor
+                .execute(query, params, source.as_ref(), &admitted)
+        };
+        let result = match ran {
             Ok(result) => result,
             Err(e) => match (leader_hint(&e), retry) {
                 (Some(leader_id), Some(params)) => {
                     let statement = self.autonomous(query, params, requested, source);
-                    return self.routed(leader_id, statement, cancel, !writes);
+                    return self
+                        .routed(leader_id, statement, cancel, !writes)
+                        .map(Opening::Opened);
                 }
                 _ => return Err(engine_error(e)),
             },
         };
-        let (columns, rows) = columns_and_values(&result.rows);
-        let written = write_stats(&result.write_stats);
-        Ok(Box::new(MaterializedCursor {
-            columns,
-            rows: rows.into_iter(),
-            stats: SessionStats {
-                // A write reports its own commit and entry, a read its view.
-                receipt: crate::services::causal::receipt(
-                    result.write_stats.commit_ts,
-                    result.write_stats.applied_index,
-                    result.write_stats.read_ts,
-                    admitted.history,
-                ),
-                execution_time_ms: start.elapsed().as_millis() as i64,
-                served_by_leader: fenced.served_by_leader,
-                read_as_of_ts: fenced.read_as_of_ts,
-                ..written
-            },
-            reads: !writes,
-        }))
+        Ok(Opening::Opened(materialized(
+            &result, &admitted, fenced, writes, start,
+        )))
     }
 
     /// Open `transaction` on this member, which leads, as `start` says; a
@@ -916,6 +930,66 @@ impl DatabaseCursorEngine {
     }
 }
 
+/// The cursor over a statement's whole answer: its rows, and the stats it
+/// reports (a write its own commit and entry, a read its view).
+fn materialized(
+    result: &coordinode_embed::db::CypherResult,
+    admitted: &Admitted,
+    fenced: SessionStats,
+    writes: bool,
+    start: Instant,
+) -> Box<dyn QueryCursor> {
+    let (columns, rows) = columns_and_values(&result.rows);
+    let written = write_stats(&result.write_stats);
+    Box::new(MaterializedCursor {
+        columns,
+        rows: rows.into_iter(),
+        stats: SessionStats {
+            receipt: crate::services::causal::receipt(
+                result.write_stats.commit_ts,
+                result.write_stats.applied_index,
+                result.write_stats.read_ts,
+                admitted.history,
+            ),
+            execution_time_ms: start.elapsed().as_millis() as i64,
+            served_by_leader: fenced.served_by_leader,
+            read_as_of_ts: fenced.read_as_of_ts,
+            ..written
+        },
+        reads: !writes,
+    })
+}
+
+/// The rest of a read whose first step stopped in place: it opens on the
+/// blocking pool, on the step's snapshot, plan and budget.
+struct RestOfStatement {
+    executor: StatementExecutor,
+    query: String,
+    rest: coordinode_embed::db::StatementRest,
+    admitted: Box<Admitted>,
+    fenced: SessionStats,
+    writes: bool,
+    start: Instant,
+}
+
+impl PreparedStatement for RestOfStatement {
+    fn open(self: Box<Self>) -> Result<Box<dyn QueryCursor>, EngineError> {
+        let Self {
+            executor,
+            query,
+            rest,
+            admitted,
+            fenced,
+            writes,
+            start,
+        } = *self;
+        let result = executor
+            .run_rest(&query, rest, &admitted)
+            .map_err(engine_error)?;
+        Ok(materialized(&result, &admitted, fenced, writes, start))
+    }
+}
+
 /// A statement already started where it runs: its cursor is all that is left.
 struct Opened(Box<dyn QueryCursor>);
 
@@ -944,7 +1018,35 @@ struct Fenced {
 
 impl PreparedStatement for Fenced {
     fn open(self: Box<Self>) -> Result<Box<dyn QueryCursor>, EngineError> {
-        let in_place = self.in_place();
+        match self.run(false)? {
+            Opening::Opened(cursor) => Ok(cursor),
+            Opening::Rest(rest) => rest.open(),
+        }
+    }
+
+    /// A read shaped as an exact index read, admitted to run here, as the
+    /// unary path runs it.
+    fn opens_in_place(&self) -> bool {
+        self.in_place()
+    }
+
+    /// Its first step, in place: a read that stops before work the step
+    /// does not bound leaves its rest for the blocking pool. A read
+    /// cancelled before its task starts does not start.
+    fn open_in_place(self: Box<Self>) -> Result<Opening, EngineError> {
+        if self.call.cancel.is_cancelled() {
+            return Err(engine_error(DatabaseError::Budget(
+                coordinode_core::budget::BudgetStop::Cancelled,
+            )));
+        }
+        crate::services::in_place::run(|| self.run(true))
+    }
+}
+
+impl Fenced {
+    /// Run what the fence decided: here as a first step when `step`, here
+    /// whole, or where the fence sent it.
+    fn run(self: Box<Self>, step: bool) -> Result<Opening, EngineError> {
         let Self {
             engine,
             call,
@@ -953,41 +1055,21 @@ impl PreparedStatement for Fenced {
             writes,
             start,
         } = *self;
-        // A read run in place starts on its own task; cancelled before that,
-        // it does not start.
-        if in_place && call.cancel.is_cancelled() {
-            return Err(engine_error(DatabaseError::Budget(
-                coordinode_core::budget::BudgetStop::Cancelled,
-            )));
-        }
         let params = (!call.params.is_empty()).then_some(call.params);
         let source = call.source.as_deref().and_then(source_context);
-        let run = || {
-            engine.run_admission(
-                &call.query,
-                params,
-                source,
-                &requested,
-                admission,
-                writes,
-                &call.cancel,
-                start,
-            )
-        };
-        if in_place {
-            crate::services::in_place::run(run)
-        } else {
-            run()
-        }
+        engine.run_admission(
+            &call.query,
+            params,
+            source,
+            &requested,
+            admission,
+            writes,
+            &call.cancel,
+            start,
+            step,
+        )
     }
 
-    /// A read admitted to run here, as the unary path runs it.
-    fn opens_in_place(&self) -> bool {
-        self.in_place()
-    }
-}
-
-impl Fenced {
     /// Admitted to run here, and a read.
     fn in_place(&self) -> bool {
         match &self.admission {

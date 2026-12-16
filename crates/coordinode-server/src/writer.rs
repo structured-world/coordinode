@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use coordinode_core::graph::types::Value;
-use coordinode_embed::db::{CypherResult, StatementOptions};
+use coordinode_embed::db::{CypherResult, FirstStep, StatementOptions, StatementRest};
 use coordinode_embed::{Database, DatabaseError};
 use coordinode_query::advisor::source::SourceContext;
 use parking_lot::RwLock;
@@ -55,11 +55,42 @@ impl ReplicatedWriter {
         source: Option<&SourceContext>,
         options: &StatementOptions,
     ) -> Result<CypherResult, DatabaseError> {
-        // A writer holding or waiting for the handle makes this wait, within
-        // the statement's time.
-        let database = match self.database.try_read() {
+        self.read_handle(options.deadline)?
+            .execute_cypher_shared_with(query, params, source, options)
+    }
+
+    /// [`Self::execute`] as a first step
+    /// ([`Database::execute_cypher_shared_first_step`]): work the step does
+    /// not bound is left to [`Self::run_rest`].
+    pub(crate) fn execute_first_step(
+        &self,
+        query: &str,
+        params: Option<HashMap<String, Value>>,
+        source: Option<&SourceContext>,
+        options: &StatementOptions,
+    ) -> Result<FirstStep, DatabaseError> {
+        self.read_handle(options.deadline)?
+            .execute_cypher_shared_first_step(query, params, source, options)
+    }
+
+    /// Run the rest of a statement whose first step stopped.
+    pub(crate) fn run_rest(
+        &self,
+        rest: StatementRest,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<CypherResult, DatabaseError> {
+        self.read_handle(deadline)?.run_rest(rest)
+    }
+
+    /// The database for one statement: a writer holding or waiting for the
+    /// handle makes this wait, within the statement's time.
+    fn read_handle(
+        &self,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<parking_lot::RwLockReadGuard<'_, Database>, DatabaseError> {
+        Ok(match self.database.try_read() {
             Some(database) => database,
-            None => match options.deadline {
+            None => match deadline {
                 Some(at) => {
                     coordinode_core::blocking::may_block(|| self.database.try_read_until(at))
                         .ok_or(DatabaseError::Budget(
@@ -68,8 +99,7 @@ impl ReplicatedWriter {
                 }
                 None => coordinode_core::blocking::may_block(|| self.database.read()),
             },
-        };
-        database.execute_cypher_shared_with(query, params, source, options)
+        })
     }
 }
 

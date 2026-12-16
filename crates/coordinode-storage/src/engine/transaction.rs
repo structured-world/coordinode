@@ -3722,6 +3722,33 @@ impl<'a> Transaction<'a> {
         Ok(())
     }
 
+    /// The rows of `part` under `prefix` at this transaction's snapshot, as
+    /// an iterator the caller owns and can keep past this borrow, so a long
+    /// read can go on from where it stopped on another thread. `None` when
+    /// the transaction holds its own writes under the prefix (their overlay
+    /// is read through [`Self::prefix_for_each`]) or reads without a
+    /// snapshot. The caller counts each row it takes to its budget, as
+    /// [`Self::prefix_for_each`] does.
+    ///
+    /// # Errors
+    ///
+    /// The snapshot is no longer retained, or the scan cannot start.
+    pub fn owned_prefix_iter(
+        &self,
+        part: Partition,
+        prefix: &[u8],
+    ) -> StorageResult<Option<crate::engine::StorageIter>> {
+        if self.buffered_with_prefix(part, prefix).next().is_some() {
+            return Ok(None);
+        }
+        let Some(snap) = self.snapshot else {
+            return Ok(None);
+        };
+        self.engine
+            .snapshot_prefix_iter(&snap, part, prefix)
+            .map(Some)
+    }
+
     /// [`Self::prefix_for_each`] over every partition of `parts` at once:
     /// their rows under `prefix`, as this transaction sees them, handed to
     /// `visit` in one key order. For a key family split over partitions

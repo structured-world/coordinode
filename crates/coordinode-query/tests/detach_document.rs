@@ -71,6 +71,7 @@ fn make_test_ctx<'a>(
             coordinode_core::budget::DEFAULT_QUERY_MEMORY_LIMIT,
         )),
         unaccounted_operator: None,
+        step: coordinode_query::executor::runner::StatementStep::Whole,
         vector_consistency: coordinode_core::graph::types::VectorConsistencyMode::default(),
         vector_overfetch_factor: 1.2,
         vector_mvcc_stats: None,

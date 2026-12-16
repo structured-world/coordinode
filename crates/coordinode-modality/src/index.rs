@@ -1291,7 +1291,147 @@ fn decode_index_id(bytes: &[u8]) -> StoreResult<IndexId> {
     }
 }
 
+/// What the first part of an exact read of an index found.
+pub enum ExactScanStep {
+    /// The entries ran out within the part: the nodes holding the value.
+    Done(Vec<NodeId>),
+    /// Entries follow the part: the nodes found so far, and the read that
+    /// goes on from the first entry not yet taken.
+    More {
+        /// The nodes the part found, in the index's order.
+        found: Vec<NodeId>,
+        /// The rest of the read.
+        rest: ExactScanRest,
+    },
+}
+
+/// The rest of an exact index read, on the iterator its first part took
+/// entries from: it owns the snapshot's read, so it goes on from where the
+/// part stopped on any thread, without a second search.
+pub struct ExactScanRest {
+    entries: coordinode_storage::engine::StorageIter,
+    generation: GenerationId,
+}
+
+impl ExactScanRest {
+    /// Read the remaining entries, appending their nodes to `found`, the
+    /// nodes the first part found.
+    ///
+    /// # Errors
+    ///
+    /// A storage failure or the budget's refusal.
+    pub fn finish(
+        mut self,
+        mut found: Vec<NodeId>,
+        budget: &coordinode_core::budget::QueryBudget,
+    ) -> StoreResult<Vec<NodeId>> {
+        let mut kept = budget.empty_charge();
+        take_exact_entries(
+            &mut self.entries,
+            self.generation,
+            usize::MAX,
+            &mut found,
+            &mut kept,
+            budget,
+        )?;
+        kept.keep_until_query_ends();
+        Ok(found)
+    }
+}
+
+/// Take at most `limit` entries of `entries`, each counted to `budget` and
+/// held against it while read, appending the node each names to `found`
+/// once (a temporal node's versions holding the value are adjacent).
+/// `true` once the entries ran out: the iterator is not asked again.
+fn take_exact_entries(
+    entries: &mut coordinode_storage::engine::StorageIter,
+    generation: GenerationId,
+    limit: usize,
+    found: &mut Vec<NodeId>,
+    kept: &mut coordinode_core::budget::MemoryCharge<'_>,
+    budget: &coordinode_core::budget::QueryBudget,
+) -> StoreResult<bool> {
+    let id_bytes = core::mem::size_of::<NodeId>() as u64;
+    for _ in 0..limit {
+        let Some(guard) = entries.next() else {
+            return Ok(true);
+        };
+        let (key, value) = guard.into_inner().map_err(StorageError::from)?;
+        budget.work(1)?;
+        // Both are slices of memory that exists: the sum fits in u64.
+        let _row = budget.reserve((key.len() + value.len()) as u64)?;
+        let Some((id, _)) = decode_entry(generation, &key) else {
+            continue;
+        };
+        let id = NodeId::from_raw(id);
+        if found.last() == Some(&id) {
+            continue;
+        }
+        if found.len() == found.capacity() {
+            let more = found.capacity().max(4);
+            // `more` slots of memory about to exist: the product fits in u64.
+            kept.grow(more as u64 * id_bytes)?;
+            found.reserve_exact(more);
+        }
+        found.push(id);
+    }
+    Ok(false)
+}
+
 impl LocalIndexStore<'_> {
+    /// [`IndexStore::scan_exact`] read in parts: at most `first` entries now,
+    /// counted before nodes repeat, and the rest, when there is more, left
+    /// on the same iterator for [`ExactScanRest::finish`]. A transaction
+    /// holding its own writes under the value reads it whole, as
+    /// `scan_exact` does. `None` when the values have no key.
+    ///
+    /// # Errors
+    ///
+    /// As [`IndexStore::scan_exact`].
+    pub fn scan_exact_first(
+        &self,
+        txn: &mut Transaction,
+        index: &IndexDefinition,
+        values: &[Value],
+        budget: &coordinode_core::budget::QueryBudget,
+        first: usize,
+    ) -> StoreResult<Option<ExactScanStep>> {
+        let Ok(tuple) = encode_tuple(values) else {
+            return Ok(None);
+        };
+        let prefix = entry_value_prefix(index.generation, &tuple);
+        let Some(entries) = txn.owned_prefix_iter(Partition::Idx, &prefix)? else {
+            return Ok(self
+                .scan_exact(txn, index, values, budget)?
+                .map(ExactScanStep::Done));
+        };
+        let mut entries = entries;
+        let mut found = Vec::new();
+        let mut kept = budget.empty_charge();
+        let ran_out = take_exact_entries(
+            &mut entries,
+            index.generation,
+            first,
+            &mut found,
+            &mut kept,
+            budget,
+        )?;
+        kept.keep_until_query_ends();
+        // A full part is not looked past: whether any entry follows is for
+        // the rest to find, which takes it from the same iterator.
+        Ok(Some(if ran_out {
+            ExactScanStep::Done(found)
+        } else {
+            ExactScanStep::More {
+                found,
+                rest: ExactScanRest {
+                    entries,
+                    generation: index.generation,
+                },
+            }
+        }))
+    }
+
     /// The definitions holding a part that `wanted` picks, in identity
     /// order, read for placement
     /// ([`IndexDefinition::for_placement_from_msgpack`]): of every other

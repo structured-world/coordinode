@@ -383,30 +383,76 @@ impl StatementExecutor {
         self.execute_with(query, params, source, &admitted.options())
     }
 
-    /// Whether `admitted` runs in place on the calling worker rather than on
-    /// the blocking pool: a read served here, on a runtime whose other tasks
-    /// another thread can take over. A write commits through consensus and
-    /// waits for it, so it never does.
+    /// Whether `admitted` starts in place on the calling worker rather than
+    /// on the blocking pool: a read shaped as an exact index read, served
+    /// here, on a runtime whose other tasks another thread can take over.
+    /// Every other plan is heavy before it starts and goes to the pool. A
+    /// write commits through consensus and waits for it, so it never does.
     pub(crate) fn runs_in_place(&self, admitted: &Admitted) -> bool {
-        !admitted.writes && super::in_place::available()
+        !admitted.writes && admitted.index_point_shape && super::in_place::available()
     }
 
-    /// [`Self::execute`] in place on the calling worker: where the read would
-    /// block, the worker's other tasks move to another thread first. A read
-    /// cancelled before it starts does not start.
+    /// The first step of [`Self::execute`], in place on the calling worker:
+    /// where the read would block, the worker's other tasks move to another
+    /// thread first, and work the step does not bound is not started but
+    /// handed back as the rest. A read cancelled before it starts does not
+    /// start.
     pub(crate) fn execute_in_place(
         &self,
         query: &str,
         params: Option<HashMap<String, Value>>,
         source: Option<&SourceContext>,
         admitted: &Admitted,
-    ) -> Result<CypherResult, DatabaseError> {
+    ) -> Result<coordinode_embed::db::FirstStep, DatabaseError> {
         if admitted.cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
             return Err(DatabaseError::Budget(
                 coordinode_core::budget::BudgetStop::Cancelled,
             ));
         }
-        super::in_place::run(|| self.execute(query, params, source, admitted))
+        super::in_place::run(|| self.first_step(query, params, source, admitted))
+    }
+
+    /// The first step of [`Self::execute`] on the calling thread: work the
+    /// step does not bound is not started but handed back as the rest.
+    pub(crate) fn first_step(
+        &self,
+        query: &str,
+        params: Option<HashMap<String, Value>>,
+        source: Option<&SourceContext>,
+        admitted: &Admitted,
+    ) -> Result<coordinode_embed::db::FirstStep, DatabaseError> {
+        let options = admitted.options();
+        #[cfg(test)]
+        if let Some(stop) = &self.stop {
+            stop.wait(&options)?;
+        }
+        // A step that stopped is observed when its rest has run.
+        self.observed(
+            query,
+            || {
+                self.writer
+                    .execute_first_step(query, params, source, &options)
+            },
+            |stepped| match stepped {
+                coordinode_embed::db::FirstStep::Done(result) => Some(result),
+                coordinode_embed::db::FirstStep::Rest(_) => None,
+            },
+        )
+    }
+
+    /// Run the rest of a statement whose first step stopped, where long work
+    /// runs: on the blocking pool.
+    pub(crate) fn run_rest(
+        &self,
+        query: &str,
+        rest: coordinode_embed::db::StatementRest,
+        admitted: &Admitted,
+    ) -> Result<CypherResult, DatabaseError> {
+        self.observed(
+            query,
+            || self.writer.run_rest(rest, admitted.deadline),
+            answered,
+        )
     }
 
     /// [`Self::execute`] for a statement another member routed here, acting
@@ -438,26 +484,47 @@ impl StatementExecutor {
         if let Some(stop) = &self.stop {
             stop.wait(options)?;
         }
+        self.observed(
+            query,
+            || self.writer.execute(query, params, source, options),
+            answered,
+        )
+    }
+}
+
+/// A statement's answer, which a whole run always has.
+fn answered(result: &CypherResult) -> Option<&CypherResult> {
+    Some(result)
+}
+
+impl StatementExecutor {
+    /// Run `run` as one statement's work, counted among the active ones and,
+    /// once `answer` finds its answer in the outcome, observed by its kind
+    /// and time and logged when slow. An outcome with no answer yet (a first
+    /// step that stopped) is observed by the run that answers.
+    fn observed<T>(
+        &self,
+        query: &str,
+        run: impl FnOnce() -> Result<T, DatabaseError>,
+        answer: fn(&T) -> Option<&CypherResult>,
+    ) -> Result<T, DatabaseError> {
         let started = Instant::now();
         let active = self.metrics.active();
         active.increment(1.0);
-        let result = self.writer.execute(query, params, source, options);
+        let result = run();
         active.decrement(1.0);
         // A statement that committed writes reports where they landed; one
         // that did not is a read.
-        let kind = match &result {
-            Ok(r) if r.commit_ts().is_some() => QueryKind::Write,
-            Ok(_) => QueryKind::Read,
-            Err(_) => QueryKind::Failed,
+        let (kind, rows) = match &result {
+            Ok(outcome) => match answer(outcome) {
+                Some(r) if r.commit_ts().is_some() => (QueryKind::Write, Some(r.rows.len())),
+                Some(r) => (QueryKind::Read, Some(r.rows.len())),
+                None => return result,
+            },
+            Err(_) => (QueryKind::Failed, None),
         };
         self.observe_query(kind, started);
-        log_if_slow(
-            self.slow_query,
-            query,
-            kind,
-            started.elapsed(),
-            result.as_ref().ok().map(|r| r.rows.len()),
-        );
+        log_if_slow(self.slow_query, query, kind, started.elapsed(), rows);
         result
     }
 

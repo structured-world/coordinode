@@ -939,6 +939,9 @@ impl From<ExecutionError> for DatabaseError {
             E::Modality(store) => store.into(),
             E::Budget(stop) => Self::Budget(stop),
             E::ChargeTransfer(refused) => Self::Other(refused.to_string()),
+            // Taken by the statement runner, which runs the rest; one that
+            // reached here was not run as a first step's rest.
+            E::Suspended => Self::Other(E::Suspended.to_string()),
             E::OutcomeUnknown(cause) => Self::WriteOutcomeUnknown {
                 cause,
                 transaction: None,

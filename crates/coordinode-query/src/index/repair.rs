@@ -225,6 +225,7 @@ fn attempt(
         )),
         // Set from the plan when it starts.
         unaccounted_operator: None,
+        step: crate::executor::runner::StatementStep::Whole,
         txn,
         vector_consistency: plan.vector_consistency,
         vector_overfetch_factor: 1.2,

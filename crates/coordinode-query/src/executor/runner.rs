@@ -96,6 +96,12 @@ pub enum ExecutionError {
     #[error("{0}")]
     ChargeTransfer(#[from] coordinode_core::budget::TransferRefused),
 
+    /// A [first step](StatementStep::First) reached work it does not bound:
+    /// it stopped there, and the context's [`StatementStep::Stopped`] holds
+    /// what the rest goes on from. Not an outcome: the caller runs the rest.
+    #[error("the statement's first step stopped before unbounded work")]
+    Suspended,
+
     /// An index cannot answer (its entries are not proved complete), and the
     /// read of the label's records that would answer instead leads on into
     /// `operator`, which works outside the statement's budget. Refused
@@ -1329,6 +1335,35 @@ pub struct VectorIndexes<'a> {
     pub build_wait: std::time::Duration,
 }
 
+/// How much of a statement runs where it was started.
+#[derive(Default)]
+pub enum StatementStep {
+    /// All of it.
+    #[default]
+    Whole,
+    /// A first step whose work is bounded: an exact index read takes at
+    /// most one batch of entries. Work that cannot be bounded before it
+    /// starts, or an index read with more entries, stops the statement with
+    /// [`ExecutionError::Suspended`] before reading further, and leaves here
+    /// ([`Self::Stopped`]) what the rest goes on from.
+    First,
+    /// Where a first step stopped: the index read it left unfinished, if it
+    /// stopped inside one.
+    Stopped(Option<SuspendedScan>),
+    /// The rest of a statement a first step stopped, run whole: an index
+    /// read the first step left goes on from it.
+    Rest(Option<SuspendedScan>),
+}
+
+/// An exact index read a first step left unfinished: the nodes it found and
+/// the read that goes on, on the same iterator, from the first entry not
+/// taken.
+pub struct SuspendedScan {
+    index: crate::index::IndexId,
+    found: Vec<NodeId>,
+    rest: coordinode_modality::index::ExactScanRest,
+}
+
 pub struct ExecutionContext<'a> {
     pub engine: &'a StorageEngine,
     /// This statement's view of the field dictionary: the verified bindings
@@ -1474,6 +1509,8 @@ pub struct ExecutionContext<'a> {
     /// An index that cannot answer is not replaced by a read of the records
     /// while it is set: that read would go on into unaccounted work.
     pub unaccounted_operator: Option<&'static str>,
+    /// How much of the statement runs here.
+    pub step: StatementStep,
 
     /// Vector MVCC consistency mode. Controls how vector search interacts
     /// with snapshot isolation. Default: `Current` (no visibility filter).
@@ -3578,6 +3615,17 @@ impl<'a> ExecutionContext<'a> {
         self.claim_uniques(from)
     }
 
+    /// Stop a [first step](StatementStep::First) here, leaving `scan`, the
+    /// index read it stopped inside, for the rest to go on from.
+    ///
+    /// # Errors
+    ///
+    /// Always [`ExecutionError::Suspended`].
+    pub fn stop_first_step<T>(&mut self, scan: Option<SuspendedScan>) -> Result<T, ExecutionError> {
+        self.step = StatementStep::Stopped(scan);
+        Err(ExecutionError::Suspended)
+    }
+
     /// The nodes whose entry in the B-tree index `id` holds exactly `value`,
     /// as this statement sees the index, or why the index cannot answer.
     pub fn index_lookup(
@@ -3593,6 +3641,45 @@ impl<'a> ExecutionContext<'a> {
         self.sync_txn_state();
         let store = LocalIndexStore::new(self.engine);
         let scopes = self.index_scopes(&index)?;
+        // A first step reads one batch of the index's entries; with more to
+        // read it stops, and the rest goes on from the same iterator. The
+        // rest of a stopped statement picks that read up instead of
+        // searching again. Several scopes are read whole, so a first step
+        // stops before them.
+        match std::mem::take(&mut self.step) {
+            StatementStep::First if scopes.as_slice() == [index.generation] => {
+                use coordinode_modality::index::ExactScanStep;
+                match store.scan_exact_first(
+                    &mut self.txn,
+                    &index,
+                    std::slice::from_ref(value),
+                    &self.budget,
+                    CANDIDATE_BATCH,
+                )? {
+                    Some(ExactScanStep::Done(ids)) => {
+                        self.step = StatementStep::First;
+                        return Ok(Ok(ids));
+                    }
+                    Some(ExactScanStep::More { found, rest }) => {
+                        return self.stop_first_step(Some(SuspendedScan {
+                            index: id,
+                            found,
+                            rest,
+                        }));
+                    }
+                    None => {
+                        self.step = StatementStep::First;
+                        return Ok(Err(IndexUnanswered::NotServing));
+                    }
+                }
+            }
+            StatementStep::First => return self.stop_first_step(None),
+            StatementStep::Rest(Some(scan)) if scan.index == id => {
+                self.step = StatementStep::Rest(None);
+                return Ok(Ok(scan.rest.finish(scan.found, &self.budget)?));
+            }
+            other => self.step = other,
+        }
         let mut found: Vec<NodeId> = Vec::new();
         for scope in &scopes {
             let scoped;
@@ -5916,6 +6003,12 @@ pub fn execute_no_commit(
     // the same point-in-time as the executor's `mvcc_snapshot` field.
     ctx.sync_txn_state();
 
+    // A read of history is not bounded by its index: a first step stops
+    // before it.
+    if plan.snapshot_ts.is_some() && matches!(ctx.step, StatementStep::First) {
+        return ctx.stop_first_step(None);
+    }
+
     // Handle AS OF TIMESTAMP: evaluate the timestamp expression, override snapshots.
     // Since commit_ts = seqno (OracleSeqnoGenerator), the timestamp value
     // is directly usable as a snapshot seqno for both node and adj partitions.
@@ -6394,6 +6487,17 @@ fn first_unaccounted_operator(op: &LogicalOp) -> Option<&'static str> {
 
 /// Execute a single logical operator recursively.
 fn execute_op(op: &LogicalOp, ctx: &mut ExecutionContext<'_>) -> Result<Vec<Row>, ExecutionError> {
+    // A first step runs only the operators whose work it bounds: an exact
+    // index read and the projections and limits over it. Any other stops
+    // the statement before it reads anything.
+    if matches!(ctx.step, StatementStep::First)
+        && !matches!(
+            op,
+            LogicalOp::Project { .. } | LogicalOp::Limit { .. } | LogicalOp::IndexScan { .. }
+        )
+    {
+        return ctx.stop_first_step(None);
+    }
     match op {
         // Extension ops are dispatched to the registered handler by name. The
         // Arc is cloned out first so the registry borrow ends before the
@@ -9982,6 +10086,11 @@ fn execute_btree_index_scan(
     // A correlated probe runs once per outer row: the label's schema is read
     // once per statement (the cache drops it on any schema change).
     let temporal = ctx.label_schema_of(label_id)?.is_some_and(|s| s.temporal);
+    // A temporal candidate is resolved through its history, which no batch
+    // of index entries bounds: a first step stops before it.
+    if temporal && matches!(ctx.step, StatementStep::First) {
+        return ctx.stop_first_step(None);
+    }
     ctx.compile_implied(label_id)?;
 
     // Evaluate the lookup value. A correlated key (e.g. `WHERE a.pid = e.s`
@@ -10005,6 +10114,11 @@ fn execute_btree_index_scan(
     // records only when everything this statement does with them is charged
     // to its budget; otherwise it is refused before reading.
     let scan_records = |ctx: &mut ExecutionContext<'_>, why: IndexUnanswered, lookup_val: Value| {
+        // A scan of the label's records is not bounded: a first step stops
+        // before it, and the rest of the statement runs it.
+        if matches!(ctx.step, StatementStep::First) {
+            return ctx.stop_first_step(None);
+        }
         if why == IndexUnanswered::Unproved
             && let Some(operator) = ctx.unaccounted_operator
         {

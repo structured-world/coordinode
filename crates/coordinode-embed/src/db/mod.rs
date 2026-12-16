@@ -85,6 +85,10 @@ pub struct StatementTraits {
     /// SESSIONS`, `SHOW TRANSACTIONS`, `SHOW CHANGE STREAMS`), and answers
     /// wherever it is sent.
     pub inspects_this_member: bool,
+    /// It is shaped as a read of one B-tree index by an exact value: a
+    /// [first step](Database::execute_cypher_shared_first_step) may answer it
+    /// whole. Not a bound on its work: the step finds that as it reads.
+    pub index_point_shape: bool,
 }
 
 /// One page of a keyset-resumable server-side cursor.
@@ -335,6 +339,69 @@ enum TxnMode {
     /// back to the caller to re-park. Boxed so the enum stays small (the
     /// state is large; auto-commit is the common variant).
     Interactive(Box<coordinode_storage::engine::transaction::TransactionState>),
+    /// The rest of an auto-commit statement whose first step stopped: it
+    /// reads on the transaction, snapshot and pin the step took, and commits
+    /// as an auto-commit statement does.
+    Rest(Box<RestState>),
+}
+
+/// What one run of a statement's plan came to.
+enum Attempt {
+    /// It ran: its rows, writes, parked transaction and time in microseconds.
+    Ran(
+        Vec<Row>,
+        WriteStats,
+        Option<coordinode_storage::engine::transaction::TransactionState>,
+        u64,
+    ),
+    /// A first step stopped; the rest goes on from this.
+    Stopped(Box<RestState>),
+}
+
+/// What the rest of a stopped statement reads on: what its first step took.
+struct RestState {
+    state: coordinode_storage::engine::transaction::TransactionState,
+    named_read_ts: Option<i64>,
+    valid_now: i64,
+    /// Held without a break from the first step to the end of the rest.
+    retention_pin: Option<coordinode_storage::engine::coordinator::SnapshotPin>,
+    scan: Option<coordinode_query::executor::runner::SuspendedScan>,
+    /// The plan before its parameters were bound, kept for the advisor.
+    advised: Option<planner::logical::LogicalPlan>,
+    /// How long the first step ran, counted into the statement's time.
+    ran_us: u64,
+}
+
+/// The rest of a statement whose [first step](Database::execute_cypher_shared_first_step)
+/// stopped before work it does not bound. It runs on the same plan,
+/// snapshot, budget and slot-holding caller, from where the step stopped,
+/// through [`Database::run_rest`]; nothing it read is read again.
+pub struct StatementRest {
+    plan: planner::logical::LogicalPlan,
+    canonical: String,
+    fingerprint: u64,
+    build_wait: Option<Duration>,
+    /// The call site the statement is recorded at; `None` when not recorded.
+    recorded: Option<Option<SourceContext>>,
+    session: QuerySession,
+    rest: RestState,
+}
+
+impl std::fmt::Debug for StatementRest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StatementRest")
+            .field("fingerprint", &self.fingerprint)
+            .finish_non_exhaustive()
+    }
+}
+
+/// What a statement's first step came to.
+#[derive(Debug)]
+pub enum FirstStep {
+    /// The statement ran whole within the step.
+    Done(CypherResult),
+    /// It stopped before work the step does not bound; the rest runs on.
+    Rest(StatementRest),
 }
 
 /// Embedded database instance.
@@ -3111,7 +3178,75 @@ impl Database {
         source: Option<&SourceContext>,
         options: &StatementOptions,
     ) -> Result<CypherResult, DatabaseError> {
-        self.shared_statement(query, params, source, options, None)
+        self.shared_statement(query, params, source, options, None, None)
+    }
+
+    /// [`Self::execute_cypher_shared_with`] run as a first step, for a caller
+    /// that must not be held by work it cannot bound: an exact index read
+    /// takes at most one batch of entries here, and work no such batch
+    /// bounds (more entries, a scan of the label's records, a read of
+    /// history, any operator but projections and limits over the index read)
+    /// is not started. [`FirstStep::Rest`] then carries the statement on;
+    /// its caller runs it through [`Self::run_rest`] wherever it runs long
+    /// work.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::execute_cypher_shared_with`].
+    pub fn execute_cypher_shared_first_step(
+        &self,
+        query: &str,
+        params: Option<std::collections::HashMap<String, coordinode_core::graph::types::Value>>,
+        source: Option<&SourceContext>,
+        options: &StatementOptions,
+    ) -> Result<FirstStep, DatabaseError> {
+        let mut stopped = None;
+        let result =
+            self.shared_statement(query, params, source, options, None, Some(&mut stopped))?;
+        Ok(match stopped {
+            Some(rest) => FirstStep::Rest(*rest),
+            None => FirstStep::Done(result),
+        })
+    }
+
+    /// Run the rest of a statement whose first step stopped, on the plan,
+    /// snapshot, pin and budget the step took, from where it stopped.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::execute_cypher_shared_with`].
+    pub fn run_rest(&self, rest: StatementRest) -> Result<CypherResult, DatabaseError> {
+        let StatementRest {
+            plan,
+            canonical,
+            fingerprint,
+            build_wait,
+            recorded,
+            session,
+            rest,
+        } = rest;
+        let advice = match &recorded {
+            Some(source) => Advice::Record(source.as_ref()),
+            None => Advice::Skip,
+        };
+        self.run_plan(
+            Statement {
+                plan,
+                canonical: &canonical,
+                fingerprint,
+                build_wait,
+                optimized: true,
+                point: None,
+            },
+            advice,
+            None,
+            &session,
+            TxnMode::Rest(Box::new(rest)),
+            &mut None,
+            None,
+            None,
+        )
+        .map(|(rows, write_stats, _)| CypherResult { rows, write_stats })
     }
 
     /// [`Self::execute_cypher_shared_with`], also returning the snapshot the
@@ -3131,7 +3266,8 @@ impl Database {
         options: &StatementOptions,
     ) -> Result<(CypherResult, ReadHold), DatabaseError> {
         let mut hold = ReadHold::default();
-        let result = self.shared_statement(query, params, source, options, Some(&mut hold))?;
+        let result =
+            self.shared_statement(query, params, source, options, Some(&mut hold), None)?;
         Ok((result, hold))
     }
 
@@ -3142,6 +3278,7 @@ impl Database {
         source: Option<&SourceContext>,
         options: &StatementOptions,
         read_hold: Option<&mut ReadHold>,
+        stopped: Option<&mut Option<Box<StatementRest>>>,
     ) -> Result<CypherResult, DatabaseError> {
         // A read protected until a commit needs a transaction to commit; an
         // autonomous statement commits itself and protects nothing beyond.
@@ -3193,6 +3330,7 @@ impl Database {
             TxnMode::AutoCommit,
             &mut None,
             read_hold,
+            stopped,
         )
         .map(|(rows, write_stats, _)| CypherResult { rows, write_stats })
     }
@@ -3426,6 +3564,7 @@ impl Database {
                 .resolve(&|name| self.procedures().writes(name)),
             aligned: cached.plan.read_consistency.requires_aligned_view(),
             inspects_this_member: cached.plan.root.inspects_this_member(),
+            index_point_shape: cached.point.is_some(),
         })
     }
 
@@ -3515,7 +3654,16 @@ impl Database {
         ),
         DatabaseError,
     > {
-        self.execute_cypher_held(query, advice, params, session, txn_mode, scan_paging, None)
+        self.execute_cypher_held(
+            query,
+            advice,
+            params,
+            session,
+            txn_mode,
+            scan_paging,
+            None,
+            None,
+        )
     }
 
     /// [`Self::execute_cypher_impl`], handing the pin on the snapshot the
@@ -3530,6 +3678,7 @@ impl Database {
         txn_mode: TxnMode,
         scan_paging: &mut Option<ScanPaging>,
         read_hold: Option<&mut ReadHold>,
+        stopped: Option<&mut Option<Box<StatementRest>>>,
     ) -> Result<
         (
             Vec<Row>,
@@ -3578,6 +3727,7 @@ impl Database {
             txn_mode,
             scan_paging,
             read_hold,
+            stopped,
         )
     }
 
@@ -3588,6 +3738,11 @@ impl Database {
     /// `read_hold`, when given, receives the pin on the snapshot the
     /// statement read, so its history stays readable after the statement
     /// returns, for as long as the caller keeps it.
+    ///
+    /// `stopped`, when given, runs an auto-commit statement as a
+    /// [first step](coordinode_query::executor::runner::StatementStep::First):
+    /// one that stops before work the step does not bound returns no rows
+    /// and leaves its rest there.
     #[allow(clippy::too_many_arguments)]
     fn run_plan(
         &self,
@@ -3595,9 +3750,10 @@ impl Database {
         advice: Advice<'_>,
         params: Option<std::collections::HashMap<String, coordinode_core::graph::types::Value>>,
         session: &QuerySession,
-        txn_mode: TxnMode,
+        mut txn_mode: TxnMode,
         scan_paging: &mut Option<ScanPaging>,
         mut read_hold: Option<&mut ReadHold>,
+        stopped: Option<&mut Option<Box<StatementRest>>>,
     ) -> Result<
         (
             Vec<Row>,
@@ -3682,6 +3838,13 @@ impl Database {
             }
             plan.substitute_params(p);
         }
+        // The rest of a stopped statement runs its bound plan: what the
+        // advisor keeps is the plan its first step kept.
+        let mut ran_before_us = 0;
+        if let TxnMode::Rest(rest) = &mut txn_mode {
+            advised = rest.advised.take();
+            ran_before_us = rest.ran_us;
+        }
         #[cfg(feature = "stage-timing")]
         coordinode_storage::stage_timing::record("embed.plan", planning);
 
@@ -3694,21 +3857,25 @@ impl Database {
             && session.snapshot_read_ts.is_none()
             && scan_paging.is_none();
         let interactive = matches!(txn_mode, TxnMode::Interactive(_));
-        let causal_after_ts = self.prepare_causal_read(
-            &session.causal,
-            Some(&session.budget),
-            session.read_concern.is_durable(),
-        )?;
+        // Only an auto-commit statement whose rows go back whole runs as a
+        // first step: a cursor page or a held snapshot carries on with its
+        // caller.
+        let first_step = stopped.is_some()
+            && matches!(txn_mode, TxnMode::AutoCommit)
+            && scan_paging.is_none()
+            && read_hold.is_none();
+        // The rest's causal bound was met when its first step took the view.
+        let causal_after_ts = if matches!(txn_mode, TxnMode::Rest(_)) {
+            None
+        } else {
+            self.prepare_causal_read(
+                &session.causal,
+                Some(&session.budget),
+                session.read_concern.is_durable(),
+            )?
+        };
         let mut txn_mode = Some(txn_mode);
-        let mut attempt_once = |txn_mode: TxnMode| -> Result<
-            (
-                Vec<Row>,
-                WriteStats,
-                Option<coordinode_storage::engine::transaction::TransactionState>,
-                u64,
-            ),
-            DatabaseError,
-        > {
+        let mut attempt_once = |mut txn_mode: TxnMode| -> Result<Attempt, DatabaseError> {
             // MVCC enabled: all reads use snapshot isolation at start_ts,
             // all writes are buffered and flushed atomically through the
             // ProposalPipeline at commit_ts.
@@ -3726,11 +3893,18 @@ impl Database {
             // The timestamp a snapshot read concern names, which the executor
             // treats like `AS OF TIMESTAMP`.
             let mut named_read_ts: Option<i64> = None;
+            // The rest of a stopped statement takes the pin and the named
+            // timestamp of its first step, held without a break.
+            if let TxnMode::Rest(rest) = &mut txn_mode {
+                retention_pin = rest.retention_pin.take();
+                named_read_ts = rest.named_read_ts;
+            }
             let read_ts = match &txn_mode {
                 // Interactive transaction: every statement reuses the pinned
                 // start_ts so all reads resolve against the same snapshot
                 // (repeatable read across the transaction).
                 TxnMode::Interactive(state) => state.read_ts(),
+                TxnMode::Rest(rest) => rest.state.read_ts(),
                 TxnMode::AutoCommit if session.read_concern == ReadConcernLevel::Snapshot => {
                     // One-shot snapshot read; already captured into the
                     // session (Database.snapshot_read_ts was taken when
@@ -3804,6 +3978,7 @@ impl Database {
             // began, which its attempt timestamp can be past.
             let view = match &txn_mode {
                 TxnMode::Interactive(state) => state.snapshot().unwrap_or(read_ts.as_raw()),
+                TxnMode::Rest(rest) => rest.state.snapshot().unwrap_or(read_ts.as_raw()),
                 TxnMode::AutoCommit => read_ts.as_raw(),
             };
             // A causal bound above what the view holds is not met here: the
@@ -3830,7 +4005,7 @@ impl Database {
             }
             // Held to the end of the statement, or by the caller that asked
             // for it, which keeps it at least that long.
-            let _retention_pin = match read_hold.as_deref_mut() {
+            let retention_hold = match read_hold.as_deref_mut() {
                 Some(hold) => {
                     hold.pin = retention_pin.take();
                     None
@@ -3841,12 +4016,32 @@ impl Database {
             // the resumed parked state for an interactive statement. `interactive`
             // drives the no-commit execution + state extraction below.
             let interactive = matches!(txn_mode, TxnMode::Interactive(_));
+            // The rest of a stopped statement goes on from where it stopped,
+            // at the valid-time instant its first step read at.
+            let mut resumed: Option<(
+                Option<coordinode_query::executor::runner::SuspendedScan>,
+                i64,
+            )> = None;
             let txn = match txn_mode {
                 TxnMode::Interactive(state) => {
                     coordinode_storage::engine::transaction::Transaction::resume(
                         &self.engine,
                         Some(&self.oracle),
                         *state,
+                    )
+                }
+                TxnMode::Rest(rest) => {
+                    let RestState {
+                        state,
+                        scan,
+                        valid_now,
+                        ..
+                    } = *rest;
+                    resumed = Some((scan, valid_now));
+                    coordinode_storage::engine::transaction::Transaction::resume(
+                        &self.engine,
+                        Some(&self.oracle),
+                        state,
                     )
                 }
                 TxnMode::AutoCommit => {
@@ -3917,9 +4112,15 @@ impl Database {
             // The statement's valid-time NOW. A cursor page keeps the instant of
             // the cursor's first page, the time its snapshot was pinned at, so
             // pages read one timeline projection however long the client takes.
-            let valid_now = match (scan_paging.as_ref(), session.snapshot_read_ts) {
-                (Some(_), Some(pinned)) => i64::try_from(pinned).unwrap_or(i64::MAX),
+            let valid_now = match (&resumed, scan_paging.as_ref(), session.snapshot_read_ts) {
+                (Some((_, now)), _, _) => *now,
+                (None, Some(_), Some(pinned)) => i64::try_from(pinned).unwrap_or(i64::MAX),
                 _ => coordinode_query::executor::runner::wall_clock_us(),
+            };
+            let step = match resumed {
+                Some((scan, _)) => coordinode_query::executor::runner::StatementStep::Rest(scan),
+                None if first_step => coordinode_query::executor::runner::StatementStep::First,
+                None => coordinode_query::executor::runner::StatementStep::Whole,
             };
             let mut ctx = ExecutionContext {
                 engine: &self.engine,
@@ -3975,6 +4176,7 @@ impl Database {
                 budget: Arc::clone(&session.budget),
                 // Set from the plan when it starts.
                 unaccounted_operator: None,
+                step,
                 txn,
                 vector_consistency: plan.vector_consistency,
                 vector_overfetch_factor: 1.2,
@@ -4014,10 +4216,33 @@ impl Database {
             let start = Instant::now();
             // Auto-commit flushes the statement's writes; an interactive statement
             // leaves them buffered on the transaction for COMMIT to flush later.
-            let results = if interactive {
-                execute_no_commit(&plan, &mut ctx)?
+            let ran = if interactive {
+                execute_no_commit(&plan, &mut ctx)
             } else {
-                execute(&plan, &mut ctx)?
+                execute(&plan, &mut ctx)
+            };
+            let results = match ran {
+                // A first step stopped before work it does not bound: its
+                // transaction, pin and the read it left go on in the rest,
+                // nothing of it read again. A read writes nothing to commit.
+                Err(ExecutionError::Suspended) => {
+                    let scan = match std::mem::take(&mut ctx.step) {
+                        coordinode_query::executor::runner::StatementStep::Stopped(scan) => scan,
+                        _ => None,
+                    };
+                    let state = ctx.txn.take_state();
+                    drop(ctx);
+                    return Ok(Attempt::Stopped(Box::new(RestState {
+                        state,
+                        named_read_ts,
+                        valid_now,
+                        retention_pin: retention_hold,
+                        scan,
+                        advised: None,
+                        ran_us: start.elapsed().as_micros() as u64,
+                    })));
+                }
+                ran => ran?,
             };
             // Park the (uncommitted) transaction state so the caller can re-hold it
             // for the next statement of an interactive transaction. `take_state`
@@ -4042,12 +4267,14 @@ impl Database {
             // page's resume token.
             *scan_paging = ctx.scan_paging.clone();
             drop(ctx);
-            Ok((results, write_stats, out_state, duration_us))
+            // Held to here: the statement's whole read.
+            drop(retention_hold);
+            Ok(Attempt::Ran(results, write_stats, out_state, duration_us))
         };
 
         let mut attempt = 1;
         let mut backoff = self.autocommit_backoff;
-        let (results, write_stats, out_state, duration_us) = loop {
+        let attempted = loop {
             let mode = txn_mode.take().unwrap_or(TxnMode::AutoCommit);
             #[cfg(feature = "stage-timing")]
             let attempting = Instant::now();
@@ -4087,6 +4314,29 @@ impl Database {
                     attempt += 1;
                 }
                 outcome => break outcome?,
+            }
+        };
+        let (results, write_stats, out_state, duration_us) = match attempted {
+            Attempt::Ran(results, write_stats, out_state, duration_us) => {
+                // The rest of a stopped statement counts its first step's time.
+                (results, write_stats, out_state, duration_us + ran_before_us)
+            }
+            Attempt::Stopped(mut rest) => {
+                // The rest runs the plan bound here and is recorded once, when
+                // it has run.
+                rest.advised = advised;
+                if let Some(slot) = stopped {
+                    *slot = Some(Box::new(StatementRest {
+                        plan,
+                        canonical: canonical.to_owned(),
+                        fingerprint: fp,
+                        build_wait: hinted_build_wait,
+                        recorded: recorded.map(|source| source.cloned()),
+                        session: session.clone(),
+                        rest: *rest,
+                    }));
+                }
+                return Ok((Vec::new(), WriteStats::default(), None));
             }
         };
         let had_mutations = write_stats.has_mutations();
