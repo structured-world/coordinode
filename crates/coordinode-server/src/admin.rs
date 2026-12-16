@@ -207,10 +207,7 @@ fn copy_endpoints(
     if backup.exists() {
         return Err(format!("backup {} already exists", backup.display()).into());
     }
-    let absolute = |path: &std::path::Path| {
-        std::path::absolute(path).map_err(|e| format!("resolve {}: {e}", path.display()))
-    };
-    let target = absolute(backup)?;
+    let target = canonical_target(backup)?;
     for endpoint in &config.endpoints {
         let source = std::fs::canonicalize(&endpoint.path)
             .map_err(|e| format!("endpoint {}: {e}", endpoint.path.display()))?;
@@ -229,6 +226,70 @@ fn copy_endpoints(
     Ok(())
 }
 
+/// `path`, which does not exist yet, in the same canonical form as an
+/// endpoint's canonical path: its nearest existing ancestor canonicalized
+/// (links resolved, Windows' `\\?\` form), the parts still to be created
+/// joined to it. A `..` among those parts cannot be resolved without the
+/// directory it names, so it is refused.
+fn canonical_target(
+    path: &std::path::Path,
+) -> Result<std::path::PathBuf, Box<dyn std::error::Error>> {
+    let absolute =
+        std::path::absolute(path).map_err(|e| format!("resolve {}: {e}", path.display()))?;
+    let mut existing = absolute.as_path();
+    let mut missing = Vec::new();
+    while !existing.exists() {
+        let Some(name) = existing.file_name() else {
+            return Err(format!("resolve {}: no existing ancestor", path.display()).into());
+        };
+        missing.push(name.to_owned());
+        existing = existing
+            .parent()
+            .ok_or_else(|| format!("resolve {}: no existing ancestor", path.display()))?;
+    }
+    if absolute.strip_prefix(existing).is_ok_and(|rest| {
+        rest.components()
+            .any(|c| c == std::path::Component::ParentDir)
+    }) {
+        return Err(format!(
+            "backup {}: `..` in a part still to be created",
+            path.display()
+        )
+        .into());
+    }
+    let mut canonical = std::fs::canonicalize(existing)
+        .map_err(|e| format!("resolve {}: {e}", existing.display()))?;
+    canonical.extend(missing.iter().rev());
+    Ok(canonical)
+}
+
+/// Copy the file `from` to the new file `to`, its permissions kept, and sync
+/// it through the handle it was written with: a file whose copy may not be
+/// opened for writing again (read-only) is synced all the same, and Windows
+/// flushes only a handle with write access.
+fn copy_file(
+    from: &std::path::Path,
+    to: &std::path::Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut input =
+        std::fs::File::open(from).map_err(|e| format!("open {}: {e}", from.display()))?;
+    let mut output = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(to)
+        .map_err(|e| format!("create {}: {e}", to.display()))?;
+    std::io::copy(&mut input, &mut output).map_err(|e| format!("copy {}: {e}", from.display()))?;
+    let permissions = input
+        .metadata()
+        .map_err(|e| format!("read {}: {e}", from.display()))?
+        .permissions();
+    output
+        .set_permissions(permissions)
+        .and_then(|()| output.sync_all())
+        .map_err(|e| format!("sync {}: {e}", to.display()))?;
+    Ok(())
+}
+
 /// Copy the directory `from` to `to`, files synced, directories created.
 fn copy_tree(
     from: &std::path::Path,
@@ -242,15 +303,7 @@ fn copy_tree(
         if kind.is_dir() {
             copy_tree(&source, &target)?;
         } else if kind.is_file() {
-            std::fs::copy(&source, &target)
-                .map_err(|e| format!("copy {}: {e}", source.display()))?;
-            // Opened for writing: Windows flushes only a handle with write
-            // access.
-            std::fs::OpenOptions::new()
-                .write(true)
-                .open(&target)
-                .and_then(|file| file.sync_all())
-                .map_err(|e| format!("sync {}: {e}", target.display()))?;
+            copy_file(&source, &target)?;
         } else {
             return Err(format!("{} is neither a file nor a directory", source.display()).into());
         }

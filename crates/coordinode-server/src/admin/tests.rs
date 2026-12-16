@@ -44,6 +44,107 @@ fn a_reset_backup_copies_a_data_directory_whole() {
     assert!(to.join("empty").is_dir());
 }
 
+/// A backup path that reaches into an endpoint through another spelling of
+/// it (a symbolic link on its way; on Windows the `\\?\` form canonical
+/// paths take) still lies inside that endpoint: the backup is refused before
+/// anything is created, instead of copying the endpoint into itself until the
+/// disk fills.
+#[cfg(unix)]
+#[test]
+fn a_reset_backup_inside_an_endpoint_through_a_link_is_refused_before_it_starts() {
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("data");
+    std::fs::create_dir_all(data.join("oplog/0")).unwrap();
+    std::fs::write(data.join("oplog/0/segment.bin"), b"segment").unwrap();
+    let link = root.path().join("link");
+    std::os::unix::fs::symlink(&data, &link).unwrap();
+    let backup = link.join("backup");
+
+    let refused = super::copy_endpoints(&single_endpoint(&data), &backup);
+
+    assert!(refused.is_err(), "a backup inside its endpoint is refused");
+    assert!(
+        !data.join("backup").exists(),
+        "nothing is created before the refusal"
+    );
+}
+
+/// A backup path written plainly inside an endpoint is refused before
+/// anything is created, on every platform: on Windows the endpoint's
+/// canonical path takes the `\\?\` form a plain absolute path lacks, and on
+/// macOS the temporary directory itself sits behind a link.
+#[test]
+fn a_reset_backup_inside_an_endpoint_is_refused_before_it_starts() {
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("data");
+    std::fs::create_dir_all(data.join("oplog/0")).unwrap();
+    std::fs::write(data.join("oplog/0/segment.bin"), b"segment").unwrap();
+    let backup = data.join("nested").join("backup");
+
+    let refused = super::copy_endpoints(&single_endpoint(&data), &backup);
+
+    assert!(refused.is_err(), "a backup inside its endpoint is refused");
+    assert!(
+        !data.join("nested").exists(),
+        "nothing is created before the refusal"
+    );
+}
+
+/// A read-only file is backed up like any other, read-only still, its copy
+/// synced through the handle that wrote it.
+#[test]
+fn a_reset_backup_copies_a_read_only_file() {
+    let root = tempfile::tempdir().unwrap();
+    let from = root.path().join("data");
+    std::fs::create_dir_all(&from).unwrap();
+    let file = from.join("sealed.bin");
+    std::fs::write(&file, b"sealed").unwrap();
+    let mut permissions = std::fs::metadata(&file).unwrap().permissions();
+    permissions.set_readonly(true);
+    std::fs::set_permissions(&file, permissions).unwrap();
+    let to = root.path().join("backup");
+
+    super::copy_tree(&from, &to).expect("a read-only file is copied");
+
+    let copied = to.join("sealed.bin");
+    assert_eq!(std::fs::read(&copied).unwrap(), b"sealed");
+    assert!(std::fs::metadata(&copied).unwrap().permissions().readonly());
+    // The temporary directory's removal needs its files writable on Windows.
+    for path in [&file, &copied] {
+        let mut writable = std::fs::metadata(path).unwrap().permissions();
+        #[expect(
+            clippy::permissions_set_readonly_false,
+            reason = "a test's own files, made removable"
+        )]
+        writable.set_readonly(false);
+        std::fs::set_permissions(path, writable).unwrap();
+    }
+}
+
+/// A file only its owner may read (0444) is backed up like any other, its
+/// mode kept, the copy still synced.
+#[cfg(unix)]
+#[test]
+fn a_reset_backup_copies_a_read_only_file_and_keeps_its_mode() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let from = root.path().join("data");
+    std::fs::create_dir_all(&from).unwrap();
+    let file = from.join("sealed.bin");
+    std::fs::write(&file, b"sealed").unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o444)).unwrap();
+    let to = root.path().join("backup");
+
+    super::copy_tree(&from, &to).expect("a read-only file is copied");
+
+    let copied = to.join("sealed.bin");
+    assert_eq!(std::fs::read(&copied).unwrap(), b"sealed");
+    assert_eq!(
+        std::fs::metadata(&copied).unwrap().permissions().mode() & 0o777,
+        0o444
+    );
+}
+
 #[test]
 fn uncompressed_input_passes_through() {
     let plain = b"{\"type\":\"node\"}\n";
