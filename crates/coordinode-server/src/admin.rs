@@ -273,16 +273,13 @@ fn copy_file(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut input =
         std::fs::File::open(from).map_err(|e| format!("open {}: {e}", from.display()))?;
-    let mut output = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(to)
-        .map_err(|e| format!("create {}: {e}", to.display()))?;
-    std::io::copy(&mut input, &mut output).map_err(|e| format!("copy {}: {e}", from.display()))?;
     let permissions = input
         .metadata()
         .map_err(|e| format!("read {}: {e}", from.display()))?
         .permissions();
+    let mut output =
+        create_copy(to, &permissions).map_err(|e| format!("create {}: {e}", to.display()))?;
+    std::io::copy(&mut input, &mut output).map_err(|e| format!("copy {}: {e}", from.display()))?;
     output
         .set_permissions(permissions)
         .and_then(|()| output.sync_all())
@@ -290,12 +287,45 @@ fn copy_file(
     Ok(())
 }
 
+/// Create the new file `to` for a copy of a file with `permissions`: on Unix
+/// with the source's mode from the start, so a copy cut short is no more
+/// readable to other local users than its source.
+fn create_copy(
+    to: &std::path::Path,
+    permissions: &std::fs::Permissions,
+) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        options.mode(permissions.mode() & 0o7777);
+    }
+    #[cfg(not(unix))]
+    let _ = permissions;
+    options.open(to)
+}
+
 /// Copy the directory `from` to `to`, files synced, directories created.
 fn copy_tree(
     from: &std::path::Path,
     to: &std::path::Path,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    std::fs::create_dir_all(to).map_err(|e| format!("create {}: {e}", to.display()))?;
+    let permissions = std::fs::metadata(from)
+        .map_err(|e| format!("read {}: {e}", from.display()))?
+        .permissions();
+    // On Unix with the source's mode from the start: a private data
+    // directory does not become reachable to other local users in its copy.
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        builder.mode(permissions.mode() & 0o7777);
+    }
+    builder
+        .create(to)
+        .map_err(|e| format!("create {}: {e}", to.display()))?;
     for item in std::fs::read_dir(from).map_err(|e| format!("list {}: {e}", from.display()))? {
         let item = item?;
         let kind = item.file_type()?;
@@ -308,6 +338,10 @@ fn copy_tree(
             return Err(format!("{} is neither a file nor a directory", source.display()).into());
         }
     }
+    // The source's exact mode, once its entries are in (the umask may have
+    // narrowed it at creation; a read-only source directory takes no entries).
+    std::fs::set_permissions(to, permissions)
+        .map_err(|e| format!("set the mode of {}: {e}", to.display()))?;
     // Windows has no directory sync (a directory does not open as a file
     // there); the entries are as durable as the file system makes them.
     #[cfg(unix)]

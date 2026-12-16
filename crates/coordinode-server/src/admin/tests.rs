@@ -121,8 +121,56 @@ fn a_reset_backup_copies_a_read_only_file() {
     }
 }
 
-/// A file only its owner may read (0444) is backed up like any other, its
-/// mode kept, the copy still synced.
+/// A copy of a file only its owner may read (0600) exists with that mode
+/// from the moment it is created: the bytes it holds when the copy fails
+/// part-way are no more readable to other local users than the source's.
+#[cfg(unix)]
+#[test]
+fn a_reset_backups_partial_copy_is_no_more_readable_than_its_source() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let copy = root.path().join("partial.bin");
+
+    let created = super::create_copy(&copy, &std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    // Created, nothing written yet: what a copy that fails at once leaves.
+    drop(created);
+    assert_eq!(
+        std::fs::metadata(&copy).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+}
+
+/// A data directory only its owner may enter (0700) is backed up into a
+/// directory with the same mode: the backup's files are not reachable by
+/// other local users through it.
+#[cfg(unix)]
+#[test]
+fn a_reset_backup_keeps_a_private_directorys_mode() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let from = root.path().join("data");
+    std::fs::create_dir_all(from.join("oplog")).unwrap();
+    std::fs::write(from.join("oplog/segment.bin"), b"segment").unwrap();
+    for dir in [&from, &from.join("oplog")] {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let to = root.path().join("backup");
+
+    super::copy_tree(&from, &to).expect("a private directory is copied");
+
+    for dir in [&to, &to.join("oplog")] {
+        assert_eq!(
+            std::fs::metadata(dir).unwrap().permissions().mode() & 0o777,
+            0o700,
+            "{}",
+            dir.display()
+        );
+    }
+}
+
+/// A file every user may read but none may write (0444) is backed up like
+/// any other, its mode kept, the copy still synced.
 #[cfg(unix)]
 #[test]
 fn a_reset_backup_copies_a_read_only_file_and_keeps_its_mode() {
