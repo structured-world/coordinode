@@ -656,10 +656,6 @@ impl ReadFence {
                     .ok_or(ReadFenceError::WaitUnrepresentable(wait))
             })
             .transpose()?;
-        // What is applied now counts as seen before the bounds are looked at,
-        // so a wait for the applies wakes on one applied after that look and
-        // not on one the look already took in.
-        self.applied_rx.borrow_and_update();
         loop {
             let missing = match self.causal_gap(after_ts, after_position).await? {
                 Ok(bound) => {
@@ -731,17 +727,20 @@ impl ReadFence {
                 .is_some()
                 .then(|| pending.complete_at(ts))
         });
-        match withdrawn {
-            Some(withdrawn) => tokio::time::timeout_at(deadline, withdrawn).await.is_ok(),
-            // No commit at or below `ts` is in flight, so only an apply can
-            // raise the cut from here, and one applied after this look wakes
-            // the receiver.
-            None if self.complete_through().is_some_and(|through| through >= ts) => true,
-            None => matches!(
-                tokio::time::timeout_at(deadline, self.applied_rx.changed()).await,
-                Ok(Ok(()))
-            ),
+        if let Some(withdrawn) = withdrawn {
+            return tokio::time::timeout_at(deadline, withdrawn).await.is_ok();
         }
+        // No commit at or below `ts` is in flight, so only an apply can raise
+        // the cut from here. Marked as seen before the look below, an apply
+        // the look missed still wakes the wait, and one it took in does not.
+        self.applied_rx.mark_unchanged();
+        if self.complete_through().is_some_and(|through| through >= ts) {
+            return true;
+        }
+        matches!(
+            tokio::time::timeout_at(deadline, self.applied_rx.changed()).await,
+            Ok(Ok(()))
+        )
     }
 
     /// The commit timestamp bound the causal bounds amount to when they are

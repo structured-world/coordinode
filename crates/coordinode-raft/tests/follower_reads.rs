@@ -742,6 +742,7 @@ async fn leader_with_a_closed_write(
 async fn a_commit_withdrawn_before_the_causal_wait_chooses_does_not_strand_it() {
     let (_dir, engine, node, bound) = leader_with_a_closed_write(b"withdraw:early").await;
     let held = engine.pending_commits().admit_direct(|| bound);
+    let applied_before = node.read_fence().applied_index();
 
     // The wait signals once it has seen the bound not closed, then holds
     // until the test has withdrawn the commit.
@@ -768,6 +769,12 @@ async fn a_commit_withdrawn_before_the_causal_wait_chooses_does_not_strand_it() 
         .await
         .expect("the wait ends with no apply after the withdrawal")
         .expect("waiter task");
+    // A late apply in the window would wake any wait and hide the defect.
+    assert_eq!(
+        node.read_fence().applied_index(),
+        applied_before,
+        "nothing applied while the wait was decided"
+    );
     assert_eq!(met.expect("the bound is met"), Some(bound));
     assert!(
         released.elapsed() < Duration::from_secs(2),
