@@ -6756,6 +6756,143 @@ fn a_session_hot_key_read_hands_its_rest_to_the_pool_and_leaves_its_worker_free(
     });
 }
 
+/// The rest of a Session read that has started on the pool, its client gone
+/// over the transport with no deadline: the session throws the read's cancel
+/// without holding the runtime's one worker while the rest runs, so a
+/// neighbouring command answers before the rest lets go. The read's slot
+/// stays held until the rest has left, and is free then. A watchdog thread
+/// outside the runtime lets the rest go after ten seconds, so a worker held
+/// by the cancel fails the test instead of hanging it.
+#[test]
+fn a_started_rest_whose_session_client_leaves_holds_no_worker() {
+    use crate::proto::session::{
+        ClientFrame, Execute, client_frame, session_service_client::SessionServiceClient,
+    };
+    use coordinode_session::{CommandSlots, SessionRegistry, SlotCount};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let runtime = one_worker_one_blocking_thread();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let database = Arc::new(RwLock::new(
+        Database::open(dir.path()).expect("open database"),
+    ));
+    runtime.block_on(async {
+        let seeded = Arc::clone(&database);
+        tokio::task::spawn_blocking(move || {
+            seed_keyed(&seeded);
+            seed_hot(&seeded);
+        })
+        .await
+        .expect("seed");
+        let rest_stop = Arc::new(crate::services::statement::tests::Stop::default());
+        rest_stop.linger.store(true, Ordering::SeqCst);
+        let _open_on_drop = OpenOnDrop(Arc::clone(&rest_stop));
+        let two = SlotCount::new(2).expect("two slots");
+        let slots = CommandSlots::new(two, two, 4);
+        let executor = crate::services::statement::StatementExecutor::new(Arc::clone(&database))
+            .with_command_slots(slots.clone())
+            .stopping_rests_at(Arc::clone(&rest_stop));
+        let unary = CypherServiceImpl::from_executor(executor.clone());
+        let sessions =
+            crate::services::session::SessionSvc::new(executor, Arc::new(SessionRegistry::new()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(
+                    crate::proto::session::session_service_server::SessionServiceServer::new(
+                        sessions,
+                    ),
+                )
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
+                .await
+                .expect("serve");
+        });
+
+        let mut client = SessionServiceClient::connect(format!("http://{addr}"))
+            .await
+            .expect("connect");
+        let (send, outgoing) = tokio::sync::mpsc::channel(4);
+        let frames = client
+            .session(coordinode_test_fixtures::client::named(
+                tokio_stream::wrappers::ReceiverStream::new(outgoing),
+            ))
+            .await
+            .expect("session")
+            .into_inner();
+        send.send(ClientFrame {
+            request_id: 1,
+            op: Some(client_frame::Op::Execute(Execute {
+                query: "MATCH (n:Keyed {key: 'hot'}) RETURN n.key AS key, n.r AS r, \
+                        n.payload AS payload"
+                    .to_owned(),
+                ..Execute::default()
+            })),
+        })
+        .await
+        .expect("send");
+        within_five_seconds("the hot read's rest started on the pool", || {
+            rest_stop.reached.load(Ordering::SeqCst) == 1
+        })
+        .await;
+
+        // Outside the runtime: lets the rest go if the test cannot.
+        let fired = Arc::new(AtomicBool::new(false));
+        let (disarm, armed) = std::sync::mpsc::channel::<()>();
+        let watchdog = {
+            let (stop, fired) = (Arc::clone(&rest_stop), Arc::clone(&fired));
+            std::thread::spawn(move || {
+                if armed
+                    .recv_timeout(std::time::Duration::from_secs(10))
+                    .is_err()
+                {
+                    fired.store(true, Ordering::SeqCst);
+                    stop.open();
+                }
+            })
+        };
+
+        // The client goes: its stream closes on the wire; no deadline.
+        drop(send);
+        drop(frames);
+        drop(client);
+        within_five_seconds("the started rest saw its cancel", || {
+            rest_stop.saw_cancel.load(Ordering::SeqCst) == 1
+        })
+        .await;
+        let answered = unary
+            .execute_cypher(key_read_request("k1"))
+            .await
+            .expect("the neighbour's read")
+            .into_inner();
+        assert!(
+            !fired.load(Ordering::SeqCst),
+            "the neighbour answered only once the watchdog let the rest go"
+        );
+        assert_all_of_k1(unary_rows(&answered));
+        assert!(
+            {
+                let first = slots.take();
+                let second = slots.take();
+                !(first.is_some() && second.is_some())
+            },
+            "the started rest holds its slot until it has left"
+        );
+
+        rest_stop.open();
+        within_five_seconds("the rest's slot is free once it has left", || {
+            let first = slots.take();
+            let second = slots.take();
+            first.is_some() && second.is_some()
+        })
+        .await;
+        disarm.send(()).ok();
+        watchdog.join().expect("watchdog");
+    });
+}
+
 /// A read of a key whose entries fit one batch answers whole in place: no
 /// rest is handed to the pool.
 #[test]

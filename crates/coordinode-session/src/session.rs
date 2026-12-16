@@ -1068,7 +1068,12 @@ async fn execute(
                                 let place = Arc::new(Mutex::new(Some(rest)));
                                 let taken = Arc::clone(&place);
                                 let mut task = tokio::task::spawn_blocking(move || {
-                                    taken.lock().take().map(open)
+                                    // Taken out before it runs: the place's
+                                    // lock is not held while it does, so a
+                                    // cancel looking into the place never
+                                    // waits for the rest to end.
+                                    let rest = taken.lock().take();
+                                    rest.map(open)
                                 });
                                 let joined = tokio::select! {
                                     biased;

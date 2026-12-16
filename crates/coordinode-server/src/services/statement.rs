@@ -69,6 +69,10 @@ pub struct StatementExecutor {
     /// other a read meets, marked as one that may block.
     #[cfg(test)]
     stop: Option<Arc<tests::Stop>>,
+    /// Where the rest of a read that stopped in place stops as it starts on
+    /// the pool, until the test lets it on.
+    #[cfg(test)]
+    rest_stop: Option<Arc<tests::Stop>>,
 }
 
 impl StatementExecutor {
@@ -96,6 +100,8 @@ impl StatementExecutor {
             pool_spawned: Arc::default(),
             #[cfg(test)]
             stop: None,
+            #[cfg(test)]
+            rest_stop: None,
         }
     }
 
@@ -103,6 +109,14 @@ impl StatementExecutor {
     #[cfg(test)]
     pub(crate) fn stopping_at(mut self, stop: Arc<tests::Stop>) -> Self {
         self.stop = Some(stop);
+        self
+    }
+
+    /// Stop the rest of every read that stopped in place at `stop` as it
+    /// starts on the pool.
+    #[cfg(test)]
+    pub(crate) fn stopping_rests_at(mut self, stop: Arc<tests::Stop>) -> Self {
+        self.rest_stop = Some(stop);
         self
     }
 
@@ -166,6 +180,8 @@ impl StatementExecutor {
             pool_spawned: Arc::default(),
             #[cfg(test)]
             stop: None,
+            #[cfg(test)]
+            rest_stop: None,
         })
     }
 
@@ -456,6 +472,10 @@ impl StatementExecutor {
         }
         #[cfg(test)]
         rests_support::RESTS_RUN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        #[cfg(test)]
+        if let Some(stop) = &self.rest_stop {
+            stop.wait(&admitted.options())?;
+        }
         self.observed(
             query,
             || self.writer.run_rest(rest, admitted.deadline),
