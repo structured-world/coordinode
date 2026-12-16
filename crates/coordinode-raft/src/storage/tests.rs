@@ -4057,6 +4057,195 @@ async fn a_hole_the_data_already_holds_past_opens_a_member_alone() {
     LogStore::open(Arc::clone(&engine)).expect("and a restart opens it again");
 }
 
+/// A member alone killed mid-write whose disk then lost the tail of its
+/// newest, unsealed segment below the committed index: entries 1..=6
+/// committed, the data through 2, the bytes of 4..=6 gone. Nothing can
+/// restore them, so the open refuses, as it does for a hole in a sealed
+/// segment; it must not end the log at 3 and go on without them.
+#[tokio::test]
+async fn a_lost_tail_below_the_committed_index_refuses_a_member_alone() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let config = StorageConfig::with_endpoints(vec![EndpointConfig::new(
+        "default",
+        dir.path(),
+        Media::Hdd,
+        Durability::Durable,
+        Tier::Warm,
+    )]);
+    let active = {
+        let engine = Arc::new(StorageEngine::open(&config).expect("open engine"));
+        let active = raft_oplog_dirs(&engine, 0).expect("oplog dirs").active;
+        let mut store = LogStore::open(Arc::clone(&engine)).expect("open store");
+        append_durable(&mut store, (1..=6).map(|i| make_entry(i, 1, "x")).collect()).await;
+        store
+            .save_committed(Some(log_id(1, 6)))
+            .await
+            .expect("committed");
+        store.sync.wait_idle();
+        engine
+            .persist_partition(Partition::Raft)
+            .expect("persist committed");
+        active
+    };
+    data_holds_through(&config, log_id(1, 2));
+    let segment = active.join(format!("oplog-{:020}.bin", 1));
+    let mut bytes = std::fs::read(&segment).expect("read segment");
+    let kept = bytes.len() / 2;
+    bytes[kept..].fill(0);
+    std::fs::write(&segment, &bytes).expect("write segment");
+
+    // The server's open looks for an embedded journal to retire in the same
+    // directory first; that look must leave the consensus log as it found it.
+    assert!(
+        !coordinode_storage::engine::core::Deployment::retire_embedded_journal(&config)
+            .expect("look for a journal"),
+        "a consensus log is no journal to retire"
+    );
+    let engine = Arc::new(StorageEngine::open(&config).expect("reopen engine"));
+    let err = LogStore::open(Arc::clone(&engine))
+        .err()
+        .expect("committed entries the data lacks are gone: the member is refused");
+    assert!(err.to_string().contains("acknowledged"), "{err}");
+}
+
+/// A member alone whose disk lost committed entries its data does not hold:
+/// entries 1..=6 with 5 committed, a hole at 3, the data through 2, a vote
+/// and a member binding. Its log is refused at open, as nothing can restore
+/// what it lost.
+async fn a_member_alone_that_lost_what_its_data_lacks() -> (tempfile::TempDir, StorageConfig) {
+    let (dir, config) = log_with_a_hole_at_3(5).await;
+    data_holds_through(&config, log_id(1, 2));
+    {
+        let engine = Arc::new(StorageEngine::open(&config).expect("reopen engine"));
+        // Opened past the hole only to give the member its vote and binding.
+        let (mut store, _) =
+            LogStore::open_with(Arc::clone(&engine), LostCommitted::CatchUp).expect("open");
+        store.save_vote(&Vote::new(1, 1)).await.expect("vote");
+        store
+            .bind_member(MemberBinding { group: 0, node: 1 })
+            .expect("bind");
+    }
+    (dir, config)
+}
+
+/// The offline reset of a member alone that lost committed entries its data
+/// lacks: the report names the state of the data as the recovery point and
+/// the entries past it as given up, the reset leaves a member that opens with
+/// its log purged and committed one past every index it ever named (so new
+/// entries take no index a position handed out before refers to), and it
+/// keeps opening after a restart.
+#[tokio::test]
+async fn an_offline_reset_reopens_a_member_alone_from_the_state_of_its_data() {
+    let (_dir, config) = a_member_alone_that_lost_what_its_data_lacks().await;
+    {
+        let engine = Arc::new(StorageEngine::open(&config).expect("reopen engine"));
+        let err = LogStore::open(Arc::clone(&engine))
+            .err()
+            .expect("the member is refused before the reset");
+        assert!(err.to_string().contains("index 5"), "{err}");
+    }
+    let engine = StorageEngine::open(&config).expect("reopen engine");
+    let survey = offline_reset::survey(&engine).expect("survey");
+    let plan = offline_reset::plan(&survey).expect("a reset can be made");
+    assert_eq!(plan.recovery_point, log_id(1, 2), "the state of the data");
+    assert_eq!(plan.highest.index, 6, "the last entry a segment holds");
+    assert_eq!(plan.given_up, (3, 6));
+    assert_eq!(plan.held_unapplied, 3, "entries 4..=6 are whole, 3 is not");
+    assert_eq!(plan.floor, log_id(1, 7));
+    offline_reset::apply(&engine, &plan).expect("reset");
+    assert_eq!(
+        offline_reset::survey(&engine)
+            .expect("survey")
+            .segments
+            .len(),
+        0,
+        "no segment is left"
+    );
+    drop(engine);
+
+    for open in ["after the reset", "after a restart"] {
+        let engine = Arc::new(StorageEngine::open(&config).expect("reopen engine"));
+        let mut store = LogStore::open(Arc::clone(&engine)).expect("the member opens");
+        let state = store.get_log_state().await.expect("log state");
+        assert_eq!(state.last_purged_log_id, Some(log_id(1, 7)), "{open}");
+        assert_eq!(state.last_log_id, Some(log_id(1, 7)), "{open}");
+        assert_eq!(
+            store.read_committed().await.expect("committed"),
+            Some(log_id(1, 7)),
+            "{open}"
+        );
+        assert_eq!(
+            applied_point(&engine).expect("applied"),
+            Some(log_id(1, 7)),
+            "the data stands at the floor {open}"
+        );
+    }
+}
+
+/// A reset is refused where its result could not be vouched for, and leaves
+/// the store as it was: another voter holds the log; the data names no
+/// applied point; the data holds everything named; the store changed since
+/// the reset was planned.
+#[tokio::test]
+async fn an_offline_reset_is_refused_where_no_safe_point_exists() {
+    use offline_reset::Refusal;
+
+    let (_dir, config) = a_member_alone_that_lost_what_its_data_lacks().await;
+    let engine = StorageEngine::open(&config).expect("reopen engine");
+    let survey = offline_reset::survey(&engine).expect("survey");
+
+    let unbound = offline_reset::Survey {
+        member: None,
+        ..survey.clone()
+    };
+    assert!(matches!(
+        offline_reset::plan(&unbound),
+        Err(Refusal::NoMember)
+    ));
+    let shared = offline_reset::Survey {
+        voters: vec![1, 2],
+        ..survey.clone()
+    };
+    assert!(matches!(
+        offline_reset::plan(&shared),
+        Err(Refusal::OtherVoters { voters }) if voters == vec![1, 2]
+    ));
+    let unapplied = offline_reset::Survey {
+        applied: None,
+        ..survey.clone()
+    };
+    assert!(matches!(
+        offline_reset::plan(&unapplied),
+        Err(Refusal::NoAppliedPoint)
+    ));
+    let whole = offline_reset::Survey {
+        applied: Some(log_id(1, 6)),
+        ..survey.clone()
+    };
+    assert!(matches!(
+        offline_reset::plan(&whole),
+        Err(Refusal::NothingLost { applied: 6 })
+    ));
+
+    let plan = offline_reset::plan(&survey).expect("a reset can be made");
+    let stale = offline_reset::Plan {
+        floor: log_id(1, 8),
+        ..plan
+    };
+    assert!(matches!(
+        offline_reset::apply(&engine, &stale),
+        Err(Refusal::Changed)
+    ));
+    assert_eq!(
+        offline_reset::survey(&engine)
+            .expect("survey")
+            .segments
+            .len(),
+        survey.segments.len(),
+        "a refused reset removes nothing"
+    );
+}
+
 /// A hole above the committed index lost only entries never acknowledged:
 /// the log reopens ending right before it, and the entries past it are not
 /// part of the log.

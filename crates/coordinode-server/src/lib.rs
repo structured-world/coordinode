@@ -236,48 +236,7 @@ pub(crate) async fn run_with(
             backup,
         } => {
             let _log = logging::init_logging();
-            let config = admin_storage_config(config_path.as_deref(), &data_dir)?;
-            let engine = admin_open_engine(&config)?;
-            let survey = coordinode_raft::storage::offline_reset::survey(&engine)?;
-            println!("member:    {:?}", survey.member);
-            println!(
-                "voters:    {:?} (applied from {:?})",
-                survey.voters, survey.membership_at
-            );
-            println!("vote:      {:?}", survey.vote);
-            println!("committed: {:?}", survey.committed);
-            println!("purged:    {:?}", survey.purged);
-            println!("catch_up:  {:?}", survey.catch_up);
-            println!("applied:   {:?}", survey.applied);
-            for segment in &survey.segments {
-                let first = segment.entries.first();
-                let last = segment.entries.last();
-                // Holes inside one segment: an index not one past the last.
-                let holes = segment
-                    .entries
-                    .windows(2)
-                    .filter(|w| w[1].0 != w[0].0 + 1)
-                    .count();
-                println!(
-                    "segment {} set_aside={} entries={} first={first:?} last={last:?} holes={holes} \
-                     memberships={:?} blanks={:?}",
-                    segment.path.display(),
-                    segment.set_aside,
-                    segment.entries.len(),
-                    segment.memberships,
-                    segment.blanks,
-                );
-            }
-            for (index, ts, key, value) in &survey.record_history {
-                // HLC: wall-clock milliseconds in the upper 48 bits.
-                println!("journal {index} wall_ms={} {key} = {value}", ts >> 16);
-            }
-            if apply {
-                return Err(format!(
-                    "applying a reset is not available yet (backup {backup:?} untouched)"
-                )
-                .into());
-            }
+            admin::run_raft_reset(&data_dir, config_path.as_deref(), apply, backup.as_deref())?;
         }
 
         cli::Command::Serve {

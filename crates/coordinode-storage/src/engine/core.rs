@@ -1137,7 +1137,10 @@ impl Deployment {
                 OplogOp::RaftEntry { .. } | OplogOp::RaftTruncation { .. }
             )
         };
-        match open_log()?.recover_last_entry()? {
+        // Read only: an open would recover a damaged segment of a consensus
+        // log without knowing what that log must keep, and cut away entries
+        // already acknowledged before the log's own open could refuse it.
+        match OplogManager::peek_last_entry(&dir, 0)? {
             None => return Ok(false),
             Some(last) if last.ops.iter().any(consensus) => return Ok(false),
             Some(_) => {}

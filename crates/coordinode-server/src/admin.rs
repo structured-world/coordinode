@@ -77,6 +77,186 @@ pub(crate) fn admin_open_for_reading(
     })
 }
 
+/// `coordinode admin raft reset`: print what a stopped one-member group's
+/// consensus state holds and the reset it allows; with `apply`, copy every
+/// endpoint of the store under `backup`, carry the reset out and open the
+/// member's log to show it opens.
+pub(crate) fn run_raft_reset(
+    data_dir: &str,
+    config_path: Option<&str>,
+    apply: bool,
+    backup: Option<&str>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use coordinode_raft::storage::offline_reset;
+
+    let config = admin_storage_config(config_path, data_dir)?;
+    let survey = {
+        let engine = admin_open_engine(&config)?;
+        offline_reset::survey(&engine)?
+    };
+    print_survey(&survey);
+    let plan = match offline_reset::plan(&survey) {
+        Ok(plan) => plan,
+        Err(refusal) => return Err(format!("no reset: {refusal}").into()),
+    };
+    println!(
+        "recovery point: {:?} (the state the data is in)",
+        plan.recovery_point
+    );
+    println!(
+        "given up:       entries {}..={} ({} of them still whole in a segment, never applied); \
+         their effects are not in the data",
+        plan.given_up.0, plan.given_up.1, plan.held_unapplied
+    );
+    println!(
+        "after reset:    log purged and committed through {:?}; new entries start at {}",
+        plan.floor,
+        plan.floor.index + 1
+    );
+    println!(
+        "change feeds:   a cursor at or below index {} is refused as no longer held; its \
+         consumer reads a snapshot again",
+        plan.floor.index
+    );
+    println!(
+        "causal reads:   a position at or below {} is satisfied by the reset data; one in \
+         {}..={} names a write that is given up",
+        plan.recovery_point.index, plan.given_up.0, plan.given_up.1
+    );
+    println!("segments removed: {}", plan.segments.len());
+    if !apply {
+        println!("nothing changed; run again with --apply --backup DIR to reset");
+        return Ok(());
+    }
+    let backup = std::path::Path::new(backup.ok_or("--apply needs --backup DIR")?);
+    copy_endpoints(&config, backup)?;
+    println!("store copied to {}", backup.display());
+    {
+        let engine = admin_open_engine(&config)?;
+        offline_reset::apply(&engine, &plan).map_err(|e| format!("reset failed: {e}"))?;
+    }
+    // The member opens as a server would open it.
+    let engine = std::sync::Arc::new(admin_open_engine(&config)?);
+    let (_store, through) = coordinode_raft::storage::LogStore::open_with(
+        engine,
+        coordinode_raft::storage::LostCommitted::Refuse,
+    )
+    .map_err(|e| format!("the reset member does not open: {e}"))?;
+    if let Some(lost) = through {
+        return Err(format!("the reset member still records a loss through {lost:?}").into());
+    }
+    println!("reset applied; the member's log opens");
+    Ok(())
+}
+
+/// Print what `survey` found.
+fn print_survey(survey: &coordinode_raft::storage::offline_reset::Survey) {
+    println!("member:    {:?}", survey.member);
+    println!(
+        "voters:    {:?} (applied from {:?})",
+        survey.voters, survey.membership_at
+    );
+    println!("vote:      {:?}", survey.vote);
+    println!("committed: {:?}", survey.committed);
+    println!("purged:    {:?}", survey.purged);
+    println!("catch_up:  {:?}", survey.catch_up);
+    println!("applied:   {:?}", survey.applied);
+    for segment in &survey.segments {
+        let first = segment.entries.first();
+        let last = segment.entries.last();
+        // Holes inside one segment: an index not one past the one before.
+        let holes = segment
+            .entries
+            .windows(2)
+            .filter(|w| w[1].0 != w[0].0 + 1)
+            .count();
+        println!(
+            "segment {} set_aside={} entries={} first={first:?} last={last:?} holes={holes} \
+             memberships={:?} blanks={:?}",
+            segment.path.display(),
+            segment.set_aside,
+            segment.entries.len(),
+            segment.memberships,
+            segment.blanks,
+        );
+    }
+    // The commit point is recorded on every commit: only its last record is
+    // shown, every other record (vote, purge point, loss) in full, since they
+    // tell how the member came to its state.
+    let last_commit = survey
+        .record_history
+        .iter()
+        .rposition(|(_, _, key, _)| key == "raft:committed");
+    let shown = survey
+        .record_history
+        .iter()
+        .enumerate()
+        .filter(|&(at, (_, _, key, _))| key != "raft:committed" || Some(at) == last_commit);
+    for (_, (index, ts, key, value)) in shown {
+        // HLC: wall-clock milliseconds in the upper 48 bits.
+        println!("journal {index} wall_ms={} {key} = {value}", ts >> 16);
+    }
+}
+
+/// Copy every endpoint directory of `config` under `backup/<endpoint id>`,
+/// each file synced: `backup` must not exist yet and must lie outside them.
+fn copy_endpoints(
+    config: &coordinode_storage::engine::config::StorageConfig,
+    backup: &std::path::Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if backup.exists() {
+        return Err(format!("backup {} already exists", backup.display()).into());
+    }
+    let absolute = |path: &std::path::Path| {
+        std::path::absolute(path).map_err(|e| format!("resolve {}: {e}", path.display()))
+    };
+    let target = absolute(backup)?;
+    for endpoint in &config.endpoints {
+        let source = std::fs::canonicalize(&endpoint.path)
+            .map_err(|e| format!("endpoint {}: {e}", endpoint.path.display()))?;
+        if target.starts_with(&source) {
+            return Err(format!(
+                "backup {} lies inside endpoint {}",
+                target.display(),
+                source.display()
+            )
+            .into());
+        }
+    }
+    for endpoint in &config.endpoints {
+        copy_tree(&endpoint.path, &target.join(&endpoint.id))?;
+    }
+    Ok(())
+}
+
+/// Copy the directory `from` to `to`, files synced, directories created.
+fn copy_tree(
+    from: &std::path::Path,
+    to: &std::path::Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    std::fs::create_dir_all(to).map_err(|e| format!("create {}: {e}", to.display()))?;
+    for item in std::fs::read_dir(from).map_err(|e| format!("list {}: {e}", from.display()))? {
+        let item = item?;
+        let kind = item.file_type()?;
+        let (source, target) = (item.path(), to.join(item.file_name()));
+        if kind.is_dir() {
+            copy_tree(&source, &target)?;
+        } else if kind.is_file() {
+            std::fs::copy(&source, &target)
+                .map_err(|e| format!("copy {}: {e}", source.display()))?;
+            std::fs::File::open(&target)
+                .and_then(|file| file.sync_all())
+                .map_err(|e| format!("sync {}: {e}", target.display()))?;
+        } else {
+            return Err(format!("{} is neither a file nor a directory", source.display()).into());
+        }
+    }
+    std::fs::File::open(to)
+        .and_then(|dir| dir.sync_all())
+        .map_err(|e| format!("sync {}: {e}", to.display()))?;
+    Ok(())
+}
+
 /// The raft-snapshot backup frame's mode byte: a whole database, framed with
 /// the deployment identity its operation records belong to.
 const SNAPSHOT_MODE_FULL: u8 = 2;

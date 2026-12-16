@@ -977,6 +977,42 @@ impl OplogManager {
         Ok(None)
     }
 
+    /// The newest complete entry the segments in `dir` hold, read without
+    /// changing a file: recovering a damaged segment is left to the log's own
+    /// open, which alone knows which entries must not be cut away.
+    ///
+    /// # Errors
+    ///
+    /// A segment cannot be listed or read.
+    pub fn peek_last_entry(dir: &Path, shard_id: ShardId) -> StorageResult<Option<OplogEntry>> {
+        let listing = match std::fs::read_dir(dir) {
+            Ok(listing) => listing,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(StorageError::Io(format!("read oplog dir {:?}: {e}", dir))),
+        };
+        let mut paths = Vec::new();
+        for item in listing {
+            let path = item
+                .map_err(|e| StorageError::Io(format!("read oplog dir {:?}: {e}", dir)))?
+                .path();
+            if path.extension().is_some_and(|ext| ext == "bin")
+                && let Some(first) = parse_first_index(&path)
+            {
+                paths.push((first, path));
+            }
+        }
+        paths.sort_by_key(|&(first, _)| first);
+        for (_, path) in paths.iter().rev() {
+            if let Some(last) = SegmentReader::scan_without_footer(path, shard_id)?
+                .into_iter()
+                .last()
+            {
+                return Ok(Some(last));
+            }
+        }
+        Ok(None)
+    }
+
     /// Number of sealed segments on disk.
     pub fn sealed_segment_count(&self) -> usize {
         self.sealed.len()
