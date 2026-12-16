@@ -52,18 +52,41 @@ fn step_aside(work: &mut dyn FnMut()) {
     tokio::task::block_in_place(work);
 }
 
-/// Give the worker up for the rest of the read: its other tasks move to
-/// another thread, which is told to run a task queued on it first; once that
-/// task has run, the worker is that thread's, and the read goes on here off
-/// it. Should another worker take the task first, the read may get its worker
-/// back, and its waits still step aside.
+/// How long a read waits for another thread to take its worker over before
+/// it goes on holding the worker: a blocking thread starts well within it,
+/// and with none free (every blocking thread taken) the read loses no more.
+const HANDOVER: Duration = Duration::from_millis(1);
+
+/// Give the worker up for the rest of the read: its other tasks move to a
+/// thread the blocking pool starts for them. A task queued first on the
+/// worker, which only the thread holding the worker runs, tells the read the
+/// worker was taken over; the read then goes on here off it. With no thread
+/// free to take it within [`HANDOVER`], the read takes its worker back and
+/// goes on; its waits still step aside. The wait is on this thread's own
+/// clock: with the worker in no thread's hands, the runtime's timers stop.
 fn give_up_worker() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     #[cfg(test)]
-    tests_support::GAVE_UP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let taken = tokio::spawn(async {});
+    tests_support::GAVE_UP.fetch_add(1, Ordering::Relaxed);
+    let taken = Arc::new(AtomicBool::new(false));
+    let reader = std::thread::current();
+    // Detached: run late or never, it only sets a flag nobody reads any more.
+    drop(tokio::spawn({
+        let taken = Arc::clone(&taken);
+        async move {
+            taken.store(true, Ordering::Release);
+            reader.unpark();
+        }
+    }));
     tokio::task::block_in_place(|| {
-        if let Err(e) = tokio::runtime::Handle::current().block_on(taken) {
-            tracing::debug!(error = %e, "the task telling a worker was taken over is lost");
+        let until = Instant::now() + HANDOVER;
+        while !taken.load(Ordering::Acquire) {
+            match until.checked_duration_since(Instant::now()) {
+                Some(left) if !left.is_zero() => std::thread::park_timeout(left),
+                _ => break,
+            }
         }
     });
 }

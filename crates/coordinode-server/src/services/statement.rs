@@ -392,7 +392,8 @@ impl StatementExecutor {
     }
 
     /// [`Self::execute`] in place on the calling worker: where the read would
-    /// block, the worker's other tasks move to another thread first.
+    /// block, the worker's other tasks move to another thread first. A read
+    /// cancelled before it starts does not start.
     pub(crate) fn execute_in_place(
         &self,
         query: &str,
@@ -400,6 +401,11 @@ impl StatementExecutor {
         source: Option<&SourceContext>,
         admitted: &Admitted,
     ) -> Result<CypherResult, DatabaseError> {
+        if admitted.cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
+            return Err(DatabaseError::Budget(
+                coordinode_core::budget::BudgetStop::Cancelled,
+            ));
+        }
         super::in_place::run(|| self.execute(query, params, source, admitted))
     }
 

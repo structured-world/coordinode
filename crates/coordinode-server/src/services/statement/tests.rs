@@ -15,6 +15,11 @@ pub(crate) struct Stop {
     opened: parking_lot::Condvar,
     /// Statements that reached the stop.
     pub(crate) reached: std::sync::atomic::AtomicUsize,
+    /// Statements that saw their cancel while stopped.
+    pub(crate) saw_cancel: std::sync::atomic::AtomicUsize,
+    /// Whether a statement that saw its cancel stays until the stop opens, as
+    /// one still inside a wait it cannot leave at once.
+    pub(crate) linger: std::sync::atomic::AtomicBool,
 }
 
 impl Stop {
@@ -33,11 +38,21 @@ impl Stop {
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         coordinode_core::blocking::may_block(|| {
             let mut open = self.open.lock();
+            let mut cancelled = false;
             loop {
                 if *open {
-                    return Ok(());
+                    return if cancelled {
+                        Err(DatabaseError::Budget(BudgetStop::Cancelled))
+                    } else {
+                        Ok(())
+                    };
                 }
-                if options.cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
+                if !cancelled && options.cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
+                    cancelled = true;
+                    self.saw_cancel
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+                if cancelled && !self.linger.load(std::sync::atomic::Ordering::SeqCst) {
                     return Err(DatabaseError::Budget(BudgetStop::Cancelled));
                 }
                 let now = Instant::now();

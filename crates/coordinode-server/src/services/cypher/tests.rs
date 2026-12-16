@@ -6653,3 +6653,234 @@ fn a_session_read_stopped_in_place_ends_on_its_cancel() {
         session.await.expect("session task");
     });
 }
+
+/// Opens its stop when dropped, so a test failing while a statement waits
+/// there does not leave it waiting forever.
+struct OpenOnDrop(Arc<crate::services::statement::tests::Stop>);
+
+impl Drop for OpenOnDrop {
+    fn drop(&mut self) {
+        self.0.open();
+    }
+}
+
+/// Wait until `done` holds, at most five seconds.
+async fn within_five_seconds(what: &str, done: impl Fn() -> bool) {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !done() {
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{what}"));
+}
+
+/// A unary read stopped in place, with no deadline to end it, whose client
+/// goes away (the transport drops the call) sees its cancel and stops. Its
+/// slot stays held while it is still inside the engine and is free once it
+/// has left.
+#[test]
+fn a_unary_read_stopped_in_place_is_cancelled_when_its_client_leaves() {
+    use coordinode_session::{CommandSlots, SlotCount};
+    use std::sync::atomic::Ordering;
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(4)
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let database = Arc::new(RwLock::new(
+        Database::open(dir.path()).expect("open database"),
+    ));
+    runtime.block_on(async {
+        let seeded = Arc::clone(&database);
+        tokio::task::spawn_blocking(move || seed_keyed(&seeded))
+            .await
+            .expect("seed");
+        let stop = Arc::new(crate::services::statement::tests::Stop::default());
+        stop.linger.store(true, Ordering::SeqCst);
+        let _open_on_drop = OpenOnDrop(Arc::clone(&stop));
+        let one = SlotCount::new(1).expect("one slot");
+        let executor = crate::services::statement::StatementExecutor::new(Arc::clone(&database))
+            .with_command_slots(CommandSlots::new(one, one, 4))
+            .stopping_at(Arc::clone(&stop));
+        let svc = Arc::new(CypherServiceImpl::from_executor(executor.clone()));
+
+        let call = {
+            let svc = Arc::clone(&svc);
+            tokio::spawn(async move { svc.execute_cypher(key_read_request("k1")).await })
+        };
+        within_five_seconds("the read reached its stop", || {
+            stop.reached.load(Ordering::SeqCst) == 1
+        })
+        .await;
+        // The client goes away: the transport drops the call.
+        call.abort();
+        within_five_seconds("the read saw its client leave", || {
+            stop.saw_cancel.load(Ordering::SeqCst) == 1
+        })
+        .await;
+        assert!(
+            executor.command_slots().take().is_none(),
+            "the slot is held while the read is still inside the engine"
+        );
+        stop.open();
+        within_five_seconds("the slot is free once the read has left", || {
+            executor.command_slots().take().is_some()
+        })
+        .await;
+    });
+}
+
+/// A session read stopped in place, with no deadline to end it, whose
+/// answers' stream closes sees its cancel and stops; its slot stays held
+/// while it is still inside the engine and is free once it has left.
+#[test]
+fn a_session_read_stopped_in_place_is_cancelled_when_its_stream_closes() {
+    use coordinode_session::{
+        CommandSlots, ConnectionSettings, SessionManager, SessionOp, SessionRegistry, SlotCount,
+    };
+    use std::sync::atomic::Ordering;
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(4)
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let database = Arc::new(RwLock::new(
+        Database::open(dir.path()).expect("open database"),
+    ));
+    runtime.block_on(async {
+        let seeded = Arc::clone(&database);
+        tokio::task::spawn_blocking(move || seed_keyed(&seeded))
+            .await
+            .expect("seed");
+        let stop = Arc::new(crate::services::statement::tests::Stop::default());
+        stop.linger.store(true, Ordering::SeqCst);
+        let _open_on_drop = OpenOnDrop(Arc::clone(&stop));
+        let one = SlotCount::new(1).expect("one slot");
+        let slots = CommandSlots::new(one, one, 4);
+        let executor = crate::services::statement::StatementExecutor::new(Arc::clone(&database))
+            .with_command_slots(slots.clone())
+            .stopping_at(Arc::clone(&stop));
+        let svc = CypherServiceImpl::from_executor(executor);
+        let manager = SessionManager::new(
+            Arc::new(session_engine(&svc)),
+            Arc::new(SessionRegistry::new()),
+        )
+        .with_command_slots(slots.clone());
+        let (op_tx, op_rx) = tokio::sync::mpsc::channel(8);
+        let (ev_tx, ev_rx) = tokio::sync::mpsc::channel(8);
+        let session = tokio::spawn(manager.open("test".into()).run(op_rx, ev_tx));
+        op_tx
+            .send((
+                1,
+                SessionOp::Execute {
+                    query: KEY_READ.to_owned(),
+                    params: std::collections::HashMap::from([(
+                        "key".to_string(),
+                        Value::String("k1".into()),
+                    )]),
+                    transaction: None,
+                    settings: ConnectionSettings::default(),
+                    source: None,
+                    operation: None,
+                    for_update: false,
+                },
+            ))
+            .await
+            .expect("send");
+        within_five_seconds("the read reached its stop", || {
+            stop.reached.load(Ordering::SeqCst) == 1
+        })
+        .await;
+        // The client's stream goes away; its input stays open.
+        drop(ev_rx);
+        within_five_seconds("the read saw its stream close", || {
+            stop.saw_cancel.load(Ordering::SeqCst) == 1
+        })
+        .await;
+        assert!(
+            slots.take().is_none(),
+            "the slot is held while the read is still inside the engine"
+        );
+        stop.open();
+        within_five_seconds("the slot is free once the read has left", || {
+            slots.take().is_some()
+        })
+        .await;
+        drop(op_tx);
+        session.await.expect("session task");
+    });
+}
+
+/// A long read run in place on a runtime of one worker, whose one blocking
+/// thread is taken, answers while that thread is still held: giving its
+/// worker up when no thread can take the worker over does not stop it.
+#[test]
+fn a_long_read_in_place_answers_while_the_blocking_pool_is_taken() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let database = Arc::new(RwLock::new(
+        Database::open(dir.path()).expect("open database"),
+    ));
+    runtime.block_on(async {
+        let svc = Arc::new(CypherServiceImpl::from_executor(
+            crate::services::statement::StatementExecutor::new(Arc::clone(&database)),
+        ));
+        let (release, holder) = hold_the_blocking_thread().await;
+        // Lets the thread go after a while whatever happens, on a clock of
+        // its own: the runtime's timers stop while its one worker is lost.
+        let released = Arc::new(AtomicBool::new(false));
+        let (answered, watching) = std::sync::mpsc::channel::<()>();
+        let watchdog = {
+            let released = Arc::clone(&released);
+            let release = release.clone();
+            std::thread::spawn(move || {
+                if watching
+                    .recv_timeout(std::time::Duration::from_secs(15))
+                    .is_err()
+                {
+                    released.store(true, Ordering::SeqCst);
+                    release.send(()).ok();
+                }
+            })
+        };
+        let call = {
+            let svc = Arc::clone(&svc);
+            tokio::spawn(async move {
+                svc.execute_cypher(cypher_request(
+                    "UNWIND range(1, 300000) AS i WITH i WHERE i % 2 = 0 RETURN count(i) AS c",
+                ))
+                .await
+            })
+        };
+        let answer = call
+            .await
+            .expect("the call's task")
+            .expect("the long read")
+            .into_inner();
+        let late = released.load(Ordering::SeqCst);
+        answered.send(()).ok();
+        assert!(!late, "answered only once the blocking thread was let go");
+        assert_eq!(
+            answer.rows[0].values[0].value,
+            Some(common::property_value::Value::IntValue(150_000)),
+            "the whole of it was read once"
+        );
+        release.send(()).ok();
+        holder.await.expect("holder");
+        watchdog.join().expect("watchdog");
+    });
+}

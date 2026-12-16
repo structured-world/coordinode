@@ -1452,7 +1452,7 @@ pub(crate) fn memory_limit_from_proto(mib: Option<u32>) -> Result<Option<u64>, S
 
 /// Throws the statement's cancel switch when dropped: when the call's future
 /// is dropped because the client cancelled or went away, the statement still
-/// running on the blocking pool stops at its next check. Dropped after the
+/// running (on the blocking pool or on its own task) stops at its next check. Dropped after the
 /// statement finished, it changes nothing.
 struct CancelOnDrop(coordinode_core::budget::CancelFlag);
 
@@ -1466,8 +1466,8 @@ type PoolTiming = (
 #[cfg(not(feature = "stage-timing"))]
 type PoolTiming = ();
 
-/// Everything an admitted unary statement runs with on the blocking pool,
-/// its command slot included.
+/// Everything an admitted unary statement runs with on the blocking pool or
+/// on its own task, its command slot included.
 type Carried = (
     coordinode_session::CommandSlot,
     StatementExecutor,
@@ -1582,6 +1582,20 @@ fn run_pool_place(claim: &parking_lot::Mutex<PoolStart>) -> Ran {
     let (_, executor, req, _, source_ctx, admitted, _) = &*carried;
     let result = executor.execute(&req.query, params, source_ctx.as_ref(), admitted);
     Some((result, carried))
+}
+
+/// A read's own task on the runtime: run it in place, and give back the same
+/// box with its result beside it.
+fn run_in_place(
+    mut carried: Box<Carried>,
+) -> (
+    Result<coordinode_embed::db::CypherResult, DatabaseError>,
+    Box<Carried>,
+) {
+    let params = carried.3.take();
+    let (_, executor, req, _, source_ctx, admitted, _) = &*carried;
+    let result = executor.execute_in_place(&req.query, params, source_ctx.as_ref(), admitted);
+    (result, carried)
 }
 
 /// Held by the call while its statement waits on the pool: dropped with the
@@ -1792,40 +1806,29 @@ impl query::cypher_service_server::CypherService for CypherServiceImpl {
 
         #[cfg(feature = "stage-timing")]
         let executing = std::time::Instant::now();
-        // A read runs in place, holding its slot to the end of the call: it
-        // starts at once, so nothing given up before it starts can run late,
-        // and where it would block it steps aside, keeping its snapshot,
-        // cancel switch and deadline. The client leaving throws its cancel
-        // switch, which it sees at its next check.
-        let (exec_result, _slot) = if executor.runs_in_place(&admitted) {
-            let params = if req.parameters.is_empty() {
-                None
-            } else {
-                Some(convert_params(&req.parameters)?)
-            };
-            match executor.execute_in_place(&req.query, params, source_ctx.as_ref(), &admitted) {
-                Ok(result) => (result, _slot),
-                Err(e) => match leader_hint(&e) {
-                    // As on the pool: run at the leader, the slot held.
-                    Some(leader_id) => {
-                        return run_at(&executor, leader_id, req, &requested, source_ctx, start)
-                            .await;
-                    }
-                    None => return Err(db_error_to_status(e)),
-                },
-            }
+        // The command slot goes with the statement and comes back with its
+        // result, held to the end of the call.
+        let params = if req.parameters.is_empty() {
+            None
         } else {
-            // The command slot comes back with the result and is held to the
-            // end of the call, as before the statement left the runtime.
-            let params = if req.parameters.is_empty() {
-                None
-            } else {
-                Some(convert_params(&req.parameters)?)
-            };
-            #[cfg(feature = "stage-timing")]
-            let timing = (marks, std::time::Instant::now());
-            #[cfg(not(feature = "stage-timing"))]
-            let timing = ();
+            Some(convert_params(&req.parameters)?)
+        };
+        #[cfg(feature = "stage-timing")]
+        let timing = (marks, std::time::Instant::now());
+        #[cfg(not(feature = "stage-timing"))]
+        let timing = ();
+        let (result, carried) = if executor.runs_in_place(&admitted) {
+            // A read runs in place on a task of its own: no thread is handed
+            // over, and where it would block it steps aside, keeping its
+            // snapshot, cancel switch and deadline. The call waits on it, so
+            // the client leaving drops the call and throws the switch while
+            // the read runs; the read keeps its slot until it has stopped,
+            // and one cancelled before it starts does not start.
+            let carried = Box::new((_slot, executor, req, params, source_ctx, admitted, timing));
+            tokio::spawn(async move { run_in_place(carried) })
+                .await
+                .map_err(|e| Status::internal(format!("the statement's call was lost: {e}")))?
+        } else {
             // The admitted statement runs on the blocking pool, as a Session's
             // does; once started it keeps its slot until it has run there, even
             // when the client leaves first, and the call takes back what the
@@ -1877,40 +1880,37 @@ impl query::cypher_service_server::CypherService for CypherServiceImpl {
                 None => waiting.join().await,
             };
             waiting.disarm();
-            let ran = joined
+            joined
                 .map_err(|e| Status::internal(format!("the statement's call was lost: {e}")))?
-                .ok_or_else(|| Status::internal("a statement given up before it started ran"))?;
-            let (result, carried) = ran;
-            let (slot, executor_back, req_back, _params, source_back, admitted_back, timing_back) =
-                *carried;
-            executor = executor_back;
-            req = req_back;
-            source_ctx = source_back;
-            admitted = admitted_back;
-            #[cfg(feature = "stage-timing")]
-            {
-                marks = timing_back.0;
-            }
-            #[cfg(not(feature = "stage-timing"))]
-            let () = timing_back;
-            match result {
-                Ok(result) => (result, slot),
-                Err(e) => {
-                    // The write came to a node that cannot replicate it. If we
-                    // know who leads, it runs there and its answer is ours:
-                    // the client never learns that leadership moved. Nothing
-                    // was applied here, so running it there is its first run,
-                    // not a repeat. The slot is held while it runs there.
-                    let _slot = slot;
-                    match leader_hint(&e) {
-                        Some(leader_id) => {
-                            return run_at(
-                                &executor, leader_id, req, &requested, source_ctx, start,
-                            )
+                .ok_or_else(|| Status::internal("a statement given up before it started ran"))?
+        };
+        let (slot, executor_back, req_back, _params, source_back, admitted_back, timing_back) =
+            *carried;
+        executor = executor_back;
+        req = req_back;
+        source_ctx = source_back;
+        admitted = admitted_back;
+        #[cfg(feature = "stage-timing")]
+        {
+            marks = timing_back.0;
+        }
+        #[cfg(not(feature = "stage-timing"))]
+        let () = timing_back;
+        let (exec_result, _slot) = match result {
+            Ok(result) => (result, slot),
+            Err(e) => {
+                // The write came to a node that cannot replicate it. If we
+                // know who leads, it runs there and its answer is ours: the
+                // client never learns that leadership moved. Nothing was
+                // applied here, so running it there is its first run, not a
+                // repeat. The slot is held while it runs there.
+                let _slot = slot;
+                match leader_hint(&e) {
+                    Some(leader_id) => {
+                        return run_at(&executor, leader_id, req, &requested, source_ctx, start)
                             .await;
-                        }
-                        None => return Err(db_error_to_status(e)),
                     }
+                    None => return Err(db_error_to_status(e)),
                 }
             }
         };

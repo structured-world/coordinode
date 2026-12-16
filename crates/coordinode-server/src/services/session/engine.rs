@@ -953,6 +953,13 @@ impl PreparedStatement for Fenced {
             writes,
             start,
         } = *self;
+        // A read run in place starts on its own task; cancelled before that,
+        // it does not start.
+        if in_place && call.cancel.is_cancelled() {
+            return Err(engine_error(DatabaseError::Budget(
+                coordinode_core::budget::BudgetStop::Cancelled,
+            )));
+        }
         let params = (!call.params.is_empty()).then_some(call.params);
         let source = call.source.as_deref().and_then(source_context);
         let run = || {
