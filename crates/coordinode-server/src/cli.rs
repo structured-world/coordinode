@@ -152,6 +152,20 @@ pub enum Command {
         /// Required when --force is set. Confirms awareness of potential data loss.
         skip_confirmation: bool,
     },
+    /// Reset the consensus log of a stopped one-member group: report the
+    /// recovery point and what would be lost, and with `apply` carry it out
+    /// after copying the store to `backup`.
+    AdminRaftReset {
+        /// Single-endpoint data directory (used when `config_path` is `None`).
+        data_dir: String,
+        /// Optional config file. When given, the storage topology is resolved
+        /// from it and `data_dir` is ignored.
+        config_path: Option<String>,
+        /// Carry the reset out; without it only the report is printed.
+        apply: bool,
+        /// Where the store is copied before the reset; required with `apply`.
+        backup: Option<String>,
+    },
     /// Replace a member that can no longer take part with a new node.
     AdminNodeReplace {
         /// gRPC address of any cluster member (usually the leader).
@@ -449,6 +463,20 @@ fn parse_admin_args(args: &[String]) -> Command {
                 pruning,
                 force,
                 skip_confirmation,
+            }
+        }
+        ("raft", "reset") => {
+            let apply = args.iter().any(|a| a == "--apply");
+            let backup = find_flag(args, "--backup");
+            if apply && backup.is_none() {
+                eprintln!("error: --apply needs --backup DIR: the store is copied there first");
+                std::process::exit(1);
+            }
+            Command::AdminRaftReset {
+                data_dir: find_flag(args, "--data").unwrap_or_else(|| "./data".to_string()),
+                config_path: find_flag(args, "--config"),
+                apply,
+                backup,
             }
         }
         ("node", "replace") => {
