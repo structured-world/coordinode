@@ -23,8 +23,11 @@
 //! instead of waiting for it.
 
 use std::collections::VecDeque;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
+use std::task::{Context, Waker};
 use std::time::{Duration, Instant};
 
 use coordinode_core::txn::proposal::Mutation;
@@ -208,6 +211,31 @@ impl AppliedPosition {
     }
 }
 
+/// What ended a wait of [`AppliedSubscription::next_or`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AppliedWaitEnd {
+    /// The next event.
+    Event(AppliedEvent),
+    /// The future waited on beside the events resolved.
+    Ready,
+    /// The subscription was stopped or nudged, or the wait ran out.
+    Interrupted,
+}
+
+/// Wakes a subscription's consumer for a future it waits on beside its
+/// events.
+struct SubscriberWaker(Arc<Subscriber>);
+
+impl std::task::Wake for SubscriberWaker {
+    fn wake(self: Arc<Self>) {
+        self.0.wake.notify();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.wake.notify();
+    }
+}
+
 /// Ends the waits of one subscription from another thread.
 #[derive(Debug, Clone)]
 pub struct AppliedStop(Arc<Subscriber>);
@@ -267,6 +295,48 @@ impl AppliedSubscription {
             };
             // An event queued between the take above and this wait has
             // already notified, so the wait returns at once.
+            self.subscriber.wake.bind();
+            self.subscriber.wake.wait(timeout);
+        }
+    }
+
+    /// [`Self::next`] that also ends when `ready` resolves: the subscription's
+    /// own wakeup is `ready`'s waker, so the consumer sleeps on one wait for
+    /// whichever comes first. An event already queued comes before `ready`;
+    /// a stop, a nudge or the wait running out ends it as
+    /// [`AppliedWaitEnd::Interrupted`], as `next` returns `None`.
+    pub fn next_or<F>(&self, wait: Option<Duration>, mut ready: Pin<&mut F>) -> AppliedWaitEnd
+    where
+        F: Future<Output = ()> + ?Sized,
+    {
+        let deadline = wait.map(|wait| Instant::now() + wait);
+        let waker = Waker::from(Arc::new(SubscriberWaker(Arc::clone(&self.subscriber))));
+        let mut cx = Context::from_waker(&waker);
+        loop {
+            if let Some(event) = self.try_next() {
+                return AppliedWaitEnd::Event(event);
+            }
+            if self.subscriber.stopped.load(Ordering::Acquire)
+                || self.subscriber.nudged.swap(false, Ordering::AcqRel)
+            {
+                return AppliedWaitEnd::Interrupted;
+            }
+            // Registered with the wakeup the wait below sleeps on: readiness
+            // that comes after this poll notifies it, and the notification
+            // outlives the gap before the wait.
+            if ready.as_mut().poll(&mut cx).is_ready() {
+                return AppliedWaitEnd::Ready;
+            }
+            let timeout = match deadline {
+                Some(deadline) => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        return AppliedWaitEnd::Interrupted;
+                    }
+                    Some(deadline - now)
+                }
+                None => None,
+            };
             self.subscriber.wake.bind();
             self.subscriber.wake.wait(timeout);
         }

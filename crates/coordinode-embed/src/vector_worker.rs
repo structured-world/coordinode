@@ -31,7 +31,7 @@ use coordinode_query::index::{
 };
 use coordinode_search::tantivy::Scope;
 use coordinode_storage::engine::applied::{
-    AppliedEvent, AppliedPosition, AppliedStop, AppliedSubscription,
+    AppliedEvent, AppliedPosition, AppliedStop, AppliedSubscription, AppliedWaitEnd,
 };
 use coordinode_storage::engine::core::StorageEngine;
 use coordinode_storage::engine::transaction::Transaction;
@@ -111,6 +111,16 @@ impl Drop for VectorIndexWorker {
     }
 }
 
+/// What the watermark still owes a round that folded every event offered:
+/// the last commit it folded, which the complete cut did not reach yet.
+#[derive(Debug, Clone, Copy)]
+struct Owed {
+    /// The commit timestamp the watermark is to reach.
+    target: u64,
+    /// The last event that round folded.
+    seq: u64,
+}
+
 struct Worker {
     engine: Arc<StorageEngine>,
     applied: AppliedSubscription,
@@ -136,6 +146,9 @@ impl Worker {
         // rebuilds until one rebuild covers them.
         let mut behind = false;
         let mut stale = self.sync_selections_logged();
+        // What the watermark still owes the last round folded, while the
+        // queue holds nothing newer.
+        let mut owed: Option<Owed> = None;
         while !self.stop.is_cancelled() {
             // An index holding neither interpretation of its label is
             // rebuilt under the one in force, then follows a change still
@@ -154,15 +167,49 @@ impl Worker {
                 }
                 continue;
             }
-            // Asleep until an entry applies, the catalog changes, or the
-            // worker is stopped.
-            let Some(first) = self.applied.next(None) else {
+            // A commit the last round folded may still be registered in
+            // flight, which keeps the cut below it with no apply to follow
+            // its withdrawal. One that withdrew already is caught up with now.
+            let pending = self.engine.pending_commits();
+            if let Some(o) = owed
+                && pending.in_flight_at(o.target).is_none()
+            {
+                owed = self.catch_up(o);
+                if owed.is_none() {
+                    continue;
+                }
+            }
+            // Asleep until an entry applies, the catalog changes, the worker
+            // is stopped or, while the watermark owes a commit still in
+            // flight, that commit withdraws. Owed only to the closed bound,
+            // the wait is for the entry that raises it.
+            let withdrawal = owed
+                .filter(|o| pending.in_flight_at(o.target).is_some())
+                .map(|o| pending.complete_at(o.target));
+            let first = match withdrawal {
+                Some(mut withdrawn) => {
+                    match self
+                        .applied
+                        .next_or(None, std::pin::Pin::new(&mut withdrawn))
+                    {
+                        AppliedWaitEnd::Event(event) => Some(event),
+                        AppliedWaitEnd::Ready => {
+                            owed = owed.and_then(|o| self.catch_up(o));
+                            continue;
+                        }
+                        AppliedWaitEnd::Interrupted => None,
+                    }
+                }
+                None => self.applied.next(None),
+            };
+            let Some(first) = first else {
                 // Woken for a change of what a type implies.
                 if !self.stop.is_cancelled() {
                     stale = self.sync_selections_logged();
                 }
                 continue;
             };
+            owed = None;
             // A complete cut: every commit at or below it has landed here,
             // and a commit offers its event before it becomes visible, so
             // each of theirs is among the events offered by now. Once those
@@ -174,14 +221,19 @@ impl Worker {
             let mut keys: FxHashSet<Vec<u8>> = FxHashSet::default();
             let mut replaced = false;
             let mut last_seq = 0u64;
+            let mut last_commit = 0u64;
             let mut taken = 0usize;
             let mut event = Some(first);
             while let Some(current) = event {
                 match current {
                     AppliedEvent::Keys {
-                        seq, keys: written, ..
+                        seq,
+                        commit_ts,
+                        keys: written,
+                        ..
                     } => {
                         last_seq = last_seq.max(seq);
+                        last_commit = last_commit.max(commit_ts);
                         keys.extend(written.iter().cloned());
                     }
                     AppliedEvent::Replaced => replaced = true,
@@ -223,8 +275,32 @@ impl Worker {
                 self.registry.advance_indexed_hlc_all(cut);
             }
             self.coverage.release(seq);
+            // The round covered every event offered, yet the cut stops below
+            // the last commit it folded: the watermark owes that commit.
+            if !replaced && seq >= offered && cut.is_none_or(|cut| cut < last_commit) {
+                owed = Some(Owed {
+                    target: last_commit,
+                    seq,
+                });
+            }
         }
         tracing::info!("vector index worker stopped");
+    }
+
+    /// Raise the watermark to the complete cut as it stands, for what `owed`
+    /// names, and what it still owes after. Raised only while no event past
+    /// the round that owes it was offered: one that was is folded by a round
+    /// of its own, which owes anew. The cut is read before what was offered,
+    /// so every commit at or below it is among the events offered by then.
+    fn catch_up(&self, owed: Owed) -> Option<Owed> {
+        let cut = self.engine.complete_cut_now();
+        if owed.seq < self.position.delivered() {
+            return None;
+        }
+        if let Some(cut) = cut {
+            self.registry.advance_indexed_hlc_all(cut);
+        }
+        cut.is_none_or(|cut| cut < owed.target).then_some(owed)
     }
 
     /// Bring the nodes behind `keys` into every index that covers them.

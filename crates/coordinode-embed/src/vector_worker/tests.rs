@@ -566,6 +566,87 @@ fn the_watermark_stays_below_a_commit_still_in_flight() {
     );
 }
 
+/// A commit folded while its registration is still held keeps the watermark
+/// below it until it withdraws, and its withdrawal alone, with no write after
+/// it, brings the watermark up to it: the last write before a quiet spell is
+/// not left uncovered until the next one.
+#[test]
+fn the_watermark_reaches_a_folded_commit_when_it_withdraws() {
+    let dir = tempfile::tempdir().unwrap();
+    let oracle = Arc::new(coordinode_core::txn::timestamp::TimestampOracle::new());
+    let engine = Arc::new(
+        StorageEngine::open_with_oracle(
+            &StorageConfig::with_endpoints(vec![EndpointConfig::new(
+                "default",
+                dir.path(),
+                Media::Hdd,
+                Durability::Durable,
+                Tier::Warm,
+            )]),
+            Arc::clone(&oracle),
+        )
+        .unwrap(),
+    );
+    // A snapshot steps behind a commit in flight at once.
+    engine.set_snapshot_wait_ms(0);
+    let item = coordinode_modality::LocalSchemaStore::new(&engine)
+        .bind_label("Item")
+        .unwrap();
+    let fx = Fixture {
+        engine,
+        item,
+        ..fixture()
+    };
+    let worker = fx.spawn(1024);
+    let watermark = || {
+        fx.registry
+            .health_snapshot("Item", "embedding")
+            .and_then(|h| h.indexed_hlc())
+            .unwrap_or(0)
+    };
+
+    // The commit holds its registration across its apply, as a commit does
+    // until its proposer is answered.
+    let key = encode_node_key(SHARD, NodeId::from_raw(7));
+    let (commit, admission) = fx
+        .engine
+        .pending_commits()
+        .admit_allocated(
+            || oracle.next().as_raw(),
+            vec![(fx.engine.tree_id(Partition::Node), key)],
+            Vec::new(),
+            None,
+        )
+        .expect("admit the commit");
+    fx.engine
+        .apply_proposal_at(
+            &coordinode_storage::engine::scope::store_unit([fx.put_item(7, 7.0)]),
+            commit,
+        )
+        .unwrap();
+    assert_eq!(fx.await_indexed(1), 1, "the commit is folded");
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(
+        watermark() < commit,
+        "the watermark {} covers the commit at {commit} while it is in flight",
+        watermark()
+    );
+
+    drop(admission);
+    for _ in 0..100 {
+        if watermark() >= commit {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let reached = watermark();
+    worker.shutdown();
+    assert!(
+        reached >= commit,
+        "the watermark {reached} stays below the commit at {commit} after it withdrew"
+    );
+}
+
 /// A worker that falls behind its queue loses no node: the applies drop the
 /// events it could not take and it rebuilds from the store, which holds them.
 #[test]
