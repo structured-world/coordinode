@@ -244,13 +244,20 @@ fn copy_tree(
         } else if kind.is_file() {
             std::fs::copy(&source, &target)
                 .map_err(|e| format!("copy {}: {e}", source.display()))?;
-            std::fs::File::open(&target)
+            // Opened for writing: Windows flushes only a handle with write
+            // access.
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&target)
                 .and_then(|file| file.sync_all())
                 .map_err(|e| format!("sync {}: {e}", target.display()))?;
         } else {
             return Err(format!("{} is neither a file nor a directory", source.display()).into());
         }
     }
+    // Windows has no directory sync (a directory does not open as a file
+    // there); the entries are as durable as the file system makes them.
+    #[cfg(unix)]
     std::fs::File::open(to)
         .and_then(|dir| dir.sync_all())
         .map_err(|e| format!("sync {}: {e}", to.display()))?;

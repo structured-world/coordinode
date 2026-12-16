@@ -381,11 +381,16 @@ pub fn apply(engine: &StorageEngine, plan_made: &Plan) -> Result<(), Refusal> {
             dirs.insert(dir.to_path_buf());
         }
     }
-    // The removals are durable once their directories are synced.
+    // The removals are durable once their directories are synced. Windows
+    // has no directory sync (a directory does not open as a file there); a
+    // removal is as durable as the file system makes it.
+    #[cfg(unix)]
     for dir in dirs {
         std::fs::File::open(&dir)
             .and_then(|handle| handle.sync_all())
             .map_err(|e| io::Error::other(format!("sync {dir:?}: {e}")))?;
     }
+    #[cfg(not(unix))]
+    let _ = dirs;
     Ok(())
 }

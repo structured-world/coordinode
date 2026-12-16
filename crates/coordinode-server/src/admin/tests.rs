@@ -20,6 +20,30 @@ fn gzip_input_is_transparently_decompressed() {
     assert_eq!(out, plain);
 }
 
+/// The backup an offline Raft reset takes first copies a member's data
+/// directory whole: every file at every depth with its bytes, synced on
+/// every platform (a read-only handle cannot be flushed on Windows, and a
+/// directory cannot be opened there at all).
+#[test]
+fn a_reset_backup_copies_a_data_directory_whole() {
+    let root = tempfile::tempdir().unwrap();
+    let from = root.path().join("data");
+    std::fs::create_dir_all(from.join("oplog/0")).unwrap();
+    std::fs::write(from.join("top.bin"), b"top").unwrap();
+    std::fs::write(from.join("oplog/0/segment.bin"), b"segment bytes").unwrap();
+    std::fs::create_dir_all(from.join("empty")).unwrap();
+    let to = root.path().join("backup/endpoint");
+
+    super::copy_tree(&from, &to).expect("the copy succeeds and is synced");
+
+    assert_eq!(std::fs::read(to.join("top.bin")).unwrap(), b"top");
+    assert_eq!(
+        std::fs::read(to.join("oplog/0/segment.bin")).unwrap(),
+        b"segment bytes"
+    );
+    assert!(to.join("empty").is_dir());
+}
+
 #[test]
 fn uncompressed_input_passes_through() {
     let plain = b"{\"type\":\"node\"}\n";
