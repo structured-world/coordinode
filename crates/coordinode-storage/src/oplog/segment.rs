@@ -1311,16 +1311,35 @@ impl SegmentWriter {
     /// `end` and write `footer`, so the segment reads like any other. Safe to
     /// repeat: a crash during it leaves a state inspected the same way again.
     ///
+    /// The entries kept are written again before the sync. A segment left
+    /// unsealed may be one whose last sync failed: the kernel then keeps its
+    /// unwritten pages as if written, a later sync reports nothing, and a
+    /// restart on the same kernel reads entries back that the disk never got
+    /// (Linux `fsync(2)`, ERRORS, `EIO`). Rewriting dirties every page again,
+    /// so the sync either makes them durable or fails, and the log never
+    /// builds on entries only the page cache holds.
+    ///
     /// # Errors
     ///
     /// I/O failures.
     pub fn seal_at(path: &Path, end: u64, footer: &SegmentFooter) -> StorageResult<()> {
+        let kept = {
+            let mut data = std::fs::read(path)
+                .map_err(|e| StorageError::Io(format!("read segment {:?}: {e}", path)))?;
+            data.truncate(usize::try_from(end).map_err(io_err)?);
+            data
+        };
         let mut file = std::fs::OpenOptions::new()
             .write(true)
             .open(path)
             .map_err(|e| StorageError::Io(format!("open segment {:?}: {e}", path)))?;
         file.set_len(end)
             .map_err(|e| StorageError::Io(format!("truncate segment {:?}: {e}", path)))?;
+        file.seek(SeekFrom::Start(0)).map_err(io_err)?;
+        file.write_all(&kept)
+            .map_err(|e| StorageError::Io(format!("rewrite segment {:?}: {e}", path)))?;
+        #[cfg(test)]
+        tests_support::REWRITTEN_BYTES.with(|bytes| bytes.set(bytes.get() + kept.len() as u64));
         file.seek(SeekFrom::Start(end)).map_err(io_err)?;
         write_footer(&mut file, footer)
             .map_err(|e| StorageError::Io(format!("write footer {:?}: {e}", path)))?;
@@ -1789,6 +1808,15 @@ impl SegmentReader {
 
         // The first incomplete or failing frame marks the end of durable data.
         Ok(read_frame_prefix(&data).entries)
+    }
+}
+
+/// What tests observe of a recovery's writes.
+#[cfg(test)]
+pub(crate) mod tests_support {
+    std::thread_local! {
+        /// Bytes [`super::SegmentWriter::seal_at`] wrote again on this thread.
+        pub(crate) static REWRITTEN_BYTES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     }
 }
 

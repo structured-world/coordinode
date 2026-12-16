@@ -4000,6 +4000,63 @@ async fn a_member_whose_peers_hold_the_lost_entries_opens_to_catch_up() {
     assert_eq!(through, None);
 }
 
+/// Record, durably, that the store's data holds every log entry through
+/// `through`: what the state machine's applies, flushed, leave.
+fn data_holds_through(config: &StorageConfig, through: LogId) {
+    let engine = StorageEngine::open(config).expect("open engine");
+    engine
+        .reset_raft_coverage(
+            through.index + 1,
+            &rmp_serde::to_vec(&through).expect("encode"),
+        )
+        .expect("coverage");
+}
+
+/// A member alone whose loss record names entries its data already holds
+/// lost nothing it needs: the entries are applied, only their log copies
+/// are gone. It opens, and the record goes, so later restarts open too. This
+/// is the state a disk that lost writes left a one-member group in: a restart
+/// recorded the loss after the entries had been applied, and every restart
+/// after it refused the member for good.
+#[tokio::test]
+async fn a_recorded_loss_the_data_already_holds_does_not_refuse_a_member_alone() {
+    let (_dir, config) = log_with_a_hole_at_3(5).await;
+    {
+        let engine = Arc::new(StorageEngine::open(&config).expect("reopen engine"));
+        let (_, through) =
+            LogStore::open_with(Arc::clone(&engine), LostCommitted::CatchUp).expect("open");
+        assert_eq!(through, Some(log_id(1, 5)), "the loss is recorded");
+    }
+    data_holds_through(&config, log_id(1, 6));
+
+    {
+        let engine = Arc::new(StorageEngine::open(&config).expect("reopen engine"));
+        LogStore::open(Arc::clone(&engine)).expect("a loss the data holds past refuses nothing");
+    }
+    let engine = Arc::new(StorageEngine::open(&config).expect("reopen engine"));
+    let (_, through) =
+        LogStore::open_with(Arc::clone(&engine), LostCommitted::CatchUp).expect("open again");
+    assert_eq!(through, None, "the record is gone for later restarts");
+}
+
+/// A hole the data already holds past costs a member alone nothing: the open
+/// neither refuses it nor records a loss, since every entry the hole took is
+/// applied. Entries past what the data holds are still guarded, as
+/// [`a_hole_below_the_committed_index_refuses_the_log`] shows.
+#[tokio::test]
+async fn a_hole_the_data_already_holds_past_opens_a_member_alone() {
+    let (_dir, config) = log_with_a_hole_at_3(5).await;
+    data_holds_through(&config, log_id(1, 6));
+    {
+        let engine = Arc::new(StorageEngine::open(&config).expect("reopen engine"));
+        let (_, through) = LogStore::open_with(Arc::clone(&engine), LostCommitted::Refuse)
+            .expect("nothing the data lacks is lost");
+        assert_eq!(through, None, "no loss is recorded");
+    }
+    let engine = Arc::new(StorageEngine::open(&config).expect("reopen engine"));
+    LogStore::open(Arc::clone(&engine)).expect("and a restart opens it again");
+}
+
 /// A hole above the committed index lost only entries never acknowledged:
 /// the log reopens ending right before it, and the entries past it are not
 /// part of the log.

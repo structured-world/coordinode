@@ -533,6 +533,24 @@ fn holds_segments(dirs: &[std::path::PathBuf]) -> Result<bool, io::Error> {
     Ok(false)
 }
 
+/// The last log entry every partition tree holds: the entries up to it are in
+/// the data whatever the log still holds of them. `None` before any applied.
+///
+/// # Errors
+///
+/// The coverage records cannot be read or decoded.
+pub(crate) fn applied_point(engine: &StorageEngine) -> Result<Option<LogId>, io::Error> {
+    let coverage = engine
+        .raft_coverage()
+        .map_err(|e| io::Error::other(format!("read raft coverage: {e}")))?;
+    match coverage.resume_point() {
+        Some((_, payload)) if !payload.is_empty() => rmp_serde::from_slice(payload)
+            .map(Some)
+            .map_err(|e| io::Error::other(format!("raft coverage base log id: {e}"))),
+        _ => Ok(None),
+    }
+}
+
 /// What opening the log does when the disk lost entries already committed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LostCommitted {
@@ -1152,9 +1170,34 @@ impl LogStore {
                 .is_some()
             || holds_segments(&recovery_dirs)?;
         let (incarnation, promises) = settle_promises(&engine, history)?;
-        let recorded = promises.catch_up;
+        // Entries the data already holds are needed from the log by nothing
+        // the member does: a loss of their log copies loses nothing.
+        let applied = applied_point(&engine)?;
+        let in_data = |id: LogId| applied.is_some_and(|a| a.index >= id.index);
+        let recorded = match promises.catch_up {
+            Some(stale) if in_data(stale) => {
+                engine
+                    .commit_local(
+                        vec![LocalWrite::Delete {
+                            partition: Partition::Raft,
+                            key: KEY_CATCH_UP.to_vec(),
+                        }],
+                        LocalSync::BeforeUse,
+                    )
+                    .map_err(|e| io::Error::other(format!("forget the loss record: {e}")))?;
+                refresh_promises(&engine, &incarnation)?;
+                tracing::warn!(
+                    lost_through = stale.index,
+                    applied = applied.map(|a| a.index),
+                    "raft: the entries recorded as lost are all applied; the record is dropped"
+                );
+                None
+            }
+            other => other,
+        };
         // Recovering the segments must not end the log below an entry
-        // already committed (those were acknowledged) unless peers hold it.
+        // already committed (those were acknowledged) unless peers hold it,
+        // or the data does.
         let must_hold = match lost {
             LostCommitted::Refuse => {
                 if let Some(lost) = recorded {
@@ -1164,7 +1207,7 @@ impl LogStore {
                         lost.index
                     )));
                 }
-                committed.map(|id| id.index)
+                committed.filter(|c| !in_data(*c)).map(|id| id.index)
             }
             LostCommitted::CatchUp => None,
         };
@@ -1215,7 +1258,11 @@ impl LogStore {
         // the log does, and the loss stays recorded across restarts.
         let mut catch_up = recorded;
         if let Some(lost) = committed.filter(|c| Some(*c) > last_log_id) {
-            catch_up = catch_up.max(Some(lost));
+            // Entries the data holds past need no leader to send them again.
+            let lost_to_data = !in_data(lost);
+            if lost_to_data {
+                catch_up = catch_up.max(Some(lost));
+            }
             let put = |key: &[u8], id: &LogId| -> Result<LocalWrite, io::Error> {
                 Ok(LocalWrite::Put {
                     partition: Partition::Raft,
@@ -1240,12 +1287,22 @@ impl LogStore {
                 .commit_local(writes, LocalSync::BeforeUse)
                 .map_err(|e| io::Error::other(format!("persist the lost entries: {e}")))?;
             refresh_promises(&engine, &incarnation)?;
-            tracing::error!(
-                lost_through = lost.index,
-                log_ends_at = last_log_id.map(|id| id.index),
-                "raft: the disk lost committed log entries; this member stays out of \
-                 elections until its leader has sent them again"
-            );
+            if lost_to_data {
+                tracing::error!(
+                    lost_through = lost.index,
+                    log_ends_at = last_log_id.map(|id| id.index),
+                    "raft: the disk lost committed log entries; this member stays out of \
+                     elections until its leader has sent them again"
+                );
+            } else {
+                tracing::warn!(
+                    lost_through = lost.index,
+                    log_ends_at = last_log_id.map(|id| id.index),
+                    applied = applied.map(|a| a.index),
+                    "raft: the disk lost the log copies of committed entries the data \
+                     already holds; nothing is missing"
+                );
+            }
         }
 
         let append_notifier = Arc::new(AppendNotifier::default());

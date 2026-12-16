@@ -1315,6 +1315,36 @@ fn set_aside(dir: &Path, first: u64) -> PathBuf {
     path.with_file_name(name)
 }
 
+/// A segment a crash left unsealed may be one whose last sync failed: the
+/// entries a restart on the same kernel reads back from it may sit only in
+/// the page cache. Its recovery writes every entry it keeps again before it
+/// syncs, so the log goes on only from entries the disk holds; a sync of the
+/// footer alone would report success over pages it never wrote.
+#[test]
+fn recovering_an_unsealed_segment_writes_the_entries_it_keeps_again() {
+    use crate::oplog::segment::tests_support::REWRITTEN_BYTES;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    sealed_segments(dir.path(), &[0, 5]);
+    // The footer lost: the segment reads as a crash left it.
+    zero_tail(dir.path(), 0, FOOTER_SIZE as usize);
+    let kept = std::fs::metadata(segment_path(dir.path(), 0))
+        .expect("stat")
+        .len()
+        - FOOTER_SIZE;
+
+    REWRITTEN_BYTES.with(|bytes| bytes.set(0));
+    let mut mgr = test_manager(dir.path());
+    assert_eq!(
+        REWRITTEN_BYTES.with(std::cell::Cell::get),
+        kept,
+        "every byte the recovered segment keeps is written again"
+    );
+    let entries = mgr.read_range(0, u64::MAX).expect("read");
+    assert_eq!(indexes_of(&entries), (0..5).collect::<Vec<_>>());
+    mgr.verify_all().expect("the recovered segment verifies");
+}
+
 /// After a failed fsync the page cache can hold writes the disk never got: a
 /// restart on the same kernel reads them back, seals the segment and writes
 /// on, and once the cache is evicted the disk shows zeros where the footer and
