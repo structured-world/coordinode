@@ -4057,6 +4057,31 @@ async fn a_hole_the_data_already_holds_past_opens_a_member_alone() {
     LogStore::open(Arc::clone(&engine)).expect("and a restart opens it again");
 }
 
+/// A member with peers whose disk lost committed log entries catches up even
+/// when its data holds past them: its vote is judged by its log, not by its
+/// data, so a vote cast on the shorter log could elect a leader without those
+/// entries. A new loss is recorded, and a recorded one survives a restart,
+/// until its leader has sent the entries again.
+#[tokio::test]
+async fn a_member_with_peers_catches_up_on_a_loss_its_data_holds_past() {
+    let (_dir, config) = log_with_a_hole_at_3(5).await;
+    data_holds_through(&config, log_id(1, 6));
+    {
+        let engine = Arc::new(StorageEngine::open(&config).expect("reopen engine"));
+        let (_, through) = LogStore::open_with(Arc::clone(&engine), LostCommitted::CatchUp)
+            .expect("open to catch up");
+        assert_eq!(through, Some(log_id(1, 5)), "the new loss is recorded");
+    }
+    let engine = Arc::new(StorageEngine::open(&config).expect("reopen engine"));
+    let (_, through) =
+        LogStore::open_with(Arc::clone(&engine), LostCommitted::CatchUp).expect("open again");
+    assert_eq!(
+        through,
+        Some(log_id(1, 5)),
+        "the recorded loss survives a restart"
+    );
+}
+
 /// A member alone killed mid-write whose disk then lost the tail of its
 /// newest, unsealed segment below the committed index: entries 1..=6
 /// committed, the data through 2, the bytes of 4..=6 gone. Nothing can

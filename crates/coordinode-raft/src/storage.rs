@@ -1170,10 +1170,13 @@ impl LogStore {
                 .is_some()
             || holds_segments(&recovery_dirs)?;
         let (incarnation, promises) = settle_promises(&engine, history)?;
-        // Entries the data already holds are needed from the log by nothing
-        // the member does: a loss of their log copies loses nothing.
+        // Entries the data already holds are needed from the log by nothing a
+        // member alone does: a loss of their log copies loses nothing. A
+        // member with peers still needs them, as its vote is judged by its log
+        // and a vote cast on the shorter log could elect a leader without them.
         let applied = applied_point(&engine)?;
-        let in_data = |id: LogId| applied.is_some_and(|a| a.index >= id.index);
+        let alone = lost == LostCommitted::Refuse;
+        let in_data = |id: LogId| alone && applied.is_some_and(|a| a.index >= id.index);
         let recorded = match promises.catch_up {
             Some(stale) if in_data(stale) => {
                 engine
