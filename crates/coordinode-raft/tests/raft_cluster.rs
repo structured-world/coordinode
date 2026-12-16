@@ -5701,6 +5701,101 @@ async fn cluster_graceful_shutdown_transfers_leadership() {
     );
 }
 
+/// A stopping leader hands leadership only to a voter that acknowledged one
+/// of its last two heartbeats. A member that stopped a moment ago, still
+/// inside an election timeout of its last acknowledgement, is passed over for
+/// a running one; with no running voter left the leader picks no target and
+/// stops at once, instead of waiting out a transfer to a member that is gone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stopping_leader_hands_over_only_to_a_voter_it_heard_from_lately() {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter("coordinode_raft=info,openraft=off")
+        .with_test_writer()
+        .try_init();
+
+    let result = tokio::time::timeout(TEST_TIMEOUT, async {
+        let (p1, p2, p3) = (alloc_port(), alloc_port(), alloc_port());
+        let dirs = [
+            tempfile::tempdir().expect("d1"),
+            tempfile::tempdir().expect("d2"),
+            tempfile::tempdir().expect("d3"),
+        ];
+        let e1 = open_engine_at(dirs[0].path());
+        let e2 = member_engine_at(dirs[1].path());
+        let e3 = member_engine_at(dirs[2].path());
+        let n1 = RaftNode::open_cluster(
+            1,
+            Arc::clone(&e1),
+            format!("127.0.0.1:{p1}").parse().expect("a"),
+            format!("http://127.0.0.1:{p1}"),
+            conn(1),
+        )
+        .await
+        .expect("n1");
+        let n2 = RaftNode::open_joining(
+            2,
+            Arc::clone(&e2),
+            format!("127.0.0.1:{p2}").parse().expect("a"),
+            conn(2),
+            enroll(&n1, format!("127.0.0.1:{p1}")),
+        )
+        .await
+        .expect("n2");
+        let n3 = RaftNode::open_joining(
+            3,
+            Arc::clone(&e3),
+            format!("127.0.0.1:{p3}").parse().expect("a"),
+            conn(3),
+            enroll(&n1, format!("127.0.0.1:{p1}")),
+        )
+        .await
+        .expect("n3");
+        await_leadership(&n1).await;
+        n1.add_node(2, format!("http://127.0.0.1:{p2}"), ident(2))
+            .await
+            .expect("add n2");
+        n1.add_node(3, format!("http://127.0.0.1:{p3}"), ident(3))
+            .await
+            .expect("add n3");
+        n1.change_membership(vec![1, 2, 3])
+            .await
+            .expect("membership");
+        await_leadership(&n1).await;
+
+        // Three heartbeats after a member stops, its last acknowledgement is
+        // older than two of them; under the test harness's timing it is still
+        // well inside an election timeout.
+        let heartbeat = Duration::from_millis(n1.raft().config().heartbeat_interval);
+        let stale = heartbeat * 3;
+
+        // Member 2 stops; member 3 keeps acknowledging.
+        n2.shutdown().await.expect("stop 2");
+        tokio::time::sleep(stale).await;
+        assert_eq!(
+            n1.shutdown_transfer_target(),
+            Some(3),
+            "the running member is the target, not the one that just stopped"
+        );
+
+        // Member 3 stops too: no voter acknowledged the last two heartbeats.
+        n3.shutdown().await.expect("stop 3");
+        tokio::time::sleep(stale).await;
+        assert_eq!(
+            n1.shutdown_transfer_target(),
+            None,
+            "a leader whose voters all went silent hands over to none of them"
+        );
+
+        n1.shutdown().await.expect("stop 1");
+    })
+    .await;
+
+    assert!(
+        result.is_ok(),
+        "TIMED OUT — a_stopping_leader_hands_over_only_to_a_voter_it_heard_from_lately"
+    );
+}
+
 /// Snapshot-based replica bootstrap — new node joins a cluster with
 /// purged logs, receives snapshot, then catches up via log replay for
 /// writes that happened AFTER the snapshot. Verifies both snapshot data
@@ -6066,7 +6161,6 @@ async fn cluster_read_concern_levels() {
         )
         .await
         .expect("n1");
-        tokio::time::sleep(Duration::from_millis(800)).await;
 
         let n2 = RaftNode::open_joining(
             2,
@@ -6097,10 +6191,10 @@ async fn cluster_read_concern_levels() {
         n1.add_node(3, format!("http://127.0.0.1:{p3}"), ident(3))
             .await
             .expect("add n3");
+        // Returns once the new membership is committed.
         n1.change_membership(vec![1, 2, 3])
             .await
             .expect("membership");
-        tokio::time::sleep(Duration::from_secs(2)).await;
 
         // Write data
         let pipeline = n1.pipeline();
@@ -6117,7 +6211,13 @@ async fn cluster_read_concern_levels() {
             bypass_rate_limiter: false,
         };
         pipeline.propose_and_wait(&p).expect("propose");
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        // The follower's local read needs the write applied there.
+        let written = n1.commit_index();
+        n2.raft()
+            .wait(Some(Duration::from_secs(20)))
+            .applied_index_at_least(Some(written), "member 2 applies the write")
+            .await
+            .expect("member 2 applies the write");
 
         // ── Test 1: Linearizable read on leader succeeds ──
         let lin_result = n1.ensure_linearizable_read().await;

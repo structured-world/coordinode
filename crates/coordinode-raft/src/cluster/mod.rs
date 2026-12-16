@@ -2807,7 +2807,7 @@ impl RaftNode {
             "shutdown: leadership checked"
         );
         if leads {
-            if let Some(target_id) = self.find_transfer_target() {
+            if let Some(target_id) = self.shutdown_transfer_target() {
                 match self
                     .transfer_leadership_within(target_id, SHUTDOWN_TRANSFER_TIMEOUT_MS)
                     .await
@@ -2844,13 +2844,40 @@ impl RaftNode {
     /// Inside that window a member that stopped a moment ago still counts;
     /// its acknowledgement is the older one, so a running equal wins.
     pub fn find_transfer_target(&self) -> Option<u64> {
+        self.transfer_target_acked_within(std::time::Duration::from_millis(
+            self.raft.config().election_timeout_max,
+        ))
+    }
+
+    /// The voter a stopping leader hands leadership to: chosen as
+    /// [`find_transfer_target`](Self::find_transfer_target) does, but while
+    /// the leader sends heartbeats only among voters that acknowledged one of
+    /// the last two, so one lost heartbeat is survived (two intervals fit in
+    /// the shortest election timeout). A voter silent longer has most likely
+    /// stopped, and waiting out a transfer to it only delays this stop: with
+    /// no voter that fresh the leader stops at once and the group elects. This
+    /// picks a target and proves no failure. A group without heartbeats keeps
+    /// the election-timeout window, as an old acknowledgement there says
+    /// nothing of a peer.
+    pub fn shutdown_transfer_target(&self) -> Option<u64> {
+        let config = self.raft.config();
+        let live_within = if config.enable_heartbeat {
+            std::time::Duration::from_millis(config.heartbeat_interval) * 2
+        } else {
+            std::time::Duration::from_millis(config.election_timeout_max)
+        };
+        self.transfer_target_acked_within(live_within)
+    }
+
+    /// The most caught-up voter, other than this leader, that acknowledged it
+    /// within `live_within`, and among equals the one heard from last.
+    fn transfer_target_acked_within(&self, live_within: std::time::Duration) -> Option<u64> {
         use openraft::Instant as _;
         use openraft::async_runtime::watch::WatchReceiver;
 
         let metrics = self.raft.metrics().borrow_watched().clone();
         let heartbeat = metrics.heartbeat.as_ref()?;
         let replication = metrics.replication.as_ref()?;
-        let live_within = std::time::Duration::from_millis(self.raft.config().election_timeout_max);
         // Every voter of the configuration in effect, both of a joint one.
         metrics
             .membership_config
