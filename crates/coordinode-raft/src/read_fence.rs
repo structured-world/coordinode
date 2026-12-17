@@ -657,7 +657,12 @@ impl ReadFence {
             })
             .transpose()?;
         loop {
-            let missing = match self.causal_gap(after_ts, after_position).await? {
+            #[cfg(feature = "stage-timing")]
+            let looking = std::time::Instant::now();
+            let gap = self.causal_gap(after_ts, after_position).await?;
+            #[cfg(feature = "stage-timing")]
+            coordinode_storage::stage_timing::record("causal.gap", looking);
+            let missing = match gap {
                 Ok(bound) => {
                     // A position met, the read allowed a wait and the
                     // prefix is not closed yet: a view chosen at the closed
@@ -693,10 +698,17 @@ impl ReadFence {
             // only; a timestamp not closed yet, for what closes it.
             let progressed = match short {
                 CausalShort::Closing(ts) => self.progress_toward(ts, deadline).await,
-                CausalShort::Applying => matches!(
-                    tokio::time::timeout_at(deadline, self.applied_rx.changed()).await,
-                    Ok(Ok(()))
-                ),
+                CausalShort::Applying => {
+                    #[cfg(feature = "stage-timing")]
+                    let waiting = std::time::Instant::now();
+                    let applied = matches!(
+                        tokio::time::timeout_at(deadline, self.applied_rx.changed()).await,
+                        Ok(Ok(()))
+                    );
+                    #[cfg(feature = "stage-timing")]
+                    coordinode_storage::stage_timing::record("causal.position_apply", waiting);
+                    applied
+                }
             };
             if !progressed {
                 return Err(ReadFenceError::NotReady {
@@ -727,20 +739,30 @@ impl ReadFence {
                 .is_some()
                 .then(|| pending.complete_at(ts))
         });
+        #[cfg(feature = "stage-timing")]
+        let waiting = std::time::Instant::now();
         if let Some(withdrawn) = withdrawn {
-            return tokio::time::timeout_at(deadline, withdrawn).await.is_ok();
+            let came = tokio::time::timeout_at(deadline, withdrawn).await.is_ok();
+            #[cfg(feature = "stage-timing")]
+            coordinode_storage::stage_timing::record("causal.withdrawal", waiting);
+            return came;
         }
         // No commit at or below `ts` is in flight, so only an apply can raise
         // the cut from here. Marked as seen before the look below, an apply
         // the look missed still wakes the wait, and one it took in does not.
         self.applied_rx.mark_unchanged();
         if self.complete_through().is_some_and(|through| through >= ts) {
+            #[cfg(feature = "stage-timing")]
+            coordinode_storage::stage_timing::record("causal.completed", waiting);
             return true;
         }
-        matches!(
+        let applied = matches!(
             tokio::time::timeout_at(deadline, self.applied_rx.changed()).await,
             Ok(Ok(()))
-        )
+        );
+        #[cfg(feature = "stage-timing")]
+        coordinode_storage::stage_timing::record("causal.next_apply", waiting);
+        applied
     }
 
     /// The commit timestamp bound the causal bounds amount to when they are
