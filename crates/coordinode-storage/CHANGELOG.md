@@ -2,6 +2,41 @@
 
 All notable changes to this crate are documented in this file.
 
+## v0.15.0 - 2026-12-17
+
+### Added
+
+- *(storage)* mark the reads that may block a statement's thread
+
+### Documentation
+
+- *(embed)* describe the watermark's debt and the published prefix
+
+### Fixed
+
+- *(storage)* bind the consensus log's tree by name after an install
+- *(storage)* bind only the replaced trees when installing a snapshot
+- *(storage)* reclaim a sealed segment once its entries applied
+- *(embed)* keep the vector watermark's debt until a fold proves it
+- *(embed)* bring the vector watermark up when a folded commit withdraws
+- *(raft)* refuse a member alone that lost entries, reset it offline
+- *(raft)* keep a member alone open past losses its data holds
+
+### Performance
+
+- *(raft)* wait for commits in flight by withdrawal, not by timeout
+- *(server)* bound a read's step in place, hand its rest to the pool
+
+### Refactored
+
+- *(storage)* judge a sealed segment by the one there now
+- *(server)* drop the worker handover after a read's portion
+
+### Testing
+
+- wait on the queue once and time the statements in memory
+- *(storage)* wait for a taken tree to be queued again, not a pass
+
 ## v0.14.0 - 2026-12-13
 
 ### Added

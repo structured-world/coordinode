@@ -2,6 +2,29 @@
 
 All notable changes to this crate are documented in this file.
 
+## v0.15.0 - 2026-12-17
+
+### Documentation
+
+- *(client)* an unsent cancel leaves the outcome unknown
+- *(client)* say which transaction errors end it
+
+### Fixed
+
+- *(client)* send a direct read again only when it never connected
+- *(client)* keep a direct read's typed refusal as its answer
+- *(client)* keep the rollback of a commit never queued
+- *(client)* refuse a commit after an interrupted statement
+
+### Performance
+
+- *(client)* send unary calls without cloning the channel client
+- *(client)* send a routed read without copying it
+
+### Testing
+
+- *(client)* lose a direct route only after its port refuses
+
 ## v0.14.0 - 2026-12-13
 
 ### Added

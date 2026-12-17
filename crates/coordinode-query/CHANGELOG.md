@@ -2,6 +2,20 @@
 
 All notable changes to this crate are documented in this file.
 
+## v0.15.0 - 2026-12-17
+
+### Fixed
+
+- *(index)* register the definition stored now with its own version
+- *(replication)* bind writes to definitions in force when the follower starts
+- *(query)* look a table row up by its key on a cursor's first page
+- *(query)* read a node by id on a cursor's first page
+
+### Performance
+
+- *(server)* bound a read's step in place, hand its rest to the pool
+- *(server)* run an admitted read in place on its worker
+
 ## v0.14.0 - 2026-12-13
 
 ### Added

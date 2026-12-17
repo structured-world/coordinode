@@ -2,6 +2,12 @@
 
 All notable changes to this crate are documented in this file.
 
+## v0.15.0 - 2026-12-17
+
+### Performance
+
+- *(server)* bound a read's step in place, hand its rest to the pool
+
 ## v0.14.0 - 2026-12-13
 
 ### Added

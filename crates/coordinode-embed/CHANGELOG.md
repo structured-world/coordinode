@@ -2,6 +2,47 @@
 
 All notable changes to this crate are documented in this file.
 
+## v0.15.0 - 2026-12-17
+
+### Documentation
+
+- *(embed)* describe the watermark's debt and the published prefix
+
+### Fixed
+
+- *(embed)* build the follower test helpers only with replication
+- *(replication)* bind writes to definitions in force when the follower starts
+- *(replication)* take up index definitions applied before the follower subscribed
+- *(embed)* keep the vector watermark's debt until a fold proves it
+- *(embed)* bring the vector watermark up when a folded commit withdraws
+- *(routing)* end a settlement wait with its stream, decide it once
+- *(routing)* answer a settlement by what it did
+- *(routing)* settle a transaction statement's answer explicitly
+- *(session)* hold a statement's turn until its answer settles
+- *(session)* tell reads by their plan when cutting an answer
+- *(session)* end a read at its time while its answer waits
+- *(server)* run a cursor's pages under its statement's budget
+
+### Performance
+
+- *(embed)* time each wait of a statement's admission
+- *(raft)* wait for commits in flight by withdrawal, not by timeout
+- *(server)* bound a read's step in place, hand its rest to the pool
+- *(server)* run an admitted read in place on its worker
+
+### Refactored
+
+- *(session)* order a transaction's commands without admission
+- *(session)* drop the answer settlement
+
+### Testing
+
+- *(index)* await the certification's proof, not the statement's return
+- *(embed)* time a causal wait's reaction, not the statement around it
+- *(server)* a hot key read's rest leaves its worker free
+- *(cdc)* hold a projection before a scope change it cannot reconcile
+- *(cdc)* route a removal from the unit after its row is collected
+
 ## v0.14.0 - 2026-12-13
 
 ### Added
