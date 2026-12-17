@@ -4698,7 +4698,7 @@ impl Database {
 
     /// The B-tree index definitions this process maintains, for a test that
     /// sets them apart from the stored catalog.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "replication"))]
     pub(crate) fn index_registry(&self) -> &coordinode_query::index::IndexRegistry {
         &self.index_registry
     }
@@ -4706,7 +4706,7 @@ impl Database {
     /// Write the label lookup's record again, giving it a new version as
     /// another member's publication of it would, without this process's
     /// registry seeing it: for a test of what brings the registry in line.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "replication"))]
     pub(crate) fn rewrite_label_lookup_unseen(&self) -> Result<(), DatabaseError> {
         use coordinode_storage::engine::partition::Partition::Schema;
         let (def, _) = self
