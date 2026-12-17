@@ -7138,16 +7138,7 @@ impl Deployment {
             drop(attempt);
             self.footprints.room_given_back();
         }
-        let left_sealed = !failed
-            && oplog
-                .lock()
-                .ok()
-                .is_some_and(|log| log.newest_sealed().is_some());
-        *last = Some(Round {
-            checked,
-            failed,
-            left_sealed,
-        });
+        *last = Some(Round { checked, failed });
     }
 
     fn reclaim_journal(&self) -> StorageResult<()> {

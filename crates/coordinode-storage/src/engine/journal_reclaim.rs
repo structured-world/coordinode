@@ -32,23 +32,20 @@ impl Grounds {
     }
 }
 
-/// What the last round checked, and how it ended.
+/// What the last round checked, and whether it failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Round {
     /// Read before the round, so a segment sealed or a floor moved while it
     /// ran is a ground the next one still sees.
     pub(crate) checked: Grounds,
     pub(crate) failed: bool,
-    /// A sealed segment stayed after the round: one its bound did not
-    /// reach yet.
-    pub(crate) left_sealed: bool,
 }
 
 impl Round {
     /// Whether another round may remove something this one could not: a
-    /// segment sealed since it began, a floor raised since, a sealed
-    /// segment it left whose bound has moved since (an entry still applying
-    /// when it ran has applied), or, after a failure, any wake. A bound held
+    /// segment sealed since it began, a floor raised since, a sealed segment
+    /// there now whose bound has moved since (an entry still applying when
+    /// it ran has applied), or, after a failure, any wake. A bound held
     /// where it was by a floor is no ground, however far the applied prefix
     /// went. A failed round registers as a failed flush does
     /// ([`crate::engine::footprint::FlushAttempt::failed`]): room coming
@@ -59,7 +56,8 @@ impl Round {
         self.failed
             || now.newest_sealed > self.checked.newest_sealed
             || now.floor > self.checked.floor
-            || (self.left_sealed && now.removable_below() > self.checked.removable_below())
+            || (now.newest_sealed.is_some()
+                && now.removable_below() > self.checked.removable_below())
     }
 }
 

@@ -271,15 +271,14 @@ const BEFORE: Grounds = Grounds {
 
 /// A round that succeeded runs again only on a new ground: a segment sealed
 /// since it began (also one sealed while it ran, since it records what it
-/// read before), or a floor raised. Its own removals, a journal emptied by
-/// it, or entries applied since when it left no sealed segment, are no
+/// read before), or a floor raised. Its own removals, or a journal emptied
+/// by it and entries applied since with no sealed segment there, are no
 /// ground.
 #[test]
 fn a_succeeded_round_runs_again_only_on_a_new_ground() {
     let round = Round {
         checked: BEFORE,
         failed: false,
-        left_sealed: false,
     };
     assert!(!round.due(BEFORE), "nothing new");
     let emptied = Grounds {
@@ -291,12 +290,13 @@ fn a_succeeded_round_runs_again_only_on_a_new_ground() {
         "its own removals emptied the sealed list"
     );
     let applied = Grounds {
+        newest_sealed: None,
         covered: 90,
         ..BEFORE
     };
     assert!(
         !round.due(applied),
-        "entries applied since, with no sealed segment left"
+        "entries applied since, with no sealed segment there"
     );
     let sealed = Grounds {
         newest_sealed: Some(56),
@@ -306,22 +306,20 @@ fn a_succeeded_round_runs_again_only_on_a_new_ground() {
     let held = Round {
         checked: Grounds { floor: 0, ..BEFORE },
         failed: false,
-        left_sealed: false,
     };
     let raised = Grounds { floor: 1, ..BEFORE };
     assert!(held.due(raised), "a checkpoint or consumer floor raised");
 }
 
-/// A round that left a sealed segment runs again once the bound it could
-/// not reach moves: the applied prefix past what it read. A floor that holds
-/// the bound where it was makes an applied prefix moving above it no ground,
-/// so the reclaimer does not repeat on every wake.
+/// A sealed segment still there runs a round once the bound the last one
+/// could not reach moves: the applied prefix past what it read. A floor that
+/// holds the bound where it was makes an applied prefix moving above it no
+/// ground, so the reclaimer does not repeat on every wake.
 #[test]
 fn a_round_that_left_a_segment_runs_again_once_its_bound_moves() {
     let left = Round {
         checked: BEFORE,
         failed: false,
-        left_sealed: true,
     };
     assert!(!left.due(BEFORE), "nothing new");
     assert!(
@@ -337,7 +335,6 @@ fn a_round_that_left_a_segment_runs_again_once_its_bound_moves() {
             ..BEFORE
         },
         failed: false,
-        left_sealed: true,
     };
     assert!(
         !pinned.due(Grounds {
@@ -357,7 +354,6 @@ fn a_failed_round_runs_on_the_next_wake() {
     let round = Round {
         checked: BEFORE,
         failed: true,
-        left_sealed: false,
     };
     assert!(round.due(BEFORE), "the wake is the new ground");
 }
