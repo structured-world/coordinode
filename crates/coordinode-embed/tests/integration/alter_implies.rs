@@ -804,6 +804,16 @@ fn search_indexes_follow_a_change_concluded_after_a_reopen() {
             .expect("thing");
         }
         await_vector_settled(&db, "built");
+        // The statement returns once its wait runs out, which says nothing
+        // of where the certification is: its proof is awaited on its own.
+        // The proof is held until the statement returned, the order a slow
+        // host gives it.
+        let (returned, statement_returned) = std::sync::mpsc::channel::<()>();
+        let (proved, proof) = std::sync::mpsc::channel();
+        *coordinode_query::index::lifecycle::AFTER_PROOF.lock() = Some(Box::new(move || {
+            statement_returned.recv().expect("the statement returns");
+            proved.send(()).expect("the test waits for the proof");
+        }));
         coordinode_query::index::lifecycle::STOP_AFTER_PROOF
             .store(true, std::sync::atomic::Ordering::Release);
         let rows = db
@@ -813,11 +823,23 @@ fn search_indexes_follow_a_change_concluded_after_a_reopen() {
             matches!(rows[0].get("operation"), Some(Value::Int(_))),
             "an unfinished change names its operation: {rows:?}"
         );
-        assert!(
-            !coordinode_query::index::lifecycle::STOP_AFTER_PROOF
-                .load(std::sync::atomic::Ordering::Acquire),
-            "the certification reached its proof and stopped there"
-        );
+        returned
+            .send(())
+            .expect("the proof waits for the statement");
+        proof
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("the certification reached its proof");
+        // The stop is taken right after the proof's hook returns.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while coordinode_query::index::lifecycle::STOP_AFTER_PROOF
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the certification reached its proof and stopped there"
+            );
+            std::thread::yield_now();
+        }
         assert_eq!(nearest_things(&mut db, 3, None), things, "before the close");
         assert!(
             titled(text_hits(&mut db, "task07", None)).is_empty(),
