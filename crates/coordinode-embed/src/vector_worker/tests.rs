@@ -113,7 +113,73 @@ fn fixture() -> Fixture {
     }
 }
 
+/// [`fixture`] over an engine whose snapshot steps behind a commit in flight
+/// at once, with the oracle its commits take their timestamps from.
+fn fixture_with_commits_in_flight() -> (
+    Fixture,
+    Arc<coordinode_core::txn::timestamp::TimestampOracle>,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let oracle = Arc::new(coordinode_core::txn::timestamp::TimestampOracle::new());
+    let engine = Arc::new(
+        StorageEngine::open_with_oracle(
+            &StorageConfig::with_endpoints(vec![EndpointConfig::new(
+                "default",
+                dir.path(),
+                Media::Hdd,
+                Durability::Durable,
+                Tier::Warm,
+            )]),
+            Arc::clone(&oracle),
+        )
+        .unwrap(),
+    );
+    engine.set_snapshot_wait_ms(0);
+    // The indexed label is bound in this engine's catalog, not the fixture's.
+    let item = coordinode_modality::LocalSchemaStore::new(&engine)
+        .bind_label("Item")
+        .unwrap();
+    let fx = Fixture {
+        engine,
+        item,
+        _dir: dir,
+        ..fixture()
+    };
+    (fx, oracle)
+}
+
 impl Fixture {
+    /// The freshness watermark of the test's index.
+    fn watermark(&self) -> u64 {
+        self.registry
+            .health_snapshot("Item", "embedding")
+            .and_then(|h| h.indexed_hlc())
+            .unwrap_or(0)
+    }
+
+    /// Wait until the watermark reaches `ts`, for at most five seconds;
+    /// the watermark then.
+    fn await_watermark(&self, ts: u64) -> u64 {
+        for _ in 0..100 {
+            if self.watermark() >= ts {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        self.watermark()
+    }
+
+    /// Apply `mutations` locally at `commit_ts`, a unit of the store's
+    /// namespace.
+    fn apply_at(&self, commit_ts: u64, mutations: Vec<Mutation>) {
+        self.engine
+            .apply_proposal_at(
+                &coordinode_storage::engine::scope::store_unit(mutations),
+                commit_ts,
+            )
+            .unwrap();
+    }
+
     fn put_item(&self, id: u64, x: f32) -> Mutation {
         let mut record = NodeRecord::new(self.item);
         record
@@ -572,38 +638,8 @@ fn the_watermark_stays_below_a_commit_still_in_flight() {
 /// not left uncovered until the next one.
 #[test]
 fn the_watermark_reaches_a_folded_commit_when_it_withdraws() {
-    let dir = tempfile::tempdir().unwrap();
-    let oracle = Arc::new(coordinode_core::txn::timestamp::TimestampOracle::new());
-    let engine = Arc::new(
-        StorageEngine::open_with_oracle(
-            &StorageConfig::with_endpoints(vec![EndpointConfig::new(
-                "default",
-                dir.path(),
-                Media::Hdd,
-                Durability::Durable,
-                Tier::Warm,
-            )]),
-            Arc::clone(&oracle),
-        )
-        .unwrap(),
-    );
-    // A snapshot steps behind a commit in flight at once.
-    engine.set_snapshot_wait_ms(0);
-    let item = coordinode_modality::LocalSchemaStore::new(&engine)
-        .bind_label("Item")
-        .unwrap();
-    let fx = Fixture {
-        engine,
-        item,
-        ..fixture()
-    };
+    let (fx, oracle) = fixture_with_commits_in_flight();
     let worker = fx.spawn(1024);
-    let watermark = || {
-        fx.registry
-            .health_snapshot("Item", "embedding")
-            .and_then(|h| h.indexed_hlc())
-            .unwrap_or(0)
-    };
 
     // The commit holds its registration across its apply, as a commit does
     // until its proposer is answered.
@@ -618,32 +654,159 @@ fn the_watermark_reaches_a_folded_commit_when_it_withdraws() {
             None,
         )
         .expect("admit the commit");
-    fx.engine
-        .apply_proposal_at(
-            &coordinode_storage::engine::scope::store_unit([fx.put_item(7, 7.0)]),
-            commit,
-        )
-        .unwrap();
+    fx.apply_at(commit, vec![fx.put_item(7, 7.0)]);
     assert_eq!(fx.await_indexed(1), 1, "the commit is folded");
     std::thread::sleep(Duration::from_millis(100));
     assert!(
-        watermark() < commit,
+        fx.watermark() < commit,
         "the watermark {} covers the commit at {commit} while it is in flight",
-        watermark()
+        fx.watermark()
     );
 
     drop(admission);
-    for _ in 0..100 {
-        if watermark() >= commit {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    let reached = watermark();
+    let reached = fx.await_watermark(commit);
     worker.shutdown();
     assert!(
         reached >= commit,
         "the watermark {reached} stays below the commit at {commit} after it withdrew"
+    );
+}
+
+/// The watermark owes the highest commit any round folded until it reaches
+/// it, whatever rounds come after: a lower commit folded by a later round
+/// and withdrawn first does not settle what a higher one still in flight
+/// owes. The higher one's withdrawal, with no write after it, brings the
+/// watermark up to it.
+#[test]
+fn the_watermark_owes_the_highest_commit_folded_across_rounds() {
+    let (fx, oracle) = fixture_with_commits_in_flight();
+    let worker = fx.spawn(1024);
+    let admit = |id: u64| {
+        fx.engine
+            .pending_commits()
+            .admit_allocated(
+                || oracle.next().as_raw(),
+                vec![(
+                    fx.engine.tree_id(Partition::Node),
+                    encode_node_key(SHARD, NodeId::from_raw(id)),
+                )],
+                Vec::new(),
+                None,
+            )
+            .expect("admit")
+    };
+    let (low, low_admission) = admit(8);
+    let (high, high_admission) = admit(9);
+    assert!(low < high);
+
+    // The higher commit lands and is folded by a round of its own, then the
+    // lower one by the next round.
+    fx.apply_at(high, vec![fx.put_item(9, 9.0)]);
+    assert_eq!(fx.await_indexed(1), 1, "the higher commit is folded");
+    fx.apply_at(low, vec![fx.put_item(8, 8.0)]);
+    assert_eq!(fx.await_indexed(2), 2, "the lower commit is folded");
+
+    // The lower one withdraws first: the cut now stops below the higher.
+    drop(low_admission);
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(
+        fx.watermark() < high,
+        "the watermark {} covers the commit at {high} while it is in flight",
+        fx.watermark()
+    );
+
+    drop(high_admission);
+    let reached = fx.await_watermark(high);
+    worker.shutdown();
+    assert!(
+        reached >= high,
+        "the watermark {reached} stays below the commit at {high} after it withdrew"
+    );
+}
+
+/// An entry staged and not yet published keeps every entry staged after it
+/// from being handed to the worker, though their writes are visible and
+/// their commits no longer in flight. The watermark does not pass over such
+/// an entry while the worker catches up with a withdrawal: a complete cut
+/// above it says the entry landed, not that the worker folded it.
+#[test]
+fn the_watermark_does_not_pass_an_entry_held_back_from_the_worker() {
+    let (fx, oracle) = fixture_with_commits_in_flight();
+    let fx = Arc::new(fx);
+    let worker = fx.spawn(1024);
+    let admit = |id: u64| {
+        fx.engine
+            .pending_commits()
+            .admit_allocated(
+                || oracle.next().as_raw(),
+                vec![(
+                    fx.engine.tree_id(Partition::Node),
+                    encode_node_key(SHARD, NodeId::from_raw(id)),
+                )],
+                Vec::new(),
+                None,
+            )
+            .expect("admit")
+    };
+    // Timestamps in order: the owed commit, the one held back, the one past.
+    let (owed, owed_admission) = admit(1);
+    let held_back = oracle.next().as_raw();
+    let (landing, landing_admission) = admit(3);
+    assert!(owed < held_back && held_back < landing);
+
+    // The owed commit is folded while still in flight.
+    fx.apply_at(owed, vec![fx.put_item(1, 1.0)]);
+    assert_eq!(fx.await_indexed(1), 1, "the owed commit is folded");
+
+    // The landing commit stops between its write and its publication, so
+    // every entry staged after it waits behind it.
+    let landing_thread = Arc::new(std::sync::OnceLock::<std::thread::ThreadId>::new());
+    let (paused_tx, paused_rx) = std::sync::mpsc::channel::<()>();
+    let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+    let go_rx = std::sync::Mutex::new(go_rx);
+    {
+        let landing_thread = Arc::clone(&landing_thread);
+        fx.engine.pause_applies_after_write(Arc::new(move || {
+            if landing_thread.get() == Some(&std::thread::current().id()) {
+                let _ = paused_tx.send(());
+                let _ = go_rx.lock().expect("go").recv();
+            }
+        }));
+    }
+    let landing_apply = {
+        let fx = Arc::clone(&fx);
+        let landing_thread = Arc::clone(&landing_thread);
+        std::thread::spawn(move || {
+            let _ = landing_thread.set(std::thread::current().id());
+            fx.apply_at(landing, vec![fx.put_item(3, 3.0)]);
+        })
+    };
+    paused_rx.recv().expect("the landing commit paused");
+
+    // The held-back commit lands, visible and out of flight, behind it.
+    fx.apply_at(held_back, vec![fx.put_item(2, 2.0)]);
+
+    // The owed commit withdraws: the cut rises to just below the landing
+    // one, above the held-back commit no round has folded.
+    drop(owed_admission);
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(
+        fx.watermark() < held_back,
+        "the watermark {} covers the commit at {held_back}, which the worker was never handed",
+        fx.watermark()
+    );
+
+    // Released, both are handed out and folded; the landing commit's
+    // withdrawal brings the watermark up to it.
+    drop(go_tx);
+    landing_apply.join().expect("the landing apply");
+    assert_eq!(fx.await_indexed(3), 3, "every commit is folded");
+    drop(landing_admission);
+    let reached = fx.await_watermark(landing);
+    worker.shutdown();
+    assert!(
+        reached >= landing,
+        "the watermark {reached} stays below the commit at {landing}"
     );
 }
 

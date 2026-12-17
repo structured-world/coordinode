@@ -167,38 +167,35 @@ impl Worker {
                 }
                 continue;
             }
-            // A commit the last round folded may still be registered in
-            // flight, which keeps the cut below it with no apply to follow
-            // its withdrawal. One that withdrew already is caught up with now.
+            // Asleep until an entry applies, the catalog changes or the worker
+            // is stopped. While the watermark owes a commit, one look at the
+            // commits in flight decides the wait: one still at or below it is
+            // waited for until it withdraws (a withdrawal since that look is
+            // seen by the wait itself); with none, the cut is taken again
+            // before sleeping, and what still holds it (the closed bound, an
+            // entry not yet published, a newer event) comes as an event.
             let pending = self.engine.pending_commits();
-            if let Some(o) = owed
-                && pending.in_flight_at(o.target).is_none()
-            {
-                owed = self.catch_up(o);
-                if owed.is_none() {
-                    continue;
-                }
-            }
-            // Asleep until an entry applies, the catalog changes, the worker
-            // is stopped or, while the watermark owes a commit still in
-            // flight, that commit withdraws. Owed only to the closed bound,
-            // the wait is for the entry that raises it.
-            let withdrawal = owed
-                .filter(|o| pending.in_flight_at(o.target).is_some())
-                .map(|o| pending.complete_at(o.target));
-            let first = match withdrawal {
-                Some(mut withdrawn) => {
+            let first = match owed {
+                Some(o) if pending.in_flight_at(o.target).is_some() => {
+                    let mut withdrawn = pending.complete_at(o.target);
                     match self
                         .applied
                         .next_or(None, std::pin::Pin::new(&mut withdrawn))
                     {
                         AppliedWaitEnd::Event(event) => Some(event),
                         AppliedWaitEnd::Ready => {
-                            owed = owed.and_then(|o| self.catch_up(o));
+                            owed = self.catch_up(o);
                             continue;
                         }
                         AppliedWaitEnd::Interrupted => None,
                     }
+                }
+                Some(o) => {
+                    owed = self.catch_up(o);
+                    if owed.is_none() {
+                        continue;
+                    }
+                    self.applied.next(None)
                 }
                 None => self.applied.next(None),
             };
@@ -209,15 +206,14 @@ impl Worker {
                 }
                 continue;
             };
-            owed = None;
             // A complete cut: every commit at or below it has landed here,
-            // and a commit offers its event before it becomes visible, so
-            // each of theirs is among the events offered by now. Once those
-            // are in the indexes, so is every write at or below the cut,
-            // whatever order the commits took their timestamps in or reached
-            // this member's log in.
+            // and a commit stages its event before it becomes visible, so
+            // each of theirs is among the events staged by now, published or
+            // not. Once those are in the indexes, so is every write at or
+            // below the cut, whatever order the commits took their
+            // timestamps in or reached this member's log in.
             let cut = self.engine.complete_cut();
-            let offered = self.position.delivered();
+            let offered = self.position.staged();
             let mut keys: FxHashSet<Vec<u8>> = FxHashSet::default();
             let mut replaced = false;
             let mut last_seq = 0u64;
@@ -264,38 +260,45 @@ impl Worker {
             // keep answering those nodes from the store until a later round's
             // rebuild covers them.
             let Some(seq) = covered else {
+                // Nothing proven carries past a failed rebuild.
+                owed = None;
                 behind = true;
                 continue;
             };
             behind = false;
             // The watermark reaches the cut only when this round covered
-            // every event offered when it was taken; otherwise a later round
-            // does.
+            // every event staged when the cut was taken; otherwise a later
+            // round does.
             if let Some(cut) = cut.filter(|_| seq >= offered) {
                 self.registry.advance_indexed_hlc_all(cut);
             }
             self.coverage.release(seq);
-            // The round covered every event offered, yet the cut stops below
-            // the last commit it folded: the watermark owes that commit.
-            if !replaced && seq >= offered && cut.is_none_or(|cut| cut < last_commit) {
-                owed = Some(Owed {
-                    target: last_commit,
-                    seq,
-                });
-            }
+            // What the watermark owes: the highest commit folded by the
+            // rounds since it last caught up, this one's last included, that
+            // the cut has not reached. A newer event defers it, never drops
+            // it; a replacement proves nothing about the commits before it.
+            owed = if replaced {
+                None
+            } else {
+                let target = owed.map_or(last_commit, |o| o.target.max(last_commit));
+                cut.is_none_or(|cut| cut < target)
+                    .then_some(Owed { target, seq })
+            };
         }
         tracing::info!("vector index worker stopped");
     }
 
     /// Raise the watermark to the complete cut as it stands, for what `owed`
     /// names, and what it still owes after. Raised only while no event past
-    /// the round that owes it was offered: one that was is folded by a round
-    /// of its own, which owes anew. The cut is read before what was offered,
-    /// so every commit at or below it is among the events offered by then.
+    /// the round that owes it was staged: a newer one, published or still
+    /// landing, may hold a commit at or below the cut that no round folded
+    /// yet, and the round that folds it confirms the debt instead. The cut
+    /// is read before the events staged, so every commit at or below it is
+    /// among them by then.
     fn catch_up(&self, owed: Owed) -> Option<Owed> {
         let cut = self.engine.complete_cut_now();
-        if owed.seq < self.position.delivered() {
-            return None;
+        if owed.seq < self.position.staged() {
+            return Some(owed);
         }
         if let Some(cut) = cut {
             self.registry.advance_indexed_hlc_all(cut);

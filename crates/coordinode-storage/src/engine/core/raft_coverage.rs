@@ -488,7 +488,7 @@ impl Deployment {
             // the derived indexes may not hold it yet.
             let staged = self.applied_feed.stage(index, commit_ts, mutations);
             let skipped = self.apply_proposal_covered(mutations, commit_ts, Some(mark), actor)?;
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-faults"))]
             self.applied_feed.pause_after_write();
             staged.publish();
             self.note_raft_applied(index, commit_ts);

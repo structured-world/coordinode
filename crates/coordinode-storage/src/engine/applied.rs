@@ -72,7 +72,7 @@ pub(crate) struct AppliedFeed {
     subscribers: RwLock<Vec<Arc<Subscriber>>>,
     /// Run between an entry's store write and its publication, so a test can
     /// look at what a reader sees in that window.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-faults"))]
     pub(crate) between_write_and_publish: parking_lot::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
@@ -174,6 +174,15 @@ impl AppliedPosition {
     /// before this call.
     pub fn delivered(&self) -> u64 {
         self.0.delivered.load(Ordering::Acquire)
+    }
+
+    /// The number of the last event staged: one queued or dropped, published
+    /// or with its writes still landing. Every entry whose write a reader
+    /// could already see is numbered at or below it, even where an earlier
+    /// entry still landing keeps it from being offered, so a consumer that
+    /// folded up to this number covers every write visible before the call.
+    pub fn staged(&self) -> u64 {
+        self.0.queue.lock().staged
     }
 
     /// The keys written by the events the consumer has not released: what a
@@ -440,7 +449,7 @@ impl AppliedFeed {
     }
 
     /// Run the test pause between an entry's store write and its publication.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-faults"))]
     pub(crate) fn pause_after_write(&self) {
         let hook = self.between_write_and_publish.lock().clone();
         if let Some(hook) = hook {

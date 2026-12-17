@@ -9177,6 +9177,8 @@ impl Deployment {
         // sees it is told the derived indexes may not hold it yet.
         let staged = self.applied_feed.stage(0, commit_ts, mutations);
         self.apply_proposal_covered(mutations, commit_ts, None, actor)?;
+        #[cfg(any(test, feature = "test-faults"))]
+        self.applied_feed.pause_after_write();
         staged.publish();
         Ok(())
     }
@@ -11408,8 +11410,8 @@ impl Deployment {
 
     /// Run `hook` between each entry's store write and its publication to
     /// the subscribers, so a test can look at what a reader sees then.
-    #[cfg(test)]
-    pub(crate) fn pause_applies_after_write(&self, hook: Arc<dyn Fn() + Send + Sync>) {
+    #[cfg(any(test, feature = "test-faults"))]
+    pub fn pause_applies_after_write(&self, hook: Arc<dyn Fn() + Send + Sync>) {
         *self.applied_feed.between_write_and_publish.lock() = Some(hook);
     }
 
