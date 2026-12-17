@@ -3541,14 +3541,14 @@ async fn capacity_exhausted_surfaces_as_resource_exhausted_through_grpc_handler(
         );
     let db = Database::from_engine(dir.path(), engine, oracle, pipeline).expect("from_engine");
 
-    // The endpoint is filled by a file charged to it, held to the end of the
-    // test, taking all the room up to the limit the endpoint's growth is held
-    // to: in whole allocation units, as the file system gives them. That is
-    // past what client writes may take by the recovery reserve and the open
-    // allowance, so neither a reclamation nor a charge settling to what the
-    // file system allocated gives a client write room back. Writing rows
-    // instead does not fill it: a write admitted lands in a memtable, and
-    // the endpoint grows only as flushes run.
+    // The endpoint is filled by a charge for a file, taken as a file is
+    // charged before its bytes are written (no file is created) and held to
+    // the end of the test. It takes the room up to the limit the endpoint's
+    // growth is held to, in whole allocation units: past the client ceiling
+    // by the larger of the recovery reserve and the open allowance, so the
+    // other files may give back that much before a client write finds room.
+    // Writing rows instead does not fill it: a write admitted lands in a
+    // memtable, and the endpoint grows only as flushes run.
     let footprints = db.engine().footprints();
     let footprint = std::sync::Arc::clone(footprints.get("ep").expect("the endpoint has a limit"));
     let scratch = dir.path().join("scratch");
