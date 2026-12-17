@@ -21,6 +21,9 @@ publish = true
 tonic = { version = "0.14", features = ["transport"] }
 tonic-prost = "0.14"
 tonic-types = { workspace = true }
+# The transport tonic runs on: its error tells a request the connection never
+# took from one it lost.
+hyper = "1"
 prost = "0.14"
 # google.protobuf.Duration of the schema wait.
 prost-types = { workspace = true }
@@ -40,6 +43,9 @@ tonic-prost-build = "0.14"
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 tokio-test = "0.4"
+# A real HTTP/2 connection for the transport errors a call can end with.
+hyper = { version = "1", features = ["client", "http2"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
 
 [lints]
 workspace = true

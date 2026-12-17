@@ -1241,7 +1241,7 @@ impl CoordinodeClient {
                 // UNAVAILABLE included, is the caller's: the read may have
                 // run there.
                 (Err(ClientError::Server(status)), Some((query, proto_params, read_concern)))
-                    if never_connected(status.status()) =>
+                    if never_sent(status.status()) =>
                 {
                     if let Some(routes) = self.routes.as_mut() {
                         routes.forget_direct();
@@ -1444,13 +1444,28 @@ fn classify_unary(operation: Option<OperationRef>, error: ClientError) -> Client
     transaction::settle(operation, error)
 }
 
-/// Whether a call failed because no connection to its endpoint could be
-/// made, so nothing of it was sent: tonic keeps the connector's error in the
-/// status's source chain.
-fn never_connected(status: &tonic::Status) -> bool {
+/// The cause hyper's connection handle gives a request it refused without
+/// taking it, its connection having ended: the request was never written.
+/// A request the connection took and then lost is canceled as "connection
+/// closed" instead, and may have reached the server.
+const HYPER_REFUSED_UNSENT: &str = "connection was not ready";
+
+/// Whether a call failed before any of it was sent: no connection to its
+/// endpoint could be made, or the connection it was handed to had ended and
+/// refused it without taking it. tonic keeps the transport's error in the
+/// status's source chain. Any other CANCELLED, a server's answer or the
+/// caller's own cancellation included, proves nothing about what was sent.
+fn never_sent(status: &tonic::Status) -> bool {
     let mut source = std::error::Error::source(status);
     while let Some(error) = source {
         if error.is::<tonic::ConnectError>() {
+            return true;
+        }
+        if let Some(transport) = error.downcast_ref::<hyper::Error>()
+            && transport.is_canceled()
+            && std::error::Error::source(transport)
+                .is_some_and(|cause| cause.to_string() == HYPER_REFUSED_UNSENT)
+        {
             return true;
         }
         source = error.source();
@@ -1541,5 +1556,5 @@ pub(crate) async fn execute_on_session(
 // ── Unit tests ────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests;

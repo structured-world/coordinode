@@ -511,6 +511,7 @@ dependencies = [
 name = "coordinode-client"
 version = "0.15.0"
 dependencies = [
+ "hyper",
  "parking_lot 0.13.0",
  "prost",
  "prost-types",
