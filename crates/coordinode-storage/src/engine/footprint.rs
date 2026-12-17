@@ -390,6 +390,14 @@ impl Footprint {
         self.reserve.store(reserve.min(limit), Ordering::Release);
         self.pend_if_over();
         self.room_changed();
+        // A changed limit may let the journal reclaimer remove what it held
+        // back, with no flush running or failed to say so; it decides
+        // whether a round is due.
+        if let Some(squeeze) = self.squeeze.get()
+            && let Some(wake) = squeeze.reclaim_wake.read().as_ref()
+        {
+            wake.notify();
+        }
     }
 
     /// Wake a flush that failed for want of room, if any.

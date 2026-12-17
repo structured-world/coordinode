@@ -14,28 +14,43 @@ use coordinode_core::txn::wake::Wake;
 use crate::engine::core::Deployment;
 use crate::error::{StorageError, StorageResult};
 
-/// What a round may remove, read before it: the newest sealed segment and
-/// the floor below which the journal is not kept for a checkpoint or a
-/// consumer.
+/// What a round may remove, read before it: the newest sealed segment, the
+/// floor below which the journal is not kept for a checkpoint or a
+/// consumer, and the applied prefix the trees cover.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Grounds {
     pub(crate) newest_sealed: Option<u64>,
     pub(crate) floor: u64,
+    pub(crate) covered: u64,
 }
 
-/// What the last round checked, and whether it failed.
+impl Grounds {
+    /// The bound below which a segment may go: covered by the trees and
+    /// not kept for anyone.
+    fn removable_below(&self) -> u64 {
+        self.covered.min(self.floor)
+    }
+}
+
+/// What the last round checked, and how it ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Round {
     /// Read before the round, so a segment sealed or a floor moved while it
     /// ran is a ground the next one still sees.
     pub(crate) checked: Grounds,
     pub(crate) failed: bool,
+    /// A sealed segment stayed after the round: one its bound did not
+    /// reach yet.
+    pub(crate) left_sealed: bool,
 }
 
 impl Round {
     /// Whether another round may remove something this one could not: a
-    /// segment sealed since it began, a floor raised since, or, after a
-    /// failure, any wake. A failed round registers as a failed flush does
+    /// segment sealed since it began, a floor raised since, a sealed
+    /// segment it left whose bound has moved since (an entry still applying
+    /// when it ran has applied), or, after a failure, any wake. A bound held
+    /// where it was by a floor is no ground, however far the applied prefix
+    /// went. A failed round registers as a failed flush does
     /// ([`crate::engine::footprint::FlushAttempt::failed`]): room coming
     /// back on any endpoint or a raised limit wakes the reclaimer directly,
     /// with or without a flush left to land. Without such an event nothing
@@ -44,6 +59,7 @@ impl Round {
         self.failed
             || now.newest_sealed > self.checked.newest_sealed
             || now.floor > self.checked.floor
+            || (self.left_sealed && now.removable_below() > self.checked.removable_below())
     }
 }
 

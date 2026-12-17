@@ -7116,6 +7116,7 @@ impl Deployment {
                     .journal_keep_from
                     .load(std::sync::atomic::Ordering::Acquire)
                     .min(self.consumer_journal_needs()),
+                covered: self.coverage.as_ref().map_or(0, |c| c.applied_prefix()),
             })
         };
         let _one = self.footprint_reclaim.lock();
@@ -7137,7 +7138,16 @@ impl Deployment {
             drop(attempt);
             self.footprints.room_given_back();
         }
-        *last = Some(Round { checked, failed });
+        let left_sealed = !failed
+            && oplog
+                .lock()
+                .ok()
+                .is_some_and(|log| log.newest_sealed().is_some());
+        *last = Some(Round {
+            checked,
+            failed,
+            left_sealed,
+        });
     }
 
     fn reclaim_journal(&self) -> StorageResult<()> {
