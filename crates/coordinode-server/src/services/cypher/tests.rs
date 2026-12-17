@@ -3512,19 +3512,15 @@ async fn capacity_exhausted_surfaces_as_resource_exhausted_through_grpc_handler(
         Durability as Dur, EndpointConfig, Media, StorageConfig, Tier,
     };
     use coordinode_storage::engine::core::StorageEngine;
-    use coordinode_storage::engine::partition::Partition;
     use tonic::Code;
 
     let dir = tempfile::tempdir().expect("tempdir");
 
-    // Step 1: open the engine standalone with a small hard limit and
-    // fill it until the footprint refuses a write.
-    //
-    // Layered like `Database::open_with_oracle` would: build the
-    // engine first, then plant data, then wrap it as a Database
-    // via `from_engine`. Going through `Database::open` directly
-    // would lock us to `hard_limit_bytes = 0` (its default
-    // single-endpoint config).
+    // Step 1: open the engine standalone with a small hard limit, layered
+    // like `Database::open_with_oracle` would: build the engine first, then
+    // wrap it as a Database via `from_engine`. Going through
+    // `Database::open` directly would lock us to `hard_limit_bytes = 0` (its
+    // default single-endpoint config).
     const LIMIT: u64 = coordinode_storage::engine::config::MIN_HARD_LIMIT_BYTES;
     let oracle = std::sync::Arc::new(coordinode_core::txn::timestamp::TimestampOracle::new());
     let storage_config = StorageConfig::with_endpoints(vec![
@@ -3536,86 +3532,42 @@ async fn capacity_exhausted_surfaces_as_resource_exhausted_through_grpc_handler(
             .expect("open engine with custom hard_limit"),
     );
 
-    // Filled until even the room a refusal frees by itself (flushing the
-    // memtables, retiring the journal and the records they cover) takes no
-    // more rows, with large rows first and then rows of one byte: room too
-    // small for a large row still takes a small write, as the CREATE below
-    // is.
-    //
-    // Every round adds rows that stay, so the fill ends; it is bounded in
-    // time all the same, so a fill that keeps finding room fails with what
-    // it saw instead of running until the host stops it.
-    fn fill(engine: &StorageEngine, next: &mut u32) {
-        let started = std::time::Instant::now();
-        let mut rounds = 0u32;
-        let mut recent: std::collections::VecDeque<(usize, u32)> =
-            std::collections::VecDeque::new();
-        for words in [32usize, 0] {
-            loop {
-                rounds += 1;
-                assert!(
-                    started.elapsed() < std::time::Duration::from_secs(120),
-                    "the fill kept finding room for {:?}: {rounds} rounds, \
-                     {next} rows, last rounds (row words, rows taken): {recent:?}",
-                    started.elapsed(),
-                );
-                let from = *next;
-                loop {
-                    let key = format!("node:0:{next:010}");
-                    // Distinct bytes per row, so no codec shrinks the fill.
-                    let mut state = u64::from(*next).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
-                    let mut value: Vec<u8> = (0..words)
-                        .flat_map(|_| {
-                            state ^= state << 13;
-                            state ^= state >> 7;
-                            state ^= state << 17;
-                            state.to_le_bytes()
-                        })
-                        .collect();
-                    if value.is_empty() {
-                        value.push(1);
-                    }
-                    match engine.put(Partition::Node, key.as_bytes(), &value) {
-                        Ok(()) => *next += 1,
-                        Err(coordinode_storage::error::StorageError::CapacityExhausted {
-                            ..
-                        }) => break,
-                        Err(other) => panic!("unexpected refusal: {other:?}"),
-                    }
-                    assert!(*next < 4_000_000, "the endpoint never filled");
-                }
-                if recent.len() == 8 {
-                    recent.pop_front();
-                }
-                recent.push_back((words, *next - from));
-                if *next == from {
-                    break;
-                }
-                // A flush refused for room is the store full too: a write it
-                // admitted is not promised the room to flush.
-                match engine.persist() {
-                    Ok(()) => {}
-                    Err(e) if e.is_out_of_room() => return,
-                    Err(other) => panic!("a filled store's flush failed otherwise: {other:?}"),
-                }
-            }
-        }
-    }
-    let mut next = 0u32;
-    fill(&engine, &mut next);
-
-    // Step 2: wrap the saturated engine in a Database and stand
-    // up the gRPC service. No tonic transport — calling the
-    // handler method directly returns the same `tonic::Status`
-    // that a client would observe over the wire.
+    // Step 2: wrap the engine in a Database and stand up the gRPC service.
+    // No tonic transport: calling the handler method directly returns the
+    // same `tonic::Status` that a client would observe over the wire.
     let pipeline: std::sync::Arc<dyn coordinode_core::txn::proposal::ProposalPipeline> =
         std::sync::Arc::new(
             coordinode_storage::engine::local_pipeline::OwnedLocalProposalPipeline::new(&engine),
         );
     let db = Database::from_engine(dir.path(), engine, oracle, pipeline).expect("from_engine");
-    // The database's open retires what the fill's commits left below every
-    // reader: fill the room that frees too.
-    fill(db.engine(), &mut next);
+
+    // The endpoint is filled by a file charged to it, held to the end of the
+    // test, taking all the room up to the limit the endpoint's growth is held
+    // to: in whole allocation units, as the file system gives them. That is
+    // past what client writes may take by the recovery reserve and the open
+    // allowance, so neither a reclamation nor a charge settling to what the
+    // file system allocated gives a client write room back. Writing rows
+    // instead does not fill it: a write admitted lands in a memtable, and
+    // the endpoint grows only as flushes run.
+    let footprints = db.engine().footprints();
+    let footprint = std::sync::Arc::clone(footprints.get("ep").expect("the endpoint has a limit"));
+    let scratch = dir.path().join("scratch");
+    let held = footprints
+        .file(&scratch)
+        .expect("the scratch file is charged");
+    let unit = footprint.allocation(1);
+    let filled = (0..100).any(|_| {
+        let room = footprint.enforced_limit() - footprint.charged();
+        held.grow_to(held.bytes() + room - room % unit).is_ok()
+    });
+    assert!(filled, "the scratch file takes the room");
+    assert!(
+        footprint.committed() >= footprint.client_ceiling(),
+        "no room is left to client writes: {} committed, {} the client ceiling",
+        footprint.committed(),
+        footprint.client_ceiling(),
+    );
+    let ceiling = footprint.client_ceiling();
     let database = std::sync::Arc::new(parking_lot::RwLock::new(db));
     let svc = CypherServiceImpl::new(std::sync::Arc::clone(&database));
 
@@ -3649,9 +3601,16 @@ async fn capacity_exhausted_surfaces_as_resource_exhausted_through_grpc_handler(
         Some("ep"),
         "endpoint-id metadata header must carry the saturated endpoint id",
     );
+    // Judged on what the endpoint's files are charged, the scratch file's
+    // included: the refusal comes from the real accounting.
+    let used = meta
+        .get("used-bytes")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<u64>().ok())
+        .expect("used-bytes metadata header is set and parses as u64");
     assert!(
-        meta.get("used-bytes").is_some(),
-        "used-bytes metadata header must be set",
+        used >= ceiling,
+        "the refusal counts the held file: {used} used, {ceiling} the client ceiling",
     );
     assert!(
         meta.get("hard-limit-bytes").is_some(),
