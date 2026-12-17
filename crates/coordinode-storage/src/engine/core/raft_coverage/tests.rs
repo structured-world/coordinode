@@ -277,6 +277,145 @@ fn a_reset_is_durable_and_leaves_no_marker() {
     assert_eq!(coverage.skip_until(), 10, "the old marker is gone");
 }
 
+/// A deployment at `dir` holding namespaces `a` and `b`, both trees of
+/// every namespace bound to the start of the log.
+fn two_namespaces(dir: &TempDir) -> (Arc<Deployment>, StorageEngine, StorageEngine) {
+    let config = StorageConfig::with_endpoints(vec![EndpointConfig::new(
+        "default",
+        dir.path(),
+        Media::Hdd,
+        Durability::Durable,
+        Tier::Warm,
+    )]);
+    let deployment =
+        Deployment::open_with_oracle(&config, Arc::new(TimestampOracle::new())).expect("open");
+    let a = deployment
+        .engine(deployment.create_namespace("a").expect("a"))
+        .expect("bind a");
+    let b = deployment
+        .engine(deployment.create_namespace("b").expect("b"))
+        .expect("bind b");
+    deployment.reset_raft_coverage(0, &[]).expect("establish");
+    (deployment, a, b)
+}
+
+/// The same deployment opened again, as a restart finds it.
+fn reopened(dir: &TempDir) -> (Arc<Deployment>, StorageEngine, StorageEngine) {
+    let config = StorageConfig::with_endpoints(vec![EndpointConfig::new(
+        "default",
+        dir.path(),
+        Media::Hdd,
+        Durability::Durable,
+        Tier::Warm,
+    )]);
+    let deployment =
+        Deployment::open_with_oracle(&config, Arc::new(TimestampOracle::new())).expect("reopen");
+    let a = deployment
+        .engine(deployment.namespace_id("a").expect("a"))
+        .expect("bind a");
+    let b = deployment
+        .engine(deployment.namespace_id("b").expect("b"))
+        .expect("bind b");
+    (deployment, a, b)
+}
+
+/// The Raft position `engine`'s `partition` tree records on disk.
+fn base_of(engine: &StorageEngine, partition: Partition) -> Option<u64> {
+    let tree = engine.tree_of(engine.tree_id(partition)).expect("tree");
+    crate::engine::coverage::TreeCoverage::read(&tree, crate::engine::coverage::Domain::Raft)
+        .expect("coverage")
+        .base()
+        .map(|(next, _)| next)
+}
+
+/// One row of a snapshot as a copy carries it: its payload and revision.
+fn snapshot_rows() -> StorageResult<Rows> {
+    Ok(vec![(
+        b"node:00:0001".to_vec(),
+        crate::engine::revision::stamp(b"n", 5),
+    )])
+}
+
+/// A snapshot installs one namespace after another. A tree of the first,
+/// held further along than the snapshot, keeps that position through the
+/// install of the second and a restart: lowered to the snapshot's, the
+/// entries between would apply to it a second time.
+#[test]
+fn an_install_keeps_the_position_an_earlier_namespace_holds_ahead() {
+    let dir = TempDir::new().expect("dir");
+    {
+        let (_deployment, a, b) = two_namespaces(&dir);
+        let ahead = [(
+            a.tree_id(Partition::Node),
+            RaftPosition {
+                next: 20,
+                payload: b"id-of-19".to_vec(),
+            },
+        )];
+        a.install_raft_image(
+            &[Partition::Node],
+            |_| snapshot_rows(),
+            10,
+            b"id-of-9",
+            &ahead,
+            None,
+        )
+        .expect("install a");
+        b.install_raft_image(
+            &[Partition::Node],
+            |_| snapshot_rows(),
+            10,
+            b"id-of-9",
+            &[],
+            None,
+        )
+        .expect("install b");
+    }
+    let (_deployment, a, b) = reopened(&dir);
+    assert_eq!(
+        base_of(&a, Partition::Node),
+        Some(20),
+        "a's tree held ahead"
+    );
+    assert_eq!(
+        base_of(&b, Partition::Node),
+        Some(10),
+        "b's tree at the snapshot"
+    );
+}
+
+/// An install binds to the snapshot only the trees it replaced. A tree of
+/// another namespace, not yet replaced when a crash cuts the install short,
+/// holds its old rows and must not claim the snapshot's entries.
+#[test]
+fn an_install_claims_no_tree_it_did_not_replace() {
+    let dir = TempDir::new().expect("dir");
+    {
+        let (_deployment, a, _b) = two_namespaces(&dir);
+        a.install_raft_image(
+            &[Partition::Node],
+            |_| snapshot_rows(),
+            10,
+            b"id-of-9",
+            &[],
+            None,
+        )
+        .expect("install a");
+    }
+    let (_deployment, a, b) = reopened(&dir);
+    assert_eq!(base_of(&a, Partition::Node), Some(10), "the replaced tree");
+    assert_eq!(
+        base_of(&b, Partition::Node),
+        Some(0),
+        "b's tree was not replaced"
+    );
+    assert_eq!(
+        base_of(&a, Partition::Adj),
+        Some(0),
+        "a's tree outside the install"
+    );
+}
+
 /// Records the state machine writes as it applies the group's entries (the
 /// version pairs the group recorded, the identities it retired) are group
 /// state: a member caught up by a copy of the store holds them as one that

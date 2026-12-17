@@ -764,6 +764,7 @@ impl StorageEngine {
         ahead: &[(TreeId, RaftPosition)],
         index_inventory: Option<&[u8]>,
     ) -> StorageResult<()> {
+        let started = std::time::Instant::now();
         // Every partition's repair is held until its tree is installed and
         // durable; a failure drops them, leaving the partitions owed.
         let mut repairs = Vec::with_capacity(partitions.len());
@@ -771,27 +772,29 @@ impl StorageEngine {
             let rows = rows_of(partition)?;
             repairs.push(self.begin_partition_rebuild(partition, &rows)?);
         }
-        self.reset_raft_coverage(next, payload)?;
-        // Written over the reset's base at a later seqno, and durable before
-        // the intents go: the applies leave such a tree alone until they
-        // pass its position, which the caller raises as its floor.
-        for (id, position) in ahead {
-            let replaced = partitions
-                .iter()
-                .any(|&partition| self.tree_id(partition) == *id);
-            if position.next > next && replaced {
-                let tree = self.tree(id.part)?;
-                coverage::write_fold(
-                    tree,
-                    Domain::Raft,
-                    0,
-                    position.next,
-                    &position.payload,
-                    self.next_seqno(),
-                );
-                self.flush_memtables(tree)?;
-            }
-        }
+        let rebuilt = started.elapsed();
+        // Only the trees replaced here are bound to the snapshot, each to its
+        // own position in `ahead` when the snapshot holds it further along:
+        // the applies leave such a tree alone until they pass it, which the
+        // caller raises as its floor. A tree another install replaces keeps
+        // its own record, never lowered under a position it was bound to,
+        // and a tree not replaced yet never claims entries it does not hold.
+        // Durable before the intents go.
+        let bound: Vec<(TreeId, u64, &[u8])> = partitions
+            .iter()
+            .map(|&partition| {
+                let id = self.tree_id(partition);
+                let held = ahead
+                    .iter()
+                    .find(|(tree, position)| *tree == id && position.next > next)
+                    .map_or((next, payload), |(_, position)| {
+                        (position.next, position.payload.as_slice())
+                    });
+                (id, held.0, held.1)
+            })
+            .collect();
+        self.bind_raft_coverage(&bound)?;
+        let bound_in = started.elapsed() - rebuilt;
         // The index's inventory is taken, and the Schema tree's ledger
         // installed, while its repair still holds it.
         for repair in repairs {
@@ -800,6 +803,13 @@ impl StorageEngine {
                 self.establish_replaced(partition, index_inventory)
             })?;
         }
+        tracing::debug!(
+            partitions = partitions.len(),
+            rebuild_ms = rebuilt.as_secs_f64() * 1e3,
+            bind_ms = bound_in.as_secs_f64() * 1e3,
+            finish_ms = (started.elapsed() - rebuilt - bound_in).as_secs_f64() * 1e3,
+            "installed a Raft image"
+        );
         Ok(())
     }
 
@@ -989,6 +999,57 @@ impl Deployment {
         // A snapshot now stands in the store in place of whatever the
         // applies had built: followers of the applies read it afresh.
         self.applied_feed.replaced(None);
+        self.note_field_dictionary_change();
+        Ok(())
+    }
+
+    /// [`Self::reset_raft_coverage`] for the trees a snapshot install did not
+    /// replace: each tree outside `installed` is recorded, durably, to hold
+    /// the entries below `next`. The trees an install replaced keep the
+    /// position it bound them to. Call once every group of the snapshot is
+    /// installed.
+    ///
+    /// # Errors
+    ///
+    /// A flush failure.
+    pub fn reset_raft_coverage_outside(
+        &self,
+        installed: &[TreeId],
+        next: u64,
+        payload: &[u8],
+    ) -> StorageResult<()> {
+        let rest: Vec<(TreeId, u64, &[u8])> = self
+            .coordinator
+            .trees()
+            .into_iter()
+            .filter(|(id, _)| !installed.contains(id))
+            .map(|(id, _)| (id, next, payload))
+            .collect();
+        self.bind_raft_coverage(&rest)
+    }
+
+    /// Record, durably, that each tree of `bound` holds the entries below
+    /// its position (the payload the log id of the entry before it), the
+    /// markers below it removed. Every tree's record lands at one seqno; the
+    /// trees are flushed in order and the devices under them once.
+    fn bind_raft_coverage(&self, bound: &[(TreeId, u64, &[u8])]) -> StorageResult<()> {
+        let at = self.next_seqno();
+        let mut trees = Vec::with_capacity(bound.len());
+        for &(id, next, payload) in bound {
+            let tree = self.tree_of(id)?;
+            coverage::write_fold(&tree, Domain::Raft, 0, next, payload, at);
+            trees.push((id, tree));
+        }
+        for (_, tree) in &trees {
+            self.flush_memtables_in_order(tree)?;
+        }
+        self.sync_endpoint_devices()?;
+        tracing::debug!(trees = trees.len(), "bound trees to a Raft position");
+        // What these trees held is replaced: followers of the applies read
+        // them afresh.
+        for (id, _) in &trees {
+            self.applied_feed.replaced(Some(*id));
+        }
         self.note_field_dictionary_change();
         Ok(())
     }
