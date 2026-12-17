@@ -1209,14 +1209,16 @@ impl IndexRegistry {
         // when the last such reader is gone.
         self.found_unfit_here(&store.list_unfit_here().map_err(storage)?);
         let mut loaded = Catalog::default();
-        for def in defs {
-            // A definition whose commit is not known binds its writers to it
-            // staying so: a change of it since refuses them.
-            let version = engine.record_condition(
-                coordinode_storage::engine::partition::Partition::Schema,
-                &def.schema_key(),
-            )?;
-            loaded.insert(self.registered(def, version));
+        for listed in defs {
+            // The definition and its version from one stored value: read
+            // apart, a publication landing between the two reads would bind
+            // writers of the earlier definition to the later version. One
+            // whose commit is not known binds its writers to it staying so.
+            let Some((def, version)) = store.definition_versioned(listed.id).map_err(storage)?
+            else {
+                continue;
+            };
+            loaded.insert(self.registered(def, Some(version)));
         }
         *self.indexes.write() = loaded;
         Ok(())

@@ -29,15 +29,23 @@ impl IndexDefinitionFollower {
     pub(super) fn spawn(engine: &Arc<StorageEngine>, database: Weak<RwLock<Database>>) -> Self {
         let applied = engine.subscribe_applied(Partition::Schema, QUEUE);
         let stop = applied.stopper();
+        // A definition applied after the database loaded its catalog and
+        // before the subscription above raised no event this follower sees;
+        // every later one arrives as an event. The B-tree definitions writers
+        // bind to are brought in line here, before the caller hands the
+        // database out, so its first write binds to the version in force.
+        // The vector and text indexes, whose rebuild may be long, follow in
+        // the thread.
+        if let Some(db) = database.upgrade()
+            && let Err(e) = db.read().refresh_btree_indexes()
+        {
+            tracing::warn!(%e, "B-tree index refresh failed");
+        }
         let thread = std::thread::Builder::new()
             .name("index-def-follower".to_string())
             .spawn(move || {
-                // A definition applied after the database loaded its catalog
-                // and before the subscription above raised no event this
-                // follower sees: it is taken up once here, and every later
-                // one arrives as an event.
                 match database.upgrade() {
-                    Some(db) => refresh_index_definitions(&db.read()),
+                    Some(db) => refresh_rebuilt_indexes(&db.read()),
                     None => return,
                 }
                 // Asleep until a Schema entry applies; `None` once stopped.
@@ -88,6 +96,18 @@ impl Drop for IndexDefinitionFollower {
 /// Register, rebuild or drop this member's indexes to match the stored
 /// definitions.
 fn refresh_index_definitions(db: &Database) {
+    refresh_rebuilt_indexes(db);
+    // B-tree definitions another member created or dropped: their entries
+    // arrive in the log, the definitions tell this member to maintain and use
+    // them.
+    if let Err(e) = db.refresh_btree_indexes() {
+        tracing::warn!(%e, "B-tree index refresh failed");
+    }
+}
+
+/// Bring the vector and text indexes, which this member builds itself, in
+/// line with the stored definitions.
+fn refresh_rebuilt_indexes(db: &Database) {
     // Register + local HNSW rebuild (the graph itself is never replicated).
     match db.refresh_vector_indexes() {
         Ok(0) => {}
@@ -101,11 +121,5 @@ fn refresh_index_definitions(db: &Database) {
         Ok(0) => {}
         Ok(n) => tracing::info!(n, "text indexes brought in line from apply"),
         Err(e) => tracing::warn!(%e, "text index refresh failed"),
-    }
-    // B-tree definitions another member created or dropped: their entries
-    // arrive in the log, the definitions tell this member to maintain and use
-    // them.
-    if let Err(e) = db.refresh_btree_indexes() {
-        tracing::warn!(%e, "B-tree index refresh failed");
     }
 }

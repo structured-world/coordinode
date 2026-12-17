@@ -4703,6 +4703,26 @@ impl Database {
         &self.index_registry
     }
 
+    /// Write the label lookup's record again, giving it a new version as
+    /// another member's publication of it would, without this process's
+    /// registry seeing it: for a test of what brings the registry in line.
+    #[cfg(test)]
+    pub(crate) fn rewrite_label_lookup_unseen(&self) -> Result<(), DatabaseError> {
+        use coordinode_storage::engine::partition::Partition::Schema;
+        let (def, _) = self
+            .index_registry
+            .label_lookup()
+            .ok_or_else(|| DatabaseError::Other("no label lookup".into()))?;
+        let key = def.schema_key();
+        self.commit_catalog(|txn| {
+            let Some(stored) = txn.get(Schema, &key)? else {
+                return Ok(());
+            };
+            txn.put(Schema, &key, &stored)?;
+            Ok::<(), coordinode_storage::error::StorageError>(())
+        })
+    }
+
     /// Get a shared reference to the storage engine.
     ///
     /// Used by services (e.g. BlobService) that need to share the same
