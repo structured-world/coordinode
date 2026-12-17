@@ -168,10 +168,11 @@ pub enum PendingKeys {
 }
 
 impl AppliedPosition {
-    /// The number of the last event offered to the subscription. Every entry
-    /// whose event is numbered at or below it is already in the store, so a
-    /// consumer that has folded up to this number covers every entry applied
-    /// before this call.
+    /// The number of the last event offered to the subscription: the end of
+    /// the unbroken published prefix, every entry numbered at or below it in
+    /// the store. An entry still landing keeps every later one out of it
+    /// though their writes may be visible; what covers every visible write
+    /// is [`Self::staged`].
     pub fn delivered(&self) -> u64 {
         self.0.delivered.load(Ordering::Acquire)
     }

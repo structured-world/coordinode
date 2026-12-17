@@ -111,13 +111,13 @@ impl Drop for VectorIndexWorker {
     }
 }
 
-/// What the watermark still owes a round that folded every event offered:
-/// the last commit it folded, which the complete cut did not reach yet.
+/// What the watermark still owes: the highest commit folded by the rounds
+/// since it last reached one, which the complete cut has not reached yet.
 #[derive(Debug, Clone, Copy)]
 struct Owed {
     /// The commit timestamp the watermark is to reach.
     target: u64,
-    /// The last event that round folded.
+    /// The last event the latest of those rounds folded.
     seq: u64,
 }
 
@@ -146,8 +146,8 @@ impl Worker {
         // rebuilds until one rebuild covers them.
         let mut behind = false;
         let mut stale = self.sync_selections_logged();
-        // What the watermark still owes the last round folded, while the
-        // queue holds nothing newer.
+        // What the watermark still owes: the highest commit the rounds since
+        // it last caught up folded, kept across newer rounds and events.
         let mut owed: Option<Owed> = None;
         while !self.stop.is_cancelled() {
             // An index holding neither interpretation of its label is
