@@ -15,9 +15,11 @@ mod members;
 
 use std::time::Duration;
 
+use coordinode_core::graph::types::Value;
+use coordinode_server::proto::common::property_value;
 use coordinode_server::proto::session::{
-    Begin, ClientFrame, Commit, Configure, Execute, ServerFrame, client_frame, server_frame::Event,
-    session_service_client::SessionServiceClient,
+    Begin, ClientFrame, Commit, Configure, Execute, Rollback, ServerFrame, client_frame,
+    server_frame::Event, session_service_client::SessionServiceClient,
 };
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
@@ -92,7 +94,7 @@ impl Session {
             .unwrap();
     }
 
-    /// The rows answering `request_id` and the event that ends its answer.
+    /// How many rows answer `request_id`, and the event that ends its answer.
     async fn answer(&mut self, request_id: u64) -> (usize, Event) {
         tokio::time::timeout(Duration::from_secs(60), async {
             let mut rows = 0;
@@ -105,6 +107,33 @@ impl Session {
                     Event::CursorOpen(_) => {}
                     Event::Rows(batch) => rows += batch.rows.len(),
                     end => return (rows, end),
+                }
+            }
+        })
+        .await
+        .expect("answered")
+    }
+
+    /// The first column of every row answering `request_id`, and the event
+    /// that ends its answer.
+    async fn values(&mut self, request_id: u64) -> (Vec<property_value::Value>, Event) {
+        tokio::time::timeout(Duration::from_secs(60), async {
+            let mut values = Vec::new();
+            loop {
+                let frame = self.frames.message().await.unwrap().expect("a frame");
+                if frame.request_id != request_id {
+                    continue;
+                }
+                match frame.event.expect("an event") {
+                    Event::CursorOpen(_) => {}
+                    Event::Rows(batch) => values.extend(batch.rows.into_iter().map(|row| {
+                        row.values
+                            .into_iter()
+                            .next()
+                            .and_then(|cell| cell.value)
+                            .expect("a value in the first column")
+                    })),
+                    end => return (values, end),
                 }
             }
         })
@@ -175,6 +204,34 @@ async fn a_transactions_write_runs_once_whatever_becomes_of_its_answer() {
     let mut b = Session::open(follower_port).await;
     let txid = vec![0x6c; 16];
 
+    // What the group's first node of this label and field needs besides the
+    // node (the label, the field, a range of node IDs) is recorded before A's
+    // time starts, by a transaction that writes such a node and rolls it
+    // back: A's time covers its own statement and answer, and no node but
+    // A's is ever written.
+    let prepared = vec![0x5a; 16];
+    b.send(
+        10,
+        client_frame::Op::Begin(Begin {
+            txid: prepared.clone(),
+            ..Begin::default()
+        }),
+    )
+    .await;
+    b.send(
+        11,
+        client_frame::Op::Execute(Execute {
+            query: "CREATE (n:LiveCut {k: 0}) RETURN n.k AS k".into(),
+            txid: prepared.clone(),
+            ..Execute::default()
+        }),
+    )
+    .await;
+    let (_, end) = b.answer(11).await;
+    assert!(matches!(end, Event::CursorEnd(_)), "{end:?}");
+    b.send(12, client_frame::Op::Rollback(Rollback { txid: prepared }))
+        .await;
+
     a.send(
         1,
         client_frame::Op::Begin(Begin {
@@ -227,9 +284,13 @@ async fn a_transactions_write_runs_once_whatever_becomes_of_its_answer() {
         }),
     )
     .await;
-    let (seen, end) = b.answer(1).await;
+    let (seen, end) = b.values(1).await;
     assert!(matches!(end, Event::CursorEnd(_)), "{end:?}");
-    assert_eq!(seen, 1, "B sees the one node A's statement wrote");
+    assert_eq!(
+        seen,
+        [property_value::Value::IntValue(1)],
+        "B sees the one node A's statement wrote"
+    );
     assert!(
         sent.elapsed() < Duration::from_millis(TX_TIMEOUT_MS),
         "B was answered before A's time ran out, not after A's answer ended"
@@ -265,4 +326,9 @@ async fn a_transactions_write_runs_once_whatever_becomes_of_its_answer() {
         .execute_cypher("MATCH (n:LiveCut) RETURN n.k AS k")
         .unwrap();
     assert_eq!(written.len(), 1, "the write took effect once");
+    assert_eq!(
+        written[0].get("k"),
+        Some(&Value::Int(1)),
+        "only A's node is written: {written:?}"
+    );
 }
