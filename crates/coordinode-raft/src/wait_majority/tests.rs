@@ -139,6 +139,44 @@ async fn concurrent_proposals_via_submit() {
     node.shutdown().await.expect("shutdown");
 }
 
+/// A batch stamped while its node does not lead is refused to every
+/// submitter as not the leader, before anything is handed over: unstamped,
+/// it would carry no leadership, and its writes could land below a bound
+/// once the node leads again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_batch_stamped_while_its_node_does_not_lead_is_refused() {
+    let dir = TempDir::new().expect("tempdir");
+    let config = StorageConfig::with_endpoints(vec![EndpointConfig::new(
+        "default",
+        dir.path(),
+        Media::Hdd,
+        Durability::Durable,
+        Tier::Warm,
+    )]);
+    let oracle = Arc::new(coordinode_core::txn::timestamp::TimestampOracle::new());
+    let engine =
+        Arc::new(StorageEngine::open_with_oracle(&config, Arc::clone(&oracle)).expect("open"));
+    let node = RaftNode::open_with_oracle(1, Arc::clone(&engine), Some(Arc::clone(&oracle)))
+        .await
+        .expect("open raft node");
+    let raft = Arc::clone(node.raft());
+    node.shutdown().await.expect("stop the core");
+
+    let ts = oracle.next().as_raw();
+    let (response_tx, answered) = oneshot::channel();
+    let entry = BatchEntry {
+        proposal: make_proposal(&ProposalIdGenerator::new(), "node:1:batched", "v", ts),
+        response_tx,
+        _room: coordinode_storage::engine::footprint::Admitted::default(),
+    };
+    submit_batch(&raft, Some(&engine), vec![entry], "normal").await;
+    let answer = answered.await.expect("answered");
+    assert!(
+        matches!(answer, Err(ProposalError::NotLeader { .. })),
+        "refused as not the leader: {answer:?}"
+    );
+}
+
 /// batch_pipeline() convenience method on RaftNode works end-to-end.
 #[tokio::test(flavor = "multi_thread")]
 async fn batch_pipeline_from_raft_node() {

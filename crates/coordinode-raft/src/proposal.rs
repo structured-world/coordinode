@@ -218,9 +218,11 @@ impl RaftProposalPipeline {
             Ok(stamped) => stamped,
             // An earlier attempt is in the log, where it may commit or has:
             // these refusals mean nothing was written only for a first one.
-            Err(ProposalError::BelowClosedBound { .. } | ProposalError::LeaderNotReady { .. })
-                if attempt > 0 =>
-            {
+            Err(
+                ProposalError::BelowClosedBound { .. }
+                | ProposalError::LeaderNotReady { .. }
+                | ProposalError::NotLeader { .. },
+            ) if attempt > 0 => {
                 return Err(ProposalError::Timeout { retries: attempt });
             }
             Err(e) => return Err(e),

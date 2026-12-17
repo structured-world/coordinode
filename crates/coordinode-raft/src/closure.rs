@@ -103,11 +103,14 @@ impl StampedUnder {
 /// vouch for its term's prefix. Returns the leadership the bound was
 /// stamped under, which alone may append the entry.
 ///
-/// A node that does not lead stamps nothing: the write it hands over is
-/// refused or forwarded, and a leader stamps its own entries.
+/// A store without a clock stamps nothing: its entries carry no bound.
 ///
 /// # Errors
 ///
+/// [`ProposalError::NotLeader`], naming the leader this node knows, when
+/// this node does not lead: an entry left unstamped here would carry no
+/// leadership, so this node leading again could append it below a bound
+/// already handed out, unchecked against it;
 /// [`ProposalError::LeaderNotReady`] when the leader has not applied an
 /// entry of its term within [`LEADER_READY_WAIT`];
 /// [`ProposalError::BelowClosedBound`] when a proposal's timestamp is below
@@ -123,13 +126,13 @@ pub(crate) async fn stamp(
     let Some(oracle) = engine.oracle() else {
         return Ok(StampedUnder::UNSTAMPED);
     };
-    let leads = {
+    let not_leading = {
         let metrics = raft.metrics();
         let current = metrics.borrow_watched();
-        current.state.is_leader()
+        (!current.state.is_leader()).then_some(current.current_leader)
     };
-    if !leads {
-        return Ok(StampedUnder::UNSTAMPED);
+    if let Some(leader_id) = not_leading {
+        return Err(ProposalError::NotLeader { leader_id });
     }
     // The leadership that was ready, handed over below as the only one that
     // may append the entry: lost since, the entry is refused, never appended

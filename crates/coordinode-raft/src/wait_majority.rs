@@ -355,6 +355,7 @@ async fn submit_batch(
                     let e = match e {
                         ProposalError::BelowClosedBound { .. }
                         | ProposalError::LeaderNotReady { .. }
+                        | ProposalError::NotLeader { .. }
                             if attempt > 0 =>
                         {
                             ProposalError::Timeout { retries: attempt }
