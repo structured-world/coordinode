@@ -2978,6 +2978,11 @@ impl RaftStateMachine<TypeConfig> for CoordinodeStateMachine {
                         }
                         Ok((total, refused, skipped))
                     })?;
+                    // Applied here: handed over again, such a proposal repeats
+                    // its commit, wherever the bound stands by then.
+                    self.engine
+                        .pending_commits()
+                        .mark_applied(request.proposals.iter().map(|p| p.id));
                     let sub = closure_position(request).ok_or_else(|| {
                         io::Error::other(format!("entry {index} carries over 2^32 proposals"))
                     })?;

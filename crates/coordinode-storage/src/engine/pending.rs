@@ -203,8 +203,8 @@ struct Table {
     /// that entry carries need not stay below it.
     sealed: HashMap<u64, ProposalId>,
     /// Each proposal a registration is sealed into, while one is: how many
-    /// are, and the leadership it was last appended to this member's log
-    /// under.
+    /// are, the leadership it was last appended to this member's log under,
+    /// and whether this member applied it.
     proposals: HashMap<ProposalId, SealedProposal>,
     /// The highest bound handed out for a log entry.
     last_closed: u64,
@@ -227,6 +227,8 @@ struct SealedProposal {
     registrations: u32,
     /// The leadership it was last appended to this member's log under.
     appended: Option<Leadership>,
+    /// Whether this member applied it.
+    applied: bool,
 }
 
 impl Table {
@@ -1128,11 +1130,39 @@ impl PendingCommits {
             || table.unlogged.values().any(|&held| held < ts)
     }
 
-    /// Whether a registration still standing is sealed into `proposal`. While
-    /// one is, a bound past its timestamp was handed out only by an entry
-    /// carrying `proposal`: every other entry stays below it.
+    /// Whether a registration still standing is sealed into `proposal`.
     pub fn holds_sealed(&self, proposal: ProposalId) -> bool {
         self.inner.lock().proposals.contains_key(&proposal)
+    }
+
+    /// Record that each proposal of `applied` was applied here. Only a
+    /// proposal something is sealed into keeps the mark, and only while it
+    /// is (see [`Self::settles_where_it_landed`]).
+    pub fn mark_applied(&self, applied: impl IntoIterator<Item = ProposalId>) {
+        let mut table = self.inner.lock();
+        if table.proposals.is_empty() {
+            return;
+        }
+        for proposal in applied {
+            if let Some(sealing) = table.proposals.get_mut(&proposal) {
+                sealing.applied = true;
+            }
+        }
+    }
+
+    /// Whether `proposal`, handed over again under `leading` below a closed
+    /// bound already handed out, can only settle to the commit it already
+    /// made: this member applied it, or the leadership handing it over
+    /// appended it before every entry it stamps now. A proposal appended
+    /// only under an earlier leadership may have been cut from the log while
+    /// another leader's entries closed past its timestamp; appended now it
+    /// would land below that bound.
+    pub fn settles_where_it_landed(&self, proposal: ProposalId, leading: Leadership) -> bool {
+        self.inner
+            .lock()
+            .proposals
+            .get(&proposal)
+            .is_some_and(|sealing| sealing.applied || sealing.appended == Some(leading))
     }
 
     /// Seal registration `id` into `proposal`, if it is still registered.

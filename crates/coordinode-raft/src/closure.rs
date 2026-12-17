@@ -42,13 +42,22 @@ type RaftInstance = openraft::Raft<TypeConfig, CoordinodeStateMachine>;
 /// to a quorum; a wait past this is a leader without its quorum.
 pub const LEADER_READY_WAIT: Duration = Duration::from_secs(5);
 
-/// Whether this node leads and has applied an entry of its own term.
-fn ready(metrics: &openraft::RaftMetrics<TypeConfig>) -> bool {
-    metrics.state.is_leader()
-        && metrics.vote.is_committed()
-        && metrics.last_applied.as_ref().is_some_and(|applied| {
-            applied.committed_leader_id().term == metrics.vote.leader_id().term
-        })
+/// The leadership one report shows this node ready to stamp under: running
+/// as the leader its granted vote names, and having applied an entry of that
+/// very leadership (term and node), so every entry of an earlier leadership
+/// that will ever commit is applied here. Read from a single report, so the
+/// identity is the one that was ready, never a later election's.
+fn ready_leadership(metrics: &openraft::RaftMetrics<TypeConfig>) -> Option<CommittedLeaderId> {
+    let leader = metrics.vote.leader_id;
+    let ready = metrics.vote.is_committed()
+        && leader.node_id == metrics.id
+        && metrics.state.is_leader()
+        && metrics.running_state.is_ok()
+        && metrics
+            .last_applied
+            .as_ref()
+            .is_some_and(|applied| *applied.committed_leader_id() == leader);
+    ready.then_some(leader)
 }
 
 /// The leadership an entry's bound was stamped under, the only one that may
@@ -122,23 +131,24 @@ pub(crate) async fn stamp(
     if !leads {
         return Ok(StampedUnder::UNSTAMPED);
     }
-    wait_ready(raft).await?;
-    // Lost since: the write is refused or forwarded like any other.
-    let Ok(leader) = raft.as_leader() else {
-        return Ok(StampedUnder::UNSTAMPED);
-    };
-    let leader = leader.to_committed_leader_id();
+    // The leadership that was ready, handed over below as the only one that
+    // may append the entry: lost since, the entry is refused, never appended
+    // under a later one.
+    let leader = wait_ready(raft).await?;
     let closed = engine.closure_frontier();
     // A proposal below the bound is refused: the bound promised no commit
-    // there follows. One still sealed and held is the exception: only an
-    // entry carrying it, or one appended after it under the leadership that
-    // appended it, can have closed past it, so it is in the log, and handing
-    // it over again settles to that same commit.
-    if let Some(stale) = request
-        .proposals
-        .iter()
-        .find(|p| p.commit_ts.as_raw() < closed && !engine.pending_commits().holds_sealed(p.id))
-    {
+    // there follows. The exception is one that can only settle to the
+    // commit it already made: applied here, or appended by this very
+    // leadership before the entries that closed past it. A proposal still
+    // held but appended only under an earlier leadership is refused: that
+    // log may have lost it while another leader closed past it.
+    let leading = leadership(&leader);
+    if let Some(stale) = request.proposals.iter().find(|p| {
+        p.commit_ts.as_raw() < closed
+            && !engine
+                .pending_commits()
+                .settles_where_it_landed(p.id, leading)
+    }) {
         return Err(ProposalError::BelowClosedBound {
             commit_ts: stale.commit_ts.as_raw(),
             closed_below: closed,
@@ -149,11 +159,10 @@ pub(crate) async fn stamp(
     // one sealed into a proposal this leadership appended already is in the
     // log before it, since only this leadership appends it.
     let mut sealed: Vec<_> = request.proposals.iter().map(|p| p.id).collect();
-    request.closed_below = engine.pending_commits().stamp_closed_below_sealing(
-        &mut sealed,
-        Some(leadership(&leader)),
-        || oracle.current().as_raw(),
-    );
+    request.closed_below =
+        engine
+            .pending_commits()
+            .stamp_closed_below_sealing(&mut sealed, Some(leading), || oracle.current().as_raw());
     Ok(StampedUnder(Some(leader)))
 }
 
@@ -165,17 +174,22 @@ pub(crate) fn leadership(leader: &CommittedLeaderId) -> Leadership {
     }
 }
 
-/// Wait until this node leads and has applied an entry of its own term.
-async fn wait_ready(raft: &RaftInstance) -> Result<(), ProposalError> {
-    let waited = raft
+/// Wait until this node leads and has applied an entry of its own
+/// leadership; that leadership.
+async fn wait_ready(raft: &RaftInstance) -> Result<CommittedLeaderId, ProposalError> {
+    let not_ready = || ProposalError::LeaderNotReady {
+        waited_ms: u64::try_from(LEADER_READY_WAIT.as_millis()).unwrap_or(u64::MAX),
+    };
+    let ready = raft
         .wait(Some(LEADER_READY_WAIT))
-        .metrics(ready, "the leader applies its term's first entry")
-        .await;
-    waited
-        .map(|_| ())
-        .map_err(|_| ProposalError::LeaderNotReady {
-            waited_ms: u64::try_from(LEADER_READY_WAIT.as_millis()).unwrap_or(u64::MAX),
-        })
+        .metrics(
+            |m| ready_leadership(m).is_some(),
+            "the leader applies its leadership's first entry",
+        )
+        .await
+        .map_err(|_| not_ready())?;
+    // The report that satisfied the wait, not a later one.
+    ready_leadership(&ready).ok_or_else(not_ready)
 }
 
 /// Append a closing entry whenever commits handed to the log are not yet
@@ -218,23 +232,19 @@ pub(crate) fn spawn_closer(
             let Some(oracle) = engine.oracle() else {
                 continue;
             };
-            {
-                use openraft::async_runtime::watch::WatchReceiver as _;
-                let metrics = raft.metrics();
-                if !ready(&metrics.borrow_watched()) {
-                    continue;
-                }
-            }
             // The leadership the closing entry would be stamped under: what
             // it appended already does not keep the entry from covering more.
-            let Ok(leader) = raft.as_leader() else {
+            let leader = {
+                use openraft::async_runtime::watch::WatchReceiver as _;
+                let metrics = raft.metrics();
+                ready_leadership(&metrics.borrow_watched())
+            };
+            let Some(leader) = leader else {
                 continue;
             };
             let due = engine
                 .pending_commits()
-                .closure_due(Some(leadership(&leader.to_committed_leader_id())), || {
-                    oracle.current().as_raw()
-                });
+                .closure_due(Some(leadership(&leader)), || oracle.current().as_raw());
             if due.is_none() && !engine.effects_past_closure() {
                 continue;
             }
@@ -251,3 +261,6 @@ pub(crate) fn spawn_closer(
         }
     })
 }
+
+#[cfg(test)]
+mod tests;

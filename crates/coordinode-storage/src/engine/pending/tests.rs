@@ -1002,6 +1002,49 @@ fn an_appended_commit_does_not_hold_its_leaderships_later_entries() {
     drop(admitted);
 }
 
+/// A proposal handed over again below the closed bound settles to the
+/// commit it already made only if this member applied it, or it is in the
+/// log of the leadership handing it over, before the entries that closed
+/// past it. One appended under an earlier leadership and never applied may
+/// have been truncated while another leader closed past its timestamp: the
+/// same node leading again must not append it below that bound.
+#[test]
+fn a_proposal_settles_where_it_landed_only_when_applied_or_in_this_leaderships_log() {
+    use coordinode_core::txn::proposal::ProposalId;
+    let pending = Arc::new(table());
+    let proposal = ProposalId::from_raw(7);
+    let (first, later) = (
+        Leadership { term: 1, node: 1 },
+        Leadership { term: 3, node: 1 },
+    );
+    let (_, held) = unlogged(&pending, 40);
+    held.seal(proposal);
+
+    assert!(
+        !pending.settles_where_it_landed(proposal, later),
+        "never appended nor applied"
+    );
+    pending.mark_appended([(proposal, first)]);
+    assert!(
+        !pending.settles_where_it_landed(proposal, later),
+        "appended only under an earlier leadership, maybe truncated since"
+    );
+    assert!(
+        pending.settles_where_it_landed(proposal, first),
+        "in the log of the leadership handing it over"
+    );
+    pending.mark_applied([proposal]);
+    assert!(
+        pending.settles_where_it_landed(proposal, later),
+        "applied here: handing it over again repeats the same commit"
+    );
+    drop(held);
+    assert!(
+        !pending.settles_where_it_landed(proposal, later),
+        "no registration, nothing known of it"
+    );
+}
+
 /// An append counts only for the registrations sealed into the proposal when
 /// it is marked: a mark for a proposal nothing is sealed into is not kept,
 /// and a mark does not outlive the last registration sealed into it.
