@@ -4696,6 +4696,13 @@ impl Database {
         Arc::clone(&self.engine)
     }
 
+    /// The B-tree index definitions this process maintains, for a test that
+    /// sets them apart from the stored catalog.
+    #[cfg(test)]
+    pub(crate) fn index_registry(&self) -> &coordinode_query::index::IndexRegistry {
+        &self.index_registry
+    }
+
     /// Get a shared reference to the storage engine.
     ///
     /// Used by services (e.g. BlobService) that need to share the same

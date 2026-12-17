@@ -32,6 +32,14 @@ impl IndexDefinitionFollower {
         let thread = std::thread::Builder::new()
             .name("index-def-follower".to_string())
             .spawn(move || {
+                // A definition applied after the database loaded its catalog
+                // and before the subscription above raised no event this
+                // follower sees: it is taken up once here, and every later
+                // one arrives as an event.
+                match database.upgrade() {
+                    Some(db) => refresh_index_definitions(&db.read()),
+                    None => return,
+                }
                 // Asleep until a Schema entry applies; `None` once stopped.
                 while let Some(first) = applied.next(None) {
                     let mut event = Some(first);
@@ -61,6 +69,10 @@ impl IndexDefinitionFollower {
         Self { stop, thread }
     }
 }
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests;
 
 impl Drop for IndexDefinitionFollower {
     fn drop(&mut self) {
