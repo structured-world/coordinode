@@ -3262,9 +3262,15 @@ impl RaftSnapshotBuilder<TypeConfig> for CoordinodeSnapshotBuilder {
             std::thread::sleep(std::time::Duration::from_millis(
                 BUILD_DELAY_MS.load(core::sync::atomic::Ordering::Relaxed),
             ));
-            engine
+            let started = std::time::Instant::now();
+            let persisted = engine
                 .persist()
-                .map_err(|e| io::Error::other(format!("persist the store for a snapshot: {e}")))
+                .map_err(|e| io::Error::other(format!("persist the store for a snapshot: {e}")));
+            tracing::debug!(
+                persist_ms = started.elapsed().as_secs_f64() * 1e3,
+                "persisted the store for a log compaction"
+            );
+            persisted
         })
         .await
         .map_err(|e| io::Error::other(format!("snapshot build task: {e}")))??;

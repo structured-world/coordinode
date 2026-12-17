@@ -3121,6 +3121,7 @@ impl RaftNode {
         } else {
             None
         };
+        let stopping = std::time::Instant::now();
         if let Some(log_id) = applied {
             let next = log_id.index + 1;
             match (rmp_serde::to_vec(&log_id), self.engine.raft_coverage()) {
@@ -3143,9 +3144,16 @@ impl RaftNode {
         // write after this flush; those writes carry their coverage markers
         // above the unmoved bases, so a reopen re-delivers their entries from
         // the log rather than trusting them.
+        let folded = stopping.elapsed();
         if let Err(e) = self.engine.persist_at_stop() {
             tracing::warn!(error = %e, "engine persist on shutdown failed (best-effort)");
         }
+        tracing::debug!(
+            node_id = self.node_id,
+            fold_ms = folded.as_secs_f64() * 1e3,
+            persist_ms = (stopping.elapsed() - folded).as_secs_f64() * 1e3,
+            "the store recorded its applied prefix at shutdown"
+        );
 
         result
     }

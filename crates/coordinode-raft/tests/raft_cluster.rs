@@ -666,7 +666,7 @@ async fn a_member_with_a_stopped_journal_keeps_answering_and_catches_up() {
 #[tokio::test(flavor = "multi_thread")]
 async fn cluster_propose_on_follower_returns_error() {
     let _ = tracing_subscriber::fmt()
-        .with_env_filter("coordinode_raft=debug,openraft=off")
+        .with_env_filter("coordinode_raft=debug,coordinode_storage=debug,openraft=off")
         .with_test_writer()
         .try_init();
 
