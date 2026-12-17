@@ -475,6 +475,8 @@ impl Admitter {
         // The fixed end, not a duration: what proving authority spends comes
         // out of the same budget.
         let (apply_until, cut) = (waited.map(|w| w.at), waited.is_some_and(|w| w.cut));
+        #[cfg(feature = "stage-timing")]
+        let applying = std::time::Instant::now();
         let applied = within_deadline_and_cancel(
             checked.deadline,
             checked.cancel.as_ref(),
@@ -486,6 +488,8 @@ impl Admitter {
             ),
         )
         .await?;
+        #[cfg(feature = "stage-timing")]
+        coordinode_storage::stage_timing::record("admit.apply", applying);
         match applied {
             Ok(()) => {}
             Err(ReadFenceError::NotReady { .. }) if cut => {
@@ -498,9 +502,19 @@ impl Admitter {
         // waits for one within the same budget. Any other read is answered
         // from what is applied here.
         if checked.aligned {
+            #[cfg(feature = "stage-timing")]
+            let bounding = std::time::Instant::now();
             await_closed_bound(&mut fence, waited, checked.cancel.as_ref()).await?;
+            #[cfg(feature = "stage-timing")]
+            coordinode_storage::stage_timing::record("admit.closed_bound", bounding);
         }
         let mut read_concern = checked.read_concern;
+        // The caller's own minimum: the bound its token names, before the
+        // causal wait turns a position into the bound its prefix needs.
+        #[cfg(feature = "stage-timing")]
+        let own_bound = read_concern.after_ts;
+        #[cfg(feature = "stage-timing")]
+        let causing = std::time::Instant::now();
         if read_concern.is_causal() {
             // A position becomes the commit timestamp bound its prefix needs,
             // which the database's view must reach; the position itself is
@@ -551,6 +565,8 @@ impl Admitter {
             })
             .await?;
         }
+        #[cfg(feature = "stage-timing")]
+        coordinode_storage::stage_timing::record("admit.causal", causing);
         // A commit of the bound's prefix is applied through the log before
         // its writer withdraws its registration: the read waits out that
         // moment here, holding no thread, and the store then finds the bound
@@ -559,8 +575,15 @@ impl Admitter {
         // bound.
         if let (Some(bound), Some(waited)) = (read_concern.after_ts, waited) {
             let durable = read_concern.level.is_durable();
+            #[cfg(feature = "stage-timing")]
+            let (holding, held_by) = (
+                std::time::Instant::now(),
+                self.in_flight_holder(bound, own_bound, durable),
+            );
             self.await_in_flight_bound(bound, durable, waited, checked.cancel.as_ref())
                 .await?;
+            #[cfg(feature = "stage-timing")]
+            coordinode_storage::stage_timing::record(held_by, holding);
         }
         let applied_index = fence.applied_index();
         let history = fence.history();
@@ -687,6 +710,27 @@ impl Admitter {
         self.needs_fence() && (after_ts.is_some() || !self.closed_bound_held())
     }
 
+    /// The stage a wait for `bound` is timed under: nothing holding it (or
+    /// only the first timestamp there is, which reports no position), the
+    /// caller's own minimum (`own`, the bound its token names) holding it,
+    /// or another commit stamped at or below the bound still on its way.
+    #[cfg(feature = "stage-timing")]
+    fn in_flight_holder(&self, bound: u64, own: Option<u64>, durable: bool) -> &'static str {
+        let Ok(database) = self.database() else {
+            return "admit.in_flight.none";
+        };
+        let through = database.read().causal_ready_through(bound, durable);
+        // The first timestamp still holding the bound back.
+        let holder = through.and_then(|through| through.checked_add(1));
+        match (holder, durable) {
+            (None, _) => "admit.in_flight.none",
+            (Some(at), true) if Some(at) == own => "admit.durable.own",
+            (Some(_), true) => "admit.durable.foreign",
+            (Some(at), false) if Some(at) == own => "admit.in_flight.own",
+            (Some(_), false) => "admit.in_flight.foreign",
+        }
+    }
+
     /// Wait, holding no thread, until no commit at or below `after_ts` is in
     /// flight here, and for a `durable` read until every journal entry at or
     /// below it is synced: until `waited` ends, and given up once `cancel` is
@@ -728,7 +772,11 @@ impl Admitter {
         requested: &Requested,
         already_forwarded: bool,
     ) -> Result<Admission, DatabaseError> {
+        #[cfg(feature = "stage-timing")]
+        let checking = std::time::Instant::now();
         let checked = self.check(query, requested)?;
+        #[cfg(feature = "stage-timing")]
+        coordinode_storage::stage_timing::record("admit.check", checking);
         self.fence(checked, already_forwarded).await
     }
 
