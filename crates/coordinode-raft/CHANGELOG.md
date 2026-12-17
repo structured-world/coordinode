@@ -2,6 +2,35 @@
 
 All notable changes to this crate are documented in this file.
 
+## v0.15.0 - 2026-12-17
+
+### Added
+
+- *(raft)* survey a stopped member's log and records offline
+
+### Fixed
+
+- *(storage)* bind the consensus log's tree by name after an install
+- *(storage)* bind only the replaced trees when installing a snapshot
+- *(raft)* keep a causal wait awake across a withdrawal it just missed
+- *(raft)* read the live heartbeat timer for the shutdown target
+- *(raft)* hand over on shutdown only to a voter heard from lately
+- *(raft)* keep the catch-up of a member with peers
+- *(raft)* sync a reset's removals and backup on Windows too
+- *(raft)* refuse a member alone that lost entries, reset it offline
+- *(raft)* keep a member alone open past losses its data holds
+
+### Performance
+
+- *(raft)* time the causal wait by the branch that waited
+- *(raft)* mark the applies seen only where a causal wait sleeps
+- *(raft)* wait for commits in flight by withdrawal, not by timeout
+
+### Testing
+
+- *(raft)* wait for followers to apply instead of sleeping
+- *(raft)* wait for the change stream to reach the majority write
+
 ## v0.14.0 - 2026-12-13
 
 ### Fixed

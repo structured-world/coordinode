@@ -2,6 +2,34 @@
 
 All notable changes to this crate are documented in this file.
 
+## v0.15.0 - 2026-12-17
+
+### Fixed
+
+- *(session)* take a rest out of its place before it runs
+- *(server)* keep cancel and worker handover for reads in place
+- *(routing)* end a settlement wait with its stream, decide it once
+- *(routing)* answer a settlement by what it did
+- *(routing)* settle a transaction statement's answer explicitly
+- *(session)* hold a statement's turn until its answer settles
+- *(session)* tell reads by their plan when cutting an answer
+- *(session)* end a read at its time while its answer waits
+
+### Performance
+
+- *(server)* bound a read's step in place, hand its rest to the pool
+- *(server)* run an admitted read in place on its worker
+
+### Refactored
+
+- *(session)* order a transaction's commands without admission
+- *(session)* drop the answer settlement
+
+### Testing
+
+- *(server)* a hot key read's rest leaves its worker free
+- *(session)* a rollback waits for the statement opening its txn
+
 ## v0.14.0 - 2026-12-13
 
 ### Added

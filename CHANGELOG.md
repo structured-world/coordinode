@@ -1,5 +1,101 @@
 # Changelog
 
+## v0.15.0 - 2026-12-17
+
+### Added
+
+- *(server)* report the call's start in diagnostic builds
+- *(raft)* survey a stopped member's log and records offline
+- *(storage)* mark the reads that may block a statement's thread
+
+### Documentation
+
+- *(client)* an unsent cancel leaves the outcome unknown
+- *(client)* say which transaction errors end it
+- *(embed)* describe the watermark's debt and the published prefix
+
+### Fixed
+
+- *(server)* fill a reset backup's directory before its mode is set
+- *(server)* create a reset backup's copies with their source's mode
+- *(server)* refuse a reset backup inside its endpoint by any path
+- *(raft)* sync a reset's removals and backup on Windows too
+- *(session)* take a rest out of its place before it runs
+- *(server)* keep cancel and worker handover for reads in place
+- *(server)* reuse a given-up unary statement's pool place
+- *(server)* cancel a unary statement whose client leaves
+- *(client)* send a direct read again only when it never connected
+- *(client)* keep a direct read's typed refusal as its answer
+- *(raft)* refuse a member alone that lost entries, reset it offline
+- *(routing)* answer a settlement by what it did
+- *(routing)* settle a transaction statement's answer explicitly
+- *(session)* hold a statement's turn until its answer settles
+- *(session)* tell reads by their plan when cutting an answer
+- *(server)* run a cursor's pages under its statement's budget
+- *(query)* look a table row up by its key on a cursor's first page
+- *(query)* read a node by id on a cursor's first page
+- *(client)* keep the rollback of a commit never queued
+- *(client)* refuse a commit after an interrupted statement
+- *(embed)* build the follower test helpers only with replication
+- *(replication)* bind writes to definitions in force when the follower starts
+- *(replication)* take up index definitions applied before the follower subscribed
+- *(embed)* keep the vector watermark's debt until a fold proves it
+- *(embed)* bring the vector watermark up when a folded commit withdraws
+- *(routing)* end a settlement wait with its stream, decide it once
+- *(session)* end a read at its time while its answer waits
+- *(index)* register the definition stored now with its own version
+- *(storage)* bind the consensus log's tree by name after an install
+- *(storage)* bind only the replaced trees when installing a snapshot
+- *(raft)* keep a causal wait awake across a withdrawal it just missed
+- *(raft)* read the live heartbeat timer for the shutdown target
+- *(raft)* hand over on shutdown only to a voter heard from lately
+- *(raft)* keep the catch-up of a member with peers
+- *(raft)* keep a member alone open past losses its data holds
+- *(storage)* reclaim a sealed segment once its entries applied
+
+### Performance
+
+- *(server)* bound a read's step in place, hand its rest to the pool
+- *(server)* run an admitted read in place on its worker
+- *(client)* send unary calls without cloning the channel client
+- *(client)* send a routed read without copying it
+- *(embed)* time each wait of a statement's admission
+- *(raft)* wait for commits in flight by withdrawal, not by timeout
+- *(raft)* time the causal wait by the branch that waited
+- *(raft)* mark the applies seen only where a causal wait sleeps
+
+### Refactored
+
+- *(server)* drop the worker handover after a read's portion
+- *(session)* order a transaction's commands without admission
+- *(session)* drop the answer settlement
+- *(storage)* judge a sealed segment by the one there now
+
+### Testing
+
+- *(server)* hold a transaction's answer back with small routed batches
+- *(server)* record the first node's metadata before A's time
+- *(server)* fail on the statement's own end before its first rows
+- *(server)* state the capacity fixture's margin as it is
+- *(server)* fill the capped endpoint with a held file charge
+- wait on the queue once and time the statements in memory
+- *(server)* give each simple-query statement room to run its write
+- *(server)* a hot key read's rest leaves its worker free
+- *(client)* lose a direct route only after its port refuses
+- *(server)* a transaction's write through a follower runs once
+- *(server)* remove the paged read tests' database directory
+- *(cdc)* reach the lagging member alone in the ordinary copy test
+- *(cdc)* keep an ordinary copy through a lagging member
+- *(cdc)* resume a session watch on another member from its start cursor
+- *(index)* await the certification's proof, not the statement's return
+- *(embed)* time a causal wait's reaction, not the statement around it
+- *(cdc)* hold a projection before a scope change it cannot reconcile
+- *(cdc)* route a removal from the unit after its row is collected
+- *(raft)* wait for followers to apply instead of sleeping
+- *(raft)* wait for the change stream to reach the majority write
+- *(session)* a rollback waits for the statement opening its txn
+- *(storage)* wait for a taken tree to be queued again, not a pass
+
 ## v0.14.0 - 2026-12-13
 
 ### Added

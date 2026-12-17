@@ -2,6 +2,17 @@
 
 All notable changes to this crate are documented in this file.
 
+## v0.15.0 - 2026-12-17
+
+### Added
+
+- *(storage)* mark the reads that may block a statement's thread
+
+### Refactored
+
+- *(server)* drop the worker handover after a read's portion
+- *(session)* order a transaction's commands without admission
+
 ## v0.14.0 - 2026-12-13
 
 ### Added
