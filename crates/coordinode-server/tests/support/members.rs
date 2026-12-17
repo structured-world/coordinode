@@ -9,7 +9,9 @@ use std::time::Duration;
 
 use coordinode_core::txn::timestamp::TimestampOracle;
 use coordinode_embed::Database;
-use coordinode_embed::replication::routing::{CommandRoutingHandler, MAX_ROUTED_MESSAGE};
+use coordinode_embed::replication::routing::{
+    CheckedRoutingLimits, CommandRoutingHandler, MAX_ROUTED_MESSAGE, RoutingLimits,
+};
 use coordinode_raft::cluster::RaftNode;
 use coordinode_raft::proposal::RaftProposalPipeline;
 use coordinode_raft::proto::replication::raft_service_server::RaftServiceServer;
@@ -54,6 +56,19 @@ pub async fn open_node_limited(
     port: u16,
     founder: Option<(&Node, u16)>,
     slots: Option<coordinode_embed::replication::routing::CommandSlots>,
+) -> Node {
+    open_node_routing(node_id, port, founder, slots, None).await
+}
+
+/// [`open_node_limited`] whose answers to the commands other members route
+/// to it are held to `limits`, as a deployed member's routing settings hold
+/// them; the defaults without.
+pub async fn open_node_routing(
+    node_id: u64,
+    port: u16,
+    founder: Option<(&Node, u16)>,
+    slots: Option<coordinode_embed::replication::routing::CommandSlots>,
+    limits: Option<CheckedRoutingLimits>,
 ) -> Node {
     let dir = tempfile::tempdir().unwrap();
     let oracle = Arc::new(TimestampOracle::new());
@@ -181,8 +196,11 @@ pub async fn open_node_limited(
         .with_cluster(Arc::clone(&raft))
         .with_change_streams(cdc);
     // What a member passes its clients' commands to the leader through.
-    let handler =
-        CommandRoutingHandler::new(Arc::new(ServerCommandExecutor::new(executor.clone())));
+    let routed = Arc::new(ServerCommandExecutor::new(executor.clone()));
+    let handler = match limits {
+        Some(limits) => CommandRoutingHandler::limited(routed, limits),
+        None => CommandRoutingHandler::new(routed),
+    };
     let routing = match slots {
         Some(slots) => handler.sharing(slots),
         None => handler,
@@ -241,6 +259,18 @@ pub async fn leader_and_follower() -> ((Node, u16), (Node, u16)) {
     let (p1, p2) = (alloc_port(), alloc_port());
     let n1 = open_node(1, p1, None).await;
     let n2 = open_node(2, p2, Some((&n1, p1))).await;
+    n1.raft.change_membership(vec![1, 2]).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    ((n1, p1), (n2, p2))
+}
+
+/// [`leader_and_follower`] whose members answer the commands routed to them
+/// within `limits`.
+pub async fn leader_and_follower_routing(limits: RoutingLimits) -> ((Node, u16), (Node, u16)) {
+    let limits = limits.check().expect("valid routing limits");
+    let (p1, p2) = (alloc_port(), alloc_port());
+    let n1 = open_node_routing(1, p1, None, None, Some(limits)).await;
+    let n2 = open_node_routing(2, p2, Some((&n1, p1)), None, Some(limits)).await;
     n1.raft.change_membership(vec![1, 2]).await.unwrap();
     tokio::time::sleep(Duration::from_millis(800)).await;
     ((n1, p1), (n2, p2))

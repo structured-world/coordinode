@@ -24,7 +24,8 @@ use coordinode_server::proto::session::{
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 
-use members::leader_and_follower;
+use coordinode_embed::replication::routing::RoutingLimits;
+use members::{leader_and_follower, leader_and_follower_routing};
 
 /// The statement time of this test: far shorter than the client's pause.
 const TIMEOUT_MS: u64 = 300;
@@ -36,6 +37,23 @@ const PAUSE: Duration = Duration::from_millis(1500);
 /// thousand rows, and the server buffers a few hundred events per stream, so
 /// this is more than it holds for a client that does not read.
 const ROWS: usize = 600_000;
+
+/// The size a batch of rows routed to the leader's client grows to before it
+/// is sent, in the transaction test: a few rows a batch, so each reaches the
+/// follower's session as an event of its own.
+const ROUTED_BATCH_BYTES: usize = 512;
+
+/// Rows of the transaction test's answer: in batches of a few rows they are
+/// far more events than the session's queues and the stream's window hold
+/// for a client that does not read, and the leader runs them in a fraction
+/// of the statement's time.
+const TX_ROWS: usize = 32_768;
+
+/// A column every row of the transaction test's answer carries, so a batch of
+/// a few rows is a frame of a few hundred bytes: a client's HTTP/2 stack
+/// counts frames far smaller than that, held unread, as a flood and closes
+/// the connection.
+const PAD: &str = "padpadpadpadpadpadpadpadpadpadpadpadpadpadpadpadpadpadpadpadpadpadpadpadpadpadpadpadpadpadpadpadpadpadpadpadpadpadpadpadpadpadpadpadpadpad";
 
 /// One session stream of a client.
 struct Session {
@@ -199,7 +217,12 @@ async fn a_forwarded_write_whose_client_pauses_past_its_time_is_answered_whole()
 async fn a_transactions_write_runs_once_whatever_becomes_of_its_answer() {
     /// Long enough for the write to run, short against the pause after it.
     const TX_TIMEOUT_MS: u64 = 4000;
-    let ((leader, _leader_port), (_follower, follower_port)) = leader_and_follower().await;
+    let ((leader, _leader_port), (_follower, follower_port)) =
+        leader_and_follower_routing(RoutingLimits {
+            row_batch_bytes: ROUTED_BATCH_BYTES,
+            ..RoutingLimits::default()
+        })
+        .await;
     let mut a = Session::open(follower_port).await;
     let mut b = Session::open(follower_port).await;
     let txid = vec![0x6c; 16];
@@ -245,7 +268,8 @@ async fn a_transactions_write_runs_once_whatever_becomes_of_its_answer() {
         2,
         client_frame::Op::Execute(Execute {
             query: format!(
-                "CREATE (n:LiveCut {{k: 1}}) WITH n UNWIND range(1, {ROWS}) AS i RETURN i"
+                "CREATE (n:LiveCut {{k: 1}}) WITH n UNWIND range(1, {TX_ROWS}) AS i \
+                 RETURN i, '{PAD}' AS pad"
             ),
             txid: txid.clone(),
             statement_timeout_ms: Some(TX_TIMEOUT_MS),
@@ -272,7 +296,12 @@ async fn a_transactions_write_runs_once_whatever_becomes_of_its_answer() {
     })
     .await
     .expect("A's first rows");
-    assert!(first > 0 && first < ROWS);
+    // A batch of the leader's answer is a few rows, not a session batch's
+    // worth: the answer reaches the session as many events.
+    assert!(
+        first > 0 && first * 64 < TX_ROWS,
+        "A's first event carries a small batch: {first} rows"
+    );
 
     // B sees the write while A's answer is still unread.
     b.send(
@@ -306,7 +335,7 @@ async fn a_transactions_write_runs_once_whatever_becomes_of_its_answer() {
         matches!(&end, Event::Error(error) if error.code == tonic::Code::DeadlineExceeded as u32),
         "A's answer ends with its own deadline after {rows} more rows: {end:?}"
     );
-    assert!(first + rows < ROWS, "A's answer was cut");
+    assert!(first + rows < TX_ROWS, "A's answer was cut");
 
     // B commits, and the write lands once.
     b.send(
