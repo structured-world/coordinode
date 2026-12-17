@@ -414,9 +414,11 @@ fn stamp_costs() {
             let t = Instant::now();
             // As the leader's stamp does: the entry's proposals, then the bound.
             let mut sealed: Vec<_> = request.proposals.iter().map(|p| p.id).collect();
-            std::hint::black_box(
-                pending.stamp_closed_below_sealing(&mut sealed, || oracle.current().as_raw()),
-            );
+            std::hint::black_box(pending.stamp_closed_below_sealing(
+                &mut sealed,
+                Some(coordinode_storage::engine::pending::Leadership { term: 1, node: 1 }),
+                || oracle.current().as_raw(),
+            ));
             samples.push(t.elapsed());
         }
         report(&format!("stamp batch of {batch}"), samples, None);

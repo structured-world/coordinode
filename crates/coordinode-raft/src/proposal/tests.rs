@@ -764,6 +764,158 @@ async fn an_earlier_hold_keeps_the_bound_below_a_later_write() {
     node.shutdown().await.expect("shutdown");
 }
 
+/// A commit whose entry this leader appended already, its caller not yet
+/// answered (its timestamp still held), does not hold the bound of a later
+/// entry this same leadership appends: in every log holding the later entry
+/// it comes first, so a member that applied the later entry applied it. The
+/// bound passes the later write while the earlier one is still held, and the
+/// earlier write is readable here once it does. One allocated and never
+/// handed over keeps holding it (see the test above).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_commit_appended_already_does_not_hold_a_later_entrys_bound() {
+    let dir = TempDir::new().expect("tempdir");
+    let config = StorageConfig::with_endpoints(vec![EndpointConfig::new(
+        "default",
+        dir.path(),
+        Media::Hdd,
+        Durability::Durable,
+        Tier::Warm,
+    )]);
+    let oracle = Arc::new(coordinode_core::txn::timestamp::TimestampOracle::new());
+    let engine =
+        Arc::new(StorageEngine::open_with_oracle(&config, Arc::clone(&oracle)).expect("open"));
+    let node = RaftNode::open_with_oracle(1, Arc::clone(&engine), Some(Arc::clone(&oracle)))
+        .await
+        .expect("open raft node");
+    settle(&node, &engine, &oracle).await;
+    let pipeline = node.pipeline();
+    let ids = ProposalIdGenerator::new();
+    let put = |ts: u64, key: &[u8]| RaftProposal {
+        id: ids.next(),
+        mutations: unit![Mutation::Put {
+            partition: PartitionId::Node,
+            key: key.to_vec(),
+            value: b"v".to_vec(),
+        }],
+        commit_ts: Timestamp::from_raw(ts),
+        start_ts: Timestamp::from_raw(ts),
+        bypass_rate_limiter: false,
+    };
+
+    // In the log, its caller not answered: the hold on its timestamp stays.
+    let (earlier, earlier_held) = held_write(&engine, &oracle);
+    let appended = put(earlier, b"node:1:appended-earlier");
+    earlier_held.seal(appended.id);
+    pipeline.propose_async(&appended).await.expect("commit");
+
+    let (ts, held) = held_write(&engine, &oracle);
+    let later = put(ts, b"node:1:appended-later");
+    held.seal(later.id);
+    pipeline.propose_async(&later).await.expect("commit");
+    until(
+        Duration::from_secs(10),
+        "the bound passes the later write while the earlier one is held",
+        || engine.closure_frontier() > ts,
+    )
+    .await;
+    assert!(
+        engine
+            .get(Partition::Node, b"node:1:appended-earlier")
+            .expect("read")
+            .is_some(),
+        "the earlier write, below the bound, is applied here"
+    );
+    drop(held);
+    drop(earlier_held);
+    node.shutdown().await.expect("shutdown");
+}
+
+/// An entry stamped under one leadership is never appended under the next,
+/// even when the same node leads again: the bound it carries may rely on what
+/// the earlier leadership appended, which the next one's log need not hold.
+/// It is refused as a write to a node that does not lead is, and the log
+/// does not grow by it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_entry_stamped_under_an_earlier_leadership_is_not_appended() {
+    let dir = TempDir::new().expect("tempdir");
+    let config = StorageConfig::with_endpoints(vec![EndpointConfig::new(
+        "default",
+        dir.path(),
+        Media::Hdd,
+        Durability::Durable,
+        Tier::Warm,
+    )]);
+    let oracle = Arc::new(coordinode_core::txn::timestamp::TimestampOracle::new());
+    let engine =
+        Arc::new(StorageEngine::open_with_oracle(&config, Arc::clone(&oracle)).expect("open"));
+    let node = RaftNode::open_with_oracle(1, Arc::clone(&engine), Some(Arc::clone(&oracle)))
+        .await
+        .expect("open raft node");
+    settle(&node, &engine, &oracle).await;
+    let pipeline = node.pipeline();
+    let (ts, held) = held_write(&engine, &oracle);
+    let key = b"node:1:stamped-earlier".to_vec();
+    let proposal = RaftProposal {
+        id: ProposalIdGenerator::new().next(),
+        mutations: unit![Mutation::Put {
+            partition: PartitionId::Node,
+            key: key.clone(),
+            value: b"v".to_vec(),
+        }],
+        commit_ts: Timestamp::from_raw(ts),
+        start_ts: Timestamp::from_raw(ts),
+        bypass_rate_limiter: false,
+    };
+    held.seal(proposal.id);
+    let (request, stamped, hold) = pipeline.entry(&proposal, 0).await.expect("stamped");
+
+    // A leader ignores a trigger to campaign, so the node leads again the
+    // way it does after a crash: restarted over the same store, it wins the
+    // next term.
+    let term = node.current_term();
+    node.shutdown().await.expect("shutdown");
+    let node = RaftNode::open_with_oracle(1, Arc::clone(&engine), Some(Arc::clone(&oracle)))
+        .await
+        .expect("reopen raft node");
+    until(
+        Duration::from_secs(10),
+        "the node leads again in a later term",
+        || node.current_term() > term && node.raft().as_leader().is_ok(),
+    )
+    .await;
+
+    let refused = stamped.client_write(node.raft(), request).await;
+    assert!(
+        matches!(
+            refused,
+            Err(openraft::error::RaftError::APIError(
+                openraft::error::ClientWriteError::ForwardToLeader(_)
+            ))
+        ),
+        "refused under the later leadership: {refused:?}"
+    );
+    // Refused, so nothing of it is in flight any more. A write handed over
+    // afterwards applies after anything appended before it: once it has, the
+    // refused entry would have applied too.
+    drop(hold);
+    drop(held);
+    drop(
+        closed_by_its_own_entry(
+            &node,
+            &engine,
+            &oracle,
+            &ProposalIdGenerator::with_base(1 << 61),
+            b"node:1:after-refusal",
+        )
+        .await,
+    );
+    assert!(
+        engine.get(Partition::Node, &key).expect("read").is_none(),
+        "the log holds no entry of it"
+    );
+    node.shutdown().await.expect("shutdown");
+}
+
 /// The last log index `node` holds.
 fn last_log_index(node: &RaftNode) -> u64 {
     use openraft::async_runtime::watch::WatchReceiver;

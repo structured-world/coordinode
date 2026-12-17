@@ -8,8 +8,10 @@
 //! its bound, so once it applied the entry every commit below the bound is
 //! applied, which is what a cut through the log needs (a derived index
 //! claiming freshness, a read waiting for a timestamp). A commit is closed by
-//! its own entry only when it was sealed into one of that entry's proposals:
-//! anything else in flight holds the bound below it.
+//! its own entry only when it was sealed into one of that entry's proposals,
+//! and by a later entry when its proposal was appended already under the
+//! leadership that appends that entry ([`StampedUnder`]): anything else in
+//! flight holds the bound below it.
 //!
 //! The leader takes the bound from the commits it still has in flight. A
 //! timestamp is registered from its allocation until its entry is handed to
@@ -27,8 +29,11 @@ use std::time::Duration;
 
 use coordinode_core::txn::proposal::ProposalError;
 use coordinode_storage::engine::core::StorageEngine;
+use coordinode_storage::engine::pending::Leadership;
+use openraft::error::{ClientWriteError, RaftError};
+use openraft::raft::ClientWriteResponse;
 
-use crate::storage::{CoordinodeStateMachine, Request, TypeConfig};
+use crate::storage::{CommittedLeaderId, CoordinodeStateMachine, Request, TypeConfig};
 
 type RaftInstance = openraft::Raft<TypeConfig, CoordinodeStateMachine>;
 
@@ -46,8 +51,48 @@ fn ready(metrics: &openraft::RaftMetrics<TypeConfig>) -> bool {
         })
 }
 
+/// The leadership an entry's bound was stamped under, the only one that may
+/// append the entry: the bound relies on what that leadership appended
+/// before it. Hand the entry over with [`Self::client_write`].
+#[derive(Debug, Clone, Copy)]
+#[must_use = "a stamped entry is handed over only under the leadership it was stamped under"]
+pub(crate) struct StampedUnder(Option<CommittedLeaderId>);
+
+impl StampedUnder {
+    /// An entry carrying no bound, which any leader may append.
+    pub(crate) const UNSTAMPED: Self = Self(None);
+
+    /// Hand `request` to the log, appended only under the leadership it was
+    /// stamped under. Another leader refuses it with the error a write to a
+    /// node that does not lead gets, without appending it: a stamp is never
+    /// reused under the next leadership, whose log need not hold what this
+    /// one appended.
+    pub(crate) async fn client_write(
+        self,
+        raft: &RaftInstance,
+        request: Request,
+    ) -> Result<ClientWriteResponse<TypeConfig>, RaftError<TypeConfig, ClientWriteError<TypeConfig>>>
+    {
+        let Self(Some(leader)) = self else {
+            return raft.client_write(request).await;
+        };
+        let (responder, answered) = openraft::impls::ProgressResponder::complete_only();
+        raft.write(request)
+            .with_leader(leader)
+            .responder(responder)
+            .await
+            .map_err(RaftError::Fatal)?;
+        match answered.await {
+            Ok(answer) => answer.map_err(RaftError::APIError),
+            // The core dropped the write unanswered: it stopped.
+            Err(_) => Err(RaftError::Fatal(openraft::errors::Fatal::Stopped)),
+        }
+    }
+}
+
 /// Stamp `request` with this leader's closed bound, once the leader may
-/// vouch for its term's prefix.
+/// vouch for its term's prefix. Returns the leadership the bound was
+/// stamped under, which alone may append the entry.
 ///
 /// A node that does not lead stamps nothing: the write it hands over is
 /// refused or forwarded, and a leader stamps its own entries.
@@ -63,11 +108,11 @@ pub(crate) async fn stamp(
     raft: &RaftInstance,
     engine: &StorageEngine,
     request: &mut Request,
-) -> Result<(), ProposalError> {
+) -> Result<StampedUnder, ProposalError> {
     use openraft::async_runtime::watch::WatchReceiver as _;
 
     let Some(oracle) = engine.oracle() else {
-        return Ok(());
+        return Ok(StampedUnder::UNSTAMPED);
     };
     let leads = {
         let metrics = raft.metrics();
@@ -75,14 +120,20 @@ pub(crate) async fn stamp(
         current.state.is_leader()
     };
     if !leads {
-        return Ok(());
+        return Ok(StampedUnder::UNSTAMPED);
     }
     wait_ready(raft).await?;
+    // Lost since: the write is refused or forwarded like any other.
+    let Ok(leader) = raft.as_leader() else {
+        return Ok(StampedUnder::UNSTAMPED);
+    };
+    let leader = leader.to_committed_leader_id();
     let closed = engine.closure_frontier();
     // A proposal below the bound is refused: the bound promised no commit
     // there follows. One still sealed and held is the exception: only an
-    // entry carrying it can have closed past it, so it is in the log, and
-    // handing it over again settles to that same commit.
+    // entry carrying it, or one appended after it under the leadership that
+    // appended it, can have closed past it, so it is in the log, and handing
+    // it over again settles to that same commit.
     if let Some(stale) = request
         .proposals
         .iter()
@@ -94,13 +145,24 @@ pub(crate) async fn stamp(
         });
     }
     // A member applies every proposal of the entry before its bound, so a
-    // commit sealed into one of them (and only such a commit) may be closed
-    // by this very entry.
+    // commit sealed into one of them may be closed by this very entry; and
+    // one sealed into a proposal this leadership appended already is in the
+    // log before it, since only this leadership appends it.
     let mut sealed: Vec<_> = request.proposals.iter().map(|p| p.id).collect();
-    request.closed_below = engine
-        .pending_commits()
-        .stamp_closed_below_sealing(&mut sealed, || oracle.current().as_raw());
-    Ok(())
+    request.closed_below = engine.pending_commits().stamp_closed_below_sealing(
+        &mut sealed,
+        Some(leadership(&leader)),
+        || oracle.current().as_raw(),
+    );
+    Ok(StampedUnder(Some(leader)))
+}
+
+/// `leader` as the store records the leadership an entry was appended under.
+pub(crate) fn leadership(leader: &CommittedLeaderId) -> Leadership {
+    Leadership {
+        term: leader.term,
+        node: leader.node_id,
+    }
 }
 
 /// Wait until this node leads and has applied an entry of its own term.
@@ -163,20 +225,27 @@ pub(crate) fn spawn_closer(
                     continue;
                 }
             }
+            // The leadership the closing entry would be stamped under: what
+            // it appended already does not keep the entry from covering more.
+            let Ok(leader) = raft.as_leader() else {
+                continue;
+            };
             let due = engine
                 .pending_commits()
-                .closure_due(|| oracle.current().as_raw());
+                .closure_due(Some(leadership(&leader.to_committed_leader_id())), || {
+                    oracle.current().as_raw()
+                });
             if due.is_none() && !engine.effects_past_closure() {
                 continue;
             }
             let mut request = Request::closing(0);
             match stamp(&raft, &engine, &mut request).await {
-                Ok(()) if request.closed_below > 0 => {
-                    if let Err(e) = raft.client_write(request).await {
+                Ok(stamped) if request.closed_below > 0 => {
+                    if let Err(e) = stamped.client_write(&raft, request).await {
                         tracing::debug!(error = %e, "closing entry not appended");
                     }
                 }
-                Ok(()) => {}
+                Ok(_) => {}
                 Err(e) => tracing::debug!(error = %e, "closing entry not stamped"),
             }
         }

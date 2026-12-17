@@ -202,6 +202,10 @@ struct Table {
     /// that proposal applies its write before its own bound, so the bound
     /// that entry carries need not stay below it.
     sealed: HashMap<u64, ProposalId>,
+    /// Each proposal a registration is sealed into, while one is: how many
+    /// are, and the leadership it was last appended to this member's log
+    /// under.
+    proposals: HashMap<ProposalId, SealedProposal>,
     /// The highest bound handed out for a log entry.
     last_closed: u64,
     /// The highest timestamp withdrawn from the table: a timestamp at or
@@ -214,6 +218,64 @@ struct Table {
     /// wait lives: as many as the waits in progress. Woken with the threads
     /// that wait for one.
     wakers: HashMap<u64, Waker>,
+}
+
+/// A proposal registrations are sealed into.
+#[derive(Debug, Default)]
+struct SealedProposal {
+    /// How many registrations are sealed into it.
+    registrations: u32,
+    /// The leadership it was last appended to this member's log under.
+    appended: Option<Leadership>,
+}
+
+impl Table {
+    /// Seal registration `id` into `proposal`.
+    fn seal(&mut self, id: u64, proposal: ProposalId) {
+        match self.sealed.insert(id, proposal) {
+            Some(was) if was == proposal => return,
+            Some(was) => self.release_seal(was),
+            None => {}
+        }
+        self.proposals.entry(proposal).or_default().registrations += 1;
+    }
+
+    /// End registration `id`'s seal, if it has one.
+    fn unseal(&mut self, id: u64) {
+        if let Some(proposal) = self.sealed.remove(&id) {
+            self.release_seal(proposal);
+        }
+    }
+
+    fn release_seal(&mut self, proposal: ProposalId) {
+        if let std::collections::hash_map::Entry::Occupied(mut sealing) =
+            self.proposals.entry(proposal)
+        {
+            // Counted up once per registration sealed into it.
+            sealing.get_mut().registrations -= 1;
+            if sealing.get().registrations == 0 {
+                sealing.remove();
+            }
+        }
+    }
+
+    /// Whether `proposal` was appended to this member's log under `leading`.
+    fn appended_under(&self, proposal: &ProposalId, leading: Leadership) -> bool {
+        self.proposals
+            .get(proposal)
+            .is_some_and(|sealing| sealing.appended == Some(leading))
+    }
+}
+
+/// The leadership a log entry was appended under: the term and the node that
+/// led it in that term. No two leaderships share both, and a leader never
+/// removes an entry it appended while it still leads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Leadership {
+    /// The leader's term.
+    pub term: u64,
+    /// The node that led in it.
+    pub node: u64,
 }
 
 /// The commits this leader has admitted but not yet applied.
@@ -929,38 +991,67 @@ impl PendingCommits {
     /// clock cannot pass a timestamp between its allocation and its
     /// registration.
     pub fn stamp_closed_below(&self, read_clock: impl FnOnce() -> u64) -> u64 {
-        self.stamp_closed_below_sealing(&mut [], read_clock)
+        self.stamp_closed_below_sealing(&mut [], None, read_clock)
+    }
+
+    /// Record that each proposal was appended to this member's log under
+    /// its leadership. A registration sealed into one appended under the
+    /// leadership that stamps a later entry is in every log holding that
+    /// entry, before it (see [`Self::stamp_closed_below_sealing`]).
+    ///
+    /// Only a proposal something is sealed into keeps its mark, and only
+    /// while it is: a member appending entries it does not lead keeps none.
+    pub fn mark_appended(&self, appended: impl IntoIterator<Item = (ProposalId, Leadership)>) {
+        let mut table = self.inner.lock();
+        if table.proposals.is_empty() {
+            return;
+        }
+        for (proposal, leadership) in appended {
+            if let Some(sealing) = table.proposals.get_mut(&proposal) {
+                sealing.appended = Some(leadership);
+            }
+        }
     }
 
     /// [`Self::stamp_closed_below`] for the entry carrying the proposals
     /// `sealed`: a registration sealed into one of them (see
     /// [`Admission::seal`], [`Unlogged::seal`]) does not hold the bound,
     /// since a member applies every proposal of the entry before its bound.
-    /// The registration itself stays: every other entry's bound, and every
-    /// overlap check, still sees it until it is withdrawn.
+    /// Nor does one sealed into a proposal appended under `leading`
+    /// ([`Self::mark_appended`]), when the entry will be appended only under
+    /// that same leadership: a leader appends in order and removes nothing
+    /// it appended while it leads, so every log holding the entry holds that
+    /// proposal before it. The registration itself stays: every other
+    /// entry's bound, and every overlap check, still sees it until it is
+    /// withdrawn.
     ///
     /// `sealed` is sorted in place, so each registration is checked against
     /// a batch entry's proposals by search rather than by a scan of them.
     pub fn stamp_closed_below_sealing(
         &self,
         sealed: &mut [ProposalId],
+        leading: Option<Leadership>,
         read_clock: impl FnOnce() -> u64,
     ) -> u64 {
         sealed.sort_unstable_by_key(|p| p.as_raw());
         let mut table = self.inner.lock();
         let latest = read_clock();
-        let bound = Self::closed_below_except(&table, latest, sealed);
+        let bound = Self::closed_below_except(&table, latest, sealed, leading);
         table.last_closed = table.last_closed.max(bound);
         bound
     }
 
-    /// The bound a closing entry would carry now, when it covers a
-    /// timestamp withdrawn since the last bound was handed out; `None` when
-    /// it would cover nothing new. A closing entry carries no timestamp of
-    /// its own, so stamping it does not make another one due.
-    pub fn closure_due(&self, read_clock: impl FnOnce() -> u64) -> Option<u64> {
+    /// The bound a closing entry stamped under `leading` would carry now,
+    /// when it covers a timestamp withdrawn since the last bound was handed
+    /// out; `None` when it would cover nothing new. A closing entry carries
+    /// no timestamp of its own, so stamping it does not make another one due.
+    pub fn closure_due(
+        &self,
+        leading: Option<Leadership>,
+        read_clock: impl FnOnce() -> u64,
+    ) -> Option<u64> {
         let table = self.inner.lock();
-        let bound = Self::closed_below_of(&table, read_clock());
+        let bound = Self::closed_below_except(&table, read_clock(), &[], leading);
         (table.max_released >= table.last_closed && bound > table.last_closed).then_some(bound)
     }
 
@@ -978,18 +1069,21 @@ impl PendingCommits {
         table.withdrawals
     }
 
-    fn closed_below_of(table: &Table, latest: u64) -> u64 {
-        Self::closed_below_except(table, latest, &[])
-    }
-
     /// The bound below every registration except those sealed into one of
-    /// the proposals `sealed`, which is sorted by id.
-    fn closed_below_except(table: &Table, latest: u64, sealed: &[ProposalId]) -> u64 {
+    /// the proposals `sealed`, which is sorted by id, or into one appended
+    /// under `leading`.
+    fn closed_below_except(
+        table: &Table,
+        latest: u64,
+        sealed: &[ProposalId],
+        leading: Option<Leadership>,
+    ) -> u64 {
         let held_elsewhere = |id: &u64| {
             table.sealed.get(id).is_none_or(|proposal| {
                 sealed
                     .binary_search_by_key(&proposal.as_raw(), |p| p.as_raw())
                     .is_err()
+                    && leading.is_none_or(|leading| !table.appended_under(proposal, leading))
             })
         };
         let held = table
@@ -1012,7 +1106,7 @@ impl PendingCommits {
 
     fn withdraw(&self, id: u64) {
         let mut table = self.inner.lock();
-        table.sealed.remove(&id);
+        table.unseal(id);
         // One already landed ([`Self::land_sealed`]) changes nothing a waiter
         // waits on: no one is woken for it.
         if let Some(admitted) = table.admitted.remove(&id) {
@@ -1038,14 +1132,14 @@ impl PendingCommits {
     /// one is, a bound past its timestamp was handed out only by an entry
     /// carrying `proposal`: every other entry stays below it.
     pub fn holds_sealed(&self, proposal: ProposalId) -> bool {
-        self.inner.lock().sealed.values().any(|p| *p == proposal)
+        self.inner.lock().proposals.contains_key(&proposal)
     }
 
     /// Seal registration `id` into `proposal`, if it is still registered.
     fn seal(&self, id: u64, proposal: ProposalId) {
         let mut table = self.inner.lock();
         if table.admitted.contains_key(&id) || table.unlogged.contains_key(&id) {
-            table.sealed.insert(id, proposal);
+            table.seal(id, proposal);
         }
     }
 
@@ -1074,7 +1168,7 @@ impl PendingCommits {
             return;
         }
         for id in landing {
-            table.sealed.remove(&id);
+            table.unseal(id);
             if let Some(admitted) = table.admitted.remove(&id) {
                 table.unindex(id, &admitted);
                 table.max_released = table.max_released.max(admitted.commit_ts);
@@ -1123,7 +1217,7 @@ impl PendingCommits {
     /// stops holding the bound.
     fn withdraw_unlogged(&self, id: u64, local: bool) {
         let mut table = self.inner.lock();
-        table.sealed.remove(&id);
+        table.unseal(id);
         if let Some(commit_ts) = table.unlogged.remove(&id)
             && !local
         {

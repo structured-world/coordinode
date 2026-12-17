@@ -9042,6 +9042,84 @@ async fn an_idle_group_closes_past_its_last_commit() {
     );
 }
 
+/// A write the leader appended already, its caller not yet answered (its
+/// timestamp still held), does not hold the bound of a later write's entry:
+/// that entry follows it in every log that holds it. A follower whose bound
+/// passes the later write therefore applied the earlier one, and reads it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_follower_past_a_later_entrys_bound_reads_an_earlier_unanswered_write() {
+    let result = tokio::time::timeout(Duration::from_secs(90), async {
+        let dirs: Vec<_> = (0..3)
+            .map(|_| tempfile::tempdir().expect("tempdir"))
+            .collect();
+        let members = clocked_group(&dirs).await;
+        let leader = await_ready_leader(&members).await;
+        let first = propose_held(
+            &members[leader].node,
+            &members[leader].engine,
+            &members[leader].oracle,
+            b"node:settled",
+        );
+        await_closed_past(&members, first, "every member closes past the first write").await;
+
+        // Applied on the leader, its hold kept: the caller is not answered.
+        let pipeline = Arc::new(members[leader].node.pipeline());
+        let ids = ProposalIdGenerator::with_base(members[leader].id << 48);
+        let write = |key: &'static [u8]| {
+            let (ts, held) = members[leader]
+                .engine
+                .pending_commits()
+                .obligate(|| members[leader].oracle.next().as_raw());
+            let proposal = RaftProposal {
+                id: ids.next(),
+                mutations: unit![Mutation::Put {
+                    partition: PartitionId::Node,
+                    key: key.to_vec(),
+                    value: b"v".to_vec(),
+                }],
+                commit_ts: Timestamp::from_raw(ts),
+                start_ts: Timestamp::from_raw(ts),
+                bypass_rate_limiter: false,
+            };
+            held.seal(proposal.id);
+            let pipeline = Arc::clone(&pipeline);
+            (
+                ts,
+                held,
+                tokio::task::spawn_blocking(move || pipeline.propose_and_wait(&proposal)),
+            )
+        };
+        let (_, earlier_held, earlier) = write(b"node:earlier-unanswered");
+        earlier.await.expect("task").expect("commit");
+        let (ts, held, later) = write(b"node:later");
+        later.await.expect("task").expect("commit");
+
+        await_closed_past(
+            &members,
+            ts,
+            "every member closes past the later write while the earlier one is held",
+        )
+        .await;
+        for m in &members {
+            assert!(
+                m.engine
+                    .get(Partition::Node, b"node:earlier-unanswered")
+                    .expect("read")
+                    .is_some(),
+                "member {} passed the bound without the earlier write",
+                m.id
+            );
+        }
+        drop(held);
+        drop(earlier_held);
+    })
+    .await;
+    assert!(
+        result.is_ok(),
+        "TIMED OUT: a_follower_past_a_later_entrys_bound_reads_an_earlier_unanswered_write"
+    );
+}
+
 /// A timestamp taken below a closed bound already in the log is refused
 /// before anything is proposed: an entry before it promised that no commit
 /// below the bound follows.

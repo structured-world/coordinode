@@ -16,6 +16,7 @@ use coordinode_core::txn::write_concern::{WriteAck, WriteConcern};
 pub(crate) use coordinode_storage::engine::local_pipeline::storage_to_proposal_err;
 use coordinode_storage::engine::partition::Partition;
 
+use crate::closure::StampedUnder;
 use crate::storage::{AppendNotifier, CoordinodeStateMachine, LogReach, Request, TypeConfig};
 
 /// Base timeout for Raft proposal (first attempt).
@@ -193,9 +194,10 @@ impl RaftProposalPipeline {
     }
 
     /// `proposal` as the entry this leader hands to the log, stamped with
-    /// its closed bound, and a hold on the proposal's timestamp to keep
-    /// until the entry is handed over, for a hand-over in another task.
-    /// `attempt` counts the hand-overs of this proposal before this one.
+    /// its closed bound, the leadership that alone may append it, and a hold
+    /// on the proposal's timestamp to keep until the entry is handed over,
+    /// for a hand-over in another task. `attempt` counts the hand-overs of
+    /// this proposal before this one.
     async fn entry(
         &self,
         proposal: &RaftProposal,
@@ -203,16 +205,17 @@ impl RaftProposalPipeline {
     ) -> Result<
         (
             Request,
+            StampedUnder,
             Option<coordinode_storage::engine::pending::Unlogged>,
         ),
         ProposalError,
     > {
         let mut request = Request::single(proposal.clone());
         let Some(engine) = &self.closure else {
-            return Ok((request, None));
+            return Ok((request, StampedUnder::UNSTAMPED, None));
         };
-        match crate::closure::stamp(&self.raft, engine, &mut request).await {
-            Ok(()) => {}
+        let stamped = match crate::closure::stamp(&self.raft, engine, &mut request).await {
+            Ok(stamped) => stamped,
             // An earlier attempt is in the log, where it may commit or has:
             // these refusals mean nothing was written only for a first one.
             Err(ProposalError::BelowClosedBound { .. } | ProposalError::LeaderNotReady { .. })
@@ -221,12 +224,12 @@ impl RaftProposalPipeline {
                 return Err(ProposalError::Timeout { retries: attempt });
             }
             Err(e) => return Err(e),
-        }
+        };
         let hold = engine.pending_commits().hold(proposal.commit_ts.as_raw());
         // A retry hands over the same proposal: its entry may close this
         // hold as it closes the caller's.
         hold.seal(proposal.id);
-        Ok((request, Some(hold)))
+        Ok((request, stamped, Some(hold)))
     }
 
     /// Refuse writes whenever `gate` says this member does not run its
@@ -360,11 +363,11 @@ impl RaftProposalPipeline {
         }
         let _permit = self.admit(proposal, 0).await?;
         let raft = Arc::clone(&self.raft);
-        let (request, hold) = self.entry(proposal, 0).await?;
+        let (request, stamped, hold) = self.entry(proposal, 0).await?;
         let id = proposal.id;
         let spawn = self.spawn_handle()?;
         spawn.spawn(async move {
-            let written = raft.client_write(request).await;
+            let written = stamped.client_write(&raft, request).await;
             // Handed to the log (or refused) by now.
             drop(hold);
             drop(room);
@@ -420,7 +423,7 @@ impl RaftProposalPipeline {
         // below: the acks still to come after it ask nothing of the limiter.
         let permit = self.admit(proposal, 0).await?;
         let raft = Arc::clone(&self.raft);
-        let (request, hold) = self.entry(proposal, 0).await?;
+        let (request, stamped, hold) = self.entry(proposal, 0).await?;
         let spawn = self.spawn_handle()?;
         // The commit registered for this proposal, to withdraw once its
         // entry applied here, while the caller still waits for more members
@@ -435,7 +438,7 @@ impl RaftProposalPipeline {
             .flatten();
         let id = proposal.id;
         let mut commit = spawn.spawn(async move {
-            let written = raft.client_write(request).await;
+            let written = stamped.client_write(&raft, request).await;
             // Applied on this leader: the commit's writes are its state now,
             // so it holds no later view or bound back for the acks still to
             // come. Only this attempt's own apply says so.
@@ -565,11 +568,11 @@ impl RaftProposalPipeline {
             // own hold covers the timestamp until this returns.
             #[cfg(feature = "stage-timing")]
             let stamping = std::time::Instant::now();
-            let (request, _hold) = self.entry(proposal, attempt).await?;
+            let (request, stamped, _hold) = self.entry(proposal, attempt).await?;
             #[cfg(feature = "stage-timing")]
             coordinode_storage::stage_timing::record("raft.stamp", stamping);
             let leading = crate::authority::leading_term(&self.raft);
-            let write = tokio::time::timeout(timeout, self.raft.client_write(request));
+            let write = tokio::time::timeout(timeout, stamped.client_write(&self.raft, request));
             let result = match leading {
                 // A definite answer wins a tie with the loss of authority.
                 Some(term) => tokio::select! {

@@ -1874,6 +1874,23 @@ impl LogStore {
             .last_log_id
             .lock()
             .map_err(|_| io::Error::other("last_log_id mutex poisoned"))? = Some(last);
+        // In this log now, each before every entry its leader appends later:
+        // a bound that leadership stamps from here on need not stay below
+        // them (see `PendingCommits::stamp_closed_below_sealing`).
+        self.engine.pending_commits().mark_appended(
+            entries
+                .iter()
+                .filter_map(|entry| match &entry.payload {
+                    openraft::entry::EntryPayload::Normal(request) => Some((
+                        request,
+                        crate::closure::leadership(entry.log_id.committed_leader_id()),
+                    )),
+                    _ => None,
+                })
+                .flat_map(|(request, appended)| {
+                    request.proposals.iter().map(move |p| (p.id, appended))
+                }),
+        );
         self.sync.submit(crate::log_sync::Append {
             callback,
             proposals: appended,
