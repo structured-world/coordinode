@@ -196,14 +196,20 @@ async fn a_transactions_write_runs_once_whatever_becomes_of_its_answer() {
         }),
     )
     .await;
-    // A's first rows: the statement ran. Then A stops reading.
+    // A's first rows: the statement ran. Then A stops reading. Any other end
+    // of the start or the statement fails here with its own cause and time,
+    // rather than as a wait for rows that will not come.
     let first = tokio::time::timeout(Duration::from_secs(60), async {
         loop {
             let frame = a.frames.message().await.unwrap().expect("a frame");
-            if frame.request_id == 2
-                && let Some(Event::Rows(batch)) = frame.event
-            {
-                return batch.rows.len();
+            match (frame.request_id, frame.event.expect("an event")) {
+                (2, Event::Rows(batch)) => return batch.rows.len(),
+                (2, Event::CursorOpen(_)) => {}
+                (request @ (1 | 2), event @ Event::Error(_)) | (request @ 2, event) => panic!(
+                    "request {request} ended before A's first rows, {:?} after sending: {event:?}",
+                    sent.elapsed()
+                ),
+                _ => {}
             }
         }
     })
