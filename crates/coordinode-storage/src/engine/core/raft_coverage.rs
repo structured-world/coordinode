@@ -1003,29 +1003,15 @@ impl Deployment {
         Ok(())
     }
 
-    /// [`Self::reset_raft_coverage`] for the trees a snapshot install did not
-    /// replace: each tree outside `installed` is recorded, durably, to hold
-    /// the entries below `next`. The trees an install replaced keep the
-    /// position it bound them to. Call once every group of the snapshot is
-    /// installed.
+    /// Record, durably, that the consensus log's own tree holds the entries
+    /// below `next`: the one tree a snapshot carries no rows of, bound once
+    /// every partition the snapshot replaces is installed.
     ///
     /// # Errors
     ///
     /// A flush failure.
-    pub fn reset_raft_coverage_outside(
-        &self,
-        installed: &[TreeId],
-        next: u64,
-        payload: &[u8],
-    ) -> StorageResult<()> {
-        let rest: Vec<(TreeId, u64, &[u8])> = self
-            .coordinator
-            .trees()
-            .into_iter()
-            .filter(|(id, _)| !installed.contains(id))
-            .map(|(id, _)| (id, next, payload))
-            .collect();
-        self.bind_raft_coverage(&rest)
+    pub fn bind_raft_log_tree(&self, next: u64, payload: &[u8]) -> StorageResult<()> {
+        self.bind_raft_coverage(&[(TreeId::system(Partition::Raft), next, payload)])
     }
 
     /// Record, durably, that each tree of `bound` holds the entries below

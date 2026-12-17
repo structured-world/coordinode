@@ -1614,9 +1614,6 @@ pub fn install_received(
         let records: Vec<Partition> = snapshot_partitions()
             .filter(|part| part.is_deployment())
             .collect();
-        // The trees the snapshot replaces, each bound to its position by its
-        // own install; every other tree is bound to the snapshot at the end.
-        let mut installed: Vec<_> = records.iter().map(|&part| engine.tree_id(part)).collect();
         let source_records = source_deployment.member_engine();
         engine
             .install_raft_image(
@@ -1666,18 +1663,18 @@ pub fn install_received(
                     inventory,
                 )
                 .map_err(|e| storage("install the snapshot's partitions", e))?;
-            installed.extend(partitions.iter().map(|&part| target.tree_id(part)));
             let source_tables = source
                 .columnar_tables_at(source.snapshot())
                 .map_err(|e| storage("read the snapshot's columnar tables", e))?;
             tables += install_tables(&target, Some(source_tables))?;
         }
-        // Every tree the snapshot did not replace holds none of its data and
-        // is bound to it last: a crash before leaves those at their own
-        // record, below the snapshot, and the install is taken again.
+        // Each install above bound the trees it replaced: every partition but
+        // the consensus log's, which the snapshot carries no rows of. That
+        // tree is bound last: a crash before leaves it at its own record,
+        // below the snapshot, and the install is taken again.
         deployment
-            .reset_raft_coverage_outside(&installed, next, payload)
-            .map_err(|e| storage("bind the other trees to the snapshot", e))?;
+            .bind_raft_log_tree(next, payload)
+            .map_err(|e| storage("bind the consensus log's tree to the snapshot", e))?;
         engine.note_field_dictionary_change();
         tracing::info!(
             total_written,
