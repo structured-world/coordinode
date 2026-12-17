@@ -1153,14 +1153,20 @@ impl IndexRegistry {
         // a DROP committed before this read leaves no record and the index
         // is not brought back; one committed after it removes the entry.
         let mut indexes = self.indexes.write();
-        let version = engine.record_condition(
-            coordinode_storage::engine::partition::Partition::Schema,
-            &index.schema_key(),
-        )?;
-        if version.is_none() {
+        // The definition registered is the one stored now, with its own
+        // version, both from one stored value: another executor may have
+        // changed the index since `index` was published, and the late
+        // definition must not take the later version.
+        let stored = LocalIndexStore::new(engine)
+            .definition_versioned(index.id)
+            .map_err(|e| match e {
+                StoreError::Storage(e) => e,
+                other => StorageError::Serialization(other.to_string()),
+            })?;
+        let Some((def, version)) = stored else {
             return Ok(());
-        }
-        indexes.insert(self.registered(index, version));
+        };
+        indexes.insert(self.registered(def, Some(version)));
         Ok(())
     }
 

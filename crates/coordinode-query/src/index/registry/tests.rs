@@ -1067,6 +1067,52 @@ fn a_definition_dropped_before_its_registration_is_not_registered() {
     assert_eq!(reg.get("idx1"), None, "the dropped index came back");
 }
 
+/// A registration that arrives after another executor stored and
+/// registered a newer definition of the same index keeps the newer one and
+/// its version: registering the late definition with the version read now
+/// would bind writers of a definition no longer in force to a version their
+/// commit check then accepts.
+#[test]
+fn a_late_registration_keeps_the_definition_stored_since() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let engine = test_engine(dir.path());
+    let store = LocalIndexStore::new(&engine);
+    let published = store
+        .publish_definition_txn(
+            &mut txn(&engine),
+            crate::index::IndexDescriptor::btree("idx1", "User", "email"),
+        )
+        .expect("publish");
+    let mut changed = published.clone();
+    changed.sparse = !published.sparse;
+    store
+        .put_definition_txn(&mut txn(&engine), &changed)
+        .expect("another executor stores the index changed");
+    let version = store
+        .definition_version(changed.id)
+        .expect("read")
+        .expect("stored");
+
+    let changed_id = changed.id;
+    let reg = IndexRegistry::new();
+    reg.register_published(&engine, changed.clone())
+        .expect("the change registered");
+    // The statement that published the first definition registers it only
+    // now.
+    reg.register_published(&engine, published)
+        .expect("the late registration");
+    assert_eq!(
+        reg.get("idx1"),
+        Some(changed),
+        "the late registration replaced the definition in force"
+    );
+    assert_eq!(
+        reg.get_guarded(changed_id).map(|index| index.published),
+        Some(Some(version)),
+        "the definition in force keeps its own version"
+    );
+}
+
 #[test]
 fn load_all_from_storage() {
     let dir = tempfile::tempdir().expect("tempdir");
