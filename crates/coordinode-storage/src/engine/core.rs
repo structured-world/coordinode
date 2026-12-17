@@ -8483,6 +8483,16 @@ impl StorageEngine {
     ///   2. LSM storage (DRAM block cache → persistent storage) → populate cache → return
     ///   3. Miss → None
     pub fn get(&self, part: Partition, key: &[u8]) -> StorageResult<Option<bytes::Bytes>> {
+        self.get_latest_with(part, key, || self.coordinator.current_seqno())
+    }
+
+    /// [`Self::get`] reading the latest seqno from `latest`.
+    fn get_latest_with(
+        &self,
+        part: Partition,
+        key: &[u8],
+        mut latest: impl FnMut() -> lsm_tree::SeqNo,
+    ) -> StorageResult<Option<bytes::Bytes>> {
         // Check tiered cache first. A miss takes the key's ticket before the
         // tree read, so the value is cached only if no write was invalidated
         // since. Entries are this namespace's tree's: the same key of
@@ -8501,11 +8511,36 @@ impl StorageEngine {
 
         // Fall through to LSM storage.
         let tree = self.tree(part)?;
-        let mut buf = Vec::new();
-        let Some(stored) = self.stored_key(part, key, &mut buf) else {
-            return Ok(None);
+        let mut seqno = latest();
+        let value = loop {
+            let mut buf = Vec::new();
+            let Some(stored) = self.stored_key(part, key, &mut buf) else {
+                return Ok(None);
+            };
+            match tree.get(stored, seqno) {
+                Ok(value) => break value,
+                // The tree's content was replaced after the seqno was taken
+                // and no longer answers below the replacement. The latest is
+                // what was asked for, so the read takes it again, its key's
+                // address included, once the clock has moved past the
+                // replacement; without that progress the refusal stands.
+                Err(lsm_tree::Error::SnapshotBelowRetention {
+                    requested,
+                    oldest_retained,
+                }) => {
+                    let next = latest();
+                    if next <= seqno || next <= oldest_retained {
+                        return Err(lsm_tree::Error::SnapshotBelowRetention {
+                            requested,
+                            oldest_retained,
+                        }
+                        .into());
+                    }
+                    seqno = next;
+                }
+                Err(e) => return Err(e.into()),
+            }
         };
-        let value = tree.get(stored, self.coordinator.current_seqno())?;
 
         match crate::engine::revision::user_bytes(part, key, value)? {
             Some(bytes) => {

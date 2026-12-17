@@ -489,3 +489,58 @@ fn a_reader_never_finds_a_replaced_partition_empty() {
         "the installed partition holds the copy"
     );
 }
+
+/// A read of the latest value that took its seqno just before a whole copy
+/// replaced the partition reads the copy: the tree no longer answers below
+/// the replacement, and the latest is what the caller asked for, so the read
+/// takes the seqno again. A read at that exact earlier snapshot is still
+/// refused: its history is gone.
+#[test]
+fn a_latest_read_across_a_replacement_reads_the_copy() {
+    let dir = TempDir::new().expect("tempdir");
+    let (engine, _) = open(&dir);
+    let key = b"node:00:00000001".to_vec();
+    engine.put(Partition::Node, &key, b"before").expect("put");
+    let source_dir = TempDir::new().expect("tempdir");
+    let (source, _) = open(&source_dir);
+    source.put(Partition::Node, &key, b"after").expect("put");
+    let copy = PartitionCopy {
+        rows: source.replicated_rows(Partition::Node).expect("rows"),
+        position: None,
+    };
+
+    let mut taken = None;
+    let read = engine.get_latest_with(Partition::Node, &key, || {
+        let seqno = engine.coordinator.current_seqno();
+        // The replacement lands between the seqno taken and the tree read.
+        if taken.is_none() {
+            taken = Some(seqno);
+            engine
+                .install_partition(Partition::Node, &copy, true)
+                .expect("install");
+        }
+        seqno
+    });
+    assert_eq!(
+        read.expect("the latest value").as_deref(),
+        Some(&b"after"[..]),
+        "the copy's value"
+    );
+    let taken = taken.expect("a seqno was taken");
+    assert!(
+        matches!(
+            engine.snapshot_get(&taken, Partition::Node, &key),
+            Err(StorageError::SnapshotOutsideRetention { .. })
+        ),
+        "the exact earlier snapshot is refused"
+    );
+    // A clock that has not moved past the replacement gives nothing newer to
+    // read at: the refusal stands, with no wait.
+    assert!(
+        matches!(
+            engine.get_latest_with(Partition::Node, &key, || taken),
+            Err(StorageError::SnapshotOutsideRetention { .. })
+        ),
+        "no progress, no second read"
+    );
+}
