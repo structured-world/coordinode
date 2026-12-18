@@ -84,8 +84,8 @@ pub struct EndpointUsage {
     /// `endpoint_id` label and the cascade-eviction target.
     pub id: String,
     /// The endpoint's footprint at the last refresh: what its files take on
-    /// disk, what admitted writes hold and what the memtables owe, as the
-    /// owned footprint counts them.
+    /// disk and what admitted writes hold, as the owned footprint counts
+    /// them. Memtables not yet flushed are not in it.
     pub used_bytes: AtomicU64,
     /// `hard_limit_bytes` snapshot from the endpoint config at engine
     /// open time. `0` means "no limit configured" — tracker still
