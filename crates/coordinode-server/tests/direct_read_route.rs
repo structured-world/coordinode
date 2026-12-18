@@ -173,11 +173,9 @@ struct Relay {
 
 impl Relay {
     /// Lose the path; returns once the port refuses and every client that
-    /// was connected has closed its connection. The client's connection task
-    /// wakes its dispatcher before it closes the socket, so on a
-    /// current-thread runtime the dispatcher has stopped taking requests by
-    /// the time this returns: the client's next call must connect anew and
-    /// cannot. On several threads that dispatcher may still take it.
+    /// was connected has closed its connection. A read the client sends
+    /// after this may still be taken by its old connection's dispatcher, so
+    /// nothing here says whether such a read was sent.
     async fn cut(&mut self) {
         self.cut.send_replace(true);
         // The listener goes first: a connection accepted before it did is
@@ -401,54 +399,12 @@ async fn an_unavailable_answer_from_the_direct_route_is_the_answer() {
     );
 }
 
-/// The leader cannot be connected to any more: the next read, which never
-/// reached it, goes once to the near member, and, served there without a
-/// hop, later reads stay there. One thread, so the read starts only after
-/// the client's old connection stopped taking requests (see [`Relay::cut`]).
-#[tokio::test(flavor = "current_thread")]
-async fn a_read_whose_direct_route_is_lost_goes_once_where_it_would_have_gone() {
-    let near = Member::new(
-        3,
-        Duration::ZERO,
-        [served_after_a_hop(), served_here(), served_here()],
-    );
-    let leader = Member::new(1, Duration::from_millis(80), [served_here()]);
-    let mut path = relay(serve(leader.clone()).await).await;
-    let mut client = client(serve(near.clone()).await, path.port).await;
-
-    assert_eq!(read(&mut client).await.unwrap(), 1);
-    assert_eq!(read(&mut client).await.unwrap(), 1);
-    assert_eq!(
-        (near.reads(), leader.reads()),
-        (1, 1),
-        "the second read went straight to the leader"
-    );
-
-    path.cut().await;
-    assert_eq!(
-        read(&mut client).await.unwrap(),
-        1,
-        "served where it would have gone"
-    );
-    assert_eq!(
-        (near.reads(), leader.reads()),
-        (2, 1),
-        "one more read, at the near member"
-    );
-    near.assert_last_read_as_asked();
-
-    assert_eq!(read(&mut client).await.unwrap(), 1);
-    assert_eq!(
-        (near.reads(), leader.reads()),
-        (3, 1),
-        "the lost route is forgotten"
-    );
-}
-
 /// The path to the leader is lost after the leader received the read: the
 /// read may have run there, so its outcome is the caller's and it is sent
-/// nowhere else.
-#[tokio::test(flavor = "current_thread")]
+/// nowhere else. (A read whose leader cannot be connected to at all goes
+/// once to the near member; the client's own tests cover that with a route
+/// that never had a connection to take it.)
+#[tokio::test(flavor = "multi_thread")]
 async fn a_read_lost_after_the_leader_received_it_is_not_sent_again() {
     let near = Member::new(3, Duration::ZERO, [served_after_a_hop()]);
     let (received, arrived) = tokio::sync::oneshot::channel();

@@ -291,3 +291,161 @@ fn causal_token_is_copy() {
     let _b = token;
     assert_eq!(_a, _b);
 }
+
+/// A member a test runs: it answers every read with one row and keeps the
+/// reads that reached it.
+#[derive(Clone, Default)]
+struct ServingMember {
+    received: Arc<parking_lot::Mutex<Vec<ExecuteCypherRequest>>>,
+}
+
+impl tonic::server::NamedService for ServingMember {
+    const NAME: &'static str = "coordinode.v1.query.CypherService";
+}
+
+impl tonic::server::UnaryService<ExecuteCypherRequest> for ServingMember {
+    type Response = proto::query::ExecuteCypherResponse;
+    type Future = tonic::codegen::BoxFuture<tonic::Response<Self::Response>, tonic::Status>;
+
+    fn call(&mut self, request: tonic::Request<ExecuteCypherRequest>) -> Self::Future {
+        self.received.lock().push(request.into_inner());
+        Box::pin(async {
+            Ok(tonic::Response::new(proto::query::ExecuteCypherResponse {
+                columns: vec!["k".to_string()],
+                rows: vec![proto::query::Row {
+                    values: vec![proto::common::PropertyValue {
+                        value: Some(proto::common::property_value::Value::IntValue(5)),
+                    }],
+                }],
+                stats: None,
+            }))
+        })
+    }
+}
+
+impl tonic::codegen::Service<tonic::codegen::http::Request<tonic::body::Body>> for ServingMember {
+    type Response = tonic::codegen::http::Response<tonic::body::Body>;
+    type Error = std::convert::Infallible;
+    type Future = tonic::codegen::BoxFuture<Self::Response, Self::Error>;
+
+    fn poll_ready(
+        &mut self,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, request: tonic::codegen::http::Request<tonic::body::Body>) -> Self::Future {
+        let member = self.clone();
+        Box::pin(async move {
+            let mut grpc = tonic::server::Grpc::new(tonic_prost::ProstCodec::default());
+            Ok(grpc.unary(member, request).await)
+        })
+    }
+}
+
+/// The URL of a port nothing listens on any more.
+async fn refusing_endpoint() -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    drop(listener);
+    url
+}
+
+/// A route over a channel that has not connected yet: its first call dials.
+fn route_to(endpoint: &str, rtt_ms: u64, node: u64) -> routing::Route {
+    routing::Route {
+        endpoint: endpoint.to_owned(),
+        cypher: CypherServiceClient::new(
+            tonic::transport::Channel::from_shared(endpoint.to_owned())
+                .unwrap()
+                .connect_lazy(),
+        ),
+        rtt: std::time::Duration::from_millis(rtt_ms),
+        node: Some(node),
+    }
+}
+
+/// A read sent straight to the named leader over a route that cannot be
+/// connected to, and has never been (no connection of it is left to take
+/// the read), goes once to where it would have gone otherwise, as asked and
+/// with the same statement limit, and later reads stay there.
+#[tokio::test]
+async fn a_read_whose_leader_cannot_be_connected_to_goes_once_where_it_would_have_gone() {
+    let near = ServingMember::default();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let near_url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(
+        tonic::transport::Server::builder()
+            .add_service(near.clone())
+            .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
+    );
+    let leader_url = refusing_endpoint().await;
+
+    let mut client = CoordinodeClient::builder(&near_url)
+        .immediate_reads()
+        .statement_timeout(std::time::Duration::from_secs(30))
+        .build()
+        .await
+        .unwrap();
+    let mut routes =
+        routing::Routes::measured(vec![route_to(&near_url, 1, 3), route_to(&leader_url, 9, 1)]);
+    // A forwarded answer named member 1 the leader: reads go straight there.
+    let mut forwarded = tonic::metadata::MetadataMap::new();
+    forwarded.insert("x-coordinode-hops", "1".parse().unwrap());
+    forwarded.insert("x-coordinode-leader", "1".parse().unwrap());
+    routes.observe(&forwarded);
+    assert_eq!(routes.for_read(ReadPreference::Nearest), Some((1, true)));
+    client.routes = Some(routes);
+
+    let (rows, _) = client
+        .execute_causal_read_with_preference(
+            "MATCH (n:Doc {k: $k}) RETURN n.k AS k",
+            HashMap::from([("k".to_string(), Value::Int(5))]),
+            CausalToken::from(7_000),
+            ReadPreference::Nearest,
+        )
+        .await
+        .expect("served by the near member");
+    assert_eq!(rows.len(), 1);
+    {
+        let received = near.received.lock();
+        assert_eq!(received.len(), 1, "one read, sent there once");
+        let sent = &received[0];
+        assert_eq!(sent.query, "MATCH (n:Doc {k: $k}) RETURN n.k AS k");
+        assert_eq!(
+            sent.parameters.get("k").and_then(|v| v.value.clone()),
+            Some(proto::common::property_value::Value::IntValue(5))
+        );
+        let concern = sent.read_concern.as_ref().expect("a read concern");
+        assert_eq!(concern.after_ts, 7_000, "the causal bound");
+        assert_eq!(concern.readiness, Readiness::Immediate as i32);
+        assert_eq!(
+            sent.read_preference,
+            proto::replication::ReadPreference::Nearest as i32
+        );
+        let left = sent.statement_timeout_ms.expect("the statement's limit");
+        assert!(
+            0 < left && left <= 30_000,
+            "what is left of the same limit: {left}"
+        );
+    }
+    assert_eq!(
+        client
+            .routes
+            .as_ref()
+            .and_then(|r| r.for_read(ReadPreference::Nearest)),
+        Some((0, false)),
+        "the lost route is forgotten"
+    );
+    client
+        .execute_causal_read_with_preference(
+            "MATCH (n:Doc {k: $k}) RETURN n.k AS k",
+            HashMap::from([("k".to_string(), Value::Int(5))]),
+            CausalToken::from(7_000),
+            ReadPreference::Nearest,
+        )
+        .await
+        .expect("the next read is served at the near member too");
+    assert_eq!(near.received.lock().len(), 2, "and goes there directly");
+}
