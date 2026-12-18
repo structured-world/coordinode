@@ -109,6 +109,12 @@ impl CommandSlots {
         self.member.available_permits()
     }
 
+    /// The member's places free now for commands to wait for a slot. Reading
+    /// it takes none, unlike [`Self::claim`].
+    pub fn waiting_places_free(&self) -> usize {
+        self.waiting.available_permits()
+    }
+
     /// Take no more commands: every later [`Self::take`] and session take
     /// is refused, from every way commands reach the member, while the
     /// commands holding a slot run to their end. A member that stops closes

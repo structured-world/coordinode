@@ -1824,6 +1824,26 @@ async fn a_routed_command_shares_the_members_slots_with_its_own_clients() {
         .expect("runs once the slot is free");
 }
 
+/// Wait until the member holds its one waiting place for `pending`, reading
+/// the places without claiming one: a claim would hold that place for a
+/// moment, and the command arriving then would be refused as busy. A command
+/// that ends instead fails the test with its result.
+async fn wait_until_queued<T: std::fmt::Debug>(
+    slots: &CommandSlots,
+    pending: tokio::task::JoinHandle<T>,
+) -> tokio::task::JoinHandle<T> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while slots.waiting_places_free() != 0 {
+        if pending.is_finished() {
+            let ended = pending.await;
+            panic!("the command ended instead of waiting: {ended:?}");
+        }
+        assert!(std::time::Instant::now() < deadline, "never waited");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    pending
+}
+
 /// A routed command that finds the member's slots taken waits for one there,
 /// within the time its ingress gave it, instead of being refused: it runs
 /// once a local command frees the slot. One whose time runs out first ends as
@@ -1843,6 +1863,24 @@ async fn a_routed_command_waits_for_a_slot_within_its_time() {
         .take()
         .expect("a local command holds the member's one slot");
 
+    // The places are only read, never claimed: a claim would hold the one
+    // waiting place for a moment, and a command arriving then is refused.
+    // The ingress can give up before its command reaches the member, so the
+    // member is seen holding the place before it counts as given back.
+    let took = Arc::new(AtomicBool::new(false));
+    let done = Arc::new(AtomicBool::new(false));
+    let sampler = tokio::spawn({
+        let (slots, took, done) = (slots.clone(), Arc::clone(&took), Arc::clone(&done));
+        async move {
+            while !done.load(Ordering::Acquire) {
+                if slots.waiting_places_free() == 0 {
+                    took.store(true, Ordering::Release);
+                    return;
+                }
+                tokio::task::yield_now().await;
+            }
+        }
+    });
     let short = RoutedStatement {
         deadline: Some(Duration::from_millis(50)),
         ..statement(None)
@@ -1851,26 +1889,34 @@ async fn a_routed_command_waits_for_a_slot_within_its_time() {
         .execute(short)
         .await
         .expect_err("its time ran out waiting");
+    // The member's own refusal is sent after it gave the place back; the
+    // ingress's timer says nothing of where the command is.
+    let answered = matches!(
+        err,
+        DatabaseError::Budget(coordinode_core::budget::BudgetStop::Deadline)
+    );
     assert!(
-        matches!(
-            err,
-            DatabaseError::Budget(coordinode_core::budget::BudgetStop::Deadline)
-                | DatabaseError::PeerOutcomeUnknown {
+        answered
+            || matches!(
+                err,
+                DatabaseError::PeerOutcomeUnknown {
                     failure: PeerFailure::Deadline,
                     ..
                 }
-        ),
+            ),
         "{err:?}"
     );
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     // The member ends its own wait as the time runs out there.
-    while !matches!(slots.claim(), Some(Claim::Waiting(_))) {
+    while !(answered || took.load(Ordering::Acquire)) || slots.waiting_places_free() != 1 {
         assert!(
             std::time::Instant::now() < deadline,
-            "the member never gave the place back"
+            "the member never took the place, or never gave it back"
         );
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
+    done.store(true, Ordering::Release);
+    sampler.await.expect("sampler");
     assert!(
         executor.statements.lock().unwrap().is_empty(),
         "it never ran"
@@ -1878,12 +1924,7 @@ async fn a_routed_command_waits_for_a_slot_within_its_time() {
 
     let waiting = router.clone();
     let pending = tokio::spawn(async move { waiting.execute(statement(None)).await });
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    // The waiting place is taken once the member has the command.
-    while matches!(slots.claim(), Some(Claim::Waiting(_))) {
-        assert!(std::time::Instant::now() < deadline, "never waited");
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    let pending = wait_until_queued(&slots, pending).await;
     let refused = router
         .execute(statement(None))
         .await
@@ -1923,23 +1964,16 @@ async fn a_routed_command_without_a_time_limit_waits_for_a_slot() {
         deadline: None,
         ..statement(None)
     };
-    let wait_until_queued = |slots: CommandSlots| async move {
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        while matches!(slots.claim(), Some(Claim::Waiting(_))) {
-            assert!(std::time::Instant::now() < deadline, "never waited");
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    };
 
     // Abandoned while it waits: it never runs and gives its place back.
     let abandoned = router.clone();
     let first = unlimited();
     let pending = tokio::spawn(async move { abandoned.execute(first).await });
-    wait_until_queued(slots.clone()).await;
+    let pending = wait_until_queued(&slots, pending).await;
     assert!(!pending.is_finished(), "it waits instead of being refused");
     pending.abort();
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while !matches!(slots.claim(), Some(Claim::Waiting(_))) {
+    while slots.waiting_places_free() != 1 {
         assert!(
             std::time::Instant::now() < deadline,
             "the member never gave the abandoned place back"
@@ -1954,7 +1988,7 @@ async fn a_routed_command_without_a_time_limit_waits_for_a_slot() {
     let waiting = router.clone();
     let second = unlimited();
     let pending = tokio::spawn(async move { waiting.execute(second).await });
-    wait_until_queued(slots.clone()).await;
+    let pending = wait_until_queued(&slots, pending).await;
     let refused = router
         .execute(unlimited())
         .await
@@ -2000,11 +2034,7 @@ async fn a_routed_statement_runs_on_what_its_slot_wait_left() {
             })
             .await
     });
-    let queued = std::time::Instant::now() + Duration::from_secs(10);
-    while matches!(slots.claim(), Some(Claim::Waiting(_))) {
-        assert!(std::time::Instant::now() < queued, "never waited");
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    let pending = wait_until_queued(&slots, pending).await;
     let spent = Duration::from_millis(400);
     tokio::time::sleep(spent).await;
     drop(local);
@@ -2437,8 +2467,9 @@ async fn a_routed_begin_waiting_for_a_slot_ends_with_its_deadline() {
         matches!(&refused, wire::routed_reply::Reply::Refused(r) if r.reason == REFUSED_DEADLINE),
         "{refused:?}"
     );
-    assert!(
-        matches!(slots.claim(), Some(Claim::Waiting(_))),
+    assert_eq!(
+        slots.waiting_places_free(),
+        1,
         "the waiting place came back"
     );
     drop(requests);
