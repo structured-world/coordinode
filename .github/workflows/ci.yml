@@ -410,12 +410,16 @@ jobs:
     name: Test
     # The required check on the default branch: one verdict over every part of
     # the suite, so the number of parts can change without touching the rules.
-    # On the release candidate every part of its qualification must pass; on
-    # any other run those parts are skipped, and a failed or cancelled one
-    # fails the verdict too.
+    # Every ordinary part must pass on every run. On the release candidate
+    # every part of its qualification must pass too; on any other run those
+    # parts are skipped, and a failed or cancelled one fails the verdict.
+    # Windows has its own required verdict, `Test (Windows)`.
     if: always()
     needs:
       - test
+      - test-macos
+      - embedded-without-replication
+      - embedded-without-tenancy
       - candidate
       - release-remaining
       - release-ignored
@@ -459,13 +463,10 @@ jobs:
           RESULTS: ${{ toJSON(needs) }}
         run: |
           echo "$RESULTS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
-          if [ "$RELEASE" = true ]; then
-            jq -e 'to_entries | all(.value.result == "success")' <<< "$RESULTS"
-          else
-            jq -e '.test.result == "success" and .candidate.result == "success"
-              and (to_entries | map(select(.key | startswith("release-")))
-                   | all(.value.result == "skipped"))' <<< "$RESULTS"
-          fi
+          if [ "$RELEASE" = true ]; then release=success; else release=skipped; fi
+          jq -e --arg release "$release" 'to_entries | all(
+              if .key | startswith("release-") then .value.result == $release
+              else .value.result == "success" end)' <<< "$RESULTS"
 
   test-windows:
     name: Test (Windows ${{ matrix.shard }}/5)
