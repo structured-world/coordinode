@@ -275,7 +275,10 @@ async fn a_write_whose_answer_is_lost_after_it_ran_stays_in_its_transaction() {
     use tokio::sync::mpsc;
 
     const ROWS: usize = 8 * 1024;
-    const TIMEOUT: std::time::Duration = std::time::Duration::from_millis(300);
+    // The statement's time covers running the write as well as answering, so
+    // it must outlast the run on the slowest host; the answer, held back by a
+    // client that stops reading, outlasts it whatever the host.
+    const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
     let database = seeded_db(0);
     let registry = Arc::new(coordinode_session::SessionRegistry::new());
     let manager = SessionManager::new(
@@ -322,10 +325,28 @@ async fn a_write_whose_answer_is_lost_after_it_ran_stays_in_its_transaction() {
         ))
         .await
         .expect("send");
-    // The statement's time runs out while its answer waits for room.
-    tokio::time::sleep_until(tokio::time::Instant::from_std(sent + 2 * TIMEOUT)).await;
+    // Its first rows show the write ran to its end within its time and its
+    // answer began.
+    let mut rows = tokio::time::timeout(2 * TIMEOUT, async {
+        loop {
+            match ev_rx.recv().await.expect("an event") {
+                (2, SessionEvent::Rows { rows: batch }) => return batch.len(),
+                (2, event @ (SessionEvent::CursorEnd { .. } | SessionEvent::Error(_))) => {
+                    panic!("the write never answered within its time: {event:?}")
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("its first rows");
+    // The client stops reading; the statement's time runs out while the rest
+    // of its answer waits for room.
+    tokio::time::sleep_until(tokio::time::Instant::from_std(
+        sent + TIMEOUT + std::time::Duration::from_millis(200),
+    ))
+    .await;
 
-    let mut rows = 0;
     let last = tokio::time::timeout(std::time::Duration::from_secs(10), async {
         loop {
             match ev_rx.recv().await.expect("an event") {
