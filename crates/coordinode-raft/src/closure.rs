@@ -10,7 +10,7 @@
 //! claiming freshness, a read waiting for a timestamp). A commit is closed by
 //! its own entry only when it was sealed into one of that entry's proposals,
 //! and by a later entry when its proposal was appended already under the
-//! leadership that appends that entry ([`StampedUnder`]): anything else in
+//! leadership that appends that entry: anything else in
 //! flight holds the bound below it.
 //!
 //! The leader takes the bound from the commits it still has in flight. A
