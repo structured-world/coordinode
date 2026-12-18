@@ -1846,10 +1846,11 @@ async fn wait_until_queued<T: std::fmt::Debug>(
 
 /// A routed command that finds the member's slots taken waits for one there,
 /// within the time its ingress gave it, instead of being refused: it runs
-/// once a local command frees the slot. One whose time runs out first ends as
-/// a deadline (the ingress's own timer, counted from before it sent, usually
-/// ends it first), never runs, and the member stops its wait and gives its
-/// place back; one past the waiting places is refused as busy at once.
+/// once a local command frees the slot. One whose time runs out there ends
+/// as a deadline, never runs, and the member gives its place back before it
+/// answers; one past the waiting places is refused as busy at once. The
+/// ingress's own timer, counted from before it sent, usually ends such a
+/// command first, and it does not run either.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_routed_command_waits_for_a_slot_within_its_time() {
     let executor = Arc::new(Scripted::default());
@@ -1862,61 +1863,43 @@ async fn a_routed_command_waits_for_a_slot_within_its_time() {
     let local = slots
         .take()
         .expect("a local command holds the member's one slot");
-
-    // The places are only read, never claimed: a claim would hold the one
-    // waiting place for a moment, and a command arriving then is refused.
-    // The ingress can give up before its command reaches the member, so the
-    // member is seen holding the place before it counts as given back.
-    let took = Arc::new(AtomicBool::new(false));
-    let done = Arc::new(AtomicBool::new(false));
-    let sampler = tokio::spawn({
-        let (slots, took, done) = (slots.clone(), Arc::clone(&took), Arc::clone(&done));
-        async move {
-            while !done.load(Ordering::Acquire) {
-                if slots.waiting_places_free() == 0 {
-                    took.store(true, Ordering::Release);
-                    return;
-                }
-                tokio::task::yield_now().await;
-            }
-        }
-    });
-    let short = RoutedStatement {
+    let short = || RoutedStatement {
         deadline: Some(Duration::from_millis(50)),
         ..statement(None)
     };
-    let err = router
-        .execute(short)
+
+    // The member's own time: sent with its 50 ms, the call itself waits
+    // without a timer, so only the member's answer ends it. The member gives
+    // the place back before it answers.
+    let request = short();
+    let namespace = request.namespace.clone();
+    let mut call = router
+        .start(
+            wire::routed_request::Request::Execute(Box::new(
+                statement_to_wire(request).expect("encoded"),
+            )),
+            namespace,
+            None,
+        )
+        .expect("sent");
+    // A hang guard only: the member's own deadline answers.
+    let err = tokio::time::timeout(Duration::from_secs(20), call.next())
         .await
+        .expect("the member ends the wait by its deadline")
         .expect_err("its time ran out waiting");
-    // The member's own refusal is sent after it gave the place back; the
-    // ingress's timer says nothing of where the command is.
-    let answered = matches!(
-        err,
-        DatabaseError::Budget(coordinode_core::budget::BudgetStop::Deadline)
-    );
     assert!(
-        answered
-            || matches!(
-                err,
-                DatabaseError::PeerOutcomeUnknown {
-                    failure: PeerFailure::Deadline,
-                    ..
-                }
-            ),
+        matches!(
+            err,
+            DatabaseError::Budget(coordinode_core::budget::BudgetStop::Deadline)
+        ),
         "{err:?}"
     );
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    // The member ends its own wait as the time runs out there.
-    while !(answered || took.load(Ordering::Acquire)) || slots.waiting_places_free() != 1 {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the member never took the place, or never gave it back"
-        );
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    done.store(true, Ordering::Release);
-    sampler.await.expect("sampler");
+    drop(call);
+    assert_eq!(
+        slots.waiting_places_free(),
+        1,
+        "the member gave the place back"
+    );
     assert!(
         executor.statements.lock().unwrap().is_empty(),
         "it never ran"
@@ -1941,6 +1924,34 @@ async fn a_routed_command_waits_for_a_slot_within_its_time() {
         .expect("ran");
     assert_eq!(executor.statements.lock().unwrap().len(), 1);
     assert_eq!(slots.available(), 1, "every slot came back");
+
+    // The ingress's own timer: it may end the call before the command even
+    // reaches the member, so where the command is stays unknown here. With
+    // the slot held to the end of the test, it never runs either way.
+    let local = slots
+        .take()
+        .expect("a local command holds the member's one slot again");
+    let err = router
+        .execute(short())
+        .await
+        .expect_err("its time ran out waiting");
+    assert!(
+        matches!(
+            err,
+            DatabaseError::Budget(coordinode_core::budget::BudgetStop::Deadline)
+                | DatabaseError::PeerOutcomeUnknown {
+                    failure: PeerFailure::Deadline,
+                    ..
+                }
+        ),
+        "{err:?}"
+    );
+    assert_eq!(
+        executor.statements.lock().unwrap().len(),
+        1,
+        "it did not run"
+    );
+    drop(local);
 }
 
 /// A routed command with no time limit (its ingress runs without a statement
