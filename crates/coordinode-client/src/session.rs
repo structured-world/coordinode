@@ -36,7 +36,7 @@ impl SessionLink {
     /// source tracking on, the stream names the application once; each
     /// statement then carries only where it was issued.
     pub(crate) async fn open(
-        channel: tonic::transport::Channel,
+        channel: crate::transport::Connection,
         config: &ClientConfig,
     ) -> Result<Arc<Self>, ClientError> {
         let (out, rx) = mpsc::channel(OUTBOUND);

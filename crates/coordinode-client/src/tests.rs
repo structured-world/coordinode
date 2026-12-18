@@ -222,66 +222,6 @@ fn what_is_left_of_a_statements_time() {
     );
 }
 
-/// An HTTP/2 connection whose peer is gone, its connection task ended, with
-/// the handle a channel still holds to it.
-async fn ended_connection() -> hyper::client::conn::http2::SendRequest<String> {
-    let (ours, theirs) = tokio::io::duplex(64 * 1024);
-    let (sender, connection) = hyper::client::conn::http2::handshake(
-        hyper_util::rt::TokioExecutor::new(),
-        hyper_util::rt::TokioIo::new(ours),
-    )
-    .await
-    .expect("handshake");
-    drop(theirs);
-    // It ends with an error or without one; either way it is gone.
-    let ended = connection.await;
-    drop(ended);
-    sender
-}
-
-/// A call the connection had ended before taking is refused before anything
-/// of it is sent, so a read refused that way may go once to another member.
-/// A channel whose connection was just cut hands its next call to it this
-/// way; the call failed CANCELLED and was not passed on.
-#[tokio::test]
-async fn a_call_the_connection_refused_before_taking_it_was_never_sent() {
-    let mut sender = ended_connection().await;
-    let refused = sender
-        .send_request(hyper::Request::new(String::new()))
-        .await
-        .expect_err("refused");
-    let status = tonic::Status::from_error(Box::new(refused));
-    assert_eq!(status.code(), tonic::Code::Cancelled, "{status:?}");
-    assert!(never_sent(&status), "refused before sending: {status:?}");
-}
-
-/// A call the connection took and then lost may have reached the server: its
-/// CANCELLED is not proof that nothing was sent, however it came to an end.
-#[tokio::test]
-async fn a_call_the_connection_took_and_lost_may_have_been_sent() {
-    let (ours, theirs) = tokio::io::duplex(64 * 1024);
-    let (mut sender, connection) = hyper::client::conn::http2::handshake(
-        hyper_util::rt::TokioExecutor::new(),
-        hyper_util::rt::TokioIo::new(ours),
-    )
-    .await
-    .expect("handshake");
-    let connection = tokio::spawn(connection);
-    // Taken: the connection is still running when it is handed over.
-    let call = sender.send_request(hyper::Request::new(String::new()));
-    tokio::task::yield_now().await;
-    drop(theirs);
-    let lost = call.await.expect_err("lost with its connection");
-    let ended = connection.await;
-    drop(ended);
-    let status = tonic::Status::from_error(Box::new(lost));
-    assert!(!never_sent(&status), "it may have been sent: {status:?}");
-    assert!(
-        !never_sent(&tonic::Status::cancelled("operation was canceled")),
-        "a CANCELLED alone proves nothing"
-    );
-}
-
 /// CausalToken is Copy: can be used multiple times without moving.
 #[test]
 fn causal_token_is_copy() {
@@ -356,11 +296,7 @@ async fn refusing_endpoint() -> String {
 fn route_to(endpoint: &str, rtt_ms: u64, node: u64) -> routing::Route {
     routing::Route {
         endpoint: endpoint.to_owned(),
-        cypher: CypherServiceClient::new(
-            tonic::transport::Channel::from_shared(endpoint.to_owned())
-                .unwrap()
-                .connect_lazy(),
-        ),
+        cypher: CypherServiceClient::new(transport::Connection::lazy(endpoint).unwrap()),
         rtt: std::time::Duration::from_millis(rtt_ms),
         node: Some(node),
     }

@@ -119,6 +119,7 @@ mod session;
 mod source;
 pub mod subscription;
 pub mod transaction;
+mod transport;
 mod value;
 
 pub use config::{ClientConfig, CoordinodeClientBuilder, Transport};
@@ -276,8 +277,8 @@ pub type Row = HashMap<String, Value>;
 /// enabled the caller's `file:line` is automatically sent to the server.
 pub struct CoordinodeClient {
     config: ClientConfig,
-    channel: tonic::transport::Channel,
-    cypher: CypherServiceClient<tonic::transport::Channel>,
+    channel: transport::Connection,
+    cypher: CypherServiceClient<transport::Connection>,
     /// The persistent session subscriptions ride, opened on first use.
     session: Option<Arc<session::SessionLink>>,
     /// The endpoints of the group this client reaches, fastest first, when
@@ -308,10 +309,7 @@ impl CoordinodeClient {
 
     /// Internal: connect using a fully-built [`ClientConfig`].
     pub(crate) async fn connect_with_config(config: ClientConfig) -> Result<Self, ClientError> {
-        let channel = tonic::transport::Channel::from_shared(config.endpoint.clone())
-            .map_err(|e| ClientError::InvalidEndpoint(e.to_string()))?
-            .connect()
-            .await?;
+        let channel = transport::Connection::connect(&config.endpoint).await?;
 
         let cypher = CypherServiceClient::new(channel.clone());
         let routes = routing::Routes::probe(&config).await;
@@ -1444,28 +1442,16 @@ fn classify_unary(operation: Option<OperationRef>, error: ClientError) -> Client
     transaction::settle(operation, error)
 }
 
-/// The cause hyper's connection handle gives a request it refused without
-/// taking it, its connection having ended: the request was never written.
-/// A request the connection took and then lost is canceled as "connection
-/// closed" instead, and may have reached the server.
-const HYPER_REFUSED_UNSENT: &str = "connection was not ready";
-
 /// Whether a call failed before any of it was sent: no connection to its
-/// endpoint could be made, or the connection it was handed to had ended and
-/// refused it without taking it. tonic keeps the transport's error in the
-/// status's source chain. Any other CANCELLED, a server's answer or the
-/// caller's own cancellation included, proves nothing about what was sent.
+/// endpoint could be made, or the connection it was handed to had ended
+/// before opening its stream. The transport reports exactly those as a
+/// [`tonic::ConnectError`], which tonic keeps in the status's source chain.
+/// Any other failure, a lost answer, a server's answer or the caller's own
+/// cancellation included, proves nothing about what was sent.
 fn never_sent(status: &tonic::Status) -> bool {
     let mut source = std::error::Error::source(status);
     while let Some(error) = source {
         if error.is::<tonic::ConnectError>() {
-            return true;
-        }
-        if let Some(transport) = error.downcast_ref::<hyper::Error>()
-            && transport.is_canceled()
-            && std::error::Error::source(transport)
-                .is_some_and(|cause| cause.to_string() == HYPER_REFUSED_UNSENT)
-        {
             return true;
         }
         source = error.source();

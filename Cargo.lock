@@ -785,8 +785,8 @@ dependencies = [
 name = "coordinode-client"
 version = "0.15.0"
 dependencies = [
- "hyper",
- "hyper-util",
+ "h2",
+ "http-body",
  "parking_lot 0.13.0",
  "prost",
  "prost-types",

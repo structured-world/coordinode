@@ -209,8 +209,8 @@ impl Readiness {
 }
 
 pub(crate) fn client(
-    channel: tonic::transport::Channel,
-) -> wire::schema_service_client::SchemaServiceClient<tonic::transport::Channel> {
+    channel: crate::transport::Connection,
+) -> wire::schema_service_client::SchemaServiceClient<crate::transport::Connection> {
     wire::schema_service_client::SchemaServiceClient::new(channel)
 }
 

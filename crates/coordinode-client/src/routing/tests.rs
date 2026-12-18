@@ -1,15 +1,12 @@
 use std::time::Duration;
 
 use tonic::metadata::MetadataMap;
-use tonic::transport::Channel;
 
 use super::*;
 
 /// An endpoint that is never dialled: routing decisions need none.
 fn route(endpoint: &str, rtt_ms: u64, node: u64) -> Route {
-    let channel = Channel::from_shared(endpoint.to_owned())
-        .unwrap()
-        .connect_lazy();
+    let channel = Connection::lazy(endpoint).unwrap();
     Route {
         endpoint: endpoint.to_owned(),
         cypher: CypherServiceClient::new(channel),

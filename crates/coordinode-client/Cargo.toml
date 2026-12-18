@@ -18,12 +18,14 @@ categories = ["database", "api-bindings"]
 publish = true
 
 [dependencies]
-tonic = { version = "0.14", features = ["transport"] }
+# The generated clients, codec and statuses; `server` maps an HTTP/2 error
+# to its gRPC status.
+tonic = { version = "0.14", features = ["server"] }
 tonic-prost = "0.14"
 tonic-types = { workspace = true }
-# The transport tonic runs on: its error tells a request the connection never
-# took from one it lost.
-hyper = "1"
+# The HTTP/2 connection every call takes (src/transport.rs).
+h2 = "0.4"
+http-body = "1"
 prost = "0.14"
 # google.protobuf.Duration of the schema wait.
 prost-types = { workspace = true }
@@ -43,9 +45,6 @@ tonic-prost-build = "0.14"
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 tokio-test = "0.4"
-# A real HTTP/2 connection for the transport errors a call can end with.
-hyper = { version = "1", features = ["client", "http2"] }
-hyper-util = { version = "0.1", features = ["tokio"] }
 
 [lints]
 workspace = true

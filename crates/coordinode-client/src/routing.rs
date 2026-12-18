@@ -9,11 +9,11 @@
 use std::time::{Duration, Instant};
 
 use tonic::metadata::MetadataMap;
-use tonic::transport::Channel;
 
 use crate::ReadPreference;
 use crate::config::ClientConfig;
 use crate::proto::query::{ExecuteCypherRequest, cypher_service_client::CypherServiceClient};
+use crate::transport::Connection;
 
 /// How long probing one endpoint may take before it counts as unreachable.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -30,7 +30,7 @@ pub(crate) struct Route {
     /// Where it is reached.
     pub(crate) endpoint: String,
     /// Statements sent there.
-    pub(crate) cypher: CypherServiceClient<Channel>,
+    pub(crate) cypher: CypherServiceClient<Connection>,
     /// How long it took to answer the probe.
     pub(crate) rtt: Duration,
     /// The member it is, as its answer named itself; `None` when it did not.
@@ -120,7 +120,7 @@ impl Routes {
     }
 
     /// The client of the member at `at`, an index [`Self::for_read`] gave.
-    pub(crate) fn client_mut(&mut self, at: usize) -> &mut CypherServiceClient<Channel> {
+    pub(crate) fn client_mut(&mut self, at: usize) -> &mut CypherServiceClient<Connection> {
         &mut self.members[at].cypher
     }
 
@@ -134,11 +134,7 @@ impl Routes {
 /// does not answer within [`PROBE_TIMEOUT`].
 async fn probe(endpoint: String, config: &ClientConfig) -> Option<Route> {
     let probed = tokio::time::timeout(PROBE_TIMEOUT, async {
-        let channel = Channel::from_shared(endpoint.clone())
-            .ok()?
-            .connect()
-            .await
-            .ok()?;
+        let channel = Connection::connect(&endpoint).await.ok()?;
         let mut cypher = CypherServiceClient::new(channel);
         let mut request = tonic::Request::new(ExecuteCypherRequest {
             query: "RETURN 1".to_string(),
