@@ -11035,9 +11035,10 @@ impl Deployment {
 
     /// Account for entry `index` once the writes [`Self::closure_record`]
     /// planned for it landed: install its breakpoints and retirements, and
-    /// raise the closed bound to `below` (`0` for none). Notify every
-    /// partition's applied consumers when it rose, even if the entry changed
-    /// no keys there.
+    /// raise the closed bound to `below` (`0` for none). When it rose, tell
+    /// every applied subscription that follows the closed bound, in every
+    /// partition, even if the entry changed no keys there; a subscription to
+    /// changes only is not told.
     ///
     /// # Errors
     ///

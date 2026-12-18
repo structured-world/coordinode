@@ -65,7 +65,7 @@ pub enum AppliedEvent {
 
 /// Which applied events a subscription is handed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AppliedInterest {
+pub(crate) enum AppliedInterest {
     /// Entries that changed the followed tree's keys, and replacements of
     /// it. A rise of the closed bound that changed none of its keys is not
     /// reported: a consumer that only rereads changed keys has nothing to do.
