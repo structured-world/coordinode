@@ -32,7 +32,7 @@ use coordinode_core::txn::read_concern::{HistoryId, HistoryPosition};
 use coordinode_core::txn::timestamp::Timestamp;
 use coordinode_raft::cluster::{Enrollment, RaftNode};
 use coordinode_raft::read_fence::{
-    CE_STALENESS_THRESHOLD_ENTRIES, ReadConcern, ReadFenceError, ReadPreference,
+    CE_STALENESS_THRESHOLD_ENTRIES, READ_FENCE_TIMEOUT, ReadConcern, ReadFenceError, ReadPreference,
 };
 use coordinode_storage::engine::config::{Durability, EndpointConfig, Media, StorageConfig, Tier};
 use coordinode_storage::engine::core::StorageEngine;
@@ -260,15 +260,88 @@ async fn nearest_passes_on_leader() {
 
 // ── ReadConcern on leader ─────────────────────────────────────────────────────
 
-/// Linearizable concern: leader confirms lease. Passes.
+/// Linearizable concern: leader confirms its lease and, asking for a wait,
+/// is served once its read point applies. A fresh leader may not have applied
+/// its own first entry yet, so a read asking for no wait could be refused.
 #[tokio::test(flavor = "multi_thread")]
 async fn linearizable_concern_passes_on_leader() {
     let (_dir, node) = bootstrap_leader().await;
     let mut fence = node.read_fence();
     fence
-        .apply_default(ReadPreference::Primary, ReadConcern::Linearizable)
+        .apply(
+            ReadPreference::Primary,
+            ReadConcern::Linearizable,
+            READ_FENCE_TIMEOUT,
+            Some(std::time::Instant::now() + READ_FENCE_TIMEOUT),
+        )
         .await
         .expect("Linearizable on leader should pass");
+}
+
+/// A linearizable read on the leader whose point is not applied yet is
+/// refused at once as not ready when it asks for no wait, and is served by
+/// one call that waits for its point when it asks for a wait: the apply held
+/// at the read point is released while that call waits.
+#[cfg(feature = "test-faults")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_linearizable_read_on_the_leader_waits_for_its_point_only_when_it_asks() {
+    let (_dir, node) = bootstrap_leader().await;
+    let next = node.read_fence().applied_index() + 1;
+    let (reached, go) = node.pause_apply_at(next);
+    let pipeline = node.pipeline();
+    let writer = tokio::spawn(async move {
+        pipeline.propose_and_wait(&RaftProposal {
+            id: ProposalIdGenerator::new().next(),
+            commit_ts: Timestamp::from_raw(100),
+            start_ts: Timestamp::from_raw(99),
+            bypass_rate_limiter: false,
+            mutations: unit![Mutation::Put {
+                partition: PartitionId::Node,
+                key: b"linearizable:held".to_vec(),
+                value: b"v".to_vec(),
+            }],
+        })
+    });
+    reached.await.expect("the apply stops at the held entry");
+
+    let started = std::time::Instant::now();
+    let err = node
+        .read_fence()
+        .apply_default(ReadPreference::Primary, ReadConcern::Linearizable)
+        .await
+        .expect_err("the read point is not applied and no wait was asked for");
+    assert!(
+        matches!(err, ReadFenceError::NotReady { waited: false, .. }),
+        "refused at once as not ready, got {err:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "no wait was asked for, yet it took {:?}",
+        started.elapsed()
+    );
+
+    let mut fence = node.read_fence();
+    let reader = tokio::spawn(async move {
+        fence
+            .apply(
+                ReadPreference::Primary,
+                ReadConcern::Linearizable,
+                READ_FENCE_TIMEOUT,
+                Some(std::time::Instant::now() + READ_FENCE_TIMEOUT),
+            )
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        !reader.is_finished(),
+        "the read waits while its point is held"
+    );
+    let _ = go.send(());
+    reader
+        .await
+        .expect("reader")
+        .expect("the read is served once its point applies");
+    writer.await.expect("writer").expect("the held write lands");
 }
 
 /// Majority concern: CE equivalent to Local. Passes.
