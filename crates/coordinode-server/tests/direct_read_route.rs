@@ -32,6 +32,8 @@ enum Answer {
     Rows { hops: u8, leader: Option<u64> },
     /// A refusal, sent after the member received the read.
     Refuse(Status),
+    /// No answer: the member says it received the read and then holds it.
+    Hold(tokio::sync::oneshot::Sender<()>),
 }
 
 #[derive(Clone)]
@@ -113,9 +115,14 @@ impl CypherService for Member {
             return Ok(self.rows(0, None));
         }
         self.received.lock().push(request);
-        match self.script.lock().pop_front() {
+        let answer = self.script.lock().pop_front();
+        match answer {
             Some(Answer::Rows { hops, leader }) => Ok(self.rows(hops, leader)),
             Some(Answer::Refuse(status)) => Err(status),
+            Some(Answer::Hold(received)) => {
+                let _ = received.send(());
+                std::future::pending().await
+            }
             None => Err(Status::internal(format!(
                 "member {} has no read scripted",
                 self.node
@@ -166,8 +173,11 @@ struct Relay {
 
 impl Relay {
     /// Lose the path; returns once the port refuses and every client that
-    /// was connected has closed its connection, so its next call must
-    /// connect anew and cannot.
+    /// was connected has closed its connection. The client's connection task
+    /// wakes its dispatcher before it closes the socket, so on a
+    /// current-thread runtime the dispatcher has stopped taking requests by
+    /// the time this returns: the client's next call must connect anew and
+    /// cannot. On several threads that dispatcher may still take it.
     async fn cut(&mut self) {
         self.cut.send_replace(true);
         // The listener goes first: a connection accepted before it did is
@@ -393,8 +403,9 @@ async fn an_unavailable_answer_from_the_direct_route_is_the_answer() {
 
 /// The leader cannot be connected to any more: the next read, which never
 /// reached it, goes once to the near member, and, served there without a
-/// hop, later reads stay there.
-#[tokio::test(flavor = "multi_thread")]
+/// hop, later reads stay there. One thread, so the read starts only after
+/// the client's old connection stopped taking requests (see [`Relay::cut`]).
+#[tokio::test(flavor = "current_thread")]
 async fn a_read_whose_direct_route_is_lost_goes_once_where_it_would_have_gone() {
     let near = Member::new(
         3,
@@ -432,4 +443,30 @@ async fn a_read_whose_direct_route_is_lost_goes_once_where_it_would_have_gone() 
         (3, 1),
         "the lost route is forgotten"
     );
+}
+
+/// The path to the leader is lost after the leader received the read: the
+/// read may have run there, so its outcome is the caller's and it is sent
+/// nowhere else.
+#[tokio::test(flavor = "current_thread")]
+async fn a_read_lost_after_the_leader_received_it_is_not_sent_again() {
+    let near = Member::new(3, Duration::ZERO, [served_after_a_hop()]);
+    let (received, arrived) = tokio::sync::oneshot::channel();
+    let leader = Member::new(1, Duration::from_millis(80), [Answer::Hold(received)]);
+    let mut path = relay(serve(leader.clone()).await).await;
+    let mut client = client(serve(near.clone()).await, path.port).await;
+
+    assert_eq!(read(&mut client).await.unwrap(), 1);
+    let (answered, ()) = tokio::join!(read(&mut client), async {
+        arrived.await.expect("the leader received the read");
+        path.cut().await;
+    });
+    let lost = answered.expect_err("the read's outcome is unknown");
+    assert_eq!(lost.reason(), None, "no server reason: {lost:?}");
+    assert_eq!(
+        (near.reads(), leader.reads()),
+        (1, 1),
+        "the read reached the leader once and was sent nowhere else"
+    );
+    leader.assert_last_read_as_asked();
 }
