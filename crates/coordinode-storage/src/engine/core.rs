@@ -10910,9 +10910,12 @@ impl Deployment {
         }
         // Subscribed before the check that follows, so a bound raised between
         // the two still wakes the wait.
-        let feed = self
-            .applied_feed
-            .subscribe(TreeId::system(Partition::Registry), 16, false);
+        let feed = self.applied_feed.subscribe(
+            TreeId::system(Partition::Registry),
+            16,
+            false,
+            crate::engine::applied::AppliedInterest::ChangesAndClosedBounds,
+        );
         let deadline = std::time::Instant::now() + timeout;
         loop {
             if reached() {
@@ -11358,14 +11361,35 @@ impl StorageEngine {
     /// machine applies through [`Deployment::apply_raft_proposal`] (with
     /// their log index), and the local commits of an engine without Raft
     /// through [`Deployment::commit_journaled`] (with their journal index) or
-    /// [`Deployment::apply_proposal_at`] (with index 0).
+    /// [`Deployment::apply_proposal_at`] (with index 0). Every rise of the
+    /// closed bound is reported too, as an event with no keys.
     pub fn subscribe_applied(
         &self,
         partition: Partition,
         capacity: usize,
     ) -> crate::engine::applied::AppliedSubscription {
-        self.applied_feed
-            .subscribe(self.tree_id(partition), capacity, false)
+        self.applied_feed.subscribe(
+            self.tree_id(partition),
+            capacity,
+            false,
+            crate::engine::applied::AppliedInterest::ChangesAndClosedBounds,
+        )
+    }
+
+    /// [`Self::subscribe_applied`] handed only the entries that changed the
+    /// partition's keys and its replacements: a rise of the closed bound that
+    /// changed none of them does not wake the consumer.
+    pub fn subscribe_applied_changes(
+        &self,
+        partition: Partition,
+        capacity: usize,
+    ) -> crate::engine::applied::AppliedSubscription {
+        self.applied_feed.subscribe(
+            self.tree_id(partition),
+            capacity,
+            false,
+            crate::engine::applied::AppliedInterest::Changes,
+        )
     }
 
     /// [`Self::subscribe_applied`] whose events stay after they are handed
@@ -11379,8 +11403,12 @@ impl StorageEngine {
         partition: Partition,
         capacity: usize,
     ) -> crate::engine::applied::AppliedSubscription {
-        self.applied_feed
-            .subscribe(self.tree_id(partition), capacity, true)
+        self.applied_feed.subscribe(
+            self.tree_id(partition),
+            capacity,
+            true,
+            crate::engine::applied::AppliedInterest::ChangesAndClosedBounds,
+        )
     }
 }
 

@@ -1086,9 +1086,13 @@ impl ShardConsumerRegistry {
 
         // A registration another member wrote changes the floor this member
         // publishes, so a write applied to the registry keyspace asks for the
-        // floors again, and tells the readers watching that record. The feed is a
-        // blocking subscription; one parked thread relays it.
-        let applied = self.core.engine.subscribe_applied(Partition::Registry, 16);
+        // floors again, and tells the readers watching that record. A rise of
+        // the closed bound changes no registration, so it is not relayed. The
+        // feed is a blocking subscription; one parked thread relays it.
+        let applied = self
+            .core
+            .engine
+            .subscribe_applied_changes(Partition::Registry, 16);
         let applied_stop = applied.stopper();
         let relay = Arc::clone(&self.core);
         let watches = Arc::clone(&self.core.watches);

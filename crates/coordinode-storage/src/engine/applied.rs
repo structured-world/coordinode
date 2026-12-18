@@ -63,12 +63,29 @@ pub enum AppliedEvent {
     Replaced,
 }
 
+/// Which applied events a subscription is handed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppliedInterest {
+    /// Entries that changed the followed tree's keys, and replacements of
+    /// it. A rise of the closed bound that changed none of its keys is not
+    /// reported: a consumer that only rereads changed keys has nothing to do.
+    Changes,
+    /// [`Self::Changes`], and every rise of the closed bound as a
+    /// [`AppliedEvent::Keys`] with no keys: a derived index certifies the
+    /// entries it already folded without waiting for another write.
+    ChangesAndClosedBounds,
+}
+
 /// The subscribers of one engine.
 #[derive(Default)]
 pub(crate) struct AppliedFeed {
     /// How many subscriptions are open. Read on every apply, so an apply
     /// with none open pays one load.
     open: AtomicUsize,
+    /// How many open subscriptions follow the closed bound
+    /// ([`AppliedInterest::ChangesAndClosedBounds`]). Read on every rise of
+    /// the bound, so a rise with none of them pays one load.
+    following_closed_bounds: AtomicUsize,
     subscribers: RwLock<Vec<Arc<Subscriber>>>,
     /// Run between an entry's store write and its publication, so a test can
     /// look at what a reader sees in that window.
@@ -80,6 +97,7 @@ impl std::fmt::Debug for AppliedFeed {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AppliedFeed")
             .field("open", &self.open)
+            .field("following_closed_bounds", &self.following_closed_bounds)
             .field("subscribers", &self.subscribers)
             .finish_non_exhaustive()
     }
@@ -91,6 +109,8 @@ struct Subscriber {
     tree: TreeId,
     /// Whether events stay after they are handed out.
     retained: bool,
+    /// Which events it is handed.
+    interest: AppliedInterest,
     /// Most events the queue holds, handed out and retained ones included.
     capacity: usize,
     /// The number of the last event published: every event numbered up to
@@ -407,7 +427,7 @@ impl Drop for AppliedSubscription {
         if let Some(feed) = self.feed.upgrade() {
             let mut subscribers = feed.subscribers.write();
             subscribers.retain(|s| !Arc::ptr_eq(s, &self.subscriber));
-            feed.open.store(subscribers.len(), Ordering::Release);
+            feed.count_open(&subscribers);
         }
     }
 }
@@ -419,18 +439,33 @@ impl AppliedFeed {
         self.open.load(Ordering::Acquire)
     }
 
+    /// Publish how many subscriptions are open, and how many of them follow
+    /// the closed bound. Called under the `subscribers` write lock.
+    fn count_open(&self, subscribers: &[Arc<Subscriber>]) {
+        let following = subscribers
+            .iter()
+            .filter(|s| s.interest == AppliedInterest::ChangesAndClosedBounds)
+            .count();
+        self.following_closed_bounds
+            .store(following, Ordering::Release);
+        self.open.store(subscribers.len(), Ordering::Release);
+    }
+
     /// Subscribe to the entries applied to `tree` from now on, queueing at
     /// most `capacity` of them; `retained` keeps each event after it is
-    /// handed out until [`AppliedPosition::release`] passes it.
+    /// handed out until [`AppliedPosition::release`] passes it, and
+    /// `interest` says whether rises of the closed bound are handed out too.
     pub(crate) fn subscribe(
         self: &Arc<Self>,
         tree: TreeId,
         capacity: usize,
         retained: bool,
+        interest: AppliedInterest,
     ) -> AppliedSubscription {
         let subscriber = Arc::new(Subscriber {
             tree,
             retained,
+            interest,
             capacity: capacity.max(1),
             delivered: AtomicU64::new(0),
             queue: parking_lot::Mutex::new(Queue::default()),
@@ -441,7 +476,7 @@ impl AppliedFeed {
         {
             let mut subscribers = self.subscribers.write();
             subscribers.push(Arc::clone(&subscriber));
-            self.open.store(subscribers.len(), Ordering::Release);
+            self.count_open(&subscribers);
         }
         AppliedSubscription {
             subscriber,
@@ -473,13 +508,18 @@ impl AppliedFeed {
 
     /// A persisted control entry closed history without changing this
     /// partition's keys. Queue it after publishing the bound, so an idle
-    /// derived-index consumer can certify the entries it already folded.
+    /// derived-index consumer can certify the entries it already folded; a
+    /// subscription to [`AppliedInterest::Changes`] is neither queued nor
+    /// woken.
     pub(crate) fn closed(&self, index: u64, at: u64) {
-        if self.open.load(Ordering::Acquire) == 0 {
+        if self.following_closed_bounds.load(Ordering::Acquire) == 0 {
             return;
         }
         let keys: Arc<[Vec<u8>]> = Arc::from([]);
         for subscriber in self.subscribers.read().iter() {
+            if subscriber.interest != AppliedInterest::ChangesAndClosedBounds {
+                continue;
+            }
             let seq = stage(subscriber, |seq| AppliedEvent::Keys {
                 seq,
                 index,
