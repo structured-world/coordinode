@@ -219,9 +219,8 @@ impl Commands {
             held.seal(proposal.id);
         }
         let written = match crate::closure::stamp(&self.raft, &self.engine, &mut request).await {
-            Ok(()) => self
-                .raft
-                .client_write(request)
+            Ok(stamped) => stamped
+                .client_write(&self.raft, request)
                 .await
                 .map(|_| ())
                 .map_err(|e| e.to_string()),

@@ -890,12 +890,12 @@ fn an_entry_closes_the_commit_sealed_into_it_and_nothing_else() {
     let admitted = admit_at(&pending, 60, key(Partition::Node, b"a")).expect("admit");
     admitted.seal(own);
     assert_eq!(
-        pending.stamp_closed_below_sealing(&mut [own], || 70),
+        pending.stamp_closed_below_sealing(&mut [own], None, || 70),
         71,
         "its own entry closes past it"
     );
     assert_eq!(
-        pending.stamp_closed_below_sealing(&mut [other], || 70),
+        pending.stamp_closed_below_sealing(&mut [other], None, || 70),
         60,
         "another entry does not"
     );
@@ -903,20 +903,23 @@ fn an_entry_closes_the_commit_sealed_into_it_and_nothing_else() {
 
     // A lower timestamp held for another entry still holds the bound.
     let (_, low) = unlogged(&pending, 55);
-    assert_eq!(pending.stamp_closed_below_sealing(&mut [own], || 70), 55);
+    assert_eq!(
+        pending.stamp_closed_below_sealing(&mut [own], None, || 70),
+        55
+    );
     low.seal(other);
     assert_eq!(
-        pending.stamp_closed_below_sealing(&mut [own], || 70),
+        pending.stamp_closed_below_sealing(&mut [own], None, || 70),
         55,
         "sealed into another proposal, it holds this entry's bound"
     );
     assert_eq!(
-        pending.stamp_closed_below_sealing(&mut [other], || 70),
+        pending.stamp_closed_below_sealing(&mut [other], None, || 70),
         60,
         "and the other entry's bound stays below the first commit"
     );
     assert_eq!(
-        pending.stamp_closed_below_sealing(&mut [other, own], || 70),
+        pending.stamp_closed_below_sealing(&mut [other, own], None, || 70),
         71,
         "one entry carrying both closes both, in whatever order it lists them"
     );
@@ -937,11 +940,144 @@ fn a_seal_ends_with_its_registration() {
     drop(held);
     let (_, next) = unlogged(&pending, 50);
     assert_eq!(
-        pending.stamp_closed_below_sealing(&mut [own], || 60),
+        pending.stamp_closed_below_sealing(&mut [own], None, || 60),
         50,
         "the new registration was never sealed"
     );
     drop(next);
+}
+
+/// A commit whose proposal this leader already appended to its log holds no
+/// bound this same leadership stamps later: the later entry follows it in
+/// every log that holds the entry. The commit is still registered (its
+/// caller is not answered yet), so only the append can say so. An append
+/// under another leadership proves nothing for this one, and a stamp that
+/// names no leadership relies on no append.
+#[test]
+fn an_appended_commit_does_not_hold_its_leaderships_later_entries() {
+    use coordinode_core::txn::proposal::ProposalId;
+    let pending = Arc::new(table());
+    let (earlier, later) = (ProposalId::from_raw(7), ProposalId::from_raw(8));
+    let first = Leadership { term: 3, node: 1 };
+    let next = Leadership { term: 4, node: 1 };
+
+    let admitted = admit_at(&pending, 60, key(Partition::Node, b"a")).expect("admit");
+    admitted.seal(earlier);
+    let (_, held) = unlogged(&pending, 65);
+    held.seal(later);
+    assert_eq!(
+        pending.stamp_closed_below_sealing(&mut [later], Some(first), || 70),
+        60,
+        "not appended yet, the earlier commit holds the later entry"
+    );
+
+    pending.mark_appended([(earlier, first)]);
+    assert_eq!(
+        pending.stamp_closed_below_sealing(&mut [later], Some(first), || 70),
+        71,
+        "appended under this leadership, it holds the later entry no more"
+    );
+    assert_eq!(
+        pending.stamp_closed_below_sealing(&mut [later], Some(next), || 70),
+        60,
+        "appended under another leadership, it still does"
+    );
+    assert_eq!(
+        pending.stamp_closed_below_sealing(&mut [later], None, || 70),
+        60,
+        "a stamp naming no leadership relies on no append"
+    );
+    assert!(
+        pending.holds_sealed(earlier),
+        "the registration itself stays until it is withdrawn"
+    );
+
+    pending.mark_appended([(earlier, next)]);
+    assert_eq!(
+        pending.stamp_closed_below_sealing(&mut [later], Some(next), || 70),
+        71,
+        "appended again under the next leadership, it is behind that one's entries"
+    );
+    drop(held);
+    drop(admitted);
+}
+
+/// A proposal handed over again below the closed bound settles to the
+/// commit it already made only if this member applied it, or it is in the
+/// log of the leadership handing it over, before the entries that closed
+/// past it. One appended under an earlier leadership and never applied may
+/// have been truncated while another leader closed past its timestamp: the
+/// same node leading again must not append it below that bound.
+#[test]
+fn a_proposal_settles_where_it_landed_only_when_applied_or_in_this_leaderships_log() {
+    use coordinode_core::txn::proposal::ProposalId;
+    let pending = Arc::new(table());
+    let proposal = ProposalId::from_raw(7);
+    let (first, later) = (
+        Leadership { term: 1, node: 1 },
+        Leadership { term: 3, node: 1 },
+    );
+    let (_, held) = unlogged(&pending, 40);
+    held.seal(proposal);
+
+    assert!(
+        !pending.settles_where_it_landed(proposal, later),
+        "never appended nor applied"
+    );
+    pending.mark_appended([(proposal, first)]);
+    assert!(
+        !pending.settles_where_it_landed(proposal, later),
+        "appended only under an earlier leadership, maybe truncated since"
+    );
+    assert!(
+        pending.settles_where_it_landed(proposal, first),
+        "in the log of the leadership handing it over"
+    );
+    pending.mark_applied([proposal]);
+    assert!(
+        pending.settles_where_it_landed(proposal, later),
+        "applied here: handing it over again repeats the same commit"
+    );
+    drop(held);
+    assert!(
+        !pending.settles_where_it_landed(proposal, later),
+        "no registration, nothing known of it"
+    );
+}
+
+/// An append counts only for the registrations sealed into the proposal when
+/// it is marked: a mark for a proposal nothing is sealed into is not kept,
+/// and a mark does not outlive the last registration sealed into it.
+#[test]
+fn an_append_mark_lives_with_the_seals_of_its_proposal() {
+    use coordinode_core::txn::proposal::ProposalId;
+    let pending = Arc::new(table());
+    let (unsealed, entry) = (ProposalId::from_raw(7), ProposalId::from_raw(9));
+    let leading = Leadership { term: 3, node: 1 };
+
+    pending.mark_appended([(unsealed, leading)]);
+    let (_, late) = unlogged(&pending, 40);
+    late.seal(unsealed);
+    assert_eq!(
+        pending.stamp_closed_below_sealing(&mut [entry], Some(leading), || 60),
+        40,
+        "marked before anything was sealed into it, the append is not known"
+    );
+    pending.mark_appended([(unsealed, leading)]);
+    assert_eq!(
+        pending.stamp_closed_below_sealing(&mut [entry], Some(leading), || 60),
+        61
+    );
+    drop(late);
+
+    let (_, again) = unlogged(&pending, 50);
+    again.seal(unsealed);
+    assert_eq!(
+        pending.stamp_closed_below_sealing(&mut [entry], Some(leading), || 60),
+        50,
+        "the mark ended with the last seal of its proposal"
+    );
+    drop(again);
 }
 
 /// A closing entry is due only when it would cover a timestamp withdrawn
@@ -951,21 +1087,21 @@ fn a_seal_ends_with_its_registration() {
 fn a_closing_entry_is_due_once_per_uncovered_withdrawal() {
     let pending = Arc::new(table());
     pending.stamp_closed_below(|| 10);
-    assert_eq!(pending.closure_due(|| 10), None, "nothing withdrawn");
+    assert_eq!(pending.closure_due(None, || 10), None, "nothing withdrawn");
 
     let (_, held) = unlogged(&pending, 20);
     let bound = pending.stamp_closed_below(|| 20);
     assert_eq!(bound, 20, "the entry carrying it stops below it");
     drop(held);
     assert_eq!(
-        pending.closure_due(|| 20),
+        pending.closure_due(None, || 20),
         Some(21),
         "now in the log, uncovered"
     );
 
     assert_eq!(pending.stamp_closed_below(|| 20), 21, "the closing entry");
     assert_eq!(
-        pending.closure_due(|| 25),
+        pending.closure_due(None, || 25),
         None,
         "it covered the withdrawal"
     );
@@ -990,7 +1126,7 @@ fn a_local_timestamp_holds_the_bound_but_makes_no_closing_entry_due() {
     );
     drop(held);
     assert_eq!(
-        pending.closure_due(|| 40),
+        pending.closure_due(None, || 40),
         None,
         "nothing in the log to cover"
     );
@@ -1006,9 +1142,42 @@ fn a_held_timestamp_keeps_a_closing_entry_from_being_due() {
     let (_, high) = unlogged(&pending, 40);
     pending.stamp_closed_below(|| 40);
     drop(high);
-    assert_eq!(pending.closure_due(|| 40), None, "30 still holds the bound");
+    assert_eq!(
+        pending.closure_due(None, || 40),
+        None,
+        "30 still holds the bound"
+    );
     drop(low);
-    assert_eq!(pending.closure_due(|| 40), Some(41));
+    assert_eq!(pending.closure_due(None, || 40), Some(41));
+}
+
+/// A closing entry stamped under the leadership that appended a held
+/// timestamp's proposal passes it, so it is due as soon as a later one is
+/// withdrawn: the held one is in the log before it.
+#[test]
+fn a_held_timestamp_appended_under_the_leadership_lets_a_closing_entry_pass_it() {
+    use coordinode_core::txn::proposal::ProposalId;
+    let pending = Arc::new(table());
+    let leading = Leadership { term: 2, node: 1 };
+    let earlier = ProposalId::from_raw(5);
+    let (_, low) = unlogged(&pending, 30);
+    low.seal(earlier);
+    let (_, high) = unlogged(&pending, 40);
+    pending.stamp_closed_below(|| 40);
+    drop(high);
+    assert_eq!(
+        pending.closure_due(Some(leading), || 40),
+        None,
+        "not appended yet, 30 holds the bound"
+    );
+    pending.mark_appended([(earlier, leading)]);
+    assert_eq!(pending.closure_due(Some(leading), || 40), Some(41));
+    assert_eq!(
+        pending.closure_due(Some(Leadership { term: 3, node: 1 }), || 40),
+        None,
+        "under another leadership 30 still holds it"
+    );
+    drop(low);
 }
 
 /// A waiter for withdrawals wakes on the next one, and on its deadline

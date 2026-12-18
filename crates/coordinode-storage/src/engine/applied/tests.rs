@@ -81,6 +81,67 @@ fn a_closed_bound_notifies_partitions_without_changed_keys() {
     assert!(edge.try_next().is_none());
 }
 
+/// A subscription to changes is not woken by a closed bound that changed none
+/// of its keys, while one following the bound beside it still is; a real
+/// change and a replacement still reach it, the change readable in the store
+/// as it is handed out. Before, every rise of the bound woke the registry and
+/// schema watchers only for them to find nothing changed.
+#[test]
+fn a_changes_subscription_skips_a_closed_bound_without_keys() {
+    let dir = TempDir::new().expect("tempdir");
+    let engine = engine(&dir);
+    let changes = engine.subscribe_applied_changes(Partition::Node, 4);
+    let bounds = engine.subscribe_applied(Partition::Node, 4);
+    let (record, at) = engine
+        .closure_record(200, 2, false)
+        .expect("plan")
+        .expect("a bound changes the record");
+    engine
+        .apply_raft_proposal(&record, at, 2, 0, |_| false)
+        .expect("persist the bound");
+    engine.raise_closure_frontier(200, 2).expect("install");
+    assert_eq!(engine.closure_frontier(), 200);
+    assert!(
+        matches!(bounds.try_next(), Some(AppliedEvent::Keys { index: 2, ref keys, .. }) if keys.is_empty()),
+        "a subscription following the bound is told it rose"
+    );
+    assert_eq!(changes.try_next(), None, "the bound changed no key");
+    assert_eq!(changes.position().staged(), 0, "nothing was staged for it");
+
+    engine
+        .apply_raft_proposal(&unit([put(PartitionId::Node, b"a")]), 210, 3, 0, |_| false)
+        .expect("apply");
+    let Some(AppliedEvent::Keys {
+        seq, index, keys, ..
+    }) = changes.try_next()
+    else {
+        panic!("a real change did not reach the subscription");
+    };
+    assert_eq!((seq, index), (1, 3));
+    assert_eq!(&keys[..], &[b"a".to_vec()]);
+    assert_eq!(
+        engine.get(Partition::Node, b"a").expect("read").as_deref(),
+        Some(&b"v"[..]),
+        "the change is readable once handed out, with no later bound"
+    );
+
+    engine
+        .apply_raft_proposal(
+            &unit([Mutation::RemoveRange {
+                partition: PartitionId::Node,
+                start: b"a".to_vec(),
+                end: b"z".to_vec(),
+            }]),
+            220,
+            4,
+            0,
+            |_| false,
+        )
+        .expect("apply");
+    assert_eq!(changes.try_next(), Some(AppliedEvent::Replaced));
+    assert_eq!(changes.try_next(), None);
+}
+
 /// A subscriber waiting with no deadline sleeps until an entry applies, and
 /// takes that entry.
 #[test]

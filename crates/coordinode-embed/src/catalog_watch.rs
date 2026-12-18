@@ -26,7 +26,8 @@ impl CatalogWatch {
     /// Follow `engine`'s applied Schema entries, nudging every one of
     /// `workers` when an entry may change a label's carriers.
     pub(crate) fn spawn(engine: &StorageEngine, workers: Vec<AppliedNudge>) -> Self {
-        let applied = engine.subscribe_applied(Partition::Schema, QUEUE);
+        // Changes only: a rise of the closed bound writes no schema.
+        let applied = engine.subscribe_applied_changes(Partition::Schema, QUEUE);
         let stop = applied.stopper();
         let thread = std::thread::Builder::new()
             .name("catalog-watch".to_string())

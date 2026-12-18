@@ -27,7 +27,8 @@ impl IndexDefinitionFollower {
     /// an entry that writes an index definition (or replaces the partition),
     /// so an ordinary write costs nothing here.
     pub(super) fn spawn(engine: &Arc<StorageEngine>, database: Weak<RwLock<Database>>) -> Self {
-        let applied = engine.subscribe_applied(Partition::Schema, QUEUE);
+        // Changes only: a rise of the closed bound writes no definition.
+        let applied = engine.subscribe_applied_changes(Partition::Schema, QUEUE);
         let stop = applied.stopper();
         // A definition applied after the database loaded its catalog and
         // before the subscription above raised no event this follower sees;

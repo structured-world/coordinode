@@ -345,28 +345,34 @@ async fn submit_batch(
         let mut request = Request::batch(proposals);
         // Each submitter holds its timestamp until its submission returns,
         // which is after this hand-over.
-        if let Some(engine) = closure
-            && let Err(e) = crate::closure::stamp(raft, engine, &mut request).await
-        {
-            // An earlier attempt is in the log, where it may commit or
-            // has: these refusals mean nothing was written only for a
-            // first one.
-            let e = match e {
-                ProposalError::BelowClosedBound { .. } | ProposalError::LeaderNotReady { .. }
-                    if attempt > 0 =>
-                {
-                    ProposalError::Timeout { retries: attempt }
+        let stamped = match closure {
+            Some(engine) => match crate::closure::stamp(raft, engine, &mut request).await {
+                Ok(stamped) => stamped,
+                Err(e) => {
+                    // An earlier attempt is in the log, where it may commit
+                    // or has: these refusals mean nothing was written only
+                    // for a first one.
+                    let e = match e {
+                        ProposalError::BelowClosedBound { .. }
+                        | ProposalError::LeaderNotReady { .. }
+                        | ProposalError::NotLeader { .. }
+                            if attempt > 0 =>
+                        {
+                            ProposalError::Timeout { retries: attempt }
+                        }
+                        e => e,
+                    };
+                    for entry in batch {
+                        let _ = entry.response_tx.send(Err(e.clone()));
+                    }
+                    return;
                 }
-                e => e,
-            };
-            for entry in batch {
-                let _ = entry.response_tx.send(Err(e.clone()));
-            }
-            return;
-        }
+            },
+            None => crate::closure::StampedUnder::UNSTAMPED,
+        };
 
         let leading = crate::authority::leading_term(raft);
-        let write = tokio::time::timeout(timeout, raft.client_write(request));
+        let write = tokio::time::timeout(timeout, stamped.client_write(raft, request));
         let result = match leading {
             // A definite answer wins a tie with the loss of authority.
             Some(term) => tokio::select! {
