@@ -46,17 +46,27 @@ pub(crate) struct Routes {
 }
 
 impl Routes {
-    /// Probe the endpoint `config` names and every further one it permits,
-    /// concurrently; keep those that answered, fastest first. `None` when no
-    /// further endpoint is named: every call then goes to the one endpoint.
-    pub(crate) async fn probe(config: &ClientConfig) -> Option<Self> {
+    /// Probe the endpoint `config` names, over `main`, the client's
+    /// connection to it, and every further one it permits, concurrently, each
+    /// once; keep those that answered, fastest first. `None` when no further
+    /// endpoint is named: every call then goes to the one endpoint.
+    pub(crate) async fn probe(config: &ClientConfig, main: &Connection) -> Option<Self> {
         if config.endpoints.is_empty() {
             return None;
         }
         let mut probes = tokio::task::JoinSet::new();
-        for endpoint in std::iter::once(config.endpoint.clone()).chain(config.endpoints.clone()) {
-            let config = config.clone();
-            probes.spawn(async move { probe(endpoint, &config).await });
+        let mut named = vec![config.endpoint.as_str()];
+        {
+            let (config, main) = (config.clone(), main.clone());
+            probes.spawn(async move { probe(config.endpoint.clone(), Some(main), &config).await });
+        }
+        for endpoint in &config.endpoints {
+            if named.contains(&endpoint.as_str()) {
+                continue;
+            }
+            named.push(endpoint);
+            let (config, endpoint) = (config.clone(), endpoint.clone());
+            probes.spawn(async move { probe(endpoint, None, &config).await });
         }
         let mut members = Vec::new();
         while let Some(probed) = probes.join_next().await {
@@ -130,11 +140,19 @@ impl Routes {
     }
 }
 
-/// Connect to `endpoint` and time one trivial statement there; `None` when it
-/// does not answer within [`PROBE_TIMEOUT`].
-async fn probe(endpoint: String, config: &ClientConfig) -> Option<Route> {
+/// Time one trivial statement at `endpoint`, over `connection` when the
+/// client has one to it already, else over a new one; `None` when it does
+/// not answer within [`PROBE_TIMEOUT`].
+async fn probe(
+    endpoint: String,
+    connection: Option<Connection>,
+    config: &ClientConfig,
+) -> Option<Route> {
     let probed = tokio::time::timeout(PROBE_TIMEOUT, async {
-        let channel = Connection::connect(&endpoint).await.ok()?;
+        let channel = match connection {
+            Some(connection) => connection,
+            None => Connection::connect(&endpoint).await.ok()?,
+        };
         let mut cypher = CypherServiceClient::new(channel);
         let mut request = tonic::Request::new(ExecuteCypherRequest {
             query: "RETURN 1".to_string(),

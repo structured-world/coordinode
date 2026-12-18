@@ -129,9 +129,16 @@ impl Connection {
         Ok(connection)
     }
 
-    /// A sender of an open connection with room for a new stream: the one
-    /// open, or a new connection when there is none or it has ended.
+    /// A sender of an open connection with room for a new stream, for a
+    /// call: a connection that cannot be had fails the call as never sent.
     async fn ready(&self) -> Result<Open, StdError> {
+        self.open().await.map_err(|source| self.not_sent(source))
+    }
+
+    /// A sender of an open connection with room for a new stream: the one
+    /// open, or a new connection when there is none or it has ended. The
+    /// error is why none could be had.
+    async fn open(&self) -> Result<Open, StdError> {
         if let Some(open) = self.ready_open().await {
             return Ok(open);
         }
@@ -140,17 +147,9 @@ impl Connection {
         if let Some(open) = self.ready_open().await {
             return Ok(open);
         }
-        let open = self
-            .handshake()
-            .await
-            .map_err(|source| self.not_sent(source))?;
+        let open = self.handshake().await?;
         *self.shared.open.lock() = Some(open.clone());
-        let sender = open
-            .sender
-            .clone()
-            .ready()
-            .await
-            .map_err(|e| self.not_sent(e.into()))?;
+        let sender = open.sender.clone().ready().await?;
         Ok(Open {
             sender,
             gate: open.gate,
@@ -199,7 +198,7 @@ impl Connection {
 
     /// Open a connection and drive it on a task of its own until it ends.
     async fn handshake(&self) -> Result<Open, StdError> {
-        let socket = tokio::net::TcpStream::connect(self.shared.authority.as_str()).await?;
+        let socket = tokio::net::TcpStream::connect(socket_address(&self.shared.authority)).await?;
         // Frames are written when they are whole; none waits to be merged.
         socket.set_nodelay(true)?;
         let gate = Arc::new(WriteGate::default());
@@ -220,8 +219,12 @@ impl Connection {
             .await?;
         // How the connection ended is not needed here: a call on it fails on
         // its own stream, and the next call connects again.
+        let driven = Driven {
+            connection,
+            gate: Arc::clone(&gate),
+        };
         tokio::spawn(async move {
-            let _ended = connection.await;
+            let _ended = driven.await;
         });
         Ok(Open { sender, gate })
     }
@@ -239,29 +242,51 @@ impl Connection {
         parts.uri = Uri::from_parts(target)?;
         let head = Request::from_parts(parts, ());
 
-        // What of the body is ready now: a whole one-message body is sent
-        // with its headers; anything else goes to the body task.
-        let mut first = None;
-        let mut whole = false;
-        if body.is_end_stream() {
-            whole = true;
-        } else if let Poll::Ready(frame) = poll_once(&mut body).await {
-            match frame {
-                None => whole = true,
-                Some(Err(status)) => return Err(Box::new(status)),
-                Some(Ok(frame)) => {
-                    first = Some(frame);
+        // What of the body is ready now, kept in order: the frames taken from
+        // it, then how it goes on. A whole one-message body is sent with its
+        // headers; anything else goes to the body task, every frame taken
+        // here first.
+        let mut taken: Vec<Frame<Bytes>> = Vec::new();
+        let rest = if body.is_end_stream() {
+            Rest::Ended
+        } else {
+            match poll_once(&mut body).await {
+                Poll::Pending => Rest::Body(body),
+                Poll::Ready(None) => Rest::Ended,
+                // Nothing of the request is sent: the call ends with the
+                // body's own status.
+                Poll::Ready(Some(Err(status))) => return Err(Box::new(status)),
+                Poll::Ready(Some(Ok(frame))) => {
+                    taken.push(frame);
                     if body.is_end_stream() {
-                        whole = true;
-                    } else if let Poll::Ready(None) = poll_once(&mut body).await {
-                        whole = true;
+                        Rest::Ended
+                    } else {
+                        match poll_once(&mut body).await {
+                            Poll::Pending => Rest::Body(body),
+                            Poll::Ready(None) => Rest::Ended,
+                            Poll::Ready(Some(Err(_status))) => Rest::Failed,
+                            Poll::Ready(Some(Ok(frame))) => {
+                                taken.push(frame);
+                                if body.is_end_stream() {
+                                    Rest::Ended
+                                } else {
+                                    Rest::Body(body)
+                                }
+                            }
+                        }
                     }
                 }
             }
-        }
+        };
+        let whole = matches!(rest, Rest::Ended);
+        let with_headers = whole
+            && taken.len() == 1
+            && taken[0]
+                .data_ref()
+                .is_some_and(|data| data.len() <= WITH_HEADERS_MAX);
+        let end_with_headers = whole && taken.is_empty();
 
         let Open { mut sender, gate } = self.ready().await?;
-        let end_with_headers = whole && first.is_none();
         let (answer, stream) = {
             // The connection does not write while the headers and a message
             // sent with them are queued, so both leave in one write.
@@ -273,30 +298,26 @@ impl Connection {
                 .map_err(|e| self.not_sent(e.into()))?;
             #[cfg(test)]
             gate.await_writer(tried);
-            if whole && let Some(frame) = first.take() {
-                match frame.into_data() {
-                    // Queued on the stream as it is: HTTP/2 sends it as the
-                    // peer's window admits, and at most the protocol's
-                    // initial window waits there.
-                    Ok(data) if data.len() <= WITH_HEADERS_MAX => stream.send_data(data, true)?,
-                    // Larger: the body task takes window before each piece.
-                    Ok(data) => first = Some(Frame::data(data)),
-                    Err(frame) => first = Some(frame),
-                }
+            if with_headers && let Some(data) = taken.pop().and_then(|f| f.into_data().ok()) {
+                // Queued on the stream as it is: HTTP/2 sends it as the
+                // peer's window admits, and at most the protocol's initial
+                // window waits there.
+                stream.send_data(data, true)?;
             }
             (answer, stream)
         };
 
-        let (cancel, cancelled) = tokio::sync::oneshot::channel();
-        // What is still to send: a whole body's one frame the window did not
-        // admit (it ends the stream), or the frames a body yields from now on.
-        let rest = (!whole).then_some(body);
-        if first.is_some() || rest.is_some() {
-            tokio::spawn(send_body(stream, first, rest, cancelled));
-        } else {
+        // The body task sends what is left, if anything is: with none, the
+        // stream ended with the request, and dropping its handles resets it
+        // should the call go away before its answer.
+        let cancel = if taken.is_empty() && whole {
             drop(stream);
-        }
-        let cancel = CancelOnDrop(Some(cancel));
+            None
+        } else {
+            let (cancel, cancelled) = tokio::sync::oneshot::channel();
+            tokio::spawn(send_body(stream, taken, rest, cancelled));
+            Some(CancelOnDrop(Some(cancel)))
+        };
         let (parts, recv) = answer.await?.into_parts();
         Ok(Response::from_parts(
             parts,
@@ -309,6 +330,18 @@ impl Connection {
     }
 }
 
+/// The host and port to connect to for `authority`: an IPv6 literal without
+/// its brackets, and port 80 when none is named, as for any `http` URI
+/// (RFC 9110 4.2.1).
+fn socket_address(authority: &Authority) -> (&str, u16) {
+    let host = authority.host();
+    let host = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    (host, authority.port_u16().unwrap_or(80))
+}
+
 /// Poll `body` for its next frame once, with the caller's waker.
 async fn poll_once(
     body: &mut tonic::body::Body,
@@ -316,30 +349,43 @@ async fn poll_once(
     std::future::poll_fn(|cx| Poll::Ready(Pin::new(&mut *body).poll_frame(cx))).await
 }
 
-/// Send what is left of a request's body on `stream`: `first`, then every
-/// frame `rest` yields, each data frame only as the window admits it. With
-/// no `rest`, `first` is the body's last frame. Ends when the body ends, the
-/// stream is reset, or `cancelled` fires (the call or its answer was
-/// dropped), resetting the stream then.
+/// How a request body goes on after the frames already taken from it.
+enum Rest {
+    /// It has ended: the last frame taken ends the stream.
+    Ended,
+    /// It failed: the stream is reset after the frames taken.
+    Failed,
+    /// It yields more frames.
+    Body(tonic::body::Body),
+}
+
+/// Send what is left of a request's body on `stream`: the frames `taken`
+/// from it already, in order, then as `rest` says, each data frame only as
+/// the window admits it. Ends when the body ends, the stream is reset, or
+/// `cancelled` fires (the call or its answer was dropped), resetting the
+/// stream then.
 async fn send_body(
     mut stream: SendStream<Bytes>,
-    first: Option<Frame<Bytes>>,
-    rest: Option<tonic::body::Body>,
+    taken: Vec<Frame<Bytes>>,
+    rest: Rest,
     mut cancelled: tokio::sync::oneshot::Receiver<()>,
 ) {
     let sent = async {
-        let Some(mut body) = rest else {
-            if let Some(frame) = first {
-                send_frame(&mut stream, frame, true).await?;
-            }
-            return Ok::<_, h2::Error>(());
-        };
-        if let Some(frame) = first {
-            send_frame(&mut stream, frame, body.is_end_stream()).await?;
-            if body.is_end_stream() {
+        let count = taken.len();
+        for (at, frame) in taken.into_iter().enumerate() {
+            let end = at + 1 == count && matches!(rest, Rest::Ended);
+            send_frame(&mut stream, frame, end).await?;
+        }
+        let mut body = match rest {
+            Rest::Ended => return Ok::<_, h2::Error>(()),
+            // A body that fails resets its stream, as the general client
+            // does: the peer must not take a part of it as the whole.
+            Rest::Failed => {
+                stream.send_reset(h2::Reason::INTERNAL_ERROR);
                 return Ok(());
             }
-        }
+            Rest::Body(body) => body,
+        };
         loop {
             let frame = std::future::poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await;
             match frame {
@@ -442,7 +488,9 @@ impl tonic::codegen::Service<Request<tonic::body::Body>> for Connection {
 pub(crate) struct AnswerBody {
     recv: RecvStream,
     data_done: bool,
-    _cancel: CancelOnDrop,
+    /// Stops the request's body task when dropped; `None` when the request
+    /// ended with its headers or message and no task runs.
+    _cancel: Option<CancelOnDrop>,
 }
 
 impl tonic::codegen::Body for AnswerBody {
@@ -478,9 +526,23 @@ impl tonic::codegen::Body for AnswerBody {
 /// Holds the connection's writes back while a request's frames are being
 /// queued, so frames queued together leave together. Held only for the few
 /// synchronous calls that queue them; never across a wait.
+///
+/// Blocking the socket alone is not enough: the connection task, running on
+/// another thread, may have moved the headers into its write buffer while
+/// the gate was held and reach its write only after the gate opened, before
+/// moving the message queued meanwhile. So a write is also put off, once,
+/// when the gate was taken or let go since the connection's current turn
+/// began: the connection is woken and its next turn moves everything queued
+/// before writing.
 #[derive(Debug, Default)]
 struct WriteGate {
     holders: AtomicUsize,
+    /// Counts every take and release of the gate.
+    changes: AtomicUsize,
+    /// `changes` when the connection's current turn began.
+    turn_began: AtomicUsize,
+    /// A write was put off since the last one went: the next goes.
+    put_off: std::sync::atomic::AtomicBool,
     writer: parking_lot::Mutex<Option<Waker>>,
     /// Test builds: the bytes of each write the socket took, in order.
     #[cfg(test)]
@@ -497,7 +559,19 @@ struct WriteGate {
 impl WriteGate {
     fn hold(self: &Arc<Self>) -> GateHold {
         self.holders.fetch_add(1, Ordering::AcqRel);
+        self.changes.fetch_add(1, Ordering::AcqRel);
         GateHold(Arc::clone(self))
+    }
+
+    /// The connection begins a turn.
+    fn turn(&self) {
+        self.turn_began
+            .store(self.changes.load(Ordering::Acquire), Ordering::Release);
+    }
+
+    /// A write went.
+    fn wrote(&self) {
+        self.put_off.store(false, Ordering::Release);
     }
 
     /// Test builds: when asked to, wait (spinning, at most a second) until
@@ -518,15 +592,21 @@ impl WriteGate {
     fn poll_open(&self, cx: &Context<'_>) -> Poll<()> {
         #[cfg(test)]
         self.tried.fetch_add(1, Ordering::AcqRel);
-        if self.holders.load(Ordering::Acquire) == 0 {
-            return Poll::Ready(());
+        if self.holders.load(Ordering::Acquire) != 0 {
+            *self.writer.lock() = Some(cx.waker().clone());
+            if self.holders.load(Ordering::Acquire) != 0 {
+                return Poll::Pending;
+            }
+            // Released between the check and the registration: go on below,
+            // where the change puts this write off for a new turn.
         }
-        *self.writer.lock() = Some(cx.waker().clone());
-        // Released between the check and the registration.
-        if self.holders.load(Ordering::Acquire) == 0 {
-            return Poll::Ready(());
+        if self.changes.load(Ordering::Acquire) != self.turn_began.load(Ordering::Acquire)
+            && !self.put_off.swap(true, Ordering::AcqRel)
+        {
+            cx.waker().wake_by_ref();
+            return Poll::Pending;
         }
-        Poll::Pending
+        Poll::Ready(())
     }
 }
 
@@ -534,6 +614,7 @@ struct GateHold(Arc<WriteGate>);
 
 impl Drop for GateHold {
     fn drop(&mut self) {
+        self.0.changes.fetch_add(1, Ordering::AcqRel);
         if self.0.holders.fetch_sub(1, Ordering::AcqRel) == 1
             && let Some(writer) = self.0.writer.lock().take()
         {
@@ -566,6 +647,7 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for Gated<T> {
     ) -> Poll<io::Result<usize>> {
         ready!(self.gate.poll_open(cx));
         let written = ready!(Pin::new(&mut self.io).poll_write(cx, buf))?;
+        self.gate.wrote();
         #[cfg(test)]
         self.gate.written.lock().push(buf[..written].to_vec());
         Poll::Ready(Ok(written))
@@ -578,6 +660,7 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for Gated<T> {
     ) -> Poll<io::Result<usize>> {
         ready!(self.gate.poll_open(cx));
         let written = ready!(Pin::new(&mut self.io).poll_write_vectored(cx, bufs))?;
+        self.gate.wrote();
         #[cfg(test)]
         {
             let mut taken = Vec::with_capacity(written);
@@ -603,6 +686,21 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for Gated<T> {
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.io).poll_shutdown(cx)
+    }
+}
+
+/// The connection driven turn by turn, each turn noted on its gate.
+struct Driven<F> {
+    connection: F,
+    gate: Arc<WriteGate>,
+}
+
+impl<F: std::future::Future + Unpin> std::future::Future for Driven<F> {
+    type Output = F::Output;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<F::Output> {
+        self.gate.turn();
+        Pin::new(&mut self.connection).poll(cx)
     }
 }
 

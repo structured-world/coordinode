@@ -77,9 +77,21 @@ impl tonic::codegen::Service<Request<tonic::body::Body>> for Member {
 }
 
 /// A session that answers each frame with one of the same request id, as
-/// soon as it arrives.
+/// soon as it arrives, and reports once its client's side ends what it
+/// received and how that side ended.
 #[derive(Clone)]
-struct Echo;
+struct Echo {
+    seen: tokio::sync::mpsc::UnboundedSender<SessionSeen>,
+}
+
+/// What a session received before its client's side ended.
+#[derive(Debug)]
+struct SessionSeen {
+    /// The request ids of the frames received, in order.
+    ids: Vec<u64>,
+    /// Whether the client's side ended cleanly (END_STREAM), not in error.
+    clean: bool,
+}
 
 type Frames = Pin<Box<dyn tokio_stream::Stream<Item = Result<ServerFrame, tonic::Status>> + Send>>;
 
@@ -94,18 +106,27 @@ impl tonic::server::StreamingService<ClientFrame> for Echo {
 
     fn call(&mut self, request: tonic::Request<tonic::Streaming<ClientFrame>>) -> Self::Future {
         let mut inbound = request.into_inner();
+        let seen = self.seen.clone();
         Box::pin(async move {
             let (out, answers) = tokio::sync::mpsc::channel(4);
             tokio::spawn(async move {
-                while let Ok(Some(frame)) = inbound.message().await {
-                    let answer = ServerFrame {
-                        request_id: frame.request_id,
-                        ..Default::default()
-                    };
-                    if out.send(Ok(answer)).await.is_err() {
-                        break;
+                let mut ids = Vec::new();
+                let clean = loop {
+                    match inbound.message().await {
+                        Ok(Some(frame)) => {
+                            ids.push(frame.request_id);
+                            let answer = ServerFrame {
+                                request_id: frame.request_id,
+                                ..Default::default()
+                            };
+                            // The client may have gone; the report still goes.
+                            let _sent = out.send(Ok(answer)).await;
+                        }
+                        Ok(None) => break true,
+                        Err(_) => break false,
                     }
-                }
+                };
+                let _sent = seen.send(SessionSeen { ids, clean });
             });
             Ok(tonic::Response::new(
                 Box::pin(ReceiverStream::new(answers)) as Frames
@@ -124,28 +145,54 @@ impl tonic::codegen::Service<Request<tonic::body::Body>> for Echo {
     }
 
     fn call(&mut self, request: Request<tonic::body::Body>) -> Self::Future {
+        let echo = self.clone();
         Box::pin(async move {
             let mut grpc = tonic::server::Grpc::new(tonic_prost::ProstCodec::default());
-            Ok(grpc.streaming(Echo, request).await)
+            Ok(grpc.streaming(echo, request).await)
         })
     }
 }
 
+/// A server of both services: its endpoint, what says a held statement went
+/// away, and what each session received.
+struct Served {
+    endpoint: String,
+    went_away: tokio::sync::mpsc::UnboundedReceiver<()>,
+    sessions: tokio::sync::mpsc::UnboundedReceiver<SessionSeen>,
+}
+
 /// Serve both services on a fresh port whose streams take `window` bytes
-/// before a window update; the endpoint, and what says a held call went
-/// away.
-async fn serve(window: u32) -> (String, tokio::sync::mpsc::UnboundedReceiver<()>) {
+/// before a window update.
+async fn serve(window: u32) -> Served {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
     let (released, went_away) = tokio::sync::mpsc::unbounded_channel();
+    let (seen, sessions) = tokio::sync::mpsc::unbounded_channel();
     tokio::spawn(
         tonic::transport::Server::builder()
             .initial_stream_window_size(window)
             .add_service(Member { released })
-            .add_service(Echo)
+            .add_service(Echo { seen })
             .serve_with_incoming(TcpListenerStream::new(listener)),
     );
-    (endpoint, went_away)
+    Served {
+        endpoint,
+        went_away,
+        sessions,
+    }
+}
+
+/// A session frame with a statement `len` bytes long.
+fn frame(request_id: u64, len: usize) -> ClientFrame {
+    ClientFrame {
+        request_id,
+        op: Some(crate::proto::session::client_frame::Op::Execute(
+            crate::proto::session::Execute {
+                query: "x".repeat(len),
+                ..Default::default()
+            },
+        )),
+    }
 }
 
 fn statement(query: impl Into<String>) -> ExecuteCypherRequest {
@@ -213,8 +260,8 @@ fn frames_of(writes: &[Vec<u8>]) -> Vec<WrittenFrame> {
 /// call after call: the connection never writes the headers alone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_ready_unary_message_leaves_with_its_headers_in_one_write() {
-    let (endpoint, _went_away) = serve(65_535).await;
-    let connection = Connection::lazy(&endpoint).unwrap();
+    let served = serve(65_535).await;
+    let connection = Connection::lazy(&served.endpoint).unwrap();
     let mut client = CypherServiceClient::new(connection.clone());
     // Warm: connected, settings exchanged.
     client.execute_cypher(statement("warm")).await.unwrap();
@@ -250,8 +297,8 @@ async fn a_ready_unary_message_leaves_with_its_headers_in_one_write() {
 /// admits it, whole.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_message_larger_than_the_window_goes_as_the_window_admits() {
-    let (endpoint, _went_away) = serve(65_535).await;
-    let mut client = CypherServiceClient::new(Connection::lazy(&endpoint).unwrap());
+    let served = serve(65_535).await;
+    let mut client = CypherServiceClient::new(Connection::lazy(&served.endpoint).unwrap());
     let big = "x".repeat(300_000);
     let answer = client.execute_cypher(statement(big)).await.unwrap();
     assert_eq!(answered_len(answer.get_ref()), 300_000);
@@ -261,14 +308,14 @@ async fn a_message_larger_than_the_window_goes_as_the_window_admits() {
 /// held statement.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_call_dropped_before_its_answer_resets_its_stream() {
-    let (endpoint, mut went_away) = serve(65_535).await;
-    let mut client = CypherServiceClient::new(Connection::lazy(&endpoint).unwrap());
+    let mut served = serve(65_535).await;
+    let mut client = CypherServiceClient::new(Connection::lazy(&served.endpoint).unwrap());
     let call = tokio::time::timeout(
         Duration::from_millis(300),
         client.execute_cypher(statement("hold")),
     );
     assert!(call.await.is_err(), "the held call has no answer");
-    tokio::time::timeout(Duration::from_secs(5), went_away.recv())
+    tokio::time::timeout(Duration::from_secs(5), served.went_away.recv())
         .await
         .expect("the server stopped the held statement")
         .expect("the member is up");
@@ -278,8 +325,8 @@ async fn a_call_dropped_before_its_answer_resets_its_stream() {
 /// is sent, on one stream.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_session_stream_runs_both_ways_at_once() {
-    let (endpoint, _went_away) = serve(65_535).await;
-    let mut client = SessionServiceClient::new(Connection::lazy(&endpoint).unwrap());
+    let served = serve(65_535).await;
+    let mut client = SessionServiceClient::new(Connection::lazy(&served.endpoint).unwrap());
     let (out, frames) = tokio::sync::mpsc::channel(1);
     let mut answers = client
         .session(ReceiverStream::new(frames))
@@ -305,6 +352,102 @@ async fn a_session_stream_runs_both_ways_at_once() {
         answers.message().await.unwrap().is_none(),
         "the session ends with the client's side"
     );
+}
+
+/// Two frames ready before the stream opens, the first larger than the
+/// encoder's yield threshold so they arrive as two body frames, both reach
+/// the server once and in order, and the stream ends cleanly after them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn frames_ready_before_the_stream_opens_each_arrive_once_in_order() {
+    let mut served = serve(65_535).await;
+    let mut client = SessionServiceClient::new(Connection::lazy(&served.endpoint).unwrap());
+    let (out, frames) = tokio::sync::mpsc::channel(2);
+    out.send(frame(1, 40_000)).await.unwrap();
+    out.send(frame(2, 10)).await.unwrap();
+    drop(out);
+    let mut answers = client
+        .session(ReceiverStream::new(frames))
+        .await
+        .unwrap()
+        .into_inner();
+    let mut answered = Vec::new();
+    while let Some(answer) = tokio::time::timeout(Duration::from_secs(5), answers.message())
+        .await
+        .expect("the session answers and ends")
+        .unwrap()
+    {
+        answered.push(answer.request_id);
+    }
+    assert_eq!(answered, vec![1, 2], "each frame answered once, in order");
+    let seen = tokio::time::timeout(Duration::from_secs(5), served.sessions.recv())
+        .await
+        .expect("the server saw the session end")
+        .expect("a report");
+    assert_eq!(seen.ids, vec![1, 2]);
+    assert!(seen.clean, "ended by END_STREAM after both frames");
+}
+
+/// A body that fails on its second frame, ready right after the first: the
+/// stream is reset rather than ended as if the body were whole, and nothing
+/// but the first frame is sent. The reset may reach the server before it has
+/// read the first frame (RFC 9113 6.4 discards a reset stream's data), so
+/// the first may or may not be seen.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_body_failing_on_its_second_frame_resets_the_stream() {
+    let mut served = serve(65_535).await;
+    // The second frame is larger than the client lets a message be: its
+    // encoding fails.
+    let mut client = SessionServiceClient::new(Connection::lazy(&served.endpoint).unwrap())
+        .max_encoding_message_size(45_000);
+    let (out, frames) = tokio::sync::mpsc::channel(2);
+    out.send(frame(1, 40_000)).await.unwrap();
+    out.send(frame(2, 50_000)).await.unwrap();
+    drop(out);
+    let answers = client.session(ReceiverStream::new(frames)).await;
+    let seen = tokio::time::timeout(Duration::from_secs(5), served.sessions.recv())
+        .await
+        .expect("the server saw the session end")
+        .expect("a report");
+    assert!(!seen.clean, "not ended as whole: {seen:?}");
+    assert!(
+        seen.ids.is_empty() || seen.ids == [1],
+        "only the first frame may have arrived: {seen:?}"
+    );
+    drop(answers);
+}
+
+/// An endpoint is reached at its host and port: an `http` one naming no
+/// port on port 80, an IPv6 literal without its brackets.
+#[test]
+fn an_endpoint_is_reached_at_its_host_and_port() {
+    let at = |authority: &'static str| {
+        let authority = Authority::from_static(authority);
+        let (host, port) = socket_address(&authority);
+        (host.to_owned(), port)
+    };
+    assert_eq!(at("db.example"), ("db.example".to_owned(), 80));
+    assert_eq!(at("db.example:7080"), ("db.example".to_owned(), 7080));
+    assert_eq!(at("[::1]:7080"), ("::1".to_owned(), 7080));
+    assert_eq!(at("[::1]"), ("::1".to_owned(), 80));
+}
+
+/// A call to an IPv6 endpoint is answered.
+#[tokio::test]
+async fn a_call_to_an_ipv6_endpoint_is_answered() {
+    let Ok(listener) = tokio::net::TcpListener::bind("[::1]:0").await else {
+        // A host without IPv6 loopback has nothing to reach.
+        return;
+    };
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let (released, _went_away) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(
+        tonic::transport::Server::builder()
+            .add_service(Member { released })
+            .serve_with_incoming(TcpListenerStream::new(listener)),
+    );
+    let mut client = CypherServiceClient::new(Connection::lazy(&endpoint).unwrap());
+    let answer = client.execute_cypher(statement("RETURN 1")).await.unwrap();
+    assert_eq!(answered_len(answer.get_ref()), 8);
 }
 
 /// A call to an endpoint that cannot be connected to never left: it ends

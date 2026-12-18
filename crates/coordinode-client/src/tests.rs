@@ -292,6 +292,47 @@ async fn refusing_endpoint() -> String {
     url
 }
 
+/// Serve a [`ServingMember`] on a fresh port: its endpoint, and how many
+/// connections it has accepted so far.
+async fn serve_counting() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+    use tokio_stream::StreamExt as _;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = Arc::clone(&accepted);
+    let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener).map(move |socket| {
+        counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        socket
+    });
+    tokio::spawn(
+        tonic::transport::Server::builder()
+            .add_service(ServingMember::default())
+            .serve_with_incoming(incoming),
+    );
+    (url, accepted)
+}
+
+/// A client given further endpoints probes each once and reaches the one it
+/// was built for over the connection it made to it, however often the list
+/// names it: one connection per endpoint.
+#[tokio::test]
+async fn building_a_client_opens_one_connection_per_endpoint() {
+    let (main, main_accepted) = serve_counting().await;
+    let (other, other_accepted) = serve_counting().await;
+    let client = CoordinodeClient::builder(&main)
+        .endpoints([other.clone(), main.clone(), other.clone()])
+        .build()
+        .await
+        .unwrap();
+    assert_eq!(
+        client.routes.as_ref().map(|r| r.members().len()),
+        Some(2),
+        "each endpoint probed once"
+    );
+    assert_eq!(main_accepted.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(other_accepted.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
 /// A route over a channel that has not connected yet: its first call dials.
 fn route_to(endpoint: &str, rtt_ms: u64, node: u64) -> routing::Route {
     routing::Route {

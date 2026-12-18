@@ -312,7 +312,7 @@ impl CoordinodeClient {
         let channel = transport::Connection::connect(&config.endpoint).await?;
 
         let cypher = CypherServiceClient::new(channel.clone());
-        let routes = routing::Routes::probe(&config).await;
+        let routes = routing::Routes::probe(&config, &channel).await;
 
         Ok(Self {
             config,
@@ -1542,5 +1542,5 @@ pub(crate) async fn execute_on_session(
 // ── Unit tests ────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests;

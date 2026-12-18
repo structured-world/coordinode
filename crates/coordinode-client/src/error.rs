@@ -104,7 +104,6 @@ impl From<tonic::Status> for ClientError {
         Self::Server(Box::new(ServerError::from(status)))
     }
 }
-
 impl ClientError {
     /// The server's refusal, when this is one.
     pub fn server(&self) -> Option<&ServerError> {
