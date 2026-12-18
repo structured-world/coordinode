@@ -315,6 +315,13 @@ A uniqueness inside a transaction is admitted by its commit: the commit is
 refused with `Reason::DuplicateKey` and applies nothing, whether or not a
 statement refused it earlier.
 
+A client that cannot connect when it is built fails with
+`ClientError::Connection(ConnectionError)`: `endpoint()` names the endpoint,
+and `std::error::Error::source` is the attempt's own error (an
+`std::io::Error` for a refused or unreachable endpoint, or the HTTP/2
+handshake's error). A call on a built client whose endpoint cannot be reached
+ends with `ClientError::Server`, `UNAVAILABLE`.
+
 ## Change streams
 
 `subscribe` opens a change-stream subscription on the client's session.

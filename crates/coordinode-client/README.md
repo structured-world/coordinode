@@ -32,6 +32,31 @@ let mut client = CoordinodeClient::builder("http://localhost:7080")
 let rows = client.execute_cypher("MATCH (n:Person) RETURN n.name LIMIT 5").await?;
 ```
 
+A client that cannot connect when it is built fails with
+`ClientError::Connection`, carrying a `ConnectionError`: the endpoint, and the
+error of the attempt as its `std::error::Error::source` (an `std::io::Error`
+for a refused or unreachable endpoint, or the HTTP/2 handshake's error).
+
+```rust
+use std::error::Error as _;
+use coordinode_client::{ClientError, CoordinodeClient};
+
+match CoordinodeClient::builder("http://localhost:7080").build().await {
+    Ok(client) => { /* use the client */ }
+    Err(ClientError::Connection(failed)) => {
+        let refused = failed
+            .source()
+            .and_then(|cause| cause.downcast_ref::<std::io::Error>())
+            .is_some_and(|io| io.kind() == std::io::ErrorKind::ConnectionRefused);
+        eprintln!("no connection to {} (refused: {refused}): {failed}", failed.endpoint());
+    }
+    Err(other) => return Err(other.into()),
+}
+```
+
+A call that fails once the client is built ends with `ClientError::Server`, a
+gRPC status (`UNAVAILABLE` when its endpoint cannot be reached).
+
 Guide: [docs/sdk/rust.md](https://github.com/structured-world/coordinode/blob/main/docs/sdk/rust.md).
 Example application: [examples/rust-client](https://github.com/structured-world/coordinode/tree/main/examples/rust-client).
 
