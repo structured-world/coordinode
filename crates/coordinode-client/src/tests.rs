@@ -312,6 +312,26 @@ async fn serve_counting() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
     (url, accepted)
 }
 
+/// A client built for an endpoint nobody listens on fails with the
+/// connection error: the endpoint and the socket's own error.
+#[tokio::test]
+async fn building_a_client_no_connection_takes_fails_with_why() {
+    let endpoint = refusing_endpoint().await;
+    let Err(ClientError::Connection(failed)) = CoordinodeClient::builder(&endpoint).build().await
+    else {
+        panic!("not a connection error");
+    };
+    assert_eq!(failed.endpoint(), endpoint);
+    let source = std::error::Error::source(&failed).expect("the attempt's error");
+    assert_eq!(
+        source
+            .downcast_ref::<std::io::Error>()
+            .map(std::io::Error::kind),
+        Some(std::io::ErrorKind::ConnectionRefused),
+        "{source:?}"
+    );
+}
+
 /// A client given further endpoints probes each once and reaches the one it
 /// was built for over the connection it made to it, however often the list
 /// names it: one connection per endpoint.

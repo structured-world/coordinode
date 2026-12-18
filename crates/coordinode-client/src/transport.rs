@@ -119,13 +119,13 @@ impl Connection {
     ///
     /// # Errors
     /// [`crate::ClientError::InvalidEndpoint`] for an endpoint that is not
-    /// `http://host:port`; the transport error when no connection is made.
+    /// `http://host:port`; [`crate::ClientError::Connection`] when no
+    /// connection to it is made.
     pub(crate) async fn connect(endpoint: &str) -> Result<Self, crate::ClientError> {
         let connection = Self::lazy(endpoint)?;
-        connection
-            .ready()
-            .await
-            .map_err(|e| crate::ClientError::from(tonic::Status::from_error(e)))?;
+        connection.open().await.map_err(|source| {
+            crate::ClientError::Connection(crate::error::ConnectionError::new(endpoint, source))
+        })?;
         Ok(connection)
     }
 

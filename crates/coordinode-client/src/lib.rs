@@ -123,7 +123,7 @@ mod transport;
 mod value;
 
 pub use config::{ClientConfig, CoordinodeClientBuilder, Transport};
-pub use error::{ClientError, Reason, ServerError};
+pub use error::{ClientError, ConnectionError, Reason, ServerError};
 pub use operation::{Issuer, IssuerState, OperationOutcome, OperationRef, OperationStore};
 /// The MessagePack value type a [`Value::Document`] holds.
 pub use rmpv;

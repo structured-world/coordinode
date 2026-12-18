@@ -22,9 +22,10 @@ pub enum ClientError {
     #[error("invalid endpoint URI: {0}")]
     InvalidEndpoint(String),
 
-    /// Failed to establish the gRPC transport connection.
+    /// No connection to the endpoint the client was built for could be made
+    /// while building it.
     #[error("connection failed: {0}")]
-    Connection(#[from] tonic::transport::Error),
+    Connection(#[from] ConnectionError),
 
     /// The server refused the request, or the call failed with a status.
     /// Boxed: a status with its details is large, and every result of the
@@ -102,6 +103,34 @@ pub enum ClientError {
 impl From<tonic::Status> for ClientError {
     fn from(status: tonic::Status) -> Self {
         Self::Server(Box::new(ServerError::from(status)))
+    }
+}
+
+/// Why no connection to an endpoint could be made: the endpoint, and the
+/// error of the attempt (the socket's, or the HTTP/2 handshake's) as its
+/// [`std::error::Error::source`].
+#[derive(Debug, Error)]
+#[error("{endpoint}: {source}")]
+pub struct ConnectionError {
+    endpoint: String,
+    #[source]
+    source: Box<dyn std::error::Error + Send + Sync>,
+}
+
+impl ConnectionError {
+    pub(crate) fn new(
+        endpoint: impl Into<String>,
+        source: Box<dyn std::error::Error + Send + Sync>,
+    ) -> Self {
+        Self {
+            endpoint: endpoint.into(),
+            source,
+        }
+    }
+
+    /// The endpoint no connection could be made to.
+    pub fn endpoint(&self) -> &str {
+        &self.endpoint
     }
 }
 impl ClientError {
