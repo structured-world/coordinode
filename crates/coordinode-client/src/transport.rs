@@ -242,31 +242,30 @@ impl Connection {
         parts.uri = Uri::from_parts(target)?;
         let head = Request::from_parts(parts, ());
 
-        // What of the body is ready now, kept in order: the frames taken from
-        // it, then how it goes on. A whole one-message body is sent with its
-        // headers; anything else goes to the body task, every frame taken
-        // here first.
-        let mut taken: Vec<Frame<Bytes>> = Vec::new();
+        // What of the body is ready now, kept in order: at most two frames
+        // taken from it, then how it goes on. A body that fails before any
+        // of the request is sent ends the call with its own status, sending
+        // nothing. A whole one-message body is sent with its headers;
+        // anything else goes to the body task, the frames taken here first.
+        let (mut first, mut second) = (None, None);
         let rest = if body.is_end_stream() {
             Rest::Ended
         } else {
             match poll_once(&mut body).await {
                 Poll::Pending => Rest::Body(body),
                 Poll::Ready(None) => Rest::Ended,
-                // Nothing of the request is sent: the call ends with the
-                // body's own status.
                 Poll::Ready(Some(Err(status))) => return Err(Box::new(status)),
                 Poll::Ready(Some(Ok(frame))) => {
-                    taken.push(frame);
+                    first = Some(frame);
                     if body.is_end_stream() {
                         Rest::Ended
                     } else {
                         match poll_once(&mut body).await {
                             Poll::Pending => Rest::Body(body),
                             Poll::Ready(None) => Rest::Ended,
-                            Poll::Ready(Some(Err(_status))) => Rest::Failed,
+                            Poll::Ready(Some(Err(status))) => return Err(Box::new(status)),
                             Poll::Ready(Some(Ok(frame))) => {
-                                taken.push(frame);
+                                second = Some(frame);
                                 if body.is_end_stream() {
                                     Rest::Ended
                                 } else {
@@ -279,43 +278,59 @@ impl Connection {
             }
         };
         let whole = matches!(rest, Rest::Ended);
-        let with_headers = whole
-            && taken.len() == 1
-            && taken[0]
-                .data_ref()
-                .is_some_and(|data| data.len() <= WITH_HEADERS_MAX);
-        let end_with_headers = whole && taken.is_empty();
+        // The one message of a whole body, small enough to go with its
+        // headers.
+        let with_headers = if whole && second.is_none() {
+            match first.take().map(Frame::into_data) {
+                Some(Ok(data)) if data.len() <= WITH_HEADERS_MAX => Some(data),
+                Some(Ok(data)) => {
+                    first = Some(Frame::data(data));
+                    None
+                }
+                Some(Err(frame)) => {
+                    first = Some(frame);
+                    None
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
+        let end_with_headers = whole && first.is_none() && with_headers.is_none();
 
         let Open { mut sender, gate } = self.ready().await?;
-        let (answer, stream) = {
-            // The connection does not write while the headers and a message
-            // sent with them are queued, so both leave in one write.
-            let _held = gate.hold();
-            #[cfg(test)]
-            let tried = gate.tried.load(Ordering::Acquire);
-            let (answer, mut stream) = sender
-                .send_request(head, end_with_headers)
-                .map_err(|e| self.not_sent(e.into()))?;
-            #[cfg(test)]
-            gate.await_writer(tried);
-            if with_headers && let Some(data) = taken.pop().and_then(|f| f.into_data().ok()) {
+        let (answer, stream) = match with_headers {
+            Some(data) => {
+                // The connection does not write while the headers and the
+                // message are queued, so both leave in one write.
+                let _held = gate.hold();
+                #[cfg(test)]
+                let tried = gate.tried.load(Ordering::Acquire);
+                let (answer, mut stream) = sender
+                    .send_request(head, false)
+                    .map_err(|e| self.not_sent(e.into()))?;
+                #[cfg(test)]
+                gate.await_writer(tried);
                 // Queued on the stream as it is: HTTP/2 sends it as the
                 // peer's window admits, and at most the protocol's initial
                 // window waits there.
                 stream.send_data(data, true)?;
+                (answer, stream)
             }
-            (answer, stream)
+            None => sender
+                .send_request(head, end_with_headers)
+                .map_err(|e| self.not_sent(e.into()))?,
         };
 
         // The body task sends what is left, if anything is: with none, the
         // stream ended with the request, and dropping its handles resets it
         // should the call go away before its answer.
-        let cancel = if taken.is_empty() && whole {
+        let cancel = if whole && first.is_none() && second.is_none() {
             drop(stream);
             None
         } else {
             let (cancel, cancelled) = tokio::sync::oneshot::channel();
-            tokio::spawn(send_body(stream, taken, rest, cancelled));
+            tokio::spawn(send_body(stream, first, second, rest, cancelled));
             Some(CancelOnDrop(Some(cancel)))
         };
         let (parts, recv) = answer.await?.into_parts();
@@ -353,38 +368,32 @@ async fn poll_once(
 enum Rest {
     /// It has ended: the last frame taken ends the stream.
     Ended,
-    /// It failed: the stream is reset after the frames taken.
-    Failed,
     /// It yields more frames.
     Body(tonic::body::Body),
 }
 
-/// Send what is left of a request's body on `stream`: the frames `taken`
-/// from it already, in order, then as `rest` says, each data frame only as
-/// the window admits it. Ends when the body ends, the stream is reset, or
-/// `cancelled` fires (the call or its answer was dropped), resetting the
-/// stream then.
+/// Send what is left of a request's body on `stream`: the frames `first`
+/// and `second` taken from it already, in order, then as `rest` says, each
+/// data frame only as the window admits it. Ends when the body ends, the
+/// stream is reset, or `cancelled` fires (the call or its answer was
+/// dropped), resetting the stream then.
 async fn send_body(
     mut stream: SendStream<Bytes>,
-    taken: Vec<Frame<Bytes>>,
+    first: Option<Frame<Bytes>>,
+    second: Option<Frame<Bytes>>,
     rest: Rest,
     mut cancelled: tokio::sync::oneshot::Receiver<()>,
 ) {
     let sent = async {
-        let count = taken.len();
-        for (at, frame) in taken.into_iter().enumerate() {
-            let end = at + 1 == count && matches!(rest, Rest::Ended);
-            send_frame(&mut stream, frame, end).await?;
+        let ended = matches!(rest, Rest::Ended);
+        if let Some(frame) = first {
+            send_frame(&mut stream, frame, ended && second.is_none()).await?;
         }
-        let mut body = match rest {
-            Rest::Ended => return Ok::<_, h2::Error>(()),
-            // A body that fails resets its stream, as the general client
-            // does: the peer must not take a part of it as the whole.
-            Rest::Failed => {
-                stream.send_reset(h2::Reason::INTERNAL_ERROR);
-                return Ok(());
-            }
-            Rest::Body(body) => body,
+        if let Some(frame) = second {
+            send_frame(&mut stream, frame, ended).await?;
+        }
+        let Rest::Body(mut body) = rest else {
+            return Ok::<_, h2::Error>(());
         };
         loop {
             let frame = std::future::poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await;
@@ -557,10 +566,10 @@ struct WriteGate {
 }
 
 impl WriteGate {
-    fn hold(self: &Arc<Self>) -> GateHold {
+    fn hold(&self) -> GateHold<'_> {
         self.holders.fetch_add(1, Ordering::AcqRel);
         self.changes.fetch_add(1, Ordering::AcqRel);
-        GateHold(Arc::clone(self))
+        GateHold(self)
     }
 
     /// The connection begins a turn.
@@ -610,9 +619,9 @@ impl WriteGate {
     }
 }
 
-struct GateHold(Arc<WriteGate>);
+struct GateHold<'a>(&'a WriteGate);
 
-impl Drop for GateHold {
+impl Drop for GateHold<'_> {
     fn drop(&mut self) {
         self.0.changes.fetch_add(1, Ordering::AcqRel);
         if self.0.holders.fetch_sub(1, Ordering::AcqRel) == 1

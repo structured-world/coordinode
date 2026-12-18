@@ -387,33 +387,52 @@ async fn frames_ready_before_the_stream_opens_each_arrive_once_in_order() {
     assert!(seen.clean, "ended by END_STREAM after both frames");
 }
 
-/// A body that fails on its second frame, ready right after the first: the
-/// stream is reset rather than ended as if the body were whole, and nothing
-/// but the first frame is sent. The reset may reach the server before it has
-/// read the first frame (RFC 9113 6.4 discards a reset stream's data), so
-/// the first may or may not be seen.
+/// A body whose second frame, ready right after the first, fails before
+/// anything of the request was sent ends the call at once with the body's
+/// own status: no stream is opened for a part of it, and no window (here one
+/// too small for the first frame) is waited for.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_body_failing_on_its_second_frame_resets_the_stream() {
-    let mut served = serve(65_535).await;
+async fn a_body_failing_before_anything_is_sent_ends_with_its_status() {
+    let mut served = serve(1_024).await;
+    let connection = Connection::lazy(&served.endpoint).unwrap();
     // The second frame is larger than the client lets a message be: its
     // encoding fails.
-    let mut client = SessionServiceClient::new(Connection::lazy(&served.endpoint).unwrap())
-        .max_encoding_message_size(45_000);
+    let mut client =
+        SessionServiceClient::new(connection.clone()).max_encoding_message_size(45_000);
     let (out, frames) = tokio::sync::mpsc::channel(2);
     out.send(frame(1, 40_000)).await.unwrap();
     out.send(frame(2, 50_000)).await.unwrap();
     drop(out);
-    let answers = client.session(ReceiverStream::new(frames)).await;
+    let failed = tokio::time::timeout(
+        Duration::from_secs(5),
+        client.session(ReceiverStream::new(frames)),
+    )
+    .await
+    .expect("refused without waiting for window")
+    .expect_err("the body's own failure");
+    assert_eq!(failed.code(), tonic::Code::OutOfRange, "{failed:?}");
+
+    // The next session on the same connection is the first the server sees.
+    let mut client = SessionServiceClient::new(connection);
+    let (out, frames) = tokio::sync::mpsc::channel(1);
+    out.send(frame(7, 10)).await.unwrap();
+    drop(out);
+    let mut answers = client
+        .session(ReceiverStream::new(frames))
+        .await
+        .unwrap()
+        .into_inner();
+    while answers.message().await.unwrap().is_some() {}
     let seen = tokio::time::timeout(Duration::from_secs(5), served.sessions.recv())
         .await
-        .expect("the server saw the session end")
+        .expect("the server saw a session")
         .expect("a report");
-    assert!(!seen.clean, "not ended as whole: {seen:?}");
-    assert!(
-        seen.ids.is_empty() || seen.ids == [1],
-        "only the first frame may have arrived: {seen:?}"
+    assert_eq!(
+        seen.ids,
+        vec![7],
+        "no stream was opened for the failed body"
     );
-    drop(answers);
+    assert!(seen.clean);
 }
 
 /// An endpoint is reached at its host and port: an `http` one naming no
