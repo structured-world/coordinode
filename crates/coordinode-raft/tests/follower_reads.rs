@@ -281,11 +281,22 @@ async fn linearizable_concern_passes_on_leader() {
 /// A linearizable read on the leader whose point is not applied yet is
 /// refused at once as not ready when it asks for no wait, and is served by
 /// one call that waits for its point when it asks for a wait: the apply held
-/// at the read point is released while that call waits.
+/// at the read point is released once that call waits for it.
 #[cfg(feature = "test-faults")]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_linearizable_read_on_the_leader_waits_for_its_point_only_when_it_asks() {
     let (_dir, node) = bootstrap_leader().await;
+    // Settle the log first: a read that waits for its point leaves nothing
+    // appended and unapplied, so the next entry is the held write's.
+    node.read_fence()
+        .apply(
+            ReadPreference::Primary,
+            ReadConcern::Linearizable,
+            READ_FENCE_TIMEOUT,
+            Some(std::time::Instant::now() + READ_FENCE_TIMEOUT),
+        )
+        .await
+        .expect("the leader's own entries apply");
     let next = node.read_fence().applied_index() + 1;
     let (reached, go) = node.pause_apply_at(next);
     let pipeline = node.pipeline();
@@ -320,8 +331,12 @@ async fn a_linearizable_read_on_the_leader_waits_for_its_point_only_when_it_asks
         started.elapsed()
     );
 
-    let mut fence = node.read_fence();
-    let reader = tokio::spawn(async move {
+    // The read says when it waits for its point; only then is the apply let go.
+    let (waits_tx, mut waits) = tokio::sync::mpsc::unbounded_channel();
+    let mut fence = node.read_fence().on_apply_wait(Arc::new(move |point| {
+        let _ = waits_tx.send(point);
+    }));
+    let mut reader = tokio::spawn(async move {
         fence
             .apply(
                 ReadPreference::Primary,
@@ -331,11 +346,14 @@ async fn a_linearizable_read_on_the_leader_waits_for_its_point_only_when_it_asks
             )
             .await
     });
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    assert!(
-        !reader.is_finished(),
-        "the read waits while its point is held"
-    );
+    tokio::select! {
+        point = waits.recv() => {
+            assert_eq!(point, Some(next), "the read waits for the held entry");
+        }
+        outcome = &mut reader => {
+            panic!("the read ended instead of waiting for its point: {outcome:?}")
+        }
+    }
     let _ = go.send(());
     reader
         .await

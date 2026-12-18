@@ -310,6 +310,10 @@ pub struct ReadFence {
     /// about to choose what to wait for: a test withdraws a commit there.
     #[cfg(feature = "test-faults")]
     before_causal_wait: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Run with its read point when a linearizable read is about to wait
+    /// for the log to apply through it: a test releases a held apply there.
+    #[cfg(feature = "test-faults")]
+    before_apply_wait: Option<Arc<dyn Fn(u64) + Send + Sync>>,
 }
 
 /// What of a causal bound is not met here yet.
@@ -340,7 +344,17 @@ impl ReadFence {
             barrier: None,
             #[cfg(feature = "test-faults")]
             before_causal_wait: None,
+            #[cfg(feature = "test-faults")]
+            before_apply_wait: None,
         }
+    }
+
+    /// Run `hook` with the read point each time a linearizable read is about
+    /// to wait for the log to apply through it.
+    #[cfg(feature = "test-faults")]
+    pub fn on_apply_wait(mut self, hook: Arc<dyn Fn(u64) + Send + Sync>) -> Self {
+        self.before_apply_wait = Some(hook);
+        self
     }
 
     /// Run `hook` each time a causal wait for a timestamp has seen it not
@@ -578,6 +592,13 @@ impl ReadFence {
                 let left = apply_until.map_or(Duration::ZERO, |until| {
                     until.saturating_duration_since(std::time::Instant::now())
                 });
+                #[cfg(feature = "test-faults")]
+                if let Some(hook) = &self.before_apply_wait {
+                    let point = linearizer.read_log_id_on(linearizer.node_id()).index();
+                    if !left.is_zero() && linearizer.applied().map(|id| id.index) < Some(point) {
+                        hook(point);
+                    }
+                }
                 let ready = linearizer
                     .try_await_ready(&self.raft, Some(left))
                     .await
