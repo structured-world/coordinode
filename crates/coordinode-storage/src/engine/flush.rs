@@ -1,8 +1,8 @@
 //! FlushManager: background memtable → SST flush worker pool.
 //!
-//! Monitors all partition trees and flushes sealed memtables to SST when either:
-//!   - active memtable size exceeds `flush_threshold_bytes`
-//!   - sealed memtable count exceeds `max_sealed`
+//! Monitors all partition trees and flushes every sealed memtable to SST,
+//! sealing the active memtable first when it exceeds its size threshold,
+//! when it reaches its age, or when a hard limit refused a write.
 //!
 //! Architecture: one monitor thread checks the trees when something may have
 //! made one due, and submits [`FlushRequest`]s via a flume channel to N worker
@@ -294,7 +294,6 @@ impl FlushManager {
         trees: Arc<OpenSets>,
         gc_watermarks: GcWatermarks,
         thresholds: Arc<FlushThresholds>,
-        max_sealed: usize,
         num_workers: usize,
         max_memtable_age_secs: u64,
         wake: Arc<Wake>,
@@ -353,7 +352,6 @@ impl FlushManager {
                         sender: tx,
                         gc_watermarks,
                         thresholds,
-                        max_sealed,
                         max_memtable_age_secs,
                         shutdown: shutdown_m,
                         wake: wake_m,
@@ -404,7 +402,6 @@ struct FlushMonitorConfig {
     gc_watermarks: GcWatermarks,
     /// Each partition's memtable size threshold; see [`FlushThresholds`].
     thresholds: Arc<FlushThresholds>,
-    max_sealed: usize,
     max_memtable_age_secs: u64,
     shutdown: Arc<AtomicBool>,
     wake: Arc<Wake>,
@@ -451,8 +448,10 @@ fn consider_tree(
     let age = now.saturating_duration_since(state.last_rotate);
     let age_triggered = cfg.max_memtable_age_secs > 0 && active_bytes > 0 && age >= max_age;
 
+    // A sealed backlog is no reason to seal the active memtable too: every
+    // sealed memtable is queued below anyway, and sealing a small active one
+    // each time the monitor wakes only lengthens the backlog.
     let rotate = active_bytes > cfg.thresholds.of(lands_as)
-        || tree.sealed_memtable_count() > cfg.max_sealed
         || age_triggered
         || (squeezed && active_bytes > 0);
 
@@ -496,8 +495,8 @@ fn consider_tree(
 ///
 /// 1. **Size threshold:** `active_memtable.size() > flush_threshold_bytes`.
 ///    Caps memory use under sustained write load.
-/// 2. **Sealed backlog:** `sealed_memtable_count() > max_sealed`. Prevents
-///    a slow flush worker from accumulating an unbounded queue.
+/// 2. **Squeeze:** a hard limit refused a write, and every memtable holding
+///    data goes.
 /// 3. **Memtable age:** any non-empty memtable older than
 ///    `max_memtable_age_secs` (default 30s; `0` disables the trigger).
 ///    Without this, light or bursty workloads can leave mutations in the

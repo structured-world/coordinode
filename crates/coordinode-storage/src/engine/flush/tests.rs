@@ -49,7 +49,6 @@ fn start(
     trees: &HashMap<Partition, lsm_tree::AnyTree>,
     gc_watermark: &Arc<AtomicU64>,
     threshold: u64,
-    max_sealed: usize,
     workers: usize,
     max_age_secs: u64,
 ) -> (FlushManager, Arc<Wake>) {
@@ -58,7 +57,6 @@ fn start(
         sets_of(trees),
         GcWatermarks::uniform(gc_watermark),
         uniform(threshold),
-        max_sealed,
         workers,
         max_age_secs,
         Arc::clone(&wake),
@@ -113,7 +111,6 @@ fn unflushed_memtable_bytes_past_the_stop_level_stop_writes_until_flushed() {
         sets_of(&trees),
         GcWatermarks::uniform(&gc_watermark),
         uniform(u64::MAX),
-        usize::MAX,
         1,
         0,
         Arc::clone(&wake),
@@ -201,7 +198,7 @@ fn flush_manager_starts_and_stops() {
     let gc_watermark = Arc::new(AtomicU64::new(0));
 
     // 64MB threshold (won't trigger in this test), age trigger disabled.
-    let (mgr, _wake) = start(&trees, &gc_watermark, 64 * 1024 * 1024, 4, 1, 0);
+    let (mgr, _wake) = start(&trees, &gc_watermark, 64 * 1024 * 1024, 1, 0);
 
     // Brief sleep to let threads spin up.
     std::thread::sleep(Duration::from_millis(120));
@@ -226,8 +223,10 @@ fn flushed_within_deadline(mut done: impl FnMut() -> bool) -> bool {
     done()
 }
 
+/// A sealed memtable is flushed with no size or age trigger: the monitor
+/// queues every sealed memtable it finds.
 #[test]
-fn flush_manager_flushes_when_sealed_count_exceeded() {
+fn a_sealed_memtable_is_flushed_without_a_size_or_age_trigger() {
     let (trees, _dir) = make_test_trees();
     let gc_watermark = Arc::new(AtomicU64::new(0));
 
@@ -238,13 +237,11 @@ fn flush_manager_flushes_when_sealed_count_exceeded() {
     // Write a small value so the memtable is non-empty before sealing.
     tree.insert(b"key1", b"value1", seqno.next());
 
-    // Seal to produce 1 sealed memtable (below threshold of 4).
     tree.rotate_memtable();
     assert_eq!(tree.sealed_memtable_count(), 1, "one sealed before start");
 
-    // max_sealed=0 so ANY sealed count triggers flush; size never triggers,
-    // age trigger disabled, isolating the sealed-count gate.
-    let (mgr, _wake) = start(&trees, &gc_watermark, u64::MAX, 0, 1, 0);
+    // No size trigger and no age trigger: only the sealed memtable is due.
+    let (mgr, _wake) = start(&trees, &gc_watermark, u64::MAX, 1, 0);
 
     let flushed = flushed_within_deadline(|| tree.sealed_memtable_count() == 0);
 
@@ -269,7 +266,7 @@ fn flush_manager_flushes_when_size_threshold_exceeded() {
 
     // 1 byte threshold, so it always triggers; high sealed count so only the
     // size trigger fires; age trigger disabled.
-    let (mgr, _wake) = start(&trees, &gc_watermark, 1, 100, 1, 0);
+    let (mgr, _wake) = start(&trees, &gc_watermark, 1, 1, 0);
 
     // After the flush: nothing sealed and the active memtable empty again.
     let flushed = flushed_within_deadline(|| {
@@ -294,7 +291,7 @@ fn a_write_through_the_trigger_wakes_the_sleeping_monitor() {
         Arc::new(lsm_tree::SequenceNumberCounter::default());
     let tree = trees.get(&Partition::Node).expect("node tree").clone();
 
-    let (mgr, wake) = start(&trees, &gc_watermark, 8, 100, 1, 0);
+    let (mgr, wake) = start(&trees, &gc_watermark, 8, 1, 0);
     let trigger = FlushTrigger::new(wake, uniform(8));
     // Let the monitor find nothing and park with no deadline.
     std::thread::sleep(Duration::from_millis(100));
@@ -309,13 +306,57 @@ fn a_write_through_the_trigger_wakes_the_sleeping_monitor() {
     assert!(flushed, "the triggered write was not flushed");
 }
 
+/// Sealed memtables waiting for a flush do not make the monitor seal a small
+/// active memtable as well: that only lengthens the backlog by a memtable on
+/// every wake. The active memtable is sealed once it passes its threshold.
+#[test]
+fn a_sealed_backlog_leaves_a_small_active_memtable_alone() {
+    let (trees, _dir) = make_test_trees();
+    let gc_watermark = Arc::new(AtomicU64::new(0));
+    let seqno: lsm_tree::SharedSequenceNumberGenerator =
+        Arc::new(lsm_tree::SequenceNumberCounter::default());
+    let tree = trees.get(&Partition::Node).expect("node tree").clone();
+    for i in 0..6u32 {
+        tree.insert(i.to_be_bytes(), b"sealed", seqno.next());
+        tree.rotate_memtable();
+    }
+    let small = tree.insert(b"small", b"v", seqno.next()).1;
+    let threshold = small + 64;
+
+    // No worker takes the queued flushes, so the backlog stays.
+    let (mgr, wake) = start(&trees, &gc_watermark, threshold, 0, 0);
+    for _ in 0..10 {
+        wake.notify();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let sealed = tree.sealed_memtable_count();
+    let active = tree.active_memtable().size();
+
+    // Past the threshold the monitor seals it: it ran all along.
+    let trigger = FlushTrigger::new(Arc::clone(&wake), uniform(threshold));
+    let (added, memtable) = tree.insert(b"large", vec![7u8; 128], seqno.next());
+    trigger.wrote(Partition::Node, added, memtable);
+    let sealed_past_threshold = flushed_within_deadline(|| tree.sealed_memtable_count() == 7);
+    drop(mgr);
+
+    assert_eq!(
+        (sealed, active),
+        (6, small),
+        "the small active memtable stays active"
+    );
+    assert!(
+        sealed_past_threshold,
+        "the memtable past its threshold was sealed"
+    );
+}
+
 #[test]
 fn flush_manager_multiple_workers_no_panic() {
     let (trees, _dir) = make_test_trees();
     let gc_watermark = Arc::new(AtomicU64::new(0));
 
     // 4 workers, every trigger on, to exercise concurrency.
-    let (mgr, _wake) = start(&trees, &gc_watermark, 1, 0, 4, 0);
+    let (mgr, _wake) = start(&trees, &gc_watermark, 1, 4, 0);
 
     std::thread::sleep(Duration::from_millis(150));
     drop(mgr); // must not panic or deadlock
@@ -344,7 +385,7 @@ fn flush_manager_age_trigger_rotates_idle_memtable() {
 
     // age trigger = 1 second, size & sealed thresholds effectively off. The
     // monitor sleeps until the age deadline, with no other wakeup.
-    let (mgr, _wake) = start(&trees, &gc_watermark, u64::MAX, usize::MAX, 1, 1);
+    let (mgr, _wake) = start(&trees, &gc_watermark, u64::MAX, 1, 1);
 
     let flushed = flushed_within_deadline(|| {
         tree.sealed_memtable_count() == 0 && tree.active_memtable().size() == 0
@@ -400,7 +441,7 @@ fn a_memtable_sealed_while_the_queue_was_full_is_flushed_later() {
     let held: Vec<_> = trees.values().map(|tree| tree.get_flush_lock()).collect();
     // Size trigger at 1 byte, backlog limit above one sealed memtable, no
     // age trigger: once sealed, an idle partition is due by nothing else.
-    let (mgr, _wake) = start(&trees, &gc_watermark, 1, 4, 1, 0);
+    let (mgr, _wake) = start(&trees, &gc_watermark, 1, 1, 0);
     // One worker flushes the ten trees one after another, each a table
     // write with its syncs: on a host whose disk other work saturates that
     // has taken over 5 s. A request lost for good never flushes at all, so a
@@ -449,7 +490,7 @@ fn flush_manager_age_zero_disables_time_based_trigger() {
 
     tree.insert(b"k", b"v", seqno.next());
 
-    let (mgr, _wake) = start(&trees, &gc_watermark, u64::MAX, usize::MAX, 1, 0);
+    let (mgr, _wake) = start(&trees, &gc_watermark, u64::MAX, 1, 0);
 
     // The active memtable must still hold its byte: nothing else has been
     // touched to push it out.

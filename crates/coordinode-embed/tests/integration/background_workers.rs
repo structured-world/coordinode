@@ -30,7 +30,6 @@ fn aggressive_flush_config(dir: &std::path::Path) -> StorageConfig {
         Tier::Warm,
     )]);
     cfg.max_write_buffer_bytes = 1; // always flush
-    cfg.max_sealed_memtables = 0; // always flush sealed
     cfg.compaction_l0_urgent_threshold = 2; // compact aggressively
     cfg
 }

@@ -2059,7 +2059,6 @@ impl Deployment {
             Arc::clone(&sets),
             gc_controller.watermarks(),
             Arc::clone(&flush_thresholds),
-            config.max_sealed_memtables,
             config.flush_workers,
             config.max_memtable_age_secs,
             flush_wake,

@@ -740,10 +740,6 @@ pub struct StorageConfig {
     /// Number of background flush worker threads. Default: 2.
     pub flush_workers: usize,
 
-    /// Maximum number of sealed memtables per partition before triggering background flush.
-    /// Default: 4.
-    pub max_sealed_memtables: usize,
-
     /// Maximum age (in seconds) of a non-empty active memtable before it is
     /// rotated regardless of size. Bounds the worst-case window during which
     /// committed mutations may live in volatile memory only — critical at low
@@ -1133,7 +1129,6 @@ impl StorageConfig {
             partition_compression: None,
             cache: TieredCacheConfig::default(),
             flush_workers: 2,
-            max_sealed_memtables: 4,
             max_memtable_age_secs: 30,
             compaction_workers: 2,
             compaction_l0_urgent_threshold: 8,
