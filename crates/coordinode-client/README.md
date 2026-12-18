@@ -54,8 +54,11 @@ match CoordinodeClient::builder("http://localhost:7080").build().await {
 }
 ```
 
-A call that fails once the client is built ends with `ClientError::Server`, a
-gRPC status (`UNAVAILABLE` when its endpoint cannot be reached).
+Once the client is built, an ordinary unary read whose endpoint cannot be
+reached, and that has no other route to take, ends with `ClientError::Server`,
+status `UNAVAILABLE`. A write carrying an operation reference whose answer is
+lost ends with `ClientError::OutcomeUnknown` instead: resolve the operation,
+as the guide describes, rather than sending the work again.
 
 Guide: [docs/sdk/rust.md](https://github.com/structured-world/coordinode/blob/main/docs/sdk/rust.md).
 Example application: [examples/rust-client](https://github.com/structured-world/coordinode/tree/main/examples/rust-client).

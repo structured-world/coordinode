@@ -319,8 +319,18 @@ A client that cannot connect when it is built fails with
 `ClientError::Connection(ConnectionError)`: `endpoint()` names the endpoint,
 and `std::error::Error::source` is the attempt's own error (an
 `std::io::Error` for a refused or unreachable endpoint, or the HTTP/2
-handshake's error). A call on a built client whose endpoint cannot be reached
-ends with `ClientError::Server`, `UNAVAILABLE`.
+handshake's error). Up to 0.14 the variant carried `tonic::transport::Error`;
+it now carries `ConnectionError`, so code that inspected the tonic error reads
+`endpoint()` and `source()` instead.
+
+Once the client is built, an ordinary unary read whose endpoint cannot be
+reached, and that has no other route to take, ends with `ClientError::Server`,
+status `UNAVAILABLE`. A read sent straight to a named leader that could not be
+connected to goes once to the endpoint it would otherwise have taken. A write
+carrying an operation reference whose answer is lost ends with
+`ClientError::OutcomeUnknown`, resolved as described above, and a session
+that ends ends its calls with `ClientError::SessionClosed`, or
+`OutcomeUnknown` for a write already submitted on it.
 
 ## Change streams
 
