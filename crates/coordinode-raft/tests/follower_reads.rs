@@ -286,7 +286,18 @@ async fn linearizable_concern_passes_on_leader() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_linearizable_read_on_the_leader_waits_for_its_point_only_when_it_asks() {
     let (_dir, node) = bootstrap_leader().await;
-    // Settle the log first: a read that waits for its point leaves nothing
+    // The new leader records the group's version pair as an ordinary entry
+    // of its own, possibly only after it is seen leading: wait until that
+    // record is applied, so it cannot take the entry held below.
+    let mut applied = node.subscribe_applied();
+    let own = node.version().pair();
+    while node.version().group_pair().map(|g| g.pair) != Some(own) {
+        tokio::time::timeout(CLUSTER_TEST_TIMEOUT, applied.changed())
+            .await
+            .expect("the group's pair is recorded")
+            .expect("applied watch");
+    }
+    // Then settle the log: a read that waits for its point leaves nothing
     // appended and unapplied, so the next entry is the held write's.
     node.read_fence()
         .apply(
