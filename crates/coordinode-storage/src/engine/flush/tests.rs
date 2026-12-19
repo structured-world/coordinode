@@ -70,6 +70,7 @@ fn start(
         None,
         crate::engine::footprint::Footprints::default(),
         Arc::new(Wake::default()),
+        Arc::new(AtomicBool::new(false)),
     )
     .expect("start FlushManager");
     (mgr, wake)
@@ -124,6 +125,7 @@ fn unflushed_memtable_bytes_past_the_stop_level_stop_writes_until_flushed() {
         None,
         crate::engine::footprint::Footprints::default(),
         Arc::new(Wake::default()),
+        Arc::new(AtomicBool::new(false)),
     )
     .expect("start FlushManager");
 
@@ -297,7 +299,7 @@ fn a_write_through_the_trigger_wakes_the_sleeping_monitor() {
     std::thread::sleep(Duration::from_millis(100));
 
     let (added, memtable) = tree.insert(b"key1", b"a value longer than eight bytes", seqno.next());
-    trigger.wrote(Partition::Node, added, memtable);
+    trigger.wrote(&tree, Partition::Node, added, memtable);
 
     let flushed = flushed_within_deadline(|| {
         tree.sealed_memtable_count() == 0 && tree.active_memtable().size() == 0
@@ -339,6 +341,8 @@ fn a_sealed_backlog_leaves_a_small_active_memtable_alone() {
         },
         tables: None,
         footprints: crate::engine::footprint::Footprints::default(),
+        squeeze_releases_journal: Arc::new(AtomicBool::new(true)),
+        hold: Arc::default(),
     };
     let now = std::time::Instant::now();
     let mut state = TreeState::new(now);
@@ -524,4 +528,163 @@ fn flush_manager_age_zero_disables_time_based_trigger() {
         stayed,
         "with age trigger off, idle memtable must remain in memory"
     );
+}
+
+/// A memtable a writer seals while a flush syncs the journal is not written
+/// by that flush: its entries may have been journaled after the sync began,
+/// and a table must never hold an entry the journal could still lose.
+#[test]
+fn a_memtable_sealed_during_the_journal_sync_waits_for_the_next_flush() {
+    let (trees, _dir) = make_test_trees();
+    let seqno: lsm_tree::SharedSequenceNumberGenerator =
+        Arc::new(lsm_tree::SequenceNumberCounter::default());
+    let tree = trees.get(&Partition::Node).expect("node tree").clone();
+    tree.insert(b"early", b"synced", seqno.next());
+    tree.rotate_memtable();
+
+    let flushed = flush_portion(
+        &tree,
+        0,
+        &crate::engine::footprint::Footprints::default(),
+        true,
+        || {
+            // A writer journals, applies and seals while the sync runs.
+            tree.insert(b"late", b"unsynced", seqno.next());
+            tree.seal_active_memtable(1);
+            Ok(())
+        },
+    )
+    .expect("flush");
+
+    assert!(
+        matches!(flushed, Portion::Flushed(_)),
+        "the early memtable is written"
+    );
+    assert_eq!(
+        tree.sealed_memtable_count(),
+        1,
+        "the memtable sealed during the sync stays for the next flush"
+    );
+    assert!(
+        tree.get(b"late", lsm_tree::MAX_SEQNO)
+            .expect("read")
+            .is_some()
+            && tree.table_count() == 1,
+        "only the early memtable reached a table"
+    );
+}
+
+/// A tree under an 8 MiB endpoint whose root already holds `held` bytes,
+/// and that endpoint's footprints.
+fn tree_under_limit(
+    held: u64,
+) -> (
+    lsm_tree::AnyTree,
+    crate::engine::footprint::Footprints,
+    tempfile::TempDir,
+) {
+    use crate::engine::config::{Durability, EndpointConfig, Media, Tier};
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    std::fs::write(
+        dir.path().join("held"),
+        vec![1u8; usize::try_from(held).expect("fits")],
+    )
+    .expect("fill");
+    let footprints = crate::engine::footprint::Footprints::open(&[EndpointConfig::new(
+        "ep",
+        dir.path(),
+        Media::Nvme,
+        Durability::Durable,
+        Tier::Hot,
+    )
+    .with_hard_limit_bytes(8 << 20)])
+    .expect("footprints");
+    let seqno: lsm_tree::SharedSequenceNumberGenerator =
+        Arc::new(lsm_tree::SequenceNumberCounter::default());
+    let tree = lsm_tree::Config::new_with_generators(
+        dir.path().join("node"),
+        Arc::clone(&seqno),
+        Arc::clone(&seqno),
+    )
+    .open()
+    .expect("open tree");
+    (tree, footprints, dir)
+}
+
+/// Seal a memtable of `rows` 16 KiB rows starting at `first`.
+fn seal_rows(tree: &lsm_tree::AnyTree, first: u64, rows: u64) {
+    for row in first..first + rows {
+        tree.insert(row.to_be_bytes(), vec![7u8; 16 * 1024], row);
+    }
+    tree.seal_active_memtable(1);
+}
+
+/// With no journal a background flush frees nothing on its endpoint: once
+/// the endpoint holds its client ceiling and the tree has tables a compaction
+/// can free room from, the portion is left to that compaction and every
+/// sealed memtable stays.
+#[test]
+fn a_flush_at_the_client_ceiling_leaves_the_room_to_compaction() {
+    let (tree, footprints, _dir) = tree_under_limit(7 << 20);
+    // A table already installed, written past the footprints.
+    seal_rows(&tree, 0, 4);
+    flush_portion(
+        &tree,
+        0,
+        &crate::engine::footprint::Footprints::default(),
+        false,
+        || Ok(()),
+    )
+    .expect("table");
+    seal_rows(&tree, 100, 4);
+
+    let left = flush_portion(&tree, 0, &footprints, false, || Ok(())).expect("flush");
+    assert!(
+        footprints.get("ep").expect("capped").charged()
+            >= footprints.get("ep").expect("capped").client_ceiling(),
+        "precondition: the endpoint holds its client ceiling"
+    );
+    assert_eq!(left, Portion::LeftToCompaction);
+    assert_eq!(tree.sealed_memtable_count(), 1, "the memtable waits");
+    assert_eq!(tree.table_count(), 1, "nothing new landed");
+}
+
+/// A tree with no table has nothing a compaction could free room from: its
+/// flush at the client ceiling still goes, so the store never waits for work
+/// that does not exist.
+#[test]
+fn a_flush_at_the_client_ceiling_with_nothing_to_compact_still_goes() {
+    let (tree, footprints, _dir) = tree_under_limit(7 << 20);
+    seal_rows(&tree, 0, 4);
+
+    let flushed = flush_portion(&tree, 0, &footprints, false, || Ok(())).expect("flush");
+    assert!(matches!(flushed, Portion::Flushed(_)), "{flushed:?}");
+    assert_eq!(tree.sealed_memtable_count(), 0);
+}
+
+/// Below the client ceiling a portion is held to what is left under it: of
+/// two sealed memtables, only the oldest goes when the remainder is smaller
+/// than it, and it goes alone though larger.
+#[test]
+fn a_flush_below_the_client_ceiling_is_held_to_the_remainder() {
+    let (tree, footprints, _dir) = tree_under_limit((7 << 20) - (16 << 10));
+    seal_rows(&tree, 0, 4);
+    seal_rows(&tree, 100, 4);
+
+    let flushed = flush_portion(&tree, 0, &footprints, false, || Ok(())).expect("flush");
+    assert!(matches!(flushed, Portion::Flushed(_)), "{flushed:?}");
+    assert_eq!(tree.sealed_memtable_count(), 1, "the newer memtable waits");
+}
+
+/// A flush that gives back journal is not held to the client ceiling: it is
+/// the flush that frees room.
+#[test]
+fn a_flush_releasing_journal_goes_at_the_client_ceiling() {
+    let (tree, footprints, _dir) = tree_under_limit(7 << 20);
+    seal_rows(&tree, 0, 4);
+    flush_portion(&tree, 0, &footprints, true, || Ok(())).expect("table");
+    seal_rows(&tree, 100, 4);
+
+    let flushed = flush_portion(&tree, 0, &footprints, true, || Ok(())).expect("flush");
+    assert!(matches!(flushed, Portion::Flushed(_)), "{flushed:?}");
 }

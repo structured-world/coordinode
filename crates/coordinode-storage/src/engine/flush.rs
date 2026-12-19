@@ -96,6 +96,28 @@ impl FlushThresholds {
     pub(crate) fn of(&self, partition: Partition) -> u64 {
         self.by_partition[partition.position()].load(Ordering::Acquire)
     }
+
+    /// Whether `partition`'s flushes land on an endpoint with a hard limit.
+    #[inline]
+    pub(crate) fn capped(&self, partition: Partition) -> bool {
+        self.landing[partition.position()].is_some()
+    }
+}
+
+/// The bytes the next flush of `tree` may add on the endpoint its level-0
+/// tables land on: the room under that endpoint's limit that admitted writes
+/// leave, unbounded without one. The flush holds its sealed memtables'
+/// in-memory size to it, an estimate of what it writes; the endpoint's own
+/// check on every byte stays the guarantee. No room still lets the oldest
+/// memtable go alone, and the endpoint's check decides.
+pub(crate) fn flush_room<T: AbstractTree + ?Sized>(
+    footprints: &crate::engine::footprint::Footprints,
+    tree: &T,
+) -> u64 {
+    let (folder, _) = tree.tree_config().tables_folder_for_level(0);
+    footprints
+        .for_path(&folder)
+        .map_or(u64::MAX, |footprint| footprint.room())
 }
 
 /// How the write path tells the flush monitor that a memtable may be due.
@@ -116,11 +138,31 @@ impl FlushTrigger {
         Self { wake, thresholds }
     }
 
-    /// A write of `added` bytes left `partition`'s memtable at
+    /// A write of `added` bytes left `partition`'s memtable in `tree` at
     /// `memtable_bytes`.
+    ///
+    /// On an endpoint with a hard limit the write that crosses the threshold
+    /// seals the memtable itself, in memory and under the tree's version
+    /// lock: a monitor that falls behind cannot let one memtable outgrow the
+    /// room its flush lands in. A memtable another writer already replaced
+    /// is not sealed again.
     #[inline]
-    pub(crate) fn wrote(&self, partition: Partition, added: u64, memtable_bytes: u64) {
-        if memtable_bytes > self.thresholds.of(partition) || memtable_bytes == added {
+    pub(crate) fn wrote<T: AbstractTree + ?Sized>(
+        &self,
+        tree: &T,
+        partition: Partition,
+        added: u64,
+        memtable_bytes: u64,
+    ) {
+        let threshold = self.thresholds.of(partition);
+        if memtable_bytes > threshold {
+            if self.thresholds.capped(partition) {
+                // The newest sealed memtable's id is the bound a persist
+                // needs, not this write.
+                let _newest = tree.seal_active_memtable(threshold);
+            }
+            self.wake.notify();
+        } else if memtable_bytes == added {
             self.wake.notify();
         }
     }
@@ -267,9 +309,51 @@ pub(crate) struct FlushManager {
     wake: Arc<Wake>,
     /// Sender clone held here so we can drop it explicitly before joining workers.
     sender: Option<flume::Sender<FlushRequest>>,
+    /// Test hook: see [`FlushManager::hold_monitor`].
+    #[cfg(test)]
+    hold: Arc<MonitorHold>,
+}
+
+/// Test hook: holds the monitor between passes ([`FlushManager::hold_monitor`]).
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct MonitorHold {
+    held: AtomicBool,
+    /// Held by the monitor for the length of each pass.
+    pass: parking_lot::Mutex<()>,
+}
+
+/// The monitor held between passes until this drops.
+#[cfg(test)]
+#[must_use = "the monitor is held until this drops"]
+pub(crate) struct MonitorHoldGuard {
+    hold: Arc<MonitorHold>,
+    wake: Arc<Wake>,
+}
+
+#[cfg(test)]
+impl Drop for MonitorHoldGuard {
+    fn drop(&mut self) {
+        self.hold.held.store(false, Ordering::Release);
+        self.wake.notify();
+    }
 }
 
 impl FlushManager {
+    /// Hold the monitor: once this returns no pass runs, and none starts,
+    /// until the guard drops. A pass already running ends first.
+    #[cfg(test)]
+    pub(crate) fn hold_monitor(&self) -> MonitorHoldGuard {
+        self.hold.held.store(true, Ordering::Release);
+        // A pass that began before the flag was set ends before this lock is
+        // taken; one that begins after it sees the flag.
+        drop(self.hold.pass.lock());
+        MonitorHoldGuard {
+            hold: Arc::clone(&self.hold),
+            wake: Arc::clone(&self.wake),
+        }
+    }
+
     /// Start the flush manager.
     ///
     /// Spawns one monitor thread, woken through `wake` (the wake the write
@@ -303,6 +387,7 @@ impl FlushManager {
         tables: Option<TableSource>,
         footprints: crate::engine::footprint::Footprints,
         landed: Arc<Wake>,
+        flushes_release_journal: Arc<AtomicBool>,
     ) -> StorageResult<Self> {
         let shutdown = Arc::new(AtomicBool::new(false));
         footprints.set_flush_wake(Arc::clone(&wake));
@@ -320,6 +405,7 @@ impl FlushManager {
             let journal = journal.clone();
             let footprints = footprints.clone();
             let landed = Arc::clone(&landed);
+            let releases = Arc::clone(&flushes_release_journal);
             let handle = std::thread::Builder::new()
                 .name(format!("coord-flush-worker-{i}"))
                 .spawn(move || {
@@ -331,6 +417,7 @@ impl FlushManager {
                             landed: &landed,
                         },
                         journal.as_deref(),
+                        &releases,
                         &footprints,
                     );
                 })
@@ -341,8 +428,13 @@ impl FlushManager {
         // Spawn monitor thread. It lists the trees afresh on every pass: a
         // namespace's set comes and goes while the engine runs.
         let tx = sender.clone();
+        let squeeze_releases_journal = flushes_release_journal;
         let shutdown_m = Arc::clone(&shutdown);
         let wake_m = Arc::clone(&wake);
+        #[cfg(test)]
+        let hold = Arc::new(MonitorHold::default());
+        #[cfg(test)]
+        let hold_m = Arc::clone(&hold);
         let monitor = std::thread::Builder::new()
             .name("coord-flush-monitor".to_string())
             .spawn(move || {
@@ -358,6 +450,9 @@ impl FlushManager {
                         pressure,
                         tables,
                         footprints,
+                        squeeze_releases_journal,
+                        #[cfg(test)]
+                        hold: hold_m,
                     },
                 );
             })
@@ -369,6 +464,8 @@ impl FlushManager {
             shutdown,
             wake,
             sender: Some(sender),
+            #[cfg(test)]
+            hold,
         })
     }
 }
@@ -410,6 +507,14 @@ struct FlushMonitorConfig {
     /// The endpoints' hard limits, whose refusals ask every memtable holding
     /// data to be flushed ([`Footprints::squeeze`]).
     footprints: crate::engine::footprint::Footprints,
+    /// Whether a flush gives back journal the memtables hold: only then does
+    /// a refusal for room flush every memtable holding data. Without a
+    /// journal such a flush frees nothing and only takes the room a
+    /// compaction then needs.
+    squeeze_releases_journal: Arc<AtomicBool>,
+    /// Test hook: see [`FlushManager::hold_monitor`].
+    #[cfg(test)]
+    hold: Arc<MonitorHold>,
 }
 
 /// What the monitor keeps per tree between passes.
@@ -513,13 +618,23 @@ fn flush_monitor_loop(trees: &OpenSets, cfg: FlushMonitorConfig) {
     let mut table_states: HashMap<String, TreeState> = HashMap::new();
 
     while !cfg.shutdown.load(Ordering::Relaxed) {
+        #[cfg(test)]
+        let pass = cfg.hold.pass.lock();
+        #[cfg(test)]
+        if cfg.hold.held.load(Ordering::Acquire) {
+            drop(pass);
+            cfg.wake.wait(None);
+            continue;
+        }
         let now = Instant::now();
         // The soonest a memtable that holds data and stays below the other
         // triggers becomes due by age. None while every memtable is empty: an
         // idle engine sleeps until a write wakes it.
         let mut next_due: Option<Duration> = None;
         // A hard limit refused a write: every memtable holding data goes.
-        let squeezed = cfg.footprints.take_squeeze();
+        // Taken either way, so a request does not outlive the pass it reached.
+        let squeezed =
+            cfg.footprints.take_squeeze() && cfg.squeeze_releases_journal.load(Ordering::Acquire);
 
         let listed = trees.list();
         states.retain(|id, _| listed.iter().any(|(listed, _)| listed == id));
@@ -585,8 +700,75 @@ fn flush_monitor_loop(trees: &OpenSets, cfg: FlushMonitorConfig) {
         // idle or dropped) waits for every holder, and a sleeping monitor
         // would hold it until its next pass.
         drop(listed);
+        #[cfg(test)]
+        drop(pass);
         cfg.wake.wait(next_due);
     }
+}
+
+/// What a background flush of one portion did.
+#[derive(Debug, PartialEq, Eq)]
+enum Portion {
+    /// Tables of this many bytes landed.
+    Flushed(u64),
+    /// No sealed memtable was waiting.
+    Nothing,
+    /// The endpoint level 0 lands on is at its client ceiling and the tree
+    /// has tables a compaction can free room from: the portion waits for
+    /// room to come back rather than take what that compaction needs.
+    LeftToCompaction,
+}
+
+/// Flush one portion of `tree`: the oldest sealed memtables that fit the room
+/// where level 0 lands, at least one, after `sync_journal` made their entries
+/// durable. The monitor queues the next portion once this one is done.
+///
+/// Without a journal (`releases_journal` false) a flush frees nothing on the
+/// endpoint, so it stops short of what compaction needs there: while the
+/// endpoint holds less than its client ceiling, the portion is held to what
+/// is left below it (the oldest memtable goes alone when it is larger); once
+/// it holds that much and the tree has tables to compact, the portion leaves
+/// the room to compaction. A tree with no table has nothing a compaction
+/// could free, and its flush goes as with a journal.
+fn flush_portion<T: AbstractTree + ?Sized>(
+    tree: &T,
+    gc_watermark: lsm_tree::SeqNo,
+    footprints: &crate::engine::footprint::Footprints,
+    releases_journal: bool,
+    sync_journal: impl FnOnce() -> crate::error::StorageResult<()>,
+) -> lsm_tree::Result<Portion> {
+    // get_flush_lock() is not Send: it is acquired and used in this thread.
+    let flush_lock = tree.get_flush_lock();
+    // The newest memtable sealed now, before the sync: a writer may seal
+    // another after it (the write path seals without the flush lock), and its
+    // entries may be journaled after the sync, so it waits for the next
+    // flush. A threshold no memtable reaches seals nothing and names the
+    // newest sealed one.
+    let Some(through) = tree.seal_active_memtable(u64::MAX) else {
+        return Ok(Portion::Nothing);
+    };
+    let mut max_bytes = flush_room(footprints, tree);
+    if !releases_journal {
+        let (folder, _) = tree.tree_config().tables_folder_for_level(0);
+        if let Some(footprint) = footprints.for_path(&folder) {
+            let ceiling = footprint.client_ceiling();
+            let charged = footprint.charged();
+            if charged < ceiling {
+                max_bytes = max_bytes.min(ceiling - charged);
+            } else if tree.table_count() > 0 {
+                return Ok(Portion::LeftToCompaction);
+            }
+        }
+    }
+    // Every entry a memtable up to `through` holds was journaled before it
+    // was applied, so a sync now covers them all.
+    sync_journal().map_err(|e| lsm_tree::Error::Io(lsm_tree::io::Error::other(e.to_string())))?;
+    Ok(
+        match tree.flush_oldest_within(&flush_lock, gc_watermark, max_bytes, through)? {
+            Some(bytes) => Portion::Flushed(bytes),
+            None => Portion::Nothing,
+        },
+    )
 }
 
 /// Who a flush worker tells what happened.
@@ -611,6 +793,7 @@ fn flush_worker_loop(
         landed,
     }: Wakes<'_>,
     journal: Option<&Mutex<EmbeddedOplog>>,
+    releases_journal: &AtomicBool,
     footprints: &crate::engine::footprint::Footprints,
 ) {
     while let Ok(FlushRequest {
@@ -624,17 +807,10 @@ fn flush_worker_loop(
         // if it then fails.
         let attempt = footprints.flush_attempt();
         let result = tree.with_live(|tree| {
-            // get_flush_lock() is not Send: it is acquired and used in this
-            // thread.
-            let flush_lock = tree.get_flush_lock();
-            // Every entry a sealed memtable holds was journaled before it was
-            // applied, so a sync now covers them all.
-            match journal.map_or(Ok(()), sync_journal) {
-                Ok(()) => tree.flush(&flush_lock, gc_watermark),
-                Err(e) => Err(lsm_tree::Error::Io(lsm_tree::io::Error::other(
-                    e.to_string(),
-                ))),
-            }
+            let releases = releases_journal.load(Ordering::Acquire);
+            flush_portion(tree, gc_watermark, footprints, releases, || {
+                journal.map_or(Ok(()), sync_journal)
+            })
         });
         // Before the wake below, and before a failure is registered, so the
         // pass either starts may ask again.
@@ -644,7 +820,7 @@ fn flush_worker_loop(
             continue;
         };
         match result {
-            Ok(Some(bytes)) => {
+            Ok(Portion::Flushed(bytes)) => {
                 tracing::debug!(
                     tree = %source,
                     flushed_bytes = bytes,
@@ -655,8 +831,20 @@ fn flush_worker_loop(
                 compaction.notify();
                 landed.notify();
             }
-            Ok(None) => {
+            Ok(Portion::Nothing) => {
                 // Nothing to flush: another worker or the monitor already did it.
+            }
+            Ok(Portion::LeftToCompaction) => {
+                tracing::debug!(
+                    tree = %source,
+                    "memtable flush waits for compaction to give room back"
+                );
+                // Retried once room comes back on a capped endpoint
+                // ([`FlushAttempt::failed`]), not before: the worker is free
+                // meanwhile, and the monitor is not woken to ask again.
+                compaction.notify();
+                attempt.failed();
+                continue;
             }
             Err(e) => {
                 tracing::error!(

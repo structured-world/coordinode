@@ -555,7 +555,7 @@ fn apply_group(
     engine
         .coordinator()
         .flush_trigger()
-        .wrote(part, added, memtable);
+        .wrote(tree, part, added, memtable);
     engine.write_taps().applied(
         crate::engine::scope::TreeId {
             scope: set.scope(),

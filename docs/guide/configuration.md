@@ -914,7 +914,7 @@ Each endpoint has these keys:
 | `hard_limit_bytes` | no | integer | Ceiling on the space every file of the database under `path` takes on disk, as the file system allocates it (see [Hard limit](#hard-limit-total-database-footprint)). `0` or omitted = no limit; otherwise at least 8 MiB (8388608). Must be `<= capacity_bytes` when both are set. |
 | `recovery_reserve_bytes` | no | integer | The part of `hard_limit_bytes` client writes leave for flushes, space-reclaiming compactions and the store's own records; inside the limit, not added to it. Omitted = a sixteenth of the limit (512 KiB at the smallest limit). Client writes always leave at least 1 MiB, the room a store may grow while it opens, whatever the reserve. Needs `hard_limit_bytes`, and must not exceed it. |
 | `page_ecc` | no | `auto` `force_on` `force_off` | Per-block Reed-Solomon ECC policy. `auto` (default) turns ECC **on** for `degraded` endpoints and **off** for `durable` / `volatile`. See the note below. |
-| `hard_limit_strategy` | no | `reject` `cascade_evict` | What to do when client writes reach `hard_limit_bytes`. `reject` (default) refuses them; `cascade_evict` also has the capacity refresh demote data to a cooler endpoint, after which refused writes are admitted again. |
+| `hard_limit_strategy` | no | `reject` `cascade_evict` | What to do when client writes reach `hard_limit_bytes`. `reject` (default) refuses them; `cascade_evict` also has the capacity refresh demote data to a cooler endpoint, after which refused writes are admitted again, and a persist refused for room demotes at once (see [Flushes go in portions](#hard-limit-total-database-footprint)). |
 
 Example: NVMe hot tier plus an HDD cold tier on a single drive (so ECC is forced
 on to catch media read errors):
@@ -984,7 +984,8 @@ Room is reserved before anything grows, under one account per endpoint:
   retention window; segments a rebuild from the newest local checkpoint needs are
   kept. Any refusal also asks the background flusher to flush every memtable
   holding data, so the journal they hold comes back without waiting for their
-  size or age. On an endpoint with a limit, journal segments (the
+  size or age. A store without a journal of its own has nothing such a flush
+  gives back, so its refusals do not flush: the room stays for compaction. On an endpoint with a limit, journal segments (the
   consensus log's too) are at most a sixteenth of the limit (at least 1 MiB), so
   space comes back a segment at a time.
 - **The store's own work uses the reserve.** Flushes and the store's recovery
@@ -995,9 +996,29 @@ Room is reserved before anything grows, under one account per endpoint:
   endpoint or its limit changes, and an acknowledged write is never lost or
   undone by it. A partition whose flushes land on an endpoint with a limit
   flushes its memtable once it holds half that endpoint's reserve (at least
-  64 KiB) rather than `write_buffer_mb`, so its table fits where flushes run. Compactions take only the room admitted
+  64 KiB) rather than `write_buffer_mb`, so its table usually fits in the
+  reserve. The write that crosses that size seals the memtable itself, so a
+  flusher that falls behind cannot let one memtable grow without bound.
+  Without a journal, the background flusher stops short of compaction's
+  room: below the client ceiling a flush writes no more than is left under
+  it (the oldest memtable alone when it is larger), and once the endpoint
+  holds that much and the partition has tables to compact, flushes wait for
+  compaction to give room back.
+  Compactions take only the room admitted
   writes leave: a compaction that would need more stops, keeps its inputs and
   runs again later.
+- **Flushes go in portions.** Memtables waiting to be flushed may hold more
+  than the room left on the endpoint their tables land on. A flush writes the
+  oldest of them that fit that room (at least one), and the next portion
+  follows, so a backlog larger than the endpoint still reaches tables. When a
+  persist (an explicit one, a checkpoint, a stop) is refused for room, an
+  endpoint with `cascade_evict` moves its tables to the cooler endpoint at
+  once, whatever its fill, and the persist goes on one memtable at a time. An
+  endpoint with `reject`, or one where a single memtable still does not fit,
+  ends the persist with `CapacityExhausted` naming it; the memtables stay in
+  memory and their journal on disk, and nothing is lost. A single memtable is
+  never split, and its table may need more than the room left: the reserve
+  is a margin for it, not a promise.
 - **Replicated groups.** The consensus log is counted like the journal. A leader
   admits a write before it proposes it; a follower reserves the room of the
   entries it receives until it has answered them, and refuses entries that do

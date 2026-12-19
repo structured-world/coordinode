@@ -365,6 +365,11 @@ pub struct Deployment {
     /// Notified by the flush workers each time a table lands: the journal it
     /// covers may go ([`Self::start_journal_reclaim`]).
     table_landed: Arc<coordinode_core::txn::wake::Wake>,
+    /// Whether the store's data writes are held in a log their tables
+    /// release: its own journal, or a consensus log. Only then does a flush
+    /// give room back; without one a flush only takes room a compaction
+    /// needs. Shared with the flush manager.
+    flushes_release_journal: Arc<std::sync::atomic::AtomicBool>,
     /// Test hook: reclamation fails after its flushes, before any removal.
     #[cfg(test)]
     pub(crate) fail_journal_purge: std::sync::atomic::AtomicBool,
@@ -2055,6 +2060,8 @@ impl Deployment {
         let _ = &capacity_pool;
         let flushed_tables = table_source();
         let table_landed = Arc::new(coordinode_core::txn::wake::Wake::default());
+        // A consensus binding, read once the engine is built, sets it too.
+        let flushes_release_journal = Arc::new(std::sync::atomic::AtomicBool::new(oplog.is_some()));
         let flush_manager = FlushManager::start(
             Arc::clone(&sets),
             gc_controller.watermarks(),
@@ -2072,6 +2079,7 @@ impl Deployment {
             flushed_tables,
             footprints.clone(),
             Arc::clone(&table_landed),
+            Arc::clone(&flushes_release_journal),
         )?;
 
         // Feed the backpressure thresholds to every partition tree so the
@@ -2375,6 +2383,7 @@ impl Deployment {
             reaper,
             footprint_reclaim: parking_lot::Mutex::new(()),
             table_landed,
+            flushes_release_journal,
             #[cfg(test)]
             fail_journal_purge: std::sync::atomic::AtomicBool::new(false),
             #[cfg(any(test, feature = "test-faults"))]
@@ -2413,6 +2422,16 @@ impl Deployment {
             _directory_locks: directory_locks,
         };
         engine.drain_local_journal()?;
+        // A store whose log is a consensus log releases it as its tables
+        // land. A store without an endpoint that can hold a log has none.
+        if matches!(
+            engine.consensus_binding(),
+            Ok(ConsensusBinding::Bound(_) | ConsensusBinding::Unnamed)
+        ) {
+            engine
+                .flushes_release_journal
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
         // A repair that lost nothing owes only the tail the journal or the
         // log replays, which the open above has done: the trees stop owing
         // its report. A lossy one stays owed until a rebuild restores it.
@@ -3024,7 +3043,7 @@ impl StorageEngine {
         // A table's tree lands where the node partition's does.
         self.coordinator
             .flush_trigger()
-            .wrote(Partition::Node, added, memtable);
+            .wrote(tree, Partition::Node, added, memtable);
         if let (Some(index), Some(coverage)) = (index, &self.coverage) {
             coverage.note_table_marker(self.namespace(), table_id, index);
             self.note_applied(coverage, index);
@@ -4565,7 +4584,7 @@ impl StorageEngine {
         };
         self.coordinator
             .flush_trigger()
-            .wrote(partition, added, memtable);
+            .wrote(tree, partition, added, memtable);
         Ok(true)
     }
 
@@ -4698,7 +4717,7 @@ impl StorageEngine {
             let (added, memtable) = rebuild::replay_event(&tree, event)?;
             self.coordinator
                 .flush_trigger()
-                .wrote(Partition::Node, added, memtable);
+                .wrote(&tree, Partition::Node, added, memtable);
             versions += 1;
         }
         drop(source);
@@ -4736,7 +4755,7 @@ impl StorageEngine {
                     )?;
                     self.coordinator
                         .flush_trigger()
-                        .wrote(Partition::Node, added, memtable);
+                        .wrote(&tree, Partition::Node, added, memtable);
                     replayed += 1;
                 }
             }
@@ -7142,7 +7161,18 @@ impl Deployment {
 
     fn reclaim_journal(&self) -> StorageResult<()> {
         let Some(oplog) = &self.oplog else {
-            return self.persist();
+            // A consensus member's log is held until its effects are in
+            // tables: writing them out is what lets the log be truncated. A
+            // store whose writes no log holds has nothing a flush releases
+            // (its local journal holds only its own records), and a flush
+            // would only take the room a compaction then needs.
+            if self
+                .flushes_release_journal
+                .load(std::sync::atomic::Ordering::Acquire)
+            {
+                return self.persist();
+            }
+            return Ok(());
         };
         // Every entry below `covered` is in a table of every tree.
         let covered = self.persist_coverage_base()?;
@@ -7207,7 +7237,10 @@ impl Deployment {
                     CONSENSUS_LOG_MARKER,
                     crate::engine::promise::format_incarnation(incarnation).as_bytes(),
                     &self.footprints,
-                )
+                )?;
+                self.flushes_release_journal
+                    .store(true, std::sync::atomic::Ordering::Release);
+                Ok(())
             }
         }
     }
@@ -7832,6 +7865,14 @@ impl Deployment {
         &self.capacity
     }
 
+    /// Test hook: hold the flush monitor between passes until the guard
+    /// drops, so no memtable is sealed or queued for a flush meanwhile.
+    /// `None` once the engine stopped its flush manager.
+    #[cfg(test)]
+    pub(crate) fn hold_flush_monitor(&self) -> Option<crate::engine::flush::MonitorHoldGuard> {
+        self.flush_manager.as_ref().map(FlushManager::hold_monitor)
+    }
+
     /// Refresh the capacity report from the owned footprints (an endpoint
     /// without a hard limit by walking its folder). Side effects:
     /// severity-transition logs and gauges, and (when the endpoint strategy
@@ -7912,7 +7953,7 @@ impl Deployment {
         let (added, memtable) = tree.apply_batch(build(seqno), seqno)?;
         self.coordinator
             .flush_trigger()
-            .wrote(part, added, memtable);
+            .wrote(tree, part, added, memtable);
         self.write_taps.wrote(TreeId::system(part), [key]);
         if let Some(cache) = &self.tiered_cache {
             cache.remove(TreeId::system(part), key);
@@ -8828,7 +8869,7 @@ impl StorageEngine {
         let (added, memtable) = tree.apply_batch(build(seqno), seqno)?;
         self.coordinator
             .flush_trigger()
-            .wrote(part, added, memtable);
+            .wrote(tree, part, added, memtable);
         Ok(())
     }
 
@@ -10286,7 +10327,15 @@ impl Deployment {
         barrier: bool,
     ) -> StorageResult<()> {
         let lock = tree.get_flush_lock();
-        if tree.rotate_memtable().is_some() {
+        // The newest memtable this persist writes, sealed before the journal
+        // sync below covers it. A writer may seal a newer one meanwhile (the
+        // write path seals without the flush lock); its entries may be
+        // journaled after the sync, so it waits for the next flush.
+        let sealed_before = tree.seal_active_memtable(u64::MAX);
+        let through = tree.seal_active_memtable(1);
+        if through != sealed_before {
+            // A memtable was sealed between the two looks: by this persist,
+            // or by a writer it then writes out.
             self.memtable_flushes
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
@@ -10296,9 +10345,41 @@ impl Deployment {
         if let Some(local) = &self.local_journal {
             local.sync()?;
         }
-        if tree.flush(&lock, 0)?.is_some() {
-            // A new table may need compacting.
-            self.compaction_wake.notify();
+        if let Some(through) = through {
+            // In portions, the oldest sealed memtables that fit the room on
+            // the endpoint level 0 lands on: a set larger than that room
+            // still reaches tables, one portion after another. Every portion
+            // writes at least one memtable or fails, so this ends.
+            let mut flushed = false;
+            let portions = (|| -> StorageResult<()> {
+                loop {
+                    let room = crate::engine::flush::flush_room(&self.footprints, tree);
+                    let written = match tree.flush_oldest_within(&lock, 0, room, through) {
+                        Ok(written) => written,
+                        Err(e) => {
+                            let e = StorageError::from(e);
+                            if !e.is_out_of_room() {
+                                return Err(e);
+                            }
+                            self.make_room_for_flush(tree)?;
+                            // The oldest memtable alone, the least a flush
+                            // can write.
+                            tree.flush_oldest_within(&lock, 0, 0, through)
+                                .map_err(|e| self.refused_flush(tree, e.into()))?
+                        }
+                    };
+                    if written.is_none() {
+                        return Ok(());
+                    }
+                    flushed = true;
+                }
+            })();
+            if flushed {
+                // A new table may need compacting, also when a later portion
+                // then failed: compacting it may be what gives the room back.
+                self.compaction_wake.notify();
+            }
+            portions?;
         }
         if barrier {
             // The barrier: this flush and every one the flush workers left
@@ -10308,6 +10389,48 @@ impl Deployment {
             tree.persist_flushes()?;
         }
         Ok(())
+    }
+
+    /// A flush of `tree` was refused for room on the endpoint its level-0
+    /// tables land on: when that endpoint evicts by cascade, move data off it
+    /// now, at whatever fill, since the flush cannot wait for the 95% mark.
+    /// An endpoint that only refuses is left as it is.
+    fn make_room_for_flush<T: AbstractTree + ?Sized>(&self, tree: &T) -> StorageResult<()> {
+        let (folder, _) = tree.tree_config().tables_folder_for_level(0);
+        let Some(footprint) = self.footprints.for_path(&folder) else {
+            return Ok(());
+        };
+        let evicts = self.endpoints.iter().any(|endpoint| {
+            endpoint.id == footprint.id()
+                && endpoint.hard_limit_strategy
+                    == crate::engine::config::HardLimitStrategy::CascadeEvict
+        });
+        if evicts {
+            self.cascade_evict_endpoint(footprint.id())?;
+        }
+        Ok(())
+    }
+
+    /// A flush of `tree`'s oldest memtable refused for room even after
+    /// [`Self::make_room_for_flush`]: the typed refusal naming the endpoint
+    /// level 0 lands on, or `error` as it came when no hard limit refused it.
+    fn refused_flush<T: AbstractTree + ?Sized>(
+        &self,
+        tree: &T,
+        error: StorageError,
+    ) -> StorageError {
+        if !error.is_out_of_room() {
+            return error;
+        }
+        let (folder, _) = tree.tree_config().tables_folder_for_level(0);
+        match self.footprints.for_path(&folder) {
+            Some(footprint) => StorageError::CapacityExhausted {
+                endpoint_id: footprint.id().to_string(),
+                used_bytes: footprint.charged(),
+                hard_limit_bytes: footprint.limit(),
+            },
+            None => error,
+        }
     }
 
     /// Journal a proposal without applying it, leaving the journal as its

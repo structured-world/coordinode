@@ -3526,3 +3526,182 @@ fn a_served_snapshot_keeps_a_closed_positions_ceiling() {
     let one = engine.commit_ceiling_through(1).expect("ceiling");
     assert!(one >= first && one < served, "position 1 reads {one}");
 }
+
+/// Bytes no codec shrinks, so a table is as large as the rows it holds.
+fn unshrinkable(len: usize, seed: u64) -> Vec<u8> {
+    let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+    (0..len)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state.to_le_bytes()[0]
+        })
+        .collect()
+}
+
+/// A Hot endpoint at the smallest limit, 8 MiB, with its default recovery
+/// reserve, under cascade eviction above an uncapped Cold one, with no flush
+/// worker: the monitor seals memtables and nothing writes them out but the
+/// caller.
+fn hot_at_its_least(dir: &Path) -> StorageConfig {
+    let mut config = StorageConfig::with_endpoints(vec![
+        EndpointConfig::new(
+            "hot",
+            dir.join("hot"),
+            Media::Nvme,
+            Durability::Durable,
+            Tier::Hot,
+        )
+        .with_hard_limit_bytes(8 << 20)
+        .with_hard_limit_strategy(crate::engine::config::HardLimitStrategy::CascadeEvict),
+        EndpointConfig::new(
+            "cold",
+            dir.join("cold"),
+            Media::Hdd,
+            Durability::Durable,
+            Tier::Cold,
+        ),
+    ]);
+    config.flush_workers = 0;
+    config
+}
+
+/// Rows of 16 KiB: 768 of them hold 12 MiB, half again Hot's limit.
+const ROWS_PAST_HOT: u64 = 768;
+
+fn row_key(row: u64) -> Vec<u8> {
+    format!("node:1:{row:06}").into_bytes()
+}
+
+fn row_value(row: u64) -> Vec<u8> {
+    unshrinkable(16 * 1024, row)
+}
+
+/// Every accepted row reached a table and reads back with its value from the
+/// same store opened again; the rows compared.
+fn every_row_survives_reopen(dir: &Path) -> u64 {
+    let engine = StorageEngine::open(&hot_at_its_least(dir)).expect("reopen");
+    for row in 0..ROWS_PAST_HOT {
+        let value = engine.get(Partition::Node, &row_key(row)).expect("read");
+        assert_eq!(
+            value.as_deref(),
+            Some(row_value(row).as_slice()),
+            "row {row} after the reopen"
+        );
+    }
+    ROWS_PAST_HOT
+}
+
+/// Writes taken while the flushes fall behind reach tables on a Hot endpoint
+/// at its least limit with its default reserve, though the memtables waiting
+/// for a flush hold more than Hot can: twelve memtables of 1 MiB, each well
+/// inside Hot's room, wait sealed with nothing writing them out until the
+/// persist, which writes them in portions and evicts Hot's tables to Cold
+/// itself, in one call.
+#[test]
+fn memtables_sealed_past_hot_room_persist_and_survive_reopen() {
+    let dir = TempDir::new().expect("tempdir");
+    {
+        let engine = StorageEngine::open(&hot_at_its_least(dir.path())).expect("open");
+        let node = engine.tree(Partition::Node).expect("node tree");
+        let _held = engine.hold_flush_monitor().expect("the monitor runs");
+        for row in 0..ROWS_PAST_HOT {
+            engine
+                .put(Partition::Node, &row_key(row), &row_value(row))
+                .expect("every write is taken");
+            if (row + 1) % 64 == 0 {
+                node.rotate_memtable();
+            }
+        }
+        // Sealed at every 1 MiB, no memtable spans two portions; a write past
+        // its threshold may seal a portion into smaller memtables still.
+        assert_eq!(node.active_memtable().size(), 0, "all 12 MiB wait sealed");
+        assert!(
+            node.sealed_memtable_count() >= 12,
+            "each 1 MiB portion waits in a memtable of its own: {} sealed",
+            node.sealed_memtable_count()
+        );
+        let persisted = engine.persist();
+        assert!(
+            persisted.is_ok(),
+            "the sealed memtables never reached tables: {persisted:?}"
+        );
+        assert_eq!(node.sealed_memtable_count(), 0, "every portion landed");
+    }
+    let compared = every_row_survives_reopen(dir.path());
+    eprintln!("{compared} of {ROWS_PAST_HOT} rows read back with their values");
+}
+
+/// A persist whose oldest memtable alone does not fit the room left on an
+/// endpoint that only refuses ends with the typed refusal naming that
+/// endpoint, once, instead of retrying a flush that cannot land; the memtable
+/// stays sealed and nothing is lost.
+#[test]
+fn a_memtable_past_a_refusing_endpoints_room_is_refused_by_name() {
+    let dir = TempDir::new().expect("tempdir");
+    let mut config = StorageConfig::with_endpoints(vec![
+        EndpointConfig::new(
+            "hot",
+            dir.path().join("hot"),
+            Media::Nvme,
+            Durability::Durable,
+            Tier::Hot,
+        )
+        .with_hard_limit_bytes(8 << 20),
+    ]);
+    config.flush_workers = 0;
+    let engine = StorageEngine::open(&config).expect("open");
+    let node = engine.tree(Partition::Node).expect("node tree");
+    let hot = engine.footprints().get("hot").expect("hot is capped");
+    // Bypass the admission that would refuse these writes at the client
+    // ceiling: the memtable must hold more than the endpoint's room.
+    let room = hot.limit() - hot.charged();
+    let mut row = 0;
+    while node.active_memtable().size() <= room {
+        node.insert(row_key(row), row_value(row), engine.next_seqno());
+        row += 1;
+    }
+
+    let refused = engine.persist();
+    let Err(StorageError::CapacityExhausted { endpoint_id, .. }) = &refused else {
+        unreachable!("a memtable past the room must be refused by name: {refused:?}");
+    };
+    assert_eq!(endpoint_id, "hot");
+    assert_eq!(node.sealed_memtable_count(), 1, "the memtable stays sealed");
+}
+
+/// Writes taken while the monitor is held up reach tables on a Hot endpoint
+/// at its least limit with its default reserve: with nobody else sealing,
+/// each write that crosses the memtable threshold seals its memtable itself,
+/// so no memtable outgrows a portion Hot can take, and one persist lands
+/// them all.
+#[test]
+fn writes_gathered_while_the_monitor_lags_persist_and_survive_reopen() {
+    let dir = TempDir::new().expect("tempdir");
+    {
+        let engine = StorageEngine::open(&hot_at_its_least(dir.path())).expect("open");
+        let node = engine.tree(Partition::Node).expect("node tree");
+        {
+            let _held = engine.hold_flush_monitor().expect("the monitor runs");
+            for row in 0..ROWS_PAST_HOT {
+                engine
+                    .put(Partition::Node, &row_key(row), &row_value(row))
+                    .expect("every write is taken");
+            }
+            let threshold = engine.flush_thresholds.of(Partition::Node);
+            assert!(
+                node.active_memtable().size() <= threshold + 16 * 1024 + 1024,
+                "the active memtable outgrew its threshold: {} bytes",
+                node.active_memtable().size()
+            );
+            let persisted = engine.persist();
+            assert!(
+                persisted.is_ok(),
+                "the writes gathered while the monitor lagged never reached tables: {persisted:?}"
+            );
+        }
+    }
+    let compared = every_row_survives_reopen(dir.path());
+    eprintln!("{compared} of {ROWS_PAST_HOT} rows read back with their values");
+}
