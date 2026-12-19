@@ -120,7 +120,7 @@ dependencies = [
 
 [[package]]
 name = "coordinode-client"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "h2",
  "http-body",
