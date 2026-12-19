@@ -10116,16 +10116,12 @@ impl Deployment {
             .store(shard, std::sync::atomic::Ordering::Release);
     }
 
-    /// Report from a single cascade-eviction invocation.
-    ///
-    /// `compacted_partitions` counts the partition trees whose routing
-    /// referenced the saturated endpoint and for which a major
-    /// compaction was therefore triggered.
-    ///
     /// Trigger a cascade eviction for the named endpoint.
     ///
     /// For each non-Schema partition whose persisted routing references
-    /// `endpoint_id`, fire a major compaction on its tree. Major
+    /// `endpoint_id`, fire a major compaction on its tree, and on every
+    /// `STORAGE COLUMNAR` table's tree when the node partition's routing
+    /// does: a table lands where the node partition does. Major
     /// compaction pushes SSTs down through the LSM level hierarchy,
     /// and because per-LSM-level routing places the bottom levels on
     /// cooler endpoints, the net effect is to move data off the
@@ -10135,9 +10131,8 @@ impl Deployment {
     /// layer (the auto-trigger at 95% of `hard_limit_bytes`); the
     /// caller wires the detection loop.
     ///
-    /// Returns `Ok(report)` with the number of partitions touched,
-    /// even when zero (the named endpoint may not host any partition's
-    /// data).
+    /// Returns `Ok(report)` with the number of trees compacted, even
+    /// when zero (the named endpoint may hold no data of any tree).
     pub fn cascade_evict_endpoint(&self, endpoint_id: &str) -> StorageResult<CascadeReport> {
         run_cascade_evict(
             &self.endpoints,
@@ -12554,14 +12549,17 @@ impl<'a> StoredValue<'a> {
 
 /// Outcome of one cascade-eviction invocation.
 ///
-/// `compacted_partitions` is the number of partition trees on which
-/// a major compaction was fired in response to the eviction request.
-/// A value of zero means the named endpoint did not host any
-/// partition's data, which is a valid no-op (e.g. the operator named
-/// a hot-only endpoint but no partition had data flushed to it yet).
+/// `compacted_partitions` is the number of trees on which a major
+/// compaction was fired in response to the eviction request: partition
+/// trees whose routing uses the endpoint, and `STORAGE COLUMNAR` table
+/// trees when the node partition's routing does. A value of zero means
+/// the named endpoint held no data of any tree, which is a valid no-op
+/// (e.g. the operator named a hot-only endpoint but nothing had been
+/// flushed to it yet).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CascadeReport {
-    /// Count of partition trees whose major compaction was triggered.
+    /// Count of trees, partitions' and columnar tables', whose major
+    /// compaction was triggered.
     pub compacted_partitions: u32,
 }
 

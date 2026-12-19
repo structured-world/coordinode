@@ -756,19 +756,32 @@ fn a_cascade_moves_a_columnar_tables_tables_off_hot() {
         lsm_tree::AbstractTree::table_count(&engine.columnar_table_tree("metrics").unwrap())
     );
 
+    // Hot's room as its owned footprint counts it, the account its limit is
+    // held to: the cascade must give the table's bytes back there.
+    let hot = std::sync::Arc::clone(engine.footprints().get("hot").expect("hot is capped"));
+    let charged_before = hot.charged();
+
     engine.cascade_evict_endpoint("hot").unwrap();
 
     // The tables a compaction replaced go once no read holds them.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while bytes_under(&on_cold) < 4 << 20 {
+    // At least 4 MiB given back; a compaction's output on Hot meanwhile may
+    // raise the charge above where it started.
+    while hot.charged() + (4 << 20) > charged_before {
         assert!(
             std::time::Instant::now() < deadline,
-            "the cascade left the table on Hot: hot {} bytes, cold {} bytes",
+            "the cascade gave Hot no room back: charged {} of {charged_before} before, \
+             table files {} bytes on Hot, {} on Cold",
+            hot.charged(),
             bytes_under(&on_hot),
             bytes_under(&on_cold)
         );
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
+    assert!(
+        bytes_under(&on_cold) > 4 << 20,
+        "the table's rows are on Cold"
+    );
     assert_eq!(engine.columnar_scan("metrics", u64::MAX).unwrap().len(), 64);
 }
 
