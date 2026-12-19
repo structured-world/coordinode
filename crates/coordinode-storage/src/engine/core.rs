@@ -12057,6 +12057,20 @@ fn run_cascade_evict(
         }
     })?;
     let read_seqno = seqno.get();
+    // Whether `part`'s persisted routing places any of its levels on the
+    // endpoint; a partition with no routing record has nothing there.
+    let routed_there = |part: Partition| -> StorageResult<bool> {
+        let Some(bytes) = records
+            .get(routing_key_for(part), read_seqno)
+            .map_err(|e| StorageError::Io(format!("get routing {}: {e}", part.name())))?
+        else {
+            return Ok(false);
+        };
+        let bytes = crate::engine::revision::payload_of(&bytes)?;
+        let routing: crate::engine::routing::PartitionRouting = rmp_serde::from_slice(bytes)
+            .map_err(|e| StorageError::Io(format!("decode routing for {}: {e}", part.name())))?;
+        Ok(routing.endpoints_used().iter().any(|id| *id == endpoint_id))
+    };
 
     let mut compacted_partitions = 0u32;
     for (id, tree) in sets.list() {
@@ -12069,18 +12083,7 @@ fn run_cascade_evict(
         ) {
             continue;
         }
-        let key = routing_key_for(part);
-        let bytes = match records
-            .get(&key, read_seqno)
-            .map_err(|e| StorageError::Io(format!("get routing {}: {e}", part.name())))?
-        {
-            Some(b) => b,
-            None => continue,
-        };
-        let bytes = crate::engine::revision::payload_of(&bytes)?;
-        let routing: crate::engine::routing::PartitionRouting = rmp_serde::from_slice(bytes)
-            .map_err(|e| StorageError::Io(format!("decode routing for {}: {e}", part.name())))?;
-        if !routing.endpoints_used().iter().any(|id| *id == endpoint_id) {
+        if !routed_there(part)? {
             continue;
         }
         tracing::info!(
@@ -12096,6 +12099,28 @@ fn run_cascade_evict(
         tree.major_compact(64 * 1024 * 1024, gc_watermark(part))
             .map_err(|e| StorageError::Io(format!("major compact {}: {e}", part.name())))?;
         compacted_partitions += 1;
+    }
+
+    // A `STORAGE COLUMNAR` table lands where the node partition does and
+    // keeps the versions it keeps, so its tables take the same endpoint's
+    // room and leave it the same way.
+    #[cfg(feature = "columnar")]
+    if routed_there(Partition::Node)? {
+        for table in sets.table_trees() {
+            // Dropped since it was listed.
+            let Some(tree) = table.tree.upgrade() else {
+                continue;
+            };
+            tracing::info!(
+                endpoint = endpoint_id,
+                table = %table.id,
+                "cascade eviction: triggering major compaction"
+            );
+            let _maintenance = crate::engine::footprint::MaintenanceScope::enter();
+            tree.major_compact(64 * 1024 * 1024, gc_watermark(Partition::Node))
+                .map_err(|e| StorageError::Io(format!("major compact table {}: {e}", table.id)))?;
+            compacted_partitions += 1;
+        }
     }
 
     Ok(CascadeReport {

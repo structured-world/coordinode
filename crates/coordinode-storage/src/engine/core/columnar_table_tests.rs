@@ -678,6 +678,100 @@ fn a_table_with_a_lost_manifest_is_salvaged_at_open() {
     assert_eq!(engine.columnar_scan("trades", u64::MAX).unwrap().len(), 6);
 }
 
+/// The bytes of the files under `dir`, `0` when it does not exist.
+fn bytes_under(dir: &std::path::Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .map(|entry| {
+            let path = entry.path();
+            if path.is_dir() {
+                bytes_under(&path)
+            } else {
+                std::fs::metadata(&path).map_or(0, |meta| meta.len())
+            }
+        })
+        .sum()
+}
+
+/// A cascade off a full Hot endpoint moves a columnar table's tables too:
+/// a table lands where the node partition does, and its flushed tables take
+/// Hot's room like the partition's.
+#[test]
+fn a_cascade_moves_a_columnar_tables_tables_off_hot() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = StorageConfig::with_endpoints(vec![
+        EndpointConfig::new(
+            "hot",
+            dir.path().join("hot"),
+            Media::Nvme,
+            Durability::Durable,
+            Tier::Hot,
+        )
+        .with_hard_limit_bytes(8 << 20)
+        .with_hard_limit_strategy(crate::engine::config::HardLimitStrategy::CascadeEvict),
+        EndpointConfig::new(
+            "cold",
+            dir.path().join("cold"),
+            Media::Hdd,
+            Durability::Durable,
+            Tier::Cold,
+        ),
+    ]);
+    // No background compaction: what leaves Hot leaves through the cascade.
+    config.compaction_workers = 0;
+    let engine = StorageEngine::open(&config).unwrap();
+    // Four flushed tables of 1 MiB of rows no codec shrinks.
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    for table in 0..4u32 {
+        for row in 0..16u32 {
+            let value: Vec<u8> = (0..64 * 1024)
+                .map(|_| {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    state.to_le_bytes()[0]
+                })
+                .collect();
+            engine
+                .columnar_insert(
+                    "metrics",
+                    format!("row:{table:02}{row:04}").into_bytes(),
+                    value,
+                    engine.next_seqno(),
+                )
+                .unwrap();
+        }
+        engine.persist().unwrap();
+    }
+    let on_hot = table_dir(&dir.path().join("hot"), "metrics");
+    let on_cold = table_dir(&dir.path().join("cold"), "metrics");
+    let before = bytes_under(&on_hot);
+    assert!(
+        before > 4 << 20,
+        "the table's rows lie on Hot: hot {before} cold {} tables {}",
+        bytes_under(&on_cold),
+        lsm_tree::AbstractTree::table_count(&engine.columnar_table_tree("metrics").unwrap())
+    );
+
+    engine.cascade_evict_endpoint("hot").unwrap();
+
+    // The tables a compaction replaced go once no read holds them.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while bytes_under(&on_cold) < 4 << 20 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the cascade left the table on Hot: hot {} bytes, cold {} bytes",
+            bytes_under(&on_hot),
+            bytes_under(&on_cold)
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert_eq!(engine.columnar_scan("metrics", u64::MAX).unwrap().len(), 64);
+}
+
 #[test]
 fn drop_columnar_table_removes_it() {
     let dir = tempfile::tempdir().unwrap();
