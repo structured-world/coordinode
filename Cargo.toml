@@ -71,7 +71,7 @@ tantivy = { version = "0.27", default-features = false, features = [
 ] }
 # Stored full-text and encrypted stem tokens depend on the exact stems; the
 # search crate's stem-stability test fails when an update changes one.
-frostem = { version = "2", default-features = false, features = [
+frostem = { version = "3", default-features = false, features = [
     "arabic", "armenian", "danish", "dutch", "english", "finnish", "french",
     "german", "greek", "hungarian", "italian", "norwegian", "portuguese",
     "romanian", "russian", "spanish", "swedish", "tamil", "turkish", "ukrainian",
