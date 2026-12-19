@@ -18,18 +18,18 @@ const PROMPTLY: Duration = Duration::from_secs(5);
 
 /// Holds every read of a log segment while shut, counting the reads held.
 #[derive(Default)]
-struct Gate {
+pub(super) struct Gate {
     /// Whether it is shut, and how many reads it held so far.
     state: PlMutex<(bool, usize)>,
     changed: Condvar,
 }
 
 impl Gate {
-    fn shut(&self) {
+    pub(super) fn shut(&self) {
         self.state.lock().0 = true;
     }
 
-    fn open(&self) {
+    pub(super) fn open(&self) {
         self.state.lock().0 = false;
         self.changed.notify_all();
     }
@@ -47,7 +47,7 @@ impl Gate {
     }
 
     /// Wait until a read is held, for at most `PROMPTLY`.
-    fn wait_held(&self) -> bool {
+    pub(super) fn wait_held(&self) -> bool {
         let mut state = self.state.lock();
         let deadline = std::time::Instant::now() + PROMPTLY;
         while state.1 == 0 {
@@ -61,8 +61,8 @@ impl Gate {
 
 /// The standard file system, with every read of a log segment opened for
 /// reading only held at `gate`: a disk that answers those reads late.
-struct HeldReads {
-    gate: Arc<Gate>,
+pub(super) struct HeldReads {
+    pub(super) gate: Arc<Gate>,
 }
 
 impl Fs for HeldReads {

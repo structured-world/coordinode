@@ -72,6 +72,7 @@ fn received(engine: &StorageEngine, bytes: &[u8]) -> SnapshotData {
 
 // -- LogStore --
 
+mod pending_apply;
 mod segment_reads;
 
 #[tokio::test]

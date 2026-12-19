@@ -2251,9 +2251,9 @@ impl Drop for EngineWorkGuard {
     }
 }
 
-/// This node's Raft apply position, locked by the state machine for every
-/// batch it applies, so a partition can be copied or replaced at an exact
-/// log position with the applies paused.
+/// This node's Raft apply position, locked by the state machine while it
+/// applies entries that are ready, so a partition can be copied or replaced
+/// at an exact log position with the applies paused.
 pub struct RaftApplyGate {
     state: tokio::sync::Mutex<GateState>,
 }
@@ -2262,6 +2262,25 @@ struct GateState {
     applies: RaftApplyState,
     /// The last applied entry, whose log id a coverage base carries.
     last: Option<openraft::type_config::alias::LogIdOf<TypeConfig>>,
+}
+
+/// `input`, with the apply gate in `held` let go while it is not ready: an
+/// input waiting between whole entries (a log read, a later chunk) must not
+/// hold up a partition copied or replaced meanwhile. A ready input keeps the
+/// guard it has.
+async fn release_gate_while_pending<F: Future>(
+    input: F,
+    held: &mut Option<tokio::sync::MutexGuard<'_, GateState>>,
+) -> F::Output {
+    let mut input = core::pin::pin!(input);
+    core::future::poll_fn(|cx| {
+        let polled = input.as_mut().poll(cx);
+        if polled.is_pending() {
+            *held = None;
+        }
+        polled
+    })
+    .await
 }
 
 impl RaftApplyFence for RaftApplyGate {
@@ -2880,19 +2899,35 @@ impl RaftStateMachine<TypeConfig> for CoordinodeStateMachine {
             + OptionalSend,
     {
         let mut stream = entries;
-        // Held for the batch: a partition copied or replaced with the applies
-        // paused sees none of it half done.
-        let gate = Arc::clone(&self.gate);
-        let mut gate = gate.state.lock().await;
-        while let Some(item) = stream.next().await {
+        // Held while entries are ready, so a partition copied or replaced with
+        // the applies paused sees none of them half done; let go only between
+        // whole entries, while the next one is not ready yet.
+        let owner = Arc::clone(&self.gate);
+        let mut held = None;
+        while let Some(item) = release_gate_while_pending(stream.next(), &mut held).await {
             let (entry, responder) = item?;
             #[cfg(feature = "stage-timing")]
             coordinode_storage::stage_timing::trace::mark(entry.log_id.index, "committed", 0);
             if let Some(written) = &mut self.log_written {
                 let index = entry.log_id.index;
-                // A closed sender means the log is gone; nothing waits then.
-                let _ = written.wait_for(|w| w.is_some_and(|w| w >= index)).await;
+                // Let go only when the entry is not written yet: the runtime's
+                // budget can end a wait on a value already there, and that is
+                // no reason to give the gate up. A closed sender means the log
+                // is gone; nothing waits then.
+                let _ = written
+                    .wait_for(|w| {
+                        let ready = w.is_some_and(|w| w >= index);
+                        if !ready {
+                            held = None;
+                        }
+                        ready
+                    })
+                    .await;
             }
+            let gate = match &mut held {
+                Some(guard) => guard,
+                None => held.insert(owner.state.lock().await),
+            };
             // Apply time of one entry: the last stage between a commit and
             // its writer's answer.
             let applying = std::time::Instant::now();
