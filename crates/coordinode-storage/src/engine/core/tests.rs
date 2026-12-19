@@ -3671,6 +3671,46 @@ fn a_memtable_past_a_refusing_endpoints_room_is_refused_by_name() {
     assert_eq!(node.sealed_memtable_count(), 1, "the memtable stays sealed");
 }
 
+/// A store bound to a consensus log flushes to release that log, however it
+/// came to be bound: by the bind itself, by a bind that finds the same
+/// binding already there, or by the marker an open finds.
+#[test]
+fn a_consensus_binding_makes_flushes_release_the_log() {
+    use std::sync::atomic::Ordering;
+    let dir = TempDir::new().expect("tempdir");
+    let config = StorageConfig::with_endpoints(vec![EndpointConfig::new(
+        "ep",
+        dir.path(),
+        Media::Nvme,
+        Durability::Durable,
+        Tier::Hot,
+    )]);
+    {
+        let engine = StorageEngine::open(&config).expect("open");
+        assert!(
+            !engine.flushes_release_journal.load(Ordering::Acquire),
+            "an unbound store's flushes release no log"
+        );
+        engine.bind_consensus_log(&[5u8; 16]).expect("bind");
+        assert!(engine.flushes_release_journal.load(Ordering::Acquire));
+
+        // The same binding found already there.
+        engine
+            .flushes_release_journal
+            .store(false, Ordering::Release);
+        engine.bind_consensus_log(&[5u8; 16]).expect("bind again");
+        assert!(
+            engine.flushes_release_journal.load(Ordering::Acquire),
+            "a bind that finds its own binding leaves the store bound"
+        );
+    }
+    let engine = StorageEngine::open(&config).expect("reopen");
+    assert!(
+        engine.flushes_release_journal.load(Ordering::Acquire),
+        "the open reads the binding"
+    );
+}
+
 /// Writes taken while the monitor is held up reach tables on a Hot endpoint
 /// at its least limit with its default reserve: with nobody else sealing,
 /// each write that crosses the memtable threshold seals its memtable itself,

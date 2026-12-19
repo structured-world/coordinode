@@ -2423,11 +2423,15 @@ impl Deployment {
         };
         engine.drain_local_journal()?;
         // A store whose log is a consensus log releases it as its tables
-        // land. A store without an endpoint that can hold a log has none.
-        if matches!(
-            engine.consensus_binding(),
-            Ok(ConsensusBinding::Bound(_) | ConsensusBinding::Unnamed)
-        ) {
+        // land. A store without an endpoint that can hold a log has none; a
+        // marker that cannot be read fails the open rather than be taken as
+        // no binding.
+        if engine.endpoints.iter().any(|ep| ep.is_oplog_eligible())
+            && matches!(
+                engine.consensus_binding()?,
+                ConsensusBinding::Bound(_) | ConsensusBinding::Unnamed
+            )
+        {
             engine
                 .flushes_release_journal
                 .store(true, std::sync::atomic::Ordering::Release);
@@ -7226,10 +7230,12 @@ impl Deployment {
             ));
         }
         match self.consensus_binding()? {
-            ConsensusBinding::Bound(bound) if bound == *incarnation => Ok(()),
-            ConsensusBinding::Bound(_) => Err(StorageError::InvalidConfig(
-                "the consensus log is bound to another store incarnation".into(),
-            )),
+            ConsensusBinding::Bound(bound) if bound == *incarnation => {}
+            ConsensusBinding::Bound(_) => {
+                return Err(StorageError::InvalidConfig(
+                    "the consensus log is bound to another store incarnation".into(),
+                ));
+            }
             ConsensusBinding::Unbound | ConsensusBinding::Unnamed => {
                 crate::engine::promise::replace_file(
                     &*self.fs,
@@ -7238,11 +7244,12 @@ impl Deployment {
                     crate::engine::promise::format_incarnation(incarnation).as_bytes(),
                     &self.footprints,
                 )?;
-                self.flushes_release_journal
-                    .store(true, std::sync::atomic::Ordering::Release);
-                Ok(())
             }
         }
+        // Bound, whether by this call or before it: the log's tables release it.
+        self.flushes_release_journal
+            .store(true, std::sync::atomic::Ordering::Release);
+        Ok(())
     }
 
     /// Whether this store's log is bound to a consensus group, and the store

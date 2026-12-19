@@ -984,8 +984,10 @@ Room is reserved before anything grows, under one account per endpoint:
   retention window; segments a rebuild from the newest local checkpoint needs are
   kept. Any refusal also asks the background flusher to flush every memtable
   holding data, so the journal they hold comes back without waiting for their
-  size or age. A store without a journal of its own has nothing such a flush
-  gives back, so its refusals do not flush: the room stays for compaction. On an endpoint with a limit, journal segments (the
+  size or age. A store whose writes neither a journal of its own nor a
+  consensus log holds has nothing such a flush gives back, so its refusals do
+  not flush: the room stays for compaction. A replicated member flushes, since
+  that is what lets its consensus log be truncated. On an endpoint with a limit, journal segments (the
   consensus log's too) are at most a sixteenth of the limit (at least 1 MiB), so
   space comes back a segment at a time.
 - **The store's own work uses the reserve.** Flushes and the store's recovery
@@ -999,7 +1001,7 @@ Room is reserved before anything grows, under one account per endpoint:
   64 KiB) rather than `write_buffer_mb`, so its table usually fits in the
   reserve. The write that crosses that size seals the memtable itself, so a
   flusher that falls behind cannot let one memtable grow without bound.
-  Without a journal, the background flusher stops short of compaction's
+  On such a store, with neither log, the background flusher stops short of compaction's
   room: below the client ceiling a flush writes no more than is left under
   it (the oldest memtable alone when it is larger), and once the endpoint
   holds that much and the partition has tables to compact, flushes wait for
