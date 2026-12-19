@@ -1473,11 +1473,14 @@ fn trigger_fail_fast_on_capacity_exhausted() {
 /// because the files compaction removed gave their space back.
 ///
 /// Deletes produce tombstones which still occupy space; only compaction
-/// physically reclaims it, and the footprint follows the files.
+/// physically reclaims it, and the footprint follows the files. No
+/// background compaction runs: one that kept up with the rewrites would fold
+/// them away as they land and the endpoint would never fill, so the space
+/// comes back only by the compaction this test fires.
 #[test]
 fn writes_resume_after_compaction_frees_space() {
     let dir = TempDir::new().expect("tempdir");
-    let config = StorageConfig::with_endpoints(vec![capped("ep", dir.path(), ROOMY)]);
+    let config = quiet_capped("ep", dir.path(), ROOMY);
     let engine = StorageEngine::open(&config).expect("open");
 
     // Rewrite the SAME 100 keys round after round until refused: every
