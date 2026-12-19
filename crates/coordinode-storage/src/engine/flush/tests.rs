@@ -323,29 +323,52 @@ fn a_sealed_backlog_leaves_a_small_active_memtable_alone() {
     let small = tree.insert(b"small", b"v", seqno.next()).1;
     let threshold = small + 64;
 
-    // No worker takes the queued flushes, so the backlog stays.
-    let (mgr, wake) = start(&trees, &gc_watermark, threshold, 0, 0);
-    for _ in 0..10 {
-        wake.notify();
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    let sealed = tree.sealed_memtable_count();
-    let active = tree.active_memtable().size();
+    // One monitor pass over the tree, with the queue it sends flushes to.
+    let (sender, queue) = flume::bounded(8);
+    let cfg = FlushMonitorConfig {
+        sender,
+        gc_watermarks: GcWatermarks::uniform(&gc_watermark),
+        thresholds: uniform(threshold),
+        max_memtable_age_secs: 0,
+        shutdown: Arc::new(AtomicBool::new(false)),
+        wake: Arc::new(Wake::default()),
+        pressure: MemtablePressure {
+            budget: Arc::new(lsm_tree::WriteBufferBudget::default()),
+            thresholds: crate::engine::config::BackpressureLimits::default().memtable_thresholds(),
+            tier: Arc::new(AtomicU8::new(0)),
+        },
+        tables: None,
+        footprints: crate::engine::footprint::Footprints::default(),
+    };
+    let now = std::time::Instant::now();
+    let mut state = TreeState::new(now);
+    let pass = |state: &mut TreeState| {
+        consider_tree(
+            &tree,
+            Partition::Node,
+            state,
+            || (FlushSource::Table("node".into()), 0),
+            now,
+            &cfg,
+            false,
+            &mut None,
+        );
+    };
 
-    // Past the threshold the monitor seals it: it ran all along.
-    let trigger = FlushTrigger::new(Arc::clone(&wake), uniform(threshold));
-    let (added, memtable) = tree.insert(b"large", vec![7u8; 128], seqno.next());
-    trigger.wrote(Partition::Node, added, memtable);
-    let sealed_past_threshold = flushed_within_deadline(|| tree.sealed_memtable_count() == 7);
-    drop(mgr);
-
+    pass(&mut state);
     assert_eq!(
-        (sealed, active),
+        (tree.sealed_memtable_count(), tree.active_memtable().size()),
         (6, small),
         "the small active memtable stays active"
     );
-    assert!(
-        sealed_past_threshold,
+    assert!(queue.try_recv().is_ok(), "the sealed memtables are queued");
+
+    // Past its threshold the same pass seals it.
+    tree.insert(b"large", vec![7u8; 128], seqno.next());
+    pass(&mut state);
+    assert_eq!(
+        (tree.sealed_memtable_count(), tree.active_memtable().size()),
+        (7, 0),
         "the memtable past its threshold was sealed"
     );
 }
