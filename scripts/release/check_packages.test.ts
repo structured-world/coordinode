@@ -160,7 +160,7 @@ describe("client example lock", () => {
   const sha = "a".repeat(64);
 
   test("the exact qualified archive is accepted", () => {
-    checkClientLock(lock(client("1.0.0", sha)), "1.0.0", sha);
+    assert.doesNotThrow(() => checkClientLock(lock(client("1.0.0", sha)), "1.0.0", sha));
   });
 
   test("another archive under the same version is refused", () => {

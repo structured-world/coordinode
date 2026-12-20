@@ -146,7 +146,10 @@ test("the required check passes the whole release run", () => {
   const { downloaded, out } = dirs();
   releaseRun(downloaded);
 
-  requiredCheck(downloaded, out);
+  assert.doesNotThrow(() => requiredCheck(downloaded, out));
+  // Every measurement of the release matrix is written for publication.
+  assert.equal(readdirSync(join(out, "vector", SIFT)).length, 4);
+  assert.equal(readdirSync(join(out, "vector", GLOVE)).length, 2);
 });
 
 test("a report of another revision in a rightly named artifact fails", () => {
