@@ -2261,10 +2261,16 @@ pub fn holds_values_as(
     // Sorted and distinct, as every expansion gives them.
     let wanted = coordinode_modality::index::charged_tuples(values, &mut wanting)?;
     let interpretation = index.interpretation(field_of);
-    let mut membership = if candidate {
-        crate::index::membership::CatalogMembership::candidates(engine)
-    } else {
-        crate::index::membership::CatalogMembership::current(engine)
+    // The holder's labels are judged under the catalog of the view its
+    // record is read at: a catalog read anywhere else may miss a change of
+    // what a type implies that the record's view holds, or hold one it
+    // does not. A transaction straight on the engine reads the latest.
+    use crate::index::membership::CatalogMembership;
+    let mut membership = match (txn.snapshot(), candidate) {
+        (Some(at), true) => CatalogMembership::candidates_at(engine, at),
+        (Some(at), false) => CatalogMembership::at(engine, at),
+        (None, true) => CatalogMembership::candidates(engine),
+        (None, false) => CatalogMembership::current(engine),
     };
     let mut holds = |record: &coordinode_core::graph::node::NodeRecord| {
         if !membership.carries_named(record, &index.label)? {
