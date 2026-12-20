@@ -28,6 +28,8 @@ use coordinode_modality::{
     LocalNodeStore, NodeStore, PartState, StoreError,
 };
 use coordinode_storage::engine::core::StorageEngine;
+use coordinode_storage::engine::partition::Partition;
+use coordinode_storage::engine::pending::NodeScan;
 use coordinode_storage::engine::transaction::{CommitError, Transaction};
 
 use super::build::BackfillError;
@@ -73,6 +75,9 @@ pub(crate) struct Reconcile<'a> {
     /// Bytes one commit may hold: the rows it reads, the writes it stages
     /// and the label scratch it grows.
     pub page_bytes: u64,
+    /// The longest a page whose snapshot stands below the definitions it
+    /// places under waits for the commits holding it there.
+    pub lag_wait: std::time::Duration,
     /// Set when the process is closing.
     pub stop: Option<&'a core::sync::atomic::AtomicBool>,
 }
@@ -112,6 +117,33 @@ struct Placing {
 }
 
 impl Reconcile<'_> {
+    /// Wait for the commits a page of `scan` at `view` stays below, so the
+    /// next page's snapshot holds the definitions it places under: within
+    /// [`Self::lag_wait`] from the first lag until a page commits
+    /// (`deadline`), ending when the process closes.
+    fn await_view_past(
+        &self,
+        view: u64,
+        scan: NodeScan<'_>,
+        deadline: &mut Option<std::time::Instant>,
+    ) -> Result<(), BackfillError> {
+        use coordinode_storage::engine::pending::AwaitEnd;
+        static NEVER_STOPPED: core::sync::atomic::AtomicBool =
+            core::sync::atomic::AtomicBool::new(false);
+        let until = *deadline.get_or_insert_with(|| std::time::Instant::now() + self.lag_wait);
+        match self.engine.pending_commits().await_scan_complete_at(
+            view,
+            self.engine.view_scope(),
+            scan,
+            until,
+            self.stop.unwrap_or(&NEVER_STOPPED),
+        ) {
+            Ok(()) => Ok(()),
+            Err(AwaitEnd::Stopped) => Err(BackfillError::Stopped),
+            Err(AwaitEnd::TimedOut(_)) => Err(BackfillError::Contended),
+        }
+    }
+
     /// Place the postings and entries of every stored node of the shard
     /// whose labels the two interpretations disagree on, committing each
     /// page through `commit`. Returns the nodes placed.
@@ -146,6 +178,21 @@ impl Reconcile<'_> {
         let mut scratch_held = 0usize;
         let mut now: Vec<LabelId> = Vec::new();
         let mut then: Vec<LabelId> = Vec::new();
+        // What the pages read of the node rows: the shard's. A commit in
+        // flight whose one write is a node row outside them changes nothing a
+        // page reads, nor the catalog it judges them by; every other one is
+        // read above or waited for, as a build's pages do.
+        let node_trees = [
+            self.engine.tree_id(Partition::Node),
+            self.engine.tree_id(Partition::NodeHistory),
+        ];
+        let scan = NodeScan {
+            trees: &node_trees,
+            prefix: Some(&prefix),
+        };
+        // The end of the wait a page lagging its definitions takes, from its
+        // first lag until a page commits.
+        let mut lag_deadline: Option<std::time::Instant> = None;
         loop {
             if self
                 .stop
@@ -156,7 +203,9 @@ impl Reconcile<'_> {
             // Both arms read at a pinned snapshot: the page's nodes and the
             // catalog it judges them by are read at it.
             let mut txn = match self.oracle {
-                Some(oracle) => Transaction::begin(self.engine, Some(oracle), oracle.next()),
+                Some(oracle) => {
+                    Transaction::begin_for_scan(self.engine, Some(oracle), oracle.next(), scan)
+                }
                 None => Transaction::begin(self.engine, None, Timestamp::ZERO),
             };
             // One budget per page, of the configured bytes: the label scratch
@@ -182,7 +231,16 @@ impl Reconcile<'_> {
             )?;
             charge(defs.len() * core::mem::size_of::<Placing>())?;
             let mut placing: Vec<Placing> = Vec::with_capacity(defs.len());
+            // Each definition the page places under must be one its snapshot
+            // holds, the catalog it judges nodes by being read there: the
+            // page binds to the version of that read. One it holds otherwise
+            // either moved since the listing, read again, or was written by
+            // a commit the snapshot stands below, waited for.
+            let view = txn.snapshot().ok_or_else(|| {
+                StoreError::Invariant("a reconciliation page reads at no snapshot".into())
+            })?;
             let mut moved = false;
+            let mut lags = false;
             for def in defs {
                 let Some(part) = def
                     .selection
@@ -192,13 +250,25 @@ impl Reconcile<'_> {
                     continue;
                 };
                 let label = part.label;
-                let Some(version) = store.definition_version_as(&def)? else {
-                    moved = true;
+                let held = store
+                    .definition_versioned_at(view, def.id)?
+                    .filter(|(stored, _)| *stored == def);
+                let Some((_, version)) = held else {
+                    if store.definition_version_as(&def)?.is_some() {
+                        lags = true;
+                    } else {
+                        moved = true;
+                    }
                     break;
                 };
                 txn.bind_index_condition(&def.schema_key(), Some(version))
                     .map_err(StoreError::from)?;
                 placing.push(Placing { def, label });
+            }
+            if lags {
+                drop(txn);
+                self.await_view_past(view, scan, &mut lag_deadline)?;
+                continue;
             }
             if moved {
                 continue;
@@ -217,9 +287,6 @@ impl Reconcile<'_> {
             // Both interpretations of the catalog as the page's own snapshot
             // reads it, the one its nodes are read at: every fact a node is
             // judged by is of one committed state, never a mix.
-            let view = txn.snapshot().ok_or_else(|| {
-                StoreError::Invariant("a reconciliation page reads at no snapshot".into())
-            })?;
             let mut staged = || -> Result<_, BackfillError> {
                 let mut in_force =
                     CatalogMembership::at(self.engine, view).charged_to(&page_budget);
@@ -377,6 +444,7 @@ impl Reconcile<'_> {
                 continue;
             }
             conflicts = 0;
+            lag_deadline = None;
             placed += page_placed;
             if exhausted {
                 return Ok(placed);
@@ -466,8 +534,25 @@ impl Fold<'_> {
             let Some(version) = store.definition_version_as(&def)? else {
                 continue;
             };
+            // A step reads the index's entries and its definition, no node
+            // row: a commit in flight whose one effect is a node row of this
+            // namespace holds back neither its view nor its validation. Any
+            // other commit, an index entry or one of unknown effects among
+            // them, does.
+            let node_trees = [
+                self.engine.tree_id(Partition::Node),
+                self.engine.tree_id(Partition::NodeHistory),
+            ];
             let mut txn = match self.oracle {
-                Some(oracle) => Transaction::begin(self.engine, Some(oracle), oracle.next()),
+                Some(oracle) => Transaction::begin_for_scan(
+                    self.engine,
+                    Some(oracle),
+                    oracle.next(),
+                    NodeScan {
+                        trees: &node_trees,
+                        prefix: None,
+                    },
+                ),
                 None => Transaction::new(self.engine, None, Timestamp::ZERO, None),
             };
             txn.bind_index_condition(&def.schema_key(), Some(version))

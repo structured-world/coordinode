@@ -1400,14 +1400,10 @@ fn a_unique_build_judges_a_holder_by_the_catalog_of_its_own_view() {
     // A commit in flight in another namespace of the deployment: it holds
     // nothing of this namespace back, but a catalog read across the whole
     // deployment stays below it.
-    db.execute_cypher("CREATE NAMESPACE elsewhere")
+    let elsewhere = db
+        .engine()
+        .create_namespace("elsewhere")
         .expect("another namespace");
-    let elsewhere = coordinode_storage::engine::metadata::namespace_by_name(
-        db.engine().deployment(),
-        "elsewhere",
-    )
-    .expect("read the catalog")
-    .expect("the namespace");
     let pending = std::sync::Arc::clone(db.engine().pending_commits());
     let (held_at, unrelated) = pending
         .admit(

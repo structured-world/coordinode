@@ -20,7 +20,8 @@ use coordinode_modality::{
 
 use super::{
     BuildError, BuildPhase, Executed, GenerationId, IndexBuildOutcome, IndexBuildService, Shared,
-    begin, cannot_move_here, is_contention, move_attempts, next_token, terminal_outcome, text,
+    begin_catalog_move, cannot_move_here, is_contention, move_attempts, next_token,
+    terminal_outcome, text,
 };
 
 /// The longest a certification waiting for search indexes sleeps without a
@@ -84,7 +85,7 @@ impl IndexBuildService {
                 })
                 .collect();
             let committed = {
-                let mut txn = begin(env);
+                let mut txn = begin_catalog_move(env);
                 store
                     .put_certification_txn(&mut txn, &record, Some(version))
                     .map_err(text)?;
@@ -202,13 +203,16 @@ impl Shared {
     /// them.
     pub(super) fn fold_parts(&self) {
         let env = self.env.as_ref();
+        // Copied before the fold runs: a guard held through it would hold up
+        // a retune of the configuration for as long as the fold takes.
+        let config = *self.config.read();
         let folded = crate::index::reconcile::Fold {
             engine: env.engine(),
             oracle: env.oracle(),
             stop: Some(&self.stopping),
             registry: Some(env.registry()),
-            page: self.config.read().fold_page,
-            page_bytes: self.config.read().maintenance_page_bytes,
+            page: config.fold_page,
+            page_bytes: config.maintenance_page_bytes,
         }
         .run(&mut |txn| env.commit_page(txn));
         match folded {
@@ -244,14 +248,18 @@ impl Shared {
             return Ok(Some(Refusals::default()));
         }
         let fields = env.fields()?;
+        // Copied before the pass runs: a guard held through it would hold up
+        // a retune of the configuration for as long as the pass takes.
+        let config = *self.config.read();
         let placed = crate::index::reconcile::Reconcile {
             engine: env.engine(),
             oracle: env.oracle(),
             interner: &fields,
             shard_id: env.shard_id(),
             operation: generation,
-            page: self.config.read().reconcile_page,
-            page_bytes: self.config.read().maintenance_page_bytes,
+            page: config.reconcile_page,
+            page_bytes: config.maintenance_page_bytes,
+            lag_wait: config.older_transactions_wait,
             stop: Some(&self.stopping),
         }
         .run(&mut |txn| env.commit_page(txn));
@@ -422,7 +430,7 @@ impl Shared {
             let token = next_token();
             record.state = BuildState::Running { executor: token };
             let committed = {
-                let mut txn = begin(env);
+                let mut txn = begin_catalog_move(env);
                 store
                     .put_certification_txn(&mut txn, &record, Some(version))
                     .map_err(text)?;
@@ -499,7 +507,7 @@ impl Shared {
                 });
             }
             let committed = {
-                let mut txn = begin(env);
+                let mut txn = begin_catalog_move(env);
                 let mut withdrawn = refused.clone();
                 for label in labels {
                     if withdrawn.iter().any(|(l, _)| l == label) {
