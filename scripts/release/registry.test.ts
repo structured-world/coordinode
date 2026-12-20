@@ -1,11 +1,12 @@
 // A partial publication is resumable only with identical artifacts.
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, test } from "node:test";
-import { checkRegistered, checkVersions, mergedReleaseRevision, publicationRevision } from "./registry.ts";
+import { parse } from "smol-toml";
+import { checkRegistered, checkVersions, mergedReleaseRevision, publicationConfigs, publicationRevision } from "./registry.ts";
 
 function withDirectory(body: (directory: string) => void): void {
   const directory = mkdtempSync(join(tmpdir(), "coordinode-release-test-"));
@@ -15,6 +16,28 @@ function withDirectory(body: (directory: string) => void): void {
     rmSync(directory, { recursive: true, force: true });
   }
 }
+
+test("the server can publish a release only after the registry upload phase", () => {
+  // The client is independent of the server and can come later in package order.
+  withDirectory((directory) => {
+    const root = join(import.meta.dirname, "../..");
+    publicationConfigs(root, directory);
+    const owners = (file: string, key: string) => {
+      const { workspace, package: packages } = parse(readFileSync(join(directory, file), "utf8")) as {
+        workspace: Record<string, unknown>;
+        package: { name: string; [key: string]: unknown }[];
+      };
+      return packages.filter((p) => p[key] ?? workspace[key]).map((p) => p.name).sort();
+    };
+    const inventory = parse(readFileSync(join(root, ".config/registry-packages.toml"), "utf8"));
+    assert.deepEqual(owners("registry-upload.toml", "publish"), (inventory.packages as string[]).sort());
+    assert.deepEqual(owners("github-release.toml", "publish"), []);
+    for (const key of ["git_tag_enable", "git_release_enable"]) {
+      assert.deepEqual(owners("registry-upload.toml", key), []);
+      assert.deepEqual(owners("github-release.toml", key), ["coordinode-server"]);
+    }
+  });
+});
 
 describe("release retry", () => {
   const pull = () => ({

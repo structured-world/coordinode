@@ -63,22 +63,36 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: node scripts/release/registry.ts eligible --checkout "$GITHUB_WORKSPACE"
-      - name: Require the source suite on this exact commit
+      - name: Require the source suite and release candidate checks
         if: steps.eligible.outputs.publish == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
+          SOURCE_COMMIT: ${{ steps.eligible.outputs.verified_commit }}
+          RELEASE_HEAD: ${{ steps.eligible.outputs.release_head }}
         run: |
           set -euo pipefail
-          revision="$(git rev-parse HEAD)"
-          run_id="$(gh run list --repo structured-world/coordinode --workflow ci.yml \
-            --commit "$revision" --limit 20 --json databaseId,event,headBranch \
-            --jq 'map(select(.headBranch == "main" and (.event == "push" or .event == "workflow_dispatch")))
-                  | first | .databaseId // empty')"
-          if [[ -z "$run_id" ]]; then
-            echo "Run CI on this main commit before publishing" >&2
-            exit 1
-          fi
-          gh run watch "$run_id" --repo structured-world/coordinode --exit-status
+          # A squash merge has a different SHA. Only the PR runs the full
+          # release suite and tests the packaged consumers.
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs?event=pull_request&head_sha=${RELEASE_HEAD:?}" |
+            jq -e --arg repo "$GITHUB_REPOSITORY" --arg head "$RELEASE_HEAD" '
+              [.workflow_runs[] | select(.head_sha == $head and .head_repository.full_name == $repo
+                and (.head_branch | startswith("release-plz-")))] as $runs |
+              ("ci.yml", "registry-check.yml", "hnsw-verification.yml") as $file |
+              ([$runs[] | select(.path == (".github/workflows/" + $file))] | max_by(.run_number)) as $run |
+              if $run.conclusion == "success" then $run.html_url
+              else error("Release head \($head): \($file) \($run.conclusion // $run.status // "missing")")
+              end'
+          for workflow in ci.yml hnsw-verification.yml; do
+            run_id="$(gh run list --repo "$GITHUB_REPOSITORY" --workflow "$workflow" \
+              --commit "${SOURCE_COMMIT:?}" --branch main --limit 20 --json databaseId,event \
+              --jq 'map(select(.event == "push" or .event == "workflow_dispatch"))
+                    | first | .databaseId // empty')"
+            if [[ -z "$run_id" ]]; then
+              echo "Missing $workflow on $SOURCE_COMMIT" >&2
+              exit 1
+            fi
+            gh run watch "$run_id" --repo "$GITHUB_REPOSITORY" --exit-status
+          done
       - name: Select the exact commit release-plz will publish
         if: steps.eligible.outputs.publish == 'true'
         env:
@@ -103,6 +117,8 @@ jobs:
           private-key: ${{ secrets.RELEASER_APP_PRIVATE_KEY }}
           permission-contents: write
           permission-pull-requests: read
+          # The verified commit can predate a workflow change on main.
+          permission-workflows: write
       # Authenticate even when reconciliation finds every version already uploaded.
       - name: Obtain the publication credential through OIDC
         if: steps.eligible.outputs.publish == 'true'
@@ -113,7 +129,7 @@ jobs:
         env:
           GIT_TOKEN: ${{ steps.app.outputs.token }}
           CARGO_REGISTRY_TOKEN: ${{ steps.crates.outputs.token }}
-        run: release-plz release --forge github --config .release-plz.toml --allow-dirty --no-verify
+        run: release-plz release --forge github --config target/registry-upload.toml --allow-dirty --no-verify
       - name: Verify every published checksum and a real registry consumer
         if: steps.eligible.outputs.publish == 'true'
         env:
@@ -122,6 +138,11 @@ jobs:
           node scripts/release/registry.ts verify --checkout "$GITHUB_WORKSPACE"
           node scripts/release/check_packages.ts --checkout "$GITHUB_WORKSPACE" \
             --source crates-io --consumer-toolchain stable
+      - name: Tag and release the verified packages
+        if: steps.eligible.outputs.publish == 'true'
+        env:
+          GIT_TOKEN: ${{ steps.app.outputs.token }}
+        run: release-plz release --forge github --config target/github-release.toml --allow-dirty --no-verify
       # The SBOM and license inventory of the graph a consumer installs from
       # crates.io, per toolchain, feature set and target, ship with the release,
       # with the preparation report linking each archive checksum to the CE

@@ -9,7 +9,9 @@ not registry libraries.
 
 The `Embedded registry packages` workflow tests the actual archives before a PR
 lands. `Release PLZ` runs on a push to main and publishes only a merged release
-PR after successful source CI on that exact commit. A manual retry on main
+PR. Before uploading any package it requires successful CI, registry
+qualification and HNSW verification on the final PR head, plus successful CI
+and HNSW verification on the exact merge commit. A manual retry on main
 can select the merged release PR; the workflow resolves its immutable merge
 commit, verifies that it belongs to main, and requires the same source-CI
 evidence. Release-PR preparation runs separately on
@@ -28,8 +30,8 @@ its registry baseline and semantic-version checks, except when any library's
 copy of the newest coordinated version is yanked: the libraries require each
 other exactly, so that release cannot be built as a baseline, and the calculation
 skips the API comparison for the set and says so in its log. Registry failures stop the
-calculation. Upload always uses the checked-in `.release-plz.toml`, never this
-derived configuration; the server tag does not establish a library upload.
+calculation. Upload targets come directly from the checked-in `.release-plz.toml`.
+The PR configuration has no effect on publication.
 
 `examples/embedded-quickstart` and `examples/rust-client` build from registry
 packages, as an application does, so they are not workspace members and
@@ -130,6 +132,10 @@ an arbitrary SHA. It checks the existing source-suite result; do not rerun that
 suite solely to retry registry authentication.
 
 GitHub App authentication is separate: the standalone CLI reads `GIT_TOKEN`.
+The publication token requests workflow write access for this repository so
+the app can tag the verified revision even if workflows changed on main.
+The pull request token omits that permission. The token for dispatching
+packages to the distribution repository requests only contents write access.
 Git tags, GitHub releases and subsequent registry versions are created only by
 release-plz.
 
@@ -140,8 +146,12 @@ Successful uploads are not repeated; missing packages remain required. An old
 server-only version is not a valid source revision for new library contents:
 prepare a new coordinated release PR instead.
 
-After upload, `registry.ts verify` checks every published checksum and the
-consumer runs again with a fresh Cargo home against crates.io itself. The
+Preflight derives both release-plz configurations from `.release-plz.toml`.
+The upload phase disables tags and GitHub releases because an independent
+library can follow the server in publication order. After upload,
+`registry.ts verify` checks every published checksum and the consumer runs again with a
+fresh Cargo home against crates.io itself. Only then does release-plz create
+the server tag and GitHub release with registry uploads disabled. The
 workflow retains its preparation report and consumer dependency graphs as
 artifacts, including failure evidence. A registered publisher or a no-op OIDC
 run alone does not prove a successful OIDC publication; verify an actual release

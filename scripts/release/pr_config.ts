@@ -68,8 +68,8 @@ export async function releasePrConfig(document: ReleaseConfig, names: string[], 
     if (!configured.has(pkg.name)) continue;
     const data = (await read(`crates/${pkg.name}`)) as CrateResponse | null;
     if (data === null) {
-      // This config calculates a PR only. Upload always uses the normal
-      // checked-in config; Git-only packages cannot be published.
+      // Only PR calculation uses this override. Upload targets still come
+      // from the checked-in configuration.
       pkg.git_only = true;
       pkg.publish = false;
       pkg.semver_check = false;

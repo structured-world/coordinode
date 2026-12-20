@@ -38,7 +38,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
-          ref: main
+          ref: refs/tags/${{ env.TAG_NAME }}
           fetch-depth: 1
 
       - name: Extract release notes for ${{ env.TAG_NAME }}
@@ -80,11 +80,8 @@ jobs:
       - uses: actions/checkout@v6
         with:
           submodules: recursive
-          # Build the tag, not the branch the run happened to start from.
-          # For a release event this is what checkout picks anyway; for a
-          # manual dispatch it is the difference between building the tagged
-          # tree and building whatever main holds right now.
-          ref: ${{ env.TAG_NAME }}
+          # A manual rebuild must resolve an existing release tag.
+          ref: refs/tags/${{ env.TAG_NAME }}
 
       - name: Install rustup
         uses: dtolnay/rust-toolchain@stable
@@ -171,7 +168,7 @@ jobs:
       - uses: actions/checkout@v6
         with:
           submodules: recursive
-          ref: ${{ env.TAG_NAME }}
+          ref: refs/tags/${{ env.TAG_NAME }}
 
       - name: Install rustup
         uses: dtolnay/rust-toolchain@stable
@@ -304,7 +301,7 @@ jobs:
       - uses: actions/checkout@v6
         with:
           submodules: recursive
-          ref: ${{ env.TAG_NAME }}
+          ref: refs/tags/${{ env.TAG_NAME }}
 
       - name: Install rustup
         uses: dtolnay/rust-toolchain@stable
@@ -334,10 +331,10 @@ jobs:
           mkdir -p "$BUILD/packaging"
           # Stage the binary as the canonical name expected by debian/rules.
           install -m 0755 target/release/coordinode "$BUILD/coordinode"
-          cp -r packaging/coordinode.service packaging/coordinode.conf \
+          cp packaging/coordinode.service packaging/coordinode.conf \
                 packaging/coordinode.sysusers packaging/coordinode.tmpfiles \
                 "$BUILD/packaging/"
-          cp -r packaging/deb/debian "$BUILD/"
+          cp -R packaging/deb/debian "$BUILD/"
           cp LICENSE README.md "$BUILD/"
           # Rewrite the placeholder changelog with the actual version.
           cat > "$BUILD/debian/changelog" <<CHANGELOG
@@ -386,6 +383,8 @@ jobs:
     needs: [build-rpm, build-deb]
     steps:
       - uses: actions/checkout@v6
+        with:
+          ref: refs/tags/${{ env.TAG_NAME }}
 
       - name: Repo metadata
         run: |
@@ -405,6 +404,7 @@ jobs:
           app-id: ${{ secrets.RELEASER_APP_ID }}
           private-key: ${{ secrets.RELEASER_APP_PRIVATE_KEY }}
           repositories: repo
+          permission-contents: write
 
       - name: Trigger repo publish
         env:
@@ -444,11 +444,7 @@ jobs:
       - uses: actions/checkout@v6
         with:
           submodules: recursive
-          # Build the tag, not the branch the run happened to start from.
-          # For a release event this is what checkout picks anyway; for a
-          # manual dispatch it is the difference between building the tagged
-          # tree and building whatever main holds right now.
-          ref: ${{ env.TAG_NAME }}
+          ref: refs/tags/${{ env.TAG_NAME }}
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3

@@ -3,7 +3,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
-import { parse } from "smol-toml";
+import { parse, stringify, type TomlTable } from "smol-toml";
 import { byCodeUnit } from "./order.ts";
 
 export type Read = (path: string) => Promise<unknown>;
@@ -65,6 +65,26 @@ export async function checkRegistered(report: Pick<Report, "packages">, read: Re
         "publish its first version from the prepared archive, add the trusted publisher, then rerun",
     );
   }
+}
+
+/** release-plz processes each package's tag immediately, even if an independent
+ * library still awaits upload. Keep the two effects on opposite sides of verification. */
+export function publicationConfigs(root: string, directory: string): void {
+  const source = parse(readFileSync(join(root, ".release-plz.toml"), "utf8")) as {
+    workspace: TomlTable;
+    package: TomlTable[];
+  };
+  const uploads = structuredClone(source);
+  for (const entry of [uploads.workspace, ...uploads.package]) {
+    entry.git_tag_enable = false;
+    entry.git_release_enable = false;
+  }
+  writeFileSync(join(directory, "registry-upload.toml"), stringify(uploads));
+  for (const entry of [source.workspace, ...source.package]) {
+    entry.publish = false;
+    entry.git_only = true;
+  }
+  writeFileSync(join(directory, "github-release.toml"), stringify(source));
 }
 
 interface Pull {
@@ -154,14 +174,20 @@ async function main(): Promise<void> {
     // before expensive preparation or checking an old server-only tag.
     const pulls = gh(`repos/structured-world/coordinode/commits/${source}/pulls`) as
       ({ number: number } & Pull)[];
-    const release = pulls.find((p) => p.merged_at !== null && p.head.ref.startsWith("release-plz-"));
+    const release = pulls.find(
+      (p) =>
+        p.merge_commit_sha === source && p.merged_at !== null &&
+        p.base.ref === "main" && p.head.ref.startsWith("release-plz-"),
+    );
     let publication = source;
     if (release !== undefined) {
       const pages = gh(`repos/structured-world/coordinode/pulls/${release.number}/commits`, "--paginate", "--slurp") as
         { sha: string }[][];
       const commits = pages.flat();
       if (commits.length === 0) throw new Error("merged release PR has no recorded commits");
-      publication = publicationRevision(root, source, commits[commits.length - 1].sha);
+      const releaseHead = commits[commits.length - 1].sha;
+      publication = publicationRevision(root, source, releaseHead);
+      output(`release_head=${releaseHead}\n`);
     }
     output(`publish=${release !== undefined}\npublication_commit=${publication}\nverified_commit=${source}\n`);
     console.log(`Merged release PR: ${release !== undefined ? "True" : "False"}`);
@@ -187,6 +213,7 @@ async function main(): Promise<void> {
     }
     await checkRegistered(report, request);
     await checkVersions(report, request, true);
+    publicationConfigs(root, join(root, "target"));
   } else {
     await checkVersions(report, request, false);
     report.registry_checksums_verified = true;
