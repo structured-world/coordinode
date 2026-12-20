@@ -1361,8 +1361,22 @@ fn a_build_behind_an_older_transaction_shows_the_wait() {
 /// fails its build, and the new index is withdrawn.
 #[test]
 fn a_build_outwaited_by_an_older_transaction_fails() {
+    use coordinode_storage::engine::partition::Partition;
+
     let env = env();
     env.put_user(1, "a@x");
+    // A commit in flight below the index's publication to the build's end,
+    // whose effects are not known: every move of the build reads below it.
+    let (_, unknown) = env
+        .engine
+        .pending_commits()
+        .admit_allocated(
+            || env.oracle.as_ref().expect("an oracle").next().as_raw(),
+            vec![(env.engine.tree_id(Partition::Node), b"unknown".to_vec())],
+            Vec::new(),
+            None,
+        )
+        .expect("hold a commit of unknown effects");
     let def = env.admit(
         IndexDescriptor::btree("user_email", "User", "email"),
         BuildFailure::Withdraw,
@@ -1377,6 +1391,7 @@ fn a_build_outwaited_by_an_older_transaction_fails() {
     builds.submit(def.generation).expect("submit");
     let outcome = builds.wait(def.generation, None).expect("wait");
     drop(older);
+    drop(unknown);
 
     assert!(
         matches!(
@@ -1387,6 +1402,14 @@ fn a_build_outwaited_by_an_older_transaction_fails() {
         "{outcome:?}"
     );
     assert!(env.stored(&def).is_none(), "the new index is withdrawn");
+    // Its name goes with it, though the withdrawal read below the binding.
+    assert_eq!(
+        LocalIndexStore::new(&env.engine)
+            .resolve_name("user_email")
+            .expect("resolve"),
+        None,
+        "the withdrawn index kept its name"
+    );
 }
 
 /// Raising the number of builds that run at once seats a waiting build
