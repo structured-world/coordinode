@@ -2486,8 +2486,15 @@ async fn a_member_runs_routed_commands_only_once_the_group_has_added_it() {
             )
             .await
         });
+        // A read a learner may serve itself, so only the admission tells the
+        // two phases apart.
         let statement = || RoutedStatement {
             transaction: None,
+            settings: coordinode_embed::replication::routing::RoutedSettings {
+                read_preference: Some(ReadPreference::Nearest),
+                read_concern: Some(coordinode_core::txn::read_concern::ReadConcernLevel::Local),
+                ..Default::default()
+            },
             ..in_transaction(draw_transaction_id(), "RETURN 1")
         };
         let router = || {
@@ -2500,8 +2507,8 @@ async fn a_member_runs_routed_commands_only_once_the_group_has_added_it() {
         };
 
         // Not added yet: the joiner serves its peers but runs nothing they
-        // route. Transport failures while it binds are retried, never taken
-        // for the refusal.
+        // route. Only a session that did not open while the joiner binds is
+        // tried again; any answer of the executor is the verdict.
         let deadline = Instant::now() + Duration::from_secs(60);
         let refusal = loop {
             match router().execute(statement()).await {
@@ -2510,11 +2517,12 @@ async fn a_member_runs_routed_commands_only_once_the_group_has_added_it() {
                 {
                     break message;
                 }
-                Ok(answer) => panic!("a joiner ran a routed command: {answer:?}"),
-                Err(other) => {
-                    assert!(Instant::now() < deadline, "never refused: {other:?}");
+                Err(DatabaseError::PeerUnreachable { message, .. }) => {
+                    assert!(Instant::now() < deadline, "never connected: {message}");
                     tokio::time::sleep(Duration::from_millis(100)).await;
                 }
+                Ok(answer) => panic!("a joiner ran a routed command: {answer:?}"),
+                Err(other) => panic!("refused otherwise than for its admission: {other:?}"),
             }
         };
         assert!(refusal.contains("no member"), "{refusal}");
@@ -2525,13 +2533,18 @@ async fn a_member_runs_routed_commands_only_once_the_group_has_added_it() {
             .unwrap();
         let joined = joining.await.expect("task").expect("joined");
         wait_until("the joiner installed the membership seating it", || {
-            joined.member().node().member_target(2).is_some()
+            joined
+                .member()
+                .node()
+                .admission()
+                .is_some_and(|admission| admission.admit_routed_command().is_ok())
         })
         .await;
-        router()
+        let answer = router()
             .execute(statement())
             .await
             .expect("a member runs the routed command");
+        assert_eq!(answer.rows, vec![vec![Value::Int(1)]]);
 
         joined.shutdown().await.unwrap();
         founder.shutdown().await.unwrap();
