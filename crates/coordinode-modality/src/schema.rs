@@ -960,12 +960,69 @@ fn counts_end(prefix: &[u8]) -> Vec<u8> {
     end
 }
 
+impl LocalSchemaStore<'_> {
+    /// The view a read of the catalog alone takes, pinned: complete, and not
+    /// below a commit in flight whose one effect is a node row, which changes
+    /// no definition. Every other commit in flight holds it below. For a
+    /// reader of definitions, bindings and implications that reads no node.
+    pub fn pin_catalog_view(
+        &self,
+    ) -> (
+        coordinode_storage::engine::StorageSnapshot,
+        Option<coordinode_storage::engine::coordinator::SnapshotPin>,
+    ) {
+        let node_trees = crate::node::LocalNodeStore::row_trees(self.engine);
+        self.engine
+            .pin_view_for_scan(coordinode_storage::engine::pending::NodeScan {
+                trees: &node_trees,
+                prefix: None,
+            })
+    }
+
+    /// The edge type schema `name` as the view at `snapshot` holds it, its
+    /// pointer and body read there. The caller holds the view.
+    fn load_edge_type_at(
+        &self,
+        snapshot: coordinode_storage::engine::StorageSnapshot,
+        name: &str,
+    ) -> StoreResult<Option<EdgeTypeSchema>> {
+        let pointer_key = encode_edge_type_current_revision_key(name);
+        let Some(revision) =
+            self.load_revision_pointer(&snapshot, &pointer_key, "edge type revision pointer")?
+        else {
+            return Ok(None);
+        };
+        let schema_key = encode_edge_type_schema_key(name, revision);
+        let Some(schema_bytes) =
+            self.engine
+                .snapshot_get(&snapshot, Partition::Schema, &schema_key)?
+        else {
+            return Err(StoreError::Decode {
+                kind: "edge type schema",
+                message: format!("pointer for '{name}' references missing revision {revision}"),
+            });
+        };
+        // A zero-length body is an existence marker with no declaration:
+        // callers see "no schema declared".
+        if schema_bytes.is_empty() {
+            return Ok(None);
+        }
+        EdgeTypeSchema::from_msgpack(&schema_bytes)
+            .map(Some)
+            .map_err(|e| StoreError::Decode {
+                kind: "edge type schema",
+                message: format!("decode failed for '{name}' rev {revision}: {e}"),
+            })
+    }
+}
+
 impl SchemaStore for LocalSchemaStore<'_> {
     fn load_label(&self, name: &str) -> StoreResult<Option<LabelSchema>> {
         // The pointer and the body it names are read from one complete
         // snapshot: a revision committing between two latest-state reads
         // could show its pointer and not yet its body.
-        self.load_label_at(self.engine.snapshot(), name)
+        let (view, _pin) = self.pin_catalog_view();
+        self.load_label_at(view, name)
     }
 
     fn save_label(&self, schema: &LabelSchema) -> StoreResult<()> {
@@ -1007,34 +1064,8 @@ impl SchemaStore for LocalSchemaStore<'_> {
 
     fn load_edge_type(&self, name: &str) -> StoreResult<Option<EdgeTypeSchema>> {
         // One snapshot for the pointer and the body, as in `load_label`.
-        let snapshot = self.engine.snapshot();
-        let pointer_key = encode_edge_type_current_revision_key(name);
-        let Some(revision) =
-            self.load_revision_pointer(&snapshot, &pointer_key, "edge type revision pointer")?
-        else {
-            return Ok(None);
-        };
-        let schema_key = encode_edge_type_schema_key(name, revision);
-        let Some(schema_bytes) =
-            self.engine
-                .snapshot_get(&snapshot, Partition::Schema, &schema_key)?
-        else {
-            return Err(StoreError::Decode {
-                kind: "edge type schema",
-                message: format!("pointer for '{name}' references missing revision {revision}"),
-            });
-        };
-        // Legacy zero-length idempotent existence marker predates DDL
-        // revisioning — surface as "no schema declared" to callers.
-        if schema_bytes.is_empty() {
-            return Ok(None);
-        }
-        EdgeTypeSchema::from_msgpack(&schema_bytes)
-            .map(Some)
-            .map_err(|e| StoreError::Decode {
-                kind: "edge type schema",
-                message: format!("decode failed for '{name}' rev {revision}: {e}"),
-            })
+        let (snapshot, _pin) = self.pin_catalog_view();
+        self.load_edge_type_at(snapshot, name)
     }
 
     fn save_edge_type(&self, schema: &EdgeTypeSchema) -> StoreResult<()> {
@@ -1075,7 +1106,11 @@ impl SchemaStore for LocalSchemaStore<'_> {
         // bare `schema:label:` prefix which yields one row per
         // historical revision).
         const POINTER_PREFIX: &[u8] = b"schema:current_revision:label:";
-        let iter = self.engine.prefix_scan(Partition::Schema, POINTER_PREFIX)?;
+        // The pointers and every body they name are read at one view.
+        let (view, _pin) = self.pin_catalog_view();
+        let iter = self
+            .engine
+            .snapshot_prefix_iter(&view, Partition::Schema, POINTER_PREFIX)?;
         let mut out = Vec::new();
         for guard in iter {
             let (key, _) = guard.into_inner()?;
@@ -1089,11 +1124,11 @@ impl SchemaStore for LocalSchemaStore<'_> {
             // one shot. Errors propagate (a corrupt body is a real
             // failure); a missing body would have been an Err inside
             // load_label too.
-            match self.load_label(name) {
+            match self.load_label_at(view, name) {
                 Ok(Some(schema)) => out.push(schema),
                 Ok(None) => {
-                    // Pointer existed but resolved to None — race
-                    // against a concurrent DROP LABEL. Skip silently.
+                    // A name bound without a declaration (revision 0)
+                    // carries no schema to list.
                 }
                 Err(e) => return Err(e),
             }
@@ -1103,7 +1138,11 @@ impl SchemaStore for LocalSchemaStore<'_> {
 
     fn list_edge_types(&self) -> StoreResult<Vec<EdgeTypeSchema>> {
         const POINTER_PREFIX: &[u8] = b"schema:current_revision:edge_type:";
-        let iter = self.engine.prefix_scan(Partition::Schema, POINTER_PREFIX)?;
+        // The pointers and every body they name are read at one view.
+        let (view, _pin) = self.pin_catalog_view();
+        let iter = self
+            .engine
+            .snapshot_prefix_iter(&view, Partition::Schema, POINTER_PREFIX)?;
         let mut out = Vec::new();
         for guard in iter {
             let (key, _) = guard.into_inner()?;
@@ -1113,12 +1152,11 @@ impl SchemaStore for LocalSchemaStore<'_> {
                 );
                 continue;
             };
-            match self.load_edge_type(name) {
+            match self.load_edge_type_at(view, name) {
                 Ok(Some(schema)) => out.push(schema),
                 Ok(None) => {
-                    // Either a pre-DDL idempotent existence marker
-                    // (zero-length body — `load_edge_type` returns
-                    // `None`) or a concurrent DROP. Skip.
+                    // An existence marker with a zero-length body: no
+                    // schema declared.
                 }
                 Err(e) => return Err(e),
             }

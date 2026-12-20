@@ -237,13 +237,16 @@ impl Shared {
     ) -> Result<Option<Refusals>, String> {
         let env = self.env.as_ref();
         let store = LocalSchemaStore::new(env.engine());
+        // The set's labels are read at one view of the catalog.
+        let (view, pin) = store.pin_catalog_view();
         let mut moves = false;
         for label in labels {
             moves |= store
-                .load_label(label)
+                .load_label_at(view, label)
                 .map_err(text)?
                 .is_some_and(|s| s.candidate_changes_implies());
         }
+        drop(pin);
         if !moves {
             return Ok(Some(Refusals::default()));
         }
@@ -306,7 +309,9 @@ impl Shared {
             // Read before what the indexes hold is: a change after the read
             // ends the wait below.
             let seen = waits.map(|w| w.map(HeldChanges::seen));
-            let (snapshot, _pin) = engine.pin_latest_snapshot();
+            // The carriers are read from the catalog alone: the types and
+            // the implications, no node.
+            let (snapshot, pin) = LocalSchemaStore::new(engine).pin_catalog_view();
             let mut carriers = |label: &str| -> Result<BothCarriers, StoreError> {
                 Ok((
                     label_carriers_in(engine, label, &mut CatalogMembership::at(engine, snapshot))?,
@@ -327,6 +332,8 @@ impl Shared {
                     None => Vec::new(),
                 },
             ];
+            // The view is not held through the wait below.
+            drop(pin);
             let Some(at) = unprepared.iter().position(|u| !u.is_empty()) else {
                 return Ok(true);
             };
@@ -354,9 +361,11 @@ impl Shared {
         let mut refused = Vec::new();
         let mut candidates = Vec::with_capacity(labels.len());
         let mut published = Vec::with_capacity(labels.len());
+        // The candidates of the set are read at one view of the catalog.
+        let (view, pin) = store.pin_catalog_view();
         for label in labels {
             let schema = store
-                .load_label(label)
+                .load_label_at(view, label)
                 .map_err(text)?
                 .filter(|s| s.candidate().is_some_and(|c| c.operation == generation));
             match schema.as_ref().and_then(|s| s.candidate_schema()) {
@@ -370,6 +379,7 @@ impl Shared {
                 )),
             }
         }
+        drop(pin);
         // The carriers of a type whose candidate changes what it implies
         // answer to the explicit constraints of the labels they come to carry.
         match coordinode_storage::engine::claims::evaluate::implication_violations(
@@ -473,12 +483,18 @@ impl Shared {
         let schemas = LocalSchemaStore::new(env.engine());
         let page_bytes = self.config.read().maintenance_page_bytes;
         let mut coupled = false;
+        // The set's labels are read at one view of the catalog.
+        let (view, pin) = schemas.pin_catalog_view();
         for label in labels {
-            coupled |= schemas.load_label(label).map_err(text)?.is_some_and(|s| {
-                s.candidate().is_some_and(|c| c.operation == generation)
-                    && s.candidate_changes_implies()
-            });
+            coupled |= schemas
+                .load_label_at(view, label)
+                .map_err(text)?
+                .is_some_and(|s| {
+                    s.candidate().is_some_and(|c| c.operation == generation)
+                        && s.candidate_changes_implies()
+                });
         }
+        drop(pin);
         let withdraw_all = |refused: &mut Vec<(String, String)>| {
             for label in labels {
                 if !refused.iter().any(|(l, _)| l == label) {
