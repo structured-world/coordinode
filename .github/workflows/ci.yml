@@ -11,10 +11,14 @@ on:
 # selection. Every case it leaves out, the release benchmarks included, runs
 # on the release PR alone (the release qualification jobs below).
 # Stop scheduling cases after a failure and let the matrix cancel its other
-# shards. Local nextest runs still collect all failures by default.
+# shards. Local nextest runs still collect all failures by default. A heavy
+# job that would start after another job of the run already failed stops
+# before its work (.github/actions/stop-after-failure), which reads the run's
+# jobs and so needs read access to Actions.
 
 permissions:
   contents: read
+  actions: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -133,6 +137,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
+      - uses: ./.github/actions/stop-after-failure
       - uses: dtolnay/rust-toolchain@stable
         with:
           # The coverage run reads its profiles with llvm-profdata and llvm-cov.
@@ -253,6 +258,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
+      - uses: ./.github/actions/stop-after-failure
       - uses: dtolnay/rust-toolchain@stable
       - name: Install protobuf compiler and mold
         run: |
@@ -280,6 +286,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
+      - uses: ./.github/actions/stop-after-failure
       - uses: dtolnay/rust-toolchain@stable
       - name: Install protobuf compiler and mold
         run: |
@@ -313,6 +320,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
+      - uses: ./.github/actions/stop-after-failure
       - uses: dtolnay/rust-toolchain@stable
       - name: Install protoc
         run: |
@@ -350,6 +358,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
+      - uses: ./.github/actions/stop-after-failure
       - name: Add the target to the toolchain
         run: rustup target add ${{ matrix.target }}
       - name: Install protobuf, and Rosetta for the Intel build
@@ -389,6 +398,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
+      - uses: ./.github/actions/stop-after-failure
       - uses: dtolnay/rust-toolchain@stable
       - name: Install protobuf compiler and mold
         run: |
@@ -491,6 +501,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
+      - uses: ./.github/actions/stop-after-failure
       - uses: dtolnay/rust-toolchain@stable
       - name: Install protoc
         # The release archive, checked against its published digest.
@@ -554,6 +565,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
+      - uses: ./.github/actions/stop-after-failure
       - name: Add the target to the toolchain
         run: rustup target add ${{ matrix.target }}
       - name: Install protobuf, and Rosetta for the Intel build
@@ -595,6 +607,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
+      - uses: ./.github/actions/stop-after-failure
       - uses: dtolnay/rust-toolchain@stable
       - name: Install protobuf compiler and mold (skip if present)
         run: |
@@ -630,6 +643,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
+      - uses: ./.github/actions/stop-after-failure
       - uses: dtolnay/rust-toolchain@stable
       - name: Install protobuf compiler and mold (skip if present)
         run: |
@@ -672,6 +686,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
+      - uses: ./.github/actions/stop-after-failure
       - uses: dtolnay/rust-toolchain@stable
       - name: Install protobuf compiler and mold
         run: |

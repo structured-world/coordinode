@@ -75,6 +75,8 @@ on:
 
 permissions:
   contents: read
+  # A cell reads its run's jobs to stop once the run has failed.
+  actions: read
 
 jobs:
   plan:
@@ -186,6 +188,10 @@ jobs:
           # satisfies the build.rs sentinel and the client compiles
           # against drifted bindings.
           submodules: recursive
+
+      # Called by the release qualification: a cell that would start once
+      # another job of the run has failed takes no bench host time.
+      - uses: ./.github/actions/stop-after-failure
 
       - name: Set up Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -478,8 +484,11 @@ jobs:
           fi
 
       - name: Upload the cell's results
+        # Only after the cell measured its whole matrix into the directory it
+        # cleared first. A cell that stopped earlier leaves the directory as
+        # checked out, holding results committed long ago, which must not be
+        # published as this revision's.
         uses: actions/upload-artifact@v4
-        if: always()
         with:
           name: bench-${{ github.event.pull_request.head.sha || github.sha }}-vector-${{ matrix.dataset }}-t${{ matrix.threads }}-s${{ matrix.shards }}
           # The whole directory, which holds this cell's results alone, so the

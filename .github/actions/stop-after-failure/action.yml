@@ -1,0 +1,38 @@
+name: Stop once this run has failed
+description: >-
+  Fail at once, before any heavy work, when another job of this run attempt
+  has already failed or timed out.
+# A matrix's fail-fast cancels only its own cells, and cancelling another job
+# would need write access to Actions, which code of a pull request does not
+# get. A job that would start after its run is already red does no work: it
+# fails naming the job that failed first, which keeps that failure the run's
+# first error and its verdict red. Only this run attempt is read, so another
+# revision's run and a rerun's earlier attempt change nothing here. A job
+# already running keeps running; its own test runner stops at its first
+# failure.
+runs:
+  using: composite
+  steps:
+    - name: No job of this run has failed
+      uses: actions/github-script@v9
+      with:
+        script: |
+          const jobs = await github.paginate(
+            github.rest.actions.listJobsForWorkflowRunAttempt,
+            {
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              run_id: context.runId,
+              attempt_number: Number(process.env.GITHUB_RUN_ATTEMPT),
+              per_page: 100,
+            },
+          );
+          const failed = jobs
+            .filter((job) => job.conclusion === 'failure' || job.conclusion === 'timed_out')
+            .sort((a, b) => String(a.completed_at).localeCompare(String(b.completed_at)));
+          if (failed.length > 0) {
+            const first = failed[0];
+            core.setFailed(
+              `not started: "${first.name}" already ${first.conclusion === 'timed_out' ? 'timed out' : 'failed'} in this run (${first.html_url})`,
+            );
+          }
