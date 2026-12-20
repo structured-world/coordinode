@@ -222,8 +222,16 @@ jobs:
         run: |
           rm -rf /tmp/cn-server-bench-* /tmp/cn-cluster-bench-* || true
 
-      # The cell builds nothing and reads no source: it runs the binary the
-      # run built on the datasets the host keeps.
+      # The cell builds nothing: it runs the binary the run built on the
+      # datasets the host keeps. Each report records the git state of its
+      # working directory (revision, clean tree), so the cell checks out the
+      # revision the binary was built from, without submodules.
+      - name: Checkout the measured revision
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.binary.outputs.revision }}
+          persist-credentials: false
+
       - name: Take the run's bench binary
         uses: actions/download-artifact@v4
         with:
@@ -287,9 +295,11 @@ jobs:
           # to the ef=200 point and underreports the tuned build by ~45%.
           EF_SWEEP="40,80,135,200,400"
           echo "::notice::vector $DATASET threads=$T shards=$S, mode = $( [ "$FULL_SWEEP" = "true" ] && echo full-sweep || echo lean ), ef sweep = $EF_SWEEP, subset = $SUBSET_SIZE"
-          # This cell's results only: the self-hosted work directory outlives
-          # the run.
-          rm -rf bench-results
+          # This cell's results only, outside the checkout: every report
+          # records the checkout's git state (revision, clean tree), which
+          # results written into tracked files would mark dirty.
+          RESULTS="$RUNNER_TEMP/bench-results"
+          rm -rf "$RESULTS"
 
           DS_DIR="$DATASET_ROOT/sift"
           GLOVE_DIR="$DATASET_ROOT/glove-100-angular"
@@ -334,7 +344,7 @@ jobs:
               --n-shards "$S" \
               --shard-routing "$SHARD_ROUTING" --route-top-m "$ROUTE_TOP_M" \
               --subset-size "$SUBSET_SIZE" \
-              --output bench-results
+              --output "$RESULTS"
             echo "::endgroup::"
 
             # SIFT M=24 probe: regression detector for M-scaling. A
@@ -354,7 +364,7 @@ jobs:
               --n-shards "$S" \
               --shard-routing "$SHARD_ROUTING" --route-top-m "$ROUTE_TOP_M" \
               --subset-size "$SUBSET_SIZE" \
-              --output bench-results
+              --output "$RESULTS"
             echo "::endgroup::"
 
             # RaBitQ diagnostic on SIFT-128 (manual only — padding path
@@ -374,7 +384,7 @@ jobs:
                 --n-shards "$S" \
                 --shard-routing "$SHARD_ROUTING" --route-top-m "$ROUTE_TOP_M" \
                 --subset-size "$SUBSET_SIZE" \
-                --output bench-results
+                --output "$RESULTS"
               echo "::endgroup::"
             fi
           fi
@@ -405,7 +415,7 @@ jobs:
                 --n-shards "$S" \
                 --shard-routing "$SHARD_ROUTING" --route-top-m "$ROUTE_TOP_M" \
                 --subset-size "$SUBSET_SIZE" \
-                --output bench-results
+                --output "$RESULTS"
               echo "::endgroup::"
             done
           fi
@@ -434,7 +444,7 @@ jobs:
                 --n-shards "$S" \
                 --shard-routing "$SHARD_ROUTING" --route-top-m "$ROUTE_TOP_M" \
                 --subset-size "$SUBSET_SIZE" \
-                --output bench-results
+                --output "$RESULTS"
               echo "::endgroup::"
             fi
 
@@ -477,7 +487,7 @@ jobs:
                 --n-shards "$S" \
                 --shard-routing "$SHARD_ROUTING" --route-top-m "$ROUTE_TOP_M" \
                 --subset-size "$SUBSET_SIZE" \
-                --output bench-results
+                --output "$RESULTS"
               echo "::endgroup::"
             done
           fi
@@ -488,7 +498,7 @@ jobs:
             sift) expected=2; [ "$FULL_SWEEP" = "true" ] && expected=$((expected + 2)) ;;
             glove) expected=1; [ "$FULL_SWEEP" = "true" ] && expected=$((expected + 5)) ;;
           esac
-          produced=$(find bench-results -name '*.json' | wc -l)
+          produced=$(find "$RESULTS" -name '*.json' | wc -l)
           echo "results: $produced of $expected"
           if [ "$produced" -ne "$expected" ]; then
             echo "::error::the cell wrote $produced of its $expected results"
@@ -497,15 +507,13 @@ jobs:
 
       - name: Upload the cell's results
         # Only after the cell measured its whole matrix into the directory it
-        # cleared first. A cell that stopped earlier leaves the directory as
-        # checked out, holding results committed long ago, which must not be
-        # published as this revision's.
+        # cleared first.
         uses: actions/upload-artifact@v4
         with:
           name: bench-${{ needs.binary.outputs.revision }}-vector-${{ matrix.dataset }}-t${{ matrix.threads }}-s${{ matrix.shards }}
           # The whole directory, which holds this cell's results alone, so the
           # artifact keeps their `vector/<dataset>/` paths.
-          path: bench-results/
+          path: ${{ runner.temp }}/bench-results/
           retention-days: 90
           if-no-files-found: error
 
@@ -514,7 +522,7 @@ jobs:
         # whatever a job leaves behind: the binary and the results go at the
         # end of every cell, a failed one included.
         if: always()
-        run: rm -rf target bench-results
+        run: rm -rf target "$RUNNER_TEMP/bench-results"
 
   probes:
     name: Vector manual probes
