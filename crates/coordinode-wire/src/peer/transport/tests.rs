@@ -442,6 +442,9 @@ async fn the_peer_name_without_a_node_identity_is_refused_not_served_as_a_client
     assert!(reached.accepted.is_none(), "no node identity, no admission");
 }
 
+/// A client offering TLS 1.2 alone.
+const TLS12_ONLY: &[&rustls::SupportedProtocolVersion] = &[&rustls::version::TLS12];
+
 /// The client profile speaks TLS 1.3 only, which client connections require:
 /// a client offering TLS 1.2 alone is refused, while the inter-node profile
 /// keeps its own versions.
@@ -458,7 +461,7 @@ async fn a_client_offering_only_tls_1_2_is_refused() {
         "client.example",
         Some(leaf(&ca, &["app.example"])),
         crate::peer::test_pki::Offer {
-            versions: &[&rustls::version::TLS12],
+            versions: TLS12_ONLY,
             alpn: vec![b"h2".to_vec()],
         },
     )

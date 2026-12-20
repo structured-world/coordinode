@@ -113,8 +113,8 @@ impl TestPki {
     }
 
     /// [`Self::write_credentials_until`] whose certificate also carries the
-    /// DNS names `dns`, the names a client of the member's public ports
-    /// verifies it under.
+    /// DNS names `dns`: a node certificate under names a test can check no
+    /// client of the public ports is ever shown.
     ///
     /// # Panics
     ///

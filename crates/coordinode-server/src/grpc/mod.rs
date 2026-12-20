@@ -29,7 +29,7 @@ use tower::{Layer, Service};
 
 mod profile;
 
-pub use profile::{ConnectionProfileLayer, FORWARDED_DECOMMISSION};
+pub use profile::ConnectionProfileLayer;
 
 // ── Constants ──────────────────────────────────────────────────────────────────
 

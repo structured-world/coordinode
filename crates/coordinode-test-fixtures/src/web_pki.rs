@@ -53,7 +53,7 @@ impl RsaKey {
 pub fn rsa_key() -> &'static RsaKey {
     static KEY: OnceLock<RsaKey> = OnceLock::new();
     KEY.get_or_init(|| {
-        let key = rsa::RsaPrivateKey::new(&mut getrandom::SysRng, 2048).expect("an RSA key");
+        let key = rsa::PrivateKey::new(&mut getrandom::SysRng, 2048).expect("an RSA key");
         RsaKey {
             pkcs8: key.to_pkcs8_der().expect("PKCS#8").as_bytes().to_vec(),
             pkcs8_pem: key
