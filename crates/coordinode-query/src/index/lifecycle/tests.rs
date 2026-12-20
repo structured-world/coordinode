@@ -2332,6 +2332,9 @@ fn a_cancelled_build_leaves_nothing_in_its_parts() {
         .publish_candidate_txn(&mut txn, &next)
         .expect("publish the candidate");
     commit(&mut txn).expect("commit the change");
+    // A transaction stays open until it drops, committed or not: kept, the
+    // build would wait for it as an older transaction and never hold a page.
+    drop(txn);
     let gained = env
         .stored(&def)
         .expect("the definition")

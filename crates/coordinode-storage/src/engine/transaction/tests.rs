@@ -3576,7 +3576,7 @@ fn a_rebased_condition_stands_on_a_later_write_only_as_its_rebase_decides() {
 
     write(b"building");
     let read = version();
-    let declined = staged(read, over_ready());
+    let mut declined = staged(read, over_ready());
     write(b"failed");
     assert!(
         matches!(
@@ -3595,7 +3595,7 @@ fn a_rebased_condition_stands_on_a_later_write_only_as_its_rebase_decides() {
 
     write(b"building");
     let read = version();
-    let accepted = staged(read, over_ready());
+    let mut accepted = staged(read, over_ready());
     write(b"ready");
     accepted
         .commit(&ctx())
@@ -3624,7 +3624,7 @@ fn a_rebased_condition_stands_on_a_later_write_only_as_its_rebase_decides() {
 
     write(b"building");
     let read = version();
-    let unreadable = staged(
+    let mut unreadable = staged(
         read,
         Box::new(|_: &[u8], _: &[u8]| Err(StorageError::Serialization("unreadable".into()))),
     );
