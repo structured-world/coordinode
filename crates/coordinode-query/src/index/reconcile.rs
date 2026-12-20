@@ -28,7 +28,6 @@ use coordinode_modality::{
     LocalNodeStore, NodeStore, PartState, StoreError,
 };
 use coordinode_storage::engine::core::StorageEngine;
-use coordinode_storage::engine::partition::Partition;
 use coordinode_storage::engine::pending::NodeScan;
 use coordinode_storage::engine::transaction::{CommitError, Transaction};
 
@@ -182,10 +181,7 @@ impl Reconcile<'_> {
         // flight whose one write is a node row outside them changes nothing a
         // page reads, nor the catalog it judges them by; every other one is
         // read above or waited for, as a build's pages do.
-        let node_trees = [
-            self.engine.tree_id(Partition::Node),
-            self.engine.tree_id(Partition::NodeHistory),
-        ];
+        let node_trees = LocalNodeStore::row_trees(self.engine);
         let scan = NodeScan {
             trees: &node_trees,
             prefix: Some(&prefix),
@@ -539,10 +535,7 @@ impl Fold<'_> {
             // namespace holds back neither its view nor its validation. Any
             // other commit, an index entry or one of unknown effects among
             // them, does.
-            let node_trees = [
-                self.engine.tree_id(Partition::Node),
-                self.engine.tree_id(Partition::NodeHistory),
-            ];
+            let node_trees = LocalNodeStore::row_trees(self.engine);
             let mut txn = match self.oracle {
                 Some(oracle) => Transaction::begin_for_scan(
                     self.engine,

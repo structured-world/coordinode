@@ -36,6 +36,7 @@ use coordinode_core::index::derive::EntryOwner;
 use coordinode_core::txn::invariant::{Claim, ClaimPredicate, ClaimScope};
 use coordinode_storage::engine::core::StorageEngine;
 use coordinode_storage::engine::partition::Partition;
+use coordinode_storage::engine::scope::TreeId;
 use coordinode_storage::engine::transaction::{PagedScan, Transaction};
 
 use crate::error::{StoreError, StoreResult};
@@ -1198,6 +1199,16 @@ impl LocalNodeStore {
     /// A storage failure.
     pub fn row_condition(txn: &mut Transaction, key: &[u8]) -> StoreResult<Option<u64>> {
         Ok(txn.record_condition(Partition::of_node_row(key), key)?)
+    }
+
+    /// The trees of this namespace that hold node rows: nodes' own records
+    /// and the versions of temporal nodes. What a reader of node rows names
+    /// when it tells which commits in flight can change what it reads.
+    pub fn row_trees(engine: &StorageEngine) -> [TreeId; 2] {
+        [
+            engine.tree_id(Partition::Node),
+            engine.tree_id(Partition::NodeHistory),
+        ]
     }
 
     /// Whether shard `shard_id` stores any node row at seqno `at`: a node's

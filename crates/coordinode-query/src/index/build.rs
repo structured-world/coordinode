@@ -24,7 +24,6 @@ use coordinode_core::schema::label_id::LabelId;
 use coordinode_core::txn::timestamp::{Timestamp, TimestampOracle};
 use coordinode_modality::{IndexStore as _, LocalNodeStore, NodeStore, StoreError};
 use coordinode_storage::engine::core::StorageEngine;
-use coordinode_storage::engine::partition::Partition;
 use coordinode_storage::engine::pending::NodeScan;
 use coordinode_storage::engine::transaction::{CommitError, Transaction};
 
@@ -410,10 +409,7 @@ impl<'a> Backfill<'a> {
         // snapshots and the waits.
         let nodes = LocalNodeStore;
         let prefix = nodes.shard_scan_prefix(self.shard_id);
-        let node_trees = [
-            self.engine.tree_id(Partition::Node),
-            self.engine.tree_id(Partition::NodeHistory),
-        ];
+        let node_trees = LocalNodeStore::row_trees(self.engine);
         let scan = NodeScan {
             trees: &node_trees,
             prefix: Some(&prefix),

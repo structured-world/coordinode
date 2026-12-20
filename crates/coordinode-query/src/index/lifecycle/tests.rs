@@ -231,10 +231,10 @@ fn a_cancelled_build_withdraws_the_index_it_was_creating() {
 /// is withdrawn and the waiter is told which node holds the value.
 #[test]
 fn a_duplicate_withdraws_a_new_unique_index() {
-    use coordinode_storage::engine::partition::Partition;
     use coordinode_storage::engine::pending::{AdmissionWait, EffectOwner, Footprint};
 
     let env = env();
+    let [node_tree, _] = coordinode_modality::LocalNodeStore::row_trees(&env.engine);
     env.put_user(1, "same@x");
     env.put_user(2, "same@x");
     // An unrelated commit in flight below the index's publication, to the
@@ -244,7 +244,7 @@ fn a_duplicate_withdraws_a_new_unique_index() {
         .pending_commits()
         .admit(
             || env.oracle.as_ref().expect("an oracle").next().as_raw(),
-            vec![(env.engine.tree_id(Partition::Node), b"unrelated".to_vec())],
+            vec![(node_tree, b"unrelated".to_vec())],
             Vec::new(),
             (
                 EffectOwner::Namespace(env.engine.namespace()),
@@ -1361,9 +1361,8 @@ fn a_build_behind_an_older_transaction_shows_the_wait() {
 /// fails its build, and the new index is withdrawn.
 #[test]
 fn a_build_outwaited_by_an_older_transaction_fails() {
-    use coordinode_storage::engine::partition::Partition;
-
     let env = env();
+    let [node_tree, _] = coordinode_modality::LocalNodeStore::row_trees(&env.engine);
     env.put_user(1, "a@x");
     // A commit in flight below the index's publication to the build's end,
     // whose effects are not known: every move of the build reads below it.
@@ -1372,7 +1371,7 @@ fn a_build_outwaited_by_an_older_transaction_fails() {
         .pending_commits()
         .admit_allocated(
             || env.oracle.as_ref().expect("an oracle").next().as_raw(),
-            vec![(env.engine.tree_id(Partition::Node), b"unknown".to_vec())],
+            vec![(node_tree, b"unknown".to_vec())],
             Vec::new(),
             None,
         )
@@ -2506,10 +2505,10 @@ fn a_change_staged_on_a_building_lookup_keeps_it_ready() {
 fn a_lookup_build_holds_every_label_of_a_node_relabelled_since_its_registration() {
     use coordinode_core::schema::label_id::LabelId;
     use coordinode_modality::{Interpretation, LabelMembership, LabelScope};
-    use coordinode_storage::engine::partition::Partition;
     use coordinode_storage::engine::pending::{AdmissionWait, EffectOwner, Footprint};
 
     let env = env();
+    let [node_tree, _] = LocalNodeStore::row_trees(&env.engine);
     let (probe, extra) = (env.label_id("Probe"), env.label_id("Extra"));
     let node = NodeId::from_raw(1);
     let put = |labels: &[LabelId], txn: &mut Transaction<'_>| {
@@ -2529,7 +2528,7 @@ fn a_lookup_build_holds_every_label_of_a_node_relabelled_since_its_registration(
     let (held_at, held) = pending
         .admit(
             || env.oracle.as_ref().expect("an oracle").next().as_raw(),
-            vec![(env.engine.tree_id(Partition::Node), b"unrelated".to_vec())],
+            vec![(node_tree, b"unrelated".to_vec())],
             Vec::new(),
             (
                 EffectOwner::Namespace(env.engine.namespace()),

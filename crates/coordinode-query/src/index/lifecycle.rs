@@ -1908,14 +1908,10 @@ fn begin(env: &dyn BuildEnvironment) -> Transaction<'_> {
 /// validation, as one outside a page's shard holds back neither of the
 /// page's.
 fn begin_catalog_move(env: &dyn BuildEnvironment) -> Transaction<'_> {
-    use coordinode_storage::engine::partition::Partition;
     match env.oracle() {
         Some(oracle) => {
             let engine = env.engine();
-            let node_trees = [
-                engine.tree_id(Partition::Node),
-                engine.tree_id(Partition::NodeHistory),
-            ];
+            let node_trees = coordinode_modality::LocalNodeStore::row_trees(engine);
             Transaction::begin_for_scan(
                 engine,
                 Some(oracle),
