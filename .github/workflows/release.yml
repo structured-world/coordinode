@@ -10,8 +10,9 @@ name: Release
 #   published only once its indexes serve the release to clients;
 # - the Docker image (`Release Docker`).
 #
-# Once both are out, the release benchmarks start as a run of their own,
-# whose outcome changes nothing here. A failed branch is run again alone
+# Once both are out, the site is rebuilt from this release's tag, and the
+# release benchmarks start as a run of their own, whose outcome changes
+# nothing here. A failed branch is run again alone
 # (rerun its failed jobs). The release is the tag the run is started on, and
 # nothing else: `gh workflow run release.yml --ref v<version>`.
 
@@ -511,3 +512,19 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh workflow run release-bench.yml --repo "$GITHUB_REPOSITORY" --ref "$TAG_NAME"
+
+  # The site documents the newest published release, which this one now is:
+  # rebuilt from its tag as soon as it is out, whatever the benchmarks do.
+  documentation:
+    name: Publish the release's documentation
+    needs: [packages-available, docker]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: Rebuild the site
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: gh workflow run docs.yml --repo "$GITHUB_REPOSITORY" --ref "$DEFAULT_BRANCH"

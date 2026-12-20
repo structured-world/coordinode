@@ -12,8 +12,8 @@ import {
   refreshLock,
   releaseBranch,
   requirementFor,
-  updateClientSnippet,
   updateManifest,
+  updateSnippets,
 } from "./example_requirements.ts";
 
 const MANIFEST =
@@ -52,12 +52,35 @@ describe("requirement", () => {
     assert.throws(() => updateManifest(manifest, NAMES, "0.10.0"), /plain version requirement/);
   });
 
-  test("the client's installation snippet moves with the release", () => {
-    // The README and guide tell an application which version to depend on;
-    // left behind, they would install the previous release.
+  test("the installation snippets move with the release", () => {
+    // The READMEs, guides and rustdoc tell an application which version to
+    // depend on; left behind, they would install the previous release.
     const doc = 'Install:\n\n```toml\ncoordinode-client = "0.9"\ntokio = { version = "1" }\n```\n';
-    assert.equal(updateClientSnippet(doc, "0.10.0", "README.md"), doc.replace('"0.9"', '"0.10"'));
-    assert.throws(() => updateClientSnippet("no snippet here\n", "0.10.0", "README.md"), /README\.md: no/);
+    const client = new Set(["coordinode-client"]);
+    assert.equal(updateSnippets(doc, client, "0.10.0", "README.md"), doc.replace('"0.9"', '"0.10"'));
+    assert.throws(() => updateSnippets("no snippet here\n", client, "0.10.0", "README.md"), /README\.md: no/);
+  });
+
+  test("every form a snippet states a registry package in moves, and nothing else", () => {
+    const doc = [
+      "//! coordinode-embed = \"0.5\"",
+      "//! add `coordinode-core = \"0.9\"` to read values",
+      '  coordinode-embed = { version = "0.9", default-features = false }',
+      'my-coordinode-embed = "0.9"',
+      'coordinode-embed-extra = "0.9"',
+      'serde = "1"',
+    ].join("\n");
+    assert.equal(
+      updateSnippets(doc, NAMES, "0.17.0", "lib.rs"),
+      [
+        "//! coordinode-embed = \"0.17\"",
+        "//! add `coordinode-core = \"0.17\"` to read values",
+        '  coordinode-embed = { version = "0.17", default-features = false }',
+        'my-coordinode-embed = "0.9"',
+        'coordinode-embed-extra = "0.9"',
+        'serde = "1"',
+      ].join("\n"),
+    );
   });
 });
 

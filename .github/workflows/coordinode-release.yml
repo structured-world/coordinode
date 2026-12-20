@@ -158,9 +158,11 @@ jobs:
             target/crates-io-*-licenses.json target/crates-io-*-sbom.cdx.json \
             target/registry-preparation.json
       # The registry libraries and the GitHub release are published: the
-      # rest of the delivery (packages, Docker image, then the benchmarks)
-      # starts once, on the release's tag. A rerun of this job after it
-      # started leaves the delivery to its own run and reruns.
+      # rest of the delivery (packages, Docker image, documentation, then the
+      # benchmarks) starts once, on the release's tag. When this job runs
+      # again, the delivery already started is the one continued: left alone
+      # while it runs or once it succeeded, and otherwise only its failed jobs
+      # run again, never the channels it already delivered.
       - name: Start the delivery of the release
         if: steps.eligible.outputs.publish == 'true'
         env:
@@ -168,14 +170,19 @@ jobs:
         run: |
           set -euo pipefail
           tag="v$(jq -r .version target/registry-preparation.json)"
-          started=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow release.yml --branch "$tag" \
-            --limit 20 --json status,conclusion \
-            --jq '[.[] | select(.status != "completed" or .conclusion == "success")] | length')
-          if [ "$started" -gt 0 ]; then
-            echo "the delivery of $tag is already running or done"
-            exit 0
+          read -r run status conclusion < <(gh run list --repo "$GITHUB_REPOSITORY" --workflow release.yml \
+            --branch "$tag" --limit 1 --json databaseId,status,conclusion \
+            --jq 'first | "\(.databaseId // "") \(.status // "") \(.conclusion // "")"') || true
+          if [ -z "${run:-}" ]; then
+            gh workflow run release.yml --repo "$GITHUB_REPOSITORY" --ref "$tag"
+          elif [ "$status" != completed ]; then
+            echo "the delivery of $tag (run $run) is still running"
+          elif [ "$conclusion" = success ]; then
+            echo "the delivery of $tag (run $run) is done"
+          else
+            echo "the delivery of $tag (run $run) ended $conclusion: its failed jobs run again"
+            gh run rerun "$run" --repo "$GITHUB_REPOSITORY" --failed
           fi
-          gh workflow run release.yml --repo "$GITHUB_REPOSITORY" --ref "$tag"
       - name: Keep publication evidence
         if: always() && steps.eligible.outputs.publish == 'true'
         uses: actions/upload-artifact@v7
@@ -360,6 +367,18 @@ jobs:
           node scripts/release/example_requirements.ts --checkout "$GITHUB_WORKSPACE" \
             --prepare-from "$preview"
           rm -rf "$preview"
+          git status --short
+      # A merged release PR whose publication did not complete leaves its
+      # version's changelog entries behind, and release-plz writes nothing
+      # into a changelog that already names the version. Entries of versions
+      # past the last release tag are left out of the checkout, uncommitted
+      # like the files above, so the release PR's one commit writes a single
+      # entry per changelog covering everything since that release: the one
+      # the release notes are taken from.
+      - name: Fold the entries of unreleased versions into this release
+        if: steps.current.outputs.prepare == 'true'
+        run: |
+          node scripts/release/unreleased_changelog.ts --checkout "$GITHUB_WORKSPACE"
           git status --short
       # The preparation takes minutes, and main can move meanwhile. A release
       # PR prepared from a main already replaced would carry that main's

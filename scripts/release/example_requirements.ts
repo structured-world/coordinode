@@ -12,8 +12,8 @@
 //
 // - the examples build from registry packages as an application does, so each
 //   of their requirements on a registry package becomes the caret requirement
-//   of the release version, and so does the client's installation snippet in
-//   its README and guide;
+//   of the release version, and so does every registry package's installation
+//   snippet in the READMEs, guides and rustdoc;
 // - a standalone workspace that builds the workspace crates by path (the
 //   benchmarks, built `--locked`) has its lockfile record their new versions,
 //   every other locked package kept as it was;
@@ -30,8 +30,14 @@ import { parse } from "smol-toml";
 export const QUICKSTART = "examples/embedded-quickstart/Cargo.toml";
 export const CLIENT_EXAMPLE = "examples/rust-client/Cargo.toml";
 const EXAMPLES = [QUICKSTART, CLIENT_EXAMPLE];
-// Documents whose installation snippet names the client's registry version.
-const CLIENT_DOCS = ["crates/coordinode-client/README.md", "docs/sdk/rust.md"];
+// Documents whose installation snippets name registry packages' versions.
+const SNIPPET_DOCS = [
+  "crates/coordinode-client/README.md",
+  "docs/sdk/rust.md",
+  "crates/coordinode-embed/src/lib.rs",
+  "docs/guide/embedded.md",
+  "docs/index.md",
+];
 // Standalone workspaces with a committed lockfile that depend on workspace
 // crates by path.
 const PATH_LOCKED = ["benches/vector-ann"];
@@ -74,14 +80,18 @@ export function updateManifest(text: string, names: Set<string>, version: string
 }
 
 /**
- * `text` with every `coordinode-client = "<requirement>"` line of its
- * installation snippets set to the release's caret requirement. A document
- * that names no such line is refused: its snippet would silently go stale.
+ * `text` with every requirement its installation snippets state on one of the
+ * registry packages `names` set to the release's caret requirement, in either
+ * form: `name = "<requirement>"` or `name = { version = "<requirement>", ... }`.
+ * A document that states none is refused: its snippets would silently go stale.
  */
-export function updateClientSnippet(text: string, version: string, path: string): string {
-  const line = /^(coordinode-client\s*=\s*)"[^"]*"/gm;
-  if ([...text.matchAll(line)].length === 0) throw new Error(`${path}: no \`coordinode-client = "version"\` line`);
-  return text.replace(line, `$1"${requirementFor(version)}"`);
+export function updateSnippets(text: string, names: Set<string>, version: string, path: string): string {
+  const alternatives = [...names].map(escape).join("|");
+  const requirement = new RegExp(`(?<![\\w-])((?:${alternatives})\\s*=\\s*(?:\\{\\s*version\\s*=\\s*)?)"[^"]*"`, "g");
+  if ([...text.matchAll(requirement)].length === 0) {
+    throw new Error(`${path}: no registry package requirement in its installation snippets`);
+  }
+  return text.replace(requirement, `$1"${requirementFor(version)}"`);
 }
 
 /** A registry package replaced by the crate at `path` under the checkout root. */
@@ -135,7 +145,7 @@ export function bringToRelease(root: string): { version: string; changed: string
     }
   };
   for (const example of EXAMPLES) rewrite(example, (text) => updateManifest(text, names, version, example));
-  for (const doc of CLIENT_DOCS) rewrite(doc, (text) => updateClientSnippet(text, version, doc));
+  for (const doc of SNIPPET_DOCS) rewrite(doc, (text) => updateSnippets(text, names, version, doc));
   for (const workspace of PATH_LOCKED) {
     if (refreshLock(root, workspace)) changed.push(`${workspace}/Cargo.lock`);
   }

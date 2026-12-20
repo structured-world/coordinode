@@ -1,9 +1,19 @@
 name: Deploy Documentation
 
+# The site documents the newest published release: its guides and examples
+# install packages a reader can actually get. It is built from that release's
+# tag, never from main, which runs ahead with versions not yet out.
+#
+# - A push to main or a pull request builds its own documentation and tests
+#   the tooling, and deploys nothing: the candidate is checked where it lands.
+# - The site is deployed when it is dispatched: by the delivery of a release
+#   once its packages and image are out, whatever its benchmarks do later,
+#   and by the bench publisher once new results reach the bench-data branch.
+
 on:
   push:
     branches: [main]
-    paths:
+    paths: &docs-paths
       - 'docs/**'
       - 'proto/**'
       - 'scripts/*.ts'
@@ -14,42 +24,23 @@ on:
       - 'yarn.lock'
       - '.yarnrc.yml'
       - '.github/workflows/docs.yml'
-  # Also dispatched by the bench publisher once new results have landed on
-  # the bench-data branch; the build merges its bench-results/ tree before
-  # the vitepress build.
+  pull_request:
+    branches: [main]
+    paths: *docs-paths
   workflow_dispatch:
 
 permissions:
   contents: read
 
-concurrency:
-  group: pages
-  cancel-in-progress: false
-
 jobs:
-  build:
+  check:
+    name: Build and test the documentation
+    if: github.event_name != 'workflow_dispatch'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
         with:
-          fetch-depth: 0
           submodules: true
-
-      # Pull bench-results/ from the `bench-data` orphan branch so
-      # the manifest builder sees the latest JSONs. Branch may not
-      # exist on first deploy — fall back to local bench-results/
-      # (committed manually for the first runs / for edits).
-      - name: Merge bench-data branch contents
-        run: |
-          set -euo pipefail
-          if git ls-remote --exit-code --heads origin bench-data > /dev/null 2>&1; then
-            git fetch origin bench-data:bench-data
-            git checkout bench-data -- bench-results/ || true
-            echo "::notice::merged bench-data branch into bench-results/"
-          else
-            echo "::notice::bench-data branch not present yet; using bench-results/ from main"
-          fi
-          find bench-results/ 2>/dev/null | head -30 || true
 
       - uses: actions/setup-node@v6
         with:
@@ -71,6 +62,64 @@ jobs:
         run: yarn docs:build
         env:
           DOCS_BASE: /
+
+  build:
+    name: Build the site of the published release
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    # One site build at a time, none cancelled: each takes the newest release
+    # and results there are when it runs, so the last to finish is current.
+    concurrency:
+      group: pages
+      cancel-in-progress: false
+    outputs:
+      tag: ${{ steps.release.outputs.tag }}
+    steps:
+      - name: The newest published release
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        # GitHub's latest release: neither a draft nor a prerelease.
+        run: |
+          set -euo pipefail
+          tag=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName)
+          echo "::notice::the site documents $tag"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v6
+        with:
+          ref: refs/tags/${{ steps.release.outputs.tag }}
+          fetch-depth: 0
+          submodules: true
+
+      # Pull bench-results/ from the `bench-data` orphan branch so the
+      # manifest builder sees the latest JSONs. Before the branch exists the
+      # release's own bench-results/ stays.
+      - name: Merge bench-data branch contents
+        run: |
+          set -euo pipefail
+          if git ls-remote --exit-code --heads origin bench-data > /dev/null 2>&1; then
+            git fetch origin bench-data:bench-data
+            git checkout bench-data -- bench-results/
+            echo "::notice::merged bench-data branch into bench-results/"
+          else
+            echo "::notice::bench-data branch not present yet; using the release's bench-results/"
+          fi
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+
+      - name: Enable Corepack
+        run: corepack enable
+
+      - name: Install dependencies
+        run: yarn install --immutable
+
+      - name: Build documentation
+        run: yarn docs:build
+        env:
+          DOCS_BASE: /
           VITE_GA_ID: ${{ vars.GA4_MEASUREMENT_ID }}
 
       - uses: actions/upload-pages-artifact@v4
@@ -78,6 +127,7 @@ jobs:
           path: docs/.vitepress/dist
 
   deploy:
+    name: Deploy the site
     needs: build
     runs-on: ubuntu-latest
     # Only the publishing job may write the site; the build runs third-party

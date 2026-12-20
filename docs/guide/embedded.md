@@ -18,11 +18,11 @@ its closure), all released together under one version:
 
 ```toml
 [dependencies]
-coordinode-embed = "0.9"
+coordinode-embed = "0.17"
 # Query parameters and result values are coordinode_core types.
-coordinode-core = "0.9"
+coordinode-core = "0.17"
 # Only for Database::open_with_config (storage endpoints, limits, retention).
-coordinode-storage = "0.9"
+coordinode-storage = "0.17"
 ```
 
 - **Compiler and targets.** Build with current stable Rust. Every release is
@@ -1039,7 +1039,7 @@ repair as above.
 
   ```toml
   [dependencies]
-  coordinode-embed = { version = "0.9", default-features = false }
+  coordinode-embed = { version = "0.17", default-features = false }
   ```
 - **`io-uring`, on by default.** The storage engine opens on one shared
   io_uring ring instead of synchronous `pread`/`pwrite`, on Linux 5.6 and
@@ -1206,8 +1206,8 @@ The same database can run as a member of a replicated group inside your process.
 
 ```toml
 [dependencies]
-coordinode-embed = { version = "0.9", features = ["replication"] }
-coordinode-storage = "0.9"
+coordinode-embed = { version = "0.17", features = ["replication"] }
+coordinode-storage = "0.17"
 ```
 
 ```rust

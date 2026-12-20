@@ -8,19 +8,27 @@ Run CoordiNode directly on your machine — no Docker required.
 
 ## Download a Release Binary
 
-Pre-built binaries for Linux and macOS are available on the [GitHub Releases](https://github.com/structured-world/coordinode/releases) page.
+Every [GitHub release](https://github.com/structured-world/coordinode/releases)
+carries a static Linux binary for `amd64` and `arm64`, a single executable
+named `coordinode-<tag>-coordinode-linux-<arch>` with nothing to unpack. It
+runs on any Linux distribution. For macOS, [build from source](#build-from-source).
 
 ```bash
-# Linux x86_64
-curl -L https://github.com/structured-world/coordinode/releases/latest/download/coordinode-linux-x86_64.tar.gz \
-  | tar -xz
-sudo mv coordinode /usr/local/bin/
-
-# macOS (Apple Silicon)
-curl -L https://github.com/structured-world/coordinode/releases/latest/download/coordinode-macos-arm64.tar.gz \
-  | tar -xz
+# The newest release's tag, for example v0.14.0
+tag=$(curl -fsSL https://api.github.com/repos/structured-world/coordinode/releases/latest \
+  | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p')
+# amd64 or arm64
+arch=amd64
+curl -fL -o coordinode \
+  "https://github.com/structured-world/coordinode/releases/download/$tag/coordinode-$tag-coordinode-linux-$arch"
+chmod +x coordinode
 sudo mv coordinode /usr/local/bin/
 ```
+
+On Fedora, Debian and Ubuntu the release is also packaged, with a systemd
+unit and a default configuration: see
+[the package repository](https://repo.sw.foundation), or take the `.rpm` or
+`.deb` for your distribution from the release's assets.
 
 Verify:
 

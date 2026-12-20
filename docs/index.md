@@ -75,7 +75,7 @@ docker run -p 7080:7080 -p 7081:7081 -p 7084:7084 \
 
 ```toml [Embedded (Cargo.toml)]
 [dependencies]
-coordinode-embed = "0.5"
+coordinode-embed = "0.17"
 ```
 
 :::
