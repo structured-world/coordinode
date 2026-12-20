@@ -285,15 +285,18 @@ async fn a_bound_admitter_waits_for_its_own_namespaces_commits_only() {
     use coordinode_storage::engine::scope::TreeId;
 
     let (admitter, _dir) = standalone(AdmissionDefaults::default());
-    let default = Arc::clone(admitter.database().expect("serving"));
-    for name in ["session", "other"] {
-        default.read().create_namespace(name).expect("create");
-    }
+    // Created through the storage engine, which every build has, with the
+    // ids it gives back.
+    let engine = admitter.database().expect("serving").read().engine_shared();
+    let session_id = engine
+        .create_namespace("session")
+        .expect("create the session's namespace");
+    let other_id = engine
+        .create_namespace("other")
+        .expect("create the other namespace");
     let binding = admitter.bind_namespace("session").expect("the session's");
     let session = Arc::clone(binding.database());
     let bound = admitter.in_namespace(binding);
-    let engine = default.read().engine_shared();
-    let id = |name: &str| engine.deployment().namespace_id(name).expect("id");
     let hold = |namespace| {
         engine
             .pending_commits()
@@ -327,7 +330,7 @@ async fn a_bound_admitter_waits_for_its_own_namespaces_commits_only() {
     };
     let read = "MATCH (n:Own) RETURN n";
 
-    let (foreign, foreign_held) = hold(id("other"));
+    let (foreign, foreign_held) = hold(other_id);
     let written = commit();
     assert!(written > foreign, "{written} is stamped above {foreign}");
     let admitted = bound.admit(read, &immediate(written), false).await;
@@ -349,7 +352,7 @@ async fn a_bound_admitter_waits_for_its_own_namespaces_commits_only() {
         "another namespace's commit holds the session's start: {started:?}"
     );
 
-    let (own, own_held) = hold(id("session"));
+    let (own, own_held) = hold(session_id);
     let later = commit();
     assert!(later > own, "{later} is stamped above {own}");
     let refused = bound.admit(read, &immediate(later), false).await;
