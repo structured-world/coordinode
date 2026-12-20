@@ -55,8 +55,9 @@ with the release PR's final configuration and baseline, the script brings
 those files up in the copy, and they are left uncommitted in the checkout,
 where `release-plz release-pr --allow-dirty` takes them into its commit; any
 other change in the checkout stops the step. After the PR is prepared, the
-script checks that its branch carries them at the version the PR took; a
-disagreement is brought along so the PR builds, and fails the job. The package
+script checks in a worktree of the PR's commit that it carries them at the
+version the PR took; a disagreement fails the job by name and pushes nothing,
+so the release PR never gets a second revision from this step. The package
 check refuses a release the examples' requirements do not admit.
 
 ## Preparation and qualification

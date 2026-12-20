@@ -6,9 +6,9 @@
 // release PR's own configuration and baseline, it brings them up there and
 // leaves the changed files uncommitted in the checkout, so the release PR
 // takes them into its one commit. With `--pr-json`, run after the release PR
-// is prepared, on its branch, it checks that the PR carries them at the
-// version the PR took; anything still missing is a disagreement between the
-// two calculations, brought along so the PR builds, and the job fails:
+// is prepared, it checks in a worktree of the PR's commit that the PR carries
+// them at the version it took; anything still missing fails the job by name,
+// and nothing is pushed:
 //
 // - the examples build from registry packages as an application does, so each
 //   of their requirements on a registry package becomes the caret requirement
@@ -20,10 +20,9 @@
 // - so does the client example, whose lockfile CI builds `--locked` with the
 //   client source patched in over the registry package: it is refreshed under
 //   the same patch.
-//
-// The changes are committed and pushed to that branch, so the PR carries them.
 import { execFileSync } from "node:child_process";
-import { copyFileSync, readFileSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { parse } from "smol-toml";
@@ -195,33 +194,24 @@ function main(): void {
     console.log("no release PR: nothing to update");
     return;
   }
+  // The release PR's own commit, in a worktree of its own: the checkout still
+  // holds the files left for release-plz, which the commit is checked against
+  // rather than overwritten by.
   const remote = `https://x-access-token:${process.env.GIT_TOKEN}@github.com/${REPOSITORY}.git`;
   git(root, "fetch", "--quiet", remote, `refs/heads/${branch}`);
-  git(root, "checkout", "--quiet", "--detach", "FETCH_HEAD");
-  const { version, changed } = bringToRelease(root);
-  if (changed.length === 0) {
-    console.log(`the release PR's builds outside the workspace already take ${version}`);
-    return;
+  const committed = mkdtempSync(join(tmpdir(), "release-pr-"));
+  try {
+    git(root, "worktree", "add", "--quiet", "--detach", committed, "FETCH_HEAD");
+    const { version, changed } = bringToRelease(committed);
+    if (changed.length > 0) {
+      // Nothing is pushed: a second commit would be a second revision of the
+      // release PR, the one this check exists to rule out.
+      throw new Error(`the release PR at ${version} does not carry ${changed.join(", ")} at its version`);
+    }
+    console.log(`the release PR carries the builds outside the workspace at ${version}`);
+  } finally {
+    git(root, "worktree", "remove", "--force", committed);
   }
-  // The release PR's calculation disagreed with the preview's: the PR is
-  // brought to its own version so it builds, and the disagreement fails the
-  // job rather than passing as an ordinary second revision.
-  console.log(`::error::the release PR at ${version} lacked ${changed.join(", ")}; bringing them along`);
-  process.exitCode = 1;
-  git(root, "add", ...changed);
-  git(
-    root,
-    "-c",
-    "user.name=sw-release-bot[bot]",
-    "-c",
-    "user.email=sw-release-bot[bot]@users.noreply.github.com",
-    "commit",
-    "--quiet",
-    "-m",
-    `chore(release): bring the builds outside the workspace to ${version}`,
-  );
-  git(root, "push", "--quiet", remote, `HEAD:refs/heads/${branch}`);
-  console.log(`${changed.join(", ")} take ${version} on ${branch}`);
 }
 
 if (import.meta.main) main();

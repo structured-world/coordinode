@@ -265,8 +265,9 @@ jobs:
             ${BASELINE:+--registry-manifest-path "$BASELINE"} --allow-dirty \
             --output json > target/release-pr.json
           cat target/release-pr.json
-      # The release PR carries the builds outside the workspace at the version
-      # it took; a disagreement is brought along and fails the job.
+      # The release PR's commit carries the builds outside the workspace at the
+      # version it took, checked in a worktree of that commit; a disagreement
+      # fails the job by name and pushes nothing.
       - name: The release PR carries the builds outside the workspace
         env:
           GIT_TOKEN: ${{ steps.app.outputs.token }}
