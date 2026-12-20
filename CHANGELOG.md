@@ -88,7 +88,10 @@
 - *(server)* remove the paged read tests' database directory
 - *(cdc)* reach the lagging member alone in the ordinary copy test
 - *(cdc)* keep an ordinary copy through a lagging member
+- *(client)* drop the held call only once the server holds it
 - *(cdc)* resume a session watch on another member from its start cursor
+- *(embed)* hold only the CREATE build at its take
+- *(embed)* a staged publication meets a competing commit
 - *(embed)* a local aligned read holds a journaled edge past a late unsynced entry
 - *(embed)* read the weighted threshold right after the writes, diagnose after
 - *(embed)* check every stage of the decay-weighted threshold test

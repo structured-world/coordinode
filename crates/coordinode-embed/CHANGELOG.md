@@ -18,6 +18,8 @@ All notable changes to this crate are documented in this file.
 
 ### Testing
 
+- *(embed)* hold only the CREATE build at its take
+- *(embed)* a staged publication meets a competing commit
 - *(embed)* a local aligned read holds a journaled edge past a late unsynced entry
 - *(embed)* read the weighted threshold right after the writes, diagnose after
 - *(embed)* check every stage of the decay-weighted threshold test
