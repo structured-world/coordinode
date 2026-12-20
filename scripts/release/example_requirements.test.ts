@@ -6,7 +6,15 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { describe, test } from "node:test";
 import { admits } from "./check_packages.ts";
-import { refreshLock, releaseBranch, requirementFor, updateClientSnippet, updateManifest } from "./example_requirements.ts";
+import {
+  copyInto,
+  dirtyPaths,
+  refreshLock,
+  releaseBranch,
+  requirementFor,
+  updateClientSnippet,
+  updateManifest,
+} from "./example_requirements.ts";
 
 const MANIFEST =
   '[package]\nname = "quickstart"\n\n[workspace]\n\n' +
@@ -157,6 +165,57 @@ describe("path lock", () => {
     } finally {
       if (offline === undefined) delete process.env.CARGO_NET_OFFLINE;
       else process.env.CARGO_NET_OFFLINE = offline;
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("preparation before the release PR", () => {
+  // The release PR takes every uncommitted change of the checkout, so the
+  // files brought up in the versioned copy are the only changes it may hold.
+  const repo = () => {
+    const root = mkdtempSync(join(tmpdir(), "coordinode-release-test-"));
+    execFileSync("git", ["init", "--quiet", root]);
+    writeFileSync(join(root, ".gitignore"), "/target/\n");
+    mkdirSync(join(root, "examples"));
+    writeFileSync(join(root, "examples/Cargo.toml"), 'lib = "0.1"\n');
+    writeFileSync(join(root, "README.md"), "readme\n");
+    execFileSync("git", ["add", "."], { cwd: root });
+    execFileSync(
+      "git",
+      ["-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "--quiet", "-m", "base"],
+      { cwd: root },
+    );
+    return root;
+  };
+
+  test("the prepared files reach the checkout and nothing else changes", () => {
+    const [checkout, copy] = [repo(), repo()];
+    try {
+      writeFileSync(join(copy, "examples/Cargo.toml"), 'lib = "0.2"\n');
+      writeFileSync(join(copy, "README.md"), "changed in the copy only\n");
+      assert.deepEqual(dirtyPaths(checkout), [], "a clean checkout");
+      copyInto(copy, checkout, ["examples/Cargo.toml"]);
+      assert.equal(readFileSync(join(checkout, "examples/Cargo.toml"), "utf8"), 'lib = "0.2"\n');
+      assert.equal(readFileSync(join(checkout, "README.md"), "utf8"), "readme\n", "only the listed files move");
+      assert.deepEqual(dirtyPaths(checkout), ["examples/Cargo.toml"]);
+    } finally {
+      rmSync(checkout, { recursive: true, force: true });
+      rmSync(copy, { recursive: true, force: true });
+    }
+  });
+
+  test("an untracked file is a change, an ignored one is not", () => {
+    // An untracked file left by an earlier step would be committed into the
+    // release PR; build output under an ignored directory would not.
+    const root = repo();
+    try {
+      mkdirSync(join(root, "target"));
+      writeFileSync(join(root, "target/release-pr.json"), "{}\n");
+      assert.deepEqual(dirtyPaths(root), []);
+      writeFileSync(join(root, "stray.txt"), "left behind\n");
+      assert.deepEqual(dirtyPaths(root), ["stray.txt"]);
+    } finally {
       rmSync(root, { recursive: true, force: true });
     }
   });

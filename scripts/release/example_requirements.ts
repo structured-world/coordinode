@@ -1,7 +1,14 @@
 // Bring the builds outside the workspace to the release a PR prepares.
 //
-// release-plz versions the workspace and its lockfile only. Run after
-// `release-plz release-pr --output json`, on the release PR's branch:
+// release-plz versions the workspace and its lockfile only. With
+// `--prepare-from <copy>`, run before `release-plz release-pr --allow-dirty`
+// on a copy of the clean source that `release-plz update` versioned with the
+// release PR's own configuration and baseline, it brings them up there and
+// leaves the changed files uncommitted in the checkout, so the release PR
+// takes them into its one commit. With `--pr-json`, run after the release PR
+// is prepared, on its branch, it checks that the PR carries them at the
+// version the PR took; anything still missing is a disagreement between the
+// two calculations, brought along so the PR builds, and the job fails:
 //
 // - the examples build from registry packages as an application does, so each
 //   of their requirements on a registry package becomes the caret requirement
@@ -16,7 +23,7 @@
 //
 // The changes are committed and pushed to that branch, so the PR carries them.
 import { execFileSync } from "node:child_process";
-import { readFileSync, writeFileSync } from "node:fs";
+import { copyFileSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { parse } from "smol-toml";
@@ -108,20 +115,11 @@ function git(root: string, ...args: string[]): void {
   execFileSync("git", args, { cwd: root, stdio: "inherit" });
 }
 
-function main(): void {
-  const { values } = parseArgs({ options: { checkout: { type: "string" }, "pr-json": { type: "string" } } });
-  if (values.checkout === undefined || values["pr-json"] === undefined) {
-    throw new Error("--checkout and --pr-json are required");
-  }
-  const root = resolve(values.checkout);
-  const branch = releaseBranch(readFileSync(values["pr-json"], "utf8"));
-  if (branch === null) {
-    console.log("no release PR: nothing to update");
-    return;
-  }
-  const remote = `https://x-access-token:${process.env.GIT_TOKEN}@github.com/${REPOSITORY}.git`;
-  git(root, "fetch", "--quiet", remote, `refs/heads/${branch}`);
-  git(root, "checkout", "--quiet", "--detach", "FETCH_HEAD");
+/**
+ * Bring the builds outside the workspace under `root` to the version its
+ * workspace carries; the version and the files changed, relative to `root`.
+ */
+export function bringToRelease(root: string): { version: string; changed: string[] } {
   const version = (parse(readFileSync(join(root, "Cargo.toml"), "utf8")) as { workspace: { package: { version: string } } })
     .workspace.package.version;
   const names = new Set(
@@ -145,10 +143,71 @@ function main(): void {
   for (const { workspace, patch } of PATCH_LOCKED) {
     if (refreshLock(root, workspace, patch)) changed.push(`${workspace}/Cargo.lock`);
   }
-  if (changed.length === 0) {
-    console.log(`the builds outside the workspace already take ${version}`);
+  return { version, changed };
+}
+
+/** The paths, relative to `root`, that differ from its HEAD or are untracked and not ignored. */
+export function dirtyPaths(root: string): string[] {
+  const status = execFileSync("git", ["status", "--porcelain=v1", "-z", "--untracked-files=all"], {
+    cwd: root,
+    encoding: "utf8",
+  });
+  // Entries are `XY path`, NUL-terminated; a rename carries its source as the
+  // next entry, which is dirty too.
+  return status
+    .split("\0")
+    .filter((entry) => entry.length > 0)
+    .map((entry) => (entry.length > 3 && entry[2] === " " ? entry.slice(3) : entry));
+}
+
+/** Copy `files`, relative paths, from the `from` tree into the `into` tree. */
+export function copyInto(from: string, into: string, files: string[]): void {
+  for (const file of files) copyFileSync(join(from, file), join(into, file));
+}
+
+function main(): void {
+  const { values } = parseArgs({
+    options: { checkout: { type: "string" }, "pr-json": { type: "string" }, "prepare-from": { type: "string" } },
+  });
+  if (values.checkout === undefined) throw new Error("--checkout is required");
+  const root = resolve(values.checkout);
+  const preview = values["prepare-from"];
+  if (preview !== undefined) {
+    // Before the release PR is prepared: brought up in a copy the preview
+    // versioned, then left uncommitted in the checkout, so release-plz takes
+    // them into its one commit of the PR.
+    const { version, changed } = bringToRelease(resolve(preview));
+    copyInto(resolve(preview), root, changed);
+    // The release PR takes every uncommitted change of the checkout, so
+    // nothing but these files may differ from the source it versions.
+    const stray = dirtyPaths(root).filter((path) => !changed.includes(path));
+    if (stray.length > 0) throw new Error(`the checkout has other changes: ${stray.join(", ")}`);
+    console.log(
+      changed.length === 0
+        ? `the builds outside the workspace already take ${version}`
+        : `${changed.join(", ")} prepared for ${version}`,
+    );
     return;
   }
+  if (values["pr-json"] === undefined) throw new Error("--pr-json or --prepare-from is required");
+  const branch = releaseBranch(readFileSync(values["pr-json"], "utf8"));
+  if (branch === null) {
+    console.log("no release PR: nothing to update");
+    return;
+  }
+  const remote = `https://x-access-token:${process.env.GIT_TOKEN}@github.com/${REPOSITORY}.git`;
+  git(root, "fetch", "--quiet", remote, `refs/heads/${branch}`);
+  git(root, "checkout", "--quiet", "--detach", "FETCH_HEAD");
+  const { version, changed } = bringToRelease(root);
+  if (changed.length === 0) {
+    console.log(`the release PR's builds outside the workspace already take ${version}`);
+    return;
+  }
+  // The release PR's calculation disagreed with the preview's: the PR is
+  // brought to its own version so it builds, and the disagreement fails the
+  // job rather than passing as an ordinary second revision.
+  console.log(`::error::the release PR at ${version} lacked ${changed.join(", ")}; bringing them along`);
+  process.exitCode = 1;
   git(root, "add", ...changed);
   git(
     root,

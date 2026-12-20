@@ -231,19 +231,43 @@ jobs:
           private-key: ${{ secrets.RELEASER_APP_PRIVATE_KEY }}
           permission-contents: write
           permission-pull-requests: write
-      - name: Prepare the release PR from clean source
+      # The examples, the client's installation snippets and two standalone
+      # lockfiles live outside the workspace release-plz versions. They are
+      # brought to the release before the PR is prepared, so every update of
+      # the release PR is one whole revision: a copy of the clean source is
+      # versioned by `release-plz update` with the release PR's final
+      # configuration and baseline, and the files it changes there are left
+      # uncommitted in the checkout for the release PR to take.
+      - name: Bring the builds outside the workspace to the release
+        env:
+          CARGO_PROFILE_DEV_DEBUG: "0"
+          BASELINE: ${{ steps.baseline.outputs.manifest }}
+        run: |
+          set -euo pipefail
+          preview="$RUNNER_TEMP/release-preview"
+          cp -a "$GITHUB_WORKSPACE/." "$preview"
+          (cd "$preview" && release-plz update --forge github \
+            --config "$GITHUB_WORKSPACE/target/release-pr-config.toml" \
+            ${BASELINE:+--registry-manifest-path "$BASELINE"})
+          node scripts/release/example_requirements.ts --checkout "$GITHUB_WORKSPACE" \
+            --prepare-from "$preview"
+          rm -rf "$preview"
+          git status --short
+      - name: Prepare the release PR
         env:
           GIT_TOKEN: ${{ steps.app.outputs.token }}
           CARGO_PROFILE_DEV_DEBUG: "0"
           BASELINE: ${{ steps.baseline.outputs.manifest }}
+        # `--allow-dirty`: the files the step above left uncommitted are part
+        # of the release PR's commit; nothing else in the checkout changed.
         run: |
           release-plz release-pr --forge github --config target/release-pr-config.toml \
-            ${BASELINE:+--registry-manifest-path "$BASELINE"} \
+            ${BASELINE:+--registry-manifest-path "$BASELINE"} --allow-dirty \
             --output json > target/release-pr.json
           cat target/release-pr.json
-      # The example builds from registry packages, outside the workspace that
-      # release-plz versions, so the release PR brings its requirements along.
-      - name: Bring the example's requirements to the release
+      # The release PR carries the builds outside the workspace at the version
+      # it took; a disagreement is brought along and fails the job.
+      - name: The release PR carries the builds outside the workspace
         env:
           GIT_TOKEN: ${{ steps.app.outputs.token }}
         run: |

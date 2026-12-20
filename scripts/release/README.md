@@ -44,12 +44,20 @@ version advances, the override no longer applies.
 
 `examples/embedded-quickstart` and `examples/rust-client` build from registry
 packages, as an application does, so they are not workspace members and
-release-plz leaves their manifests alone. After release-plz prepares the PR,
-`example_requirements.ts` sets each example's requirement on every registry
-package to the release's caret requirement (`0.10` for `0.10.0`), does the same
-for the `coordinode-client = "…"` snippet of the client's README and guide, and
-pushes that commit to the release PR's branch. The package check refuses a
-release the examples' requirements do not admit.
+release-plz leaves their manifests alone. `example_requirements.ts` sets each
+example's requirement on every registry package to the release's caret
+requirement (`0.10` for `0.10.0`), does the same for the
+`coordinode-client = "…"` snippet of the client's README and guide, and brings
+the lockfiles of the benchmarks and the client example to the new versions.
+It does this before the PR is prepared, so each update of the release PR is
+one whole revision: `release-plz update` versions a copy of the clean source
+with the release PR's final configuration and baseline, the script brings
+those files up in the copy, and they are left uncommitted in the checkout,
+where `release-plz release-pr --allow-dirty` takes them into its commit; any
+other change in the checkout stops the step. After the PR is prepared, the
+script checks that its branch carries them at the version the PR took; a
+disagreement is brought along so the PR builds, and fails the job. The package
+check refuses a release the examples' requirements do not admit.
 
 ## Preparation and qualification
 
