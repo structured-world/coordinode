@@ -64,6 +64,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
+      - uses: ./.github/actions/stop-after-failure
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -98,6 +99,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
+      - uses: ./.github/actions/stop-after-failure
       - uses: dtolnay/rust-toolchain@stable
       - name: Install protobuf compiler (skip if present)
         run: |
@@ -127,6 +129,13 @@ jobs:
       # links with mold on Linux; the linker flags are repeated here.
       RUSTFLAGS: "-D warnings -C linker-features=-lld -C link-arg=-fuse-ld=mold"
     steps:
+      # Checked before the two minutes of making room, for a part that starts
+      # after its run has failed, and again after them, for a failure that
+      # came meanwhile.
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: ./.github/actions/stop-after-failure
       - name: Make room for the workspace build
         # The image's preinstalled SDKs leave too little disk for the debug
         # build of the whole workspace; none of them is used here.
@@ -134,9 +143,6 @@ jobs:
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost
           sudo docker image prune --all --force > /dev/null
           df -h /
-      - uses: actions/checkout@v4
-        with:
-          submodules: recursive
       - uses: ./.github/actions/stop-after-failure
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -250,14 +256,16 @@ jobs:
       RUSTFLAGS: "-D warnings -C linker-features=-lld -C link-arg=-fuse-ld=mold"
       COORDINODE_TEST_RAFT_GENEROUS_TIMEOUTS: "1"
     steps:
+      # See the `test` job: checked before and after making room.
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: ./.github/actions/stop-after-failure
       - name: Make room for the workspace build
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost
           sudo docker image prune --all --force > /dev/null
           df -h /
-      - uses: actions/checkout@v4
-        with:
-          submodules: recursive
       - uses: ./.github/actions/stop-after-failure
       - uses: dtolnay/rust-toolchain@stable
       - name: Install protobuf compiler and mold
@@ -677,15 +685,17 @@ jobs:
       # See the `test` job: linked with mold.
       RUSTFLAGS: "-D warnings -C linker-features=-lld -C link-arg=-fuse-ld=mold"
     steps:
+      # See the `test` job: checked before and after making room.
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: ./.github/actions/stop-after-failure
       - name: Make room for the workspace build
         # See the `test` job.
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost
           sudo docker image prune --all --force > /dev/null
           df -h /
-      - uses: actions/checkout@v4
-        with:
-          submodules: recursive
       - uses: ./.github/actions/stop-after-failure
       - uses: dtolnay/rust-toolchain@stable
       - name: Install protobuf compiler and mold
@@ -745,6 +755,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
+      - uses: ./.github/actions/stop-after-failure
       - uses: dtolnay/rust-toolchain@stable
       - name: Install protobuf compiler (skip if present)
         run: |
