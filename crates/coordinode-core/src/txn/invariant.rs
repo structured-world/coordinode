@@ -315,7 +315,7 @@ impl ClaimPredicate {
     /// Whether this is a writer's read of its label's schema, plain or held
     /// to a candidate: what each such claim depends on is that label's
     /// schema alone, re-checked by its own evaluation at commit.
-    fn is_label_schema_write(&self) -> bool {
+    fn is_writer_schema_read(&self) -> bool {
         matches!(self, Self::SchemaRead { .. } | Self::CandidateAdmits { .. })
     }
 }
@@ -380,14 +380,14 @@ impl Claim {
         if !self.scope.overlaps(&other.scope) {
             return true;
         }
-        // Writers under one label rest on no evidence of each other: each one
-        // is held to the label's schema it read by its own evaluation at
-        // commit, so a schema change elsewhere that moved the generation
-        // between their reads leaves them independent.
-        if self.predicate.is_label_schema_write() && other.predicate.is_label_schema_write() {
-            return true;
-        }
         if self.schema_revision != other.schema_revision {
+            // Writers under one label rest on no evidence of each other: each
+            // one is held to the label's schema it read by its own evaluation
+            // at commit, so a schema change elsewhere that moved the
+            // generation between their reads leaves them independent.
+            if self.predicate.is_writer_schema_read() && other.predicate.is_writer_schema_read() {
+                return true;
+            }
             // One of the two evaluated its predicate under a schema the other
             // did not see, so neither's evidence covers the other's result.
             return false;

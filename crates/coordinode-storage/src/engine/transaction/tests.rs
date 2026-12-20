@@ -3310,6 +3310,9 @@ fn writers_under_one_unchanged_label_coexist_across_a_schema_change_elsewhere() 
     let oracle = Arc::new(TimestampOracle::new());
     let deployment =
         crate::engine::core::Deployment::open_with_oracle(&config, oracle.clone()).unwrap();
+    let a = deployment
+        .engine(deployment.create_namespace("a").unwrap())
+        .unwrap();
     let b = deployment
         .engine(deployment.create_namespace("b").unwrap())
         .unwrap();
@@ -3340,9 +3343,14 @@ fn writers_under_one_unchanged_label_coexist_across_a_schema_change_elsewhere() 
         .reserve_attempt(&read)
         .expect("the first writer holds its claim");
 
-    // A schema change of another label lands: every later attempt reads
-    // the next generation.
-    deployment.note_schema_change();
+    // Namespace a commits a schema change of a label of its own: every later
+    // attempt reads the next generation.
+    let mut change = mvcc_txn(&a, &oracle);
+    change
+        .put(Partition::Schema, b"schema:label:Other", b"{}")
+        .unwrap();
+    change.note_schema_change();
+    change.commit(&ctx).expect("a schema change in namespace a");
     let mut second = writer(b"doc-2");
     assert_ne!(
         second.schema_generation(),
