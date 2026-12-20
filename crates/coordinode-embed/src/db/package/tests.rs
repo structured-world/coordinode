@@ -1674,6 +1674,52 @@ fn concurrent_publications_converge_or_conflict() {
     assert_eq!(builds.len(), 2, "one build per constraint: {builds:?}");
 }
 
+/// A real competing writer still meets a conflict: publication A stages its
+/// declaration of a label from one catalog read, publication B commits a
+/// different declaration of the same name meanwhile, and A's commit is
+/// refused as a retriable conflict. B's declaration stays, not silently
+/// overwritten by what A read before it.
+#[test]
+fn a_publication_staged_before_a_competing_commit_is_refused() {
+    let (db, _dir) = open();
+    let declared = vec![(user(None), super::Existing::from(Intent::Ensure))];
+    db.bind_declared_labels(
+        declared.iter().map(|(schema, _)| schema),
+        std::iter::empty(),
+    )
+    .expect("bind");
+    let mut txn = db.begin_catalog_txn();
+    let staged = db
+        .stage_declarations(&mut txn, declared, Vec::new(), Vec::new())
+        .expect("stage");
+
+    let competing = db
+        .publish_schema(SchemaPackage {
+            labels: vec![LabelDeclaration {
+                schema: user(Some("age")),
+                intent: Intent::Ensure,
+            }],
+            ..SchemaPackage::default()
+        })
+        .expect("the competing publication");
+    assert!(competing.committed);
+
+    match db.finish_publication(txn, staged) {
+        Err(DatabaseError::TransactionConflict { .. }) => {}
+        other => panic!("the staged publication must meet a conflict: {other:?}"),
+    }
+    let schema = db
+        .label_schemas()
+        .unwrap()
+        .into_iter()
+        .find(|s| s.name == "User")
+        .expect("the label");
+    assert!(
+        schema.properties.contains_key("age"),
+        "the competing declaration stays: {schema:?}"
+    );
+}
+
 /// A change of a label whose candidate is still being proved is refused,
 /// naming the operation to wait for or cancel; cancelling withdraws it.
 #[test]
