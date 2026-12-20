@@ -24,6 +24,12 @@ jobs:
       pull-requests: read
       actions: read
       id-token: write
+    outputs:
+      # Set once the release is completely published: every package on the
+      # registry and verified, the tag and the GitHub release with its
+      # evidence. What runs after publication starts from it.
+      published: ${{ steps.published.outputs.published }}
+      commit: ${{ steps.published.outputs.commit }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -156,6 +162,14 @@ jobs:
           gh release upload "v${version}" --repo structured-world/coordinode --clobber \
             target/crates-io-*-licenses.json target/crates-io-*-sbom.cdx.json \
             target/registry-preparation.json
+      - name: The release is published
+        id: published
+        if: steps.eligible.outputs.publish == 'true'
+        env:
+          PUBLICATION_COMMIT: ${{ steps.eligible.outputs.publication_commit }}
+        run: |
+          echo "published=true" >> "$GITHUB_OUTPUT"
+          echo "commit=$PUBLICATION_COMMIT" >> "$GITHUB_OUTPUT"
       - name: Keep publication evidence
         if: always() && steps.eligible.outputs.publish == 'true'
         uses: actions/upload-artifact@v7
@@ -338,3 +352,29 @@ jobs:
       - name: Clean build outputs
         if: always() && steps.current.outputs.prepare == 'true'
         run: cargo clean
+
+  # The benchmarks measure a release once it is completely published, never a
+  # candidate, and nothing waits for them. A failed cell is fixed or run again
+  # (rerun the failed jobs, or `gh workflow run bench.yml --ref v<version>`).
+  # A later push does not cancel them.
+  bench:
+    name: Benchmarks of the published release
+    needs: release
+    if: needs.release.outputs.published == 'true'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/bench.yml
+    with:
+      revision: ${{ needs.release.outputs.commit }}
+
+  bench-results:
+    name: Publish the benchmarks of the release
+    needs: [release, bench]
+    if: needs.release.outputs.published == 'true' && needs.bench.result == 'success'
+    permissions:
+      contents: write
+      actions: write
+    uses: ./.github/workflows/bench-publish.yml
+    with:
+      source_run: ${{ github.run_id }}
+      source_sha: ${{ needs.release.outputs.commit }}

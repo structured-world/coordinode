@@ -218,11 +218,12 @@ jobs:
   # ── Release qualification ────────────────────────────────────────────────
   #
   # On the release PR, every revision (drafts and release-plz's own updates
-  # included) also runs every case the common gate leaves out, the ignored
-  # cases the release requires and the release benchmarks. The `Test` verdict
-  # below takes them in, so the required check covers the release candidate's
-  # whole qualification on its current revision. A newer revision cancels
-  # the runs of the one it replaces (the workflow's concurrency group).
+  # included) also runs every case the common gate leaves out and the ignored
+  # cases the release requires. The `Test` verdict below takes them in, so the
+  # required check covers the release candidate's whole qualification on its
+  # current revision. A newer revision cancels the runs of the one it replaces
+  # (the workflow's concurrency group). The benchmarks measure a release once
+  # it is published (Release PLZ), not the candidate.
 
   candidate:
     name: Identify the release candidate
@@ -431,12 +432,6 @@ jobs:
           cargo nextest run --fail-fast --locked -p coordinode-embed ${{ matrix.features }}
           --ignore-default-filter -E 'not default()'
 
-  release-bench:
-    name: Release benchmarks
-    needs: candidate
-    if: needs.candidate.outputs.release == 'true'
-    uses: ./.github/workflows/bench.yml
-
   test-result:
     name: Test
     # The required check on the default branch: one verdict over every part of
@@ -457,7 +452,6 @@ jobs:
       - release-remaining-windows
       - release-remaining-macos
       - release-remaining-embedded
-      - release-bench
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -471,33 +465,6 @@ jobs:
           jq -e --arg release "$release" 'to_entries | all(
               if .key | startswith("release-") then .value.result == $release
               else .value.result == "success" end)' <<< "$RESULTS"
-      # On the release candidate the benchmark results of this run must be
-      # the release matrix exactly, of the candidate's own revision, as the
-      # reports record it: a cell can write its count of files and still
-      # miss a measurement. The publisher repeats the check before writing.
-      # Any other run does none of this.
-      - uses: actions/checkout@v4
-        if: needs.candidate.outputs.release == 'true' && needs.release-bench.result == 'success'
-        with:
-          ref: ${{ github.event.pull_request.head.sha }}
-          sparse-checkout: scripts
-      - uses: actions/setup-node@v4
-        if: needs.candidate.outputs.release == 'true' && needs.release-bench.result == 'success'
-        with:
-          node-version: current
-      - uses: actions/download-artifact@v4
-        if: needs.candidate.outputs.release == 'true' && needs.release-bench.result == 'success'
-        with:
-          pattern: bench-${{ github.event.pull_request.head.sha }}-*
-          path: ${{ runner.temp }}/downloaded
-          merge-multiple: false
-      - name: The benchmarks measured the release matrix
-        if: needs.candidate.outputs.release == 'true' && needs.release-bench.result == 'success'
-        env:
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: >-
-          node scripts/collect-bench-results.ts "$RUNNER_TEMP/downloaded" "$RUNNER_TEMP/results"
-          "$HEAD_SHA" --release
 
   test-windows:
     name: Test (Windows ${{ matrix.shard }}/5)

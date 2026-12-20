@@ -1,19 +1,18 @@
-# Benchmark suite on the self-hosted Linux runners labelled `bench`, from the
-# organisation's runner group for the bench workflows of coordinode,
-# coordinode-lsm-tree and structured-zstd. The label names the purpose, not a
-# machine, and every result records the host it ran on.
+# Benchmark suite on the self-hosted Linux runners labelled `benchmark`, the
+# hosts that measure. Each runs one job at a time, a block of at most fifteen
+# minutes, and every result records the host it ran on.
 #
 # Each release cell (one dataset at one thread count and shard count) is a
-# job of its own, held to fifteen minutes, so the cells run side by side on as
-# many bench runners as are free. The manual opt-in probes share one job. Every
-# job uploads its JSONs as an artifact and holds only read access: the
-# results reach the bench-data branch through the separate publishing
-# workflow (bench-publish.yml), which trusts no code these jobs ran.
+# job of its own. The manual opt-in probes share one job. Every job uploads
+# its JSONs as an artifact and holds only read access: the results reach the
+# bench-data branch through the separate publishing workflow
+# (bench-publish.yml), which trusts no code these jobs ran.
 #
-# The release qualification calls this workflow for every revision of the
-# release PR; a maintainer can run it by hand. A push runs nothing here, and
-# no concurrency group holds runs together, so no run displaces another: the
-# bench hosts queue them.
+# Release PLZ calls this workflow once a release is completely published, on
+# the published revision; nothing before publication waits for it. A cell may
+# fail: it is fixed or run again (rerun the failed jobs, or run this workflow
+# by hand on the release's tag, `gh workflow run bench.yml --ref v<version>`),
+# and no release depends on it.
 #
 # Competitor benches are NOT in this workflow: they run manually on the same
 # runners per release (see benches/vector-ann/README.md).
@@ -22,6 +21,11 @@ name: bench
 
 on:
   workflow_call:
+    inputs:
+      revision:
+        description: The published revision to measure.
+        type: string
+        required: true
   workflow_dispatch:
     inputs:
       modalities:
@@ -75,8 +79,6 @@ on:
 
 permissions:
   contents: read
-  # A cell reads its run's jobs to stop once the run has failed.
-  actions: read
 
 jobs:
   plan:
@@ -117,12 +119,19 @@ jobs:
     if: ${{ contains(inputs.modalities || 'vector,graph,spatial,timeseries,search,document', 'vector') && inputs.high_d_dimensions == '' }}
     runs-on:
       - self-hosted
-      - bench
+      - benchmark
       - Linux
     timeout-minutes: 30
+    outputs:
+      revision: ${{ steps.revision.outputs.sha }}
     steps:
       - name: Drop stale submodule credentials
-        # See the `vector` job.
+        # The checkout action strips the auth header it persisted into each
+        # submodule before writing a fresh one, but it can only walk the
+        # submodules present in the tree it finds. A run interrupted while
+        # the tree was on another branch leaves the header behind, and the
+        # next fetch then sends two Authorization headers and is answered
+        # with 400. This clears the header wherever it survived.
         run: |
           for cfg in "$GITHUB_WORKSPACE"/.git/modules/*/config; do
             [ -f "$cfg" ] || continue
@@ -131,12 +140,16 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          # The published revision Release PLZ names, or the commit a manual
+          # run is started on.
+          ref: ${{ inputs.revision || github.sha }}
           persist-credentials: true
           # The proto submodule feeds coordinode-client's codegen; a stale
           # tree left on the self-hosted runner would satisfy its sentinel.
           submodules: recursive
-      - uses: ./.github/actions/stop-after-failure
+      - name: Name the measured revision
+        id: revision
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
       - name: Set up Rust toolchain
         uses: dtolnay/rust-toolchain@stable
       - name: Build the bench binary
@@ -148,7 +161,7 @@ jobs:
       - name: Keep the binary for the cells
         uses: actions/upload-artifact@v4
         with:
-          name: bench-binary-${{ github.event.pull_request.head.sha || github.sha }}
+          name: bench-binary-${{ steps.revision.outputs.sha }}
           path: benches/vector-ann/target/release/bench-vector-ann
           retention-days: 1
           if-no-files-found: error
@@ -164,21 +177,20 @@ jobs:
     needs: [plan, binary]
     if: ${{ contains(inputs.modalities || 'vector,graph,spatial,timeseries,search,document', 'vector') && inputs.high_d_dimensions == '' }}
     strategy:
-      # A release requires every cell. Manual sweeps can use partial results.
-      fail-fast: ${{ github.event_name == 'pull_request' }}
+      # Every cell measures, whatever another one does.
+      fail-fast: false
       matrix:
         dataset: [sift, glove]
         threads: ${{ fromJSON(needs.plan.outputs.threads) }}
         shards: ${{ fromJSON(needs.plan.outputs.shards) }}
     runs-on:
       - self-hosted
-      - bench
+      - benchmark
       # The steps are Linux shell; the Windows bench host gets a job of its
       # own when there is one, since its numbers are not comparable.
       - Linux
-    # The private host serves only these steady benchmarks, and each cell is
-    # held to fifteen minutes. A cell that fails, times out or never gets a
-    # host fails the run: the release qualification needs every one.
+    # Each measuring host runs one cell at a time, held to a block of fifteen
+    # minutes; the cells spread over the hosts that are free.
     timeout-minutes: 15
 
     env:
@@ -210,37 +222,12 @@ jobs:
         run: |
           rm -rf /tmp/cn-server-bench-* /tmp/cn-cluster-bench-* || true
 
-      - name: Drop stale submodule credentials
-        # The checkout action strips the auth header it persisted into each
-        # submodule before writing a fresh one, but it can only walk the
-        # submodules present in the tree it finds. A run interrupted while
-        # the tree was on another branch leaves the header behind, and the
-        # next fetch then sends two Authorization headers and is answered
-        # with 400. Nothing here needs a submodule to be checked out, so
-        # this clears the header wherever it survived.
-        run: |
-          for cfg in "$GITHUB_WORKSPACE"/.git/modules/*/config; do
-            [ -f "$cfg" ] || continue
-            git config --file "$cfg" --unset-all 'http.https://github.com/.extraheader' || true
-          done
-
-      - name: Checkout
-        # The cell builds nothing: the checkout carries the stop below. The
-        # release candidate's own revision, not the merge commit a pull
-        # request event names.
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
-          persist-credentials: false
-
-      # Called by the release qualification: a cell that would start once
-      # another job of the run has failed takes no bench host time.
-      - uses: ./.github/actions/stop-after-failure
-
+      # The cell builds nothing and reads no source: it runs the binary the
+      # run built on the datasets the host keeps.
       - name: Take the run's bench binary
         uses: actions/download-artifact@v4
         with:
-          name: bench-binary-${{ github.event.pull_request.head.sha || github.sha }}
+          name: bench-binary-${{ needs.binary.outputs.revision }}
           path: target/release
 
       - name: Make the binary runnable
@@ -515,7 +502,7 @@ jobs:
         # published as this revision's.
         uses: actions/upload-artifact@v4
         with:
-          name: bench-${{ github.event.pull_request.head.sha || github.sha }}-vector-${{ matrix.dataset }}-t${{ matrix.threads }}-s${{ matrix.shards }}
+          name: bench-${{ needs.binary.outputs.revision }}-vector-${{ matrix.dataset }}-t${{ matrix.threads }}-s${{ matrix.shards }}
           # The whole directory, which holds this cell's results alone, so the
           # artifact keeps their `vector/<dataset>/` paths.
           path: bench-results/
@@ -535,7 +522,7 @@ jobs:
     if: ${{ github.repository_owner == 'structured-world' && (inputs.high_d_probe || inputs.high_d_dimensions != '' || inputs.server_mode || inputs.cluster_mode) }}
     runs-on:
       - self-hosted
-      - bench
+      - benchmark
       - Linux
     timeout-minutes: 15
     continue-on-error: true
