@@ -2211,12 +2211,27 @@ impl IndexStore for LocalIndexStore<'_> {
         if let Some(name) = &def.name {
             let key = IndexDefinition::name_key_of(name);
             // The binding goes only while it is this index's: a name it no
-            // longer holds belongs to another index.
-            match txn.get(Partition::Schema, &key)? {
-                Some(bytes) if decode_index_id(&bytes)? == def.id => {
-                    txn.delete(Partition::Schema, &key)?;
+            // longer holds belongs to another index. A binding this
+            // transaction wrote is judged as it wrote it.
+            if txn.buffered(Partition::Schema, &key).is_some() {
+                match txn.get(Partition::Schema, &key)? {
+                    Some(bytes) if decode_index_id(&bytes)? == def.id => {
+                        txn.delete(Partition::Schema, &key)?;
+                    }
+                    _ => {}
                 }
-                _ => {}
+            } else if let Some((bytes, version)) =
+                self.engine.get_conditioned(Partition::Schema, &key)?
+                && decode_index_id(&bytes)? == def.id
+            {
+                // The binding as it stands, which may be newer than this
+                // transaction's view (a move of a build reading below a
+                // commit in flight): removed with the definition, and only
+                // while it is still that write. The condition comes first:
+                // a transaction straight on the engine decides it when it is
+                // stated and applies the removal as it is staged.
+                txn.accept_condition_written_at(Partition::Schema, &key, version)?;
+                txn.delete(Partition::Schema, &key)?;
             }
         }
         Ok(())
