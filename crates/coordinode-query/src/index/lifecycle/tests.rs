@@ -2274,3 +2274,164 @@ fn a_build_taken_over_after_a_repair_renames_nothing_again() {
     assert_eq!(repairs.len(), 1, "{repairs:?}");
     assert_eq!(env.record(&def).expect("record").repaired, 1);
 }
+
+/// A build cancelled after one of its pages put a moved carrier's entry in a
+/// part of the new index leaves nothing in that part: the cancellation that
+/// withdraws the index clears its parts with its own entries. Before the
+/// withdrawal cleared the parts, the entry stayed under a generation no
+/// definition named any more.
+#[test]
+fn a_cancelled_build_leaves_nothing_in_its_parts() {
+    use coordinode_core::schema::definition::{LabelCandidate, LabelSchema, PlacementPolicy};
+    use coordinode_modality::{LocalSchemaStore, PartRole, SchemaStore as _};
+
+    let env = env();
+    let total = 600;
+    let admin = env.label_id("Admin");
+    let user = env.label_id("User");
+    let field = env.fields_now().lookup("email").expect("email field");
+    for id in 1..=total {
+        let mut record = NodeRecord::new(admin);
+        record.set(field, Value::String(format!("a{id}@x")));
+        let mut txn = env.begin();
+        LocalNodeStore
+            .put(&mut txn, 1, NodeId::from_raw(id), &record)
+            .expect("put");
+        commit(&mut txn).expect("commit node");
+    }
+    let schemas = LocalSchemaStore::new(&env.engine);
+    let mut declared = LabelSchema::new("Admin", PlacementPolicy::NodeId);
+    declared.schema_revision = 1;
+    schemas.save_label(&declared).expect("declare Admin");
+    let def = env.admit(
+        IndexDescriptor::btree("user_email", "User", "email"),
+        BuildFailure::Withdraw,
+    );
+
+    // Admin comes to imply User, as a candidate being proved: the build puts
+    // the Admin nodes in the part of User's gained carriers.
+    let store = LocalIndexStore::new(&env.engine);
+    let mut txn = env.begin();
+    let operation = store.allocate_generation_txn(&mut txn).expect("operation");
+    crate::index::reconcile::propose_parts_txn(
+        &env.engine,
+        &mut txn,
+        operation,
+        &[(user, "User".to_string())],
+    )
+    .expect("propose the parts");
+    let mut next = declared.clone();
+    next.schema_revision = 2;
+    next.set_candidate(LabelCandidate {
+        properties: next.properties.clone(),
+        mode: next.mode,
+        implies: Some(vec!["User".to_string()]),
+        operation,
+    });
+    schemas
+        .publish_candidate_txn(&mut txn, &next)
+        .expect("publish the candidate");
+    commit(&mut txn).expect("commit the change");
+    let gained = env
+        .stored(&def)
+        .expect("the definition")
+        .selection
+        .iter()
+        .find(|p| p.label == user && p.role == PartRole::Gained)
+        .expect("the gained part")
+        .part;
+    let in_part = |email: &str| -> Vec<u64> {
+        let mut txn = env.begin();
+        let budget = coordinode_core::budget::QueryBudget::new(
+            coordinode_core::budget::DEFAULT_QUERY_MEMORY_LIMIT,
+        );
+        store
+            .scan_exact(
+                &mut txn,
+                &def.in_scope(gained),
+                &[Value::String(email.into())],
+                &budget,
+            )
+            .expect("scan")
+            .expect("indexable")
+            .into_iter()
+            .map(NodeId::as_raw)
+            .collect()
+    };
+
+    let builds = service(&env);
+    env.hold_pages_after(1);
+    builds.submit(def.generation).expect("submit");
+    env.await_held_page();
+    assert_eq!(
+        in_part("a1@x"),
+        vec![1],
+        "the first page put its carrier in the part"
+    );
+    assert!(builds.cancel(def.generation).expect("cancel"));
+    env.release_pages();
+    let outcome = builds
+        .wait(def.generation, Some(Duration::from_secs(20)))
+        .expect("wait");
+
+    assert!(
+        matches!(outcome, Some(IndexBuildOutcome::Cancelled)),
+        "{outcome:?}"
+    );
+    assert!(env.stored(&def).is_none(), "the new index is withdrawn");
+    assert!(
+        in_part("a1@x").is_empty(),
+        "the withdrawn index left its carrier in the part"
+    );
+}
+
+/// A change staged on the label lookup while it is building, committed
+/// after the lookup's own build published it ready, keeps the lookup ready
+/// with the change's parts: the commit stands on the readiness its build
+/// wrote, which changes nothing the change read. Before the commit built on
+/// that publication, the lone change was refused as a conflict.
+#[test]
+fn a_change_staged_on_a_building_lookup_keeps_it_ready() {
+    use coordinode_modality::PartState;
+
+    let env = env();
+    env.put_user(1, "a@x");
+    let thing = env.label_id("Thing");
+    let builds = service(&env);
+    env.hold_pages_after(0);
+    let lookup = builds
+        .provision_label_lookup_for_change()
+        .expect("provision")
+        .expect("a new lookup");
+    env.await_held_page();
+
+    let store = LocalIndexStore::new(&env.engine);
+    let mut txn = env.begin();
+    let operation = store.allocate_generation_txn(&mut txn).expect("operation");
+    crate::index::reconcile::propose_parts_txn(
+        &env.engine,
+        &mut txn,
+        operation,
+        &[(thing, "Thing".to_string())],
+    )
+    .expect("stage the parts on the building lookup");
+    env.release_pages();
+    let outcome = builds
+        .wait(lookup, Some(Duration::from_secs(20)))
+        .expect("wait");
+    assert!(
+        matches!(outcome, Some(IndexBuildOutcome::Published { .. })),
+        "{outcome:?}"
+    );
+    commit(&mut txn).expect("the change commits over the publication");
+
+    let stored = store.label_lookup().expect("load").expect("the lookup");
+    assert!(matches!(stored.state, IndexState::Ready), "{stored:?}");
+    assert!(
+        stored
+            .selection
+            .iter()
+            .any(|p| p.label == thing && p.state == PartState::Proposed),
+        "{stored:?}"
+    );
+}

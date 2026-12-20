@@ -99,21 +99,13 @@ fn accounts(ready_wait: Option<Duration>) -> SchemaPackage {
     keyed("Account", ready_wait)
 }
 
-/// Publish `package`, retrying a catalog conflict: it refuses the whole
-/// package with nothing published, and publishing the same package again is
-/// safe.
+/// Publish `package` in one call: the only writer of the catalog here, so
+/// nothing may refuse it as concurrent.
 async fn publish(client: &mut CoordinodeClient, package: SchemaPackage) -> schema::Publication {
-    let mut attempts = 0;
-    loop {
-        attempts += 1;
-        match client.publish_schema(package.clone()).await {
-            Ok(publication) => return publication,
-            Err(e) if e.reason() == Some(Reason::TransactionConflict) && attempts < 20 => {
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
-            Err(e) => panic!("publish: {e}"),
-        }
-    }
+    client
+        .publish_schema(package)
+        .await
+        .unwrap_or_else(|e| panic!("publish: {e}"))
 }
 
 /// The package a client publishes once, in one call that answers when both
@@ -127,6 +119,65 @@ async fn publish_accounts(client: &mut CoordinodeClient) {
     let constraint = publication.object("account_email").expect("the constraint");
     assert_eq!(constraint.kind, schema::SchemaObjectKind::Constraint);
     assert_eq!(constraint.readiness, SchemaReadinessState::Ready);
+}
+
+/// An application's first publication in a namespace it just created, by a
+/// client of its own, with no other writer: two strict labels and no
+/// constraint, published in one call that answers committed and ready.
+/// Before the namespace's label lookup was provisioned ahead of the
+/// publication's own allocation, this lone call came back refused as a
+/// transaction conflict.
+#[tokio::test]
+async fn a_first_publication_in_a_new_namespace_is_one_call() {
+    const FIRST: &str = "app_first";
+    const SECOND: &str = "app_second";
+    let server = CoordinodeProcess::start().await;
+    let mut admin = client(&server).await;
+    for namespace in [FIRST, SECOND] {
+        admin
+            .execute_cypher(format!("CREATE NAMESPACE {namespace}"))
+            .await
+            .unwrap_or_else(|e| panic!("create namespace {namespace}: {e}"));
+    }
+    let mut app = CoordinodeClient::builder(server.endpoint())
+        .namespace(SECOND)
+        .build()
+        .await
+        .expect("connect coordinode-client");
+    let package = SchemaPackage {
+        labels: vec![
+            schema::label(
+                "SwEvent",
+                SchemaMode::Strict,
+                vec![
+                    schema::property("event_id", ScalarType::Binary, false),
+                    schema::property("structural_action", ScalarType::Binary, false),
+                ],
+            ),
+            schema::label(
+                "SwNode",
+                SchemaMode::Strict,
+                vec![schema::property("state", ScalarType::String, false)],
+            ),
+        ],
+        ready_wait: Some(Duration::from_secs(30)),
+        ..SchemaPackage::default()
+    };
+    let publication = app
+        .publish_schema(package)
+        .await
+        .unwrap_or_else(|e| panic!("the lone publication was refused: {e}"));
+    assert!(publication.committed, "{publication:?}");
+    assert!(publication.is_ready(), "{publication:?}");
+    // An answer naming no object is ready too: each label is looked up.
+    for name in ["SwEvent", "SwNode"] {
+        let object = publication
+            .object(name)
+            .unwrap_or_else(|| panic!("{name} in the answer: {publication:?}"));
+        assert_eq!(object.kind, schema::SchemaObjectKind::Label, "{name}");
+        assert_eq!(object.readiness, SchemaReadinessState::Ready, "{name}");
+    }
+    server.stop().await;
 }
 
 /// The same package published again changes nothing, starts nothing, and

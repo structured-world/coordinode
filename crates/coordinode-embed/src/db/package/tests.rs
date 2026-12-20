@@ -1827,6 +1827,260 @@ async fn a_first_implication_in_a_namespace_without_its_lookup_is_not_refused() 
     host.shutdown().await.expect("shut the member down");
 }
 
+/// Create `:Thing(title)` as a B-tree index while a transaction older than
+/// it is open, so its build waits before its first page; returns that
+/// transaction and the statement creating the index, which answers once the
+/// build ends.
+fn hold_a_btree_build(
+    db: &std::sync::Arc<Database>,
+) -> (
+    coordinode_core::txn::command::TransactionId,
+    std::thread::JoinHandle<Result<(), String>>,
+) {
+    use coordinode_query::index::BuildPhase;
+    let older = db.begin_transaction().expect("an older transaction");
+    let creating = {
+        let db = std::sync::Arc::clone(db);
+        std::thread::spawn(move || {
+            db.execute_cypher_shared(
+                "CREATE INDEX thing_title ON :Thing(title)",
+                None,
+                None,
+                None,
+                None,
+            )
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+        })
+    };
+    let deadline = std::time::Instant::now() + WAIT;
+    while !db
+        .index_build_status()
+        .expect("the builds")
+        .iter()
+        .any(|b| {
+            b.phase == Some(BuildPhase::AwaitingOlderTransactions)
+                && b.index
+                    .as_ref()
+                    .is_some_and(|i| i.name.as_deref() == Some("thing_title"))
+        })
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the build never waited"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    (older, creating)
+}
+
+/// The things `db` answers holding `title`, through the `:Thing(title)`
+/// index once it serves.
+fn things_titled(db: &Database, title: &str) -> i64 {
+    use coordinode_core::graph::types::Value;
+    let rows = db
+        .execute_cypher_shared(
+            &format!("MATCH (n:Thing) WHERE n.title = '{title}' RETURN count(n) AS c"),
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("the query");
+    match rows.rows[0].get("c") {
+        Some(Value::Int(c)) => *c,
+        other => panic!("not a count: {other:?}"),
+    }
+}
+
+/// The nodes holding `title` in the `:Thing(title)` index as it stands, in
+/// every key scope the facts in force read: what the index itself holds,
+/// whatever a query filters out after it.
+fn thing_title_holders(db: &Database, title: &str) -> Vec<u64> {
+    use coordinode_modality::{IndexStore as _, Interpretation, LocalIndexStore};
+    let store = LocalIndexStore::new(db.engine());
+    let id = store
+        .resolve_name("thing_title")
+        .expect("resolve")
+        .expect("the index");
+    // The definition and its entries at one view: a fold between two reads
+    // would move entries between the scopes picked and the ones scanned.
+    let mut txn = db.begin_catalog_txn();
+    let def = store
+        .definition_in(&mut txn, id)
+        .expect("load")
+        .expect("the definition");
+    let scopes: Vec<_> = match def.selection.first() {
+        Some(part) => def
+            .eligible_scopes(part.label, Interpretation::InForce)
+            .to_vec(),
+        None => vec![def.generation],
+    };
+    let budget = coordinode_core::budget::QueryBudget::new(
+        coordinode_core::budget::DEFAULT_QUERY_MEMORY_LIMIT,
+    );
+    let mut ids = Vec::new();
+    for scope in scopes {
+        ids.extend(
+            store
+                .scan_exact(
+                    &mut txn,
+                    &def.in_scope(scope),
+                    &[coordinode_core::graph::types::Value::String(title.into())],
+                    &budget,
+                )
+                .expect("scan")
+                .expect("indexable")
+                .into_iter()
+                .map(coordinode_core::graph::node::NodeId::as_raw),
+        );
+    }
+    ids.sort_unstable();
+    ids
+}
+
+/// Require the `:Thing(title)` index published ready.
+fn assert_thing_title_published(db: &Database) {
+    use coordinode_query::index::BuildState;
+    let build = db
+        .index_build_status()
+        .expect("the builds")
+        .into_iter()
+        .find(|b| {
+            b.index
+                .as_ref()
+                .is_some_and(|i| i.name.as_deref() == Some("thing_title"))
+        })
+        .expect("the index's build");
+    assert_eq!(
+        build.record.map(|r| r.state),
+        Some(BuildState::Published),
+        "the index is not published"
+    );
+}
+
+/// A change of what a type implies published while a B-tree index of the
+/// label it adds carriers to is being built moves only the index's parts:
+/// the build goes on under the definition as it stands and publishes it,
+/// and the index finds the carriers the change adds once it is in force.
+#[test]
+fn an_implication_published_during_a_btree_build_is_built_on() {
+    let (mut db, _dir) = open();
+    for statement in [
+        "CREATE NODE TYPE Thing WITH (title: STRING)",
+        "CREATE NODE TYPE Task WITH (title: STRING)",
+        "CREATE (:Thing {title: 'thing'})",
+        "CREATE (:Task {title: 'task'})",
+    ] {
+        db.execute_cypher(statement).expect(statement);
+    }
+    let db = std::sync::Arc::new(db);
+    let (older, creating) = hold_a_btree_build(&db);
+
+    let mut task = user_named(&db, "Task");
+    let revision = task.schema_revision;
+    task.set_implies(vec!["Thing".into()]);
+    let changed = db
+        .publish_schema(SchemaPackage {
+            labels: vec![LabelDeclaration {
+                schema: task,
+                intent: Intent::Change {
+                    expected_revision: revision,
+                },
+            }],
+            ..SchemaPackage::default()
+        })
+        .expect("the implication");
+    assert!(changed.committed);
+    db.rollback_transaction(older)
+        .expect("end the older transaction");
+
+    creating
+        .join()
+        .expect("the creating statement")
+        .expect("the index is created");
+    let ready = db
+        .await_schema(&changed, WAIT)
+        .expect("await the implication");
+    assert!(
+        ready.all_ready(),
+        "the implication is not in force: {ready:?}"
+    );
+    assert_thing_title_published(&db);
+    assert_eq!(things_titled(&db, "thing"), 1);
+    assert_eq!(
+        things_titled(&db, "task"),
+        1,
+        "the task the change made a thing is not found"
+    );
+    assert_eq!(
+        thing_title_holders(&db, "task").len(),
+        1,
+        "the index does not hold the task the change made a thing"
+    );
+}
+
+/// The same with the implication taken away: the carrier the change removes
+/// is not put back into the index by a page read before the change, and is
+/// not found once the change is in force.
+#[test]
+fn an_implication_withdrawn_during_a_btree_build_leaves_its_carriers_out() {
+    let (mut db, _dir) = open();
+    for statement in [
+        "CREATE NODE TYPE Thing WITH (title: STRING)",
+        "CREATE NODE TYPE Task IMPLIES (Thing) WITH (title: STRING)",
+        "CREATE (:Thing {title: 'thing'})",
+        "CREATE (:Task {title: 'task'})",
+    ] {
+        db.execute_cypher(statement).expect(statement);
+    }
+    let db = std::sync::Arc::new(db);
+    assert_eq!(
+        things_titled(&db, "task"),
+        1,
+        "the task is a thing at first"
+    );
+    let (older, creating) = hold_a_btree_build(&db);
+
+    let mut task = user_named(&db, "Task");
+    let revision = task.schema_revision;
+    task.set_implies(Vec::new());
+    let changed = db
+        .publish_schema(SchemaPackage {
+            labels: vec![LabelDeclaration {
+                schema: task,
+                intent: Intent::Change {
+                    expected_revision: revision,
+                },
+            }],
+            ..SchemaPackage::default()
+        })
+        .expect("the change");
+    assert!(changed.committed);
+    db.rollback_transaction(older)
+        .expect("end the older transaction");
+
+    creating
+        .join()
+        .expect("the creating statement")
+        .expect("the index is created");
+    let ready = db.await_schema(&changed, WAIT).expect("await the change");
+    assert!(ready.all_ready(), "the change is not in force: {ready:?}");
+    assert_thing_title_published(&db);
+    assert_eq!(things_titled(&db, "thing"), 1);
+    assert_eq!(
+        things_titled(&db, "task"),
+        0,
+        "the task the change took out of things is still found"
+    );
+    // What the index holds, not only what a query keeps after filtering:
+    // no scope the facts in force read has the task the change took out.
+    assert!(
+        thing_title_holders(&db, "task").is_empty(),
+        "the index still holds the task the change took out of things"
+    );
+}
+
 /// Require `publication` in force on `db` and the namespace's label lookup
 /// published ready, each waited for to its outcome.
 #[cfg(all(feature = "replication", feature = "tenancy"))]
