@@ -13,9 +13,11 @@ use crate::proto::session::{
 };
 
 /// A statement member: it answers a statement with its length in bytes, and
-/// holds the statement `hold` until the call goes away, saying so then.
+/// holds the statement `hold` until the call goes away, saying when it starts
+/// holding it and when the call went away.
 #[derive(Clone)]
 struct Member {
+    holding: tokio::sync::mpsc::UnboundedSender<()>,
     released: tokio::sync::mpsc::UnboundedSender<()>,
 }
 
@@ -39,9 +41,11 @@ impl tonic::server::UnaryService<ExecuteCypherRequest> for Member {
     fn call(&mut self, request: tonic::Request<ExecuteCypherRequest>) -> Self::Future {
         let query = request.into_inner().query;
         let released = Released(self.released.clone());
+        let holding = self.holding.clone();
         Box::pin(async move {
             if query == "hold" {
                 let _held = released;
+                let _sent = holding.send(());
                 std::future::pending::<()>().await;
             }
             let len = i64::try_from(query.len()).unwrap_or(i64::MAX);
@@ -153,10 +157,11 @@ impl tonic::codegen::Service<Request<tonic::body::Body>> for Echo {
     }
 }
 
-/// A server of both services: its endpoint, what says a held statement went
-/// away, and what each session received.
+/// A server of both services: its endpoint, what says a statement is held and
+/// that a held statement went away, and what each session received.
 struct Served {
     endpoint: String,
+    holding: tokio::sync::mpsc::UnboundedReceiver<()>,
     went_away: tokio::sync::mpsc::UnboundedReceiver<()>,
     sessions: tokio::sync::mpsc::UnboundedReceiver<SessionSeen>,
 }
@@ -166,17 +171,22 @@ struct Served {
 async fn serve(window: u32) -> Served {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let (holds, holding) = tokio::sync::mpsc::unbounded_channel();
     let (released, went_away) = tokio::sync::mpsc::unbounded_channel();
     let (seen, sessions) = tokio::sync::mpsc::unbounded_channel();
     tokio::spawn(
         tonic::transport::Server::builder()
             .initial_stream_window_size(window)
-            .add_service(Member { released })
+            .add_service(Member {
+                holding: holds,
+                released,
+            })
             .add_service(Echo { seen })
             .serve_with_incoming(TcpListenerStream::new(listener)),
     );
     Served {
         endpoint,
+        holding,
         went_away,
         sessions,
     }
@@ -305,16 +315,24 @@ async fn a_message_larger_than_the_window_goes_as_the_window_admits() {
 }
 
 /// A call dropped before its answer resets its stream: the server stops the
-/// held statement.
+/// held statement. The call is dropped only once the server holds it, so a
+/// slow connect cannot drop it before there is a stream to reset.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_call_dropped_before_its_answer_resets_its_stream() {
     let mut served = serve(65_535).await;
     let mut client = CypherServiceClient::new(Connection::lazy(&served.endpoint).unwrap());
-    let call = tokio::time::timeout(
-        Duration::from_millis(300),
-        client.execute_cypher(statement("hold")),
-    );
-    assert!(call.await.is_err(), "the held call has no answer");
+    let held = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::select! {
+            answer = client.execute_cypher(statement("hold")) => {
+                panic!("the held call has no answer: {answer:?}")
+            }
+            holding = served.holding.recv() => holding,
+        }
+    });
+    // Leaving the select drops the call while the server holds it.
+    held.await
+        .expect("the server holds the statement")
+        .expect("the member is up");
     tokio::time::timeout(Duration::from_secs(5), served.went_away.recv())
         .await
         .expect("the server stopped the held statement")
@@ -458,10 +476,11 @@ async fn a_call_to_an_ipv6_endpoint_is_answered() {
         return;
     };
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let (holding, _holds) = tokio::sync::mpsc::unbounded_channel();
     let (released, _went_away) = tokio::sync::mpsc::unbounded_channel();
     tokio::spawn(
         tonic::transport::Server::builder()
-            .add_service(Member { released })
+            .add_service(Member { holding, released })
             .serve_with_incoming(TcpListenerStream::new(listener)),
     );
     let mut client = CypherServiceClient::new(Connection::lazy(&endpoint).unwrap());
