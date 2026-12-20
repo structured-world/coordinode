@@ -85,13 +85,14 @@ describe("publication revision", () => {
       git(root, "add", "input");
       git(root, "commit", "--quiet", "-m", "release input");
       const release = git(root, "rev-parse", "HEAD");
+      const tree = git(root, "rev-parse", "HEAD^{tree}");
       git(root, "commit", "--quiet", "--allow-empty", "-m", "same tree");
-      assert.equal(publicationRevision(root, git(root, "rev-parse", "HEAD"), release), release);
+      assert.equal(publicationRevision(root, git(root, "rev-parse", "HEAD"), release, tree), release);
       // A changed merge result cannot borrow an ancestor's source-CI pass.
       writeFileSync(join(root, "input"), "different");
       git(root, "add", "input");
       git(root, "commit", "--quiet", "-m", "different tree");
-      assert.throws(() => publicationRevision(root, git(root, "rev-parse", "HEAD"), release), /different tree/);
+      assert.throws(() => publicationRevision(root, git(root, "rev-parse", "HEAD"), release, tree), /different tree/);
     });
   });
 
@@ -101,7 +102,18 @@ describe("publication revision", () => {
       git(root, "commit", "--quiet", "--allow-empty", "-m", "squashed release");
       const source = git(root, "rev-parse", "HEAD");
       // The original PR commit is absent after squash and branch deletion.
-      assert.equal(publicationRevision(root, source, "1".repeat(40)), source);
+      const tree = git(root, "rev-parse", "HEAD^{tree}");
+      const deletedHead = "1".repeat(40);
+      assert.equal(publicationRevision(root, source, deletedHead, tree), source);
+      // If main advanced before the squash, the merge may contain files
+      // that never ran through the candidate's release-only tests.
+      writeFileSync(join(root, "input"), "unqualified");
+      git(root, "add", "input");
+      git(root, "commit", "--quiet", "-m", "merge with changed base");
+      assert.throws(
+        () => publicationRevision(root, git(root, "rev-parse", "HEAD"), deletedHead, tree),
+        /different tree/,
+      );
     });
   });
 });

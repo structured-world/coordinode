@@ -11,7 +11,9 @@ The `Embedded registry packages` workflow tests the actual archives before a PR
 lands. `Release PLZ` runs on a push to main and publishes only a merged release
 PR. Before uploading any package it requires successful CI, registry
 qualification and HNSW verification on the final PR head, plus successful CI
-and HNSW verification on the exact merge commit. A manual retry on main
+and HNSW verification on the exact merge commit. The merge must have the
+same Git tree as the qualified PR head, including after a squash merge.
+A manual retry on main
 can select the merged release PR; the workflow resolves its immutable merge
 commit, verifies that it belongs to main, and requires the same source-CI
 evidence. Release-PR preparation runs separately on

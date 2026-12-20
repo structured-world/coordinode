@@ -113,12 +113,16 @@ export function mergedReleaseRevision(pull: Pull): string {
  * retain the checked-out source. Never transfer a source-suite result to
  * different files, even if both commits belong to the same release PR.
  */
-export function publicationRevision(root: string, source: string, releaseHead: string): string {
+export function publicationRevision(root: string, source: string, releaseHead: string, candidateTree: string): string {
   const git = (...args: string[]) => execFileSync("git", args, { cwd: root, encoding: "utf8" }).trim();
   if (git("rev-parse", "--is-shallow-repository") !== "false") {
     throw new Error("publication requires complete Git history");
   }
-  const sourceTree = git("rev-parse", `${source}^{tree}`);
+  // The PR commit's tree survives branch deletion in the forge response.
+  // Compare before selecting the revision, including for a squash merge.
+  if (git("rev-parse", `${source}^{tree}`) !== candidateTree) {
+    throw new Error("release-plz would publish a different tree from the qualified release candidate");
+  }
   const present = spawnSync("git", ["cat-file", "-e", `${releaseHead}^{commit}`], { cwd: root });
   // Complete source history cannot omit an ancestor: a deleted squashed PR
   // head is not a candidate for release-plz's ancestor checkout.
@@ -126,9 +130,6 @@ export function publicationRevision(root: string, source: string, releaseHead: s
   const ancestor = spawnSync("git", ["merge-base", "--is-ancestor", releaseHead, source], { cwd: root });
   if (ancestor.status === 1) return source;
   if (ancestor.status !== 0) throw new Error(`git merge-base exited with ${ancestor.status}`);
-  if (git("rev-parse", `${releaseHead}^{tree}`) !== sourceTree) {
-    throw new Error("release-plz would publish a different tree from the successful source suite");
-  }
   return releaseHead;
 }
 
@@ -184,12 +185,12 @@ async function main(): Promise<void> {
     let publication = source;
     if (release !== undefined) {
       const pages = gh(`repos/structured-world/coordinode/pulls/${release.number}/commits`, "--paginate", "--slurp") as
-        { sha: string }[][];
+        { sha: string; commit: { tree: { sha: string } } }[][];
       const commits = pages.flat();
       if (commits.length === 0) throw new Error("merged release PR has no recorded commits");
-      const releaseHead = commits[commits.length - 1].sha;
-      publication = publicationRevision(root, source, releaseHead);
-      output(`release_head=${releaseHead}\n`);
+      const releaseHead = commits[commits.length - 1];
+      publication = publicationRevision(root, source, releaseHead.sha, releaseHead.commit.tree.sha);
+      output(`release_head=${releaseHead.sha}\n`);
     }
     output(`publish=${release !== undefined}\npublication_commit=${publication}\nverified_commit=${source}\n`);
     console.log(`Merged release PR: ${release !== undefined ? "True" : "False"}`);
