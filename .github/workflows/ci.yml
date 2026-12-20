@@ -20,6 +20,17 @@ permissions:
   contents: read
   actions: read
 
+# A release PR's revision is replaced by the next one release-plz prepares
+# from a newer main: its runs give way to the new revision's. Every other run,
+# a push to main (the merge of a release PR included) and an ordinary pull
+# request, has a group of its own and is never cancelled.
+concurrency:
+  group: >-
+    ${{ github.event_name == 'pull_request' && startsWith(github.head_ref, 'release-plz-')
+    && format('release-pr-ci-{0}', github.event.pull_request.number)
+    || format('ci-{0}', github.run_id) }}
+  cancel-in-progress: true
+
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: "-D warnings"
@@ -210,8 +221,8 @@ jobs:
   # included) also runs every case the common gate leaves out, the ignored
   # cases the release requires and the release benchmarks. The `Test` verdict
   # below takes them in, so the required check covers the release candidate's
-  # whole qualification on its current revision. No concurrency group: a
-  # newer revision never displaces a pending run or cancels a running one.
+  # whole qualification on its current revision. A newer revision cancels
+  # the runs of the one it replaces (the workflow's concurrency group).
 
   candidate:
     name: Identify the release candidate

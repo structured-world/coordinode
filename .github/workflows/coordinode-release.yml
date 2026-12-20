@@ -177,14 +177,18 @@ jobs:
   release-pr:
     needs: release
     runs-on: ubuntu-latest
-    # Publication has no coalescing queue: each merged release keeps its own
-    # execution. Only preparation of the next PR can replace a pending run.
+    # Publication (the `release` job) has no queue and is never cancelled:
+    # each merged release PR runs its checks and publishes. The preparation
+    # of the next release PR is replaced by every newer push to main, running
+    # or pending: only the newest main is worth preparing.
     concurrency:
       group: coordinode-release-pr
-      cancel-in-progress: false
+      cancel-in-progress: true
     permissions:
       contents: write
       pull-requests: write
+      # Cancels the runs of the release PR's revision this run replaces.
+      actions: write
     steps:
       - uses: actions/checkout@v7
         with:
@@ -208,19 +212,36 @@ jobs:
           set -euo pipefail
           head=$(git rev-parse HEAD)
           prepare=true
-          if [ "$EVENT" = push ]; then
-            pr=$(gh pr list --repo "$GITHUB_REPOSITORY" --state open --author 'app/sw-release-bot' \
-              --json number,headRefName --jq '[.[] | select(.headRefName | startswith("release-plz-"))] | first | .number // empty')
-            if [ -n "$pr" ]; then
-              parents=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$pr/commits" \
-                --jq 'if length == 1 then .[0].parents | map(.sha) | join(" ") else "" end')
-              if [ "$parents" = "$head" ]; then
-                echo "::notice::release PR #$pr is already one commit on main $head"
-                prepare=false
-              fi
+          read -r pr branch < <(gh pr list --repo "$GITHUB_REPOSITORY" --state open --author 'app/sw-release-bot' \
+            --json number,headRefName \
+            --jq '[.[] | select(.headRefName | startswith("release-plz-"))] | first | "\(.number // "") \(.headRefName // "")"') || true
+          if [ "$EVENT" = push ] && [ -n "${pr:-}" ]; then
+            parents=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$pr/commits" \
+              --jq 'if length == 1 then .[0].parents | map(.sha) | join(" ") else "" end')
+            if [ "$parents" = "$head" ]; then
+              echo "::notice::release PR #$pr is already one commit on main $head"
+              prepare=false
             fi
           fi
           echo "prepare=$prepare" >> "$GITHUB_OUTPUT"
+          echo "branch=${branch:-}" >> "$GITHUB_OUTPUT"
+      # The release PR's current revision is about to be replaced by one on
+      # the newer main: its checks still running or waiting are of no use and
+      # give way now, not only once the new revision's own checks start.
+      - name: Cancel the checks of the revision being replaced
+        if: steps.current.outputs.prepare == 'true' && steps.current.outputs.branch != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ steps.current.outputs.branch }}
+        run: |
+          set -euo pipefail
+          for status in queued in_progress waiting requested pending; do
+            gh run list --repo "$GITHUB_REPOSITORY" --branch "$BRANCH" --event pull_request \
+              --status "$status" --limit 100 --json databaseId --jq '.[].databaseId'
+          done | sort -u | while read -r run; do
+            echo "cancelling run $run of $BRANCH"
+            gh run cancel "$run" --repo "$GITHUB_REPOSITORY" || true
+          done
       - uses: dtolnay/rust-toolchain@stable
         if: steps.current.outputs.prepare == 'true'
         with:
