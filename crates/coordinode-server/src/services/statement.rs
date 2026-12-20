@@ -198,17 +198,18 @@ impl StatementExecutor {
     /// does not hold.
     pub fn in_namespace(&self, namespace: Option<&str>) -> Result<Self, DatabaseError> {
         let namespace = namespace.ok_or(DatabaseError::NamespaceRequired)?;
-        let database = self.admitter.database_in(namespace)?;
+        let binding = self.admitter.bind_namespace(namespace)?;
+        // The writer and the admitter are bound together, so the same live
+        // database (the member's own included, whose scope its registry
+        // keeps) needs no new binding.
+        if Arc::ptr_eq(binding.database(), self.writer.database()) {
+            return Ok(self.clone());
+        }
         // Admitted where they run: a statement's causal wait is for the
-        // commits its namespace's view can see, that scope fixed here once.
-        let admitter = self.admitter.in_namespace(Arc::clone(&database));
-        let writer = if Arc::ptr_eq(&database, self.writer.database()) {
-            Arc::clone(&self.writer)
-        } else {
-            Arc::new(ReplicatedWriter::new(database))
-        };
+        // commits its namespace's view can see.
+        let writer = Arc::new(ReplicatedWriter::new(Arc::clone(binding.database())));
         Ok(Self {
-            admitter,
+            admitter: self.admitter.in_namespace(binding),
             writer,
             ..self.clone()
         })

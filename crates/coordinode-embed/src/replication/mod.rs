@@ -37,6 +37,7 @@ use coordinode_raft::cluster::{GroupId, NodeOptions, RaftGrpcHandler, RaftNodeEr
 use coordinode_replicate::SegmentInstaller;
 use coordinode_storage::engine::config::StorageConfig;
 use coordinode_storage::engine::core::StorageEngine;
+use coordinode_storage::engine::pending::ViewScope;
 use parking_lot::RwLock;
 
 use crate::{Database, DatabaseError};
@@ -269,8 +270,9 @@ impl Default for SessionLimits {
 /// closed once idle.
 #[derive(Default)]
 pub struct Served {
-    /// The database the member opened. no-std: once_cell::race::OnceBox
-    primary: std::sync::OnceLock<Arc<RwLock<Database>>>,
+    /// The database the member opened, with the scope of the commits its
+    /// view waits for, fixed for its life. no-std: once_cell::race::OnceBox
+    primary: std::sync::OnceLock<(Arc<RwLock<Database>>, ViewScope)>,
     /// Sessions of further namespaces, and their bounds. no-std: spin::Mutex
     sessions: parking_lot::Mutex<OpenSessions>,
     /// How a session is started beside its member; a session of a store
@@ -341,7 +343,13 @@ impl OpenSessions {
 impl Served {
     /// The database the member opened, once it serves.
     pub fn get(&self) -> Option<&Arc<RwLock<Database>>> {
-        self.primary.get()
+        self.primary.get().map(|(database, _)| database)
+    }
+
+    /// The scope of the commits a view of the member's own database waits
+    /// for, once it serves.
+    fn primary_scope(&self) -> Option<ViewScope> {
+        self.primary.get().map(|(_, scope)| *scope)
     }
 
     /// Serve `database` as the member's own.
@@ -350,7 +358,11 @@ impl Served {
     ///
     /// Gives `database` back when the member already serves one.
     pub fn set(&self, database: Arc<RwLock<Database>>) -> Result<(), Arc<RwLock<Database>>> {
-        self.primary.set(database)
+        // Read once here: a database's engine stays bound to its namespace.
+        let scope = database.read().engine().view_scope();
+        self.primary
+            .set((database, scope))
+            .map_err(|(database, _)| database)
     }
 
     /// Start every session of a further namespace with `starter`.
@@ -385,14 +397,32 @@ impl Served {
     /// sessions as the bound allows are open and every one is in use; what
     /// opening the session refuses.
     pub fn in_namespace(&self, namespace: &str) -> Result<Arc<RwLock<Database>>, DatabaseError> {
-        let primary = self.primary.get().ok_or(DatabaseError::NotServing)?;
-        if primary.read().namespace() == namespace {
-            return Ok(Arc::clone(primary));
-        }
-        let live = coordinode_storage::engine::metadata::namespace_by_name(
-            primary.read().engine_handle().deployment(),
-            namespace,
-        )?;
+        self.in_namespace_scoped(namespace)
+            .map(|(database, _)| database)
+    }
+
+    /// [`Self::in_namespace`] with the scope of the commits a view of that
+    /// database waits for, read under the hold that already checks which
+    /// database serves the namespace.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::in_namespace`].
+    fn in_namespace_scoped(
+        &self,
+        namespace: &str,
+    ) -> Result<(Arc<RwLock<Database>>, ViewScope), DatabaseError> {
+        let (primary, primary_scope) = self.primary.get().ok_or(DatabaseError::NotServing)?;
+        let live = {
+            let held = primary.read();
+            if held.namespace() == namespace {
+                return Ok((Arc::clone(primary), *primary_scope));
+            }
+            coordinode_storage::engine::metadata::namespace_by_name(
+                held.engine_handle().deployment(),
+                namespace,
+            )?
+        };
         let now = std::time::Instant::now();
         {
             let mut sessions = self.sessions.lock();
@@ -401,10 +431,14 @@ impl Served {
                 // A session outlives its namespace only in this map: one
                 // dropped since, or dropped and created again under its name,
                 // is the session of another namespace and is not served.
-                if live == Some(session.database.read().engine_handle().namespace()) {
+                let held = session.database.read();
+                if live == Some(held.engine_handle().namespace()) {
+                    let scope = held.engine().view_scope();
+                    drop(held);
                     session.used = now;
-                    return Ok(Arc::clone(&session.database));
+                    return Ok((Arc::clone(&session.database), scope));
                 }
+                drop(held);
                 if let Some(stale) = sessions.by_name.remove(namespace) {
                     stale.runtime.close();
                 }
@@ -420,6 +454,9 @@ impl Served {
         // brings its indexes up, and commands of other namespaces go on
         // meanwhile.
         let session = primary.read().session(namespace)?;
+        // The session's own scope, read before it is shared; a session of the
+        // same namespace opened by a racing command has the same one.
+        let scope = session.engine().view_scope();
         let (database, runtime) = match self.starter.get() {
             Some(start) => start(session),
             None => (Arc::new(RwLock::new(session)), SessionRuntime::default()),
@@ -434,7 +471,7 @@ impl Served {
             let served = Arc::clone(&raced.database);
             drop(sessions);
             runtime.close();
-            return Ok(served);
+            return Ok((served, scope));
         }
         if let Some(replaced) = sessions.by_name.insert(
             namespace.to_owned(),
@@ -446,14 +483,13 @@ impl Served {
         ) {
             replaced.runtime.close();
         }
-        Ok(database)
+        Ok((database, scope))
     }
 
     /// Every database served now: the member's own first, then each open
     /// session.
     pub fn all(&self) -> Vec<Arc<RwLock<Database>>> {
-        self.primary
-            .get()
+        self.get()
             .into_iter()
             .cloned()
             .chain(

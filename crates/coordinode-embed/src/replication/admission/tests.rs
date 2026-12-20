@@ -289,8 +289,9 @@ async fn a_bound_admitter_waits_for_its_own_namespaces_commits_only() {
     for name in ["session", "other"] {
         default.read().create_namespace(name).expect("create");
     }
-    let session = admitter.database_in("session").expect("the session's");
-    let bound = admitter.in_namespace(Arc::clone(&session));
+    let binding = admitter.bind_namespace("session").expect("the session's");
+    let session = Arc::clone(binding.database());
+    let bound = admitter.in_namespace(binding);
     let engine = default.read().engine_shared();
     let id = |name: &str| engine.deployment().namespace_id(name).expect("id");
     let hold = |namespace| {

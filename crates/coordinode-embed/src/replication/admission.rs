@@ -187,6 +187,22 @@ pub struct ReadForward {
     pub readiness: Readiness,
 }
 
+/// The database serving one namespace with the scope of the commits its
+/// view waits for, resolved together by [`Admitter::bind_namespace`] and
+/// taken by [`Admitter::in_namespace`]: a scope cannot be paired with a
+/// database it does not belong to.
+pub struct NamespaceBinding {
+    database: Arc<RwLock<Database>>,
+    scope: coordinode_storage::engine::pending::ViewScope,
+}
+
+impl NamespaceBinding {
+    /// The database serving the namespace.
+    pub fn database(&self) -> &Arc<RwLock<Database>> {
+        &self.database
+    }
+}
+
 /// Resolves, checks and fences statements on one member.
 ///
 /// Cheap to clone: the database and the consensus node are shared.
@@ -236,12 +252,9 @@ impl Admitter {
     /// fenced and wait for their causal bounds as reads of that namespace.
     /// The node, defaults and routers are shared.
     #[must_use]
-    pub fn in_namespace(&self, database: Arc<RwLock<Database>>) -> Self {
-        // A database's engine is bound to its namespace for its lifetime, so
-        // the scope is taken once here, not on every statement.
-        let scope = database.read().engine().view_scope();
+    pub fn in_namespace(&self, binding: NamespaceBinding) -> Self {
         Self {
-            bound: Some((database, scope)),
+            bound: Some((binding.database, binding.scope)),
             ..self.clone()
         }
     }
@@ -282,8 +295,10 @@ impl Admitter {
     ) -> Result<coordinode_raft::read_fence::ReadFence, DatabaseError> {
         let scope = match &self.bound {
             Some((_, scope)) => *scope,
-            // The member's served database, which the registry can replace.
-            None => self.database()?.read().engine().view_scope(),
+            None => self
+                .database
+                .primary_scope()
+                .ok_or(DatabaseError::NotServing)?,
         };
         Ok(node.read_fence().in_scope(scope))
     }
@@ -298,6 +313,18 @@ impl Admitter {
     /// deployment does not hold.
     pub fn database_in(&self, namespace: &str) -> Result<Arc<RwLock<Database>>, DatabaseError> {
         self.database.in_namespace(namespace)
+    }
+
+    /// The binding of the namespace named `namespace` for
+    /// [`Self::in_namespace`]: the database serving it and the scope of its
+    /// view, resolved together, as [`Self::database_in`] resolves the name.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::database_in`].
+    pub fn bind_namespace(&self, namespace: &str) -> Result<NamespaceBinding, DatabaseError> {
+        let (database, scope) = self.database.in_namespace_scoped(namespace)?;
+        Ok(NamespaceBinding { database, scope })
     }
 
     /// The consensus node, when this member has one.
