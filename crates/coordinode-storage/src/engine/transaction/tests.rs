@@ -3288,6 +3288,99 @@ mod overlap_wait {
     }
 }
 
+/// Two writers under one label whose schema stays the same do not depend on
+/// each other, even when a schema change elsewhere lands between their
+/// starts and the two read different schema generations: each one's own
+/// evaluation at commit decides whether the label's schema it read still
+/// stands. An activation of the label held beside a writer still keeps it
+/// out. Before, the second writer was refused because the two claims named
+/// different generations, though neither one's label had changed.
+#[test]
+fn writers_under_one_unchanged_label_coexist_across_a_schema_change_elsewhere() {
+    use coordinode_core::txn::invariant::{Claim, ClaimPredicate};
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = StorageConfig::with_endpoints(vec![EndpointConfig::new(
+        "default",
+        dir.path().to_string_lossy().as_ref(),
+        Media::Hdd,
+        Durability::Durable,
+        Tier::Warm,
+    )]);
+    let oracle = Arc::new(TimestampOracle::new());
+    let deployment =
+        crate::engine::core::Deployment::open_with_oracle(&config, oracle.clone()).unwrap();
+    let b = deployment
+        .engine(deployment.create_namespace("b").unwrap())
+        .unwrap();
+    let wc = WriteConcern::default();
+    let ctx = CommitContext {
+        write_concern: &wc,
+        pipeline: None,
+        id_gen: None,
+    };
+    let writer = |key: &[u8]| {
+        let mut txn = mvcc_txn(&b, &oracle);
+        txn.note_label_schema_read("Doc", 0);
+        txn.put(Partition::Node, key, b"v").unwrap();
+        txn
+    };
+
+    // The first writer's commit is in flight: its claim is reserved under
+    // the generation it read.
+    let first = writer(b"doc-1");
+    let mut read = ClaimSet::new();
+    read.insert(Claim::new(
+        first.label_schema_scope("Doc"),
+        ClaimPredicate::SchemaRead { revision: 0 },
+        first.schema_generation(),
+    ));
+    let held = deployment
+        .claim_registry()
+        .reserve_attempt(&read)
+        .expect("the first writer holds its claim");
+
+    // A schema change of another label lands: every later attempt reads
+    // the next generation.
+    deployment.note_schema_change();
+    let mut second = writer(b"doc-2");
+    assert_ne!(
+        second.schema_generation(),
+        first.schema_generation(),
+        "the second writer read the generation after the change"
+    );
+    second
+        .commit(&ctx)
+        .expect("a writer under the same unchanged label is not held by the first");
+    drop(held);
+    assert_eq!(
+        b.get(Partition::Node, b"doc-2").unwrap().as_deref(),
+        Some(&b"v"[..])
+    );
+
+    // An activation of the label in flight still keeps writers out.
+    let activator = mvcc_txn(&b, &oracle);
+    let mut activation = ClaimSet::new();
+    activation.insert(Claim::new(
+        activator.label_schema_scope("Doc"),
+        ClaimPredicate::SchemaActivated { revision: 1 },
+        activator.schema_generation(),
+    ));
+    let held = deployment
+        .claim_registry()
+        .reserve_attempt(&activation)
+        .expect("the activation holds its claim");
+    let err = writer(b"doc-3")
+        .commit(&ctx)
+        .expect_err("an activation of the label keeps its writers out");
+    assert!(
+        matches!(err, CommitError::InvariantRefused { .. }),
+        "{err:?}"
+    );
+    drop(held);
+    assert_eq!(b.get(Partition::Node, b"doc-3").unwrap(), None);
+}
+
 /// A label's schema belongs to its namespace, so a candidate published for a
 /// label in one namespace keeps out the writers of that label there and
 /// nowhere else: a label of the same name in another namespace is another

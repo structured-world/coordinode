@@ -311,6 +311,15 @@ pub enum ClaimPredicate {
     },
 }
 
+impl ClaimPredicate {
+    /// Whether this is a writer's read of its label's schema, plain or held
+    /// to a candidate: what each such claim depends on is that label's
+    /// schema alone, re-checked by its own evaluation at commit.
+    fn is_label_schema_write(&self) -> bool {
+        matches!(self, Self::SchemaRead { .. } | Self::CandidateAdmits { .. })
+    }
+}
+
 /// Where the versions of the temporal nodes owning a unique value are kept,
 /// and which of their properties bound the valid time each holds it over.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -369,6 +378,13 @@ impl Claim {
     /// an unknown overlap is not permission to bypass protection.
     pub fn compatible_with(&self, other: &Claim) -> bool {
         if !self.scope.overlaps(&other.scope) {
+            return true;
+        }
+        // Writers under one label rest on no evidence of each other: each one
+        // is held to the label's schema it read by its own evaluation at
+        // commit, so a schema change elsewhere that moved the generation
+        // between their reads leaves them independent.
+        if self.predicate.is_label_schema_write() && other.predicate.is_label_schema_write() {
             return true;
         }
         if self.schema_revision != other.schema_revision {
