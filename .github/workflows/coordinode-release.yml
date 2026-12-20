@@ -169,20 +169,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          tag="v$(jq -r .version target/registry-preparation.json)"
-          read -r run status conclusion < <(gh run list --repo "$GITHUB_REPOSITORY" --workflow release.yml \
-            --branch "$tag" --limit 1 --json databaseId,status,conclusion \
-            --jq 'first | "\(.databaseId // "") \(.status // "") \(.conclusion // "")"') || true
-          if [ -z "${run:-}" ]; then
-            gh workflow run release.yml --repo "$GITHUB_REPOSITORY" --ref "$tag"
-          elif [ "$status" != completed ]; then
-            echo "the delivery of $tag (run $run) is still running"
-          elif [ "$conclusion" = success ]; then
-            echo "the delivery of $tag (run $run) is done"
-          else
-            echo "the delivery of $tag (run $run) ended $conclusion: its failed jobs run again"
-            gh run rerun "$run" --repo "$GITHUB_REPOSITORY" --failed
-          fi
+          bash scripts/release/start_delivery.sh "v$(jq -r .version target/registry-preparation.json)"
       - name: Keep publication evidence
         if: always() && steps.eligible.outputs.publish == 'true'
         uses: actions/upload-artifact@v7
@@ -263,10 +250,13 @@ jobs:
               exit 0
             fi
           fi
-          read -r pr branch < <(gh pr list --repo "$GITHUB_REPOSITORY" --state open --author 'app/sw-release-bot' \
-            --json number,headRefName \
-            --jq '[.[] | select(.headRefName | startswith("release-plz-"))] | first | "\(.number // "") \(.headRefName // "")"') || true
-          if [ "$EVENT" = push ] && [ -n "${pr:-}" ]; then
+          # Read first, then parsed: a list that could not be read fails the
+          # step rather than passing for no release PR.
+          open=$(gh pr list --repo "$GITHUB_REPOSITORY" --state open --author 'app/sw-release-bot' \
+            --json number,headRefName)
+          pr=$(jq -r '[.[] | select(.headRefName | startswith("release-plz-"))] | first | .number // ""' <<<"$open")
+          branch=$(jq -r '[.[] | select(.headRefName | startswith("release-plz-"))] | first | .headRefName // ""' <<<"$open")
+          if [ "$EVENT" = push ] && [ -n "$pr" ]; then
             parents=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$pr/commits" \
               --jq 'if length == 1 then .[0].parents | map(.sha) | join(" ") else "" end')
             if [ "$parents" = "$head" ]; then
@@ -275,7 +265,7 @@ jobs:
             fi
           fi
           echo "prepare=$prepare" >> "$GITHUB_OUTPUT"
-          echo "branch=${branch:-}" >> "$GITHUB_OUTPUT"
+          echo "branch=$branch" >> "$GITHUB_OUTPUT"
       # The release PR's current revision is about to be replaced by one on
       # the newer main: its checks still running or waiting are of no use and
       # give way now, not only once the new revision's own checks start.
