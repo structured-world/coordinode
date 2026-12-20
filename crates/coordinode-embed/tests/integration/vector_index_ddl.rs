@@ -345,6 +345,34 @@ fn a_change_followed_during_a_build_keeps_its_gained_nodes() {
     );
 }
 
+/// A take hook that holds a CREATE's backfill build before it takes its tap,
+/// until `released` is let go or the build is cancelled. The worker's own
+/// rebuild runs the same step on its thread: it passes, and the hook waits
+/// for the backfill, since holding the worker would hold the folds the test
+/// waits for.
+fn hold_backfill_take(
+    reached: std::sync::mpsc::Sender<()>,
+    released: std::sync::mpsc::Receiver<()>,
+) -> coordinode_query::index::vector_build::BeforeTakeHook {
+    use coordinode_query::index::vector_build::BEFORE_TAKE;
+    Box::new(move |token: &coordinode_query::index::BuildToken| {
+        let backfill = std::thread::current()
+            .name()
+            .is_some_and(|name| name.starts_with("vec-backfill-"));
+        if !backfill {
+            *BEFORE_TAKE.lock() = Some(hold_backfill_take(reached, released));
+            return;
+        }
+        reached.send(()).expect("test waits");
+        while !token.is_cancelled()
+            && matches!(
+                released.recv_timeout(std::time::Duration::from_millis(10)),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            )
+        {}
+    })
+}
+
 /// The label's first node arrives after the CREATE registered its index for
 /// a build under no carriers and before that build started: the worker
 /// rebuilds the index under the carriers in force. The CREATE build, let go
@@ -353,7 +381,7 @@ fn a_change_followed_during_a_build_keeps_its_gained_nodes() {
 /// and the index ready.
 #[test]
 fn a_build_not_yet_started_does_not_undo_the_rebuild_that_took_it_over() {
-    use coordinode_query::index::vector_build::BEFORE_TAKE;
+    use coordinode_query::index::vector_build::{BEFORE_HAND_OVER, BEFORE_TAKE};
     use coordinode_query::index::vector_registry::BEFORE_START;
     let held = |reached_tx: std::sync::mpsc::Sender<()>,
                 released: std::sync::mpsc::Receiver<()>| {
@@ -391,20 +419,31 @@ fn a_build_not_yet_started_does_not_undo_the_rebuild_that_took_it_over() {
         start_reached
             .recv_timeout(std::time::Duration::from_secs(60))
             .expect("the CREATE reaches the start of its build");
+        // The CREATE build waits before it starts, so the one build that
+        // reaches the hand-over is the worker's rebuild for near: it is held
+        // there with near already in the graph.
+        let (hand_over_reached_tx, hand_over_reached) = std::sync::mpsc::channel::<()>();
+        let (hand_over_release, hand_over_released) = std::sync::mpsc::channel::<()>();
+        *BEFORE_HAND_OVER.lock() = Some(held(hand_over_reached_tx, hand_over_released));
         run("CREATE (:Embed {name: 'near', vec: [1.0, 0.0, 0.0]})");
         let rows = run("MATCH (n:Embed {name: 'near'}) RETURN id(n) AS id");
         let near = match rows.rows[0].get("id") {
             Some(Value::Int(id)) => coordinode_core::graph::node::NodeId::from_raw(*id as u64),
             other => panic!("no id for near: {other:?}"),
         };
+        hand_over_reached
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .expect("the rebuild reaches its hand-over");
+        // The CREATE build, if it starts now, is held before it folds its
+        // tap, and a write to near is put through that tap. The rebuild,
+        // let go only now, reaches the same step first and passes it.
+        let (take_reached_tx, take_reached) = std::sync::mpsc::channel::<()>();
+        let (take_release, take_released) = std::sync::mpsc::channel::<()>();
+        *BEFORE_TAKE.lock() = Some(hold_backfill_take(take_reached_tx, take_released));
+        drop(hand_over_release);
         wait("the rebuild never put near in the graph", &|| {
             db.vector_index_registry().holds("Embed", "vec", near)
         });
-        // The CREATE build, if it starts now, is held before it folds its
-        // tap, and a write to near is put through that tap.
-        let (take_reached_tx, take_reached) = std::sync::mpsc::channel::<()>();
-        let (take_release, take_released) = std::sync::mpsc::channel::<()>();
-        *BEFORE_TAKE.lock() = Some(held(take_reached_tx, take_released));
         drop(start_release);
         create.join().expect("the CREATE answers");
         loop {
