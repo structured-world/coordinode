@@ -1453,6 +1453,32 @@ fn a_waiting_admission_wakes_on_its_events_not_on_a_timer() {
     }
 }
 
+/// A commit admitted in turn whose wait runs out while the holder still
+/// stands ends with its deadline, not a conflict: nobody refused it. A
+/// waiting commit that is not in turn keeps the holder's refusal.
+#[test]
+fn a_commit_in_turn_out_of_time_ends_with_its_deadline() {
+    use coordinode_core::budget::BudgetStop;
+    let pending = table();
+    let _holder = admit_at(&pending, 10, key(Partition::Node, b"k")).expect("the holder");
+    let expired = Instant::now();
+    let in_turn = pending
+        .admit_allocated_in_turn(|| 20, key(Partition::Node, b"k"), Vec::new(), expired, None)
+        .map(|(ts, _)| ts);
+    assert_eq!(in_turn, Err(Refusal::Stopped(BudgetStop::Deadline)));
+    let waiting = pending
+        .admit_allocated_waiting(|| 30, key(Partition::Node, b"k"), Vec::new(), expired, None)
+        .map(|(ts, _)| ts);
+    assert!(
+        matches!(waiting, Err(Refusal::Overlap { holder_ts: 10, .. })),
+        "{waiting:?}"
+    );
+    assert!(
+        pending.inner.lock().reserved.is_empty(),
+        "neither left a reservation behind"
+    );
+}
+
 /// A commit admitted in turn waits behind another waiter's reservation
 /// instead of being refused by it, taking none of its own meanwhile; when
 /// that waiter goes without an admission (cancelled), it is woken, takes its

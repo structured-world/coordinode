@@ -1720,6 +1720,183 @@ fn a_publication_staged_before_a_competing_commit_is_refused() {
     );
 }
 
+/// A lone writer's publication in a namespace whose label lookup nobody
+/// provisioned yet (a member's session opened while it did not lead) is not
+/// refused when the member's background provisioning of the lookup commits
+/// between the publication taking its identities and its commit: the two
+/// draw from one index allocator, so the publication provisions the lookup
+/// itself before it allocates, and the background work then writes nothing.
+/// A package that changes nothing provisions nothing.
+#[cfg(all(feature = "replication", feature = "tenancy"))]
+#[tokio::test(flavor = "multi_thread")]
+async fn background_lookup_provisioning_does_not_refuse_a_lone_publication() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (host, session) = unprovisioned_session(dir.path()).await;
+
+    let unchanged = session
+        .publish_schema(SchemaPackage::default())
+        .expect("an empty package");
+    assert!(!unchanged.committed);
+    assert!(
+        !session.has_label_lookup(),
+        "a package that changes nothing provisioned the lookup"
+    );
+
+    let mut strict = LabelSchema::new_node_id("SwEvent");
+    strict.set_mode(SchemaMode::Strict);
+    strict.add_property(PropertyDef::new("event_id", PropertyType::String));
+    let declared = vec![(strict, super::Existing::from(Intent::Ensure))];
+    session
+        .bind_declared_labels(
+            declared.iter().map(|(schema, _)| schema),
+            std::iter::empty(),
+        )
+        .expect("bind");
+    let mut txn = session.begin_catalog_txn();
+    let staged = session
+        .stage_declarations(&mut txn, declared, Vec::new(), Vec::new())
+        .expect("stage");
+    // The member's background work provisions the lookup now: after the
+    // publication took its identities, before it commits.
+    session
+        .ensure_label_lookup()
+        .expect("the background provisioning");
+    let published = session
+        .finish_publication(txn, staged)
+        .expect("the lone writer's publication is not refused");
+    assert!(published.committed);
+    assert_settled(&session, &published);
+    drop(session);
+    host.shutdown().await.expect("shut the member down");
+}
+
+/// A first implication in a namespace without its label lookup is not
+/// refused: the publication provisions the lookup before it draws from the
+/// allocator, after its catalog read, and the candidate's parts are proposed
+/// on that lookup as it stands, not refused as a write past the snapshot.
+/// FLEXIBLE labels declared without a proof provision nothing.
+#[cfg(all(feature = "replication", feature = "tenancy"))]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_first_implication_in_a_namespace_without_its_lookup_is_not_refused() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (host, session) = unprovisioned_session(dir.path()).await;
+    let flexible = |name: &str| {
+        let mut schema = LabelSchema::new_node_id(name);
+        schema.set_mode(SchemaMode::Flexible);
+        LabelDeclaration {
+            schema,
+            intent: Intent::Ensure,
+        }
+    };
+    let declared = session
+        .publish_schema(SchemaPackage {
+            labels: vec![flexible("Task"), flexible("Thing")],
+            ..SchemaPackage::default()
+        })
+        .expect("declare the labels");
+    assert!(declared.committed);
+    assert!(
+        !session.has_label_lookup(),
+        "FLEXIBLE labels without a proof provisioned the lookup"
+    );
+
+    let mut task = user_named(&session, "Task");
+    let revision = task.schema_revision;
+    task.set_implies(vec!["Thing".into()]);
+    let changed = session
+        .publish_schema(SchemaPackage {
+            labels: vec![LabelDeclaration {
+                schema: task,
+                intent: Intent::Change {
+                    expected_revision: revision,
+                },
+            }],
+            ..SchemaPackage::default()
+        })
+        .expect("the lone writer's implication is not refused");
+    assert!(changed.committed);
+    assert!(
+        changed.objects[0].operation.is_some(),
+        "the implication is certified"
+    );
+    // Both the implication and the lookup come to an end, not only commit:
+    // the lookup's build may read its definition before the publication
+    // commits and has to finish under the selection it changed.
+    assert_settled(&session, &changed);
+    drop(session);
+    host.shutdown().await.expect("shut the member down");
+}
+
+/// Require `publication` in force on `db` and the namespace's label lookup
+/// published ready, each waited for to its outcome.
+#[cfg(all(feature = "replication", feature = "tenancy"))]
+fn assert_settled(db: &Database, publication: &super::SchemaPublication) {
+    let ready = db
+        .await_schema(publication, WAIT)
+        .expect("await the publication");
+    assert!(
+        ready.all_ready(),
+        "the publication is not in force: {ready:?}"
+    );
+    let lookup = db
+        .index_build_status()
+        .expect("the builds")
+        .into_iter()
+        .find(|b| b.index.as_ref().is_some_and(|i| i.builtin))
+        .expect("the lookup's build")
+        .generation;
+    let lookup = db
+        .index_build(lookup, WAIT)
+        .expect("the lookup's build")
+        .expect("a build of the lookup");
+    assert_eq!(
+        lookup.record.map(|r| r.state),
+        Some(coordinode_query::index::BuildState::Published),
+        "the lookup is not published"
+    );
+}
+
+/// A member of a group of one, with a namespace `fresh` and a session of it
+/// opened directly, as one a member opened while it did not lead: the
+/// member's session starter, which provisions the label lookup at open, is
+/// not run, and nothing provisions it but the test.
+#[cfg(all(feature = "replication", feature = "tenancy"))]
+async fn unprovisioned_session(
+    dir: &std::path::Path,
+) -> (crate::replication::ReplicatedDatabase, Database) {
+    use coordinode_storage::engine::config::{
+        Durability, EndpointConfig, Media, StorageConfig, Tier,
+    };
+    let config = StorageConfig::with_endpoints(vec![EndpointConfig::new(
+        "default",
+        dir,
+        Media::Hdd,
+        Durability::Durable,
+        Tier::Warm,
+    )]);
+    let host = crate::replication::ReplicatedDatabase::open(
+        &config,
+        crate::replication::MemberOptions::new(1),
+        None,
+    )
+    .await
+    .expect("open the member");
+    host.database()
+        .read()
+        .create_namespace("fresh")
+        .expect("create the namespace");
+    let session = host
+        .database()
+        .read()
+        .session("fresh")
+        .expect("open the session");
+    assert!(
+        !session.has_label_lookup(),
+        "the session opens without its lookup"
+    );
+    (host, session)
+}
+
 /// A change of a label whose candidate is still being proved is refused,
 /// naming the operation to wait for or cancel; cancelling withdraws it.
 #[test]
