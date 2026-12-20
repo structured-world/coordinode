@@ -61,12 +61,9 @@ jobs:
 
   build-musl:
     name: Build musl (${{ matrix.target }})
-    # Release-notes update is cosmetic and independent — don't gate
-    # binary builds on it. docker-build / docker-manifest already run
-    # in parallel for the same reason.
     runs-on: ${{ matrix.runs-on }}
-    permissions:
-      contents: write
+    outputs:
+      count: ${{ strategy.job-total }}
     strategy:
       matrix:
         include:
@@ -120,25 +117,19 @@ jobs:
         with:
           name: ${{ matrix.artifact }}
           path: coordinode-${{ env.TAG_NAME }}-${{ matrix.artifact }}
-          retention-days: 1
-
-      - name: Attach binary to release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ env.TAG_NAME }}
-          files: coordinode-${{ env.TAG_NAME }}-${{ matrix.artifact }}
+          if-no-files-found: error
 
   build-rpm:
     name: Build RPM (${{ matrix.fedora }}/${{ matrix.arch }})
     runs-on: ${{ matrix.runs-on }}
-    permissions:
-      contents: write
+    outputs:
+      count: ${{ strategy.job-total }}
     # The binary is compiled in the release's own image, against the glibc it
     # ships (see build-deb).
     container:
       image: registry.fedoraproject.org/fedora:${{ matrix.fedora }}
     strategy:
-      fail-fast: false
+      fail-fast: true
       matrix:
         include:
           # The current Fedora release and the one before it.
@@ -227,17 +218,11 @@ jobs:
           path: /tmp/artifacts/*.rpm
           if-no-files-found: error
 
-      - name: Attach RPM to release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ env.TAG_NAME }}
-          files: /tmp/artifacts/*.rpm
-
   build-deb:
     name: Build DEB (${{ matrix.codename }}/${{ matrix.arch }})
     runs-on: ${{ matrix.runs-on }}
-    permissions:
-      contents: write
+    outputs:
+      count: ${{ strategy.job-total }}
     container:
       image: ${{ matrix.image }}
     # Each release gets a binary compiled in its own image, against the glibc
@@ -246,7 +231,7 @@ jobs:
     # (coordinode_<version>_<codename>_<arch>.deb), which the package
     # repository reads to publish it into that dist alone.
     strategy:
-      fail-fast: false
+      fail-fast: true
       matrix:
         include:
           # The current release and the one before it, for Debian and for
@@ -371,16 +356,46 @@ jobs:
           path: /tmp/artifacts/*.deb
           if-no-files-found: error
 
-      - name: Attach DEB to release
-        uses: softprops/action-gh-release@v2
+  # Stage every build before exposing downloads. Only this job may attach
+  # assets to the existing release, and it cannot create a missing release.
+  attach-assets:
+    name: Attach release downloads
+    needs: [build-musl, build-rpm, build-deb, docker-build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
         with:
-          tag_name: ${{ env.TAG_NAME }}
-          files: /tmp/artifacts/*.deb
+          pattern: '{coordinode-linux-*,rpm-fc*,deb-*}'
+          path: downloads
+          merge-multiple: true
+      - name: Upload the complete build
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MUSL_COUNT: ${{ needs.build-musl.outputs.count }}
+          RPM_COUNT: ${{ needs.build-rpm.outputs.count }}
+          DEB_COUNT: ${{ needs.build-deb.outputs.count }}
+        run: |
+          shopt -s nullglob
+          version="${TAG_NAME#v}"
+          musl=(downloads/coordinode-"$TAG_NAME"-coordinode-linux-*)
+          rpm=(downloads/coordinode-"$version"-*.rpm)
+          deb=(downloads/coordinode_"${version}"_*.deb)
+          if [[ ${#musl[@]} != "$MUSL_COUNT" || ${#rpm[@]} != "$RPM_COUNT" || ${#deb[@]} != "$DEB_COUNT" ]]; then
+            echo "Incomplete release for $TAG_NAME: ${#musl[@]} binaries, ${#rpm[@]} RPM, ${#deb[@]} DEB" >&2
+            exit 1
+          fi
+          assets=("${musl[@]}" "${rpm[@]}" "${deb[@]}")
+          for file in "${assets[@]}"; do
+            test -s "$file" || { echo "Missing release file $file" >&2; exit 1; }
+          done
+          gh release upload "$TAG_NAME" --repo "$GITHUB_REPOSITORY" --clobber "${assets[@]}"
 
   publish-repo:
     name: Publish to repo.sw.foundation
     runs-on: ubuntu-latest
-    needs: [build-rpm, build-deb]
+    needs: docker-manifest
     steps:
       - uses: actions/checkout@v6
         with:
@@ -461,9 +476,9 @@ jobs:
         uses: docker/build-push-action@v6
         with:
           context: .
-          push: true
           platforms: ${{ matrix.platform }}
-          tags: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ env.TAG_NAME }}-${{ matrix.platform == 'linux/amd64' && 'amd64' || 'arm64' }}
+          # Keep the platform images untagged until all builds succeed.
+          outputs: type=image,name=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }},push-by-digest=true,name-canonical=true,push=true
           cache-from: type=registry,ref=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:buildcache-${{ matrix.platform == 'linux/amd64' && 'amd64' || 'arm64' }}
           cache-to: type=registry,ref=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:buildcache-${{ matrix.platform == 'linux/amd64' && 'amd64' || 'arm64' }},mode=max
 
@@ -484,7 +499,7 @@ jobs:
   docker-manifest:
     name: Merge Docker manifest
     runs-on: ubuntu-latest
-    needs: docker-build
+    needs: attach-assets
     permissions:
       contents: read
       packages: write
@@ -494,7 +509,7 @@ jobs:
         with:
           path: /tmp/digests
           pattern: digest-*
-          merge-multiple: true
+          merge-multiple: false
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -518,14 +533,22 @@ jobs:
 
       - name: Create and push multi-arch manifest
         run: |
-          # One `-t <tag>` pair per tag and one image reference per digest file,
-          # built as arrays so no value is split on whitespace or globbed.
+          image="$REGISTRY/$IMAGE_NAME"
+          sources=()
+          for arch in amd64 arm64; do
+            files=(digest-"$arch"/*)
+            digest="${files[0]##*/}"
+            if [[ ${#files[@]} != 1 || ! "$digest" =~ ^[0-9a-f]{64}$ ]]; then
+              echo "Expected one image digest for $arch" >&2
+              exit 1
+            fi
+            sources+=("$image@sha256:$digest")
+          done
           args=()
           while IFS= read -r tag; do
             args+=(-t "$tag")
           done < <(jq -r '.tags[]' <<< "$DOCKER_METADATA_OUTPUT_JSON")
-          for digest in *; do
-            args+=("${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@sha256:${digest}")
-          done
-          docker buildx imagetools create "${args[@]}"
+          docker buildx imagetools create --prefer-index=false -t "$image:$TAG_NAME-amd64" "${sources[0]}"
+          docker buildx imagetools create --prefer-index=false -t "$image:$TAG_NAME-arm64" "${sources[1]}"
+          docker buildx imagetools create "${args[@]}" "${sources[@]}"
         working-directory: /tmp/digests
