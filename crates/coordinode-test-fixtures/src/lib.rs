@@ -66,8 +66,9 @@ pub mod alloc_peak;
 pub mod client;
 pub mod kill;
 pub mod pki;
+pub mod web_pki;
 
-pub use client::tls_client_channel;
+pub use client::{tls_client_channel, verified_tls_channel};
 pub use kill::{CHILD_KILL_SIGNAL, die_killed};
 pub use pki::{TestPki, serve_member_listener, serve_member_port, serve_peers_until};
 

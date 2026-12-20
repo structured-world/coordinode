@@ -55,6 +55,51 @@ fn a_reload_publishes_renewed_files_and_refuses_broken_ones() {
     assert_eq!(identity.context().identity(), pki.identity(1));
 }
 
+/// A node identity whose key is RSA, PKCS#1 or PKCS#8, is refused at load
+/// with the identity-policy error, and a reload that writes one in place is
+/// refused while the node keeps the identity it serves. Bug prevented: an RSA
+/// private key reached the TLS stack through a node's files or their renewal.
+#[test]
+fn an_rsa_node_key_is_refused_at_load_and_at_reload() {
+    use coordinode_test_fixtures::web_pki::rsa_key;
+    let pki = TestPki::new();
+    coordinode_wire::tls::install_crypto_provider(pki.crypto_provider())
+        .expect("test host provider");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let configured = settings(&pki, dir.path(), 1);
+    let identity = NodeIdentity::load(configured.clone()).expect("load");
+    let generation = identity.context().generation();
+    for (name, pem) in [
+        ("pkcs1", rsa_key().pkcs1_pem()),
+        ("pkcs8", rsa_key().pkcs8_pem()),
+    ] {
+        let rsa = dir.path().join(format!("{name}.key"));
+        std::fs::write(&rsa, pem).expect("write the RSA key");
+        let mut loaded = configured.clone();
+        loaded.key = rsa.display().to_string();
+        let error = NodeIdentity::load(loaded)
+            .err()
+            .expect("an RSA node key is refused");
+        assert!(
+            error.contains("P-256, P-384 or Ed25519"),
+            "{name}: the refusal names the identity policy: {error}"
+        );
+
+        std::fs::copy(&rsa, &configured.key).expect("write the RSA key in place");
+        let error = identity.reload().expect_err("an RSA renewal is refused");
+        assert!(
+            error.contains("P-256, P-384 or Ed25519"),
+            "{name}: the refusal names the identity policy: {error}"
+        );
+        assert_eq!(
+            identity.context().generation(),
+            generation,
+            "{name}: nothing changed"
+        );
+        assert_eq!(identity.context().identity(), pki.identity(1));
+    }
+}
+
 /// A joining node needs the deployment it joins and a member to learn the
 /// membership from, both well formed.
 #[test]

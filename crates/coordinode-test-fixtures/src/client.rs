@@ -46,18 +46,67 @@ pub fn tls_client_channel(
         .expect("protocol versions")
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(AnyServer(provider)));
-    let mut config = match identity {
+    let config = match identity {
         Some((chain, key)) => builder
             .with_client_auth_cert(chain, key)
             .expect("the client certificate"),
         None => builder.with_no_client_auth(),
     };
+    lazy_channel(authority, config, "member.invalid")
+}
+
+/// A channel to `authority` over TLS that verifies the server: it must prove
+/// `server_name` with a chain to one of `roots`. `identity` is the client
+/// certificate presented, if any. On the pure-Rust provider the server ships
+/// with.
+///
+/// # Panics
+///
+/// The TLS configuration cannot be built, a root is no trust anchor, or
+/// `authority` is not an address.
+#[must_use]
+pub fn verified_tls_channel(
+    authority: &str,
+    server_name: &str,
+    roots: &[CertificateDer<'static>],
+    identity: Option<Credentials>,
+) -> tonic::transport::Channel {
+    let provider = coordinode_wire::tls::rustcrypto_provider();
+    let mut store = rustls::RootCertStore::empty();
+    for root in roots {
+        store.add(root.clone()).expect("a trust anchor");
+    }
+    let verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(
+        Arc::new(store),
+        Arc::clone(&provider),
+    )
+    .build()
+    .expect("the server verifier");
+    let builder = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("protocol versions")
+        .with_webpki_verifier(verifier);
+    let config = match identity {
+        Some((chain, key)) => builder
+            .with_client_auth_cert(chain, key)
+            .expect("the client certificate"),
+        None => builder.with_no_client_auth(),
+    };
+    lazy_channel(authority, config, server_name)
+}
+
+fn lazy_channel(
+    authority: &str,
+    mut config: rustls::ClientConfig,
+    server_name: &str,
+) -> tonic::transport::Channel {
     config.alpn_protocols = vec![b"h2".to_vec()];
     tonic::transport::Endpoint::from_shared(format!("http://{authority}"))
         .expect("an address")
         .connect_with_connector_lazy(Connector {
             config: Arc::new(config),
             authority: authority.to_owned(),
+            server_name: ServerName::try_from(server_name.to_owned()).expect("a server name"),
         })
 }
 
@@ -66,6 +115,7 @@ pub fn tls_client_channel(
 struct Connector {
     config: Arc<rustls::ClientConfig>,
     authority: String,
+    server_name: ServerName<'static>,
 }
 
 type Connection = hyper_util::rt::TokioIo<tokio_rustls::client::TlsStream<tokio::net::TcpStream>>;
@@ -83,10 +133,8 @@ impl tower_service::Service<tonic::transport::Uri> for Connector {
         let this = self.clone();
         Box::pin(async move {
             let tcp = tokio::net::TcpStream::connect(&this.authority).await?;
-            let name = ServerName::try_from("member.invalid")
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
             let tls = tokio_rustls::TlsConnector::from(this.config)
-                .connect(name, tcp)
+                .connect(this.server_name, tcp)
                 .await?;
             Ok(hyper_util::rt::TokioIo::new(tls))
         })
