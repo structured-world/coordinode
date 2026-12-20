@@ -3776,3 +3776,99 @@ fn a_standalone_aligned_read_is_taken_below_a_commit_in_flight() {
         "the earlier commit is no longer in flight"
     );
 }
+
+/// An edge written with the default journaled concern is in the next `local`
+/// read across modalities, though an unsynced entry stamped below it lands in
+/// the journal after it: the journal is not in timestamp order, and such an
+/// entry holds only the durable floor under the edge. A durable read leaves
+/// the edge out until the journal syncs.
+#[test]
+fn a_local_read_across_modalities_sees_a_journaled_edge_past_a_late_unsynced_entry() {
+    use coordinode_core::txn::proposal::{Mutation, PartitionId};
+    use coordinode_core::txn::read_concern::{ReadConcern, ReadConcernLevel};
+    use coordinode_core::txn::write_concern::Journal;
+    use coordinode_storage::engine::config::{
+        Durability, EndpointConfig, Media, StorageConfig, Tier,
+    };
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut config = StorageConfig::with_endpoints(vec![EndpointConfig::new(
+        "default",
+        dir.path().join("data"),
+        Media::Hdd,
+        Durability::Durable,
+        Tier::Warm,
+    )]);
+    // The flusher must not sync the late entry while the test reads.
+    config.volatile_flush_interval_ms = 600_000;
+    let mut db = Database::open_with_config(config).expect("open");
+    db.execute_cypher(
+        "CREATE (:User {name: 'reader'}), \
+         (:Note {name: 'kept', weight: 1.0, embedding: [0.8, 0.6, 0.0]})",
+    )
+    .expect("nodes");
+
+    let engine = db.engine_handle();
+    // A bookkeeping commit draws its stamp before the edge's and reaches the
+    // journal after it.
+    let (late, held) = engine
+        .pending_commits()
+        .obligate(|| db.oracle.next().as_raw());
+    let linked = db
+        .execute_cypher_full(
+            "MATCH (u:User {name: 'reader'}), (n:Note {name: 'kept'}) CREATE (u)-[:WROTE]->(n)",
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("edge")
+        .commit_ts()
+        .expect("the edge's commit");
+    engine
+        .commit_logged(
+            &coordinode_storage::engine::scope::store_unit([Mutation::Merge {
+                partition: PartitionId::Counter,
+                key: b"counter:late".to_vec(),
+                operand: coordinode_storage::engine::merge::encode_counter_delta(1),
+            }]),
+            late,
+            Journal::Cache,
+        )
+        .expect("late, unsynced");
+    drop(held);
+    assert!(late < linked, "stamped {late}, below the edge's {linked}");
+    let scope = engine.view_scope();
+    let pending = engine.pending_commits();
+    assert!(
+        pending.snapshot_floor_in(scope, || linked + 1) > linked,
+        "nothing in flight holds the edge back"
+    );
+    assert!(
+        pending.durable_floor_in(scope, linked + 1) <= linked,
+        "the late entry holds the durable floor under the edge"
+    );
+
+    let weighted = "MATCH (u:User)-[:WROTE]->(n:Note) \
+                    WHERE vector_similarity(n.embedding, [1.0, 0.0, 0.0]) * n.weight > 0.5 \
+                    RETURN n.name";
+    let local = db.execute_cypher(weighted).expect("local weighted read");
+    assert_eq!(local.len(), 1, "the local read holds the journaled edge");
+
+    let majority = ReadConcern {
+        level: ReadConcernLevel::Majority,
+        ..ReadConcern::default()
+    };
+    let durable = db
+        .execute_cypher_with_read_concern(weighted, majority.clone())
+        .expect("durable weighted read");
+    assert!(
+        durable.is_empty() || pending.durable_ceiling() > late,
+        "a durable read leaves out what the unsynced entry stands under"
+    );
+    engine.sync_applied().expect("sync");
+    let synced = db
+        .execute_cypher_with_read_concern(weighted, majority)
+        .expect("durable weighted read after the sync");
+    assert_eq!(synced.len(), 1, "synced, the durable read holds the edge");
+}
