@@ -1843,7 +1843,8 @@ fn clear_elsewhere(
 /// `carried` says belongs: cleared from every other scope, put in that one,
 /// holding a unique value to each interpretation the node carries the label
 /// under. Idempotent. What reconciling a change of what a type implies does
-/// for each stored node it moves.
+/// for each stored node it moves, and what a build does for each node it
+/// reads while such a change stands. Says whether an entry was staged.
 ///
 /// # Errors
 ///
@@ -1859,9 +1860,9 @@ pub(crate) fn place_entry(
     owner: EntryOwner,
     value_of: &dyn Fn(&str) -> Option<Value>,
     field_of: FieldOf<'_>,
-) -> Result<(), IndexWriteError> {
+) -> Result<bool, IndexWriteError> {
     let Some(values) = entry_values(index, value_of) else {
-        return Ok(());
+        return Ok(false);
     };
     let scope = entry_scope(index, carried);
     let store = LocalIndexStore::new(engine);
@@ -1879,7 +1880,7 @@ pub(crate) fn place_entry(
         )?;
     }
     let Some(scope) = scope else {
-        return Ok(());
+        return Ok(false);
     };
     stage_scoped(
         &Staging {
@@ -1897,7 +1898,6 @@ pub(crate) fn place_entry(
         Some(values),
         &mut Vec::new(),
     )
-    .map(|_| ())
 }
 
 /// [`stage`] of `owner`'s entry in `index` under `scope`, holding a unique

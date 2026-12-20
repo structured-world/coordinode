@@ -11937,6 +11937,44 @@ impl StorageEngine {
         part: Partition,
         key: &[u8],
     ) -> StorageResult<Option<lsm_tree::SeqNo>> {
+        let Some(value) = self.versioned_at(snapshot, part, key)? else {
+            return Ok(None);
+        };
+        Ok(Some(Self::revision_of(part, &value)?.1))
+    }
+
+    /// [`Self::get_conditioned`] as a read at `snapshot` sees the record:
+    /// the value visible there with the condition a write on that value
+    /// names, both of one write. For the engine's own catalog readers that
+    /// bind work done at `snapshot` to the record as it saw it: a later write
+    /// moves the condition and refuses that work. `None` when no live row is
+    /// visible there.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::record_condition`]; the snapshot is no longer retained.
+    pub fn get_conditioned_at(
+        &self,
+        snapshot: &lsm_tree::SeqNo,
+        part: Partition,
+        key: &[u8],
+    ) -> StorageResult<Option<(bytes::Bytes, lsm_tree::SeqNo)>> {
+        let Some(value) = self.versioned_at(snapshot, part, key)? else {
+            return Ok(None);
+        };
+        let (payload, condition) = Self::condition_of(&value)?;
+        Ok(Some((bytes::Bytes::copy_from_slice(payload), condition)))
+    }
+
+    /// The stored value of a versioned record visible at `snapshot`, its
+    /// revision stamp included, after the checks every versioned read at a
+    /// snapshot makes.
+    fn versioned_at(
+        &self,
+        snapshot: &lsm_tree::SeqNo,
+        part: Partition,
+        key: &[u8],
+    ) -> StorageResult<Option<lsm_tree::UserValue>> {
         Self::check_versioned(part, key)?;
         self.check_snapshot_retained(part, *snapshot)?;
         self.check_history_of(part, key, *snapshot)?;
@@ -11944,10 +11982,7 @@ impl StorageEngine {
         let Some(stored) = self.stored_key(part, key, &mut buf) else {
             return Ok(None);
         };
-        let Some(value) = self.tree(part)?.get(stored, *snapshot)? else {
-            return Ok(None);
-        };
-        Ok(Some(Self::revision_of(part, &value)?.1))
+        Ok(self.tree(part)?.get(stored, *snapshot)?)
     }
 
     /// A record's latest value together with its [`Self::record_version`],

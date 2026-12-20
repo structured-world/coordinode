@@ -1183,6 +1183,35 @@ impl IndexDefinition {
             .any(|p| p.state == PartState::Proposed)
     }
 
+    /// Whether `other` is this definition with at most its parts changed:
+    /// the same index, generation and descriptor. A change of what a type
+    /// implies moves membership between the parts of one representation, so
+    /// a build of this generation goes on under `other`; a drop, a rebuild
+    /// into another generation or a changed descriptor is another index.
+    pub fn same_except_parts(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.generation == other.generation
+            && self.descriptor == other.descriptor
+    }
+
+    /// Whether this definition is `read`, a building one, published ready by
+    /// its own build and changed in nothing else: the same identity,
+    /// generation, rest of its descriptor and parts. The one write a change
+    /// of what a type implies, proposing parts on `read`, may build on.
+    pub fn is_ready_publication_of(&self, read: &Self) -> bool {
+        if !matches!(read.state, IndexState::Building { .. })
+            || self.state != IndexState::Ready
+            || self.id != read.id
+            || self.generation != read.generation
+            || self.selection != read.selection
+        {
+            return false;
+        }
+        let mut descriptor = self.descriptor.clone();
+        descriptor.state = read.state.clone();
+        descriptor == read.descriptor
+    }
+
     /// Where the entry of a member of `label` is written: in the index's own
     /// entries while both interpretations hold it (`in_force` and
     /// `candidate`), in the part of the interpretation that alone does

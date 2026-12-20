@@ -3460,3 +3460,180 @@ fn a_schema_publication_keeps_out_writers_of_its_own_namespace_only() {
     );
     assert_eq!(b.get(Partition::Node, b"doc-1").unwrap(), None);
 }
+
+/// A definition rewritten with the same bytes is another version: a page
+/// bound to it as a snapshot before the rewrite read it is refused once the
+/// rewrite lands, and a page bound to it as a snapshot after reads it
+/// commits. Equal bytes never stand for an unchanged record; the condition
+/// is the commit that wrote it.
+#[test]
+fn a_page_bound_before_a_same_bytes_rewrite_is_refused() {
+    const DEFINITION: &[u8] = b"idx:def:by_name";
+    const SIDE: &[u8] = b"node:00:00000003";
+    let (engine, oracle, _d) = test_engine();
+    let wc = WriteConcern::default();
+    let ctx = || CommitContext {
+        write_concern: &wc,
+        pipeline: None,
+        id_gen: None,
+    };
+    let write = || {
+        let mut txn = mvcc_txn(&engine, &oracle);
+        txn.put(Partition::Schema, DEFINITION, b"as it stands")
+            .expect("stage");
+        txn.commit(&ctx()).expect("write the definition");
+    };
+    let page = |txn: &mut Transaction<'_>| {
+        let snapshot = txn.snapshot().expect("a snapshot");
+        let (_, version) = engine
+            .get_conditioned_at(&snapshot, Partition::Schema, DEFINITION)
+            .expect("read")
+            .expect("the definition");
+        txn.bind_index_condition(DEFINITION, Some(version))
+            .expect("bind");
+        txn.put(Partition::Node, SIDE, b"page").expect("stage");
+        version
+    };
+    let version = || {
+        engine
+            .record_version(Partition::Schema, DEFINITION)
+            .expect("version")
+            .expect("the definition")
+    };
+    write();
+    let written = version();
+    let mut before = mvcc_txn(&engine, &oracle);
+    let stale = page(&mut before);
+    write();
+    let rewritten = version();
+    let mut after = mvcc_txn(&engine, &oracle);
+    let fresh = page(&mut after);
+
+    assert_eq!(stale, written, "the page before read the first write");
+    assert_eq!(fresh, rewritten, "the page after read the rewrite");
+    assert_ne!(stale, fresh, "the rewrite is another version");
+    // A page binds the index it writes: a moved definition refuses it as a
+    // conflict over that index.
+    assert!(
+        matches!(before.commit(&ctx()), Err(CommitError::Conflict(_))),
+        "the stale page was not refused as a conflict"
+    );
+    assert_eq!(engine.get(Partition::Node, SIDE).unwrap(), None);
+    after
+        .commit(&ctx())
+        .expect("the page bound after the rewrite");
+    assert_eq!(
+        engine.get(Partition::Node, SIDE).unwrap().as_deref(),
+        Some(&b"page"[..])
+    );
+}
+
+/// A catalog write accepted with a rebase stands on a later write of its
+/// record only as the rebase decides, once the commit holds the key: a
+/// declined rebase refuses the commit as the moved condition would, an
+/// accepted one writes the value the rebase gave over what stands, and a
+/// value the rebase cannot read fails the commit rather than passing for a
+/// conflict. A condition the caller stated on the same record keeps its own
+/// check.
+#[test]
+fn a_rebased_condition_stands_on_a_later_write_only_as_its_rebase_decides() {
+    const DEFINITION: &[u8] = b"idx:def:lookup";
+    let (engine, oracle, _d) = test_engine();
+    let wc = WriteConcern::default();
+    let ctx = || CommitContext {
+        write_concern: &wc,
+        pipeline: None,
+        id_gen: None,
+    };
+    let write = |value: &[u8]| {
+        let mut txn = mvcc_txn(&engine, &oracle);
+        txn.put(Partition::Schema, DEFINITION, value)
+            .expect("stage");
+        txn.commit(&ctx()).expect("write the definition");
+    };
+    let version = || {
+        engine
+            .record_version(Partition::Schema, DEFINITION)
+            .expect("version")
+            .expect("the definition")
+    };
+    // A change staged on `read`, the version its snapshot showed, rebased by
+    // `rebase` when the record moved before its commit.
+    let staged = |read: u64, rebase: ConditionRebase| {
+        let mut txn = mvcc_txn(&engine, &oracle);
+        txn.put(Partition::Schema, DEFINITION, b"building+parts")
+            .expect("stage");
+        txn.accept_condition_rebasing(Partition::Schema, DEFINITION, read, rebase)
+            .expect("accept");
+        txn
+    };
+    let over_ready = || -> ConditionRebase {
+        Box::new(|standing: &[u8], staged: &[u8]| {
+            Ok((standing == b"ready" && staged == b"building+parts")
+                .then(|| b"ready+parts".to_vec()))
+        })
+    };
+
+    write(b"building");
+    let read = version();
+    let declined = staged(read, over_ready());
+    write(b"failed");
+    assert!(
+        matches!(
+            declined.commit(&ctx()),
+            Err(CommitError::RevisionMismatch { .. })
+        ),
+        "a write the rebase does not stand on refuses the commit"
+    );
+    assert_eq!(
+        engine
+            .get(Partition::Schema, DEFINITION)
+            .unwrap()
+            .as_deref(),
+        Some(&b"failed"[..])
+    );
+
+    write(b"building");
+    let read = version();
+    let accepted = staged(read, over_ready());
+    write(b"ready");
+    accepted
+        .commit(&ctx())
+        .expect("the rebase stands on the readiness");
+    assert_eq!(
+        engine
+            .get(Partition::Schema, DEFINITION)
+            .unwrap()
+            .as_deref(),
+        Some(&b"ready+parts"[..])
+    );
+
+    write(b"building");
+    let read = version();
+    let mut held = staged(read, over_ready());
+    held.expect_version(Partition::Schema, DEFINITION, Some(read))
+        .expect("the caller's own condition");
+    write(b"ready");
+    assert!(
+        matches!(
+            held.commit(&ctx()),
+            Err(CommitError::RevisionMismatch { .. })
+        ),
+        "the caller's condition on the same record is not rebased"
+    );
+
+    write(b"building");
+    let read = version();
+    let unreadable = staged(
+        read,
+        Box::new(|_: &[u8], _: &[u8]| Err(StorageError::Serialization("unreadable".into()))),
+    );
+    write(b"ready");
+    assert!(
+        matches!(
+            unreadable.commit(&ctx()),
+            Err(CommitError::Storage(StorageError::Serialization(_)))
+        ),
+        "a value the rebase cannot read fails the commit"
+    );
+}

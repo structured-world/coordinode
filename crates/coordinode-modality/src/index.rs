@@ -378,6 +378,27 @@ pub trait IndexStore {
     /// A storage failure in legacy (no-MVCC) mode, which removes at once.
     fn clear_txn(&self, txn: &mut Transaction, generation: GenerationId) -> StoreResult<()>;
 
+    /// [`Self::clear_txn`] of everything the definition `def` keeps entries
+    /// under: its generation and every part a change of what a type implies
+    /// left it, for DDL or a withdrawn build that removes `def` in the same
+    /// commit. A part outlives no definition: nothing finds it once `def` is
+    /// gone.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::clear_txn`].
+    fn clear_definition_txn(
+        &self,
+        txn: &mut Transaction,
+        def: &IndexDefinition,
+    ) -> StoreResult<()> {
+        self.clear_txn(txn, def.generation)?;
+        for part in &def.selection {
+            self.clear_txn(txn, part.part)?;
+        }
+        Ok(())
+    }
+
     /// Stage the move of up to `limit` entries of the key scope `part`, of
     /// both shapes, into the scope `base`, each keyed the same past its
     /// generation, as `txn` sees them. Returns whether `part` held no more:
@@ -1281,6 +1302,22 @@ where
     })
 }
 
+/// `staged`, a rewrite of the definition `read` that changes only its
+/// parts, written over `standing` when `standing` is `read` published ready
+/// by its own build and nothing else: ready, with the parts `staged` adds.
+/// `None` for any other change on either side.
+fn past_readiness(
+    read: &IndexDefinition,
+    standing: &IndexDefinition,
+    mut staged: IndexDefinition,
+) -> StoreResult<Option<Vec<u8>>> {
+    if !standing.is_ready_publication_of(read) || !staged.same_except_parts(read) {
+        return Ok(None);
+    }
+    staged.state = crate::index_def::IndexState::Ready;
+    encode("index definition", &staged).map(Some)
+}
+
 fn decode_index_id(bytes: &[u8]) -> StoreResult<IndexId> {
     match <[u8; 8]>::try_from(bytes) {
         Ok(raw) => Ok(IndexId::from_raw(u64::from_be_bytes(raw))),
@@ -1379,6 +1416,69 @@ fn take_exact_entries(
 }
 
 impl LocalIndexStore<'_> {
+    /// [`IndexStore::definition_versioned`] as a read at `snapshot` sees it:
+    /// the definition of `id` visible there with the condition a write on
+    /// it names, of one write. Work done at `snapshot` and bound to that
+    /// condition is refused once the definition is written again, even back
+    /// to the same value. `None` when no definition is visible there, which
+    /// a snapshot taken before the definition was published sees too.
+    ///
+    /// # Errors
+    ///
+    /// A storage or decode failure; the snapshot is no longer retained.
+    pub fn definition_versioned_at(
+        &self,
+        snapshot: coordinode_storage::engine::StorageSnapshot,
+        id: IndexId,
+    ) -> StoreResult<Option<(IndexDefinition, u64)>> {
+        self.engine
+            .get_conditioned_at(
+                &snapshot,
+                Partition::Schema,
+                &IndexDefinition::schema_key_of(id),
+            )?
+            .map(|(bytes, version)| Ok((decode("index definition", &bytes)?, version)))
+            .transpose()
+    }
+
+    /// [`IndexStore::build_on_definition_txn`] for a rewrite of `read`, the
+    /// definition of `read.id` as read whole at `version`, that the index's
+    /// own build may publish ready before this commit: a commit finding the
+    /// definition moved by exactly that transition (the building definition
+    /// read, now ready, its identity, generation, rest of its descriptor and
+    /// every part unchanged) writes its rewrite over the ready one, still
+    /// ready and with the parts it adds, instead of being refused. Any other
+    /// change of the definition refuses it as the condition would.
+    ///
+    /// # Errors
+    ///
+    /// A storage failure.
+    pub fn build_on_definition_past_readiness_txn(
+        &self,
+        txn: &mut Transaction,
+        read: &IndexDefinition,
+        version: u64,
+    ) -> StoreResult<()> {
+        let read = read.clone();
+        let key = IndexDefinition::schema_key_of(read.id);
+        txn.accept_condition_rebasing(
+            Partition::Schema,
+            &key,
+            version,
+            Box::new(move |standing, staged| {
+                let unreadable = |e: StoreError| {
+                    coordinode_storage::error::StorageError::Serialization(e.to_string())
+                };
+                let standing: IndexDefinition =
+                    decode("index definition", standing).map_err(unreadable)?;
+                let staged: IndexDefinition =
+                    decode("index definition", staged).map_err(unreadable)?;
+                past_readiness(&read, &standing, staged).map_err(unreadable)
+            }),
+        )?;
+        Ok(())
+    }
+
     /// [`IndexStore::scan_exact`] read in parts: at most `first` entries now,
     /// counted before nodes repeat, and the rest, when there is more, left
     /// on the same iterator for [`ExactScanRest::finish`]. A transaction

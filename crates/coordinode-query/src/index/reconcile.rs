@@ -635,19 +635,38 @@ pub fn propose_parts_txn(
                 )));
             }
         }
-        let version = indexes.definition_version_as(&def)?.ok_or_else(|| {
-            StoreError::Invariant(format!(
-                "an index on :{name} changed while the change was being published; retry it"
-            ))
-        })?;
+        // The definition as it stands: the one read, or the lookup read
+        // building and published ready by its own build since, which the
+        // parts are proposed on as it is now. Any other change of it is a
+        // change the publication did not read.
+        let version = match indexes.definition_versioned(def.id)? {
+            Some((stored, version)) if stored == def => version,
+            Some((stored, version))
+                if def.index_type == IndexType::Labels && stored.is_ready_publication_of(&def) =>
+            {
+                def = stored;
+                version
+            }
+            _ => {
+                return Err(StoreError::Invariant(format!(
+                    "an index on :{name} changed while the change was being published; retry it"
+                )));
+            }
+        };
         if def.index_type == IndexType::Labels {
             // The namespace's label lookup, read whole as it stands now and
             // rewritten with the parts: the commit builds on it while its
             // version stands, even when it was written after the snapshot,
             // as the lookup the same publication provisioned before it drew
-            // from the allocator is. A change of it after this read still
+            // from the allocator is. One still building may be published
+            // ready by its own build before the commit, which the rewrite
+            // stands on; any other change of it after this read still
             // refuses the commit.
-            indexes.build_on_definition_txn(txn, def.id, version)?;
+            if matches!(def.state, coordinode_modality::IndexState::Building { .. }) {
+                indexes.build_on_definition_past_readiness_txn(txn, &def, version)?;
+            } else {
+                indexes.build_on_definition_txn(txn, def.id, version)?;
+            }
         } else {
             indexes.expect_definition_txn(txn, def.id, Some(version))?;
         }

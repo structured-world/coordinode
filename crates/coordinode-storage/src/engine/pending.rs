@@ -296,6 +296,16 @@ pub struct PendingCommits {
     durable_ceiling: std::sync::atomic::AtomicU64,
 }
 
+/// Why a wait for the commits a view can see ended before they finished
+/// ([`PendingCommits::await_complete_at_in`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AwaitEnd {
+    /// The waiter's stop was set.
+    Stopped,
+    /// The deadline passed with this commit still in flight.
+    TimedOut(u64),
+}
+
 /// Why an admission was refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Refusal {
@@ -451,6 +461,44 @@ impl PendingCommits {
                 return Err(blocking);
             }
         }
+    }
+
+    /// [`Self::await_complete_at`] for a view of `scope`, up to `deadline`,
+    /// ending early once `stop` is set: waits only for the commits that view
+    /// can see, never for another namespace's. `stop` is read under the
+    /// lock the waiter parks on, before it parks and each time it wakes, so
+    /// a [`Self::wake_waiters`] after setting it is never missed.
+    pub fn await_complete_at_in(
+        &self,
+        ts: u64,
+        scope: ViewScope,
+        deadline: Instant,
+        stop: &core::sync::atomic::AtomicBool,
+    ) -> Result<(), AwaitEnd> {
+        let mut table = self.inner.lock();
+        loop {
+            if stop.load(core::sync::atomic::Ordering::Acquire) {
+                return Err(AwaitEnd::Stopped);
+            }
+            let Some(blocking) = Self::first_at(&table, ts, scope) else {
+                return Ok(());
+            };
+            if self.finished.wait_until(&mut table, deadline).timed_out()
+                && !stop.load(core::sync::atomic::Ordering::Acquire)
+                && Self::first_at(&table, ts, scope).is_some()
+            {
+                return Err(AwaitEnd::TimedOut(blocking));
+            }
+        }
+    }
+
+    /// Wake every thread waiting for commits to finish, under the lock they
+    /// park on: one that set a flag its waiters read
+    /// ([`Self::await_complete_at_in`]) before calling this is seen by each
+    /// of them.
+    pub fn wake_waiters(&self) {
+        let _table = self.inner.lock();
+        self.finished.notify_all();
     }
 
     /// [`Self::await_complete_at`] for a task and a view of `scope`, holding

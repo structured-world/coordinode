@@ -25084,7 +25084,7 @@ fn execute_drop_btree_index(
         store.delete_definition_txn(txn, &def)?;
         store.delete_finished_builds_txn(txn, def.id)?;
         store.delete_integrity_txn(txn, def.id)?;
-        store.clear_txn(txn, def.generation)
+        store.clear_definition_txn(txn, &def)
     })?;
     registry.unregister(def.id);
 
@@ -25634,7 +25634,7 @@ fn execute_drop_constraint(
             indexes.delete_definition_txn(txn, def)?;
             indexes.delete_finished_builds_txn(txn, def.id)?;
             indexes.delete_integrity_txn(txn, def.id)?;
-            indexes.clear_txn(txn, def.generation)?;
+            indexes.clear_definition_txn(txn, def)?;
         }
         Ok(())
     });

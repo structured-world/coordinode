@@ -312,6 +312,41 @@ impl<'a> Backfill<'a> {
         Ok(staged)
     }
 
+    /// Wait for the commits of this namespace in flight at or below
+    /// `snapshot`, a page's snapshot that stood below a write of the
+    /// definition the build reads, so the next page's snapshot reaches past
+    /// them: within the wait the backfill takes for older transactions,
+    /// stopping when the process closes. A page read on a snapshot that is
+    /// not held below anything goes on at once.
+    ///
+    /// `deadline` is the one wait of a page that lags: set at its first lag
+    /// and cleared by the caller once a page commits.
+    fn await_view_past(
+        &self,
+        snapshot: Option<u64>,
+        deadline: &mut Option<std::time::Instant>,
+    ) -> Result<(), BackfillError> {
+        use coordinode_storage::engine::pending::AwaitEnd;
+        static NEVER: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+        // A transaction straight on the engine reads the latest: it lags
+        // nothing.
+        let Some(snapshot) = snapshot else {
+            return Ok(());
+        };
+        let until = *deadline
+            .get_or_insert_with(|| std::time::Instant::now() + self.older_transactions_wait);
+        match self.engine.pending_commits().await_complete_at_in(
+            snapshot,
+            self.engine.view_scope(),
+            until,
+            self.stop.unwrap_or(&NEVER),
+        ) {
+            Ok(()) => Ok(()),
+            Err(AwaitEnd::Stopped) => Err(BackfillError::Stopped),
+            Err(AwaitEnd::TimedOut(_)) => Err(BackfillError::Contended),
+        }
+    }
+
     /// [`BackfillError::Stopped`] once the process is closing.
     fn check_stop(&self) -> Result<(), BackfillError> {
         match self.stop {
@@ -356,13 +391,25 @@ impl<'a> Backfill<'a> {
         let mut indexed = 0u64;
         let mut conflicts = 0u32;
         let mut page_repairs = 0usize;
-        // What each type implies, compiled once for the whole build.
-        let mut membership = crate::index::membership::CatalogMembership::current(self.engine);
-        let mut candidate_membership =
-            crate::index::membership::CatalogMembership::candidates(self.engine);
-        // The identity the index's label is bound to; a label without one
-        // is carried by no node yet.
-        let label = membership.label_id(&index.label)?;
+        // The definition the pages are built under: `index` as taken, then
+        // each version of it a change of what a type implies writes, its
+        // parts with it; and the version the pages bind to.
+        let store = coordinode_modality::LocalIndexStore::new(self.engine);
+        let mut current = std::borrow::Cow::Borrowed(index);
+        let mut bound: Option<u64> = None;
+        // The end of the wait a page lagging the definition's write takes,
+        // from its first lag until a page commits.
+        let mut lag_deadline: Option<std::time::Instant> = None;
+        // What each type implies under the facts in force and under the
+        // candidates, compiled at the snapshot of the page that first read
+        // the definition's current condition, and kept while that condition
+        // stands: the page binds to it, so a change put in force after that
+        // snapshot moves the definition and refuses the page.
+        let mut compiled: Option<(
+            crate::index::membership::CatalogMembership<'_>,
+            crate::index::membership::CatalogMembership<'_>,
+            Option<LabelId>,
+        )> = None;
         // Rows one page reads: halved while a page does not fit its bytes,
         // grown back towards the full page once one does.
         let mut size = PAGE;
@@ -371,6 +418,66 @@ impl<'a> Backfill<'a> {
             let mut txn = match self.oracle {
                 Some(oracle) => Transaction::begin(self.engine, Some(oracle), oracle.next()),
                 None => Transaction::new(self.engine, None, Timestamp::ZERO, None),
+            };
+            let snapshot = txn.snapshot();
+            if self.bind_definition {
+                // Read for each page, as the page's own snapshot sees it,
+                // with the condition of that write: a change of what a type
+                // implies moves the index's entries between its parts and
+                // writes it anew, and the pages from here place their
+                // entries as it does. A definition written back to the same
+                // value has another condition, and is a new representation.
+                let read = match snapshot {
+                    Some(at) => store.definition_versioned_at(at, index.id)?,
+                    // A transaction straight on the engine reads the latest.
+                    None => store.definition_versioned(index.id)?,
+                };
+                match read.filter(|(stored, _)| index.same_except_parts(stored)) {
+                    Some((stored, version)) => {
+                        if bound != Some(version) {
+                            compiled = None;
+                            current = std::borrow::Cow::Owned(stored);
+                            bound = Some(version);
+                        }
+                    }
+                    // Not this build's definition at the page's snapshot,
+                    // but this build's now: the snapshot stands below a
+                    // commit of this namespace still in flight, which wrote
+                    // it. That commit is waited for, as the snapshot would
+                    // have waited for it, and the same page is read again;
+                    // nothing of the page moves meanwhile.
+                    None if store
+                        .definition_versioned(index.id)?
+                        .is_some_and(|(stored, _)| index.same_except_parts(&stored)) =>
+                    {
+                        drop(txn);
+                        self.await_view_past(snapshot, &mut lag_deadline)?;
+                        continue;
+                    }
+                    None => return Err(BackfillError::Superseded),
+                }
+            }
+            let (membership, candidate_membership, label) = match &mut compiled {
+                Some(compiled) => compiled,
+                none => {
+                    let (mut membership, candidates) = match snapshot {
+                        Some(at) => (
+                            crate::index::membership::CatalogMembership::at(self.engine, at),
+                            crate::index::membership::CatalogMembership::candidates_at(
+                                self.engine,
+                                at,
+                            ),
+                        ),
+                        None => (
+                            crate::index::membership::CatalogMembership::current(self.engine),
+                            crate::index::membership::CatalogMembership::candidates(self.engine),
+                        ),
+                    };
+                    // The identity the index's label is bound to; a label
+                    // without one is carried by no node yet.
+                    let label = membership.label_id(&index.label)?;
+                    none.insert((membership, candidates, label))
+                }
             };
             // One budget per page: the cursor the pass carries, then what
             // the page reads and stages, each before the memory is taken.
@@ -381,11 +488,11 @@ impl<'a> Backfill<'a> {
             txn.charge_writes_to(Some(page_budget));
             match self.page(
                 &mut txn,
-                index,
+                (&current, bound),
                 (&prefix, start_after.as_deref(), size),
                 maintained_after,
-                label,
-                (&mut membership, &mut candidate_membership),
+                *label,
+                (membership, candidate_membership),
             ) {
                 Err(e) if e.budget_stop().is_some() => {
                     // Nothing of the page is committed; fewer rows may fit.
@@ -425,15 +532,26 @@ impl<'a> Backfill<'a> {
                             Err(
                                 CommitError::Conflict(_) | CommitError::RevisionMismatch { .. },
                             ) => {
-                                // A conflict over the page's nodes is read
-                                // again; a definition that moved is not this
-                                // build's any more.
-                                if self.bind_definition
-                                    && coordinode_modality::LocalIndexStore::new(self.engine)
-                                        .definition_version_as(index)?
-                                        .is_none()
-                                {
-                                    return Err(BackfillError::Superseded);
+                                // A conflict over the page's nodes, or a new
+                                // version of the definition, is read again;
+                                // a definition that became another index is
+                                // not this build's any more.
+                                if self.bind_definition {
+                                    match store.definition_versioned(index.id)? {
+                                        Some((stored, version))
+                                            if index.same_except_parts(&stored) =>
+                                        {
+                                            // Written anew past the version the
+                                            // page's snapshot showed: the next
+                                            // page's snapshot is to reach it.
+                                            if bound != Some(version) {
+                                                drop(txn);
+                                                self.await_view_past(snapshot, &mut lag_deadline)?;
+                                                continue;
+                                            }
+                                        }
+                                        _ => return Err(BackfillError::Superseded),
+                                    }
                                 }
                                 false
                             }
@@ -455,6 +573,7 @@ impl<'a> Backfill<'a> {
                         covered(last);
                     }
                     conflicts = 0;
+                    lag_deadline = None;
                     if exhausted {
                         return Ok(indexed);
                     }
@@ -466,13 +585,14 @@ impl<'a> Backfill<'a> {
     }
 
     /// Read one page of at most `size` rows of the shard after `start_after`
-    /// under `prefix` and stage its entries in `txn`, or name the duplicate
-    /// the build may repair before the page commits.
+    /// under `prefix` and stage its entries in `txn` as `index` places them,
+    /// bound to its record at `version` when it has one, or name the
+    /// duplicate the build may repair before the page commits.
     #[allow(clippy::too_many_arguments)]
     fn page(
         &self,
         txn: &mut Transaction<'a>,
-        index: &IndexDefinition,
+        (index, version): (&IndexDefinition, Option<u64>),
         (prefix, start_after, size): (&[u8], Option<&[u8]>, usize),
         maintained_after: u64,
         label: Option<LabelId>,
@@ -482,15 +602,9 @@ impl<'a> Backfill<'a> {
         ),
     ) -> Result<Page, BackfillError> {
         let nodes = LocalNodeStore;
-        if self.bind_definition {
-            // Read for each page: a definition rewritten to the value the
-            // build holds (a withdrawn change folded away) has a later
-            // version, and the build goes on under it.
-            let Some(version) = coordinode_modality::LocalIndexStore::new(self.engine)
-                .definition_version_as(index)?
-            else {
-                return Err(BackfillError::Superseded);
-            };
+        if let Some(version) = version {
+            // The page commits only while the definition its entries are
+            // placed under is still the one stored.
             txn.bind_index_condition(&index.schema_key(), Some(version))
                 .map_err(StoreError::from)?;
         }
@@ -521,21 +635,49 @@ impl<'a> Backfill<'a> {
             let Some(label) = label else {
                 continue;
             };
-            if !membership.carries(&record, label)? {
-                continue;
-            }
             let lookup = record_lookup(&record, self.interner);
             let field_of = |name: &str| self.interner.lookup(name);
-            match stage_node_entry(
-                self.engine,
-                txn,
-                self.shard_id,
-                index,
-                owner,
-                &lookup,
-                &field_of,
-                &mut claims,
-            ) {
+            let staging = if index.selection.is_empty() {
+                // No change of what a type implies stands over the index:
+                // a carrier's entry is its own generation's.
+                if !membership.carries(&record, label)? {
+                    continue;
+                }
+                stage_node_entry(
+                    self.engine,
+                    txn,
+                    self.shard_id,
+                    index,
+                    owner,
+                    &lookup,
+                    &field_of,
+                    &mut claims,
+                )
+            } else {
+                // A change stands over it: the entry is placed where each
+                // interpretation that holds the node reads it, and cleared
+                // from the parts that do not, as a writer and the change's
+                // reconciliation place it, so a page read before the change
+                // moved the node does not put back what the move took out.
+                let carried = super::registry::Carried {
+                    in_force: membership.carries(&record, label)?,
+                    candidate: candidate_membership.carries(&record, label)?,
+                };
+                if !carried.in_force && !carried.candidate {
+                    continue;
+                }
+                super::registry::place_entry(
+                    self.engine,
+                    txn,
+                    self.shard_id,
+                    index,
+                    carried,
+                    owner,
+                    &lookup,
+                    &field_of,
+                )
+            };
+            match staging {
                 Ok(true) => staged += 1,
                 Ok(false) => {}
                 // A duplicate the build may repair: the page commits nothing,

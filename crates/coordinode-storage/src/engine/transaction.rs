@@ -317,6 +317,25 @@ fn proposal_err_to_commit(err: ProposalError) -> CommitError {
     }
 }
 
+/// How a record built on at an engine condition is rewritten over the value
+/// that moved it ([`Transaction::accept_condition_rebasing`]): given the
+/// value standing at the commit and the attempt's own staged value, the value
+/// to write instead, or `None` when the attempt's write cannot stand on what
+/// was written; an error for a value it cannot read, which fails the commit
+/// rather than passing for a conflict. What the value means is the caller's;
+/// the engine does not read it.
+pub type ConditionRebase =
+    Box<dyn Fn(&[u8], &[u8]) -> StorageResult<Option<Vec<u8>>> + Send + Sync>;
+
+/// A record built on as written at a version ([`Transaction::accept`]): the
+/// condition stated for it, by its place among the attempt's conditions,
+/// and how the attempt's write of it is rewritten when that engine condition
+/// no longer holds at the commit.
+struct Accepted {
+    condition: usize,
+    rebase: Option<ConditionRebase>,
+}
+
 /// Who stated a version condition, which decides what a record whose commit
 /// is not known answers it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -413,7 +432,7 @@ pub struct Transaction<'a> {
     /// builds on ([`Self::accept_written_at`]): their write-set check is the
     /// exact version condition stated for them in `expected_versions`, not
     /// the snapshot.
-    accepted_writes: Vec<(Partition, Vec<u8>)>,
+    accepted_writes: Vec<Accepted>,
     /// Records read for update ([`Self::protect_read`]), each with the
     /// first sequence number whose writes its read could not have seen: the
     /// commit is refused when any was written from there on, before the read
@@ -600,7 +619,7 @@ pub struct TransactionState {
     /// statement of an interactive transaction binds the commit of the last.
     expected_versions: Vec<(Partition, Vec<u8>, Option<u64>, ConditionOf)>,
     /// Parked with the conditions they rest on.
-    accepted_writes: Vec<(Partition, Vec<u8>)>,
+    accepted_writes: Vec<Accepted>,
     /// Parked: a record read for update by one statement stays protected
     /// until the commit, after that statement's result is closed.
     protected_reads: rustc_hash::FxHashMap<(Partition, Vec<u8>), StorageSnapshot>,
@@ -2236,11 +2255,24 @@ impl<'a> Transaction<'a> {
     }
 
     /// Refuse the commit when a record stated with [`Self::expect_version`]
-    /// is no longer at the version named, carrying the version that is there.
-    fn check_expected_versions(&self) -> Result<(), CommitError> {
+    /// is no longer at the version named, carrying the version that is there,
+    /// unless that very engine condition was stated with a rebase
+    /// ([`Self::accept_condition_rebasing`]) that rewrites this attempt's
+    /// staged value over the one standing there. The commit holds the keys
+    /// it writes by now, so what the rebase reads cannot move before the
+    /// write applies.
+    fn check_expected_versions(&mut self) -> Result<(), CommitError> {
         use crate::engine::UNKNOWN_REVISION;
-        for (part, key, expected, of) in &self.expected_versions {
-            let current = self.engine.record_condition(*part, key)?;
+        let Self {
+            engine,
+            expected_versions,
+            accepted_writes,
+            write_buffer,
+            derived,
+            ..
+        } = self;
+        for (at, (part, key, expected, of)) in expected_versions.iter_mut().enumerate() {
+            let current = engine.record_condition(*part, key)?;
             // A record whose commit is not known has no version to compare
             // a caller's condition with; only the engine's own condition
             // names that state.
@@ -2252,22 +2284,40 @@ impl<'a> Transaction<'a> {
                 }
                 .into());
             }
-            if current != *expected {
-                // An index definition the effects were bound to moved under
-                // them (a build published, a rebuild or a drop): the write
-                // lost to that change and runs again under the one in force.
-                if *part == Partition::Schema && self.derived.binds(key) {
-                    return Err(CommitError::Conflict(
-                        "an index this transaction writes changed before it committed; \
-                         run it again"
-                            .into(),
-                    ));
-                }
-                return Err(CommitError::RevisionMismatch {
-                    expected: *expected,
-                    current,
-                });
+            if current == *expected {
+                continue;
             }
+            // Asked of this condition alone: another condition stated on the
+            // same record keeps its own check.
+            if let (ConditionOf::Engine, Some(standing_at)) = (*of, current)
+                && let Some(rebase) = accepted_writes
+                    .iter()
+                    .find(|accepted| accepted.condition == at)
+                    .and_then(|accepted| accepted.rebase.as_ref())
+                && let Some((standing, condition)) = engine.get_conditioned(*part, key)?
+                && condition == standing_at
+                && let Some(Some(staged)) = write_buffer.get_mut(&(*part, key.clone()))
+                && let Some(rebased) = rebase(&standing, staged)?
+            {
+                // Written now over the value standing there, at its condition.
+                *staged = rebased;
+                *expected = current;
+                continue;
+            }
+            // An index definition the effects were bound to moved under
+            // them (a build published, a rebuild or a drop): the write lost
+            // to that change and runs again under the one in force.
+            if *part == Partition::Schema && derived.binds(key) {
+                return Err(CommitError::Conflict(
+                    "an index this transaction writes changed before it committed; \
+                     run it again"
+                        .into(),
+                ));
+            }
+            return Err(CommitError::RevisionMismatch {
+                expected: *expected,
+                current,
+            });
         }
         Ok(())
     }
@@ -2312,6 +2362,7 @@ impl<'a> Transaction<'a> {
         expected: Option<u64>,
     ) -> StorageResult<()> {
         self.expect(part, key, expected, ConditionOf::Caller)
+            .map(|_| ())
     }
 
     /// The engine's own writers' form of [`Self::expect_version`], naming the
@@ -2334,15 +2385,18 @@ impl<'a> Transaction<'a> {
         condition: Option<u64>,
     ) -> StorageResult<()> {
         self.expect(part, key, condition, ConditionOf::Engine)
+            .map(|_| ())
     }
 
+    /// State the condition; its place among the attempt's conditions, or
+    /// `None` when a transaction straight on the engine decided it at once.
     fn expect(
         &mut self,
         part: Partition,
         key: &[u8],
         expected: Option<u64>,
         of: ConditionOf,
-    ) -> StorageResult<()> {
+    ) -> StorageResult<Option<usize>> {
         use crate::engine::UNKNOWN_REVISION;
         if part.is_commutative() {
             return Err(StorageError::InvalidConfig(format!(
@@ -2359,12 +2413,12 @@ impl<'a> Transaction<'a> {
             if current == expected
                 && (of == ConditionOf::Engine || current != Some(UNKNOWN_REVISION))
             {
-                return Ok(());
+                return Ok(None);
             }
         }
         self.expected_versions
             .push((part, key.to_vec(), expected, of));
-        Ok(())
+        Ok(Some(self.expected_versions.len() - 1))
     }
 
     /// Build on the record at `key` as written at `version`, a write this
@@ -2389,7 +2443,7 @@ impl<'a> Transaction<'a> {
         key: &[u8],
         version: u64,
     ) -> StorageResult<()> {
-        self.accept(part, key, version, ConditionOf::Caller)
+        self.accept(part, key, version, ConditionOf::Caller, None)
     }
 
     /// [`Self::accept_written_at`] at the condition
@@ -2405,7 +2459,29 @@ impl<'a> Transaction<'a> {
         key: &[u8],
         condition: u64,
     ) -> StorageResult<()> {
-        self.accept(part, key, condition, ConditionOf::Engine)
+        self.accept(part, key, condition, ConditionOf::Engine, None)
+    }
+
+    /// [`Self::accept_condition_written_at`] for an engine catalog write
+    /// that can stand on one kind of later write of the record: when this
+    /// condition no longer holds at the commit, `rebase` is asked, once the
+    /// commit holds the key, to rewrite this attempt's staged value over the
+    /// value standing there; `None` from it refuses the commit as the moved
+    /// condition would. Only this condition is rebased: another condition on
+    /// the same record keeps its own check. A transaction straight on the
+    /// engine decides the condition at once and rebases nothing.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Self::expect_version`].
+    pub fn accept_condition_rebasing(
+        &mut self,
+        part: Partition,
+        key: &[u8],
+        condition: u64,
+        rebase: ConditionRebase,
+    ) -> StorageResult<()> {
+        self.accept(part, key, condition, ConditionOf::Engine, Some(rebase))
     }
 
     fn accept(
@@ -2414,9 +2490,11 @@ impl<'a> Transaction<'a> {
         key: &[u8],
         version: u64,
         of: ConditionOf,
+        rebase: Option<ConditionRebase>,
     ) -> StorageResult<()> {
-        self.expect(part, key, Some(version), of)?;
-        self.accepted_writes.push((part, key.to_vec()));
+        if let Some(condition) = self.expect(part, key, Some(version), of)? {
+            self.accepted_writes.push(Accepted { condition, rebase });
+        }
         Ok(())
     }
 
@@ -3177,10 +3255,10 @@ impl<'a> Transaction<'a> {
         // rest of the scope, which holds them until the commit applies.
         if !self.accepted_writes.is_empty() {
             scope.retain(|(tree, key)| {
-                !self
-                    .accepted_writes
-                    .iter()
-                    .any(|(p, k)| *p == tree.part && k == key)
+                !self.accepted_writes.iter().any(|accepted| {
+                    let (part, accepted_key, ..) = &self.expected_versions[accepted.condition];
+                    *part == tree.part && accepted_key == key
+                })
             });
         }
         for (tree, key) in &scope {

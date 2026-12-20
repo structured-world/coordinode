@@ -199,12 +199,17 @@ enum Executed {
 
 /// How the final move of an executor's build went.
 enum Concluded {
-    /// The move landed.
-    Landed,
+    /// The move landed on this definition as it stood, its parts kept.
+    Landed(IndexDefinition),
     /// Another mover ended the build first, with this outcome.
     Ended(IndexBuildOutcome),
     /// Another executor took the build over.
     Lost,
+    /// The record still names this executor, but the definition is no
+    /// longer the one taken with at most its parts changed (dropped, rebuilt
+    /// into another generation, or redescribed): the executor settles its
+    /// record for that instead.
+    Moved,
 }
 
 struct Shared {
@@ -698,6 +703,9 @@ impl IndexBuildService {
             .stopping
             .store(true, core::sync::atomic::Ordering::Release);
         self.shared.env.registry().wake_reporters();
+        // A backfill waiting for a commit its page's snapshot lags ends its
+        // wait, reading the flag under the lock it parks on.
+        self.shared.env.engine().pending_commits().wake_waiters();
         // A certification waiting for the search indexes ends its wait.
         if let Some(text) = self.shared.env.text_registry() {
             text.held_changes().changed();
@@ -1482,7 +1490,8 @@ impl Shared {
     }
 
     /// Publish the taken index ready with its record moved to published, in
-    /// one commit conditioned on both records as taken.
+    /// one commit conditioned on the build record as taken and on the
+    /// definition as it stands, its parts kept.
     fn publish(
         &self,
         generation: GenerationId,
@@ -1491,11 +1500,17 @@ impl Shared {
     ) -> Result<Executed, String> {
         let env = self.env.as_ref();
         let store = LocalIndexStore::new(env.engine());
-        let mut def = taken.def.clone();
-        def.state = IndexState::Ready;
-        let concluded = self.conclude(generation, taken, |txn, record| {
+        // Ready as it stands: a change of what a type implies proposed while
+        // the build ran keeps its parts.
+        let ready = |current: &IndexDefinition| {
+            let mut def = current.clone();
+            def.state = IndexState::Ready;
+            def
+        };
+        let concluded = self.conclude(generation, taken, |txn, record, current| {
             record.state = BuildState::Published;
             record.indexed = indexed;
+            let def = ready(current);
             store.put_definition_txn(txn, &def)?;
             if let Some(owner) = &def.owner {
                 crate::executor::runner::stage_constraint_activation(
@@ -1508,7 +1523,8 @@ impl Shared {
             Ok(())
         })?;
         match concluded {
-            Concluded::Landed => {
+            Concluded::Landed(current) => {
+                let def = ready(&current);
                 // Writers bind to the definition as registered: the published
                 // one is registered first, so no writer is refused for binding
                 // to the building one while the proof below is flushed.
@@ -1533,13 +1549,14 @@ impl Shared {
             }
             Concluded::Ended(outcome) => Ok(Executed::Outcome(outcome)),
             Concluded::Lost => Ok(Executed::Lost),
+            Concluded::Moved => self.lost_to_mover(generation, taken.token),
         }
     }
 
     /// Settle a build whose fill stopped with `error`: per its record, the
     /// index is withdrawn with its constraint or kept failed, with the
-    /// record moved to failed, in one commit conditioned on both records as
-    /// taken.
+    /// record moved to failed, in one commit conditioned on the build record
+    /// as taken and on the definition as it stands, its parts with it.
     fn fail(
         &self,
         generation: GenerationId,
@@ -1550,21 +1567,24 @@ impl Shared {
         let def = &taken.def;
         let reason = error.to_string();
         let mut on_failure = BuildFailure::Withdraw;
-        let concluded = self.conclude(generation, taken, |txn, record| {
+        let concluded = self.conclude(generation, taken, |txn, record, current| {
             record.state = BuildState::Failed {
                 reason: reason.clone(),
                 cause: error.cause(),
             };
             on_failure = record.on_failure;
-            stage_failure(env, txn, def, record.on_failure, &reason)
+            stage_failure(env, txn, current, record.on_failure, &reason)
         });
         match concluded {
-            Ok(Concluded::Landed) => {
-                settle_registry(env, def.clone(), on_failure, &reason).map_err(text)?;
+            Ok(Concluded::Landed(current)) => {
+                settle_registry(env, current, on_failure, &reason).map_err(text)?;
                 Ok(Executed::Outcome(IndexBuildOutcome::Failed(error)))
             }
             Ok(Concluded::Ended(outcome)) => Ok(Executed::Outcome(outcome)),
             Ok(Concluded::Lost) => Ok(Executed::Lost),
+            // The definition stopped being this build's: the record is
+            // settled for that, not for the fill's own error.
+            Ok(Concluded::Moved) => self.lost_to_mover(generation, taken.token),
             // The failure stays the answer, and what was left behind is
             // named: the index is still published, still maintained.
             Err(e) => Ok(Executed::Outcome(IndexBuildOutcome::Failed(
@@ -1577,14 +1597,20 @@ impl Shared {
 
     /// Commit the final move of the build the executor holding `taken`
     /// took: `stage` sets the record's terminal state and stages the
-    /// catalog effects; the commit is conditioned on the build record still
-    /// holding the executor's token and on the definition as taken, and is
-    /// retried while a conflicting move leaves the build the executor's.
+    /// catalog effects on the definition as it stands now, the one taken
+    /// with at most its parts changed by a change of what a type implies;
+    /// the commit is conditioned on the build record still holding the
+    /// executor's token and on that definition's version, and is retried
+    /// while a conflicting move leaves the build the executor's.
     fn conclude(
         &self,
         generation: GenerationId,
         taken: &Taken,
-        mut stage: impl FnMut(&mut Transaction<'_>, &mut IndexBuildRecord) -> Result<(), StoreError>,
+        mut stage: impl FnMut(
+            &mut Transaction<'_>,
+            &mut IndexBuildRecord,
+            &IndexDefinition,
+        ) -> Result<(), StoreError>,
     ) -> Result<Concluded, String> {
         let env = self.env.as_ref();
         let store = LocalIndexStore::new(env.engine());
@@ -1608,10 +1634,15 @@ impl Shared {
                     None => Concluded::Lost,
                 });
             }
-            // The definition as it stands, still the one taken: one that
-            // moved meanwhile takes no conclusion from this executor.
-            let Some(def_version) = store.definition_version_as(&taken.def).map_err(text)? else {
-                continue;
+            // The definition as it stands: the one taken, its parts perhaps
+            // moved by a change of what a type implies since, is concluded
+            // as it is now, parts kept. Any other is not this build's.
+            let Some((current, def_version)) = store
+                .definition_versioned(taken.def.id)
+                .map_err(text)?
+                .filter(|(current, _)| taken.def.same_except_parts(current))
+            else {
+                return Ok(Concluded::Moved);
             };
             let committed = {
                 let mut txn = begin(env);
@@ -1624,14 +1655,14 @@ impl Shared {
                 store
                     .build_on_definition_txn(&mut txn, taken.def.id, def_version)
                     .map_err(text)?;
-                stage(&mut txn, &mut record).map_err(text)?;
+                stage(&mut txn, &mut record, &current).map_err(text)?;
                 store
                     .move_build_txn(&mut txn, &record, version)
                     .map_err(text)?;
                 env.commit_catalog(&mut txn)
             };
             match committed {
-                Ok(()) => return Ok(Concluded::Landed),
+                Ok(()) => return Ok(Concluded::Landed(current)),
                 Err(e) if is_contention(&e) => continue,
                 // The record still names this executor; the next leader
                 // takes the build over and concludes it.
@@ -1648,7 +1679,11 @@ impl Shared {
 
     /// The outcome after the executor holding `token` found its build moved:
     /// the outcome the record carries, or [`Executed::Lost`] while another
-    /// executor still runs it.
+    /// executor still runs it. A record still naming this executor is
+    /// settled here, never left running behind a reported outcome: removed
+    /// with the build when its index was dropped or rebuilt into another
+    /// generation, failed when the definition of this generation became
+    /// another index.
     fn lost_to_mover(&self, generation: GenerationId, token: u64) -> Result<Executed, String> {
         let env = self.env.as_ref();
         let store = LocalIndexStore::new(env.engine());
@@ -1666,16 +1701,26 @@ impl Shared {
             if record.state != (BuildState::Running { executor: token }) {
                 return Ok(Executed::Lost);
             }
-            let present = store
+            if let Some(def) = store
                 .load_definition(record.index)
                 .map_err(text)?
-                .is_some_and(|d| d.generation == generation);
-            if present {
-                return Ok(Executed::Outcome(IndexBuildOutcome::Failed(
+                .filter(|d| d.generation == generation)
+            {
+                // This generation's definition became another index (a
+                // changed descriptor; a change of parts alone is built on):
+                // the failure is recorded against it as it stands.
+                let taken = Taken {
+                    def,
+                    token,
+                    repair: None,
+                };
+                return self.fail(
+                    generation,
+                    &taken,
                     BuildError::Other(
                         "the index definition changed while it was being built".to_string(),
                     ),
-                )));
+                );
             }
             // The index was dropped: the build ends with it, and its record
             // is this executor's to remove.
@@ -1817,7 +1862,7 @@ fn stage_failure(
     match on_failure {
         BuildFailure::Withdraw => {
             store.delete_definition_txn(txn, def)?;
-            store.clear_txn(txn, def.generation)?;
+            store.clear_definition_txn(txn, def)?;
             if let Some(owner) = &def.owner {
                 crate::executor::runner::stage_constraint_withdrawal(
                     env.engine(),
