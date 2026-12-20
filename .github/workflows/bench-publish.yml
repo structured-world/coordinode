@@ -6,8 +6,9 @@ name: Publish bench results
 # built and copies only the result files it expects, each one checked to
 # parse as JSON.
 #
-# Trusted runs: the benchmarks Release PLZ runs on a release it published
-# (called from it, with the run and revision), and a maintainer's manual
+# Trusted runs: the release benchmarks Release starts on a published
+# release's tag (called from release-bench.yml, with the run and the tag's
+# commit), and a maintainer's manual
 # bench run on this repository. A failed or cancelled run, and any other,
 # publishes nothing.
 #

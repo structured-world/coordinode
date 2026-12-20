@@ -20,7 +20,7 @@ const ModalityTabs = defineAsyncComponent(() => import("./ModalityTabs.vue"));
 CoordiNode benchmarks use industry-standard suites (ann-benchmarks, LDBC SNB, YCSB, TSBS, Search Benchmark Game); every result is JSON-recorded with hardware fingerprint + Git SHA so the timeline is reproducible end-to-end.
 
 ::: tip Live data
-The charts below are generated from JSON files at [`bench-results/`](https://github.com/structured-world/coordinode/tree/main/bench-results) on every commit. CoordiNode results are produced automatically by CI on a dedicated bench host on every push to `main`, accumulating a full timeline. Competitor baselines (hnswlib, Faiss, MongoDB, etc.) are pinned to a specific version, run manually on the bench host, and **replaced** when we re-bench against a newer build: no competitor history is kept in-repo, only the current head-to-head. Each result names the host it ran on (see below); compare numbers only between results from the same host.
+The charts below are generated from the JSON results on the [`bench-data`](https://github.com/structured-world/coordinode/tree/bench-data/bench-results) branch each time the site is built. CoordiNode results are measured automatically on a dedicated bench host for every release, once its packages and Docker image are published, accumulating a timeline across releases. Competitor baselines (hnswlib, Faiss, MongoDB, etc.) are pinned to a specific version, run manually on the bench host, and **replaced** when we re-bench against a newer build: no competitor history is kept in-repo, only the current head-to-head. Each result names the host it ran on (see below); compare numbers only between results from the same host.
 :::
 
 <ClientOnly>
@@ -30,7 +30,7 @@ The charts below are generated from JSON files at [`bench-results/`](https://git
 ## How to read these charts
 
 - **Pareto frontier** — higher and to the right is better. Recall (or correctness proxy) on the x-axis, throughput on the y-axis (log scale). Each curve is one engine.
-- **Recall / accuracy timeline** — peak score across CoordiNode commits. The CoordiNode line moves on every push to `main`; competitor lines stay flat between manual re-baselines.
+- **Recall / accuracy timeline** — peak score across CoordiNode commits. The CoordiNode line moves with every release; competitor lines stay flat between manual re-baselines.
 - **Throughput @ target quality** — the canonical "useful operating point" cell (e.g. QPS @ recall ≥ 0.95 for ANN). The taller the bar, the better the engine handles that point.
 
 ## Hardware fingerprint

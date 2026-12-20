@@ -17,21 +17,38 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 const SCRIPT = join(HERE, "collect-bench-results.ts");
 
 /**
- * The release candidate's required check, as the `Test` verdict in ci.yml
- * runs it over the run's artifacts; throws when it refuses.
+ * The check a published release's benchmarks pass before publication, as
+ * bench-publish.yml runs it over the run's artifacts; throws when it refuses.
  */
 function requiredCheck(downloaded: string, out: string): void {
   execFileSync("node", [SCRIPT, downloaded, out, SHA, "--release"], { stdio: "pipe" });
 }
 
-test("the required Test verdict runs this check on the release candidate", () => {
-  const ci = readFileSync(join(HERE, "..", ".github", "workflows", "ci.yml"), "utf8");
-  const step = ci.slice(ci.indexOf("  test-result:"), ci.indexOf("  test-windows:"));
-  assert.ok(step.includes("- name: Every part passed"));
-  assert.ok(step.indexOf("- name: Every part passed") < step.indexOf("actions/download-artifact"));
-  assert.match(step, /name: Test\n/);
-  assert.match(step, /node scripts\/collect-bench-results\.ts "\$RUNNER_TEMP\/downloaded" "\$RUNNER_TEMP\/results"\s+"\$HEAD_SHA" --release/);
-  assert.match(step, /pattern: bench-\$\{\{ github\.event\.pull_request\.head\.sha \}\}-\*/);
+test("a published release's benchmarks pass this check before publication", () => {
+  const workflows = join(HERE, "..", ".github", "workflows");
+  const release = readFileSync(join(workflows, "release.yml"), "utf8");
+  const bench = readFileSync(join(workflows, "release-bench.yml"), "utf8");
+  const publish = readFileSync(join(workflows, "bench-publish.yml"), "utf8");
+  // Release starts the benchmarks on its tag once the packages are served
+  // and the image is out.
+  const start = release.slice(release.indexOf("  benchmarks:"));
+  assert.match(start, /needs: \[packages-available, docker\]/);
+  assert.match(start, /gh workflow run release-bench\.yml --repo "\$GITHUB_REPOSITORY" --ref "\$TAG_NAME"/);
+  // The release benchmarks publish their own run as a release, by the
+  // tag's commit they measured.
+  assert.match(bench, /uses: \.\/\.github\/workflows\/bench-publish\.yml/);
+  assert.match(bench, /source_run: \$\{\{ github\.run_id \}\}/);
+  assert.match(bench, /source_sha: \$\{\{ needs\.tag\.outputs\.commit \}\}/);
+  // Publication downloads only that revision's artifacts and, for a release,
+  // refuses another revision or any set but the release matrix before it
+  // pushes a single result.
+  assert.match(publish, /RELEASE: \$\{\{ inputs\.source_sha != '' \}\}/);
+  assert.match(publish, /pattern: bench-\$\{\{ env\.SOURCE_SHA \}\}-\*/);
+  assert.match(publish, /if \[ "\$RELEASE" = true \]; then flags\+=\(--release\); fi/);
+  const check = publish.indexOf('node scripts/collect-bench-results.ts "$RUNNER_TEMP/downloaded" "$RUNNER_TEMP/results"');
+  assert.ok(check > 0);
+  assert.match(publish.slice(check), /^node scripts\/collect-bench-results\.ts \S+ \S+ \\\s+"\$SOURCE_SHA" "\$\{flags\[@\]\}"/);
+  assert.ok(check < publish.indexOf("- name: Push results to bench-data branch"));
 });
 const SHA = "0123456789abcdef0123456789abcdef01234567";
 const OLD = "feedfacefeedfacefeedfacefeedfacefeedface";
