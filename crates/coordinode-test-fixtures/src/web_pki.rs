@@ -255,6 +255,22 @@ pub fn https(
     String::from_utf8(answer).map_err(|e| other(&e))
 }
 
+/// Whether `error`, from [`https`], is the client's refusal of a server
+/// certificate that does not carry the name it expected, rather than a
+/// timeout, a reset or another refusal.
+#[must_use]
+pub fn is_name_mismatch(error: &io::Error) -> bool {
+    matches!(
+        error
+            .get_ref()
+            .and_then(|inner| inner.downcast_ref::<rustls::Error>()),
+        Some(rustls::Error::InvalidCertificate(
+            rustls::CertificateError::NotValidForName
+                | rustls::CertificateError::NotValidForNameContext { .. }
+        ))
+    )
+}
+
 /// Whether `answer` is a whole HTTP/1.1 response: its headers ended and its
 /// body as long as `Content-Length` says, or a chunked body ended by its last
 /// chunk (RFC 9112 sections 6.3 and 7.1).

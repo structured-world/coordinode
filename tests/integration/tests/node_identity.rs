@@ -317,11 +317,14 @@ async fn the_rest_port_presents_the_members_reloaded_certificate() {
         let answer = call(name).unwrap_or_else(|e| panic!("{why}: TLS failed: {e}"));
         assert!(answer.starts_with("HTTP/1.1 200"), "{why}: {answer}");
     };
-    // A name the certificate does not carry fails verification: no HTTP
-    // answer of any status.
-    let assert_unverified = |name: &str, why: &str| {
-        let answer = call(name);
-        assert!(answer.is_err(), "{why}: {answer:?}");
+    // A name the certificate does not carry fails the client's name check:
+    // no HTTP answer of any status, and no other failure in its place.
+    let assert_unverified = |name: &str, why: &str| match call(name) {
+        Err(error) => assert!(
+            coordinode_test_fixtures::web_pki::is_name_mismatch(&error),
+            "{why}: failed otherwise: {error}"
+        ),
+        Ok(answer) => panic!("{why}: {answer}"),
     };
 
     member.renew_identity_named(&["first.test"]);
@@ -344,6 +347,19 @@ async fn the_rest_port_presents_the_members_reloaded_certificate() {
     assert!(
         anonymous.is_err(),
         "a REST client without a certificate got an answer: {anonymous:?}"
+    );
+    // A certificate naming a node, from the very CA that certifies clients,
+    // is no client certificate on the REST port.
+    let as_node = https(
+        &rest,
+        "first.test",
+        &roots,
+        Some(clients.credentials(&member.member_identity(), None)),
+        REST_PROBE,
+    );
+    assert!(
+        as_node.is_err(),
+        "a client CA certificate naming a node got a REST answer: {as_node:?}"
     );
 
     member.renew_identity_named(&["second.test"]);

@@ -252,9 +252,11 @@ fn rest_is_served_under_the_grpc_ports_tls_identity() {
         https(&rest, SERVER_NAME, &foreign, None, &write_request(1)).is_err(),
         "a client trusting another authority reached the REST port"
     );
+    let other_name = https(&rest, "other.invalid", &roots, None, &write_request(1))
+        .expect_err("a client expecting another name reached the REST port");
     assert!(
-        https(&rest, "other.invalid", &roots, None, &write_request(1)).is_err(),
-        "a client expecting another name reached the REST port"
+        coordinode_test_fixtures::web_pki::is_name_mismatch(&other_name),
+        "another name failed otherwise: {other_name}"
     );
     let plaintext = plain(
         ports.rest,
