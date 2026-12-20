@@ -2563,8 +2563,23 @@ fn decay_weighted_threshold_is_exact_with_an_index() {
         );
     }
 
-    // Before any filter: the traversal binds both notes, each with the vector
-    // and the weight the predicate reads, on the snapshot the query reads.
+    // The scenario itself: the weighted threshold read right after the writes.
+    let rows = db
+        .execute_cypher(
+            "MATCH (u:User)-[:WROTE]->(n:Note) \
+             WHERE vector_similarity(n.embedding, [1.0, 0.0, 0.0]) * n.weight > 0.5 \
+             RETURN n.name",
+        )
+        .expect("decay-weighted threshold query");
+    let names: Vec<String> = rows
+        .iter()
+        .filter_map(|r| r.get("n.name"))
+        .filter_map(|v| v.as_str().map(String::from))
+        .collect();
+
+    // Read after it, to tell where a wrong answer came from. Before any
+    // filter: the traversal binds both notes, each with the vector and the
+    // weight the predicate reads.
     let bound = db
         .execute_cypher(
             "MATCH (u:User)-[:WROTE]->(n:Note) \
@@ -2588,14 +2603,6 @@ fn decay_weighted_threshold_is_exact_with_an_index() {
             )
         })
         .collect();
-    assert_eq!(seen.len(), 2, "both linked notes are traversed: {seen:?}");
-    for (name, weight, similarity) in &seen {
-        assert!(
-            weight.is_some() && similarity.is_some_and(|s| (s - 0.8).abs() < 1e-3),
-            "note {name:?} has a readable weight and similarity 0.8: {seen:?}"
-        );
-    }
-
     // The scalar path: the same predicate evaluated as an ordinary filter
     // after a projection, which no vector operator serves.
     let scalar = db
@@ -2611,29 +2618,24 @@ fn decay_weighted_threshold_is_exact_with_an_index() {
         .filter_map(|r| r.get("n.name"))
         .filter_map(|v| v.as_str().map(String::from))
         .collect();
-    assert_eq!(
-        scalar_names,
-        vec!["kept".to_string()],
-        "the scalar path keeps the weighted 0.8 only"
-    );
-
-    let rows = db
-        .execute_cypher(
-            "MATCH (u:User)-[:WROTE]->(n:Note) \
-             WHERE vector_similarity(n.embedding, [1.0, 0.0, 0.0]) * n.weight > 0.5 \
-             RETURN n.name",
-        )
-        .expect("decay-weighted threshold query");
-    let names: Vec<String> = rows
-        .iter()
-        .filter_map(|r| r.get("n.name"))
-        .filter_map(|v| v.as_str().map(String::from))
-        .collect();
 
     assert_eq!(
         names,
         vec!["kept".to_string()],
-        "the weighted score decides membership: 0.8 passes, 0.8 x 0.3 does not"
+        "the weighted score decides membership: 0.8 passes, 0.8 x 0.3 does not \
+         (read after it: traversal {seen:?}, scalar path {scalar_names:?})"
+    );
+    assert_eq!(seen.len(), 2, "both linked notes are traversed: {seen:?}");
+    for (name, weight, similarity) in &seen {
+        assert!(
+            weight.is_some() && similarity.is_some_and(|s| (s - 0.8).abs() < 1e-3),
+            "note {name:?} has a readable weight and similarity 0.8: {seen:?}"
+        );
+    }
+    assert_eq!(
+        scalar_names,
+        vec!["kept".to_string()],
+        "the scalar path keeps the weighted 0.8 only"
     );
 }
 
