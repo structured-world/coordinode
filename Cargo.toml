@@ -100,7 +100,9 @@ prost = "0.14"
 prost-types = "0.14"
 
 # Async runtime
-tokio = { version = "1", features = ["full"] }
+# `full` no longer brings `parking_lot`; named so the runtime keeps the
+# parking_lot locks it ran on.
+tokio = { version = "1", features = ["full", "parking_lot"] }
 
 # Serialization
 serde = { version = "1", features = ["derive"] }

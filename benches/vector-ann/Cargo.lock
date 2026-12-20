@@ -513,7 +513,7 @@ version = "0.17.0"
 dependencies = [
  "h2",
  "http-body",
- "parking_lot 0.13.0",
+ "parking_lot",
  "prost",
  "prost-types",
  "rand 0.10.5",
@@ -534,7 +534,7 @@ dependencies = [
  "atomic-waker",
  "bytes",
  "crc32c",
- "parking_lot 0.13.0",
+ "parking_lot",
  "rmp",
  "rmp-serde",
  "rmpv",
@@ -562,8 +562,8 @@ dependencies = [
  "log",
  "lz4_flex",
  "once_cell",
- "parking_lot 0.13.0",
- "parking_lot_core 0.10.0",
+ "parking_lot",
+ "parking_lot_core",
  "portable-atomic",
  "rustc-hash",
  "self_cell",
@@ -589,7 +589,7 @@ dependencies = [
  "log",
  "lz4_flex",
  "metrics",
- "parking_lot 0.13.0",
+ "parking_lot",
  "rayon",
  "rmp",
  "rmp-serde",
@@ -615,7 +615,7 @@ dependencies = [
  "crossbeam-epoch",
  "crossbeam-utils",
  "loom",
- "parking_lot 0.13.0",
+ "parking_lot",
  "rayon",
  "rustc-hash",
  "serde",
@@ -707,7 +707,7 @@ dependencies = [
  "foldhash 0.1.5",
  "foldhash 0.2.0",
  "frostem 1.20260821.8",
- "frostem 3.20261219.0",
+ "frostem 3.20261220.0",
  "fs4 0.13.1",
  "fs4 1.1.1",
  "futures-core",
@@ -764,8 +764,8 @@ dependencies = [
  "ordered-float",
  "ownedbytes",
  "page_size",
- "parking_lot 0.13.0",
- "parking_lot_core 0.10.0",
+ "parking_lot",
+ "parking_lot_core",
  "pest",
  "pin-project-lite",
  "plotters",
@@ -1233,9 +1233,9 @@ checksum = "9e2488a10218a17366ce6bd38b6d081b4387a9548d350029db9feddc9bb44d6d"
 
 [[package]]
 name = "frostem"
-version = "3.20261219.0"
+version = "3.20261220.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "af0fe68823a4322027187ed6d149b08971b04ba98a2f5ae45d429664dbf0556e"
+checksum = "61f07c27b9bfdfdbc320ed717dcd49688ae0d1e69564fd0779cbe762a682f51d"
 
 [[package]]
 name = "fs4"
@@ -1680,9 +1680,9 @@ checksum = "0c2cdeb66e45e9f36bfad5bbdb4d2384e70936afbee843c6f6543f0c551ebb25"
 
 [[package]]
 name = "libc"
-version = "0.2.191"
+version = "0.2.192"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
+checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 
 [[package]]
 name = "libm"
@@ -2047,35 +2047,12 @@ dependencies = [
 
 [[package]]
 name = "parking_lot"
-version = "0.12.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "93857453250e3077bd71ff98b6a65ea6621a19bb0f559a85248955ac12c45a1a"
-dependencies = [
- "lock_api 0.4.14",
- "parking_lot_core 0.9.12",
-]
-
-[[package]]
-name = "parking_lot"
 version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a9cf937ca4e1d0b7578784559063422fc39ae7c5a00f02471f2614d5486fd226"
 dependencies = [
  "lock_api 0.5.0",
- "parking_lot_core 0.10.0",
-]
-
-[[package]]
-name = "parking_lot_core"
-version = "0.9.12"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2621685985a2ebf1c516881c026032ac7deafcda1a2c9b7850dc81e3dfcb64c1"
-dependencies = [
- "cfg-if",
- "libc",
- "redox_syscall 0.5.18",
- "smallvec",
- "windows-link 0.2.1",
+ "parking_lot_core",
 ]
 
 [[package]]
@@ -2085,7 +2062,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9cfff060068cc18aa7815010fcaf80c68c7fb9e85fc7f5c0f9bf142c21d19826"
 dependencies = [
  "libc",
- "redox_syscall 0.9.5",
+ "redox_syscall",
  "smallvec",
  "windows-link 0.2.1",
 ]
@@ -2486,15 +2463,6 @@ checksum = "22e18b0f0062d30d4230b2e85ff77fdfe4326feb054b9783a3460d8435c8ab91"
 dependencies = [
  "crossbeam-deque",
  "crossbeam-utils",
-]
-
-[[package]]
-name = "redox_syscall"
-version = "0.5.18"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ed2bf2547551a7053d6fdfafda3f938979645c44812fbfcda098faae3f1a362d"
-dependencies = [
- "bitflags",
 ]
 
 [[package]]
@@ -3173,19 +3141,19 @@ checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
 
 [[package]]
 name = "tokio"
-version = "1.54.2"
+version = "1.55.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f7702d3d4e86c25d85d951165f46c3ca888d603a63ed730268bec62f60d67312"
+checksum = "ecb21a858e7bdbe77dd1bc4a733743458aa1264d26f127ee7de297c57de2af1e"
 dependencies = [
  "bytes",
  "libc",
  "mio",
- "parking_lot 0.12.5",
+ "parking_lot",
  "pin-project-lite",
  "signal-hook-registry",
  "socket2",
  "tokio-macros",
- "windows-sys 0.61.2",
+ "windows-link 0.101.0",
 ]
 
 [[package]]
