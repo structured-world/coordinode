@@ -199,8 +199,10 @@ enum Executed {
 
 /// How the final move of an executor's build went.
 enum Concluded {
-    /// The move landed on this definition as it stood, its parts kept.
-    Landed(IndexDefinition),
+    /// The move landed on this definition as it stood, its parts kept: the
+    /// definition read for the move, handed over whole rather than cloned,
+    /// boxed so the other outcomes stay small.
+    Landed(Box<IndexDefinition>),
     /// Another mover ended the build first, with this outcome.
     Ended(IndexBuildOutcome),
     /// Another executor took the build over.
@@ -1524,7 +1526,10 @@ impl Shared {
         })?;
         match concluded {
             Concluded::Landed(current) => {
-                let def = ready(&current);
+                // The definition the move landed on, taken over whole: what
+                // was published is it, made ready.
+                let mut def = *current;
+                def.state = IndexState::Ready;
                 // Writers bind to the definition as registered: the published
                 // one is registered first, so no writer is refused for binding
                 // to the building one while the proof below is flushed.
@@ -1577,7 +1582,7 @@ impl Shared {
         });
         match concluded {
             Ok(Concluded::Landed(current)) => {
-                settle_registry(env, current, on_failure, &reason).map_err(text)?;
+                settle_registry(env, *current, on_failure, &reason).map_err(text)?;
                 Ok(Executed::Outcome(IndexBuildOutcome::Failed(error)))
             }
             Ok(Concluded::Ended(outcome)) => Ok(Executed::Outcome(outcome)),
@@ -1662,7 +1667,7 @@ impl Shared {
                 env.commit_catalog(&mut txn)
             };
             match committed {
-                Ok(()) => return Ok(Concluded::Landed(current)),
+                Ok(()) => return Ok(Concluded::Landed(Box::new(current))),
                 Err(e) if is_contention(&e) => continue,
                 // The record still names this executor; the next leader
                 // takes the build over and concludes it.

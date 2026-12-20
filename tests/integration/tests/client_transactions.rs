@@ -177,6 +177,11 @@ async fn a_first_publication_in_a_new_namespace_is_one_call() {
         assert_eq!(object.kind, schema::SchemaObjectKind::Label, "{name}");
         assert_eq!(object.readiness, SchemaReadinessState::Ready, "{name}");
     }
+    // A client keeps its session stream open while it lives, and a stopping
+    // server lets open streams drain for longer than this stop waits: the
+    // clients end with the scenario, before the stop.
+    drop(app);
+    drop(admin);
     server.stop().await;
 }
 
