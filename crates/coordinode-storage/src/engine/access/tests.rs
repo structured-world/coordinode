@@ -346,16 +346,31 @@ fn create(log: &mut Log<'_>, name: &str) -> NamespaceId {
 }
 
 /// A namespace's metadata command ordered in the log after the DROP of its
-/// namespace applies as a skipped unit, on its first apply and on a replay
-/// of the same entry after the store reopens: the namespace's command is
-/// left out whole, as its rows are, and the proposal beside it in the same
-/// entry applies. Before, the apply failed and stopped the state machine.
+/// namespace is refused as a unit of a dropped namespace, with nothing
+/// landed: on its first apply and on a replay of the same entry after the
+/// store reopens as a member replays its log. The refusal names the
+/// namespace, so the proposer is told
+/// the namespace is gone; the proposal beside it in the same entry, in a live
+/// namespace, applies and stays. Before, the apply failed and stopped the
+/// state machine.
 #[test]
 fn a_command_of_a_dropped_namespace_applies_as_a_skipped_unit() {
+    use coordinode_core::txn::proposal::UnitSkip;
+
     let dir = TempDir::new().unwrap();
     let late = [Mutation::Command(MetadataCommand::RegisterFields {
         names: vec!["late".into()],
     })];
+    let beside = |kept| {
+        [
+            Mutation::Namespace(kept),
+            Mutation::Put {
+                partition: PartitionId::Node,
+                key: KEY.to_vec(),
+                value: b"v".to_vec(),
+            },
+        ]
+    };
     let (gone, kept, at, ts) = {
         let (engine, oracle) = open(&dir);
         let mut log = Log {
@@ -372,49 +387,53 @@ fn a_command_of_a_dropped_namespace_applies_as_a_skipped_unit() {
             index: log.index + 1,
             sub: 0,
         };
-        engine
-            .apply_raft_proposal(&unit, ts, at.index, at.sub, |_| false)
+        let applied = engine
+            .apply_raft_unit(&unit, ts, at.index, at.sub, |_| false)
             .expect("a command of a dropped namespace is not a storage fault");
+        assert_eq!(applied.skipped, Some(UnitSkip::NamespaceDropped(gone)));
+        assert_eq!(applied.landed, 0, "the refused command wrote something");
         assert!(crate::engine::operations::unit_skipped(&engine, at).unwrap());
         // The next proposal of the same entry, in a live namespace, applies.
-        engine
-            .apply_raft_proposal(
-                &[
-                    Mutation::Namespace(kept),
-                    Mutation::Put {
-                        partition: PartitionId::Node,
-                        key: KEY.to_vec(),
-                        value: b"v".to_vec(),
-                    },
-                ],
-                ts,
-                at.index,
-                1,
-                |_| false,
-            )
+        let applied = engine
+            .apply_raft_unit(&beside(kept), ts, at.index, 1, |_| false)
             .expect("the proposal beside it applies");
+        assert_eq!(applied.skipped, None);
         assert!(holds(
             &engine.deployment().engine(kept).unwrap(),
             Partition::Node
         ));
         (gone, kept, at, ts)
     };
-    // The same entry replayed on the reopened store is skipped again.
+    // The same entry replayed on the reopened store, as a member replays its
+    // log against what its trees hold, is refused again for the same reason.
+    // The dropped namespace's trees are not opened, so nothing covers the
+    // command and the decision is made again from the catalog.
     let engine = crate::engine::core::Deployment::open_with_oracle(
         &config(&dir),
         Arc::new(TimestampOracle::new()),
     )
     .unwrap();
-    engine
-        .apply_raft_proposal(
+    // The neighbour's write survived the reopen before anything replays it.
+    assert!(holds(&engine.engine(kept).unwrap(), Partition::Node));
+    let coverage = engine.raft_coverage().unwrap();
+    let applied = engine
+        .apply_raft_unit(
             &[Mutation::Namespace(gone), late[0].clone()],
             ts,
             at.index,
             at.sub,
-            |_| false,
+            |tree| coverage.holds(tree, at.index, at.sub),
         )
         .expect("the replay of the entry is not a storage fault");
+    assert_eq!(applied.skipped, Some(UnitSkip::NamespaceDropped(gone)));
+    assert_eq!(applied.landed, 0, "the replayed command wrote something");
     assert!(crate::engine::operations::unit_skipped(&engine, at).unwrap());
+    let applied = engine
+        .apply_raft_unit(&beside(kept), ts, at.index, 1, |tree| {
+            coverage.holds(tree, at.index, 1)
+        })
+        .expect("the replay of the proposal beside it");
+    assert_eq!(applied.skipped, None);
     assert!(holds(&engine.engine(kept).unwrap(), Partition::Node));
 }
 

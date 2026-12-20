@@ -185,6 +185,100 @@ async fn a_first_publication_in_a_new_namespace_is_one_call() {
     server.stop().await;
 }
 
+/// Applications working at once, each in a namespace an administrator has
+/// just created for it under a fresh name, as a storage contract suite runs
+/// its scenarios: each enrolls an issuer, publishes a uniqueness constraint
+/// waiting for it to be in force, creates an index on another property of
+/// the same label, closes its client, and the administrator drops its
+/// namespace. Every step of every application succeeds; a dropped namespace
+/// is gone for later calls; the server keeps serving its other namespaces
+/// and stops cleanly. Before, catalog work of a namespace ordered in the log
+/// after its drop failed the state machine and the server exited.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn applications_in_fresh_namespaces_dropped_at_once_never_stop_the_server() {
+    const APPS: u8 = 24;
+    let server = CoordinodeProcess::start().await;
+    let mut apps = tokio::task::JoinSet::new();
+    for app in 0..APPS {
+        let endpoint = server.endpoint();
+        apps.spawn(async move {
+            let name = format!("app_{app}");
+            let mut admin = client_at(endpoint.clone()).await;
+            admin
+                .execute_cypher(format!("CREATE NAMESPACE {name}"))
+                .await
+                .unwrap_or_else(|e| panic!("create {name}: {e}"));
+            {
+                let mut client = CoordinodeClient::builder(endpoint)
+                    .namespace(name.as_str())
+                    .build()
+                    .await
+                    .unwrap_or_else(|e| panic!("connect in {name}: {e}"));
+                client
+                    .enroll_issuer(issuer_id(app), None)
+                    .await
+                    .unwrap_or_else(|e| panic!("enroll in {name}: {e}"));
+                let publication = client
+                    .publish_schema(SchemaPackage {
+                        constraints: vec![schema::unique("account_id", "Account", ["id"])],
+                        ready_wait: Some(Duration::from_secs(30)),
+                        ..SchemaPackage::default()
+                    })
+                    .await
+                    .unwrap_or_else(|e| panic!("publish in {name}: {e}"));
+                assert!(publication.committed, "{name}: {publication:?}");
+                let constraint = publication
+                    .object("account_id")
+                    .unwrap_or_else(|| panic!("{name}: no constraint in {publication:?}"));
+                assert_eq!(
+                    constraint.readiness,
+                    SchemaReadinessState::Ready,
+                    "{name}: {publication:?}"
+                );
+                client
+                    .execute_cypher("CREATE INDEX account_status ON :Account(status)")
+                    .await
+                    .unwrap_or_else(|e| panic!("index in {name}: {e}"));
+            }
+            admin
+                .execute_cypher(format!("DROP NAMESPACE {name}"))
+                .await
+                .unwrap_or_else(|e| panic!("drop {name}: {e}"));
+            name
+        });
+    }
+    let mut dropped = Vec::new();
+    while let Some(done) = apps.join_next().await {
+        dropped.push(done.unwrap());
+    }
+    {
+        let mut neighbour = client(&server).await;
+        neighbour
+            .execute_cypher("CREATE (:Probe {i: 1})")
+            .await
+            .expect("the server still serves another namespace");
+        for name in &dropped {
+            let refused = match CoordinodeClient::builder(server.endpoint())
+                .namespace(name.as_str())
+                .build()
+                .await
+            {
+                Ok(mut gone) => gone
+                    .execute_cypher("MATCH (n) RETURN count(n) AS c")
+                    .await
+                    .expect_err("a dropped namespace answered"),
+                Err(refused) => refused,
+            };
+            assert_eq!(
+                refused.reason(),
+                Some(Reason::UnknownNamespace),
+                "{name} after its drop: {refused}"
+            );
+        }
+    }
+    server.stop().await;
+}
+
 /// The same package published again changes nothing, starts nothing, and
 /// answers ready at once without being asked to wait.
 #[tokio::test]
