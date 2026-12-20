@@ -6,35 +6,31 @@ name: Release benchmarks
 # and the GitHub release being published before `Release` starts at all. A
 # run of its own: nothing waits for it and it gates nothing. A failed cell is
 # fixed or run again (rerun the failed jobs, or run this by hand on the tag:
-# `gh workflow run release-bench.yml --ref v<version> -f tag_name=v<version>`).
+# `gh workflow run release-bench.yml --ref v<version>`).
 
 on:
   workflow_dispatch:
-    inputs:
-      tag_name:
-        description: "Release tag to measure; the run's ref must be that tag"
-        required: true
 
 permissions:
   contents: read
 
 jobs:
   tag:
-    name: The run is on the release's tag
+    name: The run is on a release tag
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
       commit: ${{ github.sha }}
     steps:
-      - name: The ref is the named tag
+      - name: The ref is a tag
         env:
           REF: ${{ github.ref }}
-          TAG: ${{ inputs.tag_name }}
+          REF_TYPE: ${{ github.ref_type }}
         # The measured revision is the commit the run is started on, which
-        # is the release's only when the run is started on its tag.
+        # is a release's only when the run is started on its tag.
         run: |
-          if [ "$REF" != "refs/tags/$TAG" ]; then
-            echo "::error::run on $REF; start it on the tag: --ref $TAG"
+          if [ "$REF_TYPE" != tag ]; then
+            echo "::error::run on $REF; start it on the release's tag: --ref v<version>"
             exit 1
           fi
 

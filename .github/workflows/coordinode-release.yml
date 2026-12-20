@@ -175,7 +175,7 @@ jobs:
             echo "the delivery of $tag is already running or done"
             exit 0
           fi
-          gh workflow run release.yml --repo "$GITHUB_REPOSITORY" --ref "$tag" -f tag_name="$tag"
+          gh workflow run release.yml --repo "$GITHUB_REPOSITORY" --ref "$tag"
       - name: Keep publication evidence
         if: always() && steps.eligible.outputs.publish == 'true'
         uses: actions/upload-artifact@v7

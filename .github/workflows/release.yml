@@ -12,19 +12,16 @@ name: Release
 #
 # Once both are out, the release benchmarks start as a run of their own,
 # whose outcome changes nothing here. A failed branch is run again alone
-# (rerun its failed jobs); a run by hand needs the tag as its ref.
+# (rerun its failed jobs). The release is the tag the run is started on, and
+# nothing else: `gh workflow run release.yml --ref v<version>`.
 
 on:
   workflow_dispatch:
-    inputs:
-      tag_name:
-        description: "Release tag to deliver (e.g. v0.1.0-alpha.1); the run's ref must be that tag"
-        required: true
 
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
-  TAG_NAME: ${{ inputs.tag_name }}
+  TAG_NAME: ${{ github.ref_name }}
 
 # Each job takes only the write access it uses: release assets for the jobs
 # that edit or attach to the release.
@@ -32,10 +29,28 @@ permissions:
   contents: read
 
 jobs:
+  # Every part builds and publishes the tag the run is started on; a run on a
+  # branch delivers nothing.
+  tag:
+    name: The run is on a release tag
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: The ref is a tag
+        env:
+          REF: ${{ github.ref }}
+          REF_TYPE: ${{ github.ref_type }}
+        run: |
+          if [ "$REF_TYPE" != tag ]; then
+            echo "::error::run on $REF; start it on the release's tag: --ref v<version>"
+            exit 1
+          fi
+
   # Extract release notes for this version from CHANGELOG.md (written by release-plz)
   # and update the GitHub Release body. Runs before binary builds so notes are ready early.
   update-changelog:
     name: Update release notes
+    needs: tag
     runs-on: ubuntu-latest
     # Notes update is cosmetic — a failure here must not block RPM /
     # deb artifact builds. The `gh release edit` step has
@@ -71,6 +86,7 @@ jobs:
 
   build-musl:
     name: Build musl (${{ matrix.target }})
+    needs: tag
     runs-on: ${{ matrix.runs-on }}
     outputs:
       count: ${{ strategy.job-total }}
@@ -131,6 +147,7 @@ jobs:
 
   build-rpm:
     name: Build RPM (${{ matrix.fedora }}/${{ matrix.arch }})
+    needs: tag
     runs-on: ${{ matrix.runs-on }}
     outputs:
       count: ${{ strategy.job-total }}
@@ -230,6 +247,7 @@ jobs:
 
   build-deb:
     name: Build DEB (${{ matrix.codename }}/${{ matrix.arch }})
+    needs: tag
     runs-on: ${{ matrix.runs-on }}
     outputs:
       count: ${{ strategy.job-total }}
@@ -470,13 +488,12 @@ jobs:
 
   docker:
     name: Docker image
+    needs: tag
     if: github.repository_owner == 'structured-world'
     permissions:
       contents: read
       packages: write
     uses: ./.github/workflows/release-docker.yml
-    with:
-      tag_name: ${{ inputs.tag_name }}
 
   # Once the packages and the image are out, the release is completely
   # published: the benchmarks start as a run of their own on the tag, so their
@@ -493,5 +510,4 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh workflow run release-bench.yml --repo "$GITHUB_REPOSITORY" --ref "$TAG_NAME" \
-            -f tag_name="$TAG_NAME"
+          gh workflow run release-bench.yml --repo "$GITHUB_REPOSITORY" --ref "$TAG_NAME"
