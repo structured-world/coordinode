@@ -109,9 +109,32 @@ impl TestPki {
         uri: &str,
         not_after: Option<SystemTime>,
     ) -> (PathBuf, PathBuf) {
+        self.write_credentials_named(dir, name, uri, &[], not_after)
+    }
+
+    /// [`Self::write_credentials_until`] whose certificate also carries the
+    /// DNS names `dns`, the names a client of the member's public ports
+    /// verifies it under.
+    ///
+    /// # Panics
+    ///
+    /// The certificate cannot be issued or the files cannot be written.
+    #[must_use]
+    pub fn write_credentials_named(
+        &self,
+        dir: &Path,
+        name: &str,
+        uri: &str,
+        dns: &[&str],
+        not_after: Option<SystemTime>,
+    ) -> (PathBuf, PathBuf) {
         let key = KeyPair::generate().expect("node key");
-        let cert = self
-            .leaf_params(uri, not_after)
+        let mut params = self.leaf_params(uri, not_after);
+        params.subject_alt_names.extend(
+            dns.iter()
+                .map(|name| SanType::DnsName((*name).try_into().expect("a DNS name"))),
+        );
+        let cert = params
             .signed_by(&key, &self.issuer)
             .expect("node certificate");
         let cert_path = dir.join(format!("{name}.crt"));

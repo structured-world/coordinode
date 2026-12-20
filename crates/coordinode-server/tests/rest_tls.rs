@@ -39,6 +39,13 @@ struct Ports {
     ops: u16,
 }
 
+impl Ports {
+    /// The REST listener's address.
+    fn rest_addr(&self) -> String {
+        format!("127.0.0.1:{}", self.rest)
+    }
+}
+
 fn command(data: &Path, ports: &Ports, extra: &[&str]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_coordinode"));
     command
@@ -93,8 +100,7 @@ fn refused(data: &Path, ports: &Ports, extra: &[&str]) -> String {
     let mut pipe = server.0.stderr.take().expect("the piped stderr");
     let stderr = std::thread::spawn(move || {
         let mut text = String::new();
-        let _ = pipe.read_to_string(&mut text);
-        text
+        pipe.read_to_string(&mut text).map(|_| text)
     });
     let deadline = Instant::now() + Duration::from_secs(60);
     let status = loop {
@@ -118,7 +124,10 @@ fn refused(data: &Path, ports: &Ports, extra: &[&str]) -> String {
         !status.success(),
         "the server exited successfully: {status}"
     );
-    stderr.join().expect("the stderr reader")
+    stderr
+        .join()
+        .expect("the stderr reader")
+        .expect("read the server's stderr")
 }
 
 /// A plaintext HTTP exchange on `port`, read to its end.
@@ -232,18 +241,19 @@ fn rest_is_served_under_the_grpc_ports_tls_identity() {
         &["--tls-cert", as_str(&cert), "--tls-key", as_str(&key)],
     );
     let roots = [authority.anchor()];
+    let rest = ports.rest_addr();
 
-    let answer = https(ports.rest, SERVER_NAME, &roots, None, &write_request(41))
-        .expect("an HTTPS REST write");
+    let answer =
+        https(&rest, SERVER_NAME, &roots, None, &write_request(41)).expect("an HTTPS REST write");
     assert_one_node_created(&answer);
 
     let foreign = [WebPki::ecdsa().anchor()];
     assert!(
-        https(ports.rest, SERVER_NAME, &foreign, None, &write_request(1)).is_err(),
+        https(&rest, SERVER_NAME, &foreign, None, &write_request(1)).is_err(),
         "a client trusting another authority reached the REST port"
     );
     assert!(
-        https(ports.rest, "other.invalid", &roots, None, &write_request(1)).is_err(),
+        https(&rest, "other.invalid", &roots, None, &write_request(1)).is_err(),
         "a client expecting another name reached the REST port"
     );
     let plaintext = plain(
@@ -306,7 +316,7 @@ fn rest_requires_the_client_certificate_the_grpc_port_requires() {
         ),
     ] {
         let answer = https(
-            ports.rest,
+            &ports.rest_addr(),
             SERVER_NAME,
             &roots,
             client,
@@ -318,7 +328,7 @@ fn rest_requires_the_client_certificate_the_grpc_port_requires() {
         );
     }
     let valid = https(
-        ports.rest,
+        &ports.rest_addr(),
         SERVER_NAME,
         &roots,
         Some(clients.client("client.invalid")),

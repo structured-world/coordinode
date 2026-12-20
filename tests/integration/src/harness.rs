@@ -618,6 +618,24 @@ impl CoordinodeProcess {
         );
     }
 
+    /// [`Self::renew_identity`] with a certificate that also carries the DNS
+    /// names `dns`, the names clients of its public ports verify it under.
+    pub fn renew_identity_named(&self, dns: &[&str]) {
+        let _ = PKI.write_credentials_named(
+            self.identity_dir(),
+            "node",
+            &member_identity(self.port),
+            dns,
+            None,
+        );
+    }
+
+    /// The trust anchor of the authority that issues every member's
+    /// certificate, which a client verifying a member trusts.
+    pub fn member_anchor() -> coordinode_test_fixtures::web_pki::Anchor {
+        PKI.anchor().clone()
+    }
+
     /// Replace this member's certificate and key in place with ones proving
     /// the identity of the member on `port`: a set the member must refuse.
     pub fn install_identity_of(&self, port: u16) {

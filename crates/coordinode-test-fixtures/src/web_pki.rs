@@ -19,6 +19,9 @@ use rustls_pki_types::{CertificateDer, PrivatePkcs8KeyDer, ServerName};
 
 use crate::pki::Credentials;
 
+/// A trust anchor a verifying client trusts: an authority's certificate.
+pub type Anchor = CertificateDer<'static>;
+
 /// An RSA-2048 private key in both encodings a PEM file carries it in.
 pub struct RsaKey {
     pkcs8: Vec<u8>,
@@ -194,7 +197,7 @@ impl WebPki {
     }
 }
 
-/// Send `request` over TLS to `127.0.0.1:port` as HTTP/1.1 and read the
+/// Send `request` over TLS to `addr` (`host:port`) as HTTP/1.1 and read the
 /// answer to its end. The server must prove `server_name` with a chain to one
 /// of `roots`; `client` is the certificate presented, if any. The client runs
 /// on the pure-Rust provider the server ships with.
@@ -204,9 +207,9 @@ impl WebPki {
 /// The connection, the handshake or the exchange failed; a server that
 /// refuses the client certificate fails it at the first read.
 pub fn https(
-    port: u16,
+    addr: &str,
     server_name: &str,
-    roots: &[CertificateDer<'static>],
+    roots: &[Anchor],
     client: Option<Credentials>,
     request: &[u8],
 ) -> io::Result<String> {
@@ -236,7 +239,7 @@ pub fn https(
     let name = ServerName::try_from(server_name.to_owned()).map_err(|e| other(&e))?;
     let connection =
         rustls::ClientConnection::new(Arc::new(config), name).map_err(|e| other(&e))?;
-    let tcp = TcpStream::connect(("127.0.0.1", port))?;
+    let tcp = TcpStream::connect(addr)?;
     tcp.set_read_timeout(Some(Duration::from_secs(10)))?;
     tcp.set_write_timeout(Some(Duration::from_secs(10)))?;
     let mut tls = rustls::StreamOwned::new(connection, tcp);

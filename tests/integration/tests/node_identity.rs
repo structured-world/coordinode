@@ -279,6 +279,83 @@ async fn a_port_that_requires_client_certificates_serves_only_those_clients() {
     .await;
 }
 
+/// A REST call of a client with a certificate, on a member whose port
+/// requires one: `RETURN 1` naming the namespace, over HTTP/1.1.
+const REST_PROBE: &[u8] = b"POST /v1/query/cypher HTTP/1.1\r\nHost: member\r\n\
+    Connection: close\r\nX-CoordiNode-Namespace: default\r\n\
+    Content-Type: application/json\r\nContent-Length: 20\r\n\r\n{\"query\":\"RETURN 1\"}";
+
+/// The REST port of a member with peers presents the member's certificate as
+/// the last reload left it: a renewal naming other DNS names is what the next
+/// connection verifies, the replaced name no longer verifies, and after a
+/// refused reload the next connection still sees the last valid certificate.
+/// It requires the client certificate the gRPC port requires. Bug prevented:
+/// a REST listener holding a copy of the certificate it started with kept
+/// presenting it after a reload.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_rest_port_presents_the_members_reloaded_certificate() {
+    use coordinode_test_fixtures::web_pki::https;
+    let clients = TestPki::with_trust_domain("clients.test");
+    let dir = tempfile::tempdir().expect("dir");
+    let bundle = clients.write_bundle(dir.path());
+    let port = free_port();
+    let member = CoordinodeProcess::start_cluster_member_with_settings(
+        1,
+        port,
+        &[free_port()],
+        &format!(
+            "tls_ca: {}\ntls_require_client_auth: true\n",
+            quoted(&bundle)
+        ),
+    )
+    .await;
+    let rest = format!("[::1]:{}", member.rest_port);
+    let roots = [CoordinodeProcess::member_anchor()];
+    let app = || Some(clients.credentials("spiffe://clients.test/app", None));
+    let call = |name: &str| https(&rest, name, &roots, app(), REST_PROBE);
+    let assert_served = |name: &str, why: &str| {
+        let answer = call(name).unwrap_or_else(|e| panic!("{why}: TLS failed: {e}"));
+        assert!(answer.starts_with("HTTP/1.1 200"), "{why}: {answer}");
+    };
+    // A name the certificate does not carry fails verification: no HTTP
+    // answer of any status.
+    let assert_unverified = |name: &str, why: &str| {
+        let answer = call(name);
+        assert!(answer.is_err(), "{why}: {answer:?}");
+    };
+
+    member.renew_identity_named(&["first.test"]);
+    assert_eq!(member.reload(), 200, "a renewal under the first name");
+    // TLS must work from the first connection; only the answer waits for the
+    // member to lead.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let answer = call("first.test").expect("TLS to the REST port under the first name");
+        if answer.starts_with("HTTP/1.1 200") {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the REST port never served under the first name: {answer}"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let anonymous = https(&rest, "first.test", &roots, None, REST_PROBE);
+    assert!(
+        anonymous.is_err(),
+        "a REST client without a certificate got an answer: {anonymous:?}"
+    );
+
+    member.renew_identity_named(&["second.test"]);
+    assert_eq!(member.reload(), 200, "a renewal under the second name");
+    assert_served("second.test", "the renewed name");
+    assert_unverified("first.test", "the replaced name still verifies");
+
+    member.install_identity_of(free_port());
+    assert_eq!(member.reload(), 500, "another identity is not a renewal");
+    assert_served("second.test", "after a refused reload");
+}
+
 /// Write `query` through `node`, retrying while the group settles.
 async fn write_on(node: &CoordinodeProcess, query: &str) {
     let deadline = Instant::now() + Duration::from_secs(30);
