@@ -416,7 +416,7 @@ impl<'a> Backfill<'a> {
         ];
         let scan = NodeScan {
             trees: &node_trees,
-            prefix: &prefix,
+            prefix: Some(&prefix),
         };
         report(BackfillProgress::AwaitingOlderTransactions);
         // One wait for both: the older transactions, then the commits they

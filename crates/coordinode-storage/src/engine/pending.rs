@@ -72,29 +72,31 @@ pub enum Footprint {
     Unknown,
 }
 
-/// What a scan of one shard's nodes reads: rows of `trees` (its namespace's
-/// node trees) under `prefix`. A commit in flight whose one effect is a
-/// write of a row of those trees outside the prefix changes nothing the
-/// scan reads, nor the catalog it reads beside them.
+/// What a reader of one namespace reads of its node rows: rows of `trees`
+/// (its namespace's node trees) under `prefix` for a scan of one shard, or
+/// none of them (`None`) for a reader of catalog records only. A commit in
+/// flight whose one effect is a write of a row of those trees it does not
+/// read changes nothing it reads, nor the catalog it reads beside them.
 #[derive(Debug, Clone, Copy)]
 pub struct NodeScan<'s> {
-    /// The node trees the scan reads.
+    /// The node trees whose rows the reader may read.
     pub trees: &'s [TreeId],
-    /// The prefix of the shard's rows in them.
-    pub prefix: &'s [u8],
+    /// The prefix of the rows it reads in them; `None` when it reads none.
+    pub prefix: Option<&'s [u8]>,
 }
 
 impl NodeScan<'_> {
-    /// Whether `commit` is proven to change nothing this scan reads: confined
-    /// to one namespace, its one effect ([`Footprint::SinglePoint`]) writes a
-    /// row of the scanned trees outside the shard's prefix. Any other commit,
-    /// a shared one included, is waited for.
+    /// Whether `commit` is proven to change nothing this reader reads:
+    /// confined to one namespace, its one effect
+    /// ([`Footprint::SinglePoint`]) writes a row of the node trees the reader
+    /// does not read. Any other commit, a shared one included, is waited for.
     fn excludes(&self, commit: &Admitted) -> bool {
         commit.footprint == Footprint::SinglePoint
             && matches!(commit.owner, EffectOwner::Namespace(_))
             && matches!(
                 commit.scope.as_slice(),
-                [(tree, key)] if self.trees.contains(tree) && !key.starts_with(self.prefix)
+                [(tree, key)] if self.trees.contains(tree)
+                    && self.prefix.is_none_or(|prefix| !key.starts_with(prefix))
             )
     }
 }

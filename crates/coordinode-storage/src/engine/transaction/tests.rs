@@ -3664,7 +3664,7 @@ impl coordinode_core::txn::proposal::ProposalPipeline for ScanObservingPipeline<
         ];
         let scan = crate::engine::pending::NodeScan {
             trees: &trees,
-            prefix: self.prefix,
+            prefix: Some(self.prefix),
         };
         let floor = self.engine.pending_commits().snapshot_floor_for_scan(
             self.engine.view_scope(),

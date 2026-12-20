@@ -1009,7 +1009,7 @@ impl IndexBuildService {
             };
             record.state = BuildState::Cancelled;
             let committed = {
-                let mut txn = begin(env);
+                let mut txn = begin_catalog_move(env);
                 store
                     .put_build_txn(&mut txn, &record, Some(version))
                     .map_err(text)?;
@@ -1121,7 +1121,7 @@ impl IndexBuildService {
                 };
                 let mut published = None;
                 let committed = {
-                    let mut txn = begin(env);
+                    let mut txn = begin_catalog_move(env);
                     match store
                         .publish_label_lookup_txn(&mut txn, descriptor)
                         .map_err(text)?
@@ -1432,7 +1432,7 @@ impl Shared {
             // Ended before the backfill starts, which waits for every
             // transaction older than its boundary to end.
             let committed = {
-                let mut txn = begin(env);
+                let mut txn = begin_catalog_move(env);
                 match &def {
                     // The record as just read, whole: the move builds on it
                     // while its version stands, even when that write is
@@ -1634,7 +1634,7 @@ impl Shared {
                 return Ok(Concluded::Moved);
             };
             let committed = {
-                let mut txn = begin(env);
+                let mut txn = begin_catalog_move(env);
                 // Conditions before the writes they guard: a direct-mode
                 // engine decides a condition when it is stated and applies
                 // each write as it is staged. Both records were just read
@@ -1714,7 +1714,7 @@ impl Shared {
             // The index was dropped: the build ends with it, and its record
             // is this executor's to remove.
             let committed = {
-                let mut txn = begin(env);
+                let mut txn = begin_catalog_move(env);
                 store
                     .delete_build_txn(&mut txn, generation, version)
                     .map_err(text)?;
@@ -1897,6 +1897,35 @@ fn settle_registry(
 fn begin(env: &dyn BuildEnvironment) -> Transaction<'_> {
     match env.oracle() {
         Some(oracle) => Transaction::begin(env.engine(), Some(oracle), oracle.next()),
+        None => Transaction::new(env.engine(), None, Timestamp::ZERO, None),
+    }
+}
+
+/// [`begin`] for a move of a build's own records that reads catalog records
+/// and no node row (taking, concluding, cancelling or settling the build,
+/// provisioning the label lookup): a commit in flight whose one effect is a
+/// node row of its namespace holds back neither its view nor its
+/// validation, as one outside a page's shard holds back neither of the
+/// page's.
+fn begin_catalog_move(env: &dyn BuildEnvironment) -> Transaction<'_> {
+    use coordinode_storage::engine::partition::Partition;
+    match env.oracle() {
+        Some(oracle) => {
+            let engine = env.engine();
+            let node_trees = [
+                engine.tree_id(Partition::Node),
+                engine.tree_id(Partition::NodeHistory),
+            ];
+            Transaction::begin_for_scan(
+                engine,
+                Some(oracle),
+                oracle.next(),
+                coordinode_storage::engine::pending::NodeScan {
+                    trees: &node_trees,
+                    prefix: None,
+                },
+            )
+        }
         None => Transaction::new(env.engine(), None, Timestamp::ZERO, None),
     }
 }
