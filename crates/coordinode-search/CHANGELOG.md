@@ -2,6 +2,12 @@
 
 All notable changes to this crate are documented in this file.
 
+## v0.17.0 - 2026-12-20
+
+### Fixed
+
+- *(docs)* check bench publication on the post-release chain
+
 ## v0.16.0 - 2026-12-20
 
 ### Added

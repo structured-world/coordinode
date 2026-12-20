@@ -2,6 +2,40 @@
 
 All notable changes to this crate are documented in this file.
 
+## v0.17.0 - 2026-12-20
+
+### Added
+
+- *(client)* [**breaking**] name the endpoint and cause of a failed connection
+
+### Documentation
+
+- *(client)* scope what an unreachable endpoint ends a call with
+- *(client)* describe the error of a client that cannot connect
+- *(client)* an unsent cancel leaves the outcome unknown
+- *(client)* say which transaction errors end it
+
+### Fixed
+
+- *(client)* end a request whose body fails before it is sent
+- *(client)* keep every ready request frame and write each request once
+- *(client)* pass on a read the dead connection never took
+- *(client)* send a direct read again only when it never connected
+- *(client)* keep a direct read's typed refusal as its answer
+- *(client)* keep the rollback of a commit never queued
+- *(client)* refuse a commit after an interrupted statement
+
+### Performance
+
+- *(client)* send a ready unary request in one write
+- *(client)* send unary calls without cloning the channel client
+- *(client)* send a routed read without copying it
+
+### Testing
+
+- *(client)* lose the leader's route before it ever connected
+- *(client)* lose a direct route only after its port refuses
+
 ## v0.16.0 - 2026-12-20
 
 ### Added
