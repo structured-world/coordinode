@@ -192,24 +192,59 @@ jobs:
           fetch-depth: 0
           submodules: recursive
           persist-credentials: false
+      # The release PR is prepared from main as it stands when this job gets
+      # its turn, which need not follow the order of the pushes: a pending run
+      # of a newer push can be replaced by an older one entering the queue
+      # later. So whichever run comes first prepares the current main, and a
+      # run that finds the release PR already one commit on the current main
+      # leaves it alone: a second preparation would only give it another
+      # revision of the same tree. A manual run always prepares.
+      - name: The release PR is not yet prepared from the current main
+        id: current
+        env:
+          EVENT: ${{ github.event_name }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          head=$(git rev-parse HEAD)
+          prepare=true
+          if [ "$EVENT" = push ]; then
+            pr=$(gh pr list --repo "$GITHUB_REPOSITORY" --state open --author 'app/sw-release-bot' \
+              --json number,headRefName --jq '[.[] | select(.headRefName | startswith("release-plz-"))] | first | .number // empty')
+            if [ -n "$pr" ]; then
+              parents=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$pr/commits" \
+                --jq 'if length == 1 then .[0].parents | map(.sha) | join(" ") else "" end')
+              if [ "$parents" = "$head" ]; then
+                echo "::notice::release PR #$pr is already one commit on main $head"
+                prepare=false
+              fi
+            fi
+          fi
+          echo "prepare=$prepare" >> "$GITHUB_OUTPUT"
       - uses: dtolnay/rust-toolchain@stable
+        if: steps.current.outputs.prepare == 'true'
         with:
           toolchain: stable
           components: rustfmt,clippy
       - name: Install source and release-configuration tools
+        if: steps.current.outputs.prepare == 'true'
         # mold: the project's cargo config links with it on Linux.
         run: |
           sudo apt-get update
           sudo apt-get install -y protobuf-compiler libprotobuf-dev mold
       - uses: taiki-e/install-action@v2
+        if: steps.current.outputs.prepare == 'true'
         with:
           tool: cargo-semver-checks
       - uses: actions/setup-node@v7
+        if: steps.current.outputs.prepare == 'true'
         with:
           node-version: current
       - name: Install the verified release-plz build
+        if: steps.current.outputs.prepare == 'true'
         run: bash scripts/release/install_release_plz.sh
       - name: Calculate release-PR baselines from registry state
+        if: steps.current.outputs.prepare == 'true'
         run: |
           set -euo pipefail
           npm ci --ignore-scripts --prefix scripts/release
@@ -221,11 +256,13 @@ jobs:
       # archives with the engine version that release locked.
       - name: Prepare the published release as the API baseline
         id: baseline
+        if: steps.current.outputs.prepare == 'true'
         run: |
           node scripts/release/baseline.ts --checkout "$GITHUB_WORKSPACE" \
             --out "$RUNNER_TEMP/registry-baseline" --github-output "$GITHUB_OUTPUT"
       - uses: actions/create-github-app-token@v3
         id: app
+        if: steps.current.outputs.prepare == 'true'
         with:
           app-id: ${{ secrets.RELEASER_APP_ID }}
           private-key: ${{ secrets.RELEASER_APP_PRIVATE_KEY }}
@@ -239,6 +276,7 @@ jobs:
       # configuration and baseline, and the files it changes there are left
       # uncommitted in the checkout for the release PR to take.
       - name: Bring the builds outside the workspace to the release
+        if: steps.current.outputs.prepare == 'true'
         env:
           CARGO_PROFILE_DEV_DEBUG: "0"
           BASELINE: ${{ steps.baseline.outputs.manifest }}
@@ -254,6 +292,7 @@ jobs:
           rm -rf "$preview"
           git status --short
       - name: Prepare the release PR
+        if: steps.current.outputs.prepare == 'true'
         env:
           GIT_TOKEN: ${{ steps.app.outputs.token }}
           CARGO_PROFILE_DEV_DEBUG: "0"
@@ -269,11 +308,12 @@ jobs:
       # version it took, checked in a worktree of that commit; a disagreement
       # fails the job by name and pushes nothing.
       - name: The release PR carries the builds outside the workspace
+        if: steps.current.outputs.prepare == 'true'
         env:
           GIT_TOKEN: ${{ steps.app.outputs.token }}
         run: |
           node scripts/release/example_requirements.ts --checkout "$GITHUB_WORKSPACE" \
             --pr-json target/release-pr.json
       - name: Clean build outputs
-        if: always()
+        if: always() && steps.current.outputs.prepare == 'true'
         run: cargo clean
