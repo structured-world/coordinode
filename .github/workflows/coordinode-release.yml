@@ -337,8 +337,25 @@ jobs:
             --prepare-from "$preview"
           rm -rf "$preview"
           git status --short
-      - name: Prepare the release PR
+      # The preparation takes minutes, and main can move meanwhile. A release
+      # PR prepared from a main already replaced would carry that main's
+      # differences from the new one (workflows among them, which the release
+      # token may not write) and is the newer push's run to prepare anyway.
+      - name: Main is still the checked-out commit
+        id: main
         if: steps.current.outputs.prepare == 'true'
+        run: |
+          set -euo pipefail
+          head=$(git rev-parse HEAD)
+          main=$(git ls-remote "https://github.com/$GITHUB_REPOSITORY.git" refs/heads/main | cut -f1)
+          if [ "$head" = "$main" ]; then
+            echo "current=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::main moved from $head to $main during the preparation; the run of that push prepares the release PR"
+            echo "current=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Prepare the release PR
+        if: steps.current.outputs.prepare == 'true' && steps.main.outputs.current == 'true'
         env:
           GIT_TOKEN: ${{ steps.app.outputs.token }}
           CARGO_PROFILE_DEV_DEBUG: "0"
@@ -354,7 +371,7 @@ jobs:
       # version it took, checked in a worktree of that commit; a disagreement
       # fails the job by name and pushes nothing.
       - name: The release PR carries the builds outside the workspace
-        if: steps.current.outputs.prepare == 'true'
+        if: steps.current.outputs.prepare == 'true' && steps.main.outputs.current == 'true'
         env:
           GIT_TOKEN: ${{ steps.app.outputs.token }}
         run: |
