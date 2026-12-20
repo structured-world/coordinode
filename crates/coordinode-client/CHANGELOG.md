@@ -35,6 +35,7 @@ All notable changes to this crate are documented in this file.
 
 ### Testing
 
+- *(client)* drop the held call only once the server holds it
 - *(client)* lose the leader's route before it ever connected
 - *(client)* lose a direct route only after its port refuses
 
