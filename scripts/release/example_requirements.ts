@@ -13,7 +13,8 @@
 // - the examples build from registry packages as an application does, so each
 //   of their requirements on a registry package becomes the caret requirement
 //   of the release version, and so does every registry package's installation
-//   snippet in the READMEs, guides and rustdoc;
+//   snippet in the READMEs, guides and rustdoc, and every link into the
+//   examples points at the release's tag;
 // - a standalone workspace that builds the workspace crates by path (the
 //   benchmarks, built `--locked`) has its lockfile record their new versions,
 //   every other locked package kept as it was;
@@ -37,6 +38,13 @@ const SNIPPET_DOCS = [
   "crates/coordinode-embed/src/lib.rs",
   "docs/guide/embedded.md",
   "docs/index.md",
+];
+// Documents that link the examples, at the release's tag.
+const EXAMPLE_LINK_DOCS = [
+  "crates/coordinode-client/README.md",
+  "docs/sdk/rust.md",
+  "docs/guide/embedded.md",
+  "docs/guide/change-streams.md",
 ];
 // Standalone workspaces with a committed lockfile that depend on workspace
 // crates by path.
@@ -94,6 +102,22 @@ export function updateSnippets(text: string, names: Set<string>, version: string
   return text.replace(requirement, `$1"${requirementFor(version)}"`);
 }
 
+/**
+ * `text` with every link into the repository's `examples/` pointed at the
+ * release's tag `v<version>`, so a reader following it from a release's
+ * documentation finds the example of that same release, whose requirements
+ * it installs; a file is linked as a `blob`, a directory as a `tree`. A
+ * document that links no example is refused: its links would go stale.
+ */
+export function updateExampleLinks(text: string, version: string, path: string): string {
+  const link = /(https:\/\/github\.com\/structured-world\/coordinode\/)(?:tree|blob)\/[^/\s)]+\/(examples\/[^\s)"'#]*)/g;
+  if ([...text.matchAll(link)].length === 0) throw new Error(`${path}: no link into examples/`);
+  return text.replace(link, (_match, base: string, target: string) => {
+    const kind = /\.[A-Za-z0-9]+$/.test(target) ? "blob" : "tree";
+    return `${base}${kind}/v${version}/${target}`;
+  });
+}
+
 /** A registry package replaced by the crate at `path` under the checkout root. */
 export type Patch = { name: string; path: string };
 
@@ -146,6 +170,7 @@ export function bringToRelease(root: string): { version: string; changed: string
   };
   for (const example of EXAMPLES) rewrite(example, (text) => updateManifest(text, names, version, example));
   for (const doc of SNIPPET_DOCS) rewrite(doc, (text) => updateSnippets(text, names, version, doc));
+  for (const doc of EXAMPLE_LINK_DOCS) rewrite(doc, (text) => updateExampleLinks(text, version, doc));
   for (const workspace of PATH_LOCKED) {
     if (refreshLock(root, workspace)) changed.push(`${workspace}/Cargo.lock`);
   }

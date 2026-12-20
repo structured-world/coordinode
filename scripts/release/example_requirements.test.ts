@@ -12,6 +12,7 @@ import {
   refreshLock,
   releaseBranch,
   requirementFor,
+  updateExampleLinks,
   updateManifest,
   updateSnippets,
 } from "./example_requirements.ts";
@@ -59,6 +60,27 @@ describe("requirement", () => {
     const client = new Set(["coordinode-client"]);
     assert.equal(updateSnippets(doc, client, "0.10.0", "README.md"), doc.replace('"0.9"', '"0.10"'));
     assert.throws(() => updateSnippets("no snippet here\n", client, "0.10.0", "README.md"), /README\.md: no/);
+  });
+
+  test("links into the examples point at the release's own tag", () => {
+    // Followed from a release's documentation, a link on main reaches an
+    // example already requiring a later, unpublished version.
+    const doc = [
+      "[app](https://github.com/structured-world/coordinode/tree/main/examples/rust-client).",
+      "[watch](https://github.com/structured-world/coordinode/tree/main/examples/rust-client/src/bin/watch.rs)",
+      "[old](https://github.com/structured-world/coordinode/blob/v0.14.0/examples/embedded-quickstart)",
+      "[guide](https://github.com/structured-world/coordinode/blob/main/docs/sdk/rust.md)",
+    ].join("\n");
+    assert.equal(
+      updateExampleLinks(doc, "0.17.1", "rust.md"),
+      [
+        "[app](https://github.com/structured-world/coordinode/tree/v0.17.1/examples/rust-client).",
+        "[watch](https://github.com/structured-world/coordinode/blob/v0.17.1/examples/rust-client/src/bin/watch.rs)",
+        "[old](https://github.com/structured-world/coordinode/tree/v0.17.1/examples/embedded-quickstart)",
+        "[guide](https://github.com/structured-world/coordinode/blob/main/docs/sdk/rust.md)",
+      ].join("\n"),
+    );
+    assert.throws(() => updateExampleLinks("no links\n", "0.17.1", "rust.md"), /rust\.md: no link/);
   });
 
   test("every form a snippet states a registry package in moves, and nothing else", () => {

@@ -31,7 +31,7 @@ crate was built from, with a licence inventory and SBOM of the graph it
 installs.
 
 A runnable application using every part below is in
-[`examples/rust-client`](https://github.com/structured-world/coordinode/tree/main/examples/rust-client).
+[`examples/rust-client`](https://github.com/structured-world/coordinode/tree/v0.17.0/examples/rust-client).
 
 ## Connecting
 
@@ -352,4 +352,4 @@ The driver grants the server credit as batches are taken; credit is flow
 control, not progress. See [Change Streams](/guide/change-streams) for both
 workflows, retention loss and the errors, the crate documentation of
 `coordinode_client::subscription`, and the
-[watch example](https://github.com/structured-world/coordinode/tree/main/examples/rust-client/src/bin/watch.rs).
+[watch example](https://github.com/structured-world/coordinode/blob/v0.17.0/examples/rust-client/src/bin/watch.rs).

@@ -59,7 +59,7 @@ leaves the copy. A `ScopeChange` or `Drop` event moves nodes in or out of a
 label without an event of their own; read the label again under the same
 bound.
 
-The [Rust client example](https://github.com/structured-world/coordinode/tree/main/examples/rust-client/src/bin/watch.rs)
+The [Rust client example](https://github.com/structured-world/coordinode/blob/v0.17.0/examples/rust-client/src/bin/watch.rs)
 does all of this: it opens before its baseline, races a write with it,
 follows a deletion, and stops after a batch arrived but before it published,
 then receives that batch again from the published cursor.

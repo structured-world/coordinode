@@ -61,6 +61,6 @@ lost ends with `ClientError::OutcomeUnknown` instead: resolve the operation,
 as the guide describes, rather than sending the work again.
 
 Guide: [docs/sdk/rust.md](https://github.com/structured-world/coordinode/blob/main/docs/sdk/rust.md).
-Example application: [examples/rust-client](https://github.com/structured-world/coordinode/tree/main/examples/rust-client).
+Example application: [examples/rust-client](https://github.com/structured-world/coordinode/tree/v0.17.0/examples/rust-client).
 
 Licensed under the Apache License, version 2.0 (see `LICENSE`).

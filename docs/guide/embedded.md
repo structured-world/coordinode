@@ -67,7 +67,7 @@ the graph the registry check installed, per toolchain, feature set and target.
 
 ## Quickstart
 
-[`examples/embedded-quickstart`](https://github.com/structured-world/coordinode/tree/main/examples/embedded-quickstart)
+[`examples/embedded-quickstart`](https://github.com/structured-world/coordinode/tree/v0.17.0/examples/embedded-quickstart)
 is a complete application: its own `Cargo.toml` with the registry packages
 and a `src/main.rs`. It opens a database on disk, runs parameterized
 statements, commits a two-statement transaction, rolls another back, handles a
