@@ -15,7 +15,8 @@ jobs:
     # request from a fork names no pull request here; its code is analysed
     # once it reaches main. A manual CI run is analysed like a push.
     if: >-
-      ${{ !startsWith(github.event.workflow_run.head_branch, 'release-plz-')
+      ${{ github.event.workflow_run.conclusion == 'success'
+      && !startsWith(github.event.workflow_run.head_branch, 'release-plz-')
       && github.event.workflow_run.head_repository.full_name == github.repository
       && (github.event.workflow_run.event != 'pull_request'
       || github.event.workflow_run.pull_requests[0] != null) }}
@@ -35,11 +36,8 @@ jobs:
           # New-code detection compares against the history of main.
           fetch-depth: 0
       - name: Take the coverage reports of the CI run
-        # One report per part of the test run. A CI run whose tests failed
-        # may have kept none; the analysis then runs without coverage and its
-        # quality gate reports that.
+        # Successful CI uploads one report per part of the Linux test run.
         uses: actions/download-artifact@v4
-        continue-on-error: true
         with:
           pattern: coverage-lcov-*
           merge-multiple: true

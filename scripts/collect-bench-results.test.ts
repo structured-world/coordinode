@@ -26,7 +26,9 @@ function requiredCheck(downloaded: string, out: string): void {
 
 test("the required Test verdict runs this check on the release candidate", () => {
   const ci = readFileSync(join(HERE, "..", ".github", "workflows", "ci.yml"), "utf8");
-  const step = ci.slice(ci.indexOf("  test-result:"), ci.indexOf("- name: Every part passed"));
+  const step = ci.slice(ci.indexOf("  test-result:"), ci.indexOf("  test-windows:"));
+  assert.ok(step.includes("- name: Every part passed"));
+  assert.ok(step.indexOf("- name: Every part passed") < step.indexOf("actions/download-artifact"));
   assert.match(step, /name: Test\n/);
   assert.match(step, /node scripts\/collect-bench-results\.ts "\$RUNNER_TEMP\/downloaded" "\$RUNNER_TEMP\/results"\s+"\$HEAD_SHA" --release/);
   assert.match(step, /pattern: bench-\$\{\{ github\.event\.pull_request\.head\.sha \}\}-\*/);

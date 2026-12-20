@@ -112,8 +112,8 @@ jobs:
     needs: plan
     if: ${{ contains(inputs.modalities || 'vector,graph,spatial,timeseries,search,document', 'vector') && inputs.high_d_dimensions == '' }}
     strategy:
-      # One cell's failure says nothing about the others.
-      fail-fast: false
+      # A release requires every cell. Manual sweeps can use partial results.
+      fail-fast: ${{ github.event_name == 'pull_request' }}
       matrix:
         dataset: [sift, glove]
         threads: ${{ fromJSON(needs.plan.outputs.threads) }}
