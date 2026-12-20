@@ -23,6 +23,9 @@ pub use rustls::crypto::CryptoProvider;
 /// Re-exported for the same reason: what [`load_certs`] and
 /// [`load_private_key`] return.
 pub use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+/// Re-exported for the same reason: what [`client_verifier`] returns and
+/// [`server_config`] takes.
+pub use rustls::server::danger::ClientCertVerifier;
 
 /// Errors loading PEM certificate material.
 #[derive(Debug, thiserror::Error)]
@@ -53,6 +56,10 @@ pub enum TlsError {
     /// The private key does not satisfy the local identity policy.
     #[error("unsupported local TLS identity: {0}")]
     Identity(rustls::Error),
+    /// The certificate and key make no server configuration (the key does
+    /// not belong to the certificate, or the provider offers no protocol).
+    #[error("TLS server configuration: {0}")]
+    Config(#[source] rustls::Error),
 }
 
 /// The pure-Rust crypto provider: RustCrypto algorithms, zero C FFI.
@@ -176,6 +183,34 @@ pub fn client_verifier(
         builder.allow_unauthenticated()
     };
     builder.build().map_err(TlsError::Verifier)
+}
+
+/// The server configuration of a standalone listener presenting `chain` and
+/// `key`, on the selected provider: `clients` verifies client certificates
+/// when given, none are asked for without it. Offers HTTP/2 and HTTP/1.1.
+///
+/// # Errors
+///
+/// The key does not satisfy the local identity policy, the host has not
+/// selected a provider, or the certificate and key make no configuration.
+pub fn server_config(
+    chain: Vec<CertificateDer<'static>>,
+    key: PrivateKeyDer<'static>,
+    clients: Option<Arc<dyn rustls::server::danger::ClientCertVerifier>>,
+) -> Result<rustls::ServerConfig, TlsError> {
+    identity::check_identity_key(&key).map_err(TlsError::Identity)?;
+    let builder = rustls::ServerConfig::builder_with_provider(selected_provider()?)
+        .with_safe_default_protocol_versions()
+        .map_err(TlsError::Config)?;
+    let builder = match clients {
+        Some(clients) => builder.with_client_cert_verifier(clients),
+        None => builder.with_no_client_auth(),
+    };
+    let mut config = builder
+        .with_single_cert(chain, key)
+        .map_err(TlsError::Config)?;
+    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    Ok(config)
 }
 
 #[cfg(test)]

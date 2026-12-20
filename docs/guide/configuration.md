@@ -267,6 +267,28 @@ The REST proxy only transcodes requests and forwards credentials to the database
 It does not install a JWT verifier or independently authorize requests. Its TLS
 connections use the same provider selected by the embedding host.
 
+The REST port (`rest_addr`) runs under the TLS settings of the gRPC port; it has
+none of its own. On a standalone server with `tls_cert` and `tls_key` it serves
+HTTPS only, presenting that certificate, and with `tls_require_client_auth` it
+requires a client certificate from `tls_ca`, as the gRPC port does. On a node
+with peers it presents the node certificate, as the last reload left it, and
+serves HTTPS with client certificates required when `tls_require_client_auth`
+is set; otherwise it serves plain HTTP, as the gRPC port then admits
+plain-text clients. A certificate naming a node identity is never accepted
+there as a client certificate. The REST port serves transcoded HTTP only:
+native gRPC and gRPC-Web sent to it are refused with `UNIMPLEMENTED`, and are
+served on the gRPC port. Its calls run under the gRPC port's
+`request_timeout_secs` and `max_connections`, and it stops within the same
+`shutdown_grace_secs` window.
+
+The server refuses to start, before it binds a port or opens its store, when
+`tls_cert` is set without `tls_key` or the reverse, when the key is not of a
+supported local identity algorithm, or when `tls_require_client_auth` is set
+with no server identity to verify clients under (neither `tls_cert` and
+`tls_key` on a standalone server nor `node_identity` on a node with peers).
+`tls_ca` is read once at startup; replacing that file takes effect on the next
+start.
+
 There is no "skip verification" switch: a client certificate is always verified
 against `--tls-ca`, which is the trust root. For a single self-signed server
 certificate, clients point their trust at the certificate itself: a self-signed

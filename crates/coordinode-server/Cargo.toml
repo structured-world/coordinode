@@ -18,7 +18,7 @@ vector = ["dep:coordinode-vector"]
 full-text = ["dep:coordinode-search"]
 # Embed structured-proxy for REST/JSON transcoding (disable for embedded/iOS builds
 # to reduce binary size — the gRPC API on :7080 remains fully functional).
-rest-proxy = ["dep:structured-proxy", "dep:axum"]
+rest-proxy = ["dep:structured-proxy"]
 # Build the storage engine with per-block Reed-Solomon page ECC (forwards to
 # coordinode-storage/page_ecc). Default-off; lets an operator who configures
 # `page_ecc: force_on` (or a `degraded` endpoint) get the ECC trailer on disk.
@@ -63,9 +63,6 @@ flate2 = { workspace = true }
 # Transcoding only: the service owns authentication and authorization. The
 # process installs its shared TLS provider before constructing the proxy.
 structured-proxy = { version = "9", default-features = false, optional = true }
-# axum: serve the Router that structured-proxy 2.x exposes (it removed its own serve()).
-# Pinned to the same minor structured-proxy depends on so the Router type unifies.
-axum = { version = "0.8", optional = true }
 tokio = { workspace = true }
 tonic = { workspace = true, features = ["tls-webpki-roots"] }
 tonic-types = { workspace = true }
@@ -74,7 +71,7 @@ rustc-hash = { workspace = true }
 tonic-prost = "0.14"
 prost = { workspace = true }
 prost-types = { workspace = true }
-tower = "0.5"
+tower = { version = "0.5", features = ["limit", "timeout", "util"] }
 http = "1"
 pin-project-lite = "0.2"
 serde = { workspace = true }

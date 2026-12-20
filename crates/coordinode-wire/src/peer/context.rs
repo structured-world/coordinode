@@ -293,6 +293,36 @@ impl SecurityContext {
         Ok(config)
     }
 
+    /// The server configuration of a listener only clients reach, such as an
+    /// HTTP port: it presents the node's credentials as the last update left
+    /// them, verifies client certificates with `clients` (asking for none
+    /// without it), and refuses a certificate claiming a node identity, so a
+    /// node's certificate never stands in for a client's. Offers HTTP/2 and
+    /// HTTP/1.1. Resumption is off, as for [`Self::server_config`].
+    ///
+    /// # Errors
+    ///
+    /// The provider offers no TLS protocol version.
+    pub fn client_server_config(
+        self: &Arc<Self>,
+        clients: Option<Arc<dyn ClientCertVerifier>>,
+    ) -> Result<ServerConfig, Error> {
+        let builder = ServerConfig::builder_with_provider(Arc::clone(&self.provider))
+            .with_safe_default_protocol_versions()?;
+        let builder = match clients {
+            Some(clients) => builder.with_client_cert_verifier(Arc::new(ClientsOnly {
+                context: Arc::clone(self),
+                clients,
+            })),
+            None => builder.with_no_client_auth(),
+        };
+        let mut config = builder.with_cert_resolver(Arc::new(Credentials(Arc::clone(self))));
+        config.session_storage = Arc::new(NoServerSessionStorage {});
+        config.send_tls13_tickets = 0;
+        config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        Ok(config)
+    }
+
     /// The client configuration for dialing the peer `expected`: the
     /// connection succeeds only if the peer proves that identity. The
     /// address dialed is a hint and is not checked. Resumption is off, as
@@ -531,6 +561,77 @@ impl ClientCertVerifier for InboundVerifier {
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
         self.context.algorithms().supported_schemes()
+    }
+}
+
+/// Verifies the client certificates of a listener only clients reach: a
+/// certificate claiming a node identity is refused, any other is left to the
+/// configured client verifier.
+struct ClientsOnly {
+    context: Arc<SecurityContext>,
+    clients: Arc<dyn ClientCertVerifier>,
+}
+
+impl fmt::Debug for ClientsOnly {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ClientsOnly").finish_non_exhaustive()
+    }
+}
+
+impl ClientCertVerifier for ClientsOnly {
+    fn offer_client_auth(&self) -> bool {
+        self.clients.offer_client_auth()
+    }
+
+    fn client_auth_mandatory(&self) -> bool {
+        self.clients.client_auth_mandatory()
+    }
+
+    fn root_hint_subjects(&self) -> &[DistinguishedName] {
+        self.clients.root_hint_subjects()
+    }
+
+    fn verify_client_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        now: UnixTime,
+    ) -> Result<ClientCertVerified, Error> {
+        if self
+            .context
+            .state
+            .load()
+            .profile
+            .claims_node_identity(end_entity)
+        {
+            return Err(Error::InvalidCertificate(
+                CertificateError::ApplicationVerificationFailure,
+            ));
+        }
+        self.clients
+            .verify_client_cert(end_entity, intermediates, now)
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        self.clients.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        self.clients.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.clients.supported_verify_schemes()
     }
 }
 

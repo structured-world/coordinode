@@ -61,19 +61,61 @@ fn startup_jitter(interval: std::time::Duration, node_id: u64) -> std::time::Dur
     interval / 16 * slot
 }
 
-/// The URL the in-process REST proxy reaches the gRPC listener bound at
-/// `bound` by: that address, or the loopback of its family when the listener
-/// takes every interface. A fixed `127.0.0.1` misses a listener bound to an
-/// IPv6 or a single interface address.
-#[cfg(feature = "rest-proxy")]
-fn local_upstream(bound: SocketAddr) -> String {
-    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-    let ip = match bound.ip() {
-        IpAddr::V4(ip) if ip.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
-        IpAddr::V6(ip) if ip.is_unspecified() => IpAddr::V6(Ipv6Addr::LOCALHOST),
-        ip => ip,
-    };
-    format!("http://{}", SocketAddr::new(ip, bound.port()))
+/// The CA client certificates are verified under, as read at startup.
+struct ClientCa {
+    path: String,
+    pem: Vec<u8>,
+    roots: Vec<coordinode_wire::tls::CertificateDer<'static>>,
+}
+
+impl ClientCa {
+    /// A verifier of client certificates issued by this CA; with
+    /// `mandatory` false a client may also connect without one.
+    fn verifier(
+        &self,
+        mandatory: bool,
+    ) -> Result<Arc<dyn coordinode_wire::tls::ClientCertVerifier>, String> {
+        coordinode_wire::tls::client_verifier(self.roots.clone(), mandatory)
+            .map_err(|e| format!("tls_ca {}: {e}", self.path))
+    }
+}
+
+/// A standalone server's client-facing TLS identity: a certificate chain and
+/// its key, read and admitted under the local identity policy before the
+/// server binds a port or opens its store.
+struct StandaloneIdentity {
+    cert_pem: Vec<u8>,
+    key_pem: Vec<u8>,
+    #[cfg(feature = "rest-proxy")]
+    chain: Vec<coordinode_wire::tls::CertificateDer<'static>>,
+    #[cfg(feature = "rest-proxy")]
+    key: coordinode_wire::tls::PrivateKeyDer<'static>,
+}
+
+impl StandaloneIdentity {
+    /// Read `cert` and `key` and admit them: a chain with a certificate and
+    /// a key of a supported local identity algorithm.
+    fn load(cert: &str, key: &str) -> Result<Self, String> {
+        let cert_pem = std::fs::read(cert).map_err(|e| format!("read tls_cert {cert}: {e}"))?;
+        let key_pem = std::fs::read(key).map_err(|e| format!("read tls_key {key}: {e}"))?;
+        let chain = coordinode_wire::tls::load_certs(&cert_pem)
+            .map_err(|e| format!("tls_cert {cert}: {e}"))?;
+        if chain.is_empty() {
+            return Err(format!("tls_cert {cert}: no certificate"));
+        }
+        let parsed = coordinode_wire::tls::load_private_key(&key_pem)
+            .map_err(|e| format!("tls_key {key}: {e}"))?;
+        #[cfg(not(feature = "rest-proxy"))]
+        let _ = (chain, parsed);
+        Ok(Self {
+            cert_pem,
+            key_pem,
+            #[cfg(feature = "rest-proxy")]
+            chain,
+            #[cfg(feature = "rest-proxy")]
+            key: parsed,
+        })
+    }
 }
 
 /// Run the server until SIGTERM or Ctrl+C.
@@ -350,6 +392,45 @@ pub(crate) async fn serve(
         }
         (None, None) => None,
     };
+    // A standalone server's client identity: the certificate and its key go
+    // together, and both are read and admitted before anything binds or opens,
+    // so a half pair or an unsupported key never leaves a server serving
+    // plaintext or reaching the TLS stack. A node with peers presents its node
+    // identity instead (a second pair is refused above).
+    let standalone_identity = match (peers.is_some(), tls_cert.as_deref(), tls_key.as_deref()) {
+        (true, _, _) | (false, None, None) => None,
+        (false, Some(cert), Some(key)) => Some(StandaloneIdentity::load(cert, key)?),
+        (false, Some(_), None) => {
+            return Err("tls_cert is set without tls_key: set both, or neither".into());
+        }
+        (false, None, Some(_)) => {
+            return Err("tls_key is set without tls_cert: set both, or neither".into());
+        }
+    };
+    // Client certificates are verified within a TLS connection, which needs a
+    // server identity to present.
+    if tls_require_client_auth && standalone_identity.is_none() && node_identity.is_none() {
+        return Err(
+            "tls_require_client_auth needs a server identity: tls_cert and tls_key, \
+                    or node_identity on a node with peers"
+                .into(),
+        );
+    }
+    // The client CA, read once: every port that verifies client certificates
+    // verifies them under this one copy for the server's whole life.
+    let client_ca = match tls_ca.as_deref() {
+        Some(path) => {
+            let pem = std::fs::read(path).map_err(|e| format!("read tls_ca {path}: {e}"))?;
+            let roots = coordinode_wire::tls::load_certs(&pem)
+                .map_err(|e| format!("tls_ca {path}: {e}"))?;
+            Some(ClientCa {
+                path: path.to_owned(),
+                pem,
+                roots,
+            })
+        }
+        None => None,
+    };
 
     let cdc_tuning = {
         let default = services::cdc::CdcStreamTuning::default();
@@ -379,8 +460,6 @@ pub(crate) async fn serve(
     let grpc_listener = tokio::net::TcpListener::bind(addr)
         .await
         .map_err(|e| format!("cannot bind the gRPC address {addr}: {e}"))?;
-    #[cfg(feature = "rest-proxy")]
-    let grpc_upstream = local_upstream(grpc_listener.local_addr()?);
     // The ops and REST ports are claimed here too. A node running without its
     // ops listener has no /ready of its own, so a health check against that
     // port would get its answer from whatever holds it; one running without
@@ -1348,19 +1427,20 @@ pub(crate) async fn serve(
         return Err("the ops server's database views were set twice".into());
     }
 
-    // Spawn embedded REST/JSON proxy (default :7081, configurable via --rest-addr).
-    // Transcodes HTTP/JSON requests to gRPC via google.api.http annotations.
-    // Compiled only when the `rest-proxy` feature is enabled (default).
-    // Disable for embedded/mobile builds: --no-default-features --features vector,full-text
+    // The embedded REST/JSON proxy (default :7081, configurable via
+    // --rest-addr) transcodes HTTP/JSON requests to the gRPC services via
+    // their google.api.http annotations. It is configured here and starts
+    // serving once the services are registered, below. Compiled only when the
+    // `rest-proxy` feature is enabled (default); disable for embedded/mobile
+    // builds: --no-default-features --features vector,full-text
     #[cfg(feature = "rest-proxy")]
-    {
-        use structured_proxy::config::{DescriptorSource, ProxyConfig, UpstreamConfig};
+    let rest_proxy = {
+        use structured_proxy::config::{DescriptorSource, ProxyConfig};
         // The config types are #[non_exhaustive]: start from the proxy's
         // defaults and set what CoordiNode wires. Everything not named here
         // keeps the default, including the forwarded headers (authorization,
         // dpop, request id, forwarding and client headers, idempotency key).
         let mut config = ProxyConfig::default();
-        config.upstream = Some(UpstreamConfig::new(grpc_upstream));
         config.descriptors = vec![DescriptorSource::Embedded {
             bytes: CLIENT_DESCRIPTOR_SET,
         }];
@@ -1379,19 +1459,8 @@ pub(crate) async fn serve(
         config
             .validate()
             .map_err(|e| format!("REST proxy config: {e}"))?;
-        // The proxy exposes an axum Router that is bound and served here.
-        let proxy = structured_proxy::ProxyServer::from_config(config);
-        tokio::spawn(async move {
-            match proxy.router() {
-                Ok(router) => {
-                    if let Err(e) = axum::serve(rest_listener, router).await {
-                        tracing::error!("REST proxy serve error: {e}");
-                    }
-                }
-                Err(e) => tracing::error!("REST proxy router build error: {e}"),
-            }
-        });
-    }
+        structured_proxy::ProxyServer::from_config(config)
+    };
 
     // PostgreSQL wire-protocol frontend: opt-in (only when an address is
     // configured), trust authentication. Shares the same database handle
@@ -1495,6 +1564,10 @@ pub(crate) async fn serve(
     let mut fatal_watch = fatal_rx.clone();
     // Set once the stop starts: the drain window counts from it.
     let (stopping_tx, stopping_rx) = tokio::sync::watch::channel(false);
+    // Sent on the stop request, and again when the gRPC serving ends on its
+    // own: the REST port stops then too, its window counted from that moment.
+    let stopping_tx = Arc::new(stopping_tx);
+    let stopping_on_signal = Arc::clone(&stopping_tx);
     // The member stops taking work once, on the stop request or when the
     // serving ends otherwise: /ready turns a balancer away, and new commands,
     // from clients or routed by peers, are refused while those running end
@@ -1556,7 +1629,7 @@ pub(crate) async fn serve(
             }
         }
         stop_taking_work_on_signal();
-        stopping_tx.send_replace(true);
+        stopping_on_signal.send_replace(true);
         // Consensus stops while the server still serves: a leader hands its
         // leadership over through the peers' connections, which only close
         // after this. Waiting for them first would keep a member that no
@@ -1598,22 +1671,19 @@ pub(crate) async fn serve(
     // node's connection from a client's by the identity the certificate
     // proves. Clients may connect in plain text unless they must present a
     // certificate; nodes never.
+    // The client verifier of a node's port, which its REST port shares.
+    #[cfg(feature = "rest-proxy")]
+    let mut port_clients = None;
     let shared_port = match node_identity.as_ref() {
         Some(identity) => {
-            let clients = match tls_ca.as_ref() {
-                Some(ca_path) => {
-                    let pem = tokio::fs::read(ca_path)
-                        .await
-                        .map_err(|e| format!("read tls ca {ca_path}: {e}"))?;
-                    let roots = coordinode_wire::tls::load_certs(&pem)
-                        .map_err(|e| format!("tls ca {ca_path}: {e}"))?;
-                    Some(
-                        coordinode_wire::tls::client_verifier(roots, tls_require_client_auth)
-                            .map_err(|e| format!("tls ca {ca_path}: {e}"))?,
-                    )
-                }
-                None => None,
-            };
+            let clients = client_ca
+                .as_ref()
+                .map(|ca| ca.verifier(tls_require_client_auth))
+                .transpose()?;
+            #[cfg(feature = "rest-proxy")]
+            {
+                port_clients = clients.clone();
+            }
             info!(
                 client_certificates = clients.is_some(),
                 mtls = tls_require_client_auth,
@@ -1630,20 +1700,12 @@ pub(crate) async fn serve(
             ))
         }
         None => {
-            if let (Some(cert_path), Some(key_path)) = (tls_cert.as_ref(), tls_key.as_ref()) {
+            if let Some(identity) = standalone_identity.as_ref() {
                 use tonic::transport::{Certificate, Identity, ServerTlsConfig};
-                let cert = tokio::fs::read(cert_path)
-                    .await
-                    .map_err(|e| format!("read tls cert {cert_path}: {e}"))?;
-                let key = tokio::fs::read(key_path)
-                    .await
-                    .map_err(|e| format!("read tls key {key_path}: {e}"))?;
-                let mut tls = ServerTlsConfig::new().identity(Identity::from_pem(&cert, &key));
-                if tls_require_client_auth && let Some(ca_path) = tls_ca.as_ref() {
-                    let ca = tokio::fs::read(ca_path)
-                        .await
-                        .map_err(|e| format!("read tls ca {ca_path}: {e}"))?;
-                    tls = tls.client_ca_root(Certificate::from_pem(ca));
+                let mut tls = ServerTlsConfig::new()
+                    .identity(Identity::from_pem(&identity.cert_pem, &identity.key_pem));
+                if tls_require_client_auth && let Some(ca) = client_ca.as_ref() {
+                    tls = tls.client_ca_root(Certificate::from_pem(&ca.pem));
                 }
                 server = server
                     .tls_config(tls)
@@ -1819,12 +1881,88 @@ pub(crate) async fn serve(
             None => grpc::Leadership::Unknown,
         })
     };
-    let mut server = server.layer(
-        grpc::NodeInfoLayer::new(node_id)
-            .serving(routed_methods)
-            .with_leadership(leadership),
-    );
-    let router = server.add_routes(routes.routes());
+    let node_info = grpc::NodeInfoLayer::new(node_id)
+        .serving(routed_methods)
+        .with_leadership(leadership);
+    let mut server = server.layer(node_info.clone());
+    let routes = routes.routes();
+    #[cfg(feature = "rest-proxy")]
+    let rest_routes = routes.clone();
+    let router = server.add_routes(routes);
+
+    // The REST port serves the same services in process: the transcoder calls
+    // them through the limits the gRPC port applies (the request timeout, the
+    // cap on calls in flight, the node's response headers and metrics), and
+    // nothing but transcoded HTTP reaches them there. It presents the server
+    // identity the gRPC port presents, the node's as its last reload left it,
+    // and requires the client certificates that port requires; with no
+    // client TLS configured it serves plain HTTP. It serves before the server
+    // reports itself ready, and stops with the gRPC port within the drain
+    // window both count from the stop.
+    #[cfg(feature = "rest-proxy")]
+    let rest_serving = {
+        // Outermost first: the gate, the timeout's status, the optional
+        // timeout over services whose error is already boxed, the optional
+        // cap on calls in flight (shared by every REST call, as one channel
+        // to the gRPC port shared it), the node layer, the services.
+        let upstream = tower::ServiceBuilder::new()
+            .layer_fn(rest::TranscodedOnly::new)
+            .map_err(rest::timeout_status as fn(tower::BoxError) -> tower::BoxError)
+            .option_layer(request_timeout_secs.map(|secs| {
+                tower::timeout::TimeoutLayer::new(std::time::Duration::from_secs(secs))
+            }))
+            .map_err(rest::never as fn(std::convert::Infallible) -> tower::BoxError)
+            .option_layer(max_connections.map(tower::limit::ConcurrencyLimitLayer::new))
+            .layer(node_info)
+            .service(rest_routes.prepare());
+        let tls = match (standalone_identity.as_ref(), node_identity.as_ref()) {
+            (Some(identity), _) => {
+                // The gRPC port asks for client certificates only when it
+                // requires them, and so does its REST port.
+                let clients = match client_ca.as_ref() {
+                    Some(ca) if tls_require_client_auth => Some(ca.verifier(true)?),
+                    _ => None,
+                };
+                Some(
+                    coordinode_wire::tls::server_config(
+                        identity.chain.clone(),
+                        identity.key.clone_key(),
+                        clients,
+                    )
+                    .map_err(|e| format!("REST port TLS: {e}"))?,
+                )
+            }
+            // A node's port admits plaintext clients unless certificates are
+            // required, and so does its REST port, verifying them with the
+            // very verifier of that port.
+            (None, Some(node)) if tls_require_client_auth => Some(
+                node.context()
+                    .client_server_config(port_clients)
+                    .map_err(|e| format!("REST port TLS: {e}"))?,
+            ),
+            _ => None,
+        };
+        info!(tls = tls.is_some(), "REST port serving");
+        // The drain is the window below, counted from the stop.
+        let mut options = structured_proxy::ServeOptions::new().drain_timeout(None);
+        if let Some(config) = tls {
+            options = options.tls(config);
+        }
+        let service = rest_proxy
+            .service(upstream)
+            .map_err(|e| format!("REST proxy: {e}"))?;
+        let mut stop = stopping_rx.clone();
+        let stopped = async move {
+            if stop.wait_for(|stopping| *stopping).await.is_err() {
+                tracing::debug!("the stop's sender is gone; the REST port stops");
+            }
+        };
+        tokio::spawn(drain_within(
+            structured_proxy::serve_with_shutdown(rest_listener, service, options, stopped),
+            stopping_rx.clone(),
+            grace,
+        ))
+    };
 
     // The listener is bound and every service registered: connections that
     // arrive now are accepted as soon as the server below starts polling.
@@ -1865,7 +2003,18 @@ pub(crate) async fn serve(
     // consensus (the stop started on the request, or now), and the cleanup
     // below runs before a serving error is returned.
     stop_taking_work();
+    // The REST port stops too, whether a stop request or a serving error ended
+    // the gRPC port; a request already sent the same value.
+    stopping_tx.send_replace(true);
     stop_consensus.send_replace(true);
+    // Both ports end before the member closes: the REST port's calls run on
+    // it, within the window counted from the stop.
+    #[cfg(feature = "rest-proxy")]
+    match rest_serving.await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => tracing::error!(%e, "the REST port failed"),
+        Err(e) => tracing::error!(%e, "the REST port task failed"),
+    }
     match consensus_stop.await {
         Ok(Ok(())) => {}
         Ok(Err(e)) => tracing::warn!(%e, "consensus did not stop cleanly"),
@@ -1952,6 +2101,8 @@ async fn fatal_reported(fatal: &mut tokio::sync::watch::Receiver<Option<String>>
     }
 }
 
+#[cfg(feature = "rest-proxy")]
+mod rest;
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests;

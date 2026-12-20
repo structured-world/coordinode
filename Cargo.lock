@@ -1111,7 +1111,6 @@ name = "coordinode-server"
 version = "0.17.0"
 dependencies = [
  "async-trait",
- "axum",
  "bzip2-rs",
  "coordinode-auth",
  "coordinode-client",
