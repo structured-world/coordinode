@@ -1297,6 +1297,85 @@ fn a_unique_value_taken_on_both_sides_of_a_change_is_held_once() {
     assert!(holders <= 1, "{holders} things hold 'v'");
 }
 
+/// A change making a type imply another, published while an unrelated
+/// commit of the same namespace is in flight, is taken, proved and put in
+/// force without waiting for that commit, and an admin stored before that
+/// commit is a user through it. The commit's one effect is a node row outside
+/// every shard. Bugs prevented: the certification's moves read below the
+/// commit, missed the record published above it and failed with "kept moving
+/// while it was being taken"; and its pages judged the stored nodes by a
+/// catalog without the change, leaving the admin out of the users.
+#[test]
+fn a_change_published_behind_an_unrelated_commit_reaches_its_carriers() {
+    use coordinode_core::graph::types::Value;
+    use coordinode_storage::engine::partition::Partition;
+    use coordinode_storage::engine::pending::{AdmissionWait, EffectOwner, Footprint};
+
+    let (mut db, _dir) = open();
+    for ddl in [
+        "CREATE NODE TYPE User WITH (email: STRING)",
+        "CREATE NODE TYPE Admin WITH (email: STRING)",
+    ] {
+        db.execute_cypher(ddl).expect(ddl);
+    }
+    let rows = db
+        .execute_cypher("CREATE (n:Admin {email: 'a@x'}) RETURN id(n) AS id")
+        .expect("store an admin");
+    let admin = rows[0].get("id").cloned().expect("the admin's id");
+    let pending = std::sync::Arc::clone(db.engine().pending_commits());
+    let (held_at, unrelated) = pending
+        .admit(
+            || db.oracle.next().as_raw(),
+            vec![(db.engine().tree_id(Partition::Node), b"unrelated".to_vec())],
+            Vec::new(),
+            (
+                EffectOwner::Namespace(db.engine().namespace()),
+                Footprint::SinglePoint,
+            ),
+            AdmissionWait::Refuse,
+            None,
+        )
+        .expect("hold an unrelated key");
+    db.execute_cypher("ALTER NODE TYPE Admin SET IMPLIES (User)")
+        .expect("admins are users");
+    let deadline = std::time::Instant::now() + WAIT;
+    loop {
+        use coordinode_modality::IndexStore as _;
+        let unfolded = coordinode_modality::LocalIndexStore::new(db.engine())
+            .list_definitions()
+            .expect("definitions")
+            .iter()
+            .any(|def| !def.selection.is_empty());
+        if user_named(&db, "Admin").implies() == ["User"] && !unfolded {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the change never took force"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        pending.in_flight_at(
+            held_at,
+            coordinode_storage::engine::pending::ViewScope::Deployment
+        ),
+        Some(held_at),
+        "the change waited for the unrelated commit"
+    );
+    drop(unrelated);
+
+    let users = db
+        .execute_cypher("MATCH (n:User) RETURN id(n) AS id")
+        .expect("read the users");
+    assert_eq!(users.len(), 1, "{users:?}");
+    assert_eq!(users[0].get("id"), Some(&admin));
+    let counted = db
+        .execute_cypher("MATCH (n:User) RETURN count(n) AS c")
+        .expect("count the users");
+    assert_eq!(counted[0].get("c"), Some(&Value::Int(1)));
+}
+
 /// Two admins holding one email, users through a change put in force after
 /// an unrelated commit went in flight, refuse a uniqueness on users' email
 /// created while that commit is still in flight: the build meets the second
@@ -1318,22 +1397,31 @@ fn a_unique_build_judges_a_holder_by_the_catalog_of_its_own_view() {
     ] {
         db.execute_cypher(ddl).expect(ddl);
     }
-    // One write of a node row outside every shard's node keys: all of the
-    // commit's effect.
+    // A commit in flight in another namespace of the deployment: it holds
+    // nothing of this namespace back, but a catalog read across the whole
+    // deployment stays below it.
+    db.execute_cypher("CREATE NAMESPACE elsewhere")
+        .expect("another namespace");
+    let elsewhere = coordinode_storage::engine::metadata::namespace_by_name(
+        db.engine().deployment(),
+        "elsewhere",
+    )
+    .expect("read the catalog")
+    .expect("the namespace");
     let pending = std::sync::Arc::clone(db.engine().pending_commits());
     let (held_at, unrelated) = pending
         .admit(
             || db.oracle.next().as_raw(),
-            vec![(db.engine().tree_id(Partition::Node), b"unrelated".to_vec())],
+            vec![(
+                coordinode_storage::engine::scope::TreeId::namespace(elsewhere, Partition::Node),
+                b"unrelated".to_vec(),
+            )],
             Vec::new(),
-            (
-                EffectOwner::Namespace(db.engine().namespace()),
-                Footprint::SinglePoint,
-            ),
+            (EffectOwner::Namespace(elsewhere), Footprint::SinglePoint),
             AdmissionWait::Refuse,
             None,
         )
-        .expect("hold an unrelated key");
+        .expect("hold a key of another namespace");
     db.execute_cypher("ALTER NODE TYPE Admin SET IMPLIES (User)")
         .expect("admins are users");
     let deadline = std::time::Instant::now() + WAIT;
@@ -1418,9 +1506,14 @@ fn a_unique_build_judges_a_holder_by_the_catalog_of_its_own_view() {
                 .resolve_name("user_email")
                 .expect("resolve"),
             None,
-            "the uniqueness is in force"
+            "the uniqueness's index kept its name"
         );
     }
+    assert!(
+        user_named(&db, "User").constraints().is_empty(),
+        "the uniqueness is in force: {:?}",
+        user_named(&db, "User").constraints()
+    );
 }
 
 /// The same race once the change's proof has run: the certification pauses
