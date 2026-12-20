@@ -475,7 +475,7 @@ checksum = "be95d4a884358a21a199689323c29e9256b4a1b315e22f183d155422041d3a9a"
 
 [[package]]
 name = "coordinode-bench"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "clap",
  "serde",
@@ -509,7 +509,7 @@ dependencies = [
 
 [[package]]
 name = "coordinode-client"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "h2",
  "http-body",
@@ -529,7 +529,7 @@ dependencies = [
 
 [[package]]
 name = "coordinode-core"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "atomic-waker",
  "bytes",
@@ -576,7 +576,7 @@ dependencies = [
 
 [[package]]
 name = "coordinode-storage"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "bytes",
  "coordinode-core",
@@ -607,7 +607,7 @@ dependencies = [
 
 [[package]]
 name = "coordinode-vector"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "coordinode-core",
  "coordinode-storage",

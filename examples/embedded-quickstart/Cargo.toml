@@ -11,5 +11,5 @@ description = "An application embedding CoordiNode: an on-disk database, paramet
 [workspace]
 
 [dependencies]
-coordinode-embed = "0.16"
-coordinode-core = "0.16"
+coordinode-embed = "0.17"
+coordinode-core = "0.17"
