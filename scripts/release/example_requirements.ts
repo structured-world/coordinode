@@ -103,14 +103,16 @@ export function updateSnippets(text: string, names: Set<string>, version: string
 }
 
 /**
- * `text` with every link into the repository's `examples/` pointed at the
- * release's tag `v<version>`, so a reader following it from a release's
- * documentation finds the example of that same release, whose requirements
- * it installs; a file is linked as a `blob`, a directory as a `tree`. A
- * document that links no example is refused: its links would go stale.
+ * `text` with every link into the repository's `examples/`, and to the Rust
+ * client's guide, pointed at the release's tag `v<version>`, so a reader
+ * following it from a release's documentation finds the example and guide
+ * of that same release, whose requirements it installs; a file is linked as
+ * a `blob`, a directory as a `tree`. A document that links neither is
+ * refused: its links would go stale.
  */
 export function updateExampleLinks(text: string, version: string, path: string): string {
-  const link = /(https:\/\/github\.com\/structured-world\/coordinode\/)(?:tree|blob)\/[^/\s)]+\/(examples\/[^\s)"'#]*)/g;
+  const link =
+    /(https:\/\/github\.com\/structured-world\/coordinode\/)(?:tree|blob)\/[^/\s)]+\/(examples\/[^\s)"'#]*|docs\/sdk\/rust\.md)/g;
   if ([...text.matchAll(link)].length === 0) throw new Error(`${path}: no link into examples/`);
   return text.replace(link, (_match, base: string, target: string) => {
     const kind = /\.[A-Za-z0-9]+$/.test(target) ? "blob" : "tree";

@@ -70,6 +70,7 @@ describe("requirement", () => {
       "[watch](https://github.com/structured-world/coordinode/tree/main/examples/rust-client/src/bin/watch.rs)",
       "[old](https://github.com/structured-world/coordinode/blob/v0.14.0/examples/embedded-quickstart)",
       "[guide](https://github.com/structured-world/coordinode/blob/main/docs/sdk/rust.md)",
+      "[license](https://github.com/structured-world/coordinode/blob/main/LICENSE)",
     ].join("\n");
     assert.equal(
       updateExampleLinks(doc, "0.17.1", "rust.md"),
@@ -77,7 +78,10 @@ describe("requirement", () => {
         "[app](https://github.com/structured-world/coordinode/tree/v0.17.1/examples/rust-client).",
         "[watch](https://github.com/structured-world/coordinode/blob/v0.17.1/examples/rust-client/src/bin/watch.rs)",
         "[old](https://github.com/structured-world/coordinode/tree/v0.17.1/examples/embedded-quickstart)",
-        "[guide](https://github.com/structured-world/coordinode/blob/main/docs/sdk/rust.md)",
+        // The client's guide installs the same release as its example.
+        "[guide](https://github.com/structured-world/coordinode/blob/v0.17.1/docs/sdk/rust.md)",
+        // Anything else stays where it points.
+        "[license](https://github.com/structured-world/coordinode/blob/main/LICENSE)",
       ].join("\n"),
     );
     assert.throws(() => updateExampleLinks("no links\n", "0.17.1", "rust.md"), /rust\.md: no link/);
