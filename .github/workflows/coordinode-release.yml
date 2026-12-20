@@ -223,15 +223,39 @@ jobs:
       # run that finds the release PR already one commit on the current main
       # leaves it alone: a second preparation would only give it another
       # revision of the same tree. A manual run always prepares.
+      #
+      # While another run's `release` job is unfinished, a merged release PR
+      # may still be publishing and the registry not yet hold its version: a
+      # preparation now would open a second release PR of that same version.
+      # That run prepares the next release PR from the current main once its
+      # publication succeeds; a push run's own `release` job is done here.
       - name: The release PR is not yet prepared from the current main
         id: current
         env:
           EVENT: ${{ github.event_name }}
           GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.run_id }}
         run: |
           set -euo pipefail
           head=$(git rev-parse HEAD)
           prepare=true
+          if [ "$EVENT" = push ]; then
+            for status in queued in_progress waiting requested pending; do
+              gh run list --repo "$GITHUB_REPOSITORY" --workflow coordinode-release.yml \
+                --status "$status" --limit 100 --json databaseId --jq '.[].databaseId'
+            done | sort -u | while read -r run; do
+              if [ "$run" = "$RUN_ID" ]; then continue; fi
+              state=$(gh run view "$run" --repo "$GITHUB_REPOSITORY" --json jobs \
+                --jq '[.jobs[] | select(.name == "release") | .status] | first // ""')
+              if [ -n "$state" ] && [ "$state" != completed ]; then echo "$run"; fi
+            done > "$RUNNER_TEMP/publishing"
+            if [ -s "$RUNNER_TEMP/publishing" ]; then
+              echo "::notice::run $(head -n 1 "$RUNNER_TEMP/publishing") has not finished its release job; it prepares the next release PR from the current main"
+              echo "prepare=false" >> "$GITHUB_OUTPUT"
+              echo "branch=" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
           read -r pr branch < <(gh pr list --repo "$GITHUB_REPOSITORY" --state open --author 'app/sw-release-bot' \
             --json number,headRefName \
             --jq '[.[] | select(.headRefName | startswith("release-plz-"))] | first | "\(.number // "") \(.headRefName // "")"') || true
