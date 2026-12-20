@@ -3315,20 +3315,17 @@ fn reader_and_other(
     coordinode_core::namespace::NamespaceId,
 ) {
     let db = Database::open(dir.path()).expect("open");
-    db.create_namespace("reader")
+    let reader_id = db
+        .engine()
+        .create_namespace("reader")
         .expect("create the reader's namespace");
-    db.create_namespace("other")
+    let other_id = db
+        .engine()
+        .create_namespace("other")
         .expect("create the other namespace");
     let reader = db
         .session("reader")
         .expect("a session in the reader's namespace");
-    let id = |name: &str| {
-        db.engine()
-            .deployment()
-            .namespace_id(name)
-            .expect("the namespace's id")
-    };
-    let (reader_id, other_id) = (id("reader"), id("other"));
     (db, reader, reader_id, other_id)
 }
 
