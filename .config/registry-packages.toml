@@ -4,6 +4,9 @@
 # Server, test fixtures and feature-unification helpers are deliberately not
 # part of this library distribution.
 entrypoints = ["coordinode-embed", "coordinode-client"]
+# The merged candidate that failed source CI before publication. Its source
+# is a version boundary only and cannot be selected for a release retry.
+withdrawn_candidate = "7cb1b2017b05f2c20e7d2297d628bdf850f3f0a7"
 packages = [
   "coordinode-core", "coordinode-storage", "coordinode-vector",
   "coordinode-modality", "coordinode-search", "coordinode-cluster",

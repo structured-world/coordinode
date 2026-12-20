@@ -10,8 +10,8 @@
 // version the release locked. Their code and features are untouched; nothing
 // here publishes or changes the candidate.
 import { createHash } from "node:crypto";
-import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, readFileSync, readdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { parse, stringify } from "smol-toml";
@@ -139,6 +139,33 @@ export async function prepareBaseline(
   return workspace;
 }
 
+// A merged but withdrawn candidate is ahead of the registry. Without its
+// sources release-plz treats the workspace version as a pending publication.
+function withdrawnBaseline(root: string, out: string, revision: string): string | null {
+  if (!/^[0-9a-f]{40}$/.test(revision)) throw new Error("expected a withdrawn merge commit");
+  const version = (file: string) => {
+    const data = parse(file) as { workspace?: { package?: { version?: string } } };
+    if (!data.workspace?.package?.version) throw new Error("missing workspace version");
+    return data.workspace.package.version;
+  };
+  const candidate = execFileSync("git", ["show", revision + ":Cargo.toml"], { cwd: root, encoding: "utf8" });
+  if (version(candidate) !== version(readFileSync(join(root, "Cargo.toml"), "utf8"))) return null;
+
+  const path = join(root, "target/release-pr-config.toml");
+  const config = parse(readFileSync(path, "utf8"));
+  const workspace = config.workspace as Record<string, string>;
+  if (!workspace.release_commits) throw new Error("missing release commit selection");
+  workspace.custom_minor_increment_regex = workspace.release_commits;
+  mkdirSync(out, { recursive: true });
+  const archive = join(out, "candidate.tar");
+  execFileSync("git", ["archive", "--output", archive, revision], { cwd: root });
+  execFileSync("tar", ["-xf", archive, "-C", out]);
+  unlinkSync(archive);
+  writeFileSync(path, stringify(config));
+  console.log(`Calculating the next minor from withdrawn candidate ${revision}`);
+  return join(out, "Cargo.toml");
+}
+
 export async function main(
   argv: string[] = process.argv.slice(2),
   read: Read = request,
@@ -152,9 +179,14 @@ export async function main(
   const root = resolve(values.checkout);
   const out = resolve(values.out);
   if (existsSync(out) && readdirSync(out).length > 0) throw new Error(`${out} is not empty`);
-  const names = (parse(readFileSync(join(root, ".config/registry-packages.toml"), "utf8")) as { packages: string[] })
-    .packages;
-  const manifest = await prepareBaseline(names, out, read, fetchArchive);
+  const inventory = parse(readFileSync(join(root, ".config/registry-packages.toml"), "utf8")) as {
+    packages: string[];
+    withdrawn_candidate?: string;
+  };
+  let manifest = await prepareBaseline(inventory.packages, out, read, fetchArchive);
+  if (manifest === null && inventory.withdrawn_candidate) {
+    manifest = withdrawnBaseline(root, out, inventory.withdrawn_candidate);
+  }
   if (values["github-output"] !== undefined) {
     writeFileSync(values["github-output"], `manifest=${manifest ?? ""}\n`, { flag: "a" });
   }

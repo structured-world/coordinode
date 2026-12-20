@@ -7,9 +7,46 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, test } from "node:test";
 import { parse } from "smol-toml";
-import { ENGINE, prepareBaseline } from "./baseline.ts";
+import { ENGINE, main, prepareBaseline } from "./baseline.ts";
 
 type Files = Record<string, string>;
+
+test("the withdrawn candidate bounds the next minor only while main still carries its version", async () => {
+  // A yanked registry baseline would otherwise make release-plz reuse the unpublished version.
+  const root = mkdtempSync(join(tmpdir(), "coordinode-withdrawn-"));
+  try {
+    const git = (...args: string[]) => execFileSync("git", [
+      "-c", "user.name=release-test", "-c", "user.email=release-test@example.org", ...args,
+    ], { cwd: root, encoding: "utf8" }).trim();
+    git("init", "--quiet");
+    const manifest = join(root, "Cargo.toml");
+    writeFileSync(manifest, '[workspace.package]\nversion = "0.5.0"\n');
+    git("add", "Cargo.toml");
+    git("commit", "-qm", "test: record candidate");
+    mkdirSync(join(root, ".config"));
+    writeFileSync(join(root, ".config/registry-packages.toml"),
+      `packages = ["first"]\nwithdrawn_candidate = "${git("rev-parse", "HEAD")}"\n`);
+    mkdirSync(join(root, "target"));
+    const config = join(root, "target/release-pr-config.toml");
+    const source = '[workspace]\nrelease_commits = "^(feat|fix)"\n';
+    const run = async (label: string) => {
+      writeFileSync(config, source);
+      const output = join(root, label + ".txt");
+      await main(["--checkout", root, "--out", join(root, label), "--github-output", output],
+        async () => ({ versions: [{ num: "0.4.0", yanked: true }] }), async () => assert.fail("no download"));
+      return readFileSync(output, "utf8").trim();
+    };
+    writeFileSync(manifest, readFileSync(manifest, "utf8") + "# new work\n");
+    assert.equal(await run("candidate"), "manifest=" + join(root, "candidate", "Cargo.toml"));
+    assert.equal(readFileSync(join(root, "candidate", "Cargo.toml"), "utf8"), git("show", "HEAD:Cargo.toml") + "\n");
+    assert.equal(read<{ workspace: { custom_minor_increment_regex: string } }>(config).workspace.custom_minor_increment_regex, "^(feat|fix)");
+    writeFileSync(manifest, '[workspace.package]\nversion = "0.6.0"\n');
+    assert.equal(await run("next"), "manifest=");
+    assert.equal(readFileSync(config, "utf8"), source);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 
 /** A published archive: `<name>-<version>/` holding `files`, gzipped tar. */
 function archive(name: string, version: string, files: Files): Uint8Array {

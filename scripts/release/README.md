@@ -33,6 +33,13 @@ skips the API comparison for the set and says so in its log. Registry failures s
 calculation. Upload targets come directly from the checked-in `.release-plz.toml`.
 The PR configuration has no effect on publication.
 
+When no registry baseline can be built and main still carries the version
+of the withdrawn merge in `registry-packages.toml`, the PR calculation
+compares against that merge's sources. Eligible changes advance the shared
+minor through release-plz. This neither tags the merge nor presents it as
+a published API. A manual retry cannot select that merge. Once the workspace
+version advances, the override no longer applies.
+
 `examples/embedded-quickstart` and `examples/rust-client` build from registry
 packages, as an application does, so they are not workspace members and
 release-plz leaves their manifests alone. After release-plz prepares the PR,

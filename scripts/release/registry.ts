@@ -163,6 +163,8 @@ async function main(): Promise<void> {
   if (mode === "source") {
     if (releasePr !== undefined) {
       source = mergedReleaseRevision(gh(`repos/structured-world/coordinode/pulls/${releasePr}`) as Pull);
+      const inventory = parse(readFileSync(join(root, ".config/registry-packages.toml"), "utf8"));
+      if (source === inventory.withdrawn_candidate) throw new Error("cannot retry a withdrawn candidate");
     }
     execFileSync("git", ["merge-base", "--is-ancestor", source, "origin/main"], { cwd: root });
     output(`commit=${source}\n`);
