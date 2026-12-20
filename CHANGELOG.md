@@ -1,5 +1,71 @@
 # Changelog
 
+## v0.17.0 - 2026-12-20
+
+### Added
+
+- *(server)* report the call's start in diagnostic builds
+- *(raft)* survey a stopped member's log and records offline
+
+### Fixed
+
+- *(read)* judge a read by its own namespace's commits
+- *(server)* fill a reset backup's directory before its mode is set
+- *(server)* create a reset backup's copies with their source's mode
+- *(server)* refuse a reset backup inside its endpoint by any path
+- *(raft)* sync a reset's removals and backup on Windows too
+- *(session)* take a rest out of its place before it runs
+- *(server)* keep cancel and worker handover for reads in place
+- *(server)* reuse a given-up unary statement's pool place
+- *(server)* cancel a unary statement whose client leaves
+- *(client)* send a direct read again only when it never connected
+- *(client)* keep a direct read's typed refusal as its answer
+- *(raft)* refuse a member alone that lost entries, reset it offline
+- *(routing)* answer a settlement by what it did
+- *(routing)* settle a transaction statement's answer explicitly
+- *(session)* hold a statement's turn until its answer settles
+- *(session)* tell reads by their plan when cutting an answer
+- *(server)* run a cursor's pages under its statement's budget
+- *(query)* look a table row up by its key on a cursor's first page
+- *(query)* read a node by id on a cursor's first page
+- *(invariant)* keep writers of one label apart from the generation
+
+### Performance
+
+- *(admission)* bind a namespace's scope where its name is resolved
+- *(server)* bound a read's step in place, hand its rest to the pool
+- *(server)* run an admitted read in place on its worker
+
+### Refactored
+
+- *(server)* drop the worker handover after a read's portion
+- *(session)* order a transaction's commands without admission
+- *(session)* drop the answer settlement
+- *(invariant)* judge writers' schema reads only past a generation gap
+
+### Testing
+
+- *(server)* establish that a cut write ran before cutting its answer
+- *(client)* lose the leader's route before it ever connected
+- *(server)* order the lost direct route before the next read
+- *(server)* hold a transaction's answer back with small routed batches
+- *(server)* record the first node's metadata before A's time
+- *(server)* fail on the statement's own end before its first rows
+- *(server)* state the capacity fixture's margin as it is
+- *(server)* fill the capped endpoint with a held file charge
+- wait on the queue once and time the statements in memory
+- *(server)* give each simple-query statement room to run its write
+- *(server)* a hot key read's rest leaves its worker free
+- *(client)* lose a direct route only after its port refuses
+- *(server)* a transaction's write through a follower runs once
+- *(server)* remove the paged read tests' database directory
+- *(cdc)* reach the lagging member alone in the ordinary copy test
+- *(cdc)* keep an ordinary copy through a lagging member
+- *(cdc)* resume a session watch on another member from its start cursor
+- *(embed)* set up the bound admitter without tenancy
+- *(embed)* set up scoped reads without tenancy
+- *(query)* look at the copy count and ask for it under one hold
+
 ## v0.16.0 - 2026-12-20
 
 ### Added

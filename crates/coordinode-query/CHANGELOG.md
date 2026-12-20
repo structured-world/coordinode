@@ -2,6 +2,12 @@
 
 All notable changes to this crate are documented in this file.
 
+## v0.17.0 - 2026-12-20
+
+### Testing
+
+- *(query)* look at the copy count and ask for it under one hold
+
 ## v0.16.0 - 2026-12-20
 
 ### Added

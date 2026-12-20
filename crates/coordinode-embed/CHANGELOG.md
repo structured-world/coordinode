@@ -2,6 +2,21 @@
 
 All notable changes to this crate are documented in this file.
 
+## v0.17.0 - 2026-12-20
+
+### Fixed
+
+- *(read)* judge a read by its own namespace's commits
+
+### Performance
+
+- *(admission)* bind a namespace's scope where its name is resolved
+
+### Testing
+
+- *(embed)* set up the bound admitter without tenancy
+- *(embed)* set up scoped reads without tenancy
+
 ## v0.16.0 - 2026-12-20
 
 ### Added

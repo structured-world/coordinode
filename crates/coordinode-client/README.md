@@ -14,7 +14,7 @@ persistent session per client and links no database engine.
 
 ```toml
 [dependencies]
-coordinode-client = "0.16"
+coordinode-client = "0.17"
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 ```
 
