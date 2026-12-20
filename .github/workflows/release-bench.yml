@@ -1,0 +1,59 @@
+name: Release benchmarks
+
+# The release benchmarks measure a release once it is completely published.
+# `Release` starts this on the release's tag once its packages are served by
+# the packages repository and its Docker image is out, the registry libraries
+# and the GitHub release being published before `Release` starts at all. A
+# run of its own: nothing waits for it and it gates nothing. A failed cell is
+# fixed or run again (rerun the failed jobs, or run this by hand on the tag:
+# `gh workflow run release-bench.yml --ref v<version> -f tag_name=v<version>`).
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: "Release tag to measure; the run's ref must be that tag"
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  tag:
+    name: The run is on the release's tag
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      commit: ${{ github.sha }}
+    steps:
+      - name: The ref is the named tag
+        env:
+          REF: ${{ github.ref }}
+          TAG: ${{ inputs.tag_name }}
+        # The measured revision is the commit the run is started on, which
+        # is the release's only when the run is started on its tag.
+        run: |
+          if [ "$REF" != "refs/tags/$TAG" ]; then
+            echo "::error::run on $REF; start it on the tag: --ref $TAG"
+            exit 1
+          fi
+
+  bench:
+    name: Benchmarks of the published release
+    needs: tag
+    permissions:
+      contents: read
+    uses: ./.github/workflows/bench.yml
+    with:
+      revision: ${{ needs.tag.outputs.commit }}
+
+  bench-results:
+    name: Publish the benchmarks of the release
+    needs: [tag, bench]
+    permissions:
+      contents: write
+      actions: write
+    uses: ./.github/workflows/bench-publish.yml
+    with:
+      source_run: ${{ github.run_id }}
+      source_sha: ${{ needs.tag.outputs.commit }}

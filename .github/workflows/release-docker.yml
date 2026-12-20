@@ -1,0 +1,153 @@
+name: Release Docker
+
+# The Docker image of a release. `Release` calls it beside the packages, on
+# the same tag, as a branch of its own: neither waits for nor blocks the
+# other, and a failed branch is run again alone (rerun its failed jobs, or
+# run this workflow by hand with the tag). The image's multi-stage build
+# compiles the server from the tagged source.
+
+on:
+  workflow_call:
+    inputs:
+      tag_name:
+        description: The release tag to build.
+        type: string
+        required: true
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: "Release tag to build (e.g. v0.1.0-alpha.1)"
+        required: true
+
+env:
+  REGISTRY: ghcr.io
+  TAG_NAME: ${{ inputs.tag_name }}
+  IMAGE_NAME: ${{ github.repository }}
+
+permissions:
+  contents: read
+
+jobs:
+  # Build per-platform images on native runners, then merge into a multi-arch manifest.
+  # This avoids QEMU emulation (~90 min for arm64) — each platform builds natively (~15 min).
+  docker-build:
+    name: Build Docker image (${{ matrix.platform }})
+    if: github.repository_owner == 'structured-world'
+    runs-on: ${{ matrix.runs-on }}
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      matrix:
+        include:
+          - platform: linux/amd64
+            runs-on: ubuntu-latest
+          - platform: linux/arm64
+            runs-on: ubuntu-24.04-arm
+    steps:
+      - name: Make room for the image build
+        # The image's multi-stage build compiles the whole workspace; the
+        # runner's preinstalled SDKs, none of them used here, leave too little
+        # disk for it.
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          sudo docker image prune --all --force > /dev/null
+          df -h /
+      - uses: actions/checkout@v6
+        with:
+          submodules: recursive
+          ref: refs/tags/${{ env.TAG_NAME }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push platform image
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: ${{ matrix.platform }}
+          # Keep the platform images untagged until all builds succeed.
+          outputs: type=image,name=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }},push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=registry,ref=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:buildcache-${{ matrix.platform == 'linux/amd64' && 'amd64' || 'arm64' }}
+          cache-to: type=registry,ref=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:buildcache-${{ matrix.platform == 'linux/amd64' && 'amd64' || 'arm64' }},mode=max
+
+      - name: Export digest
+        run: |
+          mkdir -p /tmp/digests
+          digest="${{ steps.build.outputs.digest }}"
+          touch "/tmp/digests/${digest#sha256:}"
+
+      - name: Upload digest
+        uses: actions/upload-artifact@v4
+        with:
+          name: digest-${{ matrix.platform == 'linux/amd64' && 'amd64' || 'arm64' }}
+          path: /tmp/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  # Tags the image only once both platform images are pushed.
+  docker-manifest:
+    name: Merge Docker manifest
+    runs-on: ubuntu-latest
+    needs: docker-build
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Download digests
+        uses: actions/download-artifact@v4
+        with:
+          path: /tmp/digests
+          pattern: digest-*
+          merge-multiple: false
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract image metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          tags: |
+            type=semver,pattern={{version}},value=${{ env.TAG_NAME }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ env.TAG_NAME }}
+            # A pre-release tag (`v0.1.0-rc.1`) moves no `latest`.
+            type=raw,value=latest,enable=${{ !contains(inputs.tag_name, '-') }}
+
+      - name: Create and push multi-arch manifest
+        run: |
+          image="$REGISTRY/$IMAGE_NAME"
+          sources=()
+          for arch in amd64 arm64; do
+            files=(digest-"$arch"/*)
+            digest="${files[0]##*/}"
+            if [[ ${#files[@]} != 1 || ! "$digest" =~ ^[0-9a-f]{64}$ ]]; then
+              echo "Expected one image digest for $arch" >&2
+              exit 1
+            fi
+            sources+=("$image@sha256:$digest")
+          done
+          args=()
+          while IFS= read -r tag; do
+            args+=(-t "$tag")
+          done < <(jq -r '.tags[]' <<< "$DOCKER_METADATA_OUTPUT_JSON")
+          docker buildx imagetools create --prefer-index=false -t "$image:$TAG_NAME-amd64" "${sources[0]}"
+          docker buildx imagetools create --prefer-index=false -t "$image:$TAG_NAME-arm64" "${sources[1]}"
+          docker buildx imagetools create "${args[@]}" "${sources[@]}"
+        working-directory: /tmp/digests

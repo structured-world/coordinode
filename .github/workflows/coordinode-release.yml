@@ -22,14 +22,9 @@ jobs:
     permissions:
       contents: write
       pull-requests: read
-      actions: read
+      # Starts the rest of the delivery (`Release`) on the published tag.
+      actions: write
       id-token: write
-    outputs:
-      # Set once the release is completely published: every package on the
-      # registry and verified, the tag and the GitHub release with its
-      # evidence. What runs after publication starts from it.
-      published: ${{ steps.published.outputs.published }}
-      commit: ${{ steps.published.outputs.commit }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -162,14 +157,25 @@ jobs:
           gh release upload "v${version}" --repo structured-world/coordinode --clobber \
             target/crates-io-*-licenses.json target/crates-io-*-sbom.cdx.json \
             target/registry-preparation.json
-      - name: The release is published
-        id: published
+      # The registry libraries and the GitHub release are published: the
+      # rest of the delivery (packages, Docker image, then the benchmarks)
+      # starts once, on the release's tag. A rerun of this job after it
+      # started leaves the delivery to its own run and reruns.
+      - name: Start the delivery of the release
         if: steps.eligible.outputs.publish == 'true'
         env:
-          PUBLICATION_COMMIT: ${{ steps.eligible.outputs.publication_commit }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          echo "published=true" >> "$GITHUB_OUTPUT"
-          echo "commit=$PUBLICATION_COMMIT" >> "$GITHUB_OUTPUT"
+          set -euo pipefail
+          tag="v$(jq -r .version target/registry-preparation.json)"
+          started=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow release.yml --branch "$tag" \
+            --limit 20 --json status,conclusion \
+            --jq '[.[] | select(.status != "completed" or .conclusion == "success")] | length')
+          if [ "$started" -gt 0 ]; then
+            echo "the delivery of $tag is already running or done"
+            exit 0
+          fi
+          gh workflow run release.yml --repo "$GITHUB_REPOSITORY" --ref "$tag" -f tag_name="$tag"
       - name: Keep publication evidence
         if: always() && steps.eligible.outputs.publish == 'true'
         uses: actions/upload-artifact@v7
@@ -352,29 +358,3 @@ jobs:
       - name: Clean build outputs
         if: always() && steps.current.outputs.prepare == 'true'
         run: cargo clean
-
-  # The benchmarks measure a release once it is completely published, never a
-  # candidate, and nothing waits for them. A failed cell is fixed or run again
-  # (rerun the failed jobs, or `gh workflow run bench.yml --ref v<version>`).
-  # A later push does not cancel them.
-  bench:
-    name: Benchmarks of the published release
-    needs: release
-    if: needs.release.outputs.published == 'true'
-    permissions:
-      contents: read
-    uses: ./.github/workflows/bench.yml
-    with:
-      revision: ${{ needs.release.outputs.commit }}
-
-  bench-results:
-    name: Publish the benchmarks of the release
-    needs: [release, bench]
-    if: needs.release.outputs.published == 'true' && needs.bench.result == 'success'
-    permissions:
-      contents: write
-      actions: write
-    uses: ./.github/workflows/bench-publish.yml
-    with:
-      source_run: ${{ github.run_id }}
-      source_sha: ${{ needs.release.outputs.commit }}
