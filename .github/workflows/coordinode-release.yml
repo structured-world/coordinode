@@ -253,13 +253,22 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           BRANCH: ${{ steps.current.outputs.branch }}
+        # A run still waiting to start is force-cancelled: a plain cancel of
+        # it was seen to stay queued indefinitely. A running one gets a plain
+        # cancel, so its cleanup steps still run.
         run: |
           set -euo pipefail
-          for status in queued in_progress waiting requested pending; do
+          for status in queued waiting requested pending; do
             gh run list --repo "$GITHUB_REPOSITORY" --branch "$BRANCH" --event pull_request \
               --status "$status" --limit 100 --json databaseId --jq '.[].databaseId'
           done | sort -u | while read -r run; do
-            echo "cancelling run $run of $BRANCH"
+            echo "force-cancelling waiting run $run of $BRANCH"
+            gh api -X POST "repos/$GITHUB_REPOSITORY/actions/runs/$run/force-cancel" || true
+          done
+          gh run list --repo "$GITHUB_REPOSITORY" --branch "$BRANCH" --event pull_request \
+            --status in_progress --limit 100 --json databaseId --jq '.[].databaseId' |
+          while read -r run; do
+            echo "cancelling running run $run of $BRANCH"
             gh run cancel "$run" --repo "$GITHUB_REPOSITORY" || true
           done
       - uses: dtolnay/rust-toolchain@stable

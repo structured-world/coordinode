@@ -127,25 +127,38 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Whether this is the newest release
+      - name: Which floating tags this release moves
         id: newest
-        # `latest` follows the newest stable release only: a pre-release, or a
-        # stable one rebuilt after a newer one, leaves it where it is.
+        # `latest` follows the newest stable release, and `<major>.<minor>`
+        # the newest stable release of its line: a pre-release, or a release
+        # rebuilt after a newer one, moves neither back.
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          newest=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
-          if [ "$newest" = "$TAG_NAME" ]; then echo "latest=true"; else echo "latest=false"; fi >> "$GITHUB_OUTPUT"
-          echo "newest stable release: $newest; building $TAG_NAME"
+          set -euo pipefail
+          stable=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" \
+            --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name')
+          newest=$(sort -V <<< "$stable" | tail -n 1)
+          # `v0.17.1` is of line `v0.17`: exactly `v0.17.<patch>`.
+          line="${TAG_NAME%.*}"
+          newest_in_line=$(grep -E "^${line//./\\.}\.[0-9]+$" <<< "$stable" | sort -V | tail -n 1 || true)
+          if [ "$newest" = "$TAG_NAME" ]; then latest=true; else latest=false; fi
+          if [ "$newest_in_line" = "$TAG_NAME" ]; then in_line=true; else in_line=false; fi
+          echo "latest=$latest" >> "$GITHUB_OUTPUT"
+          echo "line=$in_line" >> "$GITHUB_OUTPUT"
+          echo "building $TAG_NAME; newest stable $newest; newest of its line $newest_in_line"
 
       - name: Extract image metadata
         id: meta
         uses: docker/metadata-action@v5
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          # The action adds `latest` to every stable semver on its own; this
+          # job decides it instead.
+          flavor: latest=false
           tags: |
             type=semver,pattern={{version}},value=${{ env.TAG_NAME }}
-            type=semver,pattern={{major}}.{{minor}},value=${{ env.TAG_NAME }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ env.TAG_NAME }},enable=${{ steps.newest.outputs.line == 'true' }}
             type=raw,value=latest,enable=${{ steps.newest.outputs.latest == 'true' }}
 
       - name: Create and push multi-arch manifest
