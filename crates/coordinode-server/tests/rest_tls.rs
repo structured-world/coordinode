@@ -4,7 +4,7 @@
 //! identity refused before the server binds or opens its store.
 
 #![cfg(feature = "rest-proxy")]
-#![allow(clippy::expect_used, clippy::unwrap_used)]
+#![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 
 use std::io::{Read, Write};
 use std::net::TcpStream;

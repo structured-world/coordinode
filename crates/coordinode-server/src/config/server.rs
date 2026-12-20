@@ -472,7 +472,9 @@ pub struct ServerConfig {
     pub index_maintenance_page_mb: Option<std::num::NonZeroU64>,
     /// Open-file-descriptor target (`None` = raise soft limit to hard limit).
     pub nofile: Option<u64>,
-    /// Max concurrent connections (`None` = unbounded).
+    /// Max in-flight requests, not TCP connections: per client connection on
+    /// the gRPC port, one limit shared by all transcoded requests on the REST
+    /// port (`None` = unbounded).
     pub max_connections: Option<usize>,
     /// Max decoded request size in MiB.
     pub max_request_size_mb: usize,

@@ -82,7 +82,7 @@ the key is unset.
 
 | Config key | Default | Mutability | Description |
 |------------|---------|------------|-------------|
-| `max_connections` | (unbounded) | restart | Maximum in-flight requests per client connection (gRPC concurrency limit). |
+| `max_connections` | (unbounded) | restart | Maximum in-flight requests: on the gRPC port per client connection; on the REST port one shared limit for all transcoded requests together. Not a TCP connection count. |
 | `max_request_size_mb` | `16` | restart | Maximum decoded request message size, in MiB. Guards against unbounded-allocation requests. |
 | `request_timeout_secs` | (none) | restart | Per-request server-side timeout, in seconds. |
 | `shutdown_grace_secs` | `15` | restart | On a stop (SIGTERM, Ctrl+C, a Windows console stop event), how long the server waits, from the stop signal, for open client connections to finish before it closes them, in seconds. A group member first stops its consensus instance (a leader hands its leadership over; the member stays in the group), then closes the connections other members hold to it; only client connections are waited for. The window bounds only that wait: stopping consensus and closing the store come on top of it and depend on the disk. Set it well below the service manager's stop timeout (systemd `TimeoutStopSec`, Kubernetes `terminationGracePeriodSeconds`) to leave them time; it cannot guarantee an exit in time on a disk that hangs. |
@@ -287,8 +287,9 @@ standalone server and on a member alike. A certificate naming a node identity
 is never accepted as a client certificate. The REST port serves transcoded
 HTTP only, and native gRPC is served on the gRPC port: native gRPC sent to the
 REST port is refused with `UNIMPLEMENTED`. Its calls run under the gRPC
-port's `request_timeout_secs` and `max_connections`, and it stops within the
-same `shutdown_grace_secs` window.
+port's `request_timeout_secs`, and under `max_connections` as one limit shared
+by all REST calls together (the gRPC port applies it per connection); it stops
+within the same `shutdown_grace_secs` window.
 
 The server refuses to start, before it binds a port, opens its store or joins
 a cluster, when `tls_cert` is set without `tls_key` or the reverse, when the
@@ -682,9 +683,9 @@ These guard the gRPC server against resource exhaustion and detect dead peers.
 They are config-file keys (no CLI flag); all are off (unbounded / disabled)
 unless set.
 
-- `max_connections` caps the number of in-flight requests a single client
-  connection may have outstanding. On a stream-multiplexed transport this is the
-  practical equivalent of a connection cap.
+- `max_connections` caps in-flight requests, not TCP connections. On the gRPC
+  port it applies to each client connection separately; on the REST port all
+  transcoded requests, from every client, share one limit of that size.
 - `max_request_size_mb` rejects any request whose decoded body exceeds the cap
   (default 16 MiB), so a malformed or hostile request cannot force an unbounded
   allocation.
