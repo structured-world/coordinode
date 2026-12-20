@@ -3201,7 +3201,10 @@ async fn a_held_namespace_holds_back_no_other_namespaces_work() {
                 || oracle.next().as_raw(),
                 vec![(TreeId::namespace(a, Partition::Node), b"held".to_vec())],
                 Vec::new(),
-                EffectOwner::Namespace(a),
+                (
+                    EffectOwner::Namespace(a),
+                    coordinode_storage::engine::pending::Footprint::Unknown,
+                ),
                 AdmissionWait::Refuse,
                 None,
             )

@@ -24,6 +24,8 @@ use coordinode_core::schema::label_id::LabelId;
 use coordinode_core::txn::timestamp::{Timestamp, TimestampOracle};
 use coordinode_modality::{IndexStore as _, LocalNodeStore, NodeStore, StoreError};
 use coordinode_storage::engine::core::StorageEngine;
+use coordinode_storage::engine::partition::Partition;
+use coordinode_storage::engine::pending::NodeScan;
 use coordinode_storage::engine::transaction::{CommitError, Transaction};
 
 use super::definition::IndexDefinition;
@@ -79,6 +81,9 @@ pub(crate) fn await_older_transactions(
     }
 }
 
+/// The stop a backfill run without one waits on: never set.
+static NEVER_STOPPED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
 /// Why a backfill stopped.
 #[derive(Debug, thiserror::Error)]
 pub enum BackfillError {
@@ -102,6 +107,14 @@ pub enum BackfillError {
          retry once they have ended"
     )]
     OlderTransactions(usize),
+    /// A commit admitted before the index could be maintained, whose effects
+    /// the build cannot prove it does not read, was still in flight at the
+    /// end of the wait: the pages would read below it.
+    #[error(
+        "a commit admitted before the index was created is still in flight; \
+         retry once it has landed"
+    )]
+    EarlierCommitInFlight,
     /// The definition being built was dropped or moved to another
     /// generation meanwhile: this build's generation is no longer the one
     /// to fill, and it writes nothing more into it.
@@ -196,11 +209,6 @@ pub struct Backfill<'a> {
     /// Set when the process is closing: the backfill stops before its next
     /// page or wait slice with [`BackfillError::Stopped`].
     pub stop: Option<&'a core::sync::atomic::AtomicBool>,
-    /// A seqno past which every node row was written by a writer that
-    /// maintained the index, known when the index was registered with no
-    /// transaction open: the rows past it are passed over. `None`: learned
-    /// by waiting for the transactions opened before the index.
-    pub maintained_after: Option<u64>,
     /// Bytes one page may hold: the rows it reads and the writes it stages,
     /// the index entries' expansions among them.
     pub page_bytes: u64,
@@ -245,17 +253,16 @@ pub const DEFAULT_OLDER_TRANSACTIONS_WAIT: std::time::Duration = std::time::Dura
 impl<'a> Backfill<'a> {
     /// Stage the label postings of the ordinary nodes of `rows`, one page of
     /// the shard, in the label lookup `index`, appending the node keys read
-    /// to `read`; returns the postings staged. A row last written after
-    /// `maintained_after` was written by a writer that staged its postings
-    /// itself, and is passed over rather than written twice. `memberships`
-    /// judges the labels a node carries under the facts in force and under
-    /// the candidate.
+    /// to `read`; returns the postings staged. Every row's labels are staged
+    /// whole, a row written since the index was registered too: its writer
+    /// staged only the labels it changed. The page commits only while the
+    /// rows it read are unchanged. `memberships` judges the labels a node
+    /// carries under the facts in force and under the candidate.
     fn stage_page_labels(
         &self,
         txn: &mut Transaction<'a>,
         index: &IndexDefinition,
         rows: &[(Vec<u8>, Vec<u8>)],
-        maintained_after: u64,
         read: &mut Vec<Vec<u8>>,
         (membership, candidate_membership): (
             &mut crate::index::membership::CatalogMembership<'_>,
@@ -273,12 +280,6 @@ impl<'a> Backfill<'a> {
             else {
                 continue;
             };
-            // A row of unknown commit was written before the build began.
-            if coordinode_modality::LocalNodeStore::row_condition(txn, key)?
-                .is_some_and(|version| version > maintained_after)
-            {
-                continue;
-            }
             let stored =
                 NodeRecord::labels_from_msgpack(bytes).map_err(|e| StoreError::Decode {
                     kind: "node labels",
@@ -324,10 +325,10 @@ impl<'a> Backfill<'a> {
     fn await_view_past(
         &self,
         snapshot: Option<u64>,
+        scan: NodeScan<'_>,
         deadline: &mut Option<std::time::Instant>,
     ) -> Result<(), BackfillError> {
         use coordinode_storage::engine::pending::AwaitEnd;
-        static NEVER: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
         // A transaction straight on the engine reads the latest: it lags
         // nothing.
         let Some(snapshot) = snapshot else {
@@ -335,15 +336,41 @@ impl<'a> Backfill<'a> {
         };
         let until = *deadline
             .get_or_insert_with(|| std::time::Instant::now() + self.older_transactions_wait);
-        match self.engine.pending_commits().await_complete_at_in(
+        match self.engine.pending_commits().await_scan_complete_at(
             snapshot,
             self.engine.view_scope(),
+            scan,
             until,
-            self.stop.unwrap_or(&NEVER),
+            self.stop.unwrap_or(&NEVER_STOPPED),
         ) {
             Ok(()) => Ok(()),
             Err(AwaitEnd::Stopped) => Err(BackfillError::Stopped),
             Err(AwaitEnd::TimedOut(_)) => Err(BackfillError::Contended),
+        }
+    }
+
+    /// Wait until every commit of this namespace at or below `boundary` that
+    /// `scan` cannot prove changes nothing it reads has landed, until
+    /// `deadline`, ending when the process closes. One still in flight then
+    /// is work admitted before the index could be maintained that the pages
+    /// would read below.
+    fn await_landed_through(
+        &self,
+        boundary: u64,
+        scan: NodeScan<'_>,
+        deadline: std::time::Instant,
+    ) -> Result<(), BackfillError> {
+        use coordinode_storage::engine::pending::AwaitEnd;
+        match self.engine.pending_commits().await_scan_complete_at(
+            boundary,
+            self.engine.view_scope(),
+            scan,
+            deadline,
+            self.stop.unwrap_or(&NEVER_STOPPED),
+        ) {
+            Ok(()) => Ok(()),
+            Err(AwaitEnd::Stopped) => Err(BackfillError::Stopped),
+            Err(AwaitEnd::TimedOut(_)) => Err(BackfillError::EarlierCommitInFlight),
         }
     }
 
@@ -376,17 +403,35 @@ impl<'a> Backfill<'a> {
                 progress(p);
             }
         };
-        report(BackfillProgress::AwaitingOlderTransactions);
-        await_older_transactions(self.engine, self.older_transactions_wait, self.stop)?;
-        // Every transaction opened before the index was registered has ended,
-        // so a node row written after this point was written by one that
-        // maintained the index itself.
-        let maintained_after = self
-            .maintained_after
-            .unwrap_or_else(|| self.engine.snapshot());
-        report(BackfillProgress::Indexed(0));
+        // What the pages read: this namespace's node rows of the shard. A
+        // commit in flight whose one write is a node row outside them changes
+        // nothing a page reads, nor the catalog it reads beside them; every
+        // other commit is waited for and read above, by one rule for the
+        // snapshots and the waits.
         let nodes = LocalNodeStore;
         let prefix = nodes.shard_scan_prefix(self.shard_id);
+        let node_trees = [
+            self.engine.tree_id(Partition::Node),
+            self.engine.tree_id(Partition::NodeHistory),
+        ];
+        let scan = NodeScan {
+            trees: &node_trees,
+            prefix: &prefix,
+        };
+        report(BackfillProgress::AwaitingOlderTransactions);
+        // One wait for both: the older transactions, then the commits they
+        // left in flight.
+        let deadline = std::time::Instant::now() + self.older_transactions_wait;
+        await_older_transactions(self.engine, self.older_transactions_wait, self.stop)?;
+        // Every transaction opened before the index was registered has ended,
+        // so work admitted from the clock read now on maintains the index
+        // itself. Work admitted before may still be in flight without a
+        // transaction of its own, a log entry landing on its own, which no
+        // writer maintains the index for: the pages read only once every such
+        // commit at or below that clock has landed, so their snapshots hold
+        // all of it.
+        self.await_landed_through(self.engine.snapshot_boundary(), scan, deadline)?;
+        report(BackfillProgress::Indexed(0));
         let mut start_after: Option<Vec<u8>> = None;
         let mut indexed = 0u64;
         let mut conflicts = 0u32;
@@ -416,7 +461,9 @@ impl<'a> Backfill<'a> {
         loop {
             self.check_stop()?;
             let mut txn = match self.oracle {
-                Some(oracle) => Transaction::begin(self.engine, Some(oracle), oracle.next()),
+                Some(oracle) => {
+                    Transaction::begin_for_scan(self.engine, Some(oracle), oracle.next(), scan)
+                }
                 None => Transaction::new(self.engine, None, Timestamp::ZERO, None),
             };
             let snapshot = txn.snapshot();
@@ -451,7 +498,7 @@ impl<'a> Backfill<'a> {
                         .is_some_and(|(stored, _)| index.same_except_parts(&stored)) =>
                     {
                         drop(txn);
-                        self.await_view_past(snapshot, &mut lag_deadline)?;
+                        self.await_view_past(snapshot, scan, &mut lag_deadline)?;
                         continue;
                     }
                     None => return Err(BackfillError::Superseded),
@@ -490,7 +537,6 @@ impl<'a> Backfill<'a> {
                 &mut txn,
                 (&current, bound),
                 (&prefix, start_after.as_deref(), size),
-                maintained_after,
                 *label,
                 (membership, candidate_membership),
             ) {
@@ -546,7 +592,11 @@ impl<'a> Backfill<'a> {
                                             // page's snapshot is to reach it.
                                             if bound != Some(version) {
                                                 drop(txn);
-                                                self.await_view_past(snapshot, &mut lag_deadline)?;
+                                                self.await_view_past(
+                                                    snapshot,
+                                                    scan,
+                                                    &mut lag_deadline,
+                                                )?;
                                                 continue;
                                             }
                                         }
@@ -594,7 +644,6 @@ impl<'a> Backfill<'a> {
         txn: &mut Transaction<'a>,
         (index, version): (&IndexDefinition, Option<u64>),
         (prefix, start_after, size): (&[u8], Option<&[u8]>, usize),
-        maintained_after: u64,
         label: Option<LabelId>,
         (membership, candidate_membership): (
             &mut crate::index::membership::CatalogMembership<'_>,
@@ -617,7 +666,6 @@ impl<'a> Backfill<'a> {
                 txn,
                 index,
                 &page.rows,
-                maintained_after,
                 &mut read,
                 (membership, candidate_membership),
             )?;

@@ -1297,6 +1297,132 @@ fn a_unique_value_taken_on_both_sides_of_a_change_is_held_once() {
     assert!(holders <= 1, "{holders} things hold 'v'");
 }
 
+/// Two admins holding one email, users through a change put in force after
+/// an unrelated commit went in flight, refuse a uniqueness on users' email
+/// created while that commit is still in flight: the build meets the second
+/// as a duplicate of the first, judging the first by the catalog of the view
+/// it read both at, and the uniqueness is never in force. Bug prevented: the
+/// first holder's labels were judged under a catalog read below the commit
+/// in flight, without the change, so it looked stale and the second was
+/// taken for the only holder.
+#[test]
+fn a_unique_build_judges_a_holder_by_the_catalog_of_its_own_view() {
+    use coordinode_core::graph::types::Value;
+    use coordinode_storage::engine::partition::Partition;
+    use coordinode_storage::engine::pending::{AdmissionWait, EffectOwner, Footprint};
+
+    let (mut db, _dir) = open();
+    for ddl in [
+        "CREATE NODE TYPE User WITH (email: STRING)",
+        "CREATE NODE TYPE Admin WITH (email: STRING)",
+    ] {
+        db.execute_cypher(ddl).expect(ddl);
+    }
+    // One write of a node row outside every shard's node keys: all of the
+    // commit's effect.
+    let pending = std::sync::Arc::clone(db.engine().pending_commits());
+    let (held_at, unrelated) = pending
+        .admit(
+            || db.oracle.next().as_raw(),
+            vec![(db.engine().tree_id(Partition::Node), b"unrelated".to_vec())],
+            Vec::new(),
+            (
+                EffectOwner::Namespace(db.engine().namespace()),
+                Footprint::SinglePoint,
+            ),
+            AdmissionWait::Refuse,
+            None,
+        )
+        .expect("hold an unrelated key");
+    db.execute_cypher("ALTER NODE TYPE Admin SET IMPLIES (User)")
+        .expect("admins are users");
+    let deadline = std::time::Instant::now() + WAIT;
+    while user_named(&db, "Admin").implies() != ["User"] {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the change never took force"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let id = |db: &mut Database| {
+        let rows = db
+            .execute_cypher("CREATE (n:Admin {email: 'a@x'}) RETURN id(n) AS id")
+            .expect("write an admin");
+        match rows[0].get("id") {
+            Some(Value::Int(id)) => *id,
+            other => panic!("no id: {other:?}"),
+        }
+    };
+    let first = id(&mut db);
+    let second = id(&mut db);
+
+    let (outcome, finished, still_held) = std::thread::scope(|scope| {
+        let create = scope.spawn(|| {
+            db.execute_cypher_shared(
+                "CREATE CONSTRAINT user_email FOR (n:User) REQUIRE n.email IS UNIQUE",
+                None,
+                None,
+                None,
+                None,
+            )
+            .map(drop)
+        });
+        // A guard against a hang only: the commit is released after it.
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        while !create.is_finished() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let finished = create.is_finished();
+        let still_held = pending.in_flight_at(
+            held_at,
+            coordinode_storage::engine::pending::ViewScope::Deployment,
+        ) == Some(held_at);
+        drop(unrelated);
+        (
+            create.join().expect("the creating thread"),
+            finished,
+            still_held,
+        )
+    });
+    assert!(
+        finished,
+        "the creation returned while the commit was in flight"
+    );
+    assert!(
+        still_held,
+        "the commit was still in flight when it returned"
+    );
+    // The value's holder is the first admin: the second is the duplicate.
+    let holder = |id: i64| {
+        coordinode_core::graph::node::NodeId::from_raw(u64::try_from(id).expect("an id"))
+            .to_element_id()
+    };
+    match outcome {
+        Err(crate::db::DatabaseError::UniqueViolation {
+            index, element_id, ..
+        }) => {
+            assert_eq!(index, "user_email");
+            assert_eq!(
+                element_id,
+                holder(first),
+                "not the first admin; second is {}",
+                holder(second)
+            );
+        }
+        other => panic!("not a duplicate of the first holder: {other:?}"),
+    }
+    {
+        use coordinode_modality::IndexStore as _;
+        assert_eq!(
+            coordinode_modality::LocalIndexStore::new(db.engine())
+                .resolve_name("user_email")
+                .expect("resolve"),
+            None,
+            "the uniqueness is in force"
+        );
+    }
+}
+
 /// The same race once the change's proof has run: the certification pauses
 /// between its proof and its conclusion, and two transactions, each from a
 /// view without the other, take one title, one as a thing (written to the

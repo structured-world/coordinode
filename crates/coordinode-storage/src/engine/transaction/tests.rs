@@ -576,7 +576,10 @@ fn a_commit_in_flight_in_one_namespace_neither_ages_nor_refuses_another() {
             || oracle.next().as_raw(),
             vec![(a.tree_id(Partition::Node), b"record-of-a".to_vec())],
             Vec::new(),
-            crate::engine::pending::EffectOwner::Namespace(a.namespace()),
+            (
+                crate::engine::pending::EffectOwner::Namespace(a.namespace()),
+                crate::engine::pending::Footprint::Unknown,
+            ),
             crate::engine::pending::AdmissionWait::Refuse,
             None,
         )
@@ -3635,5 +3638,94 @@ fn a_rebased_condition_stands_on_a_later_write_only_as_its_rebase_decides() {
             Err(CommitError::Storage(StorageError::Serialization(_)))
         ),
         "a value the rebase cannot read fails the commit"
+    );
+}
+
+/// A pipeline that, while the commit it is handed is still registered in
+/// flight, records where a scan of `prefix` in the node trees would take its
+/// snapshot, then refuses the commit so nothing is applied.
+struct ScanObservingPipeline<'e> {
+    engine: &'e StorageEngine,
+    prefix: &'static [u8],
+    seen: parking_lot::Mutex<Option<(u64, u64)>>,
+}
+
+impl coordinode_core::txn::proposal::ProposalPipeline for ScanObservingPipeline<'_> {
+    fn propose_and_wait(
+        &self,
+        proposal: &coordinode_core::txn::proposal::RaftProposal,
+    ) -> Result<
+        coordinode_core::txn::proposal::ProposalOutcome,
+        coordinode_core::txn::proposal::ProposalError,
+    > {
+        let trees = [
+            self.engine.tree_id(Partition::Node),
+            self.engine.tree_id(Partition::NodeHistory),
+        ];
+        let scan = crate::engine::pending::NodeScan {
+            trees: &trees,
+            prefix: self.prefix,
+        };
+        let floor = self.engine.pending_commits().snapshot_floor_for_scan(
+            self.engine.view_scope(),
+            scan,
+            || u64::MAX,
+        );
+        *self.seen.lock() = Some((proposal.commit_ts.as_raw(), floor));
+        Err(coordinode_core::txn::proposal::ProposalError::NotLeader { leader_id: Some(2) })
+    }
+}
+
+/// What a commit registers while it is in flight decides whether a scan of
+/// one shard's node rows may read above it. A commit whose one effect is a
+/// node row outside the shard is passed; one writing a row inside the shard
+/// is not; nor is the same row outside the shard written beside an effect
+/// its one key does not name (a range removal). Before, every commit
+/// registered only its keys, and a scan could not tell a commit that
+/// changes nothing it reads from one that might.
+#[test]
+fn a_shard_scan_reads_above_only_a_commit_whose_one_effect_is_outside_it() {
+    let (engine, oracle, _d) = test_engine();
+    let wc = WriteConcern::default();
+    let ids = coordinode_core::txn::proposal::ProposalIdGenerator::new();
+    let observe = |stage: &dyn Fn(&mut Transaction<'_>)| {
+        let pipeline = ScanObservingPipeline {
+            engine: &engine,
+            prefix: b"node:01:",
+            seen: parking_lot::Mutex::new(None),
+        };
+        let ctx = CommitContext {
+            write_concern: &wc,
+            pipeline: Some(&pipeline),
+            id_gen: Some(&ids),
+        };
+        let mut txn = mvcc_txn(&engine, &oracle);
+        stage(&mut txn);
+        txn.commit(&ctx)
+            .expect_err("the pipeline refuses every commit");
+        pipeline
+            .seen
+            .into_inner()
+            .expect("the commit reached the pipeline")
+    };
+
+    let (_, floor) = observe(&|txn| {
+        txn.put(Partition::Node, b"node:02:00000001", b"v").unwrap();
+    });
+    assert_eq!(floor, u64::MAX, "the scan stayed below a row outside it");
+
+    let (commit_ts, floor) = observe(&|txn| {
+        txn.put(Partition::Node, b"node:01:00000001", b"v").unwrap();
+    });
+    assert_eq!(floor, commit_ts, "the scan read above a row inside it");
+
+    let (commit_ts, floor) = observe(&|txn| {
+        txn.put(Partition::Node, b"node:02:00000002", b"v").unwrap();
+        txn.remove_range(Partition::Node, b"node:01:", b"node:01;")
+            .unwrap();
+    });
+    assert_eq!(
+        floor, commit_ts,
+        "the scan read above a row outside it written beside a range removal"
     );
 }

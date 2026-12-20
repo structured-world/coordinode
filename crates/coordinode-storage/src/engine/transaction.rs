@@ -815,6 +815,24 @@ impl<'a> Transaction<'a> {
         Self::with_pin(engine, oracle, read_ts, Some(snapshot), pin)
     }
 
+    /// [`Self::begin`] for a scan of one shard's nodes: its view is not held
+    /// below a commit in flight proven to change nothing `scan` reads
+    /// ([`StorageEngine::pin_view_for_scan`]), and its writes are validated
+    /// from the first commit it may have missed by the same rule, so such a
+    /// commit is not taken for one it did not see.
+    pub fn begin_for_scan(
+        engine: &'a StorageEngine,
+        oracle: Option<&'a TimestampOracle>,
+        read_ts: Timestamp,
+        scan: crate::engine::pending::NodeScan<'_>,
+    ) -> Self {
+        let (snapshot, pin) = engine.pin_view_for_scan(scan);
+        // Chosen under the admission lock below every commit the scan must
+        // wait for: the first of those it may have missed is at the snapshot
+        // itself.
+        Self::with_pin_validating(engine, oracle, read_ts, Some(snapshot), pin, Some(snapshot))
+    }
+
     /// [`Self::begin`] reading a view that holds only durable effects
     /// ([`StorageEngine::namespace_durable_view`]),
     /// for a transaction under a read
@@ -835,6 +853,27 @@ impl<'a> Transaction<'a> {
         read_ts: Timestamp,
         snapshot: Option<StorageSnapshot>,
         snapshot_pin: Option<SnapshotPin>,
+    ) -> Self {
+        let validate_from = snapshot.map(|s| Self::first_unseen(engine, s));
+        Self::with_pin_validating(
+            engine,
+            oracle,
+            read_ts,
+            snapshot,
+            snapshot_pin,
+            validate_from,
+        )
+    }
+
+    /// [`Self::with_pin`] validating its writes from `validate_from`, the
+    /// first commit its view may have missed, already known to the caller.
+    fn with_pin_validating(
+        engine: &'a StorageEngine,
+        oracle: Option<&'a TimestampOracle>,
+        read_ts: Timestamp,
+        snapshot: Option<StorageSnapshot>,
+        snapshot_pin: Option<SnapshotPin>,
+        validate_from: Option<StorageSnapshot>,
     ) -> Self {
         Self {
             engine,
@@ -859,7 +898,7 @@ impl<'a> Transaction<'a> {
             schema_generation: engine.schema_generation(),
             schema_changed: false,
             snapshot_pin,
-            validate_from: snapshot.map(|s| Self::first_unseen(engine, s)),
+            validate_from,
             open: Some(engine.open_transaction()),
             tree_set: None,
             created_tables: Vec::new(),
@@ -2737,6 +2776,41 @@ impl<'a> Transaction<'a> {
         }
     }
 
+    /// How completely the keys this attempt registers (`scope`) describe its
+    /// effects, from what its commit already computed: whether it carries
+    /// merge operands (node deltas included), and whether its kept-count plan
+    /// is empty. Only a reader of node rows can use the answer, so only one
+    /// node row registered is looked at further; it is the attempt's one
+    /// effect only when nothing the registered key leaves out comes with it
+    /// (another record, merge operands, kept counts sealed in later, range
+    /// removals, stamped history, derived maintenance, catalog commands,
+    /// created tables).
+    fn footprint(
+        &self,
+        scope: &[crate::engine::pending::TreeKey],
+        has_merge_ops: bool,
+        counts_empty: bool,
+    ) -> crate::engine::pending::Footprint {
+        use crate::engine::pending::Footprint;
+        let one_node_row = matches!(
+            scope,
+            [(tree, _)] if matches!(tree.part, Partition::Node | Partition::NodeHistory)
+        ) && self.write_buffer.len() == 1;
+        if one_node_row
+            && !has_merge_ops
+            && counts_empty
+            && self.range_removals.is_empty()
+            && self.stamped.is_empty()
+            && self.derived.is_empty()
+            && self.catalog_changes.is_empty()
+            && self.created_tables.is_empty()
+        {
+            Footprint::SinglePoint
+        } else {
+            Footprint::Unknown
+        }
+    }
+
     /// Whether any merge operand (adjacency, node delta, or counter delta) is
     /// buffered. Used by the commit path's read-only fast exit.
     pub fn has_pending_merges(&self) -> bool {
@@ -3142,11 +3216,12 @@ impl<'a> Transaction<'a> {
             Some(until) => crate::engine::pending::AdmissionWait::Waiting(until),
             None => crate::engine::pending::AdmissionWait::Refuse,
         };
+        let footprint = self.footprint(&scope, has_merge_ops, counts.is_empty());
         let admitted = pending.admit(
             || oracle.next().as_raw(),
             scope.clone(),
             guards,
-            self.effect_owner(),
+            (self.effect_owner(), footprint),
             wait,
             stop,
         );

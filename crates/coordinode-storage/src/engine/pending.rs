@@ -57,6 +57,48 @@ pub enum EffectOwner {
     Shared,
 }
 
+/// How completely a registered commit's keys describe its effects: whether a
+/// reader may judge from them alone that the commit changes nothing it
+/// reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Footprint {
+    /// The commit's one effect is a write of its one registered key,
+    /// replacing or removing that record: no other write, range removal,
+    /// merge operand, kept count, stamped history, derived maintenance or
+    /// catalog command.
+    SinglePoint,
+    /// The commit may have effects its keys do not name, or nothing is known
+    /// of them.
+    Unknown,
+}
+
+/// What a scan of one shard's nodes reads: rows of `trees` (its namespace's
+/// node trees) under `prefix`. A commit in flight whose one effect is a
+/// write of a row of those trees outside the prefix changes nothing the
+/// scan reads, nor the catalog it reads beside them.
+#[derive(Debug, Clone, Copy)]
+pub struct NodeScan<'s> {
+    /// The node trees the scan reads.
+    pub trees: &'s [TreeId],
+    /// The prefix of the shard's rows in them.
+    pub prefix: &'s [u8],
+}
+
+impl NodeScan<'_> {
+    /// Whether `commit` is proven to change nothing this scan reads: confined
+    /// to one namespace, its one effect ([`Footprint::SinglePoint`]) writes a
+    /// row of the scanned trees outside the shard's prefix. Any other commit,
+    /// a shared one included, is waited for.
+    fn excludes(&self, commit: &Admitted) -> bool {
+        commit.footprint == Footprint::SinglePoint
+            && matches!(commit.owner, EffectOwner::Namespace(_))
+            && matches!(
+                commit.scope.as_slice(),
+                [(tree, key)] if self.trees.contains(tree) && !key.starts_with(self.prefix)
+            )
+    }
+}
+
 /// The commits in flight a view waits for and stays below.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ViewScope {
@@ -119,6 +161,8 @@ struct Admitted {
     commit_ts: u64,
     /// Whose views its complete effects can change.
     owner: EffectOwner,
+    /// Whether `scope` names every effect it has.
+    footprint: Footprint,
     /// The keys this commit will write, excluding the commutative partitions
     /// whose concurrency story is the merge operator rather than exclusion.
     scope: Vec<TreeKey>,
@@ -296,8 +340,8 @@ pub struct PendingCommits {
     durable_ceiling: std::sync::atomic::AtomicU64,
 }
 
-/// Why a wait for the commits a view can see ended before they finished
-/// ([`PendingCommits::await_complete_at_in`]).
+/// Why a wait for the commits a scan waits for ended before they finished
+/// ([`PendingCommits::await_scan_complete_at`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AwaitEnd {
     /// The waiter's stop was set.
@@ -463,15 +507,18 @@ impl PendingCommits {
         }
     }
 
-    /// [`Self::await_complete_at`] for a view of `scope`, up to `deadline`,
-    /// ending early once `stop` is set: waits only for the commits that view
-    /// can see, never for another namespace's. `stop` is read under the
-    /// lock the waiter parks on, before it parks and each time it wakes, so
-    /// a [`Self::wake_waiters`] after setting it is never missed.
-    pub fn await_complete_at_in(
+    /// [`Self::await_complete_at`] for `scan` in a view of `scope`, up to
+    /// `deadline`, ending early once `stop` is set: it waits for every commit
+    /// that view can see at or below `ts`, never another namespace's, except
+    /// one proven to change nothing the scan reads ([`NodeScan`]). `stop` is
+    /// read under the lock the waiter parks on, before it parks and each
+    /// time it wakes, so a [`Self::wake_waiters`] after setting it is never
+    /// missed.
+    pub fn await_scan_complete_at(
         &self,
         ts: u64,
         scope: ViewScope,
+        scan: NodeScan<'_>,
         deadline: Instant,
         stop: &core::sync::atomic::AtomicBool,
     ) -> Result<(), AwaitEnd> {
@@ -480,21 +527,48 @@ impl PendingCommits {
             if stop.load(core::sync::atomic::Ordering::Acquire) {
                 return Err(AwaitEnd::Stopped);
             }
-            let Some(blocking) = Self::first_at(&table, ts, scope) else {
+            let Some(blocking) = Self::first_for_scan(&table, ts, scope, scan) else {
                 return Ok(());
             };
             if self.finished.wait_until(&mut table, deadline).timed_out()
                 && !stop.load(core::sync::atomic::Ordering::Acquire)
-                && Self::first_at(&table, ts, scope).is_some()
+                && Self::first_for_scan(&table, ts, scope, scan).is_some()
             {
                 return Err(AwaitEnd::TimedOut(blocking));
             }
         }
     }
 
+    /// [`Self::snapshot_floor_in`] for `scan`: below every commit in flight
+    /// a view of `scope` can see, except one proven to change nothing the
+    /// scan reads ([`NodeScan`]), by the rule
+    /// [`Self::await_scan_complete_at`] waits by. The clock is read under
+    /// the same lock that admits a commit, as for every floor.
+    pub fn snapshot_floor_for_scan(
+        &self,
+        scope: ViewScope,
+        scan: NodeScan<'_>,
+        read_clock: impl FnOnce() -> u64,
+    ) -> u64 {
+        let table = self.inner.lock();
+        let latest = read_clock();
+        Self::first_for_scan(&table, latest, scope, scan).unwrap_or(latest)
+    }
+
+    /// The first commit at or below `ts` that `scan` in a view of `scope`
+    /// stays below and waits for, if any.
+    fn first_for_scan(table: &Table, ts: u64, scope: ViewScope, scan: NodeScan<'_>) -> Option<u64> {
+        table
+            .admitted
+            .values()
+            .filter(|a| a.commit_ts <= ts && scope.sees(a.owner) && !scan.excludes(a))
+            .map(|a| a.commit_ts)
+            .min()
+    }
+
     /// Wake every thread waiting for commits to finish, under the lock they
     /// park on: one that set a flag its waiters read
-    /// ([`Self::await_complete_at_in`]) before calling this is seen by each
+    /// ([`Self::await_scan_complete_at`]) before calling this is seen by each
     /// of them.
     pub fn wake_waiters(&self) {
         let _table = self.inner.lock();
@@ -595,17 +669,18 @@ impl PendingCommits {
             allocate,
             scope,
             guards,
-            EffectOwner::Shared,
+            (EffectOwner::Shared, Footprint::Unknown),
             AdmissionWait::Refuse,
             stop,
         )
     }
 
     /// Admit a commit writing `scope` and conditioned on `guards`, whose
-    /// complete effects `owner` names, treating commits already admitted on
-    /// its keys as `wait` says: [`Self::admit_allocated`],
+    /// complete effects `effects` describes (whose views they can change, and
+    /// whether `scope` names every one of them), treating commits already
+    /// admitted on its keys as `wait` says: [`Self::admit_allocated`],
     /// [`Self::admit_allocated_waiting`] and [`Self::admit_allocated_in_turn`]
-    /// for a commit whose effects are known. The owner is recorded with the
+    /// for a commit whose effects are known. Both are recorded with the
     /// registration, under the lock a view's bound is read under.
     ///
     /// # Errors
@@ -616,13 +691,14 @@ impl PendingCommits {
         allocate: impl FnOnce() -> u64,
         scope: Vec<TreeKey>,
         guards: Vec<TreeKey>,
-        owner: EffectOwner,
+        (owner, footprint): (EffectOwner, Footprint),
         wait: AdmissionWait,
         stop: Option<&QueryBudget>,
     ) -> Result<(u64, Admission<'p>), Refusal> {
         let candidate = Admitted {
             commit_ts: 0,
             owner,
+            footprint,
             scope,
             guards,
         };
@@ -679,7 +755,7 @@ impl PendingCommits {
             allocate,
             scope,
             guards,
-            EffectOwner::Shared,
+            (EffectOwner::Shared, Footprint::Unknown),
             AdmissionWait::Waiting(until),
             stop,
         )
@@ -710,7 +786,7 @@ impl PendingCommits {
             allocate,
             scope,
             guards,
-            EffectOwner::Shared,
+            (EffectOwner::Shared, Footprint::Unknown),
             AdmissionWait::InTurn(until),
             stop,
         )
@@ -763,6 +839,7 @@ impl PendingCommits {
                         Admitted {
                             commit_ts: 0,
                             owner: candidate.owner,
+                            footprint: candidate.footprint,
                             scope: candidate.scope.clone(),
                             guards: candidate.guards.clone(),
                         },
@@ -1285,6 +1362,7 @@ impl PendingCommits {
         let candidate = Admitted {
             commit_ts: allocate(),
             owner: EffectOwner::Shared,
+            footprint: Footprint::Unknown,
             scope: Vec::new(),
             guards: Vec::new(),
         };

@@ -2438,3 +2438,124 @@ fn a_change_staged_on_a_building_lookup_keeps_it_ready() {
         "{stored:?}"
     );
 }
+
+/// A node stored before the label lookup existed and given another label
+/// after the lookup was registered, before the build read it, has both
+/// labels in the published lookup, one posting each: its writer staged only
+/// the label it added, and the build stages the rest. A commit in flight
+/// below that write, whose one effect is a node row outside the shard, holds
+/// back neither the build's reads nor its commit. Bugs prevented: a row
+/// written after the build's boundary was passed over as maintained, losing
+/// its unchanged label; the boundary taken from a snapshot lowered by the
+/// commit in flight passed over rows no writer maintained; and a page
+/// validated from below that commit refused itself on the writer's posting.
+#[test]
+fn a_lookup_build_holds_every_label_of_a_node_relabelled_since_its_registration() {
+    use coordinode_core::schema::label_id::LabelId;
+    use coordinode_modality::{Interpretation, LabelMembership, LabelScope};
+    use coordinode_storage::engine::partition::Partition;
+    use coordinode_storage::engine::pending::{AdmissionWait, EffectOwner, Footprint};
+
+    let env = env();
+    let (probe, extra) = (env.label_id("Probe"), env.label_id("Extra"));
+    let node = NodeId::from_raw(1);
+    let put = |labels: &[LabelId], txn: &mut Transaction<'_>| {
+        let mut record = NodeRecord::new(labels[0]);
+        for label in &labels[1..] {
+            record.add_label(*label);
+        }
+        LocalNodeStore.put(txn, 1, node, &record).expect("put");
+    };
+    let mut txn = env.begin();
+    put(&[probe], &mut txn);
+    commit(&mut txn).expect("store the node");
+    drop(txn);
+
+    // The external point: one write of a node row outside every shard.
+    let pending = Arc::clone(env.engine.pending_commits());
+    let (held_at, held) = pending
+        .admit(
+            || env.oracle.as_ref().expect("an oracle").next().as_raw(),
+            vec![(env.engine.tree_id(Partition::Node), b"unrelated".to_vec())],
+            Vec::new(),
+            (
+                EffectOwner::Namespace(env.engine.namespace()),
+                Footprint::SinglePoint,
+            ),
+            AdmissionWait::Refuse,
+            None,
+        )
+        .expect("hold an unrelated key");
+    // Open before the lookup is registered: the build waits for it.
+    let older = older_transaction(&env);
+    let builds = service(&env);
+    let lookup = builds
+        .provision_label_lookup_for_change()
+        .expect("provision")
+        .expect("a new lookup");
+    let store = LocalIndexStore::new(&env.engine);
+    let def = store.label_lookup().expect("load").expect("the lookup");
+
+    // A writer of the registered lookup adds Extra: it stages only what it
+    // changes, above the commit in flight.
+    let mut txn = env.begin();
+    put(&[probe, extra], &mut txn);
+    store
+        .stage_label_postings_txn(
+            &mut txn,
+            &def,
+            1,
+            node,
+            LabelMembership::settled(&[probe]),
+            LabelMembership::settled(&[probe, extra]),
+        )
+        .expect("stage the added label");
+    commit(&mut txn).expect("relabel the node");
+    drop(txn);
+    drop(older);
+
+    let outcome = builds
+        .wait(lookup, Some(Duration::from_secs(20)))
+        .expect("wait");
+    assert!(
+        matches!(outcome, Some(IndexBuildOutcome::Published { .. })),
+        "{outcome:?}"
+    );
+    assert_eq!(
+        pending.in_flight_at(
+            held_at,
+            coordinode_storage::engine::pending::ViewScope::Deployment
+        ),
+        Some(held_at),
+        "the commit in flight landed before the build published"
+    );
+    drop(held);
+
+    let def = store.label_lookup().expect("load").expect("the lookup");
+    assert!(matches!(def.state, IndexState::Ready), "{def:?}");
+    let txn = env.begin();
+    let budget = coordinode_core::budget::QueryBudget::new(
+        coordinode_core::budget::DEFAULT_QUERY_MEMORY_LIMIT,
+    );
+    for label in [probe, extra] {
+        let mut members = Vec::new();
+        store
+            .label_members::<StoreError>(
+                &txn,
+                LabelScope {
+                    lookup: &def,
+                    shard: 1,
+                    label,
+                    interpretation: Interpretation::InForce,
+                },
+                None,
+                &budget,
+                |id| {
+                    members.push(id.as_raw());
+                    Ok(core::ops::ControlFlow::Continue(()))
+                },
+            )
+            .expect("read the postings");
+        assert_eq!(members, vec![1], "the postings of {label:?}");
+    }
+}

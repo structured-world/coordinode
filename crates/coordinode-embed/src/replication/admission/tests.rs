@@ -307,7 +307,10 @@ async fn a_bound_admitter_waits_for_its_own_namespaces_commits_only() {
                     b"held".to_vec(),
                 )],
                 Vec::new(),
-                EffectOwner::Namespace(namespace),
+                (
+                    EffectOwner::Namespace(namespace),
+                    coordinode_storage::engine::pending::Footprint::Unknown,
+                ),
                 AdmissionWait::Refuse,
                 None,
             )

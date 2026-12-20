@@ -914,6 +914,24 @@ impl StorageEngine {
         self.deployment.pin_new_snapshot(|| self.view_snapshot())
     }
 
+    /// [`Self::pin_latest_view`] for a scan of one shard's nodes: not below a
+    /// commit in flight proven to change nothing `scan` reads
+    /// ([`PendingCommits::snapshot_floor_for_scan`](crate::engine::pending::PendingCommits::snapshot_floor_for_scan)),
+    /// chosen and pinned in one step. An index build reads this way; an
+    /// ordinary read takes [`Self::pin_latest_view`].
+    pub fn pin_view_for_scan(
+        &self,
+        scan: crate::engine::pending::NodeScan<'_>,
+    ) -> (lsm_tree::SeqNo, Option<SnapshotPin>) {
+        self.deployment.pin_new_snapshot(|| {
+            self.deployment
+                .pending_commits
+                .snapshot_floor_for_scan(self.view_scope(), scan, || {
+                    self.deployment.coordinator.current_seqno()
+                })
+        })
+    }
+
     /// [`Self::pin_latest_view`] lowered to [`Self::namespace_durable_view`],
     /// for a read concern that must not see a write a crash can take back.
     pub fn pin_durable_view(&self) -> (lsm_tree::SeqNo, Option<SnapshotPin>) {

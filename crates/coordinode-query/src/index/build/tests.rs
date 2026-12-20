@@ -74,7 +74,6 @@ fn backfill(fx: &Fixture) -> Backfill<'_> {
         covered: None,
         repair: None,
         stop: None,
-        maintained_after: None,
         page_bytes: crate::index::lifecycle::DEFAULT_MAINTENANCE_PAGE_BYTES,
     }
 }

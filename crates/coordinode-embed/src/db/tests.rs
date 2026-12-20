@@ -500,32 +500,50 @@ fn a_refused_statement_resumes_on_its_own_holder_not_an_older_unrelated_one() {
 }
 
 /// An index created while an unrelated commit is in flight below it is
-/// built and published without a false conflict: the build's moves build on
-/// its record and definition as they read them now, whole and conditioned
-/// on their versions, not as of the snapshot the commit in flight holds
-/// below them. Once that commit lands, the index answers. Bug prevented: an
+/// built and published without waiting for it and without a false conflict,
+/// and holds the entry of a node written after that commit was admitted and
+/// before the index existed. The commit's one effect is a node row outside
+/// the shard the build scans, so the build reads above it. Bugs prevented: an
 /// index creation failed with "kept moving while it was being taken"
-/// whenever any commit of the deployment was slow to land.
+/// whenever any commit of the deployment was slow to land; a build that
+/// waited for every commit below it waited out its whole wait on such a
+/// commit; and a build that read below it published the index without the
+/// node.
 #[test]
 fn an_index_is_created_while_an_unrelated_commit_is_in_flight() {
     use coordinode_core::graph::types::Value;
+    use coordinode_modality::{IndexStore as _, LocalIndexStore};
     use coordinode_storage::engine::partition::Partition;
+    use coordinode_storage::engine::pending::{AdmissionWait, EffectOwner, Footprint};
 
     let dir = tempfile::tempdir().expect("tempdir");
     let mut db = Database::open(dir.path()).expect("open");
     let pending = Arc::clone(db.engine().pending_commits());
+    // One write of a node row, outside every shard's node keys, in this
+    // namespace: all of the commit's effect.
     let (held_at, unrelated) = pending
-        .admit_allocated(
+        .admit(
             || db.oracle.next().as_raw(),
             vec![(db.engine().tree_id(Partition::Node), b"unrelated".to_vec())],
             Vec::new(),
+            (
+                EffectOwner::Namespace(db.engine().namespace()),
+                Footprint::SinglePoint,
+            ),
+            AdmissionWait::Refuse,
             None,
         )
         .expect("hold an unrelated key");
+    // Committed above the commit in flight, before the index exists.
+    let rows = db
+        .execute_cypher("CREATE (n:Probe {k: 2}) RETURN id(n) AS id")
+        .expect("write the node");
+    let Some(Value::Int(id)) = rows[0].get("id").cloned() else {
+        panic!("no id in {rows:?}");
+    };
     let (outcome, finished, still_held) = std::thread::scope(|scope| {
         let create = scope.spawn(|| {
             db.execute_cypher_shared("CREATE INDEX probe_k ON :Probe(k)", None, None, None, None)
-                .map(drop)
         });
         // A guard against a hang only: the commit is released after it.
         let deadline = Instant::now() + Duration::from_secs(60);
@@ -541,7 +559,6 @@ fn an_index_is_created_while_an_unrelated_commit_is_in_flight() {
         let outcome = create.join().expect("the creating thread");
         (outcome, finished, still_held)
     });
-    assert!(outcome.is_ok(), "the index is created: {outcome:?}");
     assert!(
         finished,
         "the creation returned while the commit was in flight"
@@ -550,14 +567,55 @@ fn an_index_is_created_while_an_unrelated_commit_is_in_flight() {
         still_held,
         "the commit was still in flight when it returned"
     );
+    // Published before the commit was released, not given up on at the
+    // statement's wait.
+    let created = outcome.expect("the index is created");
+    assert_eq!(
+        created.rows[0].get("state"),
+        Some(&Value::String("READY".into())),
+        "{created:?}"
+    );
+    assert_eq!(
+        created.rows[0].get("nodes_indexed"),
+        Some(&Value::Int(1)),
+        "{created:?}"
+    );
 
-    db.execute_cypher("CREATE (:Probe {k: 1}), (:Probe {k: 2})")
+    // The node's entry is in the index itself, not found by a scan beside it.
+    let store = LocalIndexStore::new(db.engine());
+    let index = store
+        .resolve_name("probe_k")
+        .expect("resolve")
+        .expect("the index");
+    let mut txn = db.begin_catalog_txn();
+    let def = store
+        .definition_in(&mut txn, index)
+        .expect("load")
+        .expect("the definition");
+    let budget = coordinode_core::budget::QueryBudget::new(
+        coordinode_core::budget::DEFAULT_QUERY_MEMORY_LIMIT,
+    );
+    let holders: Vec<u64> = store
+        .scan_exact(&mut txn, &def, &[Value::Int(2)], &budget)
+        .expect("scan")
+        .expect("indexable")
+        .into_iter()
+        .map(coordinode_core::graph::node::NodeId::as_raw)
+        .collect();
+    assert_eq!(
+        holders,
+        vec![u64::try_from(id).expect("an id")],
+        "the node written before the index is not in it"
+    );
+    drop(txn);
+
+    db.execute_cypher("CREATE (:Probe {k: 1}), (:Probe {k: 3})")
         .expect("write through the index");
     let rows = db
-        .execute_cypher("MATCH (n:Probe) WHERE n.k = 2 RETURN n.k AS k")
+        .execute_cypher("MATCH (n:Probe) WHERE n.k = 3 RETURN n.k AS k")
         .expect("read through the index");
     assert_eq!(rows.len(), 1, "{rows:?}");
-    assert_eq!(rows[0].get("k"), Some(&Value::Int(2)));
+    assert_eq!(rows[0].get("k"), Some(&Value::Int(3)));
 }
 
 /// A statement timeout ends an ordinary read waiting for a commit still in
@@ -3349,7 +3407,10 @@ fn hold_in_flight(
             || db.oracle.next().as_raw(),
             vec![(tree, db.oracle.next().as_raw().to_be_bytes().to_vec())],
             Vec::new(),
-            owner,
+            (
+                owner,
+                coordinode_storage::engine::pending::Footprint::Unknown,
+            ),
             AdmissionWait::Refuse,
             None,
         )

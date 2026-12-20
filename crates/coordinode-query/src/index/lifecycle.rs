@@ -230,11 +230,6 @@ struct Shared {
     /// through. Kept in memory: a build no executor here holds is taken as
     /// covering nothing, which only makes a write read more.
     covered: parking_lot::Mutex<FxHashMap<GenerationId, Vec<u8>>>,
-    /// For a build registered while no transaction was open, the seqno past
-    /// which every node row was written by a writer that maintained the
-    /// index: its backfill passes those rows over without waiting to learn
-    /// it. Kept in memory; a build without one learns it by waiting.
-    maintained_after: parking_lot::Mutex<FxHashMap<GenerationId, u64>>,
     /// Set by [`IndexBuildService::shutdown`]: executors stop between pages
     /// and no new one starts.
     stopping: core::sync::atomic::AtomicBool,
@@ -681,7 +676,6 @@ impl IndexBuildService {
                 vacancy: parking_lot::Condvar::new(),
                 phases: parking_lot::Mutex::new(FxHashMap::default()),
                 covered: parking_lot::Mutex::new(FxHashMap::default()),
-                maintained_after: parking_lot::Mutex::new(FxHashMap::default()),
                 stopping: core::sync::atomic::AtomicBool::new(false),
                 executors: parking_lot::Mutex::new(Vec::new()),
                 checks: parking_lot::Mutex::new(FxHashMap::default()),
@@ -1164,9 +1158,7 @@ impl IndexBuildService {
                             .register_published(env.engine(), def.clone())
                             .map_err(|e| e.to_string())?;
                         // Registered before this boundary: a transaction
-                        // opened after it maintains the lookup. With none
-                        // opened before it still open, every row written past
-                        // it is maintained already.
+                        // opened after it maintains the lookup.
                         let engine = env.engine();
                         let boundary = engine.snapshot_boundary();
                         let quiet = engine
@@ -1176,12 +1168,6 @@ impl IndexBuildService {
                                 std::time::Duration::ZERO,
                             )
                             .is_ok();
-                        if quiet {
-                            self.shared
-                                .maintained_after
-                                .lock()
-                                .insert(def.generation, boundary);
-                        }
                         self.submit(def.generation)?;
                         // Nothing stored for the build to read: it publishes
                         // at once, so wait for it here rather than let the
@@ -1403,7 +1389,6 @@ impl Shared {
         // for it would hold up every reader of the configuration.
         let older_transactions_wait = self.config.read().older_transactions_wait;
         let page_bytes = self.config.read().maintenance_page_bytes;
-        let maintained_after = self.maintained_after.lock().get(&generation).copied();
         Ok(Backfill {
             engine: env.engine(),
             oracle: env.oracle(),
@@ -1415,7 +1400,6 @@ impl Shared {
             covered: Some(&covered),
             repair,
             stop: Some(&self.stopping),
-            maintained_after,
             page_bytes,
         }
         .run(&taken.def, &mut |txn| env.commit_page(txn)))

@@ -245,7 +245,7 @@ fn a_namespace_view_waits_for_its_own_and_shared_commits_only() {
                 || ts,
                 Vec::new(),
                 Vec::new(),
-                owner,
+                (owner, Footprint::Unknown),
                 AdmissionWait::Refuse,
                 None,
             )
@@ -294,7 +294,7 @@ fn a_namespace_bound_is_held_only_by_what_its_view_sees() {
                 || ts,
                 Vec::new(),
                 Vec::new(),
-                owner,
+                (owner, Footprint::Unknown),
                 AdmissionWait::Refuse,
                 None,
             )
