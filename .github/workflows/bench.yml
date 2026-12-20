@@ -109,9 +109,59 @@ jobs:
           echo "threads=$(jq -cn --arg s "$threads" '$s | split(",")')" >> "$GITHUB_OUTPUT"
           echo "shards=$(jq -cn --arg s "$shards" '$s | split(",")')" >> "$GITHUB_OUTPUT"
 
+  binary:
+    name: Build the bench binary
+    # Once per run, on a bench host, so every cell measures the same binary
+    # built where it runs, and no cell spends its fifteen minutes compiling.
+    needs: plan
+    if: ${{ contains(inputs.modalities || 'vector,graph,spatial,timeseries,search,document', 'vector') && inputs.high_d_dimensions == '' }}
+    runs-on:
+      - self-hosted
+      - bench
+      - Linux
+    timeout-minutes: 30
+    steps:
+      - name: Drop stale submodule credentials
+        # See the `vector` job.
+        run: |
+          for cfg in "$GITHUB_WORKSPACE"/.git/modules/*/config; do
+            [ -f "$cfg" ] || continue
+            git config --file "$cfg" --unset-all 'http.https://github.com/.extraheader' || true
+          done
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: true
+          # The proto submodule feeds coordinode-client's codegen; a stale
+          # tree left on the self-hosted runner would satisfy its sentinel.
+          submodules: recursive
+      - uses: ./.github/actions/stop-after-failure
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - name: Build the bench binary
+        # The bench crate lives in its own standalone workspace so the
+        # production Cargo.toml does not pull it in.
+        run: |
+          cargo build --release --locked --bin bench-vector-ann \
+            --manifest-path benches/vector-ann/Cargo.toml
+      - name: Keep the binary for the cells
+        uses: actions/upload-artifact@v4
+        with:
+          name: bench-binary-${{ github.event.pull_request.head.sha || github.sha }}
+          path: benches/vector-ann/target/release/bench-vector-ann
+          retention-days: 1
+          if-no-files-found: error
+      - name: Clean the build output
+        # The self-hosted runner is shared and keeps whatever a job leaves.
+        if: always()
+        run: |
+          cargo clean --manifest-path benches/vector-ann/Cargo.toml
+          cargo clean
+
   vector:
     name: Vector ${{ matrix.dataset }} threads=${{ matrix.threads }} shards=${{ matrix.shards }}
-    needs: plan
+    needs: [plan, binary]
     if: ${{ contains(inputs.modalities || 'vector,graph,spatial,timeseries,search,document', 'vector') && inputs.high_d_dimensions == '' }}
     strategy:
       # A release requires every cell. Manual sweeps can use partial results.
@@ -175,52 +225,27 @@ jobs:
           done
 
       - name: Checkout
+        # The cell builds nothing: the checkout carries the stop below. The
+        # release candidate's own revision, not the merge commit a pull
+        # request event names.
         uses: actions/checkout@v4
         with:
-          # The release candidate's own revision, not the merge commit a pull
-          # request event names: the results carry the revision they measured.
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
-          fetch-depth: 0
-          persist-credentials: true
-          # The proto submodule feeds coordinode-client's codegen. On a
-          # self-hosted runner the workdir persists between runs, so
-          # without this the stale proto/ tree from an earlier run
-          # satisfies the build.rs sentinel and the client compiles
-          # against drifted bindings.
-          submodules: recursive
+          persist-credentials: false
 
       # Called by the release qualification: a cell that would start once
       # another job of the run has failed takes no bench host time.
       - uses: ./.github/actions/stop-after-failure
 
-      - name: Set up Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        # The self-hosted runner doesn't preinstall Rust; this
-        # action puts cargo / rustc on PATH for the rest of the job.
-        # The workspace builds on current stable; no minor is pinned.
-
-      - name: Cache target
-        # Only the job's own build tree. The runner's cargo home is shared by
-        # every job running on the machine at once and keeps its registry
-        # between runs; unpacking a cached registry over it replaced source
-        # files another job was compiling at that moment.
-        uses: actions/cache@v4
+      - name: Take the run's bench binary
+        uses: actions/download-artifact@v4
         with:
-          path: |
-            target
-          key: bench-${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            bench-${{ runner.os }}-cargo-
+          name: bench-binary-${{ github.event.pull_request.head.sha || github.sha }}
+          path: target/release
 
-      - name: Build all bench binaries
-        # Bench crates live in their own standalone workspaces so the
-        # production Cargo.toml does not pull them in. Build each in
-        # place; the artefact lands inside that subdirectory's target/.
-        run: |
-          cargo build --release --locked --bin bench-vector-ann \
-            --manifest-path benches/vector-ann/Cargo.toml
-          mkdir -p target/release
-          cp benches/vector-ann/target/release/bench-vector-ann target/release/bench-vector-ann
+      - name: Make the binary runnable
+        # An artifact does not keep the executable bit.
+        run: chmod +x target/release/bench-vector-ann
 
       # ── Vector (per-commit smoke; one cell per job) ──────────
       #
@@ -497,15 +522,12 @@ jobs:
           retention-days: 90
           if-no-files-found: error
 
-      - name: Clean the build output
+      - name: Clean the cell's files
         # The self-hosted runner is shared by several repositories and keeps
-        # whatever a job leaves behind. The bench binary is built in its own
-        # workspace and copied into the root target/, so both trees go, at
-        # the end of every run, a failed one included.
+        # whatever a job leaves behind: the binary and the results go at the
+        # end of every cell, a failed one included.
         if: always()
-        run: |
-          cargo clean --manifest-path benches/vector-ann/Cargo.toml
-          cargo clean
+        run: rm -rf target bench-results
 
   probes:
     name: Vector manual probes
