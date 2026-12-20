@@ -2547,12 +2547,75 @@ fn decay_weighted_threshold_is_exact_with_an_index() {
             "CREATE (:Note {{name: '{name}', weight: {weight}, embedding: [0.8, 0.6, 0.0]}})"
         ))
         .expect("create note");
-        db.execute_cypher(&format!(
-            "MATCH (u:User {{name: 'reader'}}), (n:Note {{name: '{name}'}}) \
-             CREATE (u)-[:WROTE]->(n)"
-        ))
-        .expect("link note");
+        let linked = db
+            .execute_cypher(&format!(
+                "MATCH (u:User {{name: 'reader'}}), (n:Note {{name: '{name}'}}) \
+                 CREATE (u)-[r:WROTE]->(n) RETURN count(*) AS linked"
+            ))
+            .expect("link note");
+        assert_eq!(
+            linked
+                .first()
+                .and_then(|r| r.get("linked"))
+                .and_then(|v| v.as_int()),
+            Some(1),
+            "the note {name} and its reader are matched and linked exactly once"
+        );
     }
+
+    // Before any filter: the traversal binds both notes, each with the vector
+    // and the weight the predicate reads, on the snapshot the query reads.
+    let bound = db
+        .execute_cypher(
+            "MATCH (u:User)-[:WROTE]->(n:Note) \
+             RETURN n.name AS name, n.weight AS weight, \
+                    vector_similarity(n.embedding, [1.0, 0.0, 0.0]) AS similarity \
+             ORDER BY name",
+        )
+        .expect("unfiltered traversal");
+    let seen: Vec<(Option<String>, Option<f64>, Option<f64>)> = bound
+        .iter()
+        .map(|r| {
+            let num = |k: &str| match r.get(k) {
+                Some(coordinode_core::graph::types::Value::Float(f)) => Some(*f),
+                Some(coordinode_core::graph::types::Value::Int(i)) => Some(*i as f64),
+                _ => None,
+            };
+            (
+                r.get("name").and_then(|v| v.as_str().map(String::from)),
+                num("weight"),
+                num("similarity"),
+            )
+        })
+        .collect();
+    assert_eq!(seen.len(), 2, "both linked notes are traversed: {seen:?}");
+    for (name, weight, similarity) in &seen {
+        assert!(
+            weight.is_some() && similarity.is_some_and(|s| (s - 0.8).abs() < 1e-3),
+            "note {name:?} has a readable weight and similarity 0.8: {seen:?}"
+        );
+    }
+
+    // The scalar path: the same predicate evaluated as an ordinary filter
+    // after a projection, which no vector operator serves.
+    let scalar = db
+        .execute_cypher(
+            "MATCH (u:User)-[:WROTE]->(n:Note) \
+             WITH n, vector_similarity(n.embedding, [1.0, 0.0, 0.0]) * n.weight AS score \
+             WHERE score > 0.5 \
+             RETURN n.name",
+        )
+        .expect("scalar weighted threshold");
+    let scalar_names: Vec<String> = scalar
+        .iter()
+        .filter_map(|r| r.get("n.name"))
+        .filter_map(|v| v.as_str().map(String::from))
+        .collect();
+    assert_eq!(
+        scalar_names,
+        vec!["kept".to_string()],
+        "the scalar path keeps the weighted 0.8 only"
+    );
 
     let rows = db
         .execute_cypher(
