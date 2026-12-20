@@ -231,9 +231,29 @@ fn a_cancelled_build_withdraws_the_index_it_was_creating() {
 /// is withdrawn and the waiter is told which node holds the value.
 #[test]
 fn a_duplicate_withdraws_a_new_unique_index() {
+    use coordinode_storage::engine::partition::Partition;
+    use coordinode_storage::engine::pending::{AdmissionWait, EffectOwner, Footprint};
+
     let env = env();
     env.put_user(1, "same@x");
     env.put_user(2, "same@x");
+    // An unrelated commit in flight below the index's publication, to the
+    // build's end: one write of a node row outside every shard.
+    let (_, unrelated) = env
+        .engine
+        .pending_commits()
+        .admit(
+            || env.oracle.as_ref().expect("an oracle").next().as_raw(),
+            vec![(env.engine.tree_id(Partition::Node), b"unrelated".to_vec())],
+            Vec::new(),
+            (
+                EffectOwner::Namespace(env.engine.namespace()),
+                Footprint::SinglePoint,
+            ),
+            AdmissionWait::Refuse,
+            None,
+        )
+        .expect("hold an unrelated key");
     let def = env.admit(
         IndexDescriptor::btree("user_email", "User", "email").unique(),
         BuildFailure::Withdraw,
@@ -242,6 +262,7 @@ fn a_duplicate_withdraws_a_new_unique_index() {
 
     builds.submit(def.generation).expect("submit");
     let outcome = builds.wait(def.generation, None).expect("wait");
+    drop(unrelated);
 
     assert!(
         matches!(
@@ -260,6 +281,15 @@ fn a_duplicate_withdraws_a_new_unique_index() {
     );
     assert!(env.stored(&def).is_none());
     assert!(env.holders(&def, "same@x").is_empty());
+    // Its name goes with it: the withdrawal read the binding the
+    // publication wrote, above the commit that was in flight.
+    assert_eq!(
+        LocalIndexStore::new(&env.engine)
+            .resolve_name("user_email")
+            .expect("resolve"),
+        None,
+        "the withdrawn index kept its name"
+    );
 }
 
 /// A rebuild the stored data refuses keeps its index, failed: the index
