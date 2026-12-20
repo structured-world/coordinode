@@ -1271,6 +1271,87 @@ async fn a_schema_rebuilt_from_a_checkpoint_keeps_the_replayed_ceilings() {
     }
 }
 
+/// A member's seat follows the membership its state machine installs: none
+/// before a membership names it, seated once one binds its number to its own
+/// identity, unseated when it is removed and while the number is bound to
+/// another identity (a replacement under the same number), and read again
+/// from the stored membership when the store reopens. The seat is what a routed client
+/// command is admitted by, so a member removed or not yet joined runs none.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_membership_seat_follows_the_installed_membership() {
+    use openraft::entry::RaftEntry;
+    let identity = |name: &str| {
+        crate::member::MemberIdentity::from(&coordinode_wire::peer::PeerIdentity::Spiffe(
+            coordinode_wire::peer::SpiffeId::parse(&format!("spiffe://td.test/{name}"))
+                .expect("id"),
+        ))
+    };
+    let membership = |members: &[(u64, &str)]| {
+        openraft::Membership::new(
+            vec![members.iter().map(|(id, _)| *id).collect()],
+            members
+                .iter()
+                .map(|(id, name)| {
+                    (
+                        *id,
+                        MemberNode::new(format!("http://node-{id}"), Some(identity(name))),
+                    )
+                })
+                .collect::<std::collections::BTreeMap<_, _>>(),
+        )
+        .expect("a uniform configuration")
+    };
+    let dir = tempfile::tempdir().expect("tempdir");
+    let engine = open_dir(dir.path());
+    let mut log = LogStore::open(Arc::clone(&engine)).unwrap();
+    let seat = MembershipSeat::new(2, identity("b"));
+    let mut sm = CoordinodeStateMachine::new(Arc::clone(&engine))
+        .expect("open")
+        .with_seat(Arc::clone(&seat));
+    assert!(!seat.seated(), "no membership installed yet");
+
+    let steps = [
+        (vec![(1, "a")], false, "a membership without node 2"),
+        (
+            vec![(1, "a"), (2, "b")],
+            true,
+            "node 2 bound to its own identity",
+        ),
+        (vec![(1, "a")], false, "node 2 removed"),
+        (
+            vec![(1, "a"), (2, "c")],
+            false,
+            "node 2 given to another identity",
+        ),
+    ];
+    for (index, (members, seated, why)) in (0u64..).zip(steps) {
+        let entry = Entry::new_membership(log_id(1, index), membership(&members));
+        append_durable(&mut log, vec![entry.clone()]).await;
+        apply_entries(&mut sm, vec![entry]).await;
+        assert_eq!(seat.seated(), seated, "{why}");
+    }
+
+    drop(sm);
+    drop(log);
+    engine.persist().expect("persist");
+    drop(engine);
+    let engine = open_dir(dir.path());
+    let _log = LogStore::open(Arc::clone(&engine)).unwrap();
+    // On the same stored membership, the removed identity is not seated and
+    // the one now holding the number is.
+    let removed = MembershipSeat::new(2, identity("b"));
+    let holding = MembershipSeat::new(2, identity("c"));
+    let sm = CoordinodeStateMachine::new(Arc::clone(&engine))
+        .expect("reopen")
+        .with_seat(Arc::clone(&removed));
+    assert!(!removed.seated(), "the removed identity after reopen");
+    drop(sm);
+    let _sm = CoordinodeStateMachine::new(Arc::clone(&engine))
+        .expect("reopen")
+        .with_seat(Arc::clone(&holding));
+    assert!(holding.seated(), "the stored membership seats its holder");
+}
+
 /// A proposal handed over again after its first attempt got no answer in
 /// time sits in the log twice. Its apply skips the repeat and marks that unit
 /// as one that took no effect, so a reader of the raw log delivers the

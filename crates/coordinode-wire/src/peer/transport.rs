@@ -25,8 +25,16 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tonic::codegen::http;
 
-use super::context::{InboundAuth, SecurityContext};
+use super::context::SecurityContext;
 use super::verify::{PeerError, PeerIdentity, PeerRole, VerifiedPeer};
+
+/// The server name a member sends when it dials a peer: on a port shared with
+/// clients it selects the inter-node profile, any other name or none selects
+/// the client profile (RFC 6066 §3). Under `.invalid` (RFC 6761 §6.4) it never
+/// resolves and names no host a client could mean. It selects a configuration
+/// only: the inter-node profile still requires a node identity, and the
+/// dialing member checks the peer's identity, not this name.
+pub const PEER_SERVER_NAME: &str = "peer.coordinode.invalid";
 
 /// A peer to dial: where to find it and who it must prove to be.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -430,20 +438,14 @@ async fn connect_tls(
 ) -> io::Result<Guarded<tokio_rustls::client::TlsStream<TcpStream>>> {
     let tcp = TcpStream::connect(authority).await?;
     session_options(&tcp, keepalive)?;
-    // The name is a hint for a listener that serves several names; the
-    // identity check does not read it.
-    let host = authority
-        .rsplit_once(':')
-        .map_or(authority, |(host, _)| host)
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .to_owned();
-    let name = ServerName::try_from(host)
-        .or_else(|_| ServerName::try_from("peer.invalid"))
+    // The name selects the peer's inter-node profile on a port it shares
+    // with clients; the identity check does not read it.
+    let name = ServerName::try_from(PEER_SERVER_NAME)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     let tls = tokio_rustls::TlsConnector::from(config)
         .connect(name, tcp)
         .await?;
+    negotiated_h2(tls.get_ref().1.alpn_protocol())?;
     let chain = tls
         .get_ref()
         .1
@@ -488,6 +490,11 @@ pub struct PeerConnectInfo {
     pub remote: Option<SocketAddr>,
     /// The node the connection authenticated as, `None` for a client.
     pub node: Option<Arc<AuthenticatedPeer>>,
+    /// A client's TLS connection, with the certificates the client profile
+    /// verified, as tonic describes a TLS connection; `None` for a node or a
+    /// plain-text client. A server puts it where `Request::peer_certs` reads.
+    pub client_tls:
+        Option<tonic::transport::server::TlsConnectInfo<tonic::transport::server::TcpConnectInfo>>,
 }
 
 /// The node connections a listener has accepted and that are still open,
@@ -620,10 +627,17 @@ impl tonic::transport::server::Connected for InboundStream {
             Self::Node(stream, remote, _) => PeerConnectInfo {
                 remote: *remote,
                 node: Some(Arc::clone(&stream.peer)),
+                client_tls: None,
             },
-            Self::ClientTls(_, remote) | Self::ClientPlain(_, remote) => PeerConnectInfo {
+            Self::ClientTls(stream, remote) => PeerConnectInfo {
                 remote: *remote,
                 node: None,
+                client_tls: Some(tonic::transport::server::Connected::connect_info(stream)),
+            },
+            Self::ClientPlain(_, remote) => PeerConnectInfo {
+                remote: *remote,
+                node: None,
+                client_tls: None,
             },
         }
     }
@@ -678,18 +692,75 @@ impl AsyncWrite for InboundStream {
     }
 }
 
+/// How a port shared with clients serves them; nodes reach the same port
+/// under the inter-node profile.
+#[derive(Clone)]
+pub enum ClientProfile {
+    /// Clients in plain text: no server certificate is configured for them,
+    /// so a client offering TLS is refused. Never a node: an inter-node
+    /// service finds no node identity on such a connection.
+    Plaintext,
+    /// Clients over TLS under this server configuration, built from the
+    /// client certificate and client trust, never from the node identity.
+    Tls(Arc<rustls::ServerConfig>),
+}
+
+impl fmt::Debug for ClientProfile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Plaintext => f.write_str("Plaintext"),
+            Self::Tls(_) => f.write_str("Tls"),
+        }
+    }
+}
+
 /// How a listener accepts connections.
 #[derive(Debug, Clone)]
 pub struct Accept {
-    /// Who may present a certificate, and how it is judged.
-    pub inbound: InboundAuth,
-    /// Whether a client may connect in plain text. Never a node: an
-    /// inter-node service finds no node identity on such a connection.
-    pub plaintext_clients: bool,
+    /// The client profile of a port shared with clients; `None` for a
+    /// listener only nodes reach.
+    pub clients: Option<ClientProfile>,
     /// How long an accepted connection has to complete its TLS handshake.
     pub handshake_timeout: Duration,
     /// Keepalive probing of an accepted connection that sits idle.
     pub keepalive: Keepalive,
+}
+
+/// The server configurations a listener selects between from the ClientHello.
+struct Profiles {
+    /// The inter-node profile; `None` on a server with no node identity.
+    nodes: Option<Arc<rustls::ServerConfig>>,
+    clients: Option<ClientProfile>,
+}
+
+/// Which configuration a ClientHello selects.
+enum Selected {
+    Node(Arc<rustls::ServerConfig>),
+    Client(Arc<rustls::ServerConfig>),
+}
+
+impl Profiles {
+    /// The configuration for a ClientHello naming `server_name`: the reserved
+    /// peer name selects the inter-node profile, anything else the client
+    /// profile (RFC 6066 §3). A listener only nodes reach serves every
+    /// connection under the inter-node profile, which then requires the node
+    /// identity anyway.
+    fn select(&self, server_name: Option<&str>) -> io::Result<Selected> {
+        let peer = server_name.is_some_and(|name| name.eq_ignore_ascii_case(PEER_SERVER_NAME));
+        match (&self.nodes, &self.clients) {
+            (Some(nodes), None) => Ok(Selected::Node(Arc::clone(nodes))),
+            (Some(nodes), Some(_)) if peer => Ok(Selected::Node(Arc::clone(nodes))),
+            (_, Some(ClientProfile::Tls(clients))) => Ok(Selected::Client(Arc::clone(clients))),
+            (_, Some(ClientProfile::Plaintext)) => Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "TLS from a client on a port that serves clients in plain text",
+            )),
+            (None, None) => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a listener with neither a node nor a client profile",
+            )),
+        }
+    }
 }
 
 /// Connections whose handshake has completed and the server has not taken
@@ -728,24 +799,38 @@ pub fn session_options(tcp: &TcpStream, keepalive: Keepalive) -> io::Result<()> 
     sock.set_tcp_keepalive(&probing)
 }
 
-/// The connections arriving on `listener`, each authenticated under
-/// `context` as `accept` says, for `Server::serve_with_incoming`. A
-/// connection that fails its handshake is dropped and logged; the stream
-/// never ends on its own, and dropping it stops accepting and releases the
-/// listener.
+/// The connections arriving on `listener`, for `Server::serve_with_incoming`:
+/// nodes authenticated under `context`'s inter-node profile, clients under
+/// `accept`'s client profile, each connection's profile selected from its
+/// ClientHello. A server with no node identity passes no `context` and serves
+/// clients only. A connection that fails its handshake is dropped and logged;
+/// the stream never ends on its own, and dropping it stops accepting and
+/// releases the listener.
 ///
 /// # Errors
 ///
-/// The server TLS configuration cannot be built.
+/// The inter-node server configuration cannot be built, or the listener has
+/// neither a node identity nor a client profile.
 pub fn incoming(
     listener: TcpListener,
-    context: &Arc<SecurityContext>,
+    context: Option<&Arc<SecurityContext>>,
     accept: Accept,
 ) -> Result<Incoming, rustls::Error> {
-    let config = Arc::new(context.server_config(accept.inbound.clone())?);
-    let acceptor = tokio_rustls::TlsAcceptor::from(config);
+    let nodes = match context {
+        Some(context) => Some(Arc::new(context.server_config()?)),
+        None => None,
+    };
+    if nodes.is_none() && accept.clients.is_none() {
+        return Err(rustls::Error::General(
+            "a listener with neither a node identity nor a client profile".into(),
+        ));
+    }
+    let profiles = Arc::new(Profiles {
+        nodes,
+        clients: accept.clients.clone(),
+    });
     let (tx, rx) = tokio::sync::mpsc::channel(ACCEPT_QUEUE);
-    let context = Arc::clone(context);
+    let context = context.map(Arc::clone);
     let nodes = NodeConnections::default();
     let accepted_nodes = nodes.clone();
     let task = tokio::spawn(async move {
@@ -765,20 +850,13 @@ pub fn incoming(
                 }
             };
             let tx = tx.clone();
-            let acceptor = acceptor.clone();
-            let context = Arc::clone(&context);
-            let plaintext = accept.plaintext_clients;
+            let profiles = Arc::clone(&profiles);
+            let context = context.clone();
             let bound = accept.handshake_timeout;
             let keepalive = accept.keepalive;
             let nodes = accepted_nodes.clone();
             tokio::spawn(async move {
-                let handshake = authenticate(
-                    tcp,
-                    (remote, keepalive),
-                    &acceptor,
-                    context,
-                    (plaintext, &nodes),
-                );
+                let handshake = authenticate(tcp, (remote, keepalive), &profiles, context, &nodes);
                 match tokio::time::timeout(bound, handshake).await {
                     Ok(Ok(Some(stream))) => {
                         // A closed queue means the server stopped.
@@ -799,17 +877,32 @@ pub fn incoming(
     Ok(Incoming { rx, task, nodes })
 }
 
-/// Authenticate one accepted connection; `None` for a node connection that
-/// arrived once `nodes` were closed, which is closed rather than served.
+/// HTTP/2 over TLS is spoken only once ALPN selected `h2` (RFC 9113 §3.2);
+/// rustls lets a handshake without ALPN complete, so a gRPC connection
+/// checks the outcome before it carries any frame.
+fn negotiated_h2(protocol: Option<&[u8]>) -> io::Result<()> {
+    if protocol == Some(b"h2".as_slice()) {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "the TLS handshake did not negotiate h2",
+        ))
+    }
+}
+
+/// Authenticate one accepted connection under the profile its ClientHello
+/// selects; `None` for a node connection that arrived once `nodes` were
+/// closed, which is closed rather than served.
 async fn authenticate(
     tcp: TcpStream,
     (remote, keepalive): (SocketAddr, Keepalive),
-    acceptor: &tokio_rustls::TlsAcceptor,
-    context: Arc<SecurityContext>,
-    (plaintext_clients, nodes): (bool, &NodeConnections),
+    profiles: &Profiles,
+    context: Option<Arc<SecurityContext>>,
+    nodes: &NodeConnections,
 ) -> io::Result<Option<InboundStream>> {
     session_options(&tcp, keepalive)?;
-    if plaintext_clients {
+    if matches!(profiles.clients, Some(ClientProfile::Plaintext)) {
         let mut first = [0u8; 1];
         let read = tcp.peek(&mut first).await?;
         if read == 0 {
@@ -819,16 +912,31 @@ async fn authenticate(
             return Ok(Some(InboundStream::ClientPlain(tcp, Some(remote))));
         }
     }
-    let tls = acceptor.accept(tcp).await?;
-    let chain = tls.get_ref().1.peer_certificates().map(<[_]>::to_vec);
-    let is_node = chain
-        .as_ref()
-        .and_then(|chain| chain.first())
-        .is_some_and(|leaf| context.claims_node_identity(leaf));
-    match chain {
-        // The handshake verified it as a node already; verifying again
-        // here yields the identity the connection carries.
-        Some(chain) if is_node => {
+    let start =
+        tokio_rustls::LazyConfigAcceptor::new(rustls::server::Acceptor::default(), tcp).await?;
+    match profiles.select(start.client_hello().server_name())? {
+        Selected::Client(config) => {
+            let tls = start.into_stream(config).await?;
+            negotiated_h2(tls.get_ref().1.alpn_protocol())?;
+            Ok(Some(InboundStream::ClientTls(tls, Some(remote))))
+        }
+        Selected::Node(config) => {
+            let tls = start.into_stream(config).await?;
+            negotiated_h2(tls.get_ref().1.alpn_protocol())?;
+            let context = context.ok_or_else(|| {
+                io::Error::new(io::ErrorKind::PermissionDenied, "no node identity to admit")
+            })?;
+            // The inter-node profile requires a certificate, so a completed
+            // handshake has one; verifying it again here yields the identity
+            // the connection carries.
+            let chain = tls
+                .get_ref()
+                .1
+                .peer_certificates()
+                .map(<[_]>::to_vec)
+                .ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::PermissionDenied, "no node certificate")
+                })?;
             let peer = AuthenticatedPeer::establish(context, chain, PeerRole::Client)
                 .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, e))?;
             let Some(registration) = nodes.register(tls.get_ref().0)? else {
@@ -840,7 +948,6 @@ async fn authenticate(
                 registration,
             )))
         }
-        _ => Ok(Some(InboundStream::ClientTls(tls, Some(remote)))),
     }
 }
 

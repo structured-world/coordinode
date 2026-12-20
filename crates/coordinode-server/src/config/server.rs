@@ -595,21 +595,24 @@ pub struct ServerConfig {
     /// unguarded for sub-128 KiB messages); raise on a bandwidth-constrained link
     /// (db4 geo).
     pub wire_compression_level: i32,
-    /// Path to the node's TLS certificate (PEM). Set together with [`Self::tls_key`]
-    /// to serve inter-node + client gRPC over TLS; unset = plaintext (dev).
+    /// Path to the client TLS certificate (PEM): what clients see on the gRPC
+    /// and REST ports, standalone or clustered, independent of
+    /// [`Self::node_identity`]. Set together with [`Self::tls_key`] to serve
+    /// clients over TLS 1.3; unset = plaintext (dev).
     pub tls_cert: Option<String>,
-    /// Path to the node's TLS private key (PEM). Required when `tls_cert` is set.
+    /// Path to the client TLS private key (PEM), the certificate's. Required
+    /// when `tls_cert` is set.
     pub tls_key: Option<String>,
-    /// Path to the CA certificate (PEM) verifying peers — trusted by clients to
-    /// verify the server and (with `tls_require_client_auth`) by the server to
-    /// verify connecting nodes for mTLS.
+    /// Path to the CA certificate (PEM) that issues client certificates,
+    /// verified by the server on client connections. Needs `tls_cert`.
     pub tls_ca: Option<String>,
-    /// Require + verify a client certificate (mutual TLS) on incoming
-    /// connections. Needs `tls_ca`. Default false.
+    /// Require + verify a client certificate (mutual TLS) on incoming client
+    /// connections. Needs `tls_ca` and `tls_cert`. Default false.
     pub tls_require_client_auth: bool,
-    /// The node's inter-node identity; required with `peers`. In a cluster
-    /// the gRPC port presents this certificate to clients as well, so
-    /// `tls_cert` / `tls_key` are refused there.
+    /// The node's inter-node identity; required with `peers`. Only members
+    /// are admitted under it (its certificate itself is public to anyone
+    /// naming the reserved peer server name); clients are served under
+    /// [`Self::tls_cert`].
     pub node_identity: Option<NodeIdentitySettings>,
     /// How long a dial to a peer may take, TCP and TLS together, in
     /// milliseconds (`None` = 5000).

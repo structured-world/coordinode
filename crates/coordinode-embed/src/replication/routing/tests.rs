@@ -1500,7 +1500,7 @@ async fn every_command_of_an_open_session_is_admitted_again() {
     let executor = Arc::new(Scripted::default());
     *executor.answer.lock().unwrap() = Some(Script::Rows(RoutedAnswer::default()));
     let router = serve_handler(
-        CommandRoutingHandler::new(Arc::clone(&executor)).admitting(scripted_admission),
+        CommandRoutingHandler::new(Arc::clone(&executor)).admitting(Arc::new(scripted_admission)),
     )
     .await;
     router.execute(statement(None)).await.expect("admitted");
@@ -1842,6 +1842,56 @@ async fn wait_until_queued<T: std::fmt::Debug>(
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     pending
+}
+
+/// A command admitted on arrival that then waits for a slot is admitted again
+/// when the slot comes: once the admission was withdrawn meanwhile (this
+/// member's removal installed, the caller's credential gone), it never
+/// reaches the executor, and the slot and the waiting place go back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_queued_command_is_admitted_again_before_it_starts() {
+    let executor = Arc::new(Scripted::default());
+    *executor.answer.lock().unwrap() = Some(Script::Rows(RoutedAnswer::default()));
+    let one = SlotCount::new(1).expect("one slot");
+    let slots = CommandSlots::new(one, one, 1);
+    let admitted = Arc::new(AtomicBool::new(true));
+    let admission = Arc::clone(&admitted);
+    let router = serve_handler(
+        CommandRoutingHandler::new(Arc::clone(&executor))
+            .sharing(slots.clone())
+            .admitting(Arc::new(move |_| {
+                if admission.load(Ordering::Acquire) {
+                    Ok(())
+                } else {
+                    Err(Status::failed_precondition("removed"))
+                }
+            })),
+    )
+    .await;
+    let local = slots
+        .take()
+        .expect("a local command holds the member's one slot");
+    let waiting = router.clone();
+    let pending = tokio::spawn(async move { waiting.execute(statement(None)).await });
+    let pending = wait_until_queued(&slots, pending).await;
+
+    admitted.store(false, Ordering::Release);
+    drop(local);
+    tokio::time::timeout(Duration::from_secs(10), pending)
+        .await
+        .expect("answered once the slot came")
+        .expect("task")
+        .expect_err("no longer admitted when its slot came");
+    assert!(
+        executor.statements.lock().unwrap().is_empty(),
+        "it never reached the executor"
+    );
+    assert_eq!(
+        slots.waiting_places_free(),
+        1,
+        "the waiting place went back"
+    );
+    assert!(slots.take().is_some(), "the slot went back");
 }
 
 /// A routed command that finds the member's slots taken waits for one there,

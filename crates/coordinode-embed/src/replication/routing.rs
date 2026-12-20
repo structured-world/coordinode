@@ -613,9 +613,10 @@ const REFUSED_DEADLINE: &str = "deadline";
 const REFUSED_CANCELLED: &str = "cancelled";
 
 /// Decides, before each command of a session, whether the connection it
-/// arrived on may still route commands here.
-pub type CommandAdmission = fn(Option<&PeerConnectInfo>) -> Result<(), Status>;
-
+/// arrived on may still route commands here, and whether this member may
+/// still execute them.
+pub type CommandAdmission =
+    Arc<dyn Fn(Option<&PeerConnectInfo>) -> Result<(), Status> + Send + Sync>;
 /// The service a member serves its peers the commands they route with.
 pub struct CommandRoutingHandler<E> {
     executor: Arc<E>,
@@ -1080,7 +1081,7 @@ impl<E: CommandExecutor> ServedSession<E> {
         }
         // A credential that expired or was withdrawn since the session
         // opened stops the commands that come after it.
-        if let Some(admit) = self.admit
+        if let Some(admit) = &self.admit
             && let Err(status) = admit(self.connection.as_ref())
         {
             self.commands
@@ -1149,7 +1150,16 @@ impl<E: CommandExecutor> ServedSession<E> {
             .and_then(|left| std::time::Instant::now().checked_add(left));
         match self.slots.claim() {
             Some(Claim::Ready(slot)) => self.commands.run(call, command, slot, None, until),
-            Some(Claim::Waiting(wait)) => self.commands.run_after(call, command, wait, until),
+            Some(Claim::Waiting(wait)) => {
+                // Admitted again once the slot comes: what changed while the
+                // command waited (this member's removal, the caller's
+                // credential) stops it before it starts.
+                let readmit = self.admit.clone().map(|admit| {
+                    let connection = self.connection.clone();
+                    move || admit(connection.as_ref())
+                });
+                self.commands.run_after(call, command, wait, until, readmit);
+            }
             None => self.commands.refuse(
                 call,
                 REFUSED_BUSY,
@@ -1199,14 +1209,16 @@ impl<E: CommandExecutor> SessionCommands<E> {
 
     /// Wait on the runtime for the slot `wait` gives until `until`, `call`
     /// registered meanwhile so a Cancel or the session's end stops the wait;
-    /// then run `command` in it. A command that gets none is refused, saying
-    /// why: it did not run.
+    /// then, once `readmit` admits it again, run `command` in it. A command
+    /// that gets no slot, or is no longer admitted, is refused, saying why:
+    /// it did not run.
     fn run_after(
         &self,
         call: u64,
         command: Command,
         wait: SlotWait,
         until: Option<std::time::Instant>,
+        readmit: Option<impl FnOnce() -> Result<(), Status> + Send + 'static>,
     ) {
         let Some((cancel, credit)) = self.register(call) else {
             return;
@@ -1215,7 +1227,16 @@ impl<E: CommandExecutor> SessionCommands<E> {
         tokio::spawn(async move {
             let slot = wait.slot_unless(until, cancel.thrown()).await;
             match slot {
-                Ok(slot) => commands.run(call, command, slot, Some((cancel, credit)), until),
+                Ok(slot) => {
+                    if let Some(Err(status)) = readmit.map(|readmit| readmit()) {
+                        // The slot goes back as it drops; the call was never run.
+                        drop(slot);
+                        commands.running.lock().remove(&call);
+                        commands.refuse(call, "admission", status.message().to_owned());
+                        return;
+                    }
+                    commands.run(call, command, slot, Some((cancel, credit)), until);
+                }
                 Err(failed) => {
                     commands.running.lock().remove(&call);
                     let (reason, message) = match failed.end() {
@@ -1433,7 +1454,7 @@ impl<E: CommandExecutor> CommandRoutingService for CommandRoutingHandler<E> {
         let connection = request.extensions().get::<PeerConnectInfo>().cloned();
         let (replies, answers) = Replies::new(self.session_replies);
         let session = ServedSession {
-            admit: self.admit,
+            admit: self.admit.clone(),
             connection,
             slots: self.slots.session(),
             commands: SessionCommands {

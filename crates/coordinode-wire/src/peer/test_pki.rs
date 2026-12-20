@@ -95,23 +95,42 @@ pub(crate) fn sid(s: &str) -> PeerIdentity {
     PeerIdentity::Spiffe(SpiffeId::parse(s).expect("id"))
 }
 
-/// A client configuration presenting `identity` if given and accepting any
-/// server: the shared-port cases test the server's decision about the
-/// client only.
-pub(crate) fn client_with_server_name(
-    roots: rustls::RootCertStore,
+/// What a test client offers in its ClientHello.
+pub(crate) struct Offer {
+    /// The protocol versions offered.
+    pub(crate) versions: &'static [&'static rustls::SupportedProtocolVersion],
+    /// The ALPN protocols offered; empty sends no ALPN extension.
+    pub(crate) alpn: Vec<Vec<u8>>,
+}
+
+impl Offer {
+    /// What a gRPC client offers: the provider's default versions and `h2`.
+    pub(crate) fn grpc() -> Self {
+        Self {
+            versions: rustls::DEFAULT_VERSIONS,
+            alpn: vec![b"h2".to_vec()],
+        }
+    }
+}
+
+/// A client configuration presenting `identity` if given, offering `offer`,
+/// and accepting any server: the shared-port cases test the server's decision
+/// about the client only, so no refusal comes from the client's own checks.
+pub(crate) fn client_offering(
     identity: Option<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)>,
+    offer: Offer,
 ) -> rustls::ClientConfig {
     let builder = rustls::ClientConfig::builder_with_provider(provider())
-        .with_safe_default_protocol_versions()
+        .with_protocol_versions(offer.versions)
         .expect("versions")
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(AcceptAnyServer));
-    let _ = roots;
-    match identity {
+    let mut config = match identity {
         Some((chain, key)) => builder.with_client_auth_cert(chain, key).expect("cert"),
         None => builder.with_no_client_auth(),
-    }
+    };
+    config.alpn_protocols = offer.alpn;
+    config
 }
 
 /// A test client's verifier that does not check the server.

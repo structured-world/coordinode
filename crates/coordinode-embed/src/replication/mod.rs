@@ -1077,13 +1077,20 @@ impl Member {
         use coordinode_raft::cluster::admission::nodes_only;
         use tonic::service::interceptor::InterceptedService;
 
-        if self.handler.is_none() || self.node.admission().is_none() {
+        let (Some(_), Some(admission)) = (&self.handler, self.node.admission()) else {
             return false;
-        }
+        };
+        // Each command: the connection still proves a node identity, and this
+        // member is still seated in the membership it installed.
+        let admission = Arc::clone(admission);
+        let admit: routing::CommandAdmission = Arc::new(move |info| {
+            coordinode_raft::cluster::admission::node_admitted(info)?;
+            admission.admit_routed_command()
+        });
         routes.add_service(InterceptedService::new(
             routing::CommandRoutingHandler::limited(executor, self.routing)
                 .sharing(self.command_slots.clone())
-                .admitting(coordinode_raft::cluster::admission::node_admitted)
+                .admitting(admit)
                 .into_service(routing::MAX_ROUTED_MESSAGE),
             nodes_only,
         ));
@@ -1218,10 +1225,9 @@ impl ReplicatedDatabase {
             local_addr = bound.local_addr().ok();
             let incoming = coordinode_wire::peer::incoming(
                 bound,
-                security,
+                Some(security),
                 coordinode_wire::peer::Accept {
-                    inbound: coordinode_wire::peer::InboundAuth::NodeOnly,
-                    plaintext_clients: false,
+                    clients: None,
                     handshake_timeout: timeouts.handshake,
                     keepalive: timeouts.keepalive,
                 },

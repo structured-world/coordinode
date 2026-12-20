@@ -69,9 +69,9 @@ apply when neither the config file nor a flag sets the value.
 | `--data` | `./data` | Data directory. Holds the storage engine state. |
 | `--peers` | (none) | Comma-separated peer addresses, for example `node2:7080,node3:7080`. Presence enables Raft consensus, and then the node needs a `node_identity` (see [Node identity](#node-identity)). |
 | `--nofile` | hard limit | Open-file-descriptor soft limit requested at startup. Unset raises the soft limit to the hard limit. Unix only. |
-| `--tls-cert` / `--tls-key` | (none) | PEM paths to a standalone server's TLS certificate and private key. Set both to serve client gRPC over TLS (pure-Rust crypto, no C FFI); unset = plaintext (single-host dev). Refused with `--peers`: a cluster member's port presents its `node_identity` certificate to clients too. |
-| `--tls-ca` | (none) | PEM path to the CA that issues client certificates. The server verifies a client certificate against it; with `--peers`, a client may connect presenting none unless `--tls-require-client-auth` is set. Nodes are never verified against it: they prove their node identity. |
-| `--tls-require-client-auth` | `false` | Require and verify a client certificate (mutual TLS) on incoming client connections, and refuse plain text. Needs `--tls-ca`. |
+| `--tls-cert` / `--tls-key` | (none) | PEM paths to the certificate and private key clients see on the gRPC and REST ports, on a standalone server and on a cluster member alike (the client TLS profile; pure-Rust crypto, no C FFI). Set both to serve clients over TLS 1.3 only; unset = plaintext (single-host dev). Independent of `node_identity`, under which only members are admitted. |
+| `--tls-ca` | (none) | PEM path to the CA that issues client certificates. The server verifies a client certificate against it; a client may connect presenting none unless `--tls-require-client-auth` is set. Needs `--tls-cert`. Members are never verified against it: they prove their node identity. |
+| `--tls-require-client-auth` | `false` | Require and verify a client certificate (mutual TLS) on incoming client connections. Needs `--tls-ca` and `--tls-cert`. |
 
 ### Config-file-only settings (no CLI flag)
 
@@ -267,27 +267,37 @@ The REST proxy only transcodes requests and forwards credentials to the database
 It does not install a JWT verifier or independently authorize requests. Its TLS
 connections use the same provider selected by the embedding host.
 
-The REST port (`rest_addr`) runs under the TLS settings of the gRPC port; it has
-none of its own. On a standalone server with `tls_cert` and `tls_key` it serves
-HTTPS only, presenting that certificate, and with `tls_require_client_auth` it
-requires a client certificate from `tls_ca`, as the gRPC port does. On a node
-with peers it presents the node certificate, as the last reload left it, and
-serves HTTPS with client certificates required when `tls_require_client_auth`
-is set; otherwise it serves plain HTTP, as the gRPC port then admits
-plain-text clients. A certificate naming a node identity is never accepted
-there as a client certificate. The REST port serves transcoded HTTP only:
-native gRPC and gRPC-Web sent to it are refused with `UNIMPLEMENTED`, and are
-served on the gRPC port. Its calls run under the gRPC port's
-`request_timeout_secs` and `max_connections`, and it stops within the same
-`shutdown_grace_secs` window.
+`tls_cert`, `tls_key`, `tls_ca` and `tls_require_client_auth` make up the
+client TLS profile. It serves applications on the gRPC port and on the REST
+port (`rest_addr`), on a standalone server and on every member of a cluster
+alike, and it is independent of the node identity members prove to each other
+(see [Node identity](#node-identity)): neither takes its certificate, key or
+trust anchors from the other's settings, so renewing a node identity never
+changes the certificate clients verify, and replacing the client certificate
+never changes inter-node trust. Give `tls_cert` the DNS names or IP addresses
+your applications connect to. An operator may issue client and node
+certificates from one CA; the profiles still stay apart.
 
-The server refuses to start, before it binds a port or opens its store, when
-`tls_cert` is set without `tls_key` or the reverse, when the key is not of a
-supported local identity algorithm, or when `tls_require_client_auth` is set
-with no server identity to verify clients under (neither `tls_cert` and
-`tls_key` on a standalone server nor `node_identity` on a node with peers).
-`tls_ca` is read once at startup; replacing that file takes effect on the next
-start.
+With `tls_cert` and `tls_key` set, both ports serve TLS only, TLS 1.3 only,
+whether or not a client presents a certificate of its own; HTTP/2 over TLS is
+spoken only once ALPN selected `h2`. With `tls_ca`, client certificates are
+verified against it, and with `tls_require_client_auth` a client without a
+valid one is refused. Without `tls_cert`, clients connect in plain text, on a
+standalone server and on a member alike. A certificate naming a node identity
+is never accepted as a client certificate. The REST port serves transcoded
+HTTP only, and native gRPC is served on the gRPC port: native gRPC sent to the
+REST port is refused with `UNIMPLEMENTED`. Its calls run under the gRPC
+port's `request_timeout_secs` and `max_connections`, and it stops within the
+same `shutdown_grace_secs` window.
+
+The server refuses to start, before it binds a port, opens its store or joins
+a cluster, when `tls_cert` is set without `tls_key` or the reverse, when the
+key is not of a supported local identity algorithm, when the key is not the
+certificate's, when `tls_ca` cannot be read or holds no usable CA, or when
+`tls_ca` or `tls_require_client_auth` is set without `tls_cert` and
+`tls_key`. The node identity never stands in for the client certificate.
+`tls_cert`, `tls_key` and `tls_ca` are read once at startup; replacing those
+files takes effect on the next start.
 
 There is no "skip verification" switch: a client certificate is always verified
 against `--tls-ca`, which is the trust root. For a single self-signed server
@@ -333,18 +343,26 @@ told apart, and the second is refused. The first member of a cluster leaves
 (a standalone server records one on its first start). A node configured with a
 deployment its store does not belong to refuses to start and names both.
 
-The gRPC port serves clients and nodes alike and presents the node certificate
-to both; give the certificate the DNS names clients verify the server by, as
-X.509-SVIDs may carry. A connection is a node's only when its certificate proves
-a node identity; every inter-node service (consensus, version handshake, segment
-transfer) refuses any other connection before reading what it sent, while the
-client services accept clients as `--tls-ca` and `--tls-require-client-auth`
-say: in plain text unless client certificates are required. A client
+The gRPC port serves clients and members alike, each under its own profile. A
+member dialing a peer names the reserved server name `peer.coordinode.invalid`
+in its TLS handshake, and only that name selects the node profile: the node
+certificate, a mandatory node identity of the caller, and the inter-node
+services. Any other server name, or none (as when a client connects by IP
+address), selects the client profile above. The name selects and grants
+nothing: a caller naming it without a valid node identity is refused, never
+served as a client, and anyone may see a member's node certificate that way
+without gaining access. The node identity is used only between members; the
+REST port never presents it. Every inter-node service (consensus, version
+handshake, segment transfer, routed commands) refuses a connection that proves
+no node identity before reading what it sent, and a node connection reaches
+no client service, except a member forwarding its own graceful decommission to
+the new leader. A member executes commands other members route to it only
+while the membership it applied names it under its own identity: a node that
+has not joined, or whose removal it applied, refuses them. A client
 certificate never counts as a node identity, even one from the same CA. An
 application may present an X.509-SVID of its own; it is a client as long as
-its trust domain is not one of `trust_bundles`. A certificate naming a SPIFFE ID
-in one of those trust domains is judged as a node identity only, and refused if
-that domain's bundle does not verify it.
+its trust domain is not one of `trust_bundles`. A certificate naming a SPIFFE
+ID in one of those trust domains is refused as a client certificate.
 
 Renewed certificates and changed trust bundles take effect without a restart:
 write the new files in place and send the process `SIGHUP` (Unix) or `POST
@@ -535,7 +553,8 @@ operation_admission_window: 65536
 # Inter-node gRPC transport zstd level for wire traffic.
 wire_compression_level: 3
 
-# Client gRPC TLS of a standalone server (PEM paths). Unset = plaintext.
+# Client TLS of the gRPC and REST ports, standalone or clustered (PEM
+# paths), independent of node_identity. Unset = plaintext.
 # tls_cert: /etc/coordinode/tls/server.crt
 # tls_key: /etc/coordinode/tls/server.key
 # tls_ca: /etc/coordinode/tls/client-ca.crt

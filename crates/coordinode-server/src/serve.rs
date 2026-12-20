@@ -61,59 +61,62 @@ fn startup_jitter(interval: std::time::Duration, node_id: u64) -> std::time::Dur
     interval / 16 * slot
 }
 
-/// The CA client certificates are verified under, as read at startup.
-struct ClientCa {
-    path: String,
-    pem: Vec<u8>,
-    roots: Vec<coordinode_wire::tls::CertificateDer<'static>>,
-}
-
-impl ClientCa {
-    /// A verifier of client certificates issued by this CA; with
-    /// `mandatory` false a client may also connect without one.
-    fn verifier(
-        &self,
-        mandatory: bool,
-    ) -> Result<Arc<dyn coordinode_wire::tls::ClientCertVerifier>, String> {
-        coordinode_wire::tls::client_verifier(self.roots.clone(), mandatory)
-            .map_err(|e| format!("tls_ca {}: {e}", self.path))
-    }
-}
-
-/// A standalone server's client-facing TLS identity: a certificate chain and
-/// its key, read and admitted under the local identity policy before the
-/// server binds a port or opens its store.
-struct StandaloneIdentity {
-    cert_pem: Vec<u8>,
-    key_pem: Vec<u8>,
+/// The client profile's server configurations, shown to clients on the gRPC
+/// and REST ports: one certificate, its key proven to be the certificate's,
+/// and one client verifier, all admitted before the server binds a port,
+/// opens its store or joins a cluster.
+struct ClientTls {
+    /// The gRPC port's configuration (ALPN `h2`).
+    grpc: Arc<coordinode_wire::tls::ServerConfig>,
+    /// The REST port's configuration (ALPN `h2` and `http/1.1`).
     #[cfg(feature = "rest-proxy")]
-    chain: Vec<coordinode_wire::tls::CertificateDer<'static>>,
-    #[cfg(feature = "rest-proxy")]
-    key: coordinode_wire::tls::PrivateKeyDer<'static>,
+    rest: coordinode_wire::tls::ServerConfig,
+    /// Whether client certificates are verified at all.
+    verifies_clients: bool,
 }
 
-impl StandaloneIdentity {
-    /// Read `cert` and `key` and admit them: a chain with a certificate and
-    /// a key of a supported local identity algorithm.
-    fn load(cert: &str, key: &str) -> Result<Self, String> {
+impl ClientTls {
+    /// Read and admit the certificate and key `(cert, key)` and, when given,
+    /// the client CA at `ca` (mandatory client certificates with
+    /// `require_client_auth`). On a node with peers, a certificate claiming a
+    /// node identity under `node`'s trust is refused as a client certificate.
+    fn load(
+        (cert, key): (&str, &str),
+        ca: Option<&str>,
+        require_client_auth: bool,
+        node: Option<&crate::node_identity::NodeIdentity>,
+    ) -> Result<Self, String> {
         let cert_pem = std::fs::read(cert).map_err(|e| format!("read tls_cert {cert}: {e}"))?;
         let key_pem = std::fs::read(key).map_err(|e| format!("read tls_key {key}: {e}"))?;
         let chain = coordinode_wire::tls::load_certs(&cert_pem)
             .map_err(|e| format!("tls_cert {cert}: {e}"))?;
-        if chain.is_empty() {
-            return Err(format!("tls_cert {cert}: no certificate"));
-        }
         let parsed = coordinode_wire::tls::load_private_key(&key_pem)
             .map_err(|e| format!("tls_key {key}: {e}"))?;
-        #[cfg(not(feature = "rest-proxy"))]
-        let _ = (chain, parsed);
+        let credentials = coordinode_wire::tls::ClientCredentials::new(chain, parsed)
+            .map_err(|e| format!("tls_cert {cert} / tls_key {key}: {e}"))?;
+        let clients = match ca {
+            Some(path) => {
+                let pem = std::fs::read(path).map_err(|e| format!("read tls_ca {path}: {e}"))?;
+                let roots = coordinode_wire::tls::load_certs(&pem)
+                    .map_err(|e| format!("tls_ca {path}: {e}"))?;
+                let verifier = coordinode_wire::tls::client_verifier(roots, require_client_auth)
+                    .map_err(|e| format!("tls_ca {path}: {e}"))?;
+                Some(match node {
+                    Some(node) => node.context().refusing_node_identities(verifier),
+                    None => verifier,
+                })
+            }
+            None => None,
+        };
+        let config = |protocols| {
+            coordinode_wire::tls::client_server_config(&credentials, clients.clone(), protocols)
+                .map_err(|e| format!("client TLS: {e}"))
+        };
         Ok(Self {
-            cert_pem,
-            key_pem,
+            grpc: Arc::new(config(coordinode_wire::tls::ClientProtocols::Grpc)?),
             #[cfg(feature = "rest-proxy")]
-            chain,
-            #[cfg(feature = "rest-proxy")]
-            key: parsed,
+            rest: config(coordinode_wire::tls::ClientProtocols::Http)?,
+            verifies_clients: clients.is_some(),
         })
     }
 }
@@ -362,22 +365,14 @@ pub(crate) async fn serve(
         return Err("tls_require_client_auth requires tls_ca".into());
     }
     // A node with peers authenticates every inter-node call under its node
-    // identity; there is no plaintext peer channel to fall back to. Its port
-    // presents that certificate to clients too, so a second server
-    // certificate would be ambiguous.
+    // identity; there is no plaintext peer channel to fall back to. The node
+    // identity serves its peers only: clients see the client certificate
+    // below, never the node's.
     let node_identity = match (&peers, node_identity_settings) {
         (Some(_), None) => {
             return Err(
                 "a node with peers needs node_identity: the certificate, key and \
                         trust bundles it proves itself to its peers with"
-                    .into(),
-            );
-        }
-        (Some(_), Some(_)) if tls_cert.is_some() || tls_key.is_some() => {
-            return Err(
-                "tls_cert / tls_key are not used with peers: the gRPC port presents \
-                        the node_identity certificate, which may carry the DNS names clients \
-                        verify"
                     .into(),
             );
         }
@@ -392,44 +387,34 @@ pub(crate) async fn serve(
         }
         (None, None) => None,
     };
-    // A standalone server's client identity: the certificate and its key go
-    // together, and both are read and admitted before anything binds or opens,
-    // so a half pair or an unsupported key never leaves a server serving
-    // plaintext or reaching the TLS stack. A node with peers presents its node
-    // identity instead (a second pair is refused above).
-    let standalone_identity = match (peers.is_some(), tls_cert.as_deref(), tls_key.as_deref()) {
-        (true, _, _) | (false, None, None) => None,
-        (false, Some(cert), Some(key)) => Some(StandaloneIdentity::load(cert, key)?),
-        (false, Some(_), None) => {
+    // The client profile (tls_cert/tls_key, tls_ca, tls_require_client_auth),
+    // on a standalone server and on a node with peers alike, built whole before
+    // anything binds, opens or joins: a half pair, an unsupported key, a key
+    // that is not the certificate's or an unusable CA never leaves a server
+    // serving plaintext or announcing itself ready. Client certificates are
+    // verified within a client TLS connection, which needs the client
+    // profile's own certificate; the node identity never stands in for it.
+    let client_tls = match (tls_cert.as_deref(), tls_key.as_deref()) {
+        (None, None) if tls_require_client_auth || tls_ca.is_some() => {
+            return Err(
+                "tls_ca and tls_require_client_auth need the server's tls_cert and tls_key: \
+                        clients connect over TLS only under that certificate"
+                    .into(),
+            );
+        }
+        (None, None) => None,
+        (Some(cert), Some(key)) => Some(ClientTls::load(
+            (cert, key),
+            tls_ca.as_deref(),
+            tls_require_client_auth,
+            node_identity.as_deref(),
+        )?),
+        (Some(_), None) => {
             return Err("tls_cert is set without tls_key: set both, or neither".into());
         }
-        (false, None, Some(_)) => {
+        (None, Some(_)) => {
             return Err("tls_key is set without tls_cert: set both, or neither".into());
         }
-    };
-    // Client certificates are verified within a TLS connection, which needs a
-    // server identity to present.
-    if tls_require_client_auth && standalone_identity.is_none() && node_identity.is_none() {
-        return Err(
-            "tls_require_client_auth needs a server identity: tls_cert and tls_key, \
-                    or node_identity on a node with peers"
-                .into(),
-        );
-    }
-    // The client CA, read once: every port that verifies client certificates
-    // verifies them under this one copy for the server's whole life.
-    let client_ca = match tls_ca.as_deref() {
-        Some(path) => {
-            let pem = std::fs::read(path).map_err(|e| format!("read tls_ca {path}: {e}"))?;
-            let roots = coordinode_wire::tls::load_certs(&pem)
-                .map_err(|e| format!("tls_ca {path}: {e}"))?;
-            Some(ClientCa {
-                path: path.to_owned(),
-                pem,
-                roots,
-            })
-        }
-        None => None,
     };
 
     let cdc_tuning = {
@@ -1002,10 +987,9 @@ pub(crate) async fn serve(
                 .map_err(|e| format!("the gRPC port: {e}"))?;
             let incoming = coordinode_wire::peer::incoming(
                 early,
-                identity.context(),
+                Some(identity.context()),
                 coordinode_wire::peer::Accept {
-                    inbound: coordinode_wire::peer::InboundAuth::NodeOnly,
-                    plaintext_clients: false,
+                    clients: None,
                     handshake_timeout: peer_timeouts.handshake,
                     keepalive: peer_timeouts.keepalive,
                 },
@@ -1661,59 +1645,36 @@ pub(crate) async fn serve(
         .tcp_keepalive(Some(peer_timeouts.keepalive.idle))
         .tcp_keepalive_interval(Some(peer_timeouts.keepalive.interval));
 
-    // Client TLS. A standalone node serves TLS when a cert+key are
-    // configured; the crypto provider was installed above so tonic's rustls
-    // config uses it. With require-client-auth, client certificates are
-    // verified against the CA (mutual TLS).
-    //
-    // A node with peers serves one port to clients and nodes alike: it makes
-    // the TLS connection itself, presenting the node certificate, and tells a
-    // node's connection from a client's by the identity the certificate
-    // proves. Clients may connect in plain text unless they must present a
-    // certificate; nodes never.
-    // The client verifier of a node's port, which its REST port shares.
-    #[cfg(feature = "rest-proxy")]
-    let mut port_clients = None;
-    let shared_port = match node_identity.as_ref() {
-        Some(identity) => {
-            let clients = client_ca
-                .as_ref()
-                .map(|ca| ca.verifier(tls_require_client_auth))
-                .transpose()?;
-            #[cfg(feature = "rest-proxy")]
-            {
-                port_clients = clients.clone();
-            }
-            info!(
-                client_certificates = clients.is_some(),
-                mtls = tls_require_client_auth,
-                "gRPC port shared by clients and nodes"
-            );
-            Some((
-                Arc::clone(identity.context()),
-                coordinode_wire::peer::Accept {
-                    inbound: coordinode_wire::peer::InboundAuth::Shared { clients },
-                    plaintext_clients: !tls_require_client_auth,
-                    handshake_timeout: peer_timeouts.handshake,
-                    keepalive: peer_timeouts.keepalive,
-                },
-            ))
-        }
-        None => {
-            if let Some(identity) = standalone_identity.as_ref() {
-                use tonic::transport::{Certificate, Identity, ServerTlsConfig};
-                let mut tls = ServerTlsConfig::new()
-                    .identity(Identity::from_pem(&identity.cert_pem, &identity.key_pem));
-                if tls_require_client_auth && let Some(ca) = client_ca.as_ref() {
-                    tls = tls.client_ca_root(Certificate::from_pem(&ca.pem));
-                }
-                server = server
-                    .tls_config(tls)
-                    .map_err(|e| format!("tls config: {e}"))?;
-                info!(mtls = tls_require_client_auth, "gRPC TLS enabled");
-            }
-            None
-        }
+    // Client TLS: one client profile (tls_cert/tls_key, tls_ca,
+    // tls_require_client_auth) for the gRPC and REST ports, standalone and
+    // clustered alike. A node with peers serves its peers on the same gRPC
+    // port under its node identity; each connection's profile is selected
+    // from its ClientHello, and neither profile takes anything from the
+    // other. Where nodes share the port, a node identity is refused as a
+    // client certificate. Without tls_cert clients connect in plain text.
+    let client_profile = match client_tls.as_ref() {
+        Some(tls) => coordinode_wire::peer::ClientProfile::Tls(Arc::clone(&tls.grpc)),
+        None => coordinode_wire::peer::ClientProfile::Plaintext,
+    };
+    info!(
+        tls = client_tls.is_some(),
+        client_certificates = client_tls.as_ref().is_some_and(|tls| tls.verifies_clients),
+        mtls = tls_require_client_auth,
+        peers = node_identity.is_some(),
+        "gRPC port client profile"
+    );
+    // Plain-text clients on a standalone server keep the stock listener;
+    // every other port accepts through the profile-selecting listener.
+    let shared_port = match (node_identity.as_ref(), &client_profile) {
+        (None, coordinode_wire::peer::ClientProfile::Plaintext) => None,
+        (identity, _) => Some((
+            identity.map(|identity| Arc::clone(identity.context())),
+            coordinode_wire::peer::Accept {
+                clients: Some(client_profile),
+                handshake_timeout: peer_timeouts.handshake,
+                keepalive: peer_timeouts.keepalive,
+            },
+        )),
     };
 
     // Cap the decoded size of any single request to guard against
@@ -1837,8 +1798,12 @@ pub(crate) async fn serve(
     // Every service added below also names its methods here, so the metrics
     // count them by name and any other path as `unknown`.
     let mut routed: Vec<&[u8]> = vec![CLIENT_DESCRIPTOR_SET];
+    // The methods a node connection may reach: the inter-node services this
+    // member actually serves, and nothing a client calls (beyond the one
+    // forwarded call the profile layer names itself).
+    let mut inter_node: Vec<&[u8]> = Vec::new();
     if member.add_inter_node_services(&mut routes, max_req_bytes) {
-        routed.extend([
+        inter_node.extend([
             coordinode_raft::proto::HANDSHAKE_DESCRIPTOR_SET,
             coordinode_raft::proto::RAFT_DESCRIPTOR_SET,
             coordinode_replicate::transfer::proto::DESCRIPTOR_SET,
@@ -1853,8 +1818,16 @@ pub(crate) async fn serve(
             statement_executor.clone(),
         )),
     ) {
-        routed.push(coordinode_raft::proto::ROUTING_DESCRIPTOR_SET);
+        inter_node.push(coordinode_raft::proto::ROUTING_DESCRIPTOR_SET);
     }
+    let mut node_methods = Vec::new();
+    for set in &inter_node {
+        node_methods.extend(
+            grpc::routed_methods(set)
+                .map_err(|e| format!("an inter-node service's descriptor set: {e}"))?,
+        );
+    }
+    routed.extend(inter_node);
 
     // Services contributed by a downstream distribution, added after the
     // built-in ones. CE registers no providers and this loop does nothing.
@@ -1884,7 +1857,11 @@ pub(crate) async fn serve(
     let node_info = grpc::NodeInfoLayer::new(node_id)
         .serving(routed_methods)
         .with_leadership(leadership);
-    let mut server = server.layer(node_info.clone());
+    // A later layer wraps the earlier ones: a node connection's call outside
+    // the inter-node methods is refused before any service sees it.
+    let mut server = server
+        .layer(node_info.clone())
+        .layer(grpc::ConnectionProfileLayer::new(node_methods));
     let routes = routes.routes();
     #[cfg(feature = "rest-proxy")]
     let rest_routes = routes.clone();
@@ -1893,9 +1870,9 @@ pub(crate) async fn serve(
     // The REST port serves the same services in process: the transcoder calls
     // them through the limits the gRPC port applies (the request timeout, the
     // cap on calls in flight, the node's response headers and metrics), and
-    // nothing but transcoded HTTP reaches them there. It presents the server
-    // identity the gRPC port presents, the node's as its last reload left it,
-    // and requires the client certificates that port requires; with no
+    // nothing but transcoded HTTP reaches them there. It serves only the
+    // client profile: the certificate the gRPC port shows clients, never the
+    // node identity, and the client certificates that port requires; with no
     // client TLS configured it serves plain HTTP. It serves before the server
     // reports itself ready, and stops with the gRPC port within the drain
     // window both count from the stop.
@@ -1915,33 +1892,9 @@ pub(crate) async fn serve(
             .option_layer(max_connections.map(tower::limit::ConcurrencyLimitLayer::new))
             .layer(node_info)
             .service(rest_routes.prepare());
-        let tls = match (standalone_identity.as_ref(), node_identity.as_ref()) {
-            (Some(identity), _) => {
-                // The gRPC port asks for client certificates only when it
-                // requires them, and so does its REST port.
-                let clients = match client_ca.as_ref() {
-                    Some(ca) if tls_require_client_auth => Some(ca.verifier(true)?),
-                    _ => None,
-                };
-                Some(
-                    coordinode_wire::tls::server_config(
-                        identity.chain.clone(),
-                        identity.key.clone_key(),
-                        clients,
-                    )
-                    .map_err(|e| format!("REST port TLS: {e}"))?,
-                )
-            }
-            // A node's port admits plaintext clients unless certificates are
-            // required, and so does its REST port, verifying them with the
-            // very verifier of that port.
-            (None, Some(node)) if tls_require_client_auth => Some(
-                node.context()
-                    .client_server_config(port_clients)
-                    .map_err(|e| format!("REST port TLS: {e}"))?,
-            ),
-            _ => None,
-        };
+        // The client profile of the gRPC port, with the very client
+        // verifier, offering HTTP/1.1 beside HTTP/2.
+        let tls = client_tls.map(|tls| tls.rest);
         info!(tls = tls.is_some(), "REST port serving");
         // The drain is the window below, counted from the stop.
         let mut options = structured_proxy::ServeOptions::new().drain_timeout(None);
@@ -1970,7 +1923,7 @@ pub(crate) async fn serve(
     readiness.set(true);
     let served = match shared_port {
         Some((context, accept)) => {
-            match coordinode_wire::peer::incoming(grpc_listener, &context, accept) {
+            match coordinode_wire::peer::incoming(grpc_listener, context.as_ref(), accept) {
                 Ok(incoming) => {
                     // Set before serving, which is what starts a stop.
                     if node_connections.set(incoming.node_connections()).is_err() {

@@ -722,6 +722,9 @@ struct MembershipView {
     /// The voters of the configuration in effect, or of the one a joint
     /// configuration is heading for.
     target: std::collections::BTreeSet<u64>,
+    /// Every voter of any configuration in effect, the one a joint
+    /// configuration is leaving included: all of them still vote.
+    voting: std::collections::BTreeSet<u64>,
     /// Whether the configuration is joint.
     joint: bool,
     /// The entry that installed this membership.
@@ -749,6 +752,7 @@ impl MembershipView {
                 .last()
                 .map(|voters| voters.iter().copied().collect())
                 .unwrap_or_default(),
+            voting: config.voter_ids().collect(),
             joint: configs.len() > 1,
             log_id: *metrics.membership_config.log_id(),
         })
@@ -1182,11 +1186,15 @@ impl RaftNode {
         // local oracle must advance past them or MVCC readers on this
         // node keep drawing stale snapshots that observe none of the
         // replicated data.
+        // Whether the membership the state machine installs seats this
+        // member, which routed client commands are admitted by.
+        let seat = crate::storage::MembershipSeat::new(node_id, MemberIdentity::from(&own));
         let state_machine =
             CoordinodeStateMachine::with_oracle(Arc::clone(&engine), engine.oracle())
                 .map_err(|e| RaftNodeError::Init(e.to_string()))?
                 .with_engine_work(log_store.engine_work())
-                .with_log(&oplog);
+                .with_log(&oplog)
+                .with_seat(Arc::clone(&seat));
         if let Founding::Join = founding {
             refuse_join_with_local_data(node_id, &engine, &log_store, &state_machine)?;
         }
@@ -1328,6 +1336,7 @@ impl RaftNode {
             },
             Arc::clone(&connections),
             Arc::clone(&version),
+            seat,
         ));
         let handler = RaftGrpcHandler::new(
             Arc::clone(&raft),
@@ -1351,10 +1360,9 @@ impl RaftNode {
                     .map_err(|e| RaftNodeError::Init(format!("bind {listen_addr}: {e}")))?;
                 let incoming = coordinode_wire::peer::incoming(
                     listener,
-                    connections.context(),
+                    Some(connections.context()),
                     coordinode_wire::peer::Accept {
-                        inbound: coordinode_wire::peer::InboundAuth::NodeOnly,
-                        plaintext_clients: false,
+                        clients: None,
                         handshake_timeout: connections.timeouts().handshake,
                         keepalive: connections.timeouts().keepalive,
                     },
@@ -3345,29 +3353,14 @@ impl RaftNode {
         // it votes in any configuration in effect, the one a joint
         // configuration is leaving included.
         let (target, voting, _) = self.voter_sets();
-        let new_members: std::collections::BTreeSet<u64> =
-            target.into_iter().filter(|&id| id != node_id).collect();
+        let new_members: std::collections::BTreeSet<u64> = if force {
+            target.iter().copied().filter(|&id| id != node_id).collect()
+        } else {
+            // Step 1: the node votes, and a CE quorum of voters remains.
+            Self::voters_without(node_id, &target, &voting)?
+        };
 
         if !force {
-            // Step 1a: node must be a current voter.
-            if !voting.contains(&node_id) {
-                return Err(RaftNodeError::Membership(format!(
-                    "node {node_id} is not in the current voter set — cannot decommission"
-                )));
-            }
-
-            // Step 1b: quorum gate — CE requires ≥ 2 voters after removal.
-            // Quorum = majority of voters; for 2 voters: majority = 2 (no fault tolerance).
-            // For 1 voter: cluster cannot reach consensus.
-            let remaining = new_members.len();
-            if remaining < 2 {
-                return Err(RaftNodeError::Membership(format!(
-                    "cannot decommission node {node_id}: would leave {remaining} voter(s), \
-                     minimum 2 required for CE cluster quorum. \
-                     The cluster must have at least 3 nodes to decommission one."
-                )));
-            }
-
             // Step 2: leadership check.
             // If the target node is the current leader and it is NOT us (this node),
             // we cannot call change_membership (only the leader can). Return an error
@@ -3431,6 +3424,112 @@ impl RaftNode {
         Ok(DecommissionResult {
             node_id,
             message,
+            operator_cleanup_required: pruning,
+        })
+    }
+
+    /// The voters a graceful decommission of `node_id` keeps: the `target`
+    /// voters without it. Refused when `node_id` votes in no configuration in
+    /// effect (`voting`, a joint configuration's leaving one included), or when
+    /// fewer than two voters would remain, the CE quorum minimum.
+    fn voters_without(
+        node_id: u64,
+        target: &std::collections::BTreeSet<u64>,
+        voting: &std::collections::BTreeSet<u64>,
+    ) -> Result<std::collections::BTreeSet<u64>, RaftNodeError> {
+        if !voting.contains(&node_id) {
+            return Err(RaftNodeError::Membership(format!(
+                "node {node_id} is not in the current voter set, so it cannot be decommissioned"
+            )));
+        }
+        let kept: std::collections::BTreeSet<u64> =
+            target.iter().copied().filter(|&id| id != node_id).collect();
+        let remaining = kept.len();
+        if remaining < 2 {
+            return Err(RaftNodeError::Membership(format!(
+                "cannot decommission node {node_id}: would leave {remaining} voter(s), \
+                 minimum 2 required for CE cluster quorum. \
+                 The cluster must have at least 3 nodes to decommission one."
+            )));
+        }
+        Ok(kept)
+    }
+
+    /// Whether a graceful decommission of `node_id` would be allowed by the
+    /// committed membership now, checked before a leader removing itself
+    /// hands over leadership, so a refusal leaves the leader and the members
+    /// as they were. The new leader decides again by the same rule.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::decommission_node`] without `force`, for the voter set.
+    pub async fn check_graceful_decommission(&self, node_id: u64) -> Result<(), RaftNodeError> {
+        let view = self.committed_membership_view().await?;
+        Self::voters_without(node_id, &view.target, &view.voting).map(|_| ())
+    }
+
+    /// The graceful decommission a member forwards for itself once it handed
+    /// over leadership: `node_id` is removed only while the member the
+    /// membership binds to that number is still `identity`, the caller's
+    /// verified identity, checked in the very committed membership the
+    /// removal is computed from and conditioned on. A number reassigned to
+    /// another member meanwhile, by this leader or another, is never removed
+    /// for the old one.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::decommission_node`] without `force`, `Identity` when
+    /// `node_id` is bound to another identity or none, and `Membership` when
+    /// the membership changed under the call.
+    pub async fn decommission_forwarded_self(
+        &self,
+        node_id: u64,
+        identity: &coordinode_wire::peer::PeerIdentity,
+        pruning: bool,
+    ) -> Result<DecommissionResult, RaftNodeError> {
+        use openraft::async_runtime::watch::WatchReceiver;
+
+        let _turn = self.membership_turn().await?;
+        // The binding, every voter and the voters to keep, all from one
+        // committed membership, and the change conditioned on the entry that
+        // installed it: another leader's change made meanwhile (a replacement
+        // under the same number) is refused, never overwritten.
+        let view = self.committed_membership_view().await?;
+        let asked = MemberIdentity::from(identity);
+        let bound = view.nodes.get(&node_id).and_then(Option::as_ref);
+        if bound != Some(&asked) {
+            return Err(RaftNodeError::Identity(format!(
+                "node {node_id} is bound to {}, not to the caller {asked}",
+                bound.map_or_else(|| "no identity".to_owned(), ToString::to_string)
+            )));
+        }
+        let new_members = Self::voters_without(node_id, &view.target, &view.voting)?;
+        // The member forwards once it no longer leads; one that still does is
+        // not removed by another.
+        if self.raft.metrics().borrow_watched().current_leader == Some(node_id) {
+            return Err(RaftNodeError::Membership(format!(
+                "node {node_id} still leads; it hands over leadership before it leaves"
+            )));
+        }
+        let written = self
+            .raft
+            .change_membership_if(
+                new_members,
+                false,
+                [openraft::raft::Precondition::LastMembershipLogId {
+                    last_membership_log_id: view.log_id,
+                }],
+            )
+            .await
+            .map_err(|e| RaftNodeError::Membership(Self::describe_membership_refusal(&e)))?;
+        self.membership_published(written.log_id.index).await?;
+        tracing::info!(node_id, pruning, "decommission: a member removed itself");
+        Ok(DecommissionResult {
+            node_id,
+            message: format!(
+                "Node {node_id} gracefully decommissioned (quorum checked, leadership \
+                 moved off, membership removed)."
+            ),
             operator_cleanup_required: pruning,
         })
     }

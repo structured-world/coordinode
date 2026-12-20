@@ -1589,6 +1589,50 @@ pub(crate) fn names_beside_another(
     membership.nodes().any(|(id, _)| *id == node_id) && membership.nodes().count() > 1
 }
 
+/// Whether the membership a member's state machine installed seats that
+/// member: binds its node number to its own identity. Computed when a
+/// membership is installed (at open, on a membership entry, on a snapshot),
+/// before the installation is published as applied, so a check reads one
+/// atomic and never the store or the group.
+#[derive(Debug)]
+pub struct MembershipSeat {
+    node_id: u64,
+    identity: crate::member::MemberIdentity,
+    seated: core::sync::atomic::AtomicBool,
+}
+
+impl MembershipSeat {
+    /// The seat of member `node_id` proving `identity`, unseated until a
+    /// membership is installed.
+    pub fn new(node_id: u64, identity: crate::member::MemberIdentity) -> Arc<Self> {
+        Arc::new(Self {
+            node_id,
+            identity,
+            seated: core::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    /// Recompute from the installed `membership`.
+    pub(crate) fn update(&self, membership: &openraft::Membership<u64, MemberNode>) {
+        let seated = membership
+            .get_node(&self.node_id)
+            .is_some_and(|node| node.identity.as_ref() == Some(&self.identity));
+        self.seated
+            .store(seated, core::sync::atomic::Ordering::Release);
+    }
+
+    /// Unseat while a membership is being installed.
+    pub(crate) fn clear(&self) {
+        self.seated
+            .store(false, core::sync::atomic::Ordering::Release);
+    }
+
+    /// Whether the installed membership seats this member.
+    pub fn seated(&self) -> bool {
+        self.seated.load(core::sync::atomic::Ordering::Acquire)
+    }
+}
+
 impl RaftLogReader<TypeConfig> for LogStore {
     async fn try_get_log_entries<RB: RangeBounds<u64> + Clone + Debug + OptionalSend>(
         &mut self,
@@ -2064,6 +2108,8 @@ pub struct CoordinodeStateMachine {
     last_applied: AppliedLogId,
     /// Last applied membership, cached in memory.
     last_membership: Mutex<StoredMembership>,
+    /// Whether that membership seats this member, kept with it.
+    seat: Option<Arc<MembershipSeat>>,
     /// Dedup map: proposal_id → (size, last_seen). Entries older than
     /// `DEDUP_MAX_AGE_SECS` are GC'd periodically. Serial access only
     /// (openraft calls `apply` serially).
@@ -2470,7 +2516,49 @@ impl CoordinodeStateMachine {
             _hold: engine_work.start(),
             engine_work,
             log_written: None,
+            seat: None,
         })
+    }
+
+    /// Install `stored` as the applied membership: saved, then held in
+    /// memory, then the seat set from it, all before the caller publishes the
+    /// installation as applied. While the save runs the previous seat stands
+    /// (a member in both memberships is never refused in between); a failed
+    /// installation leaves no seat, neither one it would have granted nor one
+    /// the previous membership granted.
+    fn install_membership(&self, stored: StoredMembership) -> Result<(), io::Error> {
+        let installed = self.save_membership(&stored).and_then(|()| {
+            self.last_membership
+                .lock()
+                .map_err(|e| io::Error::other(format!("mutex poisoned: {e}")))
+        });
+        match installed {
+            Ok(mut last) => {
+                *last = stored;
+                if let Some(seat) = &self.seat {
+                    seat.update(last.membership());
+                }
+                Ok(())
+            }
+            Err(e) => {
+                if let Some(seat) = &self.seat {
+                    seat.clear();
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// Keep `seat` set from the membership this state machine installs: now,
+    /// from the one it reopened with, and on every membership entry it
+    /// applies or snapshot it installs, before that installation is published
+    /// as applied.
+    pub fn with_seat(mut self, seat: Arc<MembershipSeat>) -> Self {
+        if let Ok(stored) = self.last_membership.lock() {
+            seat.update(stored.membership());
+        }
+        self.seat = Some(seat);
+        self
     }
 
     /// Apply an entry only once `log` holds it in its segments.
@@ -2952,12 +3040,7 @@ impl RaftStateMachine<TypeConfig> for CoordinodeStateMachine {
                         previous.membership().nodes().map(|(_, node)| node),
                         membership.nodes().map(|(_, node)| node),
                     )?;
-                    *self
-                        .last_membership
-                        .lock()
-                        .map_err(|e| io::Error::other(format!("mutex poisoned: {e}")))? =
-                        stored.clone();
-                    self.save_membership(&stored)
+                    self.install_membership(stored)
                 })?;
             }
 
@@ -3205,6 +3288,11 @@ impl RaftStateMachine<TypeConfig> for CoordinodeStateMachine {
             oracle.advance_to(coordinode_core::txn::timestamp::Timestamp::from_raw(at));
         }
 
+        // The snapshot's membership is installed before its entries are
+        // published as applied: a waiter woken by the watermark finds the
+        // membership that came with them, and whether it seats this member.
+        self.install_membership(meta.last_membership.clone())?;
+
         *self
             .last_applied
             .lock()
@@ -3221,13 +3309,6 @@ impl RaftStateMachine<TypeConfig> for CoordinodeStateMachine {
                 raised
             });
         }
-
-        *self
-            .last_membership
-            .lock()
-            .map_err(|e| io::Error::other(format!("mutex poisoned: {e}")))? =
-            meta.last_membership.clone();
-        self.save_membership(&meta.last_membership)?;
 
         // The installed store is the current snapshot from now on:
         // get_current_snapshot() pins it at the applies' position.

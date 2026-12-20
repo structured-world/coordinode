@@ -370,10 +370,7 @@ async fn main() {
         {
             use tokio::io::{AsyncReadExt, AsyncWriteExt};
             const MESSAGE: usize = 256;
-            let server_config = PKI
-                .context(1)
-                .server_config(coordinode_wire::peer::InboundAuth::NodeOnly)
-                .expect("server config");
+            let server_config = PKI.context(1).server_config().expect("server config");
             let client_config = PKI
                 .context(2)
                 .client_config(PKI.identity(1))

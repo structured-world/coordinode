@@ -11,7 +11,7 @@ use coordinode_swarm::{
 };
 
 use coordinode_test_fixtures::TestPki;
-use coordinode_wire::peer::{Accept, InboundAuth, PeerAdmission, PeerConnectInfo, PeerTimeouts};
+use coordinode_wire::peer::{Accept, ClientProfile, PeerAdmission, PeerConnectInfo, PeerTimeouts};
 
 use super::*;
 use crate::transfer::SegmentTransferHandler;
@@ -58,8 +58,7 @@ fn links() -> PeerLinks {
 async fn serve(engine: &Arc<StorageEngine>) -> PeerTarget {
     let node = NEXT_PEER.fetch_add(1, Ordering::Relaxed);
     let accept = Accept {
-        inbound: InboundAuth::NodeOnly,
-        plaintext_clients: false,
+        clients: None,
         handshake_timeout: PeerTimeouts::default().handshake,
         keepalive: PeerTimeouts::default().keepalive,
     };
@@ -82,7 +81,8 @@ async fn serve_with(
         .await
         .expect("bind");
     let addr = listener.local_addr().expect("addr").to_string();
-    let incoming = coordinode_wire::peer::incoming(listener, context, accept).expect("incoming");
+    let incoming =
+        coordinode_wire::peer::incoming(listener, Some(context), accept).expect("incoming");
     tokio::spawn(async move {
         tonic::transport::Server::builder()
             .add_service(SegmentTransferServiceServer::new(handler))
@@ -377,8 +377,7 @@ async fn a_caller_without_a_node_identity_is_refused() {
         .put(Partition::Node, b"node:0:00000001", b"v")
         .expect("put");
     let accept = Accept {
-        inbound: InboundAuth::Shared { clients: None },
-        plaintext_clients: true,
+        clients: Some(ClientProfile::Plaintext),
         handshake_timeout: PeerTimeouts::default().handshake,
         keepalive: PeerTimeouts::default().keepalive,
     };

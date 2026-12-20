@@ -163,10 +163,9 @@ fn serve_counting(
         let listener = tokio::net::TcpListener::bind(addr).await.expect("bind");
         let incoming = coordinode_wire::peer::incoming(
             listener,
-            &context,
+            Some(&context),
             coordinode_wire::peer::Accept {
-                inbound: coordinode_wire::peer::InboundAuth::NodeOnly,
-                plaintext_clients: false,
+                clients: None,
                 handshake_timeout,
                 keepalive,
             },

@@ -175,6 +175,8 @@ pub struct Admission {
     gate: Arc<VersionGate>,
     // no-std: spin::RwLock; read once per inter-node call.
     learning: Arc<parking_lot::RwLock<Learning>>,
+    /// Whether the membership this member installed seats it.
+    seat: Arc<crate::storage::MembershipSeat>,
 }
 
 impl Admission {
@@ -186,6 +188,7 @@ impl Admission {
         authorities: Vec<PeerTarget>,
         connections: Arc<PeerConnections>,
         gate: Arc<VersionGate>,
+        seat: Arc<crate::storage::MembershipSeat>,
     ) -> Self {
         Self {
             node_id,
@@ -196,7 +199,31 @@ impl Admission {
             connections,
             gate,
             learning: Arc::default(),
+            seat,
         }
+    }
+
+    /// Refuse a client command another member routed here unless the
+    /// membership this member installed seats it: a node that has not joined
+    /// the group, or whose removal it installed, executes no routed client
+    /// command, whatever valid certificate either side holds. A newer
+    /// membership another member attests does not seat it.
+    ///
+    /// # Errors
+    ///
+    /// This member is not seated in its installed membership.
+    pub fn admit_routed_command(&self) -> Result<(), Status> {
+        if self.seat.seated() {
+            return Ok(());
+        }
+        Err(refuse(
+            Code::FailedPrecondition,
+            NOT_A_MEMBER,
+            format!(
+                "node {} is no member of {} as its installed membership stands",
+                self.node_id, self.group
+            ),
+        ))
     }
 
     /// The deployment this member belongs to: the one its applied state

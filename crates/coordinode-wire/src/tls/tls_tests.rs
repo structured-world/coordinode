@@ -56,6 +56,29 @@ fn load_private_key_missing_is_error() {
     ));
 }
 
+// The client profile's key must be its certificate's: two valid P-256 keys,
+// the certificate issued for one and the other configured, are refused at
+// load (the provider's keys cannot report their public half, so rustls alone
+// would accept the pair and every client handshake would then fail). The
+// matching pair is admitted.
+#[test]
+fn client_credentials_refuse_a_key_that_is_not_the_certificates() {
+    install_crypto_provider(rustcrypto_provider()).expect("explicit selection");
+    let ca = gen_ca();
+    let (cert_pem, key_pem) = issue(&ca, "localhost");
+    let (_, other_key_pem) = issue(&ca, "localhost");
+    let chain = load_certs(cert_pem.as_bytes()).expect("certs");
+    let other = load_private_key(other_key_pem.as_bytes()).expect("key");
+    assert!(matches!(
+        ClientCredentials::new(chain.clone(), other),
+        Err(TlsError::KeyMismatch(_))
+    ));
+    let own = load_private_key(key_pem.as_bytes()).expect("key");
+    let credentials = ClientCredentials::new(chain, own).expect("the matching pair");
+    let config = client_server_config(&credentials, None, ClientProtocols::Grpc).expect("config");
+    assert_eq!(config.alpn_protocols, vec![b"h2".to_vec()]);
+}
+
 // A lookup must leave backend ownership with the host, including its global rustls slot.
 #[test]
 fn reading_an_unselected_provider_does_not_install_one() {

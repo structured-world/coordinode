@@ -50,33 +50,6 @@ pub enum ContextError {
     },
 }
 
-/// How an inbound listener treats a connecting peer's certificate.
-#[derive(Clone)]
-pub enum InboundAuth {
-    /// Every connection is a node and must present a node identity
-    /// (an embedded database's only listener).
-    NodeOnly,
-    /// A port shared with clients: a certificate presenting a node
-    /// identity is verified as one, any other is left to `clients`, and
-    /// a connection without a certificate is a client without one.
-    Shared {
-        /// Ordinary client certificates, when the port accepts them.
-        clients: Option<Arc<dyn ClientCertVerifier>>,
-    },
-}
-
-impl fmt::Debug for InboundAuth {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::NodeOnly => f.write_str("NodeOnly"),
-            Self::Shared { clients } => f
-                .debug_struct("Shared")
-                .field("client_certificates", &clients.is_some())
-                .finish(),
-        }
-    }
-}
-
 /// What a context holds, replaced as a whole.
 struct State {
     credentials: Arc<CertifiedKey>,
@@ -270,18 +243,21 @@ impl SecurityContext {
         )
     }
 
-    /// The server configuration of an inbound listener. Session
-    /// resumption is off: a resumed session skips certificate
-    /// verification, which would revive evidence that expired or was
-    /// withdrawn.
+    /// The server configuration of the inter-node profile: it presents the
+    /// node's credentials as the last update left them and admits only a
+    /// connection proving a node identity under the current profile. A
+    /// listener shared with clients selects it for connections that name
+    /// [`PEER_SERVER_NAME`](super::PEER_SERVER_NAME); clients get the
+    /// listener's own client profile, never this one. Session resumption is
+    /// off: a resumed session skips certificate verification, which would
+    /// revive evidence that expired or was withdrawn.
     ///
     /// # Errors
     ///
     /// The provider offers no TLS protocol version.
-    pub fn server_config(self: &Arc<Self>, inbound: InboundAuth) -> Result<ServerConfig, Error> {
-        let verifier = Arc::new(InboundVerifier {
+    pub fn server_config(self: &Arc<Self>) -> Result<ServerConfig, Error> {
+        let verifier = Arc::new(NodeVerifier {
             context: Arc::clone(self),
-            inbound,
         });
         let mut config = ServerConfig::builder_with_provider(Arc::clone(&self.provider))
             .with_safe_default_protocol_versions()?
@@ -293,34 +269,19 @@ impl SecurityContext {
         Ok(config)
     }
 
-    /// The server configuration of a listener only clients reach, such as an
-    /// HTTP port: it presents the node's credentials as the last update left
-    /// them, verifies client certificates with `clients` (asking for none
-    /// without it), and refuses a certificate claiming a node identity, so a
-    /// node's certificate never stands in for a client's. Offers HTTP/2 and
-    /// HTTP/1.1. Resumption is off, as for [`Self::server_config`].
-    ///
-    /// # Errors
-    ///
-    /// The provider offers no TLS protocol version.
-    pub fn client_server_config(
+    /// `clients`, refusing first a certificate that claims a node identity
+    /// under this context's trust: the client verifier of a port this node
+    /// also serves its peers on, so a node's certificate never stands in for
+    /// a client's.
+    #[must_use]
+    pub fn refusing_node_identities(
         self: &Arc<Self>,
-        clients: Option<Arc<dyn ClientCertVerifier>>,
-    ) -> Result<ServerConfig, Error> {
-        let builder = ServerConfig::builder_with_provider(Arc::clone(&self.provider))
-            .with_safe_default_protocol_versions()?;
-        let builder = match clients {
-            Some(clients) => builder.with_client_cert_verifier(Arc::new(ClientsOnly {
-                context: Arc::clone(self),
-                clients,
-            })),
-            None => builder.with_no_client_auth(),
-        };
-        let mut config = builder.with_cert_resolver(Arc::new(Credentials(Arc::clone(self))));
-        config.session_storage = Arc::new(NoServerSessionStorage {});
-        config.send_tls13_tickets = 0;
-        config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-        Ok(config)
+        clients: Arc<dyn ClientCertVerifier>,
+    ) -> Arc<dyn ClientCertVerifier> {
+        Arc::new(ClientsOnly {
+            context: Arc::clone(self),
+            clients,
+        })
     }
 
     /// The client configuration for dialing the peer `expected`: the
@@ -365,46 +326,9 @@ fn certify(
     let signing = rustls::crypto::KeyProvider::load_private_key(&policy, key)
         .map_err(|e| ContextError::Credentials(e.to_string()))?;
     let credentials = Arc::new(CertifiedKey::new(chain, signing));
-    prove_possession(provider, &credentials)?;
+    crate::tls::prove_possession(provider, &credentials).map_err(ContextError::KeyMismatch)?;
     let own = verify_own(provider, &credentials, profile)?;
     Ok((credentials, own))
-}
-
-/// Sign a fixed message with the key and verify it with the certificate's
-/// public key, on the same provider: proof that the key belongs to the
-/// certificate whether or not the key can report its public half.
-fn prove_possession(
-    provider: &CryptoProvider,
-    credentials: &CertifiedKey,
-) -> Result<(), ContextError> {
-    const MESSAGE: &[u8] = b"coordinode node credential possession check";
-    let mismatch = |reason: String| ContextError::KeyMismatch(reason);
-    let algorithms = &provider.signature_verification_algorithms;
-    let signer = credentials
-        .key
-        .choose_scheme(&algorithms.supported_schemes())
-        .ok_or_else(|| mismatch("the key signs with no scheme the provider verifies".to_owned()))?;
-    let scheme = signer.scheme();
-    let signature = signer
-        .sign(MESSAGE)
-        .map_err(|e| mismatch(format!("signing: {e}")))?;
-    let leaf = credentials
-        .end_entity_cert()
-        .map_err(|e| mismatch(e.to_string()))?;
-    let cert = webpki::EndEntityCert::try_from(leaf).map_err(|e| mismatch(e.to_string()))?;
-    let verified = algorithms
-        .mapping
-        .iter()
-        .filter(|(s, _)| *s == scheme)
-        .flat_map(|(_, algs)| algs.iter())
-        .any(|alg| cert.verify_signature(*alg, MESSAGE, &signature).is_ok());
-    if verified {
-        Ok(())
-    } else {
-        Err(mismatch(
-            "the certificate does not verify the key's signature".to_owned(),
-        ))
-    }
 }
 
 /// The node's own certificate verified as its peers will verify it, in
@@ -455,57 +379,25 @@ fn refusal(error: PeerError) -> Error {
     Error::InvalidCertificate(CertificateError::Other(rustls::OtherError(Arc::new(error))))
 }
 
-/// Verifies a connecting peer.
-struct InboundVerifier {
+/// Verifies a connecting peer under the inter-node profile: a node identity
+/// is mandatory.
+struct NodeVerifier {
     context: Arc<SecurityContext>,
-    inbound: InboundAuth,
 }
 
-impl fmt::Debug for InboundVerifier {
+impl fmt::Debug for NodeVerifier {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("InboundVerifier")
-            .field("inbound", &self.inbound)
-            .finish_non_exhaustive()
+        f.debug_struct("NodeVerifier").finish_non_exhaustive()
     }
 }
 
-impl InboundVerifier {
-    /// The verifier of ordinary clients, for a certificate that presents
-    /// no node identity on a shared port.
-    fn clients(&self, end_entity: &CertificateDer<'_>) -> Option<&Arc<dyn ClientCertVerifier>> {
-        match &self.inbound {
-            InboundAuth::Shared { clients } => {
-                let profile = Arc::clone(&self.context.state.load().profile);
-                if profile.claims_node_identity(end_entity) {
-                    None
-                } else {
-                    clients.as_ref()
-                }
-            }
-            InboundAuth::NodeOnly => None,
-        }
-    }
-}
-
-impl ClientCertVerifier for InboundVerifier {
+impl ClientCertVerifier for NodeVerifier {
     fn client_auth_mandatory(&self) -> bool {
-        match &self.inbound {
-            InboundAuth::NodeOnly => true,
-            // A port whose clients must present certificates leaves no one
-            // without one.
-            InboundAuth::Shared { clients } => clients
-                .as_ref()
-                .is_some_and(|clients| clients.client_auth_mandatory()),
-        }
+        true
     }
 
     fn root_hint_subjects(&self) -> &[DistinguishedName] {
-        match &self.inbound {
-            InboundAuth::Shared {
-                clients: Some(clients),
-            } => clients.root_hint_subjects(),
-            _ => &[],
-        }
+        &[]
     }
 
     fn verify_client_cert(
@@ -514,21 +406,6 @@ impl ClientCertVerifier for InboundVerifier {
         intermediates: &[CertificateDer<'_>],
         now: UnixTime,
     ) -> Result<ClientCertVerified, Error> {
-        if let InboundAuth::Shared { clients } = &self.inbound
-            && !self
-                .context
-                .state
-                .load()
-                .profile
-                .claims_node_identity(end_entity)
-        {
-            return match clients {
-                Some(clients) => clients.verify_client_cert(end_entity, intermediates, now),
-                None => Err(Error::InvalidCertificate(
-                    CertificateError::ApplicationVerificationFailure,
-                )),
-            };
-        }
         self.context
             .verify_peer(end_entity, intermediates, now, PeerRole::Client)
             .map(|_| ClientCertVerified::assertion())
@@ -541,9 +418,6 @@ impl ClientCertVerifier for InboundVerifier {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, Error> {
-        if let Some(clients) = self.clients(cert) {
-            return clients.verify_tls12_signature(message, cert, dss);
-        }
         rustls::crypto::verify_tls12_signature(message, cert, dss, self.context.algorithms())
     }
 
@@ -553,9 +427,6 @@ impl ClientCertVerifier for InboundVerifier {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, Error> {
-        if let Some(clients) = self.clients(cert) {
-            return clients.verify_tls13_signature(message, cert, dss);
-        }
         rustls::crypto::verify_tls13_signature(message, cert, dss, self.context.algorithms())
     }
 

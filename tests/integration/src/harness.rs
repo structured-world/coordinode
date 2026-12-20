@@ -1626,6 +1626,16 @@ async fn deployment_of(peer_ports: &[u16], within: Duration) -> Option<String> {
     }
 }
 
+/// A node connection to the member on `port`, as the member on `as_port`
+/// would dial it: under that member's node identity, through the inter-node
+/// profile, expecting the identity the member on `port` proves.
+pub fn node_channel(port: u16, as_port: u16) -> tonic::transport::Channel {
+    let target = PKI.target_of(&member_identity(port), member_addr(port));
+    PKI.connections_of(&member_identity(as_port))
+        .channel(&target)
+        .expect("a node channel")
+}
+
 /// The identity the member listening on `port` proves: its SPIFFE ID. Tied
 /// to the port, so a member's peers know who must answer at each address.
 pub fn member_identity(port: u16) -> String {

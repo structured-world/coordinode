@@ -106,12 +106,102 @@ async fn exchange(
 }
 
 fn node_only() -> Accept {
+    accepting(None)
+}
+
+fn accepting(clients: Option<ClientProfile>) -> Accept {
     Accept {
-        inbound: InboundAuth::NodeOnly,
-        plaintext_clients: false,
+        clients,
         handshake_timeout: PeerTimeouts::default().handshake,
         keepalive: PeerTimeouts::default().keepalive,
     }
+}
+
+/// The client profile of node `context`'s port: a server certificate for
+/// `client.example` issued by `server_ca`, client certificates verified
+/// against `client_ca` and mandatory, a node identity refused as one.
+fn client_profile(
+    context: &Arc<SecurityContext>,
+    server_ca: &Ca,
+    client_ca: &Ca,
+) -> (ClientProfile, CertificateDer<'static>) {
+    crate::tls::install_crypto_provider(provider()).expect("test host provider");
+    let clients = crate::tls::client_verifier(vec![client_ca.der.clone()], true).expect("verifier");
+    let (chain, key) = leaf(server_ca, &["client.example"]);
+    let leaf_der = chain[0].clone();
+    let credentials = crate::tls::ClientCredentials::new(chain, key).expect("credentials");
+    let config = crate::tls::client_server_config(
+        &credentials,
+        Some(context.refusing_node_identities(clients)),
+        crate::tls::ClientProtocols::Grpc,
+    )
+    .expect("client profile");
+    (ClientProfile::Tls(Arc::new(config)), leaf_der)
+}
+
+/// What a TLS client got from a port: the server certificate it was shown,
+/// if the handshake got that far, and the connection the port accepted,
+/// `None` when the port closed it or answered with an alert.
+struct Reached {
+    server_leaf: Option<CertificateDer<'static>>,
+    accepted: Option<InboundStream>,
+}
+
+/// Dial `addr` naming `server_name`, presenting `identity` and offering
+/// `offer`, and return what the port made of the connection. A refusal is
+/// observed, never inferred from silence: either the client's handshake
+/// fails, or its connection is closed or alerted while the server hands out
+/// nothing. A port that does neither within the bound fails the test.
+async fn dial(
+    addr: &str,
+    server: &mut Incoming,
+    server_name: &str,
+    identity: Option<Credentials>,
+    offer: crate::peer::test_pki::Offer,
+) -> Reached {
+    let config = crate::peer::test_pki::client_offering(identity, offer);
+    let name = ServerName::try_from(server_name.to_owned()).expect("name");
+    let outcome = async {
+        let tcp = TcpStream::connect(addr).await.expect("connect");
+        let Ok(mut tls) = tokio_rustls::TlsConnector::from(Arc::new(config))
+            .connect(name, tcp)
+            .await
+        else {
+            return Reached {
+                server_leaf: None,
+                accepted: None,
+            };
+        };
+        let server_leaf = tls
+            .get_ref()
+            .1
+            .peer_certificates()
+            .and_then(|chain| chain.first().cloned());
+        // A TLS 1.3 server judges the client's certificate after the client
+        // has finished; its verdict arrives with the first exchange. An
+        // accepting server never writes here, so the client's read ends
+        // only on a close or an alert.
+        let sent = tls.write_all(&[7]).await.is_ok() && tls.flush().await.is_ok();
+        let mut byte = [0u8; 1];
+        let accepted = if sent {
+            tokio::select! {
+                next = server.next() => Some(next.expect("the stream never ends").expect("accepted")),
+                read = tls.read(&mut byte) => {
+                    assert!(matches!(read, Ok(0) | Err(_)), "an accepting server sent data: {read:?}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        Reached {
+            server_leaf,
+            accepted,
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), outcome)
+        .await
+        .expect("the port neither accepted nor refused the connection")
 }
 
 /// A node dialing another expecting its identity is accepted as that node,
@@ -123,7 +213,7 @@ async fn a_dialed_node_learns_who_called() {
     let a = node(&ca, "spiffe://td.test/a");
     let b = node(&ca, "spiffe://td.test/b");
     let (listener, addr) = bind().await;
-    let mut server = incoming(listener, &a, node_only()).expect("incoming");
+    let mut server = incoming(listener, Some(&a), node_only()).expect("incoming");
     let accepted = exchange(&b, sid("spiffe://td.test/a"), &addr, &mut server)
         .await
         .expect("b reaches a");
@@ -143,7 +233,7 @@ async fn the_dialer_refuses_an_unexpected_listener() {
     let a = node(&ca, "spiffe://td.test/a");
     let b = node(&ca, "spiffe://td.test/b");
     let (listener, addr) = bind().await;
-    let mut server = incoming(listener, &a, node_only()).expect("incoming");
+    let mut server = incoming(listener, Some(&a), node_only()).expect("incoming");
     let error = exchange(&b, sid("spiffe://td.test/c"), &addr, &mut server)
         .await
         .err()
@@ -152,20 +242,28 @@ async fn the_dialer_refuses_an_unexpected_listener() {
 }
 
 /// A plain-text client gets a connection only on a port that takes them,
-/// and never as a node; a node-only port refuses it.
+/// and never as a node; a node-only port refuses it, and so does a plain-text
+/// port to a client offering TLS, for which it has no server certificate.
 #[tokio::test]
 async fn plain_text_is_a_client_where_allowed_and_refused_elsewhere() {
     let ca = ca();
     let a = node(&ca, "spiffe://td.test/a");
 
     let (listener, addr) = bind().await;
-    let shared = Accept {
-        inbound: InboundAuth::Shared { clients: None },
-        plaintext_clients: true,
-        handshake_timeout: PeerTimeouts::default().handshake,
-        keepalive: PeerTimeouts::default().keepalive,
-    };
-    let mut server = incoming(listener, &a, shared).expect("incoming");
+    let shared = accepting(Some(ClientProfile::Plaintext));
+    let mut server = incoming(listener, Some(&a), shared).expect("incoming");
+    let tls_client = dial(
+        &addr,
+        &mut server,
+        "client.example",
+        None,
+        crate::peer::test_pki::Offer::grpc(),
+    )
+    .await;
+    assert!(
+        tls_client.accepted.is_none(),
+        "no client profile, so no TLS client"
+    );
     let mut client = TcpStream::connect(&addr).await.expect("connect");
     client.write_all(b"PRI * HTTP/2.0").await.expect("write");
     let accepted = tokio::time::timeout(Duration::from_secs(5), server.next())
@@ -178,7 +276,7 @@ async fn plain_text_is_a_client_where_allowed_and_refused_elsewhere() {
     assert!(info.node.is_none(), "plain text is never a node");
 
     let (nodes_only, addr) = bind().await;
-    let mut server = incoming(nodes_only, &a, node_only()).expect("incoming");
+    let mut server = incoming(nodes_only, Some(&a), node_only()).expect("incoming");
     let mut client = TcpStream::connect(&addr).await.expect("connect");
     client
         .write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
@@ -191,92 +289,207 @@ async fn plain_text_is_a_client_where_allowed_and_refused_elsewhere() {
 /// On a port shared with clients, a client presenting an ordinary
 /// certificate the client verifier accepts, issued by the very CA that
 /// issues node identities, is a client: its connection carries no node
-/// identity, so no inter-node service admits it.
+/// identity, so no inter-node service admits it, and it keeps the verified
+/// certificate for the services that read it.
 #[tokio::test]
 async fn an_ordinary_client_certificate_is_never_a_node() {
-    crate::tls::install_crypto_provider(provider()).expect("test host provider");
     let ca = ca();
     let a = node(&ca, "spiffe://td.test/a");
-    let clients = crate::tls::client_verifier(vec![ca.der.clone()], true).expect("verifier");
+    let (profile, _) = client_profile(&a, &ca, &ca);
     let (listener, addr) = bind().await;
-    let shared = Accept {
-        inbound: InboundAuth::Shared {
-            clients: Some(clients),
-        },
-        plaintext_clients: false,
-        handshake_timeout: PeerTimeouts::default().handshake,
-        keepalive: PeerTimeouts::default().keepalive,
-    };
-    let mut server = incoming(listener, &a, shared).expect("incoming");
+    let mut server = incoming(listener, Some(&a), accepting(Some(profile))).expect("incoming");
 
-    let config = crate::peer::test_pki::client_with_server_name(
-        rustls::RootCertStore::empty(),
-        Some(leaf(&ca, &["client.example"])),
-    );
-    let tcp = TcpStream::connect(&addr).await.expect("connect");
-    let mut tls = tokio_rustls::TlsConnector::from(Arc::new(config))
-        .connect(ServerName::try_from("client.example").expect("name"), tcp)
-        .await
+    let identity = leaf(&ca, &["client.example"]);
+    let client_leaf = identity.0[0].clone();
+    let reached = dial(
+        &addr,
+        &mut server,
+        "client.example",
+        Some(identity),
+        crate::peer::test_pki::Offer::grpc(),
+    )
+    .await;
+    let accepted = reached
+        .accepted
         .expect("the client's certificate is accepted");
-    tls.write_all(&[7]).await.expect("write");
-    tls.flush().await.expect("flush");
-
-    let accepted = tokio::time::timeout(Duration::from_secs(5), server.next())
-        .await
-        .expect("accepted in time")
-        .expect("a connection")
-        .expect("accepted");
     assert!(matches!(accepted, InboundStream::ClientTls(..)));
     let info = tonic::transport::server::Connected::connect_info(&accepted);
     assert!(
         info.node.is_none(),
         "a client certificate is no node identity"
     );
+    let certs = info
+        .client_tls
+        .and_then(|tls| tls.peer_certs())
+        .expect("the verified client certificates");
+    assert_eq!(certs.first(), Some(&client_leaf));
 }
 
-/// Dial `addr` presenting `identity` and return what the shared port made
-/// of the connection, or `None` when it took none.
+/// A port shared with clients that trusts `client_ca` for client
+/// certificates, held by node `spiffe://td.test/a`, presenting a client
+/// certificate from `client_ca` too.
+async fn shared_port_trusting(node_ca: &Ca, client_ca: &Ca) -> (Incoming, String) {
+    let a = node(node_ca, "spiffe://td.test/a");
+    let (profile, _) = client_profile(&a, client_ca, client_ca);
+    let (listener, addr) = bind().await;
+    (
+        incoming(listener, Some(&a), accepting(Some(profile))).expect("incoming"),
+        addr,
+    )
+}
+
+/// Dial `addr` as a gRPC client presenting `identity` and return what the
+/// shared port made of the connection, or `None` when it took none.
 async fn shared_port_takes(
     addr: &str,
     server: &mut Incoming,
     identity: Credentials,
 ) -> Option<InboundStream> {
-    let config = crate::peer::test_pki::client_with_server_name(
-        rustls::RootCertStore::empty(),
+    dial(
+        addr,
+        server,
+        "client.example",
         Some(identity),
-    );
-    let tcp = TcpStream::connect(addr).await.expect("connect");
-    let mut tls = tokio_rustls::TlsConnector::from(Arc::new(config))
-        .connect(ServerName::try_from("client.example").expect("name"), tcp)
-        .await
-        .ok()?;
-    // A TLS 1.3 server judges the client's certificate after the client
-    // has finished; its verdict arrives with the first exchange.
-    tls.write_all(&[7]).await.ok()?;
-    tls.flush().await.ok()?;
-    tokio::time::timeout(Duration::from_secs(2), server.next())
-        .await
-        .ok()
-        .flatten()
-        .map(|accepted| accepted.expect("accepted"))
+        crate::peer::test_pki::Offer::grpc(),
+    )
+    .await
+    .accepted
 }
 
-/// A port shared with clients that trusts `client_ca` for client
-/// certificates, held by node `spiffe://td.test/a`.
-async fn shared_port_trusting(node_ca: &Ca, client_ca: &Ca) -> (Incoming, String) {
-    crate::tls::install_crypto_provider(provider()).expect("test host provider");
-    let a = node(node_ca, "spiffe://td.test/a");
-    let clients = crate::tls::client_verifier(vec![client_ca.der.clone()], true).expect("verifier");
+/// On one port the two profiles share nothing: a client, naming its server or
+/// no name at all as an IP client does, is shown the client certificate; a
+/// member dialing with the reserved peer name is shown its node identity and
+/// accepted as that node. Client and node certificates come from different
+/// CAs.
+#[tokio::test]
+async fn the_peer_name_selects_the_inter_node_profile_and_nothing_else_does() {
+    let node_ca = ca();
+    let clients_ca = ca();
+    let a = node(&node_ca, "spiffe://td.test/a");
+    let b = node(&node_ca, "spiffe://td.test/b");
+    let (profile, client_leaf) = client_profile(&a, &clients_ca, &clients_ca);
     let (listener, addr) = bind().await;
-    let shared = Accept {
-        inbound: InboundAuth::Shared {
-            clients: Some(clients),
+    let mut server = incoming(listener, Some(&a), accepting(Some(profile))).expect("incoming");
+
+    for name in ["client.example", "127.0.0.1"] {
+        let reached = dial(
+            &addr,
+            &mut server,
+            name,
+            Some(leaf(&clients_ca, &["app.example"])),
+            crate::peer::test_pki::Offer::grpc(),
+        )
+        .await;
+        assert_eq!(
+            reached.server_leaf.as_ref(),
+            Some(&client_leaf),
+            "{name}: the client certificate"
+        );
+        let accepted = reached.accepted.expect("a client");
+        assert!(matches!(accepted, InboundStream::ClientTls(..)), "{name}");
+    }
+
+    let accepted = exchange(&b, sid("spiffe://td.test/a"), &addr, &mut server)
+        .await
+        .expect("b reaches a under the inter-node profile");
+    let info = tonic::transport::server::Connected::connect_info(&accepted);
+    assert_eq!(
+        info.node.expect("a node").identity().expect("current"),
+        sid("spiffe://td.test/b")
+    );
+}
+
+/// The reserved peer name only selects the inter-node profile: a client
+/// naming it with a certificate the client profile would accept is refused
+/// for having no node identity, not served as a client. The test client
+/// accepts any server, so the refusal is the node admission's, not the
+/// client's own check of the server.
+#[tokio::test]
+async fn the_peer_name_without_a_node_identity_is_refused_not_served_as_a_client() {
+    let node_ca = ca();
+    let clients_ca = ca();
+    let a = node(&node_ca, "spiffe://td.test/a");
+    let (profile, client_leaf) = client_profile(&a, &clients_ca, &clients_ca);
+    let (listener, addr) = bind().await;
+    let mut server = incoming(listener, Some(&a), accepting(Some(profile))).expect("incoming");
+
+    let identity = leaf(&clients_ca, &["app.example"]);
+    let control = dial(
+        &addr,
+        &mut server,
+        "client.example",
+        Some((identity.0.clone(), identity.1.clone_key())),
+        crate::peer::test_pki::Offer::grpc(),
+    )
+    .await;
+    assert!(
+        control.accepted.is_some(),
+        "the same client is accepted under the client profile"
+    );
+    let reached = dial(
+        &addr,
+        &mut server,
+        PEER_SERVER_NAME,
+        Some(identity),
+        crate::peer::test_pki::Offer::grpc(),
+    )
+    .await;
+    assert_ne!(
+        reached.server_leaf.as_ref(),
+        Some(&client_leaf),
+        "the inter-node profile answered, not the client one"
+    );
+    assert!(reached.accepted.is_none(), "no node identity, no admission");
+}
+
+/// The client profile speaks TLS 1.3 only, which client connections require:
+/// a client offering TLS 1.2 alone is refused, while the inter-node profile
+/// keeps its own versions.
+#[tokio::test]
+async fn a_client_offering_only_tls_1_2_is_refused() {
+    let ca = ca();
+    let a = node(&ca, "spiffe://td.test/a");
+    let (profile, _) = client_profile(&a, &ca, &ca);
+    let (listener, addr) = bind().await;
+    let mut server = incoming(listener, Some(&a), accepting(Some(profile))).expect("incoming");
+    let reached = dial(
+        &addr,
+        &mut server,
+        "client.example",
+        Some(leaf(&ca, &["app.example"])),
+        crate::peer::test_pki::Offer {
+            versions: &[&rustls::version::TLS12],
+            alpn: vec![b"h2".to_vec()],
         },
-        plaintext_clients: false,
-        handshake_timeout: PeerTimeouts::default().handshake,
-        keepalive: PeerTimeouts::default().keepalive,
-    };
-    (incoming(listener, &a, shared).expect("incoming"), addr)
+    )
+    .await;
+    assert!(
+        reached.accepted.is_none(),
+        "TLS 1.2 is not a client version"
+    );
+}
+
+/// gRPC rides HTTP/2, which TLS carries only once ALPN selected `h2`: a client
+/// with a valid certificate that offers no ALPN is refused at the connection.
+#[tokio::test]
+async fn a_grpc_client_that_negotiates_no_h2_is_refused() {
+    let ca = ca();
+    let a = node(&ca, "spiffe://td.test/a");
+    let (profile, _) = client_profile(&a, &ca, &ca);
+    let (listener, addr) = bind().await;
+    let mut server = incoming(listener, Some(&a), accepting(Some(profile))).expect("incoming");
+    let reached = dial(
+        &addr,
+        &mut server,
+        "client.example",
+        Some(leaf(&ca, &["app.example"])),
+        crate::peer::test_pki::Offer {
+            versions: rustls::DEFAULT_VERSIONS,
+            alpn: Vec::new(),
+        },
+    )
+    .await;
+    assert!(reached.accepted.is_none(), "no h2, no gRPC connection");
 }
 
 /// An application whose client certificate is an X.509-SVID of a trust
@@ -331,7 +544,7 @@ async fn withdrawn_trust_ends_an_established_connection() {
     let a = Arc::new(SecurityContext::new(provider(), a_chain, a_key, both()).expect("a"));
     let b = Arc::new(SecurityContext::new(provider(), b_chain, b_key, both()).expect("b"));
     let (listener, addr) = bind().await;
-    let mut server = incoming(listener, &a, node_only()).expect("incoming");
+    let mut server = incoming(listener, Some(&a), node_only()).expect("incoming");
     let mut accepted = exchange(&b, sid("spiffe://a.test/a"), &addr, &mut server)
         .await
         .expect("connected");
@@ -368,7 +581,7 @@ async fn an_expired_certificate_ends_an_established_connection() {
     let b =
         Arc::new(SecurityContext::new(provider(), chain, key, spiffe("td.test", &ca)).expect("b"));
     let (listener, addr) = bind().await;
-    let mut server = incoming(listener, &a, node_only()).expect("incoming");
+    let mut server = incoming(listener, Some(&a), node_only()).expect("incoming");
     let accepted = exchange(&b, sid("spiffe://td.test/a"), &addr, &mut server)
         .await
         .expect("connected");
@@ -504,7 +717,7 @@ async fn a_stalled_handshake_is_dropped_at_its_bound() {
         handshake_timeout: Duration::from_millis(300),
         ..node_only()
     };
-    let _server = incoming(listener, &a, accept).expect("incoming");
+    let _server = incoming(listener, Some(&a), accept).expect("incoming");
     let mut stalled = TcpStream::connect(&addr).await.expect("connect");
     // The first byte of a TLS handshake record, then nothing.
     stalled.write_all(&[22]).await.expect("write");
@@ -568,7 +781,7 @@ async fn closing_the_node_connections_ends_an_idle_one() {
     let a = node(&ca, "spiffe://td.test/a");
     let b = node(&ca, "spiffe://td.test/b");
     let (listener, addr) = bind().await;
-    let mut server = incoming(listener, &a, node_only()).expect("incoming");
+    let mut server = incoming(listener, Some(&a), node_only()).expect("incoming");
     let (mut dialer, mut accepted) = node_pair(&b, &addr, &mut server).await;
     let waiting = tokio::spawn(async move { ends(&mut accepted).await });
     // The read is waiting before the close.
@@ -590,13 +803,8 @@ async fn closing_the_node_connections_leaves_clients_be() {
     let a = node(&ca, "spiffe://td.test/a");
     let b = node(&ca, "spiffe://td.test/b");
     let (listener, addr) = bind().await;
-    let shared = Accept {
-        inbound: InboundAuth::Shared { clients: None },
-        plaintext_clients: true,
-        handshake_timeout: PeerTimeouts::default().handshake,
-        keepalive: PeerTimeouts::default().keepalive,
-    };
-    let mut server = incoming(listener, &a, shared).expect("incoming");
+    let shared = accepting(Some(ClientProfile::Plaintext));
+    let mut server = incoming(listener, Some(&a), shared).expect("incoming");
     let mut client = TcpStream::connect(&addr).await.expect("connect");
     client.write_all(b"P").await.expect("write");
     let mut accepted_client = tokio::time::timeout(Duration::from_secs(5), server.next())
@@ -635,7 +843,7 @@ async fn a_node_connection_after_the_close_is_not_served() {
     let a = node(&ca, "spiffe://td.test/a");
     let b = node(&ca, "spiffe://td.test/b");
     let (listener, addr) = bind().await;
-    let mut server = incoming(listener, &a, node_only()).expect("incoming");
+    let mut server = incoming(listener, Some(&a), node_only()).expect("incoming");
     server.node_connections().close();
 
     let config = Arc::new(b.client_config(sid("spiffe://td.test/a")).expect("client"));
@@ -660,7 +868,7 @@ async fn a_dropped_node_connection_leaves_the_others_registered() {
     let a = node(&ca, "spiffe://td.test/a");
     let b = node(&ca, "spiffe://td.test/b");
     let (listener, addr) = bind().await;
-    let mut server = incoming(listener, &a, node_only()).expect("incoming");
+    let mut server = incoming(listener, Some(&a), node_only()).expect("incoming");
     let (_old_dialer, old) = node_pair(&b, &addr, &mut server).await;
     let (mut dialer, mut kept) = node_pair(&b, &addr, &mut server).await;
     drop(old);

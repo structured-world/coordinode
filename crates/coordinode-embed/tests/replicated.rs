@@ -2454,6 +2454,92 @@ async fn a_member_that_just_joined_sends_once_it_knows_where_the_leader_is() {
     assert!(result.is_ok(), "TIMED OUT");
 }
 
+/// A member executes commands other members route to it only while the
+/// membership it installed seats it: a joining member already serves its
+/// peers, yet refuses a routed command for its admission until the group adds
+/// it, and runs the same command once it is a member. The refusal is the
+/// executing member's admission, not a transport failure.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_member_runs_routed_commands_only_once_the_group_has_added_it() {
+    use coordinode_embed::replication::routing::CommandRouter;
+    let result = tokio::time::timeout(TEST_TIMEOUT, async {
+        let (d1, d2) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (p1, p2) = (alloc_port(), alloc_port());
+        let founder = open(
+            1,
+            d1.path(),
+            p1,
+            Founding::Form { deployment: None },
+            ElectionPreference::Ordinary,
+        )
+        .await
+        .unwrap();
+        let enrollment = founder.enrollment(addr(p1)).expect("enrollment");
+        let joiner_dir = d2.path().to_owned();
+        let joining = tokio::spawn(async move {
+            open(
+                2,
+                &joiner_dir,
+                p2,
+                Founding::Join(enrollment),
+                ElectionPreference::Ordinary,
+            )
+            .await
+        });
+        let statement = || RoutedStatement {
+            transaction: None,
+            ..in_transaction(draw_transaction_id(), "RETURN 1")
+        };
+        let router = || {
+            CommandRouter::new(
+                2,
+                PKI.connections(1)
+                    .channel(&PKI.target(2, addr(p2)))
+                    .expect("a node channel"),
+            )
+        };
+
+        // Not added yet: the joiner serves its peers but runs nothing they
+        // route. Transport failures while it binds are retried, never taken
+        // for the refusal.
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let refusal = loop {
+            match router().execute(statement()).await {
+                Err(DatabaseError::PeerUnreachable { message, .. })
+                    if message.starts_with("admission:") =>
+                {
+                    break message;
+                }
+                Ok(answer) => panic!("a joiner ran a routed command: {answer:?}"),
+                Err(other) => {
+                    assert!(Instant::now() < deadline, "never refused: {other:?}");
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            }
+        };
+        assert!(refusal.contains("no member"), "{refusal}");
+
+        founder
+            .add_learner(2, addr(p2), PKI.identity(2))
+            .await
+            .unwrap();
+        let joined = joining.await.expect("task").expect("joined");
+        wait_until("the joiner installed the membership seating it", || {
+            joined.member().node().member_target(2).is_some()
+        })
+        .await;
+        router()
+            .execute(statement())
+            .await
+            .expect("a member runs the routed command");
+
+        joined.shutdown().await.unwrap();
+        founder.shutdown().await.unwrap();
+    })
+    .await;
+    assert!(result.is_ok(), "TIMED OUT");
+}
+
 /// A write through a follower's ingress whose answer the host never heard,
 /// with the lead moving meanwhile, takes effect once: sent again under its
 /// operation it is answered with the outcome, never run twice; any member

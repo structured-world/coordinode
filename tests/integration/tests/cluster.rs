@@ -14,6 +14,7 @@
 //! | `decommission_last_voter_rejected_with_failed_precondition` | DecommissionNode | Quorum gate blocks removing the only voter |
 //! | `get_cluster_status_standalone_reports_single_leader` | GetClusterStatus | Standalone node self-reports as leader |
 //! | `self_decommission_transfers_leadership_off_the_leader` | DecommissionNode | Leader decommissions itself: leadership transfers to a peer + membership shrinks (the `decommission_self` service path) |
+//! | `the_leader_of_a_pair_is_refused_its_own_decommission_and_keeps_leading` | DecommissionNode | The leader of two voters is refused before any leadership transfer; leader and members unchanged |
 //! | `a_standalone_server_with_data_grows_into_a_cluster` | JoinNode | A machine that already holds data restarts with `--peers`, a second machine is added, and the pre-cluster data is on it |
 //! | `a_server_that_still_holds_data_is_refused_as_a_joiner` | serve | The same machine started as a joiner refuses at startup and names the empty directory as the fix |
 //! | `a_machine_with_data_grows_to_three_and_shrinks_to_the_quorum_floor` | JoinNode, DecommissionNode | A machine with data grows to three and back to two with its data on both members; the step to one is refused naming the rule |
@@ -215,6 +216,102 @@ async fn self_decommission_transfers_leadership_off_the_leader() {
     assert!(
         !members.contains(&"1".to_string()),
         "node 1 must be removed from the voter set, got {members:?}"
+    );
+}
+
+/// The leader of a pair asked to decommission itself is refused with
+/// FAILED_PRECONDITION before it hands over leadership: one voter would
+/// remain, below the CE quorum floor. The refusal leaves the leader and the
+/// members as they were. Bug prevented: the leader moved leadership to its
+/// peer first, which then refused, and the caller got INTERNAL with the
+/// leader gone.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_leader_of_a_pair_is_refused_its_own_decommission_and_keeps_leading() {
+    let p1 = free_port();
+    let p2 = free_port();
+    let n1 = CoordinodeProcess::start_cluster_member(1, p1, &[p2]).await;
+    let n2 = CoordinodeProcess::start_cluster_member(2, p2, &[p1]).await;
+    let mut leader = n1.cluster_client().await;
+    leader
+        .join_node(JoinNodeRequest {
+            node_id: 2,
+            address: n2.member_addr(),
+            pre_seeded: false,
+            node_identity: n2.member_identity(),
+        })
+        .await
+        .expect("JoinNode(2) must be accepted");
+    wait_for_voters(&mut leader, 2, Duration::from_secs(40)).await;
+
+    let status = leader
+        .decommission_node(DecommissionNodeRequest {
+            node_id: 1,
+            pruning: false,
+            force: false,
+            skip_confirmation: false,
+        })
+        .await
+        .expect_err("one voter would remain");
+    assert_eq!(status.code(), tonic::Code::FailedPrecondition, "{status:?}");
+    assert!(status.message().contains("voter"), "{status:?}");
+
+    let after = leader
+        .get_cluster_status(GetClusterStatusRequest {})
+        .await
+        .expect("status")
+        .into_inner();
+    assert_eq!(after.leader_id, "1", "leadership stayed: {after:?}");
+    let mut members: Vec<_> = after.nodes.iter().map(|n| n.node_id.clone()).collect();
+    members.sort();
+    assert_eq!(members, ["1", "2"], "the members stayed: {after:?}");
+
+    // Over a node connection, as member 2 under its own node identity and
+    // naming the deployment, the leader takes only the member's own graceful
+    // decommission: another member's, or its own forced one, is refused by
+    // the forwarding check itself.
+    let deployment: Vec<u8> = (0..after.deployment.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&after.deployment[i..i + 2], 16).expect("a hex deployment"))
+        .collect();
+    let as_member = |request: DecommissionNodeRequest| {
+        let mut request = tonic::Request::new(request);
+        request.metadata_mut().insert_bin(
+            "cn-deployment-bin",
+            tonic::metadata::MetadataValue::from_bytes(&deployment),
+        );
+        request
+    };
+    let mut from_member =
+        ClusterServiceClient::new(coordinode_integration::harness::node_channel(p1, p2));
+    let other = from_member
+        .decommission_node(as_member(DecommissionNodeRequest {
+            node_id: 1,
+            pruning: false,
+            force: false,
+            skip_confirmation: false,
+        }))
+        .await
+        .expect_err("a member decommissioning another");
+    assert_eq!(other.code(), tonic::Code::PermissionDenied, "{other:?}");
+    assert!(
+        other
+            .message()
+            .contains("forwards only its own decommission"),
+        "{other:?}"
+    );
+    let forced = from_member
+        .decommission_node(as_member(DecommissionNodeRequest {
+            node_id: 2,
+            pruning: false,
+            force: true,
+            skip_confirmation: true,
+        }))
+        .await
+        .expect_err("a member forcing its own decommission");
+    assert_eq!(forced.code(), tonic::Code::PermissionDenied, "{forced:?}");
+    assert!(
+        forced.message().contains("only a graceful decommission"),
+        "{forced:?}"
     );
 }
 

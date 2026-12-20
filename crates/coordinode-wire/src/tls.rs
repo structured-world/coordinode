@@ -5,8 +5,9 @@
 //! distribution may select another, `aws-lc-rs` being the reason the seam
 //! exists. [`install_crypto_provider`] also makes the selection rustls'
 //! process default, so a dependency that builds its own TLS configuration
-//! (tonic's client-facing TLS) agrees with the inter-node wire.
+//! agrees with the client profile and the inter-node wire.
 
+use std::fmt;
 use std::sync::Arc;
 
 use once_cell::sync::OnceCell;
@@ -17,6 +18,8 @@ pub(crate) mod identity;
 
 use identity::IdentityKeyProvider;
 
+/// Re-exported for the same reason: what [`client_server_config`] returns.
+pub use rustls::ServerConfig;
 /// Re-exported so a caller naming a provider is guaranteed to be naming this
 /// crate's rustls, not a second copy resolved elsewhere in the tree.
 pub use rustls::crypto::CryptoProvider;
@@ -24,7 +27,7 @@ pub use rustls::crypto::CryptoProvider;
 /// [`load_private_key`] return.
 pub use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 /// Re-exported for the same reason: what [`client_verifier`] returns and
-/// [`server_config`] takes.
+/// [`client_server_config`] takes.
 pub use rustls::server::danger::ClientCertVerifier;
 
 /// Errors loading PEM certificate material.
@@ -56,10 +59,16 @@ pub enum TlsError {
     /// The private key does not satisfy the local identity policy.
     #[error("unsupported local TLS identity: {0}")]
     Identity(rustls::Error),
-    /// The certificate and key make no server configuration (the key does
-    /// not belong to the certificate, or the provider offers no protocol).
+    /// The certificate and key make no server configuration (the provider
+    /// offers no protocol the configuration asks for).
     #[error("TLS server configuration: {0}")]
     Config(#[source] rustls::Error),
+    /// The chain holds no certificate.
+    #[error("no certificate")]
+    NoCertificate,
+    /// The private key does not belong to the certificate.
+    #[error("the key does not match its certificate: {0}")]
+    KeyMismatch(String),
 }
 
 /// The pure-Rust crypto provider: RustCrypto algorithms, zero C FFI.
@@ -185,31 +194,114 @@ pub fn client_verifier(
     builder.build().map_err(TlsError::Verifier)
 }
 
-/// The server configuration of a standalone listener presenting `chain` and
-/// `key`, on the selected provider: `clients` verifies client certificates
-/// when given, none are asked for without it. Offers HTTP/2 and HTTP/1.1.
+/// The protocols a client listener offers in ALPN.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClientProtocols {
+    /// gRPC over HTTP/2 only, the native port (RFC 9113 §3.2 requires `h2`).
+    Grpc,
+    /// HTTP/2 and HTTP/1.1, a port serving HTTP clients.
+    Http,
+}
+
+/// Sign a fixed message with the key and verify it with the certificate's
+/// public key, on the same provider: proof that the key belongs to the
+/// certificate whether or not the key can report its public half (a key that
+/// cannot leaves rustls unable to tell a mismatched pair).
+pub(crate) fn prove_possession(
+    provider: &CryptoProvider,
+    credentials: &rustls::sign::CertifiedKey,
+) -> Result<(), String> {
+    const MESSAGE: &[u8] = b"coordinode credential possession check";
+    let algorithms = &provider.signature_verification_algorithms;
+    let signer = credentials
+        .key
+        .choose_scheme(&algorithms.supported_schemes())
+        .ok_or_else(|| "the key signs with no scheme the provider verifies".to_owned())?;
+    let scheme = signer.scheme();
+    let signature = signer.sign(MESSAGE).map_err(|e| format!("signing: {e}"))?;
+    let leaf = credentials.end_entity_cert().map_err(|e| e.to_string())?;
+    let cert = webpki::EndEntityCert::try_from(leaf).map_err(|e| e.to_string())?;
+    let verified = algorithms
+        .mapping
+        .iter()
+        .filter(|(s, _)| *s == scheme)
+        .flat_map(|(_, algs)| algs.iter())
+        .any(|alg| cert.verify_signature(*alg, MESSAGE, &signature).is_ok());
+    if verified {
+        Ok(())
+    } else {
+        Err("the certificate does not verify the key's signature".to_owned())
+    }
+}
+
+/// The client profile's server identity: a certificate chain and a key of a
+/// supported local identity algorithm, proven to belong together. Built once
+/// at startup and shared by every client listener.
+#[derive(Clone)]
+pub struct ClientCredentials(Arc<rustls::sign::CertifiedKey>);
+
+impl fmt::Debug for ClientCredentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ClientCredentials").finish_non_exhaustive()
+    }
+}
+
+impl ClientCredentials {
+    /// Admit `chain` and `key` on the selected provider.
+    ///
+    /// # Errors
+    ///
+    /// The chain is empty, the key does not satisfy the local identity
+    /// policy, the host has not selected a provider, or the key does not
+    /// belong to the certificate.
+    pub fn new(
+        chain: Vec<CertificateDer<'static>>,
+        key: PrivateKeyDer<'static>,
+    ) -> Result<Self, TlsError> {
+        if chain.is_empty() {
+            return Err(TlsError::NoCertificate);
+        }
+        // The selected provider's key loading already enforces the local
+        // identity policy (see `install`).
+        let provider = selected_provider()?;
+        let signing = provider
+            .key_provider
+            .load_private_key(key)
+            .map_err(TlsError::Identity)?;
+        let credentials = rustls::sign::CertifiedKey::new(chain, signing);
+        prove_possession(&provider, &credentials).map_err(TlsError::KeyMismatch)?;
+        Ok(Self(Arc::new(credentials)))
+    }
+}
+
+/// The server configuration of the client profile presenting `credentials`,
+/// on the selected provider: `clients` verifies client certificates when
+/// given, none are asked for without it. Only TLS 1.3 is offered, the version
+/// client connections require; inter-node connections keep their own profile
+/// and are not configured here.
 ///
 /// # Errors
 ///
-/// The key does not satisfy the local identity policy, the host has not
-/// selected a provider, or the certificate and key make no configuration.
-pub fn server_config(
-    chain: Vec<CertificateDer<'static>>,
-    key: PrivateKeyDer<'static>,
+/// The host has not selected a provider, or it offers no TLS 1.3.
+pub fn client_server_config(
+    credentials: &ClientCredentials,
     clients: Option<Arc<dyn rustls::server::danger::ClientCertVerifier>>,
+    protocols: ClientProtocols,
 ) -> Result<rustls::ServerConfig, TlsError> {
-    identity::check_identity_key(&key).map_err(TlsError::Identity)?;
     let builder = rustls::ServerConfig::builder_with_provider(selected_provider()?)
-        .with_safe_default_protocol_versions()
+        .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(TlsError::Config)?;
     let builder = match clients {
         Some(clients) => builder.with_client_cert_verifier(clients),
         None => builder.with_no_client_auth(),
     };
-    let mut config = builder
-        .with_single_cert(chain, key)
-        .map_err(TlsError::Config)?;
-    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    let mut config = builder.with_cert_resolver(Arc::new(rustls::sign::SingleCertAndKey::from(
+        Arc::clone(&credentials.0),
+    )));
+    config.alpn_protocols = match protocols {
+        ClientProtocols::Grpc => vec![b"h2".to_vec()],
+        ClientProtocols::Http => vec![b"h2".to_vec(), b"http/1.1".to_vec()],
+    };
     Ok(config)
 }
 

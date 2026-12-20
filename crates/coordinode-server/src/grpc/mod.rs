@@ -27,6 +27,10 @@ use std::task::{Context, Poll};
 
 use tower::{Layer, Service};
 
+mod profile;
+
+pub use profile::{ConnectionProfileLayer, FORWARDED_DECOMMISSION};
+
 // ── Constants ──────────────────────────────────────────────────────────────────
 
 const HEADER_NODE: &str = "x-coordinode-node";

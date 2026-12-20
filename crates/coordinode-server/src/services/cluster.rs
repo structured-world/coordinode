@@ -375,11 +375,40 @@ impl ClusterService for ClusterServiceImpl {
         &self,
         req: Request<DecommissionNodeRequest>,
     ) -> Result<Response<DecommissionNodeResponse>, Status> {
+        // A node connection reaches this one client method only to forward
+        // its own decommission; it is admitted as the member it is now.
+        let forwarded_by = match req
+            .extensions()
+            .get::<coordinode_wire::peer::PeerConnectInfo>()
+        {
+            Some(info) if info.node.is_some() => {
+                Some(self.forwarding_member(info, req.metadata(), req.get_ref())?)
+            }
+            _ => None,
+        };
         let r = req.into_inner();
         let node_id = r.node_id;
         let pruning = r.pruning;
         let force = r.force;
         let skip_confirmation = r.skip_confirmation;
+
+        if let Some(identity) = forwarded_by {
+            tracing::info!(
+                node_id,
+                pruning,
+                "DecommissionNode: forwarded by the member itself"
+            );
+            let result = self
+                .raft_node
+                .decommission_forwarded_self(node_id, &identity, pruning)
+                .await
+                .map_err(decommission_refusal)?;
+            return Ok(Response::new(DecommissionNodeResponse {
+                node_id: result.node_id,
+                message: result.message,
+                operator_cleanup_required: result.operator_cleanup_required,
+            }));
+        }
 
         // Guard: --force requires explicit confirmation to prevent accidental data loss.
         if force && !skip_confirmation {
@@ -416,15 +445,7 @@ impl ClusterService for ClusterServiceImpl {
             .raft_node
             .decommission_node(node_id, pruning, force)
             .await
-            .map_err(|e| {
-                // Map quorum/not-voter errors to FailedPrecondition; others to Internal.
-                let msg = e.to_string();
-                if msg.contains("voter set") || msg.contains("quorum") {
-                    Status::failed_precondition(msg)
-                } else {
-                    Status::internal(msg)
-                }
-            })?;
+            .map_err(decommission_refusal)?;
 
         Ok(Response::new(DecommissionNodeResponse {
             node_id: result.node_id,
@@ -476,9 +497,62 @@ impl ClusterService for ClusterServiceImpl {
     }
 }
 
+/// A refused decommission as the caller sees it: a state the group does not
+/// allow (no voter, quorum, an identity the number is no longer bound to) is
+/// a failed precondition, anything else internal.
+fn decommission_refusal(e: coordinode_raft::cluster::RaftNodeError) -> Status {
+    match e {
+        coordinode_raft::cluster::RaftNodeError::Identity(reason) => {
+            Status::failed_precondition(reason)
+        }
+        e => {
+            let msg = e.to_string();
+            if msg.contains("voter set") || msg.contains("quorum") {
+                Status::failed_precondition(msg)
+            } else {
+                Status::internal(msg)
+            }
+        }
+    }
+}
+
 // ── Self-decommission helper ───────────────────────────────────────────────────
 
 impl ClusterServiceImpl {
+    /// The identity of the member forwarding `request` over a node
+    /// connection: admitted by the peer admission (its deployment and its
+    /// membership) as the very member the request decommissions, gracefully.
+    /// A member never forwards another's decommission, nor a forced one.
+    fn forwarding_member(
+        &self,
+        info: &coordinode_wire::peer::PeerConnectInfo,
+        metadata: &tonic::metadata::MetadataMap,
+        request: &DecommissionNodeRequest,
+    ) -> Result<coordinode_wire::peer::PeerIdentity, Status> {
+        use coordinode_wire::peer::PeerAdmission as _;
+        let admission = self
+            .raft_node
+            .admission()
+            .ok_or_else(|| Status::permission_denied("this member admits no peers"))?;
+        let bound = admission.admit_peer(Some(info), metadata)?;
+        if bound != request.node_id {
+            return Err(Status::permission_denied(format!(
+                "node {bound} forwards only its own decommission, not node {}'s",
+                request.node_id
+            )));
+        }
+        if request.force {
+            return Err(Status::permission_denied(
+                "a member forwards only a graceful decommission",
+            ));
+        }
+        info.node
+            .as_ref()
+            .ok_or_else(|| Status::permission_denied("not a node connection"))?
+            .identity()
+            .map_err(|e| Status::permission_denied(format!("the caller's identity: {e}")))
+    }
+
     /// Handle the self-decommission case: this node is the leader being removed.
     ///
     /// Steps:
@@ -496,6 +570,14 @@ impl ClusterServiceImpl {
         pruning: bool,
         skip_confirmation: bool,
     ) -> Result<Response<DecommissionNodeResponse>, Status> {
+        // The voter set must allow the removal before leadership moves: a
+        // refusal leaves the leader and the members as they were. The new
+        // leader decides again by the same rule.
+        self.raft_node
+            .check_graceful_decommission(node_id)
+            .await
+            .map_err(decommission_refusal)?;
+
         // Find a peer to transfer leadership to.
         let peer_id = self.raft_node.find_transfer_target().ok_or_else(|| {
             Status::failed_precondition(
@@ -556,20 +638,21 @@ impl ClusterServiceImpl {
                 channel,
             );
 
-        let resp = client
-            .decommission_node(DecommissionNodeRequest {
-                node_id,
-                pruning,
-                force: false,
-                skip_confirmation,
-            })
-            .await
-            .map_err(|e| {
-                Status::internal(format!(
-                    "self-decommission: forwarded DecommissionNode to {peer_addr} failed: {e}"
-                ))
-            })?
-            .into_inner();
+        // Stamped with this member's deployment, which the new leader's peer
+        // admission checks.
+        let mut forwarded = tonic::Request::new(DecommissionNodeRequest {
+            node_id,
+            pruning,
+            force: false,
+            skip_confirmation,
+        });
+        if let Some(admission) = self.raft_node.admission() {
+            use coordinode_wire::peer::PeerAdmission as _;
+            admission.stamp(forwarded.metadata_mut());
+        }
+        // The new leader's decision reaches the caller as it was given: code,
+        // message, details and metadata.
+        let resp = client.decommission_node(forwarded).await?.into_inner();
 
         tracing::info!(
             node_id,

@@ -248,9 +248,9 @@ fn rest_is_served_under_the_grpc_ports_tls_identity() {
     assert_one_node_created(&answer);
 
     let foreign = [WebPki::ecdsa().anchor()];
-    assert!(
-        https(&rest, SERVER_NAME, &foreign, None, &write_request(1)).is_err(),
-        "a client trusting another authority reached the REST port"
+    coordinode_test_fixtures::web_pki::assert_refused(
+        https(&rest, SERVER_NAME, &foreign, None, &write_request(1)),
+        "a client trusting another authority",
     );
     let other_name = https(&rest, "other.invalid", &roots, None, &write_request(1))
         .expect_err("a client expecting another name reached the REST port");
@@ -258,14 +258,9 @@ fn rest_is_served_under_the_grpc_ports_tls_identity() {
         coordinode_test_fixtures::web_pki::is_name_mismatch(&other_name),
         "another name failed otherwise: {other_name}"
     );
-    let plaintext = plain(
-        ports.rest,
-        "GET /v1/query/cypher HTTP/1.0\r\nHost: localhost\r\n\r\n",
-    )
-    .unwrap_or_default();
-    assert!(
-        !plaintext.starts_with("HTTP/"),
-        "the REST port answered plaintext HTTP under TLS: {plaintext}"
+    coordinode_test_fixtures::web_pki::assert_plain_http_refused(
+        &rest,
+        b"GET /v1/query/cypher HTTP/1.0\r\nHost: localhost\r\n\r\n",
     );
 
     assert_eq!(
@@ -324,10 +319,7 @@ fn rest_requires_the_client_certificate_the_grpc_port_requires() {
             client,
             &write_request(value),
         );
-        assert!(
-            answer.is_err(),
-            "a client with {what} got an HTTP answer: {answer:?}"
-        );
+        coordinode_test_fixtures::web_pki::assert_refused(answer, what);
     }
     let valid = https(
         &ports.rest_addr(),
@@ -416,6 +408,34 @@ fn an_incomplete_tls_identity_refuses_to_start() {
             "{name}: the store was opened before the refusal"
         );
     }
+
+    // A supported key that is not the certificate's: the provider's keys
+    // cannot report their public half, so only a possession check tells; a
+    // server that started with it would refuse every client handshake.
+    let (_, foreign_key) = authority.write_server(dir.path(), "other", SERVER_NAME);
+    let data = dir.path().join("mismatched");
+    let stderr = refused(
+        &data,
+        &ports(),
+        &[
+            "--tls-cert",
+            as_str(&cert),
+            "--tls-key",
+            as_str(&foreign_key),
+        ],
+    );
+    assert!(
+        stderr.contains("does not match its certificate"),
+        "the refusal names the mismatched pair: {stderr}"
+    );
+    assert!(
+        !data.exists()
+            || std::fs::read_dir(&data)
+                .expect("read the data directory")
+                .next()
+                .is_none(),
+        "mismatched: the store was opened before the refusal"
+    );
 }
 
 /// A local RSA identity, PKCS#1 or PKCS#8, is refused before the server opens

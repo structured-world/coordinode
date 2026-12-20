@@ -271,6 +271,55 @@ pub fn is_name_mismatch(error: &io::Error) -> bool {
     )
 }
 
+/// Whether `error` is a timeout: a peer that neither answered nor refused.
+fn timed_out(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+    )
+}
+
+/// Assert that `result`, from [`https`], is a refusal the server or the client
+/// observed (an alert, a reset, a close, a verification failure), never an
+/// answer and never a timeout, which would hide a server that hung.
+///
+/// # Panics
+///
+/// `result` is an answer or a timeout.
+pub fn assert_refused(result: io::Result<String>, what: &str) {
+    match result {
+        Ok(answer) => panic!("{what}: got an answer: {answer}"),
+        Err(error) if timed_out(&error) => panic!("{what}: timed out instead of a refusal"),
+        Err(_) => {}
+    }
+}
+
+/// Assert that the port at `addr` (`host:port`) refuses `request` sent in
+/// plain text: it answers with no HTTP at all, closing, resetting or sending a
+/// TLS alert, within the read bound. A timeout fails, as does an HTTP answer.
+///
+/// # Panics
+///
+/// The port answered HTTP, timed out, or could not be reached.
+pub fn assert_plain_http_refused(addr: &str, request: &[u8]) {
+    let mut tcp = TcpStream::connect(addr).expect("connect");
+    tcp.set_read_timeout(Some(Duration::from_secs(10)))
+        .expect("read timeout");
+    tcp.write_all(request).expect("send");
+    let mut answer = Vec::new();
+    match tcp.read_to_end(&mut answer) {
+        Ok(_) => {}
+        Err(error) if timed_out(&error) => panic!("plain HTTP timed out instead of a refusal"),
+        // A reset after the server gave up on the bytes.
+        Err(_) => {}
+    }
+    assert!(
+        !answer.starts_with(b"HTTP/"),
+        "the port answered plain HTTP: {}",
+        String::from_utf8_lossy(&answer)
+    );
+}
+
 /// Whether `answer` is a whole HTTP/1.1 response: its headers ended and its
 /// body as long as `Content-Length` says, or a chunked body ended by its last
 /// chunk (RFC 9112 sections 6.3 and 7.1).

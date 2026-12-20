@@ -292,6 +292,19 @@ impl TestPki {
         }
     }
 
+    /// The node proving the SPIFFE ID `uri`, found at `addr`.
+    ///
+    /// # Panics
+    ///
+    /// `uri` is not a SPIFFE ID.
+    #[must_use]
+    pub fn target_of(&self, uri: &str, addr: impl Into<String>) -> PeerTarget {
+        PeerTarget {
+            addr: addr.into(),
+            identity: Self::identity_of(uri),
+        }
+    }
+
     /// The embedding-host profile trusting this CA, identifying nodes as
     /// `adapter` says.
     ///
@@ -396,10 +409,9 @@ pub async fn serve_peers_until<F: core::future::Future>(
         .expect("the member port");
     let incoming = coordinode_wire::peer::incoming(
         early,
-        context,
+        Some(context),
         coordinode_wire::peer::Accept {
-            inbound: coordinode_wire::peer::InboundAuth::NodeOnly,
-            plaintext_clients: false,
+            clients: None,
             handshake_timeout: coordinode_wire::peer::PeerTimeouts::default().handshake,
             keepalive: coordinode_wire::peer::PeerTimeouts::default().keepalive,
         },
@@ -438,10 +450,9 @@ pub fn serve_member_listener(
 ) -> tokio::task::JoinHandle<()> {
     let incoming = coordinode_wire::peer::incoming(
         listener,
-        context,
+        Some(context),
         coordinode_wire::peer::Accept {
-            inbound: coordinode_wire::peer::InboundAuth::Shared { clients: None },
-            plaintext_clients: true,
+            clients: Some(coordinode_wire::peer::ClientProfile::Plaintext),
             handshake_timeout: coordinode_wire::peer::PeerTimeouts::default().handshake,
             keepalive: coordinode_wire::peer::PeerTimeouts::default().keepalive,
         },

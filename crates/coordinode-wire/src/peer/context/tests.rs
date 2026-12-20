@@ -6,7 +6,7 @@ use rustls::server::WebPkiClientVerifier;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::*;
-use crate::peer::test_pki::{Ca, ca, client_with_server_name, leaf, node, provider, sid};
+use crate::peer::test_pki::{Ca, Offer, ca, client_offering, leaf, node, provider, sid};
 use crate::peer::{HostIdentity, HostIdentityAdapter, TrustAnchors};
 
 /// One TLS handshake over an in-memory pipe, then one byte each way.
@@ -66,7 +66,7 @@ async fn nodes_connect_when_each_is_who_the_other_expects() {
     let a = node(&ca, "spiffe://td.test/a");
     let b = node(&ca, "spiffe://td.test/b");
     handshake(
-        a.server_config(InboundAuth::NodeOnly).expect("server"),
+        a.server_config().expect("server"),
         b.client_config(sid("spiffe://td.test/a")).expect("client"),
     )
     .await
@@ -81,7 +81,7 @@ async fn an_unexpected_peer_is_refused_outbound() {
     let a = node(&ca, "spiffe://td.test/a");
     let b = node(&ca, "spiffe://td.test/b");
     let error = handshake(
-        a.server_config(InboundAuth::NodeOnly).expect("server"),
+        a.server_config().expect("server"),
         b.client_config(sid("spiffe://td.test/c")).expect("client"),
     )
     .await
@@ -105,7 +105,7 @@ async fn a_node_only_listener_admits_nodes_only() {
         .with_client_auth_cert(client_chain, client_key)
         .expect("client cert");
     assert!(
-        handshake(a.server_config(InboundAuth::NodeOnly).expect("s"), client)
+        handshake(a.server_config().expect("s"), client)
             .await
             .is_err(),
         "a client certificate is not a node identity"
@@ -116,76 +116,56 @@ async fn a_node_only_listener_admits_nodes_only() {
         .with_root_certificates(roots)
         .with_no_client_auth();
     assert!(
-        handshake(
-            a.server_config(InboundAuth::NodeOnly).expect("s"),
-            anonymous
-        )
-        .await
-        .is_err(),
+        handshake(a.server_config().expect("s"), anonymous)
+            .await
+            .is_err(),
         "a node-only listener requires a certificate"
     );
 }
 
-/// On a port shared with clients, a client without a certificate and one
-/// with an ordinary certificate the client verifier accepts get through,
-/// while a certificate claiming a node identity it cannot prove does not
-/// fall through to client authentication.
+/// The client verifier of a port the node also serves its peers on accepts
+/// a client without a certificate and an ordinary client certificate, but
+/// never a certificate claiming a node identity, though the client trust,
+/// here the very CA that issues node identities, would accept its issuer.
 #[tokio::test]
-async fn a_shared_port_keeps_client_and_node_authentication_apart() {
-    let other = ca();
+async fn a_client_verifier_beside_the_peers_refuses_node_identities() {
     let ca = ca();
     let a = node(&ca, "spiffe://td.test/a");
     let mut client_roots = rustls::RootCertStore::empty();
     client_roots.add(ca.der.clone()).expect("root");
     let client_verifier =
-        WebPkiClientVerifier::builder_with_provider(Arc::new(client_roots.clone()), provider())
+        WebPkiClientVerifier::builder_with_provider(Arc::new(client_roots), provider())
             .allow_unauthenticated()
             .build()
             .expect("client verifier");
-    let shared = || {
-        a.server_config(InboundAuth::Shared {
-            clients: Some(Arc::clone(&client_verifier)),
-        })
-        .expect("server")
+    let clients = a.refusing_node_identities(client_verifier);
+    let server = || {
+        let (chain, key) = leaf(&ca, &["client.example"]);
+        ServerConfig::builder_with_provider(provider())
+            .with_safe_default_protocol_versions()
+            .expect("versions")
+            .with_client_cert_verifier(Arc::clone(&clients))
+            .with_single_cert(chain, key)
+            .expect("server")
     };
 
+    handshake(server(), client_offering(None, Offer::grpc()))
+        .await
+        .expect("a client without a certificate");
     handshake(
-        shared(),
-        client_with_server_name(client_roots.clone(), None),
+        server(),
+        client_offering(Some(leaf(&ca, &["client.example"])), Offer::grpc()),
     )
     .await
-    .expect("a client without a certificate");
-    handshake(
-        shared(),
-        client_with_server_name(client_roots.clone(), Some(leaf(&ca, &["client.example"]))),
-    )
-    .await
-    .expect("an ordinary client certificate goes to client authentication");
-
-    // A node-looking certificate from an untrusted CA: the client
-    // verifier would refuse it too, but the point is that it is judged as
-    // a node and refused there.
-    let forged = leaf(&other, &["spiffe://td.test/a"]);
+    .expect("an ordinary client certificate");
     assert!(
         handshake(
-            shared(),
-            client_with_server_name(client_roots.clone(), Some(forged))
+            server(),
+            client_offering(Some(leaf(&ca, &["spiffe://td.test/b"])), Offer::grpc())
         )
         .await
-        .is_err()
-    );
-    // With no client verifier, a shared port refuses ordinary client
-    // certificates rather than treating them as anonymous.
-    let no_client_certs = a
-        .server_config(InboundAuth::Shared { clients: None })
-        .expect("server");
-    assert!(
-        handshake(
-            no_client_certs,
-            client_with_server_name(client_roots, Some(leaf(&ca, &["client.example"])))
-        )
-        .await
-        .is_err()
+        .is_err(),
+        "a node identity is never a client certificate"
     );
 }
 
@@ -198,7 +178,7 @@ async fn credential_updates_are_validated_whole_before_they_count() {
     let a = node(&ca, "spiffe://td.test/a");
     let b = node(&ca, "spiffe://td.test/b");
     let first = handshake(
-        a.server_config(InboundAuth::NodeOnly).expect("s"),
+        a.server_config().expect("s"),
         b.client_config(sid("spiffe://td.test/a")).expect("c"),
     )
     .await
@@ -208,7 +188,7 @@ async fn credential_updates_are_validated_whole_before_they_count() {
     a.update_credentials(renewed_chain.clone(), renewed_key)
         .expect("a renewal keeping the identity");
     let second = handshake(
-        a.server_config(InboundAuth::NodeOnly).expect("s"),
+        a.server_config().expect("s"),
         b.client_config(sid("spiffe://td.test/a")).expect("c"),
     )
     .await
@@ -228,7 +208,7 @@ async fn credential_updates_are_validated_whole_before_they_count() {
         Err(ContextError::IdentityChanged { .. })
     ));
     let third = handshake(
-        a.server_config(InboundAuth::NodeOnly).expect("s"),
+        a.server_config().expect("s"),
         b.client_config(sid("spiffe://td.test/a")).expect("c"),
     )
     .await
@@ -307,7 +287,7 @@ async fn external_key_backend_obeys_identity_policy() {
     assert!(Arc::ptr_eq(&before, &context.state.load_full()));
     let peer = node(&ca, "spiffe://td.test/b");
     let presented = handshake(
-        context.server_config(InboundAuth::NodeOnly).unwrap(),
+        context.server_config().unwrap(),
         peer.client_config(sid("spiffe://td.test/a")).unwrap(),
     )
     .await
@@ -337,7 +317,7 @@ async fn trust_updates_take_effect_and_cannot_orphan_the_node() {
     let b = Arc::new(SecurityContext::new(provider(), b_chain, b_key, both()).expect("b"));
     let dial = || async {
         handshake(
-            a.server_config(InboundAuth::NodeOnly).expect("s"),
+            a.server_config().expect("s"),
             b.client_config(sid("spiffe://a.test/a")).expect("c"),
         )
         .await
@@ -403,7 +383,7 @@ async fn credentials_and_trust_are_replaced_together() {
     );
     let b = node(&new, "spiffe://td.test/b");
     let presented = handshake(
-        a.server_config(InboundAuth::NodeOnly).expect("s"),
+        a.server_config().expect("s"),
         b.client_config(sid("spiffe://td.test/a")).expect("c"),
     )
     .await
@@ -454,7 +434,7 @@ async fn every_connection_is_verified_afresh() {
         scope: "instance-1".to_owned(),
         subject: "spiffe://h/a".to_owned(),
     });
-    let server = Arc::new(a.server_config(InboundAuth::NodeOnly).expect("s"));
+    let server = Arc::new(a.server_config().expect("s"));
     let client = Arc::new(b.client_config(expected_a).expect("c"));
     let before = counter.0.load(Ordering::SeqCst);
     for _ in 0..3 {

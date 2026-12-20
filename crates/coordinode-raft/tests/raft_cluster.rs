@@ -2798,10 +2798,9 @@ async fn append_stream_to_stopped_node_ends_with_an_error() {
         let addr = listener.local_addr().expect("local addr");
         let incoming = coordinode_wire::peer::incoming(
             listener,
-            connections.context(),
+            Some(connections.context()),
             coordinode_wire::peer::Accept {
-                inbound: coordinode_wire::peer::InboundAuth::NodeOnly,
-                plaintext_clients: false,
+                clients: None,
                 handshake_timeout: connections.timeouts().handshake,
                 keepalive: connections.timeouts().keepalive,
             },
@@ -7136,6 +7135,68 @@ async fn decommission_follower_succeeds_in_3_node_cluster() {
     assert!(
         result.is_ok(),
         "TIMED OUT — decommission_follower_succeeds_in_3_node_cluster"
+    );
+}
+
+/// A member forwards its own decommission once it handed over leadership;
+/// the request is decided in the membership the removal is computed from,
+/// by the identity the number is bound to there. A request from another
+/// identity than the member now holding the number (one that held it before
+/// a replacement under the same number, say) removes nothing; the member's
+/// own request removes it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_forwarded_self_decommission_removes_only_the_member_holding_the_number() {
+    let result = tokio::time::timeout(TEST_TIMEOUT, async {
+        let p1 = alloc_port();
+        let p2 = alloc_port();
+        let p3 = alloc_port();
+        let n1 = create_leader(1, p1).await;
+        let n2 = create_follower(2, p2, &n1).await;
+        let n3 = create_follower(3, p3, &n1).await;
+        await_leadership(&n1.node).await;
+        n1.node
+            .add_node(2, format!("http://127.0.0.1:{p2}"), ident(2))
+            .await
+            .expect("add node 2");
+        n1.node
+            .add_node(3, format!("http://127.0.0.1:{p3}"), ident(3))
+            .await
+            .expect("add node 3");
+        n1.node
+            .change_membership(vec![1, 2, 3])
+            .await
+            .expect("change membership to 3 nodes");
+
+        let err = n1
+            .node
+            .decommission_forwarded_self(3, &ident(4), false)
+            .await
+            .expect_err("node 3 is not bound to the caller");
+        assert!(
+            matches!(err, coordinode_raft::cluster::RaftNodeError::Identity(_)),
+            "{err:?}"
+        );
+        assert!(
+            n1.node.member_identity(3).is_some(),
+            "node 3 is still a member"
+        );
+
+        let removed = n1
+            .node
+            .decommission_forwarded_self(3, &ident(3), false)
+            .await
+            .expect("the member's own request");
+        assert_eq!(removed.node_id, 3);
+        assert!(n1.node.member_identity(3).is_none(), "node 3 left");
+
+        n1.node.shutdown().await.expect("n1 shutdown");
+        n2.node.shutdown().await.expect("n2 shutdown");
+        let _ = n3.node.shutdown().await;
+    })
+    .await;
+    assert!(
+        result.is_ok(),
+        "TIMED OUT: a_forwarded_self_decommission_removes_only_the_member_holding_the_number"
     );
 }
 
