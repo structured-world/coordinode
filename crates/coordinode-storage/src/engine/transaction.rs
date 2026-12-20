@@ -978,7 +978,9 @@ impl<'a> Transaction<'a> {
     /// waiter's reservation on its keys, behind it, instead of being refused
     /// by it: for a statement the database runs again itself, where a
     /// refusal costs a whole run. Once the commits it waited for landed, the
-    /// commit is still checked against what they wrote.
+    /// commit is still checked against what they wrote. A wait that runs out
+    /// first ends the commit with [`CommitError::Budget`] for its deadline,
+    /// not a conflict: nobody refused it.
     pub fn wait_in_turn_for_overlapping_commits(&mut self, wait: std::time::Duration) {
         self.overlap_wait = Some(wait);
         self.overlap_in_turn = true;

@@ -34,7 +34,7 @@ pub use lifecycle::{
     CheckRequestError, CheckStatus, DEFAULT_CHECK_INTERVAL, DEFAULT_CHECK_MAX_REPAIRS,
     DEFAULT_CHECK_MEMORY, DEFAULT_CHECK_REPAIR_BATCH, DEFAULT_STATEMENT_WAIT,
     DEFAULT_UNIQUE_ADMISSION_READ_LIMIT, IndexBuildConfig, IndexBuildOutcome, IndexBuildService,
-    IndexCopySource,
+    IndexCopySource, LookupProvisioningError,
 };
 
 /// How a maintenance operation names the index it acts on: by its stable

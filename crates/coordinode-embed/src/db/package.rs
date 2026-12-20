@@ -419,9 +419,41 @@ impl Database {
         Ok(())
     }
 
+    /// Give the namespace its label lookup before a publication draws from
+    /// the index allocator, when it has none in force. The lookup takes its
+    /// identities from that allocator too; provisioned by the member's
+    /// background work instead, between the publication's allocation and its
+    /// commit, it would refuse a lone writer's change as concurrent.
+    /// Provisioned here, that work finds the lookup in the catalog and writes
+    /// nothing, and the allocation, read as the allocator stands now, comes
+    /// after it. The lookup's definition is in the catalog before the
+    /// publication reads the definitions its candidate's parts bind to.
+    ///
+    /// A provisioning another writer had already admitted is waited out, and
+    /// the publication goes on with the lookup it published. A provisioning
+    /// refused with no lookup in force fails the publication for that
+    /// refusal's own cause: this member does not lead, a catalog change met
+    /// it, the wait ran out.
+    fn provision_label_lookup_before_allocation(&self) -> Result<(), DatabaseError> {
+        use coordinode_query::index::LookupProvisioningError;
+        if self.index_registry.label_lookup_in_force() {
+            return Ok(());
+        }
+        match self.index_builds.provision_label_lookup_for_change() {
+            Ok(_) => Ok(()),
+            Err(LookupProvisioningError::Refused(refused)) => Err(DatabaseError::from(
+                coordinode_query::executor::runner::catalog_commit_error(refused),
+            )),
+            Err(LookupProvisioningError::Failed(reason)) => Err(DatabaseError::Other(reason)),
+        }
+    }
+
     /// Stage every declaration in `txn` against the catalog it reads, plus
     /// the declarations staged before it: the definitions, name claims and
-    /// build admissions a commit of `txn` publishes. Nothing commits here.
+    /// build admissions a commit of `txn` publishes. None of the package's
+    /// declarations commits here; the namespace's built-in label lookup may,
+    /// before the package first draws from the index allocator
+    /// ([`Self::provision_label_lookup_before_allocation`]).
     pub(super) fn stage_declarations(
         &self,
         txn: &mut Transaction<'_>,
@@ -515,15 +547,21 @@ impl Database {
             });
         }
 
+        // One certification proves every label the package publishes a
+        // candidate for, in one pass over the stored nodes.
+        let certifies = staged
+            .values()
+            .any(|l| l.dirty && (l.proved_over.is_some() || l.implies_change.is_some()));
+        // The certification and the owned indexes take identities from the
+        // index allocator, which the namespace's label lookup takes from too.
+        if certifies || !owned_indexes.is_empty() {
+            self.provision_label_lookup_before_allocation()?;
+        }
+
         // Each label the package changes gets one new revision, however many
         // of its declarations changed it.
         let indexes = coordinode_modality::LocalIndexStore::new(&self.engine);
-        // One certification proves every label the package publishes a
-        // candidate for, in one pass over the stored nodes.
-        let operation = if staged
-            .values()
-            .any(|l| l.dirty && (l.proved_over.is_some() || l.implies_change.is_some()))
-        {
+        let operation = if certifies {
             use coordinode_modality::IndexStore as _;
             Some(indexes.allocate_generation_txn(txn)?)
         } else {

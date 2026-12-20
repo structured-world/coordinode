@@ -620,7 +620,9 @@ fn serve_beside(
 /// when this member leads: a lookup provisioned by the background work
 /// instead would take its identities from the index allocator beside a
 /// client's catalog change and refuse it. A member that does not lead, or a
-/// provisioning that fails, leaves it to that background work, which retries.
+/// provisioning that fails, leaves it to the first schema publication that
+/// draws from the index allocator, which provisions it before it does, and to
+/// that background work, which retries.
 fn ensure_label_lookup_while_leading(node: &Arc<RaftNode>, database: &Arc<RwLock<Database>>) {
     if node.current_leader() != Some(node.node_id()) {
         return;

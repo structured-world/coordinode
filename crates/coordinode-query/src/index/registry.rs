@@ -1628,6 +1628,17 @@ impl IndexRegistry {
         ))
     }
 
+    /// Whether the namespace's label lookup is registered here and not
+    /// failed, read in place under the catalog's guard.
+    pub fn label_lookup_in_force(&self) -> bool {
+        self.indexes
+            .read()
+            .label_lookup()
+            .is_some_and(|registered| {
+                !matches!(registered.def.state, super::IndexState::Failed { .. })
+            })
+    }
+
     /// [`Self::label_lookup`] with the version of its stored record as this
     /// member registered it: the commit that published it ready, so a
     /// snapshot before it may read a generation not filled yet. `None` for

@@ -103,6 +103,24 @@ pub trait BuildEnvironment: Send + Sync {
     fn statement_log(&self) -> Option<(&dyn ProposalPipeline, &ProposalIdGenerator)>;
 }
 
+/// Why provisioning the namespace's label lookup for a catalog change left
+/// none in the catalog.
+#[derive(Debug)]
+pub enum LookupProvisioningError {
+    /// Its commit was refused, and no other writer's lookup is in force: the
+    /// refusal as the commit gave it.
+    Refused(CommitError),
+    /// The catalog could not be read or written, or the build could not
+    /// start.
+    Failed(String),
+}
+
+impl From<String> for LookupProvisioningError {
+    fn from(reason: String) -> Self {
+        Self::Failed(reason)
+    }
+}
+
 /// Why a build did not publish its index.
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum BuildError {
@@ -1051,6 +1069,35 @@ impl IndexBuildService {
     /// The catalog could not be read or written, or the executor could not
     /// start.
     pub fn provision_label_lookup(&self) -> Result<Option<GenerationId>, String> {
+        match self.provision_label_lookup_for_change() {
+            Ok(generation) => Ok(generation),
+            // Another catalog change came first, or this member takes no
+            // writes: whoever does provisions it, and this work tries again.
+            Err(LookupProvisioningError::Refused(e))
+                if is_contention(&e) || cannot_move_here(&e) =>
+            {
+                Ok(None)
+            }
+            Err(LookupProvisioningError::Refused(e)) => Err(e.to_string()),
+            Err(LookupProvisioningError::Failed(reason)) => Err(reason),
+        }
+    }
+
+    /// [`Self::provision_label_lookup`] for a catalog change about to read
+    /// the catalog: a lookup in the catalog once the provisioning ends is
+    /// the one in force, whoever published it, and the change goes on with
+    /// it; a refusal that leaves none is returned as the commit gave it, so
+    /// the change fails for its real cause (this member does not lead, a
+    /// catalog change met it, the wait ran out).
+    ///
+    /// # Errors
+    ///
+    /// [`LookupProvisioningError::Refused`] with the commit's refusal, or
+    /// [`LookupProvisioningError::Failed`] when the catalog could not be
+    /// read or written or the executor could not start.
+    pub fn provision_label_lookup_for_change(
+        &self,
+    ) -> Result<Option<GenerationId>, LookupProvisioningError> {
         let env = self.shared.env.as_ref();
         let store = LocalIndexStore::new(env.engine());
         match store.label_lookup().map_err(text)? {
@@ -1088,6 +1135,14 @@ impl IndexBuildService {
                                 )
                                 .map_err(text)?;
                             published = Some(def);
+                            // A provisioning or catalog change already
+                            // admitted on these keys, or waiting on them, is
+                            // waited out behind rather than refused into:
+                            // once it ends, the catalog shows whether it
+                            // published the lookup, not a commit on its way.
+                            txn.wait_in_turn_for_overlapping_commits(
+                                crate::executor::runner::CATALOG_ADMISSION_WAIT,
+                            );
                             env.commit_catalog(&mut txn)
                         }
                         None => Ok(()),
@@ -1127,10 +1182,12 @@ impl IndexBuildService {
                         Ok(Some(def.generation))
                     }
                     (Ok(()), None) => Ok(None),
-                    // Another member published it first, or this one takes
-                    // no writes: the catalog's lookup is the one in force.
-                    (Err(e), _) if is_contention(&e) || cannot_move_here(&e) => Ok(None),
-                    (Err(e), _) => Err(e.to_string()),
+                    // Another writer published it first: that lookup is the
+                    // one in force. A refusal that left none keeps its cause.
+                    (Err(e), _) => match store.label_lookup().map_err(text)? {
+                        Some(def) if !matches!(def.state, IndexState::Failed { .. }) => Ok(None),
+                        _ => Err(LookupProvisioningError::Refused(e)),
+                    },
                 }
             }
         }

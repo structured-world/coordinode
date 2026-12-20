@@ -640,7 +640,17 @@ pub fn propose_parts_txn(
                 "an index on :{name} changed while the change was being published; retry it"
             ))
         })?;
-        indexes.expect_definition_txn(txn, def.id, Some(version))?;
+        if def.index_type == IndexType::Labels {
+            // The namespace's label lookup, read whole as it stands now and
+            // rewritten with the parts: the commit builds on it while its
+            // version stands, even when it was written after the snapshot,
+            // as the lookup the same publication provisioned before it drew
+            // from the allocator is. A change of it after this read still
+            // refuses the commit.
+            indexes.build_on_definition_txn(txn, def.id, version)?;
+        } else {
+            indexes.expect_definition_txn(txn, def.id, Some(version))?;
+        }
         for &(label, ref name) in labels {
             // An earlier change keeps parts until its fold brings them back
             // to the index's own entries, whether it is still certified or

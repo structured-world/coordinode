@@ -646,8 +646,10 @@ impl PendingCommits {
     ///
     /// # Errors
     ///
-    /// As [`Self::admit_allocated_waiting`], with [`Refusal::Reserved`] only
-    /// when another waiter still holds one of its keys at `until`.
+    /// As [`Self::admit_allocated_waiting`], except that a commit or waiter
+    /// still holding one of its keys at `until` ends the wait with
+    /// [`Refusal::Stopped`] for its [`BudgetStop::Deadline`]: it waited its
+    /// turn and ran out of time, nobody refused it.
     pub fn admit_allocated_in_turn<'p>(
         &'p self,
         allocate: impl FnOnce() -> u64,
@@ -750,7 +752,14 @@ impl PendingCommits {
                     None
                 };
                 if let Some(refusal) = still.or_else(|| Self::overlap(&table, &candidate)) {
-                    break Err(refusal);
+                    // In turn, the commit was never refused by the holder or
+                    // the waiter ahead: it ran out of the time it was given
+                    // to wait for them, which is its deadline, not a conflict.
+                    break Err(if in_turn {
+                        Refusal::Stopped(BudgetStop::Deadline)
+                    } else {
+                        refusal
+                    });
                 }
             }
         };
