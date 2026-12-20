@@ -14,11 +14,10 @@ on:
 # shards. Local nextest runs still collect all failures by default. A heavy
 # job that would start after another job of the run already failed stops
 # before its work (.github/actions/stop-after-failure), which reads the run's
-# jobs and so needs read access to Actions.
+# jobs: only the jobs that use it get read access to Actions.
 
 permissions:
   contents: read
-  actions: read
 
 # A release PR's revision is replaced by the next one release-plz prepares
 # from a newer main: its runs give way to the new revision's. Every other run,
@@ -71,6 +70,9 @@ jobs:
   clippy:
     name: Clippy
     runs-on: ubuntu-latest
+    permissions: &stop-after-failure
+      contents: read
+      actions: read
     steps:
       - uses: actions/checkout@v4
         with:
@@ -106,6 +108,7 @@ jobs:
     # Broken intra-doc links, links to private items and stray HTML tags only
     # surface in rustdoc, which no other job runs.
     runs-on: ubuntu-latest
+    permissions: *stop-after-failure
     steps:
       - uses: actions/checkout@v4
         with:
@@ -131,6 +134,7 @@ jobs:
     # workspace and running every third test: one runner took twenty
     # minutes, most of it running tests on its few cores.
     runs-on: ubuntu-latest
+    permissions: *stop-after-failure
     strategy:
       fail-fast: true
       matrix:
@@ -259,6 +263,7 @@ jobs:
     needs: candidate
     if: needs.candidate.outputs.release == 'true'
     runs-on: ubuntu-latest
+    permissions: *stop-after-failure
     strategy:
       fail-fast: true
       matrix:
@@ -300,6 +305,7 @@ jobs:
     needs: candidate
     if: needs.candidate.outputs.release == 'true'
     runs-on: ubuntu-latest
+    permissions: *stop-after-failure
     env:
       RUSTFLAGS: "-D warnings -C linker-features=-lld -C link-arg=-fuse-ld=mold"
     steps:
@@ -326,6 +332,7 @@ jobs:
     needs: candidate
     if: needs.candidate.outputs.release == 'true'
     runs-on: windows-latest
+    permissions: *stop-after-failure
     strategy:
       fail-fast: true
       matrix:
@@ -366,6 +373,7 @@ jobs:
     needs: candidate
     if: needs.candidate.outputs.release == 'true'
     runs-on: macos-latest
+    permissions: *stop-after-failure
     strategy:
       fail-fast: true
       matrix:
@@ -403,6 +411,7 @@ jobs:
     needs: candidate
     if: needs.candidate.outputs.release == 'true'
     runs-on: ubuntu-latest
+    permissions: *stop-after-failure
     strategy:
       fail-fast: true
       matrix:
@@ -473,6 +482,7 @@ jobs:
     # opens a store costs several times its Linux time there, so the suite
     # runs in five parts on five runners.
     runs-on: windows-latest
+    permissions: *stop-after-failure
     strategy:
       fail-fast: true
       matrix:
@@ -539,6 +549,7 @@ jobs:
     # Rosetta. The server and its integration tests are left to the Linux and
     # Windows jobs, which have the disk for them; macOS is not a server target.
     runs-on: macos-latest
+    permissions: *stop-after-failure
     strategy:
       fail-fast: true
       matrix:
@@ -586,6 +597,7 @@ jobs:
     # consensus, no inter-node channel, no async runtime compiled in, and its
     # tests passing without them.
     runs-on: ubuntu-latest
+    permissions: *stop-after-failure
     env:
       # See the `test` job: linked with mold.
       RUSTFLAGS: "-D warnings -C linker-features=-lld -C link-arg=-fuse-ld=mold"
@@ -622,6 +634,7 @@ jobs:
     # directory of one namespace, refuses by name one holding several, and
     # refuses a call acting for a principal; its tests pass without them.
     runs-on: ubuntu-latest
+    permissions: *stop-after-failure
     env:
       # See the `test` job: linked with mold.
       RUSTFLAGS: "-D warnings -C linker-features=-lld -C link-arg=-fuse-ld=mold"
@@ -656,6 +669,7 @@ jobs:
   build:
     name: Build
     runs-on: ubuntu-latest
+    permissions: *stop-after-failure
     # Beside the tests, not after them: the release build depends on no test
     # result, and waiting for them put its sixteen minutes after theirs.
     needs: [fmt, clippy]
@@ -727,6 +741,7 @@ jobs:
   rust-client-consumer:
     name: Rust client example against the source client
     runs-on: ubuntu-latest
+    permissions: *stop-after-failure
     env:
       CARGO_TARGET_DIR: target/rust-client-consumer
     steps:
