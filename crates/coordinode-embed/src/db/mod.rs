@@ -2690,7 +2690,7 @@ impl Database {
         durable: bool,
     ) -> Result<Timestamp, DatabaseError> {
         let fresh = self.fresh_pinned_read_ts(hold, durable).as_raw();
-        let complete = self.complete_below(fresh)?;
+        let complete = self.complete_below(fresh, durable)?;
         if complete == fresh {
             return Ok(Timestamp::from_raw(fresh));
         }
@@ -2708,19 +2708,24 @@ impl Database {
 
     /// The latest snapshot at or below `view` (exclusive, as storage
     /// snapshots are) that every commit below is applied at: on a replicated
-    /// member its closed bound, standalone below every commit in flight.
+    /// member its closed bound, standalone below every commit in flight. A
+    /// `durable` view also stays below every journal entry not yet synced; a
+    /// `local` one holds those, as its unaligned view does.
     ///
     /// # Errors
     ///
     /// [`DatabaseError::ReadNotReady`] on a replicated member whose log has
     /// carried no closed bound yet.
-    fn complete_below(&self, view: u64) -> Result<u64, DatabaseError> {
+    fn complete_below(&self, view: u64, durable: bool) -> Result<u64, DatabaseError> {
         // Every commit below that this namespace's view can see: one in
         // flight confined to another namespace leaves nothing missing here.
-        let floor = self
-            .engine
-            .pending_commits()
-            .durable_floor_in(self.engine.view_scope(), view);
+        let pending = self.engine.pending_commits();
+        let scope = self.engine.view_scope();
+        let floor = if durable {
+            pending.durable_floor_in(scope, view)
+        } else {
+            pending.snapshot_floor_in(scope, || view)
+        };
         if self.engine.raft_fence().is_none() {
             return Ok(floor);
         }
@@ -3443,6 +3448,7 @@ impl Database {
                 .complete_below(
                     self.engine
                         .namespace_durable_view(self.engine.view_snapshot()),
+                    true,
                 )?
                 .saturating_sub(1),
         };

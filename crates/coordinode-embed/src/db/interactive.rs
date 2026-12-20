@@ -686,7 +686,7 @@ impl Database {
             } else {
                 self.engine.view_snapshot()
             };
-            let view = self.complete_below(latest)?;
+            let view = self.complete_below(latest, read_concern.is_durable())?;
             // Held until the transaction pins the view itself.
             let Some(_held) = self.engine.pin_snapshot_at(view) else {
                 return Err(DatabaseError::OutsideRetention {

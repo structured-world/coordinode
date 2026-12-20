@@ -212,6 +212,50 @@ fn durable_reads_skip_an_unsynced_write_until_it_syncs() {
     }
 }
 
+/// A `local` read that spans modalities reads one aligned snapshot, and that
+/// snapshot still holds an unsynced write: alignment waits out commits in
+/// flight, not the journal's sync, which only a durable read waits for. A
+/// graph traversal filtered by vector similarity sees an edge written the
+/// statement before, as the traversal alone does.
+#[test]
+fn a_local_read_across_modalities_sees_an_unsynced_write() {
+    let dir = tempdir().unwrap();
+    let mut db = open_flusher_held(dir.path());
+    db.set_write_concern(WriteConcern::memory());
+    db.execute_cypher(
+        "CREATE (:User {name: 'reader'}), (:Note {name: 'n', embedding: [1.0, 0.0, 0.0]})",
+    )
+    .unwrap();
+    let linked = write_volatile(
+        &mut db,
+        "MATCH (u:User {name: 'reader'}), (n:Note {name: 'n'}) CREATE (u)-[:WROTE]->(n)",
+    );
+    assert!(!synced(&db, linked), "the edge is still unsynced");
+
+    let local = read_at(ReadConcernLevel::Local, None);
+    let traversed = db
+        .execute_cypher_with_read_concern(
+            "MATCH (u:User)-[:WROTE]->(n:Note) RETURN n.name",
+            local.clone(),
+        )
+        .unwrap();
+    assert_eq!(traversed.len(), 1, "the traversal sees the edge");
+    let filtered = db
+        .execute_cypher_with_read_concern(
+            "MATCH (u:User)-[:WROTE]->(n:Note) \
+             WHERE vector_similarity(n.embedding, [1.0, 0.0, 0.0]) > 0.5 \
+             RETURN n.name",
+            local,
+        )
+        .unwrap();
+    assert_eq!(
+        filtered.len(),
+        1,
+        "the vector-filtered traversal reads the same edge (synced: {})",
+        synced(&db, linked)
+    );
+}
+
 /// A snapshot read at a timestamp covering an unsynced write is refused as
 /// not ready at once, naming what is readable now, instead of waiting; a
 /// read at the timestamp before it is answered, and once the journal syncs

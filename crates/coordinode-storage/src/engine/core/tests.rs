@@ -3745,3 +3745,60 @@ fn writes_gathered_while_the_monitor_lags_persist_and_survive_reopen() {
     let compared = every_row_survives_reopen(dir.path());
     eprintln!("{compared} of {ROWS_PAST_HOT} rows read back with their values");
 }
+
+/// A journaled commit, synced before it returns, still falls behind the
+/// durable floor once an unsynced entry stamped below it lands later: the
+/// journal is not in timestamp order, and the unsynced tail's lowest stamp
+/// bounds every durable view. The view below the commits in flight holds it,
+/// so only a read that asked for durable effects may step back behind it.
+#[test]
+fn a_late_unsynced_entry_below_a_journaled_commit_holds_only_the_durable_floor() {
+    use crate::engine::pending::ViewScope;
+    use coordinode_core::txn::proposal::{Mutation, PartitionId};
+    use coordinode_core::txn::write_concern::Journal;
+    let dir = TempDir::new().expect("temp dir");
+    let mut config = StorageConfig::with_endpoints(vec![EndpointConfig::new(
+        "default",
+        dir.path(),
+        Media::Hdd,
+        Durability::Durable,
+        Tier::Warm,
+    )]);
+    // The flusher must not sync the tail while the test looks at it.
+    config.volatile_flush_interval_ms = 3_600_000;
+    let engine = StorageEngine::open_embedded(
+        &config,
+        Arc::new(coordinode_core::txn::timestamp::TimestampOracle::new()),
+    )
+    .expect("open");
+    let unit = |delta: i64| {
+        crate::engine::scope::store_unit([Mutation::Merge {
+            partition: PartitionId::Counter,
+            key: b"counter:late".to_vec(),
+            operand: crate::engine::merge::encode_counter_delta(delta),
+        }])
+    };
+    // A bookkeeping commit draws its stamp first and reaches the journal last.
+    let (late, held) = engine.pending_commits().obligate(|| engine.next_seqno());
+    let journaled = engine.next_seqno();
+    engine
+        .commit_logged(&unit(1), journaled, Journal::Journal)
+        .expect("journaled");
+    engine
+        .commit_logged(&unit(10), late, Journal::Cache)
+        .expect("late, unsynced");
+    drop(held);
+    assert!(late < journaled);
+
+    let view = journaled + 1;
+    let pending = engine.pending_commits();
+    assert_eq!(
+        pending.snapshot_floor_in(ViewScope::Deployment, || view),
+        view,
+        "no commit is in flight: the complete view holds the journaled commit"
+    );
+    assert!(
+        pending.durable_floor_in(ViewScope::Deployment, view) <= journaled,
+        "the durable floor stops at the unsynced entry stamped below it"
+    );
+}
