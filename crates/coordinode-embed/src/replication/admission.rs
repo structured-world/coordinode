@@ -193,6 +193,13 @@ pub struct ReadForward {
 #[derive(Clone)]
 pub struct Admitter {
     database: super::ServedDatabase,
+    /// The database of the namespace a session named, when it is bound to
+    /// one ([`Self::in_namespace`]): its statements run there, so their
+    /// waits are for the commits that namespace's view can see.
+    bound: Option<(
+        Arc<RwLock<Database>>,
+        coordinode_storage::engine::pending::ViewScope,
+    )>,
     node: Option<Arc<RaftNode>>,
     defaults: AdmissionDefaults,
     /// The router to each member commands were routed to, kept with where
@@ -217,9 +224,25 @@ impl Admitter {
     pub fn serving(database: super::ServedDatabase) -> Self {
         Self {
             database,
+            bound: None,
             node: None,
             defaults: AdmissionDefaults::default(),
             routers: Arc::default(),
+        }
+    }
+
+    /// This admitter for the statements of a session bound to `database`,
+    /// the one serving its namespace ([`Self::database_in`]): they are
+    /// fenced and wait for their causal bounds as reads of that namespace.
+    /// The node, defaults and routers are shared.
+    #[must_use]
+    pub fn in_namespace(&self, database: Arc<RwLock<Database>>) -> Self {
+        // A database's engine is bound to its namespace for its lifetime, so
+        // the scope is taken once here, not on every statement.
+        let scope = database.read().engine().view_scope();
+        Self {
+            bound: Some((database, scope)),
+            ..self.clone()
         }
     }
 
@@ -244,7 +267,25 @@ impl Admitter {
     /// [`DatabaseError::NotServing`] on a member that has not caught up with
     /// its group yet.
     pub fn database(&self) -> Result<&Arc<RwLock<Database>>, DatabaseError> {
+        if let Some((bound, _)) = &self.bound {
+            return Ok(bound);
+        }
         self.database.get().ok_or(DatabaseError::NotServing)
+    }
+
+    /// The read fence of this member's node for the statements admitted
+    /// here: their causal bounds wait for the commits their database's view
+    /// can see, not for one confined to another namespace.
+    fn read_fence(
+        &self,
+        node: &RaftNode,
+    ) -> Result<coordinode_raft::read_fence::ReadFence, DatabaseError> {
+        let scope = match &self.bound {
+            Some((_, scope)) => *scope,
+            // The member's served database, which the registry can replace.
+            None => self.database()?.read().engine().view_scope(),
+        };
+        Ok(node.read_fence().in_scope(scope))
     }
 
     /// The database serving the namespace named `namespace`: a command of a
@@ -468,7 +509,7 @@ impl Admitter {
                 leader_id => return Err(DatabaseError::NotLeader { leader_id }),
             }
         }
-        let mut fence = node.read_fence();
+        let mut fence = self.read_fence(node)?;
         // Proving authority for a linearizable read waits on the group: that
         // wait, too, lasts no longer than the operation. The log applied
         // through its read point is waited for only as the read allows.
@@ -671,7 +712,7 @@ impl Admitter {
                 _ => Ok(()),
             };
         };
-        let mut fence = node.read_fence();
+        let mut fence = self.read_fence(node)?;
         // The view a start takes stands on the closed bound: a member whose
         // log has carried none yet waits for one first.
         await_closed_bound(&mut fence, waited, cancel).await?;

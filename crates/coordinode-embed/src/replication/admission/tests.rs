@@ -272,3 +272,107 @@ async fn a_standalone_member_runs_everything_here() {
         Err(DatabaseError::PeerUnreachable { member: 2, .. })
     ));
 }
+
+/// An admitter bound to the namespace a session named waits for a causal
+/// bound as a read of that namespace: a commit in flight confined to another
+/// namespace neither holds a read nor a transaction start there, while one in
+/// the session's own namespace does, and the admitter of the deployment's
+/// default namespace is not held by it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bound_admitter_waits_for_its_own_namespaces_commits_only() {
+    use coordinode_storage::engine::partition::Partition;
+    use coordinode_storage::engine::pending::{AdmissionWait, EffectOwner};
+    use coordinode_storage::engine::scope::TreeId;
+
+    let (admitter, _dir) = standalone(AdmissionDefaults::default());
+    let default = Arc::clone(admitter.database().expect("serving"));
+    for name in ["session", "other"] {
+        default.read().create_namespace(name).expect("create");
+    }
+    let session = admitter.database_in("session").expect("the session's");
+    let bound = admitter.in_namespace(Arc::clone(&session));
+    let engine = default.read().engine_shared();
+    let id = |name: &str| engine.deployment().namespace_id(name).expect("id");
+    let hold = |namespace| {
+        engine
+            .pending_commits()
+            .admit(
+                || engine.oracle().expect("an oracle").next().as_raw(),
+                vec![(
+                    TreeId::namespace(namespace, Partition::Node),
+                    b"held".to_vec(),
+                )],
+                Vec::new(),
+                EffectOwner::Namespace(namespace),
+                AdmissionWait::Refuse,
+                None,
+            )
+            .expect("a commit held in flight")
+    };
+    let commit = || {
+        session
+            .read()
+            .execute_cypher_shared("CREATE (:Own)", None, None, None, None)
+            .expect("the session's commit")
+            .write_stats
+            .commit_ts
+            .expect("its commit time")
+    };
+    let immediate = |after_ts| Requested {
+        read_concern: Some(ReadConcernLevel::Majority),
+        after_ts,
+        readiness: Readiness::Immediate,
+        ..Requested::default()
+    };
+    let read = "MATCH (n:Own) RETURN n";
+
+    let (foreign, foreign_held) = hold(id("other"));
+    let written = commit();
+    assert!(written > foreign, "{written} is stamped above {foreign}");
+    let admitted = bound.admit(read, &immediate(written), false).await;
+    assert!(
+        matches!(admitted, Ok(Admission::Run(_))),
+        "another namespace's commit holds the session's read: {admitted:?}"
+    );
+    let started = bound
+        .await_start_bound(
+            Some(written),
+            Some(ReadConcernLevel::Majority),
+            Readiness::Immediate,
+            None,
+            None,
+        )
+        .await;
+    assert!(
+        started.is_ok(),
+        "another namespace's commit holds the session's start: {started:?}"
+    );
+
+    let (own, own_held) = hold(id("session"));
+    let later = commit();
+    assert!(later > own, "{later} is stamped above {own}");
+    let refused = bound.admit(read, &immediate(later), false).await;
+    assert!(
+        matches!(refused, Err(DatabaseError::ReadNotReady { requested, .. }) if requested == later),
+        "the session's own commit in flight holds its read: {refused:?}"
+    );
+    let refused = bound
+        .await_start_bound(
+            Some(later),
+            Some(ReadConcernLevel::Majority),
+            Readiness::Immediate,
+            None,
+            None,
+        )
+        .await;
+    assert!(
+        matches!(refused, Err(DatabaseError::ReadNotReady { requested, .. }) if requested == later),
+        "the session's own commit in flight holds its start: {refused:?}"
+    );
+    let unbound = admitter.admit(read, &immediate(later), false).await;
+    assert!(
+        matches!(unbound, Ok(Admission::Run(_))),
+        "the default namespace's admitter waits for the session's commit: {unbound:?}"
+    );
+    drop((own_held, foreign_held));
+}

@@ -298,6 +298,9 @@ pub struct ReadFence {
     version: Option<Arc<crate::cluster::version::VersionGate>>,
     /// The store, whose closed bound tells which commits are all applied.
     engine: Option<crate::engine_hold::EngineHold>,
+    /// The commits in flight a causal bound waits for: those the read's view
+    /// can see. The whole deployment's unless [`Self::in_scope`] narrows it.
+    scope: coordinode_storage::engine::pending::ViewScope,
     /// Where a commit ceiling the store reads from disk is read.
     stored_ceilings: Option<StoredCeilingReads>,
     /// The history this member's log belongs to; `None` before its
@@ -339,6 +342,7 @@ impl ReadFence {
             staleness_lag_override: None,
             version: None,
             engine: None,
+            scope: coordinode_storage::engine::pending::ViewScope::Deployment,
             stored_ceilings: None,
             history: None,
             barrier: None,
@@ -347,6 +351,16 @@ impl ReadFence {
             #[cfg(feature = "test-faults")]
             before_apply_wait: None,
         }
+    }
+
+    /// Judge causal bounds for a view of `scope`: a commit in flight confined
+    /// to another namespace changes nothing such a view reads, so it is
+    /// neither waited for nor reported as what holds the bound back. The
+    /// closed bound and the applied log stay the member's.
+    #[must_use]
+    pub fn in_scope(mut self, scope: coordinode_storage::engine::pending::ViewScope) -> Self {
+        self.scope = scope;
+        self
     }
 
     /// Run `hook` with the read point each time a linearizable read is about
@@ -386,7 +400,7 @@ impl ReadFence {
     pub fn complete_through(&self) -> Option<u64> {
         self.engine
             .as_ref()
-            .and_then(|engine| engine.complete_cut_now())
+            .and_then(|engine| engine.complete_cut_now_in(self.scope))
     }
 
     /// Whether this member's applied log has carried a closed bound: until it
@@ -756,9 +770,9 @@ impl ReadFence {
         let withdrawn = self.engine.as_ref().and_then(|engine| {
             let pending = engine.pending_commits();
             pending
-                .in_flight_at(ts)
+                .in_flight_at(ts, self.scope)
                 .is_some()
-                .then(|| pending.complete_at(ts))
+                .then(|| pending.complete_at(ts, self.scope))
         });
         #[cfg(feature = "stage-timing")]
         let waiting = std::time::Instant::now();

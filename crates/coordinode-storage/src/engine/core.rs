@@ -11040,11 +11040,16 @@ impl Deployment {
     /// ([`PendingCommits::complete_at`](crate::engine::pending::PendingCommits::complete_at)),
     /// where that brief wait only delays it.
     pub fn complete_cut_now(&self) -> Option<u64> {
+        self.complete_cut_now_in(crate::engine::pending::ViewScope::Deployment)
+    }
+
+    /// [`Self::complete_cut_now`] for a view of `scope`: below the commits in
+    /// flight it can see, and under the same closed bound, which every scope
+    /// shares.
+    pub fn complete_cut_now_in(&self, scope: crate::engine::pending::ViewScope) -> Option<u64> {
         self.complete_cut_below(
             self.pending_commits
-                .snapshot_floor_in(crate::engine::pending::ViewScope::Deployment, || {
-                    self.coordinator.current_seqno()
-                }),
+                .snapshot_floor_in(scope, || self.coordinator.current_seqno()),
         )
     }
 

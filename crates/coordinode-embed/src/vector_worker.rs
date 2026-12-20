@@ -34,6 +34,7 @@ use coordinode_storage::engine::applied::{
     AppliedEvent, AppliedPosition, AppliedStop, AppliedSubscription, AppliedWaitEnd,
 };
 use coordinode_storage::engine::core::StorageEngine;
+use coordinode_storage::engine::pending::ViewScope;
 use coordinode_storage::engine::transaction::Transaction;
 use rustc_hash::FxHashSet;
 
@@ -176,8 +177,14 @@ impl Worker {
             // entry not yet published, a newer event) comes as an event.
             let pending = self.engine.pending_commits();
             let first = match owed {
-                Some(o) if pending.in_flight_at(o.target).is_some() => {
-                    let mut withdrawn = pending.complete_at(o.target);
+                // The watermark is the deployment's complete cut, so every
+                // commit in flight holds it.
+                Some(o)
+                    if pending
+                        .in_flight_at(o.target, ViewScope::Deployment)
+                        .is_some() =>
+                {
+                    let mut withdrawn = pending.complete_at(o.target, ViewScope::Deployment);
                     match self
                         .applied
                         .next_or(None, std::pin::Pin::new(&mut withdrawn))

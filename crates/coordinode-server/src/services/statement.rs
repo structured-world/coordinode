@@ -199,11 +199,17 @@ impl StatementExecutor {
     pub fn in_namespace(&self, namespace: Option<&str>) -> Result<Self, DatabaseError> {
         let namespace = namespace.ok_or(DatabaseError::NamespaceRequired)?;
         let database = self.admitter.database_in(namespace)?;
-        if Arc::ptr_eq(&database, self.writer.database()) {
-            return Ok(self.clone());
-        }
+        // Admitted where they run: a statement's causal wait is for the
+        // commits its namespace's view can see, that scope fixed here once.
+        let admitter = self.admitter.in_namespace(Arc::clone(&database));
+        let writer = if Arc::ptr_eq(&database, self.writer.database()) {
+            Arc::clone(&self.writer)
+        } else {
+            Arc::new(ReplicatedWriter::new(database))
+        };
         Ok(Self {
-            writer: Arc::new(ReplicatedWriter::new(database)),
+            admitter,
+            writer,
             ..self.clone()
         })
     }

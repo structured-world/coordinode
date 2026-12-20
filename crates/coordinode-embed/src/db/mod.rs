@@ -2626,41 +2626,46 @@ impl Database {
     /// entry at or below it not yet synced.
     fn causal_blocked(&self, bound: u64, durable: bool) -> bool {
         let pending = self.engine.pending_commits();
+        let scope = self.engine.view_scope();
         if durable {
-            pending.durable_blocked_at(bound)
+            pending.durable_blocked_at(bound, scope)
         } else {
-            pending.in_flight_at(bound).is_some()
+            pending.in_flight_at(bound, scope).is_some()
         }
     }
 
-    /// What a read bounded below by `after_ts` waits for on a standalone
-    /// store: no commit at or below it in flight, and for a `durable` read
-    /// every journal entry at or below it synced. The wait holds no thread
-    /// and no lock of the database; the caller bounds it.
+    /// What a read of this database's namespace bounded below by `after_ts`
+    /// waits for: no commit it can see (its namespace's or a shared one) at
+    /// or below it in flight, and for a `durable` read every journal entry at
+    /// or below it synced. A commit confined to another namespace changes
+    /// nothing it reads and is not waited for. The wait holds no thread and
+    /// no lock of the database; the caller bounds it.
     pub fn causal_bound_met(
         &self,
         after_ts: u64,
         durable: bool,
     ) -> impl Future<Output = ()> + Send + 'static {
+        let scope = self.engine.view_scope();
         if durable {
-            self.engine.pending_commits().durable_at(after_ts)
+            self.engine.pending_commits().durable_at(after_ts, scope)
         } else {
-            self.engine.pending_commits().complete_at(after_ts)
+            self.engine.pending_commits().complete_at(after_ts, scope)
         }
     }
 
-    /// How far a read bounded below by `after_ts` is complete here now: just
-    /// below the first commit at or below it still in flight, or for a
-    /// `durable` read below the first journal entry not yet synced; `None`
-    /// when the bound is met, or when what holds it back is the first
-    /// timestamp there is.
+    /// How far a read of this database's namespace bounded below by
+    /// `after_ts` is complete here now: just below the first commit it can
+    /// see at or below it still in flight, or for a `durable` read below the
+    /// first journal entry not yet synced; `None` when the bound is met, or
+    /// when what holds it back is the first timestamp there is.
     pub fn causal_ready_through(&self, after_ts: u64, durable: bool) -> Option<u64> {
         let pending = self.engine.pending_commits();
+        let scope = self.engine.view_scope();
         if durable {
-            return pending.durable_ready_through(after_ts);
+            return pending.durable_ready_through(after_ts, scope);
         }
         pending
-            .in_flight_at(after_ts)
+            .in_flight_at(after_ts, scope)
             .and_then(|blocking| blocking.checked_sub(1))
     }
 
@@ -3948,7 +3953,13 @@ impl Database {
                         // state missing a write the timestamp covers, or one a
                         // crash can still take back; answering at another
                         // timestamp would give a different read than asked for.
-                        let mut ready_below = self.engine.pending_commits().durable_floor(seqno);
+                        // Every commit this namespace's view can see: one in
+                        // flight confined to another namespace changes nothing
+                        // the read covers, as for the view a cursor pins.
+                        let mut ready_below = self
+                            .engine
+                            .pending_commits()
+                            .durable_floor_in(self.engine.view_scope(), seqno);
                         // A replicated member holds every commit at or below
                         // the time only under its closed bound.
                         if self.engine.raft_fence().is_some() {
@@ -4012,11 +4023,14 @@ impl Database {
                 // the view is not. A durable read's view also stops below
                 // every journal entry not yet synced; a `local` read's holds
                 // those, so they do not hold its bound back.
+                // Only the commits this namespace's view can see count, as
+                // where the view was chosen.
                 let pending = self.engine.pending_commits();
+                let scope = self.engine.view_scope();
                 let complete = if session.read_concern.is_durable() {
-                    pending.durable_floor(view)
+                    pending.durable_floor_in(scope, view)
                 } else {
-                    pending.snapshot_floor(|| view)
+                    pending.snapshot_floor_in(scope, || view)
                 };
                 let ready_through = complete.checked_sub(1);
                 if ready_through.is_none_or(|through| through < bound) {

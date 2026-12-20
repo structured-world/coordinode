@@ -371,40 +371,44 @@ impl PendingCommits {
         }
     }
 
-    /// Whether a durable view at a bound of `ts` is ready now: no commit at
-    /// or below it in flight, and every journal entry at or below it synced.
-    fn durable_met(&self, table: &Table, ts: u64) -> bool {
-        Self::first_at(table, ts).is_none() && self.durable_ceiling() > ts
+    /// Whether a durable view of `scope` at a bound of `ts` is ready now: no
+    /// commit it can see at or below it in flight, and every journal entry at
+    /// or below it synced.
+    fn durable_met(&self, table: &Table, ts: u64, scope: ViewScope) -> bool {
+        Self::first_at(table, ts, scope).is_none() && self.durable_ceiling() > ts
     }
 
-    /// How far a durable view bounded below by `ts` is complete now: just
-    /// below the first commit at or below it in flight, or below the first
-    /// entry not yet synced; `None` when the bound is met, or when what holds
-    /// it back is the first timestamp there is.
-    pub fn durable_ready_through(&self, ts: u64) -> Option<u64> {
+    /// How far a durable view of `scope` bounded below by `ts` is complete
+    /// now: just below the first commit it can see at or below it in flight,
+    /// or below the first entry not yet synced; `None` when the bound is met,
+    /// or when what holds it back is the first timestamp there is.
+    pub fn durable_ready_through(&self, ts: u64, scope: ViewScope) -> Option<u64> {
         let table = self.inner.lock();
         // One position decides and is reported: a sync raises the ceiling
         // without the table lock, so a second read could find the bound met
         // and report a position above it.
-        let blocking = Self::durable_blocking(&table, self.durable_ceiling(), ts)?;
+        let blocking = Self::durable_blocking(&table, self.durable_ceiling(), ts, scope)?;
         blocking.checked_sub(1)
     }
 
-    /// The first timestamp holding a durable view bounded below by `ts` back:
-    /// the first commit at or below it in flight, or the ceiling when it is at
-    /// or below `ts`, whichever is lower; `None` when neither holds it.
-    fn durable_blocking(table: &Table, ceiling: u64, ts: u64) -> Option<u64> {
+    /// The first timestamp holding a durable view of `scope` bounded below by
+    /// `ts` back: the first commit it can see at or below it in flight, or the
+    /// ceiling when it is at or below `ts`, whichever is lower; `None` when
+    /// neither holds it. The journal is the deployment's one prefix, so its
+    /// unsynced tail holds every scope back.
+    fn durable_blocking(table: &Table, ceiling: u64, ts: u64, scope: ViewScope) -> Option<u64> {
         let unsynced = (ceiling <= ts).then_some(ceiling);
-        match (Self::first_at(table, ts), unsynced) {
+        match (Self::first_at(table, ts, scope), unsynced) {
             (Some(in_flight), Some(unsynced)) => Some(in_flight.min(unsynced)),
             (in_flight, unsynced) => in_flight.or(unsynced),
         }
     }
 
-    /// Whether a durable view bounded below by `ts` would be held back now,
-    /// by a commit in flight or a journal entry not yet synced at or below it.
-    pub fn durable_blocked_at(&self, ts: u64) -> bool {
-        !self.durable_met(&self.inner.lock(), ts)
+    /// Whether a durable view of `scope` bounded below by `ts` would be held
+    /// back now, by a commit it can see in flight or a journal entry not yet
+    /// synced at or below it.
+    pub fn durable_blocked_at(&self, ts: u64, scope: ViewScope) -> bool {
+        !self.durable_met(&self.inner.lock(), ts, scope)
     }
 
     /// The highest snapshot at or below `view` holding only durable effects:
@@ -440,7 +444,7 @@ impl PendingCommits {
         let deadline = Instant::now() + timeout;
         let mut table = self.inner.lock();
         loop {
-            let Some(blocking) = Self::first_at(&table, ts) else {
+            let Some(blocking) = Self::first_at(&table, ts, ViewScope::Deployment) else {
                 return Ok(());
             };
             if self.finished.wait_until(&mut table, deadline).timed_out() {
@@ -449,14 +453,15 @@ impl PendingCommits {
         }
     }
 
-    /// [`Self::await_complete_at`] for a task, holding no thread while it
-    /// waits: ready once no commit at or below `ts` is in flight. Woken by
-    /// the commits that finish, as the threads waiting for one are; its
-    /// caller bounds the wait.
-    pub fn complete_at(self: &Arc<Self>, ts: u64) -> CompleteAt {
+    /// [`Self::await_complete_at`] for a task and a view of `scope`, holding
+    /// no thread while it waits: ready once no commit that view can see at or
+    /// below `ts` is in flight. Woken by the commits that finish, as the
+    /// threads waiting for one are; its caller bounds the wait.
+    pub fn complete_at(self: &Arc<Self>, ts: u64, scope: ViewScope) -> CompleteAt {
         CompleteAt {
             pending: Arc::clone(self),
             ts,
+            scope,
             durable: false,
             registered: None,
         }
@@ -465,10 +470,11 @@ impl PendingCommits {
     /// [`Self::complete_at`] for a view that holds only durable effects:
     /// ready once, besides, every journal entry at or below `ts` is synced.
     /// Woken by the commits that finish and by the journal's syncs.
-    pub fn durable_at(self: &Arc<Self>, ts: u64) -> CompleteAt {
+    pub fn durable_at(self: &Arc<Self>, ts: u64, scope: ViewScope) -> CompleteAt {
         CompleteAt {
             pending: Arc::clone(self),
             ts,
+            scope,
             durable: true,
             registered: None,
         }
@@ -480,15 +486,17 @@ impl PendingCommits {
         self.inner.lock().reserved.len()
     }
 
-    /// The first commit at or below `ts` still in flight, if any.
-    pub fn in_flight_at(&self, ts: u64) -> Option<u64> {
-        Self::first_at(&self.inner.lock(), ts)
+    /// The first commit a view of `scope` can see at or below `ts` still in
+    /// flight, if any.
+    pub fn in_flight_at(&self, ts: u64, scope: ViewScope) -> Option<u64> {
+        Self::first_at(&self.inner.lock(), ts, scope)
     }
 
-    fn first_at(table: &Table, ts: u64) -> Option<u64> {
+    fn first_at(table: &Table, ts: u64, scope: ViewScope) -> Option<u64> {
         table
             .admitted
             .values()
+            .filter(|a| scope.sees(a.owner))
             .map(|a| a.commit_ts)
             .filter(|c| *c <= ts)
             .min()
@@ -1265,6 +1273,8 @@ impl PendingCommits {
 pub struct CompleteAt {
     pending: Arc<PendingCommits>,
     ts: u64,
+    /// The view whose commits it waits for.
+    scope: ViewScope,
     /// Whether the entries at or below `ts` must be synced too.
     durable: bool,
     /// The number this wait's waker is registered under, once it was.
@@ -1278,9 +1288,9 @@ impl Future for CompleteAt {
         let this = self.get_mut();
         let mut table = this.pending.inner.lock();
         let met = if this.durable {
-            this.pending.durable_met(&table, this.ts)
+            this.pending.durable_met(&table, this.ts, this.scope)
         } else {
-            PendingCommits::first_at(&table, this.ts).is_none()
+            PendingCommits::first_at(&table, this.ts, this.scope).is_none()
         };
         if met {
             if let Some(id) = this.registered.take() {

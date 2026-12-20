@@ -479,7 +479,10 @@ fn a_refused_statement_resumes_on_its_own_holder_not_an_older_unrelated_one() {
         while !write.is_finished() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(5));
         }
-        let unrelated_held = pending.in_flight_at(older) == Some(older);
+        let unrelated_held = pending.in_flight_at(
+            older,
+            coordinode_storage::engine::pending::ViewScope::Deployment,
+        ) == Some(older);
         let finished = write.is_finished();
         drop(unrelated);
         let (outcome, _) = write.join().expect("the write thread");
@@ -530,7 +533,10 @@ fn an_index_is_created_while_an_unrelated_commit_is_in_flight() {
             std::thread::sleep(Duration::from_millis(5));
         }
         let finished = create.is_finished();
-        let still_held = pending.in_flight_at(held_at) == Some(held_at);
+        let still_held = pending.in_flight_at(
+            held_at,
+            coordinode_storage::engine::pending::ViewScope::Deployment,
+        ) == Some(held_at);
         drop(unrelated);
         let outcome = create.join().expect("the creating thread");
         (outcome, finished, still_held)
@@ -3296,6 +3302,230 @@ fn an_ordinary_read_does_not_wait_for_a_commit_in_flight() {
     drop(admission);
     db.execute_cypher_shared("MATCH (n:Seen) RETURN n", None, None, Some(&bounded), None)
         .expect("met once the commit is no longer in flight");
+}
+
+/// Two namespaces of one store: `reader`, a session in the first, and the
+/// id of the second, `other`.
+fn reader_and_other(
+    dir: &tempfile::TempDir,
+) -> (
+    Database,
+    Database,
+    coordinode_core::namespace::NamespaceId,
+    coordinode_core::namespace::NamespaceId,
+) {
+    let db = Database::open(dir.path()).expect("open");
+    db.create_namespace("reader")
+        .expect("create the reader's namespace");
+    db.create_namespace("other")
+        .expect("create the other namespace");
+    let reader = db
+        .session("reader")
+        .expect("a session in the reader's namespace");
+    let id = |name: &str| {
+        db.engine()
+            .deployment()
+            .namespace_id(name)
+            .expect("the namespace's id")
+    };
+    let (reader_id, other_id) = (id("reader"), id("other"));
+    (db, reader, reader_id, other_id)
+}
+
+/// A commit held in flight, owned by `owner`: it stays registered until the
+/// returned admission is dropped.
+fn hold_in_flight(
+    db: &Database,
+    owner: coordinode_storage::engine::pending::EffectOwner,
+) -> (u64, coordinode_storage::engine::pending::Admission<'_>) {
+    use coordinode_storage::engine::partition::Partition;
+    use coordinode_storage::engine::pending::{AdmissionWait, EffectOwner};
+    use coordinode_storage::engine::scope::TreeId;
+
+    let tree = match owner {
+        EffectOwner::Namespace(namespace) => TreeId::namespace(namespace, Partition::Node),
+        EffectOwner::Shared => TreeId::system(Partition::Schema),
+    };
+    db.engine()
+        .pending_commits()
+        .admit(
+            || db.oracle.next().as_raw(),
+            vec![(tree, db.oracle.next().as_raw().to_be_bytes().to_vec())],
+            Vec::new(),
+            owner,
+            AdmissionWait::Refuse,
+            None,
+        )
+        .expect("a commit held in flight")
+}
+
+/// Commit one `Own` node with `k` in `db`; its commit time.
+fn commit_own(db: &Database, k: i64) -> u64 {
+    db.execute_cypher_shared(&format!("CREATE (:Own {{k: {k}}})"), None, None, None, None)
+        .expect("the reader's commit")
+        .write_stats
+        .commit_ts
+        .expect("its commit time")
+}
+
+/// A cursor in one namespace pins the latest view complete for that
+/// namespace and reads it page by page, while a commit confined to another
+/// namespace stays in flight below that view: that commit changes nothing the
+/// cursor reads, so no page is refused as not ready and the view is not
+/// lowered below the reader's own commits. Each row is read once, and a row
+/// committed after the first page stays out of the cursor's pinned view.
+#[test]
+fn a_cursor_reads_past_a_commit_in_flight_in_another_namespace() {
+    use coordinode_storage::engine::pending::EffectOwner;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (db, reader, _, other) = reader_and_other(&dir);
+    let (in_flight, held) = hold_in_flight(&db, EffectOwner::Namespace(other));
+    commit_own(&reader, 1);
+    let landed = commit_own(&reader, 2);
+    assert!(landed > in_flight, "{landed} is stamped above {in_flight}");
+
+    let query = "MATCH (n:Own) RETURN n.k AS k";
+    let first = reader
+        .execute_cypher_paged_as(None, query, None, None, Some(landed), None, 1, None)
+        .expect("the first page is answered while the other namespace's commit is in flight");
+    assert_eq!(first.rows.len(), 1, "a page of one row");
+    assert!(
+        first.read_ts >= landed,
+        "the view holds the reader's commits"
+    );
+    commit_own(&reader, 3);
+    let second = reader
+        .execute_cypher_paged_as(
+            None,
+            query,
+            None,
+            Some(first.read_ts),
+            None,
+            first.last_key.clone(),
+            1,
+            None,
+        )
+        .expect("the next page is answered at the same view");
+    assert_eq!(second.read_ts, first.read_ts, "the cursor keeps its view");
+    let mut seen: Vec<_> = first
+        .rows
+        .iter()
+        .chain(&second.rows)
+        .map(|row| row["k"].clone())
+        .collect();
+    if !second.exhausted {
+        let rest = reader
+            .execute_cypher_paged_as(
+                None,
+                query,
+                None,
+                Some(first.read_ts),
+                None,
+                second.last_key.clone(),
+                1,
+                None,
+            )
+            .expect("the cursor's end");
+        assert!(rest.exhausted, "two rows in the pinned view");
+        seen.extend(rest.rows.iter().map(|row| row["k"].clone()));
+    }
+    seen.sort_by_key(|k| format!("{k:?}"));
+    assert_eq!(
+        seen,
+        vec![
+            coordinode_core::graph::types::Value::Int(1),
+            coordinode_core::graph::types::Value::Int(2)
+        ],
+        "each row of the view once, and none committed after it"
+    );
+    drop(held);
+}
+
+/// A causal read and a transaction start bounded by the reader's own commit
+/// are met while a commit confined to another namespace stays in flight below
+/// that bound: an immediate one is answered, not refused. A commit in flight
+/// in the reader's own namespace, or a shared one, still holds them back,
+/// and a waiting read held by its own namespace's commit goes on once that
+/// commit lands, the other namespace's still in flight.
+#[test]
+fn a_causal_bound_is_met_past_a_commit_in_flight_in_another_namespace() {
+    use coordinode_core::txn::read_concern::{ReadConcern, ReadConcernLevel, Readiness};
+    use coordinode_storage::engine::pending::EffectOwner;
+
+    let bounded = |after_ts: u64, readiness: Readiness| ReadConcern {
+        level: ReadConcernLevel::Majority,
+        after_ts: Some(after_ts),
+        readiness,
+        ..ReadConcern::default()
+    };
+    let read = |db: &Database, concern: &ReadConcern| {
+        db.execute_cypher_shared(
+            "MATCH (n:Own) RETURN n.k AS k",
+            None,
+            None,
+            Some(concern),
+            None,
+        )
+    };
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (db, reader, own, other) = reader_and_other(&dir);
+    let (foreign, foreign_held) = hold_in_flight(&db, EffectOwner::Namespace(other));
+    let written = commit_own(&reader, 1);
+    assert!(written > foreign, "{written} is stamped above {foreign}");
+
+    let rows = read(&reader, &bounded(written, Readiness::Immediate))
+        .expect("an immediate causal read is not held by another namespace's commit");
+    assert_eq!(rows.rows.len(), 1, "the read sees the reader's commit");
+    let id = reader
+        .begin_transaction_with(&TransactionOptions {
+            read_concern: Some(ReadConcernLevel::Majority),
+            after_ts: Some(written),
+            readiness: Readiness::Immediate,
+            ..TransactionOptions::trusted()
+        })
+        .expect("an immediate start is not held by another namespace's commit");
+    let rows = reader
+        .execute_in_transaction(id, "MATCH (n:Own) RETURN n.k AS k", None)
+        .expect("the transaction's first read");
+    assert_eq!(rows.len(), 1, "the transaction sees the reader's commit");
+    reader.rollback_transaction(id).expect("rollback");
+
+    for owner in [EffectOwner::Shared, EffectOwner::Namespace(own)] {
+        let (_, held) = hold_in_flight(&db, owner);
+        let later = commit_own(&reader, 2);
+        let refused = read(&reader, &bounded(later, Readiness::Immediate));
+        assert!(
+            matches!(refused, Err(DatabaseError::ReadNotReady { requested, .. }) if requested == later),
+            "a {owner:?} commit in flight below the bound holds it back: {refused:?}"
+        );
+        drop(held);
+    }
+
+    let (_, own_held) = hold_in_flight(&db, EffectOwner::Namespace(own));
+    let later = commit_own(&reader, 3);
+    let held_for = Duration::from_millis(100);
+    let started = Instant::now();
+    let rows = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            std::thread::sleep(held_for);
+            drop(own_held);
+        });
+        read(&reader, &bounded(later, Readiness::Await))
+    })
+    .expect("the read goes on once its own namespace's commit lands");
+    // k = 1, k = 2 once per held owner, and k = 3.
+    assert_eq!(
+        rows.rows.len(),
+        4,
+        "the read sees every commit of its bound"
+    );
+    assert!(
+        started.elapsed() >= held_for,
+        "answered after {:?}, before its own namespace's commit landed",
+        started.elapsed()
+    );
+    drop(foreign_held);
 }
 
 /// A causal receipt covers every commit applied when it is taken, also one

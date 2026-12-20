@@ -41,28 +41,26 @@ impl ServerCommandExecutor {
     fn bound(&self, namespace: &str) -> Result<StatementExecutor, DatabaseError> {
         self.executor.in_namespace(Some(namespace))
     }
+}
 
-    /// Establish a transaction start's causal bound here before its snapshot
-    /// is pinned, within the command's `deadline` and `cancel`. Called from
-    /// the blocking pool, where waiting on the runtime is allowed.
-    fn await_start_bound(
-        &self,
-        after_ts: Option<u64>,
-        level: Option<coordinode_core::txn::read_concern::ReadConcernLevel>,
-        readiness: Readiness,
-        deadline: Option<Instant>,
-        cancel: Option<&CancelFlag>,
-    ) -> Result<(), DatabaseError> {
-        if !self.executor.start_waits(after_ts) {
-            return Ok(());
-        }
-        let runtime = tokio::runtime::Handle::try_current()
-            .map_err(|e| DatabaseError::Other(format!("no runtime to fence the start on: {e}")))?;
-        runtime.block_on(
-            self.executor
-                .await_start_bound(after_ts, level, readiness, deadline, cancel),
-        )
+/// Establish a transaction start's causal bound on `bound`, the executor of
+/// the namespace the transaction runs in, before its snapshot is pinned,
+/// within the command's `deadline` and `cancel`. Called from the blocking
+/// pool, where waiting on the runtime is allowed.
+fn await_start_bound(
+    bound: &StatementExecutor,
+    after_ts: Option<u64>,
+    level: Option<coordinode_core::txn::read_concern::ReadConcernLevel>,
+    readiness: Readiness,
+    deadline: Option<Instant>,
+    cancel: Option<&CancelFlag>,
+) -> Result<(), DatabaseError> {
+    if !bound.start_waits(after_ts) {
+        return Ok(());
     }
+    let runtime = tokio::runtime::Handle::try_current()
+        .map_err(|e| DatabaseError::Other(format!("no runtime to fence the start on: {e}")))?;
+    runtime.block_on(bound.await_start_bound(after_ts, level, readiness, deadline, cancel))
 }
 
 impl CommandExecutor for ServerCommandExecutor {
@@ -76,7 +74,8 @@ impl CommandExecutor for ServerCommandExecutor {
         let bound = self.bound(&statement.namespace)?;
         if statement.transaction.is_some() {
             if let Some(start) = &statement.start {
-                self.await_start_bound(
+                await_start_bound(
+                    &bound,
                     start.after_ts,
                     start.read_concern,
                     start.readiness,
@@ -107,7 +106,8 @@ impl CommandExecutor for ServerCommandExecutor {
         // The caller's deadline and cancel end the start's wait and the start
         // itself.
         let deadline = begin.deadline;
-        self.await_start_bound(
+        await_start_bound(
+            &bound,
             begin.after_ts,
             begin.read_concern,
             begin.readiness,
@@ -206,10 +206,15 @@ impl CommandExecutor for ServerCommandExecutor {
     }
 
     fn prepare_begin(&self, begin: &RoutedBegin, cancel: &CancelFlag) -> Option<RoutedWait> {
+        // Whether a start waits depends on the member and the bound alone, so
+        // a start that does not wait resolves no namespace here.
         if !self.executor.start_waits(begin.after_ts) {
             return None;
         }
-        let (executor, cancel) = (self.executor.clone(), cancel.clone());
+        // A namespace that cannot be resolved leaves the start to `begin`,
+        // which answers with the refusal.
+        let executor = self.bound(&begin.namespace).ok()?;
+        let cancel = cancel.clone();
         let (after_ts, level, readiness) = (begin.after_ts, begin.read_concern, begin.readiness);
         let deadline = begin.deadline;
         Some(Box::pin(async move {

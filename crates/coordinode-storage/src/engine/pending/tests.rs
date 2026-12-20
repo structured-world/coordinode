@@ -279,6 +279,81 @@ fn a_namespace_view_waits_for_its_own_and_shared_commits_only() {
     assert_eq!(pending.snapshot_floor(|| 100), 100);
 }
 
+/// A causal bound of a view confined to one namespace is held back only by
+/// the commits that view can see: its namespace's and the shared ones. A
+/// commit confined to another namespace neither holds it, nor is reported as
+/// what holds it, nor keeps its wait pending; the deployment's bound still
+/// waits for every commit.
+#[test]
+fn a_namespace_bound_is_held_only_by_what_its_view_sees() {
+    let (a, b) = (NS, NamespaceId::from_raw(2));
+    let pending = Arc::new(table());
+    let admit_owned = |ts: u64, owner: EffectOwner| {
+        pending
+            .admit(
+                || ts,
+                Vec::new(),
+                Vec::new(),
+                owner,
+                AdmissionWait::Refuse,
+                None,
+            )
+            .map(|(_, admission)| admission)
+            .expect("admit")
+    };
+    let waker = Waker::noop();
+    let mut cx = Context::from_waker(waker);
+    let in_b = ViewScope::Namespace(b);
+
+    let confined_to_a = admit_owned(10, EffectOwner::Namespace(a));
+    assert_eq!(pending.in_flight_at(100, in_b), None);
+    assert!(!pending.durable_blocked_at(100, in_b));
+    assert_eq!(pending.durable_ready_through(100, in_b), None);
+    assert!(
+        Pin::new(&mut pending.complete_at(100, in_b))
+            .poll(&mut cx)
+            .is_ready()
+    );
+    assert!(
+        Pin::new(&mut pending.durable_at(100, in_b))
+            .poll(&mut cx)
+            .is_ready()
+    );
+    assert_eq!(pending.in_flight_at(100, ViewScope::Deployment), Some(10));
+    assert_eq!(
+        pending.durable_ready_through(100, ViewScope::Deployment),
+        Some(9)
+    );
+    assert!(
+        Pin::new(&mut pending.complete_at(100, ViewScope::Deployment))
+            .poll(&mut cx)
+            .is_pending()
+    );
+
+    for owner in [EffectOwner::Shared, EffectOwner::Namespace(b)] {
+        let held = admit_owned(20, owner);
+        assert_eq!(pending.in_flight_at(100, in_b), Some(20), "{owner:?}");
+        assert!(pending.durable_blocked_at(100, in_b), "{owner:?}");
+        assert_eq!(
+            pending.durable_ready_through(100, in_b),
+            Some(19),
+            "{owner:?}"
+        );
+        let mut wait = pending.complete_at(100, in_b);
+        assert!(Pin::new(&mut wait).poll(&mut cx).is_pending(), "{owner:?}");
+        drop(held);
+        assert!(Pin::new(&mut wait).poll(&mut cx).is_ready(), "{owner:?}");
+    }
+
+    pending.lower_durable_ceiling(30);
+    assert_eq!(
+        pending.durable_ready_through(100, in_b),
+        Some(29),
+        "the journal's unsynced tail holds every namespace"
+    );
+    drop(confined_to_a);
+}
+
 /// A commit whose entry applied here stops holding views, its keys and the
 /// closed bound once it lands, though its caller still waits for more
 /// members; its own release afterwards changes nothing, and a not-yet-logged
@@ -313,7 +388,7 @@ fn a_landed_commit_holds_nothing_back_while_its_caller_waits() {
     // A task waiting for the unrelated commit, registered now.
     let woken = Arc::new(WakeCount::default());
     let waker = std::task::Waker::from(Arc::clone(&woken));
-    let mut waiting = Box::pin(pending.complete_at(30));
+    let mut waiting = Box::pin(pending.complete_at(30, ViewScope::Deployment));
     let polled = waiting
         .as_mut()
         .poll(&mut std::task::Context::from_waker(&waker));
@@ -453,17 +528,17 @@ fn a_task_waiting_for_a_timestamp_is_woken_by_the_commit_it_waits_for() {
     let mut cx = Context::from_waker(&waker);
 
     let above = admit_at(&pending, 200, key(Partition::Node, b"b")).expect("admit");
-    let mut clear = pending.complete_at(100);
+    let mut clear = pending.complete_at(100, ViewScope::Deployment);
     assert!(
         Pin::new(&mut clear).poll(&mut cx).is_ready(),
         "a commit above the timestamp is not in its way"
     );
 
     let below = admit_at(&pending, 50, key(Partition::Node, b"a")).expect("admit");
-    let mut wait = pending.complete_at(100);
+    let mut wait = pending.complete_at(100, ViewScope::Deployment);
     assert!(Pin::new(&mut wait).poll(&mut cx).is_pending());
     assert!(Pin::new(&mut wait).poll(&mut cx).is_pending());
-    assert_eq!(pending.in_flight_at(100), Some(50));
+    assert_eq!(pending.in_flight_at(100, ViewScope::Deployment), Some(50));
 
     drop(above);
     drop(below);
@@ -472,7 +547,7 @@ fn a_task_waiting_for_a_timestamp_is_woken_by_the_commit_it_waits_for() {
         "the finishing commit woke the task"
     );
     assert!(Pin::new(&mut wait).poll(&mut cx).is_ready());
-    assert_eq!(pending.in_flight_at(100), None);
+    assert_eq!(pending.in_flight_at(100, ViewScope::Deployment), None);
 }
 
 /// A wait's registration belongs to that wait: waits dropped while their
@@ -501,7 +576,7 @@ fn a_waits_registration_ends_with_the_wait() {
 
     let gone: Vec<_> = (0..8).map(|_| count()).collect();
     for by in &gone {
-        let mut wait = pending.complete_at(100);
+        let mut wait = pending.complete_at(100, ViewScope::Deployment);
         assert!(poll(&mut wait, by).is_pending());
         drop(wait);
     }
@@ -514,15 +589,15 @@ fn a_waits_registration_ends_with_the_wait() {
     }
 
     let (old, new) = (count(), count());
-    let mut moved = pending.complete_at(100);
+    let mut moved = pending.complete_at(100, ViewScope::Deployment);
     assert!(poll(&mut moved, &old).is_pending());
     assert!(poll(&mut moved, &new).is_pending());
     assert_eq!(Arc::strong_count(&old), 1, "the replaced waker is let go");
     assert_eq!(Arc::strong_count(&new), 2, "the latest waker is kept");
 
     let shared = count();
-    let mut left = pending.complete_at(100);
-    let mut kept = pending.complete_at(100);
+    let mut left = pending.complete_at(100, ViewScope::Deployment);
+    let mut kept = pending.complete_at(100, ViewScope::Deployment);
     assert!(poll(&mut left, &shared).is_pending());
     assert!(poll(&mut kept, &shared).is_pending());
     drop(left);
@@ -559,7 +634,7 @@ fn a_wait_dropped_as_its_commit_finishes_leaves_nothing_behind() {
     for round in 0..200u64 {
         let by = Arc::new(Count(AtomicUsize::new(0)));
         let waker = Waker::from(Arc::clone(&by));
-        let mut wait = pending.complete_at(1_000_000);
+        let mut wait = pending.complete_at(1_000_000, ViewScope::Deployment);
         let (ts, admission) = pending
             .admit_allocated(|| round + 1, Vec::new(), Vec::new(), None)
             .expect("admit");
@@ -598,7 +673,7 @@ fn a_sync_that_leaves_the_ceiling_wakes_no_wait() {
     pending.lower_durable_ceiling(5);
     let by = Arc::new(Count(AtomicUsize::new(0)));
     let waker = Waker::from(Arc::clone(&by));
-    let mut wait = pending.durable_at(10);
+    let mut wait = pending.durable_at(10, ViewScope::Deployment);
     assert!(
         Pin::new(&mut wait)
             .poll(&mut Context::from_waker(&waker))

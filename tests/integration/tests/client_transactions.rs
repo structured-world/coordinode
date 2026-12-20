@@ -893,6 +893,85 @@ async fn a_write_is_read_by_the_same_client_over_a_new_connection() {
     server.stop().await;
 }
 
+/// Each writer reads its own commit with its next plain statement, naming no
+/// timestamp, while other clients commit beside it in its namespace and in
+/// another one: the read is answered on its first call, never refused as not
+/// ready because of a commit still in flight in the other namespace.
+#[tokio::test]
+async fn a_writer_reads_its_commit_while_others_commit() {
+    const WRITERS: usize = 8;
+    const ROUNDS: usize = 40;
+    const OTHER: &str = "other_writers";
+    let server = CoordinodeProcess::start().await;
+    {
+        client(&server)
+            .await
+            .execute_cypher(format!("CREATE NAMESPACE {OTHER}"))
+            .await
+            .expect("create the other namespace");
+        // The labels exist before the writers race, as a published schema's
+        // do: their first use registers them, which is not what this checks.
+        for namespace in [NAMESPACE, OTHER] {
+            CoordinodeClient::builder(server.endpoint())
+                .namespace(namespace)
+                .build()
+                .await
+                .expect("connect coordinode-client")
+                .execute_cypher(
+                    "CREATE (:Written {writer: -1, round: -1}), (:Action {done: false})",
+                )
+                .await
+                .expect("register the labels");
+        }
+        let mut writers = tokio::task::JoinSet::new();
+        for writer in 0..WRITERS {
+            let namespace = if writer % 2 == 0 { NAMESPACE } else { OTHER };
+            let mut client = CoordinodeClient::builder(server.endpoint())
+                .namespace(namespace)
+                .build()
+                .await
+                .expect("connect coordinode-client");
+            writers.spawn(async move {
+                for round in 0..ROUNDS {
+                    let mut tx = client.begin().await.expect("begin");
+                    let rows = tx
+                        .execute_with_params(
+                            "CREATE (n:Written {writer: $writer, round: $round}) RETURN id(n) AS id",
+                            HashMap::from([
+                                ("writer".to_owned(), Value::Int(writer as i64)),
+                                ("round".to_owned(), Value::Int(round as i64)),
+                            ]),
+                        )
+                        .await
+                        .expect("create");
+                    let id = int(&rows, "id");
+                    tx.execute("CREATE (:Action {done: true})")
+                        .await
+                        .expect("action");
+                    tx.commit(CommitOptions::default()).await.expect("commit");
+                    let rows = client
+                        .execute_cypher_with_params(
+                            "MATCH (n:Written) WHERE id(n) = $id \
+                             RETURN n.writer AS writer, n.round AS round",
+                            HashMap::from([("id".to_owned(), Value::Int(id))]),
+                        )
+                        .await
+                        .unwrap_or_else(|e| {
+                            panic!("writer {writer} round {round} reads its commit: {e:?}")
+                        });
+                    assert_eq!(rows.len(), 1, "one node under the issued id");
+                    assert_eq!(int(&rows, "writer"), writer as i64, "the writer's own node");
+                    assert_eq!(int(&rows, "round"), round as i64, "this round's node");
+                }
+            });
+        }
+        while let Some(joined) = writers.join_next().await {
+            joined.expect("writer");
+        }
+    }
+    server.stop().await;
+}
+
 /// Submit `package` once while its build is held, and check the answer: the
 /// publication committed, its uniqueness `constraint` still being built and
 /// named by its operation. Returns the operations and how long the call took.
