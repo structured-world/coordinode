@@ -720,7 +720,9 @@ fn restore_binary<R: Read>(
         return Err(if force {
             RestoreError::InvalidFormat("the input holds no entry of a binary dump".into())
         } else {
-            missing_manifest()
+            RestoreError::IncompatibleVersion(
+                "the input is empty: a binary dump leads with its manifest".into(),
+            )
         });
     }
     Ok(())
