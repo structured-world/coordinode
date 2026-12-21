@@ -79,9 +79,10 @@ impl DecodedMemory {
         *self.after_target_read.0.lock() = Some(Box::new(late));
     }
 
-    /// Change the target; what is held above it is let go as room is needed.
-    pub(crate) fn set_target(&self, bytes: usize) {
-        self.target.store(bytes, Ordering::Release);
+    /// Change the target, and say what it was; what is held above it is let
+    /// go as room is needed.
+    pub(crate) fn set_target(&self, bytes: usize) -> usize {
+        self.target.swap(bytes, Ordering::AcqRel)
     }
 
     /// The target.
@@ -1242,11 +1243,11 @@ impl DecodedLog {
     }
 
     /// Let go of segments until what is held fits the target: a shrunk target
-    /// takes effect for what is held now, not only for later entries. Still
-    /// above it, the fills running now, of entries or of selections, keep
-    /// nothing of what they make: what they took counts as held already, so
-    /// once what is held fits, they fit too.
-    pub(crate) fn trim(&self) {
+    /// takes effect for what is held now, not only for later entries. When
+    /// the target was `lowered`, the fills running now, of entries or of
+    /// selections, keep nothing of what they make: one may have read the
+    /// target before it dropped and take its room against it after this trim.
+    pub(crate) fn trim(&self, lowered: bool) {
         let mut state = self.state.lock();
         for segment in state.segments.values_mut() {
             if self.memory.held() <= self.memory.target() {
@@ -1254,7 +1255,7 @@ impl DecodedLog {
             }
             segment.lend();
         }
-        if self.memory.held() > self.memory.target() {
+        if lowered {
             for segment in state.segments.values_mut() {
                 segment.filling.hand_to_reader_only();
                 for selections in segment.selections.values_mut() {

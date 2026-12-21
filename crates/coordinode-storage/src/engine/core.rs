@@ -5789,9 +5789,9 @@ impl Deployment {
     /// lets go of the oldest held entries now; entries readers still hold
     /// stay charged until they let go.
     pub fn set_change_feed_cache_bytes(&self, bytes: usize) {
-        self.decoded_memory.set_target(bytes);
+        let lowered = bytes < self.decoded_memory.set_target(bytes);
         for log in self.decoded_logs.lock().values() {
-            log.trim();
+            log.trim(lowered);
         }
     }
 
