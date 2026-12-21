@@ -2,6 +2,19 @@
 
 All notable changes to this crate are documented in this file.
 
+## v0.18.0 - 2026-12-21
+
+### Added
+
+- *(access)* bind client entries to verified principals
+- *(wire)* identify clients by verified certificate
+
+### Fixed
+
+- *(tls)* compile fixes and test helper wording
+- *(tls)* separate the client and inter-node TLS profiles
+- *(tls)* serve REST under the gRPC port's identity, refuse half pairs
+
 ## v0.17.0 - 2026-12-20
 
 ### Fixed

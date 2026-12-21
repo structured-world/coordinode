@@ -1,5 +1,75 @@
 # Changelog
 
+## v0.18.0 - 2026-12-21
+
+### Added
+
+- *(access)* bind client entries to verified principals
+- *(wire)* identify clients by verified certificate
+
+### Documentation
+
+- *(config)* state what max_connections limits on each port
+- *(storage)* drop the private helper link from check_store
+
+### Fixed
+
+- *(server)* keep the API docs free of private links
+- *(server)* name the client access wherever a server is started
+- *(server)* build the REST port's serving in its task
+- *(tls)* compile fixes and test helper wording
+- *(tls)* separate the client and inter-node TLS profiles
+- *(tls)* serve REST under the gRPC port's identity, refuse half pairs
+- *(index)* hand the concluded definition over whole
+- *(storage)* refuse the pre-timeline temporal layout on open
+- *(embed)* answer a definition with the revision its proof put in force
+- *(index)* read implication changes above unrelated commits
+- *(index)* read past commits a shard scan proves foreign
+- *(embed)* provision the label lookup before a publication allocates
+- *(schema)* read the catalog above unrelated node commits
+- *(index)* remove a withdrawn index's name as it stands
+- *(index)* build on a lookup readied by its own build
+- *(query)* resolve traversal filters against the correlated outer row
+- *(index)* read a build's catalog moves past foreign node writes
+- *(index)* judge a unique holder by its view's catalog
+- *(storage)* share the open's pre-write checks with the offline tool
+- *(session)* a linearizable statement takes no session bound
+
+### Refactored
+
+- *(index)* name node row trees in the node store
+
+### Testing
+
+- *(tls)* tell a name mismatch and a node certificate apart on REST
+- *(tls)* a member's REST port follows its reloaded certificate
+- *(tls)* REST under the gRPC port's identity, RSA keys refused
+- *(integration)* wait for the label before writing under it
+- *(integration)* serve the certificate principals test to principals
+- *(integration)* choose client access for a member expected to refuse
+- *(session)* read linearizably after a write on the same session
+- *(cluster)* drive the routing session over the members' codec
+- *(namespace)* late catalog work after a drop is refused
+- *(index)* cover lookup readiness, part cleanup and lone publication
+- *(embed)* a definition answers the revision its proof put in force
+- *(embed)* observe the member's own deadline on an unread answer
+- *(embed)* read the feed through every entry written
+- *(embed)* read a projection's effects plainly after the apply
+- *(query)* read the mixed relationship key from the bound source
+- *(query)* read a relationship key from both rows at once
+- *(query)* read an outer binding in a traversal's inline filters
+- *(embed)* hold the projection's first read for its records
+- *(embed)* read a missing projection effect at the match's snapshot
+- *(embed)* read a projection's effects first after its apply
+- *(embed)* refuse text index commits instead of deleting the index
+- *(routing)* assert the joiner's routed read by its admission alone
+- *(index)* a change behind an unrelated commit reaches its carriers
+- *(embed)* lone publications beside the background lookup provisioning
+- *(index)* a withdrawal behind an unknown commit drops the name
+- *(index)* a withdrawn index's name goes with it under load
+- *(index)* release the change transaction before the build
+- *(raft)* assert the layout refusal without panic
+
 ## v0.17.0 - 2026-12-20
 
 ### Added

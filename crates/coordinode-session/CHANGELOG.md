@@ -2,6 +2,21 @@
 
 All notable changes to this crate are documented in this file.
 
+## v0.18.0 - 2026-12-21
+
+### Added
+
+- *(access)* bind client entries to verified principals
+- *(wire)* identify clients by verified certificate
+
+### Fixed
+
+- *(session)* a linearizable statement takes no session bound
+
+### Testing
+
+- *(session)* read linearizably after a write on the same session
+
 ## v0.17.0 - 2026-12-20
 
 ### Fixed

@@ -14,7 +14,7 @@ persistent session per client and links no database engine.
 
 ```toml
 [dependencies]
-coordinode-client = "0.17"
+coordinode-client = "0.18"
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 ```
 
@@ -60,7 +60,7 @@ status `UNAVAILABLE`. A write carrying an operation reference whose answer is
 lost ends with `ClientError::OutcomeUnknown` instead: resolve the operation,
 as the guide describes, rather than sending the work again.
 
-Guide: [docs/sdk/rust.md](https://github.com/structured-world/coordinode/blob/v0.17.0/docs/sdk/rust.md).
-Example application: [examples/rust-client](https://github.com/structured-world/coordinode/tree/v0.17.0/examples/rust-client).
+Guide: [docs/sdk/rust.md](https://github.com/structured-world/coordinode/blob/v0.18.0/docs/sdk/rust.md).
+Example application: [examples/rust-client](https://github.com/structured-world/coordinode/tree/v0.18.0/examples/rust-client).
 
 Licensed under the Apache License, version 2.0 (see `LICENSE`).

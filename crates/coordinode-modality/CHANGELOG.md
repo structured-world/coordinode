@@ -2,6 +2,23 @@
 
 All notable changes to this crate are documented in this file.
 
+## v0.18.0 - 2026-12-21
+
+### Added
+
+- *(access)* bind client entries to verified principals
+
+### Fixed
+
+- *(embed)* answer a definition with the revision its proof put in force
+- *(schema)* read the catalog above unrelated node commits
+- *(index)* remove a withdrawn index's name as it stands
+- *(index)* build on a lookup readied by its own build
+
+### Refactored
+
+- *(index)* name node row trees in the node store
+
 ## v0.17.0 - 2026-12-20
 
 ### Fixed
