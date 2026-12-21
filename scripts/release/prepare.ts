@@ -133,9 +133,7 @@ export function main(
   const { values } = parseArgs({ args: argv, options: { checkout: { type: "string" } } });
   if (values.checkout === undefined) throw new Error("--checkout is required (a dedicated disposable release checkout)");
   const root = resolve(values.checkout);
-  const config = readInventory(root);
-  const names = new Set(config.packages);
-  const generated = Object.keys(config.bindings).sort(byCodeUnit);
+  const { config, names, generated } = readInventory(root);
   const version = (parse(readFileSync(join(root, "Cargo.toml"), "utf8")) as { workspace: { package: { version: string } } })
     .workspace.package.version;
   const source = command(["git", "rev-parse", "HEAD"], root).trim();
@@ -205,19 +203,23 @@ interface Inventory {
   bindings: Record<string, string[]>;
 }
 
-/** The release inventory, refused when it repeats a package, names no
- * entrypoint or ships bindings of a package it does not release. */
-function readInventory(root: string): Inventory {
+/**
+ * The release inventory with its package names and the packages whose
+ * bindings ship, in code-unit order; refused when it repeats a package, names
+ * no entrypoint or ships bindings of a package it does not release.
+ */
+function readInventory(root: string): { config: Inventory; names: Set<string>; generated: string[] } {
   const config = parse(readFileSync(join(root, ".config/registry-packages.toml"), "utf8")) as Inventory;
   const names = new Set(config.packages);
   if (names.size !== config.packages.length) throw new Error("duplicate package in release inventory");
   if (!Array.isArray(config.entrypoints) || config.entrypoints.length === 0) {
     throw new Error("release inventory names no entrypoints");
   }
-  for (const name of Object.keys(config.bindings).sort(byCodeUnit)) {
+  const generated = Object.keys(config.bindings).sort(byCodeUnit);
+  for (const name of generated) {
     if (!names.has(name)) throw new Error(`bindings for ${name}, which is not in the release inventory`);
   }
-  return config;
+  return { config, names, generated };
 }
 
 /** The OUT_DIR of each package whose bindings ship, from cargo's JSON
