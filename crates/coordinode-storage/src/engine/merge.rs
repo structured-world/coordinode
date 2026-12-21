@@ -342,53 +342,16 @@ fn apply_delta_to_record_batched(
     delta: &DocDelta,
     extra_doc: &mut Option<rmpv::Value>,
 ) {
-    // RemoveProperty operates on the NodeRecord or in-progress doc directly.
-    if let DocDelta::RemoveProperty { target, key } = delta {
-        match target {
-            PathTarget::PropField(field_id) => {
-                rec.props.remove(field_id);
-            }
-            PathTarget::Extra => {
-                match extra_doc {
-                    Some(doc) => {
-                        // Apply removal to the in-progress rmpv doc to preserve order.
-                        if let (rmpv::Value::Map(entries), Some(k)) = (doc, key) {
-                            let rmpv_key = rmpv::Value::String(rmpv::Utf8String::from(k.as_str()));
-                            entries.retain(|(ek, _)| ek != &rmpv_key);
-                        }
-                    }
-                    None => {
-                        // No pending doc — apply directly to rec.extra.
-                        if let (Some(extra), Some(k)) = (&mut rec.extra, key) {
-                            extra.remove(k);
-                            if extra.is_empty() {
-                                rec.extra = None;
-                            }
-                        }
-                    }
-                }
-            }
+    match delta {
+        DocDelta::RemoveProperty { target, key } => {
+            remove_property(rec, target, key.as_deref(), extra_doc);
+            return;
         }
-        return;
-    }
-
-    // SetProperty replaces a whole property with a typed value. An overflow
-    // key is set on the record itself, so a pending overflow document is
-    // folded first: the set lands after it and keeps its type, which the
-    // document form of the overflow map would not.
-    if let DocDelta::SetProperty { target, key, value } = delta {
-        match target {
-            PathTarget::PropField(field_id) => rec.set(*field_id, value.clone()),
-            PathTarget::Extra => {
-                if let Some(doc) = extra_doc.take() {
-                    rmpv_to_extra(rec, &doc);
-                }
-                if let Some(k) = key {
-                    rec.set_extra(k.as_str(), value.clone());
-                }
-            }
+        DocDelta::SetProperty { target, key, value } => {
+            set_property(rec, target, key.as_deref(), value, extra_doc);
+            return;
         }
-        return;
+        _ => {}
     }
 
     match delta.target() {
@@ -411,6 +374,63 @@ fn apply_delta_to_record_batched(
                 && let Some(doc) = &held
             {
                 rec.set(*field_id, rmpv_to_value(doc));
+            }
+        }
+    }
+}
+
+/// Remove property `target` (overflow key `key`) from the record, or from
+/// the in-progress overflow document when one is pending, which keeps the
+/// document's order.
+fn remove_property(
+    rec: &mut NodeRecord,
+    target: &PathTarget,
+    key: Option<&str>,
+    extra_doc: &mut Option<rmpv::Value>,
+) {
+    match target {
+        PathTarget::PropField(field_id) => {
+            rec.props.remove(field_id);
+        }
+        PathTarget::Extra => match extra_doc {
+            Some(doc) => {
+                if let (rmpv::Value::Map(entries), Some(k)) = (doc, key) {
+                    let rmpv_key = rmpv::Value::String(rmpv::Utf8String::from(k));
+                    entries.retain(|(ek, _)| ek != &rmpv_key);
+                }
+            }
+            // No pending doc: apply directly to rec.extra.
+            None => {
+                if let (Some(extra), Some(k)) = (&mut rec.extra, key) {
+                    extra.remove(k);
+                    if extra.is_empty() {
+                        rec.extra = None;
+                    }
+                }
+            }
+        },
+    }
+}
+
+/// Replace property `target` (overflow key `key`) with a typed `value`. An
+/// overflow key is set on the record itself, so a pending overflow document
+/// is folded first: the set lands after it and keeps its type, which the
+/// document form of the overflow map would not.
+fn set_property(
+    rec: &mut NodeRecord,
+    target: &PathTarget,
+    key: Option<&str>,
+    value: &coordinode_core::graph::types::Value,
+    extra_doc: &mut Option<rmpv::Value>,
+) {
+    match target {
+        PathTarget::PropField(field_id) => rec.set(*field_id, value.clone()),
+        PathTarget::Extra => {
+            if let Some(doc) = extra_doc.take() {
+                rmpv_to_extra(rec, &doc);
+            }
+            if let Some(k) = key {
+                rec.set_extra(k, value.clone());
             }
         }
     }
