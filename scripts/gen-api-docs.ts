@@ -159,7 +159,8 @@ function collectComments(lines: string[], start: number): string {
     if (!m) break;
     comments.push(group(m, 1));
   }
-  return comments.toReversed().join("\n").trim();
+  comments.reverse();
+  return comments.join("\n").trim();
 }
 
 /** Index of the line closing the block opened on line `start`. */
@@ -344,10 +345,10 @@ function parseRpc(lines: string[], j: number, rm: RegExpExecArray, comment: stri
   return rpc;
 }
 
-/** The service opened on line `start` (matched as `sm`), with its methods. */
-function parseServiceBlock(lines: string[], start: number, sm: RegExpExecArray): ProtoService {
+/** The service opened on line `start` (matched as `sm`) and closed on line
+ * `svcEnd`, with its methods. */
+function parseServiceBlock(lines: string[], start: number, svcEnd: number, sm: RegExpExecArray): ProtoService {
   const svc: ProtoService = { name: group(sm, 1), comment: collectComments(lines, start), methods: [] };
-  const svcEnd = braceEnd(lines, start);
   let j = start + 1;
   let pending = "";
   while (j < svcEnd) {
@@ -382,8 +383,9 @@ function parseProtoFile(path: string): ParsedProto {
 
     const sm = SERVICE_RE.exec(line);
     if (sm) {
-      result.services.push(parseServiceBlock(lines, i, sm));
-      i = braceEnd(lines, i) + 1;
+      const svcEnd = braceEnd(lines, i);
+      result.services.push(parseServiceBlock(lines, i, svcEnd, sm));
+      i = svcEnd + 1;
       continue;
     }
 
