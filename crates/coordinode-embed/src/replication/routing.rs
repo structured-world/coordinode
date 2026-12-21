@@ -2289,7 +2289,11 @@ impl Loss {
                 message: message.clone(),
             },
             Self::SenderRefused(message) => {
-                tracing::warn!(member, %message, "a member refuses the commands this one routes");
+                tracing::warn!(
+                    member,
+                    peer_message = %message,
+                    "a member refuses the commands this one routes"
+                );
                 DatabaseError::NotServing
             }
             Self::Broke(failure, message) => DatabaseError::PeerOutcomeUnknown {
@@ -2562,7 +2566,7 @@ impl Call {
                 tracing::warn!(
                     member = self.member,
                     reason = %refusal.reason,
-                    message = %refusal.message,
+                    peer_message = %refusal.message,
                     "a member refuses the commands this one routes"
                 );
                 Err(DatabaseError::NotServing)
