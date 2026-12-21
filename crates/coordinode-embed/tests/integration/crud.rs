@@ -8194,3 +8194,123 @@ fn set_on_an_undeclared_property_of_a_temporal_validated_label_persists() {
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].get("b"), Some(&Value::Int(11)));
 }
+
+/// One statement replaces relationships: for each distinct key it deletes
+/// the source's relationship to node 100 and creates one to node 101, then
+/// reads the replacements back. The answer and, read separately after the
+/// commit, every relationship of the type must show both replacements and
+/// nothing else changed. Bug prevented: a statement that deletes and then
+/// creates relationships losing the rows it carries between the two, so
+/// the answer comes back empty with no error and the originals stay.
+#[test]
+fn replacing_relationships_in_one_statement_keeps_every_row() {
+    let mut db = open_db();
+    // The second label only classifies: GST_UE stays every node's type.
+    db.execute_cypher("CREATE LABEL GST_UE_Hot AUXILIARY")
+        .expect("declare the auxiliary label");
+    db.execute_cypher(
+        "CREATE (n0:GST_UE:GST_UE_Hot {id:0,v:1,epoch:0}),\
+         (n1:GST_UE:GST_UE_Hot {id:1,v:1,epoch:0}),(n2:GST_UE {id:2,v:2,epoch:0}),\
+         (n3:GST_UE:GST_UE_Hot {id:3,v:1,epoch:0}),(n4:GST_UE:GST_UE_Hot {id:4,v:1,epoch:0}),\
+         (n5:GST_UE {id:5,v:0,epoch:0}),(n6:GST_UE {id:6,v:0,epoch:0}),\
+         (n7:GST_UE:GST_UE_Hot {id:7,v:2,epoch:0}),(e100:GST_UE {id:100,v:0,epoch:0}),\
+         (e101:GST_UE {id:101,v:0,epoch:0}) \
+         CREATE (n0)-[:GST_UE_R {id:0,v:1}]->(e101),(n1)-[:GST_UE_R {id:1,v:1}]->(e100),\
+         (n2)-[:GST_UE_R {id:2,v:2}]->(e101),(n3)-[:GST_UE_R {id:3,v:3}]->(e101),\
+         (n4)-[:GST_UE_R {id:4,v:1}]->(e100),(n5)-[:GST_UE_R {id:5,v:2}]->(e101),\
+         (n6)-[:GST_UE_R {id:6,v:2}]->(e101),(n7)-[:GST_UE_R {id:7,v:0}]->(e101)",
+    )
+    .expect("the graph");
+    // One statement, committed as it returns.
+    let returned = db
+        .execute_cypher(
+            "UNWIND [1, 1, 4, 1] AS k WITH DISTINCT k \
+             MATCH (n:GST_UE {id:k}) WHERE n.v=1 \
+             MATCH (n)-[r:GST_UE_R {id:k}]->(b:GST_UE {id:100}) WHERE r.v=1 \
+             DELETE r WITH n,k \
+             MATCH (c:GST_UE {id:101}) CREATE (n)-[:GST_UE_R {id:k,v:3}]->(c) \
+             WITH k MATCH (a:GST_UE {id:k})-[s:GST_UE_R {id:k}]->(z:GST_UE {id:101}) \
+             WHERE s.v=3 RETURN a.id AS id,s.v AS v,z.id AS dst",
+        )
+        .expect("the replacement");
+    // Every relationship of the type as a separate read finds it after the
+    // commit, whatever the statement answered.
+    let stored = db
+        .execute_cypher(
+            "MATCH (a)-[r:GST_UE_R]->(z) RETURN a.id AS src, r.id AS id, r.v AS v, z.id AS dst",
+        )
+        .expect("every relationship");
+    // The statement's final match as a read of its own over the committed
+    // graph, which tells a statement missing its own writes from a
+    // correlated match missing its rows; and the same with the outer key
+    // read only on the relationship.
+    let reread = db
+        .execute_cypher(
+            "UNWIND [1,4] AS k \
+             MATCH (a:GST_UE {id:k})-[s:GST_UE_R {id:k}]->(z:GST_UE {id:101}) \
+             WHERE s.v=3 RETURN a.id AS id,s.v AS v,z.id AS dst",
+        )
+        .expect("the final match as a read");
+    let on_the_edge = db
+        .execute_cypher(
+            "UNWIND [1,4] AS k \
+             MATCH (a:GST_UE)-[s:GST_UE_R {id:k}]->(z:GST_UE {id:101}) \
+             WHERE s.v=3 RETURN a.id AS id,s.v AS v,z.id AS dst",
+        )
+        .expect("the key read on the relationship only");
+
+    let int = |value: Option<&Value>| match value {
+        Some(Value::Int(n)) => *n,
+        other => panic!("not an integer: {other:?}"),
+    };
+    let triples = |rows: &[_]| -> Vec<(i64, i64, i64)> {
+        let mut triples: Vec<(i64, i64, i64)> = rows
+            .iter()
+            .map(|row: &std::collections::BTreeMap<String, Value>| {
+                (int(row.get("id")), int(row.get("v")), int(row.get("dst")))
+            })
+            .collect();
+        triples.sort_unstable();
+        triples
+    };
+    let returned = triples(&returned);
+    let reread = triples(&reread);
+    let on_the_edge = triples(&on_the_edge);
+    let mut stored: Vec<(i64, i64, i64, i64)> = stored
+        .iter()
+        .map(|row| {
+            (
+                int(row.get("src")),
+                int(row.get("id")),
+                int(row.get("v")),
+                int(row.get("dst")),
+            )
+        })
+        .collect();
+    stored.sort_unstable();
+
+    assert_eq!(
+        returned,
+        vec![(1, 3, 101), (4, 3, 101)],
+        "the answer, stored after commit: {stored:?}; the final match as a read: {reread:?}; \
+         the key on the relationship only: {on_the_edge:?}"
+    );
+    assert_eq!(reread, returned, "the final match as a read");
+    assert_eq!(on_the_edge, returned, "the key on the relationship only");
+    // (source, id, v, target): sources 1 and 4 moved from 100 to 101 with v
+    // 3; the other six are as created.
+    assert_eq!(
+        stored,
+        vec![
+            (0, 0, 1, 101),
+            (1, 1, 3, 101),
+            (2, 2, 2, 101),
+            (3, 3, 3, 101),
+            (4, 4, 3, 101),
+            (5, 5, 2, 101),
+            (6, 6, 2, 101),
+            (7, 7, 0, 101),
+        ],
+        "every relationship after the commit"
+    );
+}

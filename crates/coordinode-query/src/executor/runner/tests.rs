@@ -2372,6 +2372,83 @@ fn adaptive_parallel_correctness_matches_sequential() {
     par_ids.sort();
     seq_ids.sort();
     assert_eq!(par_ids, seq_ids);
+
+    // A target filter by an expression over a binding the traversal does not
+    // make, lent by a correlated join as its outer row: both paths find
+    // exactly the target it names, for each value of the binding. Bug
+    // prevented: the filter evaluated over the traversal's own row alone, the
+    // outer binding read as null and every target dropped.
+    let case = nx(Expr::Case {
+        operand: Some(Box::new(Expr::Variable("k".into()))),
+        when_clauses: vec![(
+            Expr::Literal(Value::Int(1)),
+            Expr::Literal(Value::String("T2".into())),
+        )],
+        else_clause: Some(Box::new(Expr::Literal(Value::String("T7".into())))),
+    });
+    let correlated = LogicalPlan {
+        snapshot_ts: None,
+        vector_consistency: VectorConsistencyMode::default(),
+        read_consistency: coordinode_core::txn::read_consistency::ReadConsistencyMode::default(),
+        root: LogicalOp::Traverse {
+            input: Box::new(LogicalOp::NodeScan {
+                variable: "a".into(),
+                labels: vec!["User".into()],
+                property_filters: vec![(
+                    "name".into(),
+                    nx(Expr::Literal(Value::String("Hub".into()))),
+                )],
+            }),
+            source: "a".into(),
+            edge_types: vec!["FOLLOWS".into()],
+            direction: Direction::Outgoing,
+            target_variable: "b".into(),
+            target_labels: vec![],
+            length: None,
+            edge_variable: None,
+            target_filters: vec![("name".into(), case)],
+            edge_filters: vec![],
+            temporal_filter: None,
+            path_variable: None,
+        },
+    };
+    let targets = |rows: &[Row]| -> Vec<i64> {
+        let mut ids: Vec<i64> = rows
+            .iter()
+            .filter_map(|r| match r.get("b") {
+                Some(Value::Int(i)) => Some(*i),
+                _ => None,
+            })
+            .collect();
+        ids.sort_unstable();
+        ids
+    };
+    for (k, target) in [(1, 2), (4, 7)] {
+        let mut outer = Row::new();
+        outer.insert("k".into(), Value::Int(k));
+
+        let mut ctx_par = make_ctx(&engine, &mut interner, &allocator);
+        ctx_par.adaptive.parallel_threshold = 5;
+        ctx_par.correlated_row = Some(outer.clone());
+        let par = execute(&correlated, &mut ctx_par).expect("parallel execute");
+        assert!(
+            ctx_par
+                .warnings
+                .iter()
+                .any(|w| w.contains("parallel processing activated")),
+            "k={k}: the parallel path ran: {:?}",
+            ctx_par.warnings
+        );
+        let par = targets(&par);
+
+        let mut ctx_seq = make_ctx(&engine, &mut interner, &allocator);
+        ctx_seq.adaptive.enabled = false;
+        ctx_seq.correlated_row = Some(outer);
+        let seq = targets(&execute(&correlated, &mut ctx_seq).expect("sequential execute"));
+
+        assert_eq!(par, vec![target], "k={k}: the parallel path");
+        assert_eq!(seq, vec![target], "k={k}: the sequential path");
+    }
 }
 
 // ====== AS OF TIMESTAMP ======
