@@ -428,6 +428,7 @@ jobs:
               case "$DATASET" in
                 sift)  DSET="sift-128-euclidean:$DS_DIR/sift" ;;
                 glove) DSET="glove-100-angular:$GLOVE_DIR/glove" ;;
+                *) echo "::error::no exact baseline for dataset $DATASET"; exit 1 ;;
               esac
               DSNAME="${DSET%%:*}"
               DSPATH="${DSET##*:}"
@@ -497,6 +498,7 @@ jobs:
           case "$DATASET" in
             sift) expected=2; [ "$FULL_SWEEP" = "true" ] && expected=$((expected + 2)) ;;
             glove) expected=1; [ "$FULL_SWEEP" = "true" ] && expected=$((expected + 5)) ;;
+            *) echo "::error::no result count known for dataset $DATASET"; exit 1 ;;
           esac
           produced=$(find "$RESULTS" -name '*.json' | wc -l)
           echo "results: $produced of $expected"

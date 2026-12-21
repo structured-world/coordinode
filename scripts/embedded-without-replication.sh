@@ -12,7 +12,7 @@ absent=(openraft tonic hyper h2 tokio coordinode-raft coordinode-wire)
 failed=0
 for crate in "${absent[@]}"; do
   path="$(cargo tree -p coordinode-embed -e normal --target all -i "$crate" 2>/dev/null)"
-  if [ -n "$path" ]; then
+  if [[ -n "$path" ]]; then
     echo "coordinode-embed without \`replication\` depends on $crate:" >&2
     echo "$path" >&2
     failed=1

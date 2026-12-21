@@ -19,9 +19,9 @@ FROM rust:1-trixie AS builder
 
 # mold: the project's cargo config links with it on Linux.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        protobuf-compiler \
         libprotobuf-dev \
         mold \
+        protobuf-compiler \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /build
@@ -64,6 +64,10 @@ LABEL org.opencontainers.image.source="https://github.com/structured-world/coord
 # A shell and the tools a backup, a restore or an investigation needs inside
 # the container: archives and their compressors, a client to move dumps,
 # process inspection, CA roots for TLS and time zones for timestamps.
+#
+# The server runs unprivileged: code that took over the process does not hold
+# root in the container. uid 65532 owns the data directory, and a named volume
+# mounted there starts out owned by it too.
 RUN apt-get update && apt-get install -y --no-install-recommends \
         bash \
         ca-certificates \
@@ -75,12 +79,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         tzdata \
         xz-utils \
         zstd \
-    && rm -rf /var/lib/apt/lists/*
-
-# The server runs unprivileged: code that took over the process does not hold
-# root in the container. uid 65532 owns the data directory, and a named volume
-# mounted there starts out owned by it too.
-RUN groupadd --system --gid 65532 coordinode \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --system --gid 65532 coordinode \
     && useradd --system --uid 65532 --gid coordinode --home-dir /data \
          --shell /bin/bash coordinode \
     && install -d -o coordinode -g coordinode -m 0750 /data

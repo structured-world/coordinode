@@ -20,7 +20,7 @@ nextest_version='0.9.146'
 
 repo="$(git rev-parse --show-toplevel)"
 channel="$(sed -n 's/^channel *= *"\(.*\)"/\1/p' "$repo/rust-toolchain.toml")"
-if [ -z "$channel" ]; then
+if [[ -z "$channel" ]]; then
   echo "no channel in $repo/rust-toolchain.toml" >&2
   exit 1
 fi

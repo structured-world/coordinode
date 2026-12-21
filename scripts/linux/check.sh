@@ -56,7 +56,7 @@ ssh() { command ssh "${ssh_opts[@]}" "$@"; }
 # root disk with the data disk mounted at one of them); the size, not the free
 # space, decides, so the path stays the same from run to run.
 # COORDINODE_CHECK_DIR names it instead.
-if [ -n "${COORDINODE_CHECK_DIR:-}" ]; then
+if [[ -n "${COORDINODE_CHECK_DIR:-}" ]]; then
   remote_root="$COORDINODE_CHECK_DIR"
 else
   remote_root="$(ssh "$host" 'base=/var/tmp
@@ -99,11 +99,11 @@ fi
 # run (the cluster profile after the full gate) never overwrites the evidence
 # of an earlier one.
 host_dir="$(printf '%s' "$host" | tr -c 'A-Za-z0-9._-' '_')"
-if [ -n "$only_bench" ]; then
+if [[ -n "$only_bench" ]]; then
   run_kind=bench
-elif [ -n "$only_profile" ]; then
+elif [[ -n "$only_profile" ]]; then
   run_kind=profile
-elif [ -n "$only_nextest" ]; then
+elif [[ -n "$only_nextest" ]]; then
   run_kind="nextest$(printf '%s' "$only_nextest" | tr -c 'A-Za-z0-9._-' '_')"
 else
   run_kind=full
@@ -130,7 +130,7 @@ cleanup() {
   # Only the run that took the lock removes the directory. A lookup or
   # connection failure at this point would leave the lock behind and refuse
   # every later run, so the removal is tried a few times.
-  if [ "$locked" = 1 ]; then
+  if [[ "$locked" = 1 ]]; then
     for attempt in 1 2 3 4 5; do
       remove_root && break
       echo "cleanup attempt $attempt on $host failed; retrying" >&2
@@ -165,7 +165,7 @@ while read -r key path; do
   name="${name%.path}"
   # An uninitialized submodule (a fresh worktree) is an empty directory, and
   # git there would answer for the enclosing repository instead.
-  if [ "$(git -C "$repo/$path" rev-parse --show-toplevel 2>/dev/null)" != "$(cd "$repo/$path" && pwd -P)" ]; then
+  if [[ "$(git -C "$repo/$path" rev-parse --show-toplevel 2>/dev/null)" != "$(cd "$repo/$path" && pwd -P)" ]]; then
     echo "submodule $path is not checked out; run: git -C '$repo' submodule update --init" >&2
     exit 1
   fi
@@ -195,7 +195,7 @@ if ! take_lock; then
   held_pid="${held_by##* }"
   # Only a connection to this host counts as a run still in progress: a run
   # on another host uses the same directory name there.
-  if [ "$held_host" = "$(hostname)" ] && [ -n "$held_pid" ] && ! kill -0 "$held_pid" 2>/dev/null &&
+  if [[ "$held_host" = "$(hostname)" && -n "$held_pid" ]] && ! kill -0 "$held_pid" 2>/dev/null &&
     ! pgrep -f "$host.*$remote_root" >/dev/null; then
     echo "the run that held $remote_root on $host (pid $held_pid) is gone; taking the lock over" >&2
     remove_root
@@ -214,7 +214,7 @@ for name in $sub_names; do
   ssh "$host" "cat > '$remote_root/sub-$name.bundle'" < "$out/sub-$name.bundle"
 done
 
-if [ -n "$only_bench" ]; then
+if [[ -n "$only_bench" ]]; then
   ssh "$host" "set -u
 cd '$remote_root'
 $checkout
@@ -237,7 +237,7 @@ echo done >> ../status.txt" || true
   exit
 fi
 
-if [ -n "$only_profile" ]; then
+if [[ -n "$only_profile" ]]; then
   ssh "$host" "set -u
 cd '$remote_root'
 $checkout
@@ -286,7 +286,7 @@ fi
 # replaces the project's cargo config, which selects mold, so it says so too.
 rustflags='-D warnings -C linker-features=-lld -C link-arg=-fuse-ld=mold'
 
-if [ -n "$only_nextest" ]; then
+if [[ -n "$only_nextest" ]]; then
   ssh "$host" "set -u
 cd '$remote_root'
 $checkout

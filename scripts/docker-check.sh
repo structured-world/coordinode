@@ -128,6 +128,8 @@ for _ in $(seq 1 60); do
             break
             ;;
         unhealthy) fail "$SERVER_ID" "the image's health check failed" ;;
+        # `starting`: the check has not passed yet; poll again.
+        *) ;;
     esac
     if [[ "$(docker inspect -f '{{.State.Running}}' "$SERVER_ID")" != "true" ]]; then
         fail "$SERVER_ID" "the server exited before it became healthy"

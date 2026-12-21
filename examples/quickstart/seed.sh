@@ -20,8 +20,8 @@ NAMESPACE="${COORDINODE_NAMESPACE:-default}"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 DATA_FILE="${SCRIPT_DIR}/seed-data.json"
 
-if [ ! -f "$DATA_FILE" ]; then
-    echo "ERROR: seed-data.json not found at $DATA_FILE"
+if [[ ! -f "$DATA_FILE" ]]; then
+    echo "ERROR: seed-data.json not found at $DATA_FILE" >&2
     exit 1
 fi
 
@@ -33,8 +33,8 @@ cypher() {
         -H "Content-Type: application/json" \
         -H "X-CoordiNode-Namespace: $NAMESPACE" \
         -d "$body" 2>&1) || {
-        echo "  FAILED"
-        echo "  Response: $result"
+        echo "  FAILED" >&2
+        echo "  Response: $result" >&2
         return 1
     }
     echo "$result"
@@ -51,8 +51,8 @@ for i in $(seq 1 30); do
         echo "ready!"
         break
     fi
-    if [ "$i" -eq 30 ]; then
-        echo "TIMEOUT — is CoordiNode running? (docker compose up -d)"
+    if [[ "$i" -eq 30 ]]; then
+        echo "TIMEOUT: is CoordiNode running? (docker compose up -d)" >&2
         exit 1
     fi
     sleep 1

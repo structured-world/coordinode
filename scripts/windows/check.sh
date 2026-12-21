@@ -41,7 +41,7 @@ repo="$(git rev-parse --show-toplevel)"
 # Each run keeps its reports in a directory of its own, named by when it
 # started and what it ran, so a later run never overwrites the evidence of an
 # earlier one.
-if [ -n "${COORDINODE_CHECK_NEXTEST:-}" ]; then
+if [[ -n "${COORDINODE_CHECK_NEXTEST:-}" ]]; then
   run_kind="nextest$(printf '%s' "$COORDINODE_CHECK_NEXTEST" | tr -c 'A-Za-z0-9._-' '_')"
 else
   run_kind=full
@@ -80,7 +80,7 @@ while read -r key path; do
   name="${name%.path}"
   # An uninitialized submodule (a fresh worktree) is an empty directory, and
   # git there would answer for the enclosing repository instead.
-  if [ "$(git -C "$repo/$path" rev-parse --show-toplevel 2>/dev/null)" != "$(cd "$repo/$path" && pwd -P)" ]; then
+  if [[ "$(git -C "$repo/$path" rev-parse --show-toplevel 2>/dev/null)" != "$(cd "$repo/$path" && pwd -P)" ]]; then
     echo "submodule $path is not checked out; run: git -C '$repo' submodule update --init" >&2
     exit 1
   fi
@@ -100,7 +100,7 @@ done
 ssh "$host" "New-Item -ItemType Directory -Force -Path '$remote_root' | Out-Null"
 scp -q "$bundle" "$host:$remote_scp/tree.bundle"
 for sub in "$out"/sub-*.bundle; do
-  [ -e "$sub" ] || continue
+  [[ -e "$sub" ]] || continue
   scp -q "$sub" "$host:$remote_scp/$(basename "$sub")"
 done
 scp -q "$repo/scripts/windows/check.ps1" "$host:$remote_scp/check.ps1"
@@ -110,7 +110,7 @@ scp -q "$repo/scripts/windows/check.ps1" "$host:$remote_scp/check.ps1"
 # An empty argument does not survive `powershell -File` over ssh, so the
 # option is passed only when set.
 nextest_arg=''
-if [ -n "${COORDINODE_CHECK_NEXTEST:-}" ]; then
+if [[ -n "${COORDINODE_CHECK_NEXTEST:-}" ]]; then
   nextest_arg=" -Nextest '$COORDINODE_CHECK_NEXTEST'"
 fi
 
@@ -133,7 +133,7 @@ while IFS= read -r line <&4; do
 done
 # A nextest-only run writes no other logs.
 logs='status.txt clippy.log test.log doctest.log'
-if [ -n "${COORDINODE_CHECK_NEXTEST:-}" ]; then
+if [[ -n "${COORDINODE_CHECK_NEXTEST:-}" ]]; then
   logs='status.txt test.log'
 fi
 # The run takes long enough for a local `cargo clean` to remove this
