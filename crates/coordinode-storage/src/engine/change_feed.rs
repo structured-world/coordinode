@@ -1491,8 +1491,9 @@ impl<'u, 'r, R: Room, F: FnMut(LogicalEvent<'u>, &mut R) -> Take> Projector<'u, 
         })
     }
 
-    /// A delete of edge property record `key`: the relationship's removal,
-    /// unless it is part of the pair's removal, which names it already.
+    /// A delete of edge property record `key`: the pair's properties cleared,
+    /// or one instance of the pair removed. A pair removed in the same unit
+    /// takes its properties with it, with no clearing of its own.
     fn delete_edge_props(
         &mut self,
         key: &[u8],
