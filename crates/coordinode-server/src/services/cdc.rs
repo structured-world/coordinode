@@ -25,7 +25,7 @@ use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio_stream::StreamExt as _;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Code, Request, Response, Status};
@@ -928,125 +928,22 @@ async fn stream_consumer(mut s: StreamState) {
         if s.delivery.is_closed() {
             break;
         }
-        // Marked seen before the read: an entry applied after it wakes the
-        // wait below.
-        if let Some(changes) = s.applied_changes.as_mut() {
-            changes.borrow_and_update();
-        }
-
-        // An ended registration is a clean refusal rather than a silent gap.
-        // It ends only through a write to its record, so the record is read
-        // again only after one applied; history the log no longer holds is
-        // refused by the read itself, the only check an ordinary watch needs.
-        if let Some(registration) = s.registration.as_mut()
-            && registration.watch.changed()
-        {
-            let check = {
-                let (registry, handle) =
-                    (registration.registry.clone(), registration.handle.clone());
-                blocking(move || registry.check_retention(&handle)).await
-            };
-            if let Err(status) = check {
-                s.delivery.fail(status).await;
-                break;
-            }
-        }
-
-        // What the client takes now: a session subscription waits here for
-        // credit. A write to the registration wakes the wait, so one that
-        // ended it is refused above without credit being granted; nothing
-        // is taken from the credit by waiting.
-        if s.delivery.out_of_credit() {
-            s.live.stream().waits(ChangeStreamWait::Credit);
-        }
-        let room = tokio::select! {
-            room = s.delivery.room(s.tuning.batch_size.get()) => room,
-            () = Registration::changed(&mut s.registration) => continue,
-        };
-        let Some(room) = room else {
+        s.mark_applied_seen();
+        if s.registration_ended().await {
             break;
-        };
-        // The stream's slot, before anything of the next batch is read: the
-        // batch before it has left for the transport.
-        if s.slot.available_permits() == 0 {
-            s.live.stream().waits(ChangeStreamWait::Transport);
         }
-        let slot = tokio::select! {
-            slot = s.delivery.slot(&s.slot) => slot,
-            () = Registration::changed(&mut s.registration) => continue,
+        let (room, slot) = match s.take_room().await {
+            Step::Go(taken) => taken,
+            Step::Again => continue,
+            Step::Stop => break,
         };
-        let Some(slot) = slot else {
-            break;
-        };
-        s.live.stream().waits(ChangeStreamWait::Nothing);
 
         let read_from = s.cursor.position();
         let until = (s.applied)();
-        let read = {
-            let engine = Arc::clone(&s.engine);
-            let dirs = Arc::clone(&s.oplog_dirs);
-            let cursor = s.cursor.clone();
-            let follower = s.follower.clone();
-            let read_bytes = s.tuning.buffer_bytes as u64;
-            tokio::task::spawn_blocking(move || {
-                // What one read holds, its batch, the label names it needs
-                // and the batch's wire form together: a unit larger than this
-                // goes out in fragments, the cursor continuing inside it. The
-                // log's entries are decoded once for every stream and shared.
-                let budget = QueryBudget::new(read_bytes);
-                let mut names = ReadNames::default();
-                let mut form = ProtoForm::new(&engine, &mut names, &cursor);
-                let read = engine.read_changes_log_encoded(
-                    &cursor,
-                    &dirs,
-                    until,
-                    room,
-                    &budget,
-                    &mut form,
-                    Some(&follower),
-                );
-                // A name that could not be read stopped the read: its cause
-                // is the read's, whatever the read made of the stop.
-                if let Some(failed) = form.failed.take() {
-                    return Err(failed);
-                }
-                let (batch, charge) = read?;
-                let proto = batch_to_proto(&batch, &names)?;
-                // The wire form goes on alone, in the stream's slot.
-                let cursor = batch.cursor.clone();
-                drop((batch, names));
-                drop(charge);
-                Ok((proto, cursor))
-            })
-            .await
+        let Some((batch, next)) = s.read(read_from, until, room).await else {
+            break;
         };
-        let read = match read {
-            Ok(read) => read,
-            Err(e) => {
-                s.delivery
-                    .fail(Status::internal(format!("change stream read: {e}")))
-                    .await;
-                break;
-            }
-        };
-        let (batch, next) = match read {
-            Ok(read) => read,
-            Err(e) => {
-                s.delivery.fail(read_status(e, read_from)).await;
-                break;
-            }
-        };
-        let read_to = next.position();
-        // A read stopped inside a transaction moves the cursor inside its
-        // entry, not past it.
-        let caught_up = next == s.cursor;
-        // Every entry read uses credit, whether or not it carried a unit; a
-        // fragment of one uses one.
-        let entries = (read_to - read_from).max(u64::from(!caught_up));
-        // Applied entries left past the read, or the rest of a transaction:
-        // the room, not the log, ended it.
-        let more = read_to < until || !next.at_entry_start();
-        s.cursor = next;
+        let progress = s.advance(next, read_from, until);
         // Sending is not delivery: the registration moves only when the
         // client acknowledges. A batch whose entries carried no unit still
         // moves the cursor, so a client whose interest matches little can
@@ -1055,57 +952,246 @@ async fn stream_consumer(mut s: StreamState) {
         // Delivered once the transport takes it: entries before the cursor,
         // the one it stopped inside excepted. A cursor between two units of
         // an entry stopped at a transaction's boundary, not inside one.
-        if !caught_up {
-            // The batch is disclosed only while its principal may still read
-            // the namespace, as the catalog holds now.
-            if s.reader.is_some() {
-                let (engine, reader) = (Arc::clone(&s.engine), s.reader.clone());
-                let admitted =
-                    tokio::task::spawn_blocking(move || admit_reader(&engine, reader.as_ref()))
-                        .await
-                        .unwrap_or_else(|e| Err(Status::internal(format!("access check: {e}"))));
-                if let Err(status) = admitted {
-                    s.delivery.fail(status).await;
-                    break;
-                }
-            }
-            let delivers = Delivers {
-                stream: Arc::clone(s.live.stream()),
-                position: s.cursor.position(),
-                inside_unit: !s.cursor.at_unit_start(),
-            };
-            if s.delivery
-                .send(batch, slot, entries, more, Some(delivers))
-                .await
-                .is_err()
-            {
-                break;
-            }
+        let goes_on = match progress {
+            None => s.wait_applied().await,
+            Some((entries, more)) => s.deliver(batch, slot, entries, more).await,
+        };
+        if !goes_on {
+            break;
         }
+    }
+}
 
-        if caught_up {
-            s.live.stream().waits(ChangeStreamWait::Applied);
-            // Sleep until an entry applies, a write to the registration
-            // applies, or the client leaves. A stream reads: it writes
-            // nothing to the registry or the log while it waits.
-            match s.applied_changes.as_mut() {
-                Some(changes) => tokio::select! {
-                    changed = changes.changed() => {
-                        if changed.is_err() {
-                            // The node is gone; nothing more applies.
-                            s.applied_changes = None;
-                        }
-                    }
-                    () = Registration::changed(&mut s.registration) => {}
-                    () = s.delivery.closed() => break,
-                },
-                None => tokio::select! {
-                    () = Registration::changed(&mut s.registration) => {}
-                    () = s.delivery.closed() => break,
-                },
+/// What a step of a stream's loop leaves it to do.
+enum Step<T> {
+    /// Go on with what the step produced.
+    Go(T),
+    /// A write to the registration applied while the step waited: start the
+    /// iteration over, so an ended registration is refused first.
+    Again,
+    /// The stream ends.
+    Stop,
+}
+
+impl StreamState {
+    /// Mark the applied frontier seen, before the read: an entry applied
+    /// after it wakes the wait that follows a read that caught up.
+    fn mark_applied_seen(&mut self) {
+        if let Some(changes) = self.applied_changes.as_mut() {
+            changes.borrow_and_update();
+        }
+    }
+
+    /// Move the cursor to `next`, read from `read_from` with the applied
+    /// bound `until`: the credit the read used and whether more follows, or
+    /// `None` when the read caught up and moved nothing.
+    fn advance(&mut self, next: ChangeCursor, read_from: u64, until: u64) -> Option<(u64, bool)> {
+        let read_to = next.position();
+        // A read stopped inside a transaction moves the cursor inside its
+        // entry, not past it.
+        let caught_up = next == self.cursor;
+        // Every entry read uses credit, whether or not it carried a unit; a
+        // fragment of one uses one.
+        let entries = (read_to - read_from).max(u64::from(!caught_up));
+        // Applied entries left past the read, or the rest of a transaction:
+        // the room, not the log, ended it.
+        let more = read_to < until || !next.at_entry_start();
+        self.cursor = next;
+        (!caught_up).then_some((entries, more))
+    }
+
+    /// Whether the registration has ended; the client is told why.
+    ///
+    /// An ended registration is a clean refusal rather than a silent gap. It
+    /// ends only through a write to its record, so the record is read again
+    /// only after one applied; history the log no longer holds is refused by
+    /// the read itself, the only check an ordinary watch needs.
+    async fn registration_ended(&mut self) -> bool {
+        let Some(registration) = self.registration.as_mut() else {
+            return false;
+        };
+        if !registration.watch.changed() {
+            return false;
+        }
+        let check = {
+            let (registry, handle) = (registration.registry.clone(), registration.handle.clone());
+            blocking(move || registry.check_retention(&handle)).await
+        };
+        match check {
+            Ok(_) => false,
+            Err(status) => {
+                self.delivery.fail(status).await;
+                true
             }
         }
     }
+
+    /// Room for the next batch and the stream's slot for it.
+    ///
+    /// What the client takes now: a session subscription waits here for
+    /// credit. A write to the registration wakes the wait, so one that ended
+    /// it is refused without credit being granted; nothing is taken from the
+    /// credit by waiting. The slot is taken before anything of the next batch
+    /// is read: the batch before it has left for the transport.
+    async fn take_room(&mut self) -> Step<(usize, OwnedSemaphorePermit)> {
+        if self.delivery.out_of_credit() {
+            self.live.stream().waits(ChangeStreamWait::Credit);
+        }
+        let room = tokio::select! {
+            room = self.delivery.room(self.tuning.batch_size.get()) => room,
+            () = Registration::changed(&mut self.registration) => return Step::Again,
+        };
+        let Some(room) = room else {
+            return Step::Stop;
+        };
+        if self.slot.available_permits() == 0 {
+            self.live.stream().waits(ChangeStreamWait::Transport);
+        }
+        let slot = tokio::select! {
+            slot = self.delivery.slot(&self.slot) => slot,
+            () = Registration::changed(&mut self.registration) => return Step::Again,
+        };
+        let Some(slot) = slot else {
+            return Step::Stop;
+        };
+        self.live.stream().waits(ChangeStreamWait::Nothing);
+        Step::Go((room, slot))
+    }
+
+    /// The next batch in its wire form and the cursor past it, read from
+    /// `read_from` up to the applied bound `until`; `None` once the client
+    /// has been told the read failed.
+    async fn read(
+        &self,
+        read_from: u64,
+        until: u64,
+        room: usize,
+    ) -> Option<(ChangeBatch, ChangeCursor)> {
+        let engine = Arc::clone(&self.engine);
+        let dirs = Arc::clone(&self.oplog_dirs);
+        let cursor = self.cursor.clone();
+        let follower = self.follower.clone();
+        let read_bytes = self.tuning.buffer_bytes as u64;
+        let read = tokio::task::spawn_blocking(move || {
+            read_encoded(&engine, &dirs, &cursor, &follower, read_bytes, until, room)
+        })
+        .await;
+        let read = match read {
+            Ok(read) => read,
+            Err(e) => {
+                self.delivery
+                    .fail(Status::internal(format!("change stream read: {e}")))
+                    .await;
+                return None;
+            }
+        };
+        match read {
+            Ok(read) => Some(read),
+            Err(e) => {
+                self.delivery.fail(read_status(e, read_from)).await;
+                None
+            }
+        }
+    }
+
+    /// Send a batch that moved the cursor; `false` when the stream ends.
+    ///
+    /// The batch is disclosed only while its principal may still read the
+    /// namespace, as the catalog holds now.
+    async fn deliver(
+        &self,
+        batch: ChangeBatch,
+        slot: OwnedSemaphorePermit,
+        entries: u64,
+        more: bool,
+    ) -> bool {
+        if self.reader.is_some() {
+            let (engine, reader) = (Arc::clone(&self.engine), self.reader.clone());
+            let admitted =
+                tokio::task::spawn_blocking(move || admit_reader(&engine, reader.as_ref()))
+                    .await
+                    .unwrap_or_else(|e| Err(Status::internal(format!("access check: {e}"))));
+            if let Err(status) = admitted {
+                self.delivery.fail(status).await;
+                return false;
+            }
+        }
+        let delivers = Delivers {
+            stream: Arc::clone(self.live.stream()),
+            position: self.cursor.position(),
+            inside_unit: !self.cursor.at_unit_start(),
+        };
+        self.delivery
+            .send(batch, slot, entries, more, Some(delivers))
+            .await
+            .is_ok()
+    }
+
+    /// Sleep until an entry applies, a write to the registration applies, or
+    /// the client leaves; `false` when the client left. A stream reads: it
+    /// writes nothing to the registry or the log while it waits.
+    async fn wait_applied(&mut self) -> bool {
+        self.live.stream().waits(ChangeStreamWait::Applied);
+        match self.applied_changes.as_mut() {
+            Some(changes) => tokio::select! {
+                changed = changes.changed() => {
+                    if changed.is_err() {
+                        // The node is gone; nothing more applies.
+                        self.applied_changes = None;
+                    }
+                }
+                () = Registration::changed(&mut self.registration) => {}
+                () = self.delivery.closed() => return false,
+            },
+            None => tokio::select! {
+                () = Registration::changed(&mut self.registration) => {}
+                () = self.delivery.closed() => return false,
+            },
+        }
+        true
+    }
+}
+
+/// One read of the log for a stream, run off the runtime: the batch in its
+/// wire form and the cursor past it.
+///
+/// What one read holds, its batch, the label names it needs and the batch's
+/// wire form together, is `read_bytes`: a unit larger than this goes out in
+/// fragments, the cursor continuing inside it. The log's entries are decoded
+/// once for every stream and shared.
+fn read_encoded(
+    engine: &StorageEngine,
+    dirs: &[PathBuf],
+    cursor: &ChangeCursor,
+    follower: &coordinode_storage::engine::decoded_log::ChangeFollower,
+    read_bytes: u64,
+    until: u64,
+    room: usize,
+) -> Result<(ChangeBatch, ChangeCursor), StorageError> {
+    let budget = QueryBudget::new(read_bytes);
+    let mut names = ReadNames::default();
+    let mut form = ProtoForm::new(engine, &mut names, cursor);
+    let read = engine.read_changes_log_encoded(
+        cursor,
+        dirs,
+        until,
+        room,
+        &budget,
+        &mut form,
+        Some(follower),
+    );
+    // A name that could not be read stopped the read: its cause is the
+    // read's, whatever the read made of the stop.
+    if let Some(failed) = form.failed.take() {
+        return Err(failed);
+    }
+    let (batch, charge) = read?;
+    let proto = batch_to_proto(&batch, &names)?;
+    // The wire form goes on alone, in the stream's slot.
+    let cursor = batch.cursor.clone();
+    drop((batch, names));
+    drop(charge);
+    Ok((proto, cursor))
 }
 
 /// One open change stream in `coordinode_subscription_active`, labelled by
