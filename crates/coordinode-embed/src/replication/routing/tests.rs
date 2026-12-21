@@ -1036,14 +1036,23 @@ async fn a_read_the_ingress_does_not_read_ends_at_its_time_on_the_member() {
     let written = executor.written.load(Ordering::Acquire);
     assert!(written < ROWS, "it stopped writing: {written} of {ROWS}");
 
+    // The ingress's own end of the call is the same time, started before the
+    // member's: it can pass while the member's last frame is still on its
+    // way. What is checked is the end the member sends, so the ingress waits
+    // for it, bounded by this test instead.
+    answer.call.deadline = None;
     let mut rows = 0;
-    let ended = loop {
-        match answer.next_rows(64).await {
-            Ok(piece) if piece.is_empty() => break Ok(()),
-            Ok(piece) => rows += piece.len(),
-            Err(e) => break Err(e),
+    let ended = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match answer.next_rows(64).await {
+                Ok(piece) if piece.is_empty() => break Ok(()),
+                Ok(piece) => rows += piece.len(),
+                Err(e) => break Err(e),
+            }
         }
-    };
+    })
+    .await
+    .expect("the member's answer ended within a few seconds of its time");
     // The member's own deadline, typed as such, not the ingress's: an ingress
     // that gave up waiting would report the outcome as unknown.
     assert!(
