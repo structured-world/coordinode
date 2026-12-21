@@ -589,6 +589,56 @@ fn a_dropped_posting_counts_every_pair_it_held() {
     }
 }
 
+/// A whole posting written over the one held changes each pair it held or
+/// now holds: the neighbour kept stays counted once, the one left goes and
+/// the one added comes, on both sides, the reverse postings matching.
+#[test]
+fn a_posting_written_whole_counts_the_pairs_it_changes() {
+    let f = fixture();
+    let ds = all_descriptors();
+    declare(&f, false, &ds);
+    cover(&f, &ds);
+    let mut t = txn(&f);
+    add(&mut t, 1, 2, None);
+    add(&mut t, 1, 3, None);
+    commit(&mut t).unwrap();
+
+    // 1 keeps 2, leaves 3 and gains 4, its posting written whole.
+    let mut t = txn(&f);
+    t.put(
+        Partition::Adj,
+        &encode_adj_key_forward(OWNS, node(1)),
+        &PostingList::from_sorted(vec![2, 4]).to_bytes().unwrap(),
+    )
+    .unwrap();
+    t.merge_adj_remove(&encode_adj_key_reverse(OWNS, node(3)), 1);
+    t.merge_adj_add(&encode_adj_key_reverse(OWNS, node(4)), 1);
+    commit(&mut t).unwrap();
+
+    let reverse = |target: u64| {
+        committed_posting(&f.engine, &encode_adj_key_reverse(OWNS, node(target)))
+            .unwrap()
+            .as_slice()
+            .to_vec()
+    };
+    assert_eq!(
+        committed_posting(&f.engine, &encode_adj_key_forward(OWNS, node(1)))
+            .unwrap()
+            .as_slice(),
+        &[2, 4]
+    );
+    assert_eq!(reverse(2), vec![1], "the kept neighbour's side");
+    assert_eq!(reverse(3), Vec::<u64>::new(), "the one left");
+    assert_eq!(reverse(4), vec![1], "the one added");
+    for d in &ds {
+        let want = match d.direction {
+            Direction::Outgoing => BTreeMap::from([(node(1), 2)]),
+            Direction::Incoming => BTreeMap::from([(node(2), 1), (node(4), 1)]),
+        };
+        assert_eq!(kept(&f, d), want, "{d:?}");
+    }
+}
+
 /// Counts and their coverage are durable state: a reopened engine reads the
 /// same counts and keeps counting from them.
 #[test]

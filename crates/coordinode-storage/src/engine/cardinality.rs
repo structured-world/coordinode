@@ -60,7 +60,7 @@ pub(crate) struct CommitCounts {
     /// Each pair with whether the staged writes may add to it and may take
     /// from it.
     pairs: std::collections::BTreeMap<CountedPair, Movement>,
-    dropped: Vec<(Vec<u8>, Vec<u64>)>,
+    dropped: Vec<(Vec<u8>, PostingList)>,
 }
 
 /// Whether staged writes may add to something counted and may take from it.
@@ -279,14 +279,14 @@ fn note_posting_write(
     if !counts.profiles.contains_key(edge_type) {
         return Ok(());
     }
-    let held = committed_posting(engine, key)?.as_slice().to_vec();
+    let held = committed_posting(engine, key)?;
     let written = match value {
-        Some(bytes) => decode_posting(key, bytes)?.as_slice().to_vec(),
-        None => Vec::new(),
+        Some(bytes) => decode_posting(key, bytes)?,
+        None => PostingList::new(),
     };
     let grows = value.is_some();
     for member in held.iter().chain(written.iter()) {
-        let (source, target) = pair_of(direction, node, *member);
+        let (source, target) = pair_of(direction, node, member);
         counts.note(edge_type, source, target, grows, true);
     }
     counts.dropped.push((key.to_vec(), held));
