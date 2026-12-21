@@ -70,6 +70,28 @@ impl PrincipalId {
     }
 }
 
+/// The evidence a principal was authenticated by, kept apart from who the
+/// principal is: a new credential for the same principal changes the basis
+/// and leaves the principal as it was.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AuthenticationBasis {
+    /// A client certificate that verified under the connection's client
+    /// trust, by the SHA-256 of its DER encoding.
+    ClientCertificate {
+        /// SHA-256 of the leaf certificate's DER encoding.
+        sha256: [u8; 32],
+    },
+}
+
+/// A principal and the evidence that authenticated it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthenticatedPrincipal {
+    /// Who the evidence names.
+    pub principal: PrincipalId,
+    /// The evidence.
+    pub basis: AuthenticationBasis,
+}
+
 /// Serialized as `(subject, trust_scope)`.
 impl serde::Serialize for PrincipalId {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {

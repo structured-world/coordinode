@@ -71,6 +71,57 @@ pub(crate) fn leaf_until(
     (vec![cert.der().clone()], key)
 }
 
+/// A CA under `parent`, and its certificate.
+pub(crate) fn intermediate(parent: &Ca) -> Ca {
+    let key = KeyPair::generate().expect("key");
+    let mut params = CertificateParams::new(Vec::<String>::new()).expect("params");
+    params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+    let der = params
+        .signed_by(&key, &parent.issuer)
+        .expect("intermediate")
+        .der()
+        .clone();
+    Ca {
+        der,
+        issuer: Issuer::new(params, key),
+    }
+}
+
+/// A fresh client leaf of `ca` whose subject is `dn`, RDNs in encoded order
+/// (an empty list gives an empty subject).
+pub(crate) fn client_leaf(ca: &Ca, dn: &[(rcgen::DnType, &str)]) -> Credentials {
+    let key = KeyPair::generate().expect("key");
+    let mut params = CertificateParams::new(Vec::<String>::new()).expect("params");
+    params.distinguished_name = rcgen::DistinguishedName::new();
+    for (kind, value) in dn {
+        params.distinguished_name.push(kind.clone(), *value);
+    }
+    params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+    params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+    let cert = params.signed_by(&key, &ca.issuer).expect("leaf");
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der()));
+    (vec![cert.der().clone()], key)
+}
+
+/// The SHA-256 of `bytes`, lowercase hex.
+pub(crate) fn hex_sha256(bytes: &[u8]) -> String {
+    use sha2::Digest as _;
+    sha2::Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+impl Ca {
+    /// The SubjectPublicKeyInfo of this CA's certificate, its SEQUENCE
+    /// included.
+    pub(crate) fn spki(&self) -> Vec<u8> {
+        let cert = webpki::EndEntityCert::try_from(&self.der).expect("a CA certificate");
+        cert.subject_public_key_info().as_ref().to_vec()
+    }
+}
+
 pub(crate) fn provider() -> Arc<CryptoProvider> {
     crate::tls::rustcrypto_provider()
 }

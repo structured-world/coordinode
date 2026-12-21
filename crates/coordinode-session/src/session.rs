@@ -21,6 +21,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use coordinode_core::access::AuthenticatedPrincipal;
 use coordinode_core::graph::types::Value;
 use coordinode_core::txn::command::TransactionId;
 use parking_lot::Mutex;
@@ -109,16 +110,23 @@ impl SessionManager {
     /// Open a new session for `peer`, registering it so it is visible to
     /// introspection until its stream closes.
     pub fn open(&self, peer: String) -> Session {
-        self.open_on(peer, Arc::clone(&self.engine))
+        self.open_on(peer, Arc::clone(&self.engine), None)
     }
 
     /// Open a new session for `peer` whose statements run on `engine`, the
-    /// engine of the namespace the session was established in: fixed for
-    /// the session's life.
-    pub fn open_on(&self, peer: String, engine: Arc<dyn CursorEngine>) -> Session {
+    /// engine of the namespace the session was established in, opened by
+    /// `authenticated` when its connection proved a principal: both fixed
+    /// for the session's life.
+    pub fn open_on(
+        &self,
+        peer: String,
+        engine: Arc<dyn CursorEngine>,
+        authenticated: Option<Arc<AuthenticatedPrincipal>>,
+    ) -> Session {
         let session_id = self.registry.register_session(peer);
         Session {
             session_id,
+            authenticated,
             engine,
             registry: Arc::clone(&self.registry),
             connection: self.connection.clone(),
@@ -143,6 +151,9 @@ const UNBOUNDED: SlotCount = match SlotCount::new(SlotCount::MAX) {
 /// themselves live on the leader.
 pub struct Session {
     session_id: u64,
+    /// The principal the session's connection proved and the evidence it
+    /// proved it with; `None` for a connection that proved none.
+    authenticated: Option<Arc<AuthenticatedPrincipal>>,
     engine: Arc<dyn CursorEngine>,
     registry: Arc<SessionRegistry>,
     /// What the serving node can currently do for this connection. Read on
@@ -159,6 +170,12 @@ pub struct Session {
 }
 
 impl Session {
+    /// The principal the session was opened by and the evidence that
+    /// authenticated it; `None` when its connection proved no principal.
+    pub fn authenticated(&self) -> Option<&AuthenticatedPrincipal> {
+        self.authenticated.as_deref()
+    }
+
     /// Drive the session: read ops until the inbound channel closes, dispatch
     /// each on its own task so concurrent requests do not block one another, and
     /// funnel every event to `out`. Returns once the inbound channel is closed;

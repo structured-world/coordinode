@@ -137,6 +137,11 @@ impl TrustAnchors {
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
+
+    /// The anchors, for a chain verification.
+    pub(crate) fn as_slice(&self) -> &[TrustAnchor<'static>] {
+        &self.0
+    }
 }
 
 /// An embedding host's interpretation of a chain that already verified
@@ -298,7 +303,7 @@ fn verify_chain(
         webpki::EndEntityCert::try_from(end_entity).map_err(|e| PeerError::Chain(e.to_string()))?;
     cert.verify_for_usage(
         algorithms,
-        &anchors.0,
+        anchors.as_slice(),
         intermediates,
         now,
         role.usage(),

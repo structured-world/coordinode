@@ -6,7 +6,10 @@ use futures_util::StreamExt;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::*;
-use crate::peer::test_pki::{Ca, Credentials, ca, leaf, leaf_until, node, provider, sid, spiffe};
+use crate::peer::client::{CLIENT_ISSUER_PREFIX, ClientHandshake, ClientTrust};
+use crate::peer::test_pki::{
+    Ca, Credentials, ca, client_leaf, leaf, leaf_until, node, provider, sid, spiffe,
+};
 use crate::peer::{PeerProfile, TrustAnchors};
 
 /// A listener on a free loopback port and its address.
@@ -125,18 +128,29 @@ fn client_profile(
     server_ca: &Ca,
     client_ca: &Ca,
 ) -> (ClientProfile, CertificateDer<'static>) {
+    client_profile_requiring(context, server_ca, client_ca, true)
+}
+
+/// [`client_profile`], client certificates required only when `mandatory`.
+fn client_profile_requiring(
+    context: &Arc<SecurityContext>,
+    server_ca: &Ca,
+    client_ca: &Ca,
+    mandatory: bool,
+) -> (ClientProfile, CertificateDer<'static>) {
     crate::tls::install_crypto_provider(provider()).expect("test host provider");
-    let clients = crate::tls::client_verifier(vec![client_ca.der.clone()], true).expect("verifier");
+    let roots = vec![client_ca.der.clone()];
+    let policy = if mandatory {
+        crate::peer::ClientCertificatePolicy::Required(roots)
+    } else {
+        crate::peer::ClientCertificatePolicy::Optional(roots)
+    };
     let (chain, key) = leaf(server_ca, &["client.example"]);
     let leaf_der = chain[0].clone();
     let credentials = crate::tls::ClientCredentials::new(chain, key).expect("credentials");
-    let config = crate::tls::client_server_config(
-        &credentials,
-        Some(context.refusing_node_identities(clients)),
-        crate::tls::ClientProtocols::Grpc,
-    )
-    .expect("client profile");
-    (ClientProfile::Tls(Arc::new(config)), leaf_der)
+    let profile =
+        crate::peer::ClientTls::new(&credentials, policy, Some(context)).expect("client profile");
+    (ClientProfile::Tls(profile), leaf_der)
 }
 
 /// What a TLS client got from a port: the server certificate it was shown,
@@ -323,6 +337,191 @@ async fn an_ordinary_client_certificate_is_never_a_node() {
         .and_then(|tls| tls.peer_certs())
         .expect("the verified client certificates");
     assert_eq!(certs.first(), Some(&client_leaf));
+}
+
+/// The principal a client's certificate proves is read once, as its
+/// connection is accepted, and is the one the client trust gives that chain:
+/// the connection carries it to every request. Bug prevented: the identity
+/// was left to each service to rebuild, or taken from what the TLS verifier
+/// reports, which names no issuer.
+#[tokio::test]
+async fn an_accepted_client_carries_the_principal_its_certificate_proves() {
+    let ca = ca();
+    let a = node(&ca, "spiffe://td.test/a");
+    let (profile, _) = client_profile(&a, &ca, &ca);
+    let (listener, addr) = bind().await;
+    let mut server = incoming(listener, Some(&a), accepting(Some(profile))).expect("incoming");
+
+    let identity = client_leaf(&ca, &[(rcgen::DnType::CommonName, "app")]);
+    let expected = ClientTrust::new(std::slice::from_ref(&ca.der), &provider())
+        .expect("trust")
+        .identify(
+            &identity.0,
+            rustls::pki_types::UnixTime::now(),
+            ClientHandshake::Resumed,
+        )
+        .expect("a principal");
+    let accepted = shared_port_takes(&addr, &mut server, identity)
+        .await
+        .expect("a client with a certificate");
+    let info = tonic::transport::server::Connected::connect_info(&accepted);
+    assert_eq!(info.client.as_deref(), Some(&expected));
+}
+
+/// The profile's verifier and the trust a principal is read under come from
+/// the same CA certificates: on a profile built for one client CA, a leaf
+/// sent alone by a client of another CA, on a full handshake, is refused,
+/// never given a principal scoped to the profile's CA. Bug prevented: a
+/// profile whose TLS configuration and identity trust came from different
+/// CAs, so the shortcut for a sole anchor named the wrong issuer.
+#[tokio::test]
+async fn a_client_of_another_ca_is_refused_not_scoped_to_the_profiles_ca() {
+    let (node_ca, clients_ca, other_ca) = (ca(), ca(), ca());
+    let a = node(&node_ca, "spiffe://td.test/a");
+    let (profile, _) = client_profile(&a, &clients_ca, &clients_ca);
+    let (listener, addr) = bind().await;
+    let mut server = incoming(listener, Some(&a), accepting(Some(profile))).expect("incoming");
+
+    let foreign = client_leaf(&other_ca, &[(rcgen::DnType::CommonName, "app")]);
+    assert!(
+        shared_port_takes(&addr, &mut server, foreign)
+            .await
+            .is_none(),
+        "a client of another CA was accepted"
+    );
+    let own = client_leaf(&clients_ca, &[(rcgen::DnType::CommonName, "app")]);
+    let accepted = shared_port_takes(&addr, &mut server, own)
+        .await
+        .expect("a client of the profile's CA");
+    let info = tonic::transport::server::Connected::connect_info(&accepted);
+    let scope = &info.client.expect("a principal").principal.trust_scope;
+    assert_eq!(
+        &**scope,
+        format!(
+            "{CLIENT_ISSUER_PREFIX}{}",
+            crate::peer::test_pki::hex_sha256(&clients_ca.spki())
+        )
+    );
+}
+
+/// The decision at the connection: a chain that does not verify refuses the
+/// connection under either profile, never read as a missing certificate; a
+/// missing certificate is refused only where one is required; a verified
+/// certificate naming no subject refuses only where it is required. Bug
+/// prevented: an optional profile turned a failed chain (one expired between
+/// the handshake and this read, or a resumed session's) into a client
+/// without credentials.
+#[test]
+fn the_connection_decision_follows_the_profile_and_never_hides_a_failed_chain() {
+    let (ca, stranger) = (ca(), ca());
+    let trust =
+        Arc::new(ClientTrust::new(std::slice::from_ref(&ca.der), &provider()).expect("trust"));
+    let optional = ClientCertificates::Optional(Arc::clone(&trust));
+    let required = ClientCertificates::Required(trust);
+    let full = Some(rustls::HandshakeKind::Full);
+    let resumed = Some(rustls::HandshakeKind::Resumed);
+    let foreign = client_leaf(&stranger, &[(rcgen::DnType::CommonName, "app")]).0;
+    let nameless = client_leaf(&ca, &[]).0;
+    let named = client_leaf(&ca, &[(rcgen::DnType::CommonName, "app")]).0;
+
+    for certificates in [&optional, &required] {
+        let refused = client_identity(certificates, Some(&foreign), resumed)
+            .expect_err("a chain that does not verify");
+        assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied);
+        assert!(
+            client_identity(certificates, Some(&named), resumed)
+                .expect("a resumed chain verified again")
+                .is_some()
+        );
+    }
+    assert!(
+        client_identity(&optional, None, full)
+            .expect("optional")
+            .is_none()
+    );
+    assert!(client_identity(&required, None, full).is_err());
+    assert!(
+        client_identity(&optional, Some(&nameless), full)
+            .expect("optional, no subject")
+            .is_none()
+    );
+    assert!(client_identity(&required, Some(&nameless), full).is_err());
+    assert!(
+        client_identity(&ClientCertificates::NotVerified, Some(&named), full)
+            .expect("not verified")
+            .is_none()
+    );
+}
+
+/// Where client certificates are required, one that verifies but names no
+/// subject refuses the connection in the handshake's place: the client is
+/// never served without a principal, nor under its address or a SAN. Bug
+/// prevented: a client whose certificate gives no principal was served as
+/// one without credentials.
+#[tokio::test]
+async fn a_required_certificate_naming_no_subject_refuses_the_connection() {
+    let ca = ca();
+    let a = node(&ca, "spiffe://td.test/a");
+    let (profile, _) = client_profile(&a, &ca, &ca);
+    let (listener, addr) = bind().await;
+    let mut server = incoming(listener, Some(&a), accepting(Some(profile))).expect("incoming");
+
+    let nameless = client_leaf(&ca, &[]);
+    assert!(
+        shared_port_takes(&addr, &mut server, nameless)
+            .await
+            .is_none(),
+        "a required certificate naming no subject was accepted"
+    );
+    // The port still serves a client whose certificate names one.
+    let named = client_leaf(&ca, &[(rcgen::DnType::CommonName, "app")]);
+    assert!(shared_port_takes(&addr, &mut server, named).await.is_some());
+}
+
+/// Where client certificates are optional, a client without one and a
+/// client whose certificate names no subject are both served, without a
+/// principal; one with a usable certificate is served with its principal.
+/// Bug prevented: an optional profile refused clients without certificates,
+/// or substituted something else for the missing principal.
+#[tokio::test]
+async fn an_optional_profile_serves_clients_without_a_principal() {
+    let ca = ca();
+    let a = node(&ca, "spiffe://td.test/a");
+    let (profile, _) = client_profile_requiring(&a, &ca, &ca, false);
+    let (listener, addr) = bind().await;
+    let mut server = incoming(listener, Some(&a), accepting(Some(profile))).expect("incoming");
+
+    let without = dial(
+        &addr,
+        &mut server,
+        "client.example",
+        None,
+        crate::peer::test_pki::Offer::grpc(),
+    )
+    .await
+    .accepted
+    .expect("a client without a certificate");
+    let info = tonic::transport::server::Connected::connect_info(&without);
+    assert!(info.client.is_none(), "no certificate, no principal");
+
+    let nameless = shared_port_takes(&addr, &mut server, client_leaf(&ca, &[]))
+        .await
+        .expect("a client whose optional certificate names no subject");
+    let info = tonic::transport::server::Connected::connect_info(&nameless);
+    assert!(info.client.is_none(), "no subject, no principal");
+
+    let named = shared_port_takes(
+        &addr,
+        &mut server,
+        client_leaf(&ca, &[(rcgen::DnType::CommonName, "app")]),
+    )
+    .await
+    .expect("a client with a usable certificate");
+    let info = tonic::transport::server::Connected::connect_info(&named);
+    assert!(
+        info.client.is_some(),
+        "a usable certificate proves a principal"
+    );
 }
 
 /// A port shared with clients that trusts `client_ca` for client

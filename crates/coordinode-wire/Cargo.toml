@@ -10,6 +10,8 @@ readme.workspace = true
 documentation = "https://docs.rs/coordinode-wire"
 
 [dependencies]
+# The principal and authentication basis a client certificate establishes.
+coordinode-core = { workspace = true }
 tonic = { workspace = true, features = ["tls-webpki-roots"] }
 prost = { workspace = true }
 bytes = { workspace = true }
@@ -31,6 +33,8 @@ rustls-pki-types = { version = "1", features = ["std"] }
 webpki = { package = "rustls-webpki", version = "0.103", default-features = false, features = ["std"] }
 # Trust and credentials replaced whole without a restart.
 arc-swap = "1.9"
+# A client's issuer scope and certificate digest.
+sha2 = { workspace = true }
 thiserror = { workspace = true }
 # Authenticated peer connections: TLS over tokio, on the selected provider;
 # the default aws-lc-rs provider would link C.

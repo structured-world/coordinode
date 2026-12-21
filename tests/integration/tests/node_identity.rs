@@ -329,6 +329,134 @@ async fn a_port_that_requires_client_certificates_serves_only_those_clients() {
     );
 }
 
+/// On a member's port that requires client certificates, each session holds
+/// the principal its connection's certificate proved: two clients of one CA
+/// with the same SAN, in one namespace and naming the same client
+/// application, are two
+/// principals in that CA's scope, each with its own certificate as the basis;
+/// a certificate reissued to one of them keeps the principal and changes the
+/// basis; a client without a certificate is refused in the handshake and
+/// opens no session. The member reports what the opened session holds through
+/// a test-build recorder, never to a client. Bug prevented: clients were
+/// told apart by address or SAN, or every client of a CA was one principal.
+#[cfg(feature = "test-faults")]
+#[tokio::test(flavor = "multi_thread")]
+async fn each_session_holds_the_principal_its_client_certificate_proves() {
+    use coordinode_integration::proto::session::session_service_client::SessionServiceClient;
+    use coordinode_test_fixtures::pki::{hex_lower, sha256_hex};
+
+    let dir = tempfile::tempdir().expect("dir");
+    let (settings, servers, clients) = client_profile(dir.path(), "app.test", true);
+    let recorded = dir.path().join("session-principals");
+    let recorded_env = recorded.display().to_string();
+    let port = free_port();
+    let other = free_port();
+    // Held for the test: dropping it stops the member.
+    let _member = CoordinodeProcess::start_cluster_member_with(
+        1,
+        port,
+        &[other],
+        &[("COORDINODE_TEST_SESSION_PRINCIPALS", &recorded_env)],
+        &settings,
+    )
+    .await;
+    let addr = member_addr(port);
+    let channel = |credentials| {
+        verified_tls_channel(&addr, "app.test", &[servers.anchor().clone()], credentials)
+    };
+    // Opens one session presenting `credentials`, in the namespace and under
+    // one explicit client application, the same for every session; the
+    // member records it as it opens, before answering.
+    let open = |credentials| {
+        let channel = channel(credentials);
+        async move {
+            let (_frames, frames_rx) = tokio::sync::mpsc::channel(1);
+            let mut request =
+                tonic::Request::new(tokio_stream::wrappers::ReceiverStream::new(frames_rx));
+            request.metadata_mut().insert(
+                coordinode_integration::harness::NAMESPACE_HEADER,
+                tonic::metadata::MetadataValue::from_static(
+                    coordinode_integration::harness::NAMESPACE,
+                ),
+            );
+            request.metadata_mut().insert(
+                "x-source-app",
+                tonic::metadata::MetadataValue::from_static("ledger-app"),
+            );
+            SessionServiceClient::new(channel).session(request).await
+        }
+    };
+
+    let alice = clients.client_credentials("alice", "spiffe://clients.test/app");
+    let bob = clients.client_credentials("bob", "spiffe://clients.test/app");
+    let alice_renewed = clients.client_credentials("alice", "spiffe://clients.test/app");
+    let digest = |credentials: &coordinode_test_fixtures::pki::Credentials| {
+        sha256_hex(credentials.0[0].as_ref())
+    };
+    let scope = format!("x509-issuer-spki-sha256:{}", clients.spki_sha256_hex());
+    // CN as one UTF8String attribute: OID 2.5.4.3, tag 0x0c, length, bytes.
+    let expected = |cn: &str, credentials| {
+        format!(
+            "2.5.4.3=#0c{:02x}{}\t{scope}\tcertificate:{}",
+            cn.len(),
+            hex_lower(cn.as_bytes()),
+            digest(credentials)
+        )
+    };
+    let lines = [
+        expected("alice", &alice),
+        expected("bob", &bob),
+        expected("alice", &alice_renewed),
+    ];
+
+    // The member serves once it leads; the probe opens no session.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let probe = clients.client_credentials("probe", "spiffe://clients.test/app");
+        let answer = CypherServiceClient::with_interceptor(
+            channel(Some(probe)),
+            coordinode_integration::harness::NameNamespace,
+        )
+        .execute_cypher(ExecuteCypherRequest {
+            query: "RETURN 1".to_string(),
+            ..Default::default()
+        })
+        .await;
+        if answer.is_ok() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "never served: {answer:?}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+
+    let _alice = open(Some(alice)).await.expect("alice's session");
+    let _bob = open(Some(bob)).await.expect("bob's session");
+    let _renewed = open(Some(alice_renewed))
+        .await
+        .expect("alice's session under the reissued certificate");
+    let refused = open(None)
+        .await
+        .expect_err("a session without a client certificate");
+    // Refused by the transport, before any service saw the request: no
+    // service status such as an unauthenticated or refused namespace.
+    assert!(
+        matches!(
+            refused.code(),
+            tonic::Code::Unavailable | tonic::Code::Unknown
+        ),
+        "{refused:?}"
+    );
+
+    let held = std::fs::read_to_string(&recorded).expect("the recorded sessions");
+    let held: Vec<&str> = held.lines().collect();
+    assert_eq!(held, lines, "the sessions' principals, in opening order");
+    // Alice's two sessions: one principal, two bases.
+    let principal = |line: &str| line.rsplit_once('\t').map(|(p, _)| p.to_owned());
+    assert_eq!(principal(held[0]), principal(held[2]));
+    assert_ne!(held[0], held[2]);
+    assert_ne!(principal(held[0]), principal(held[1]));
+}
+
 /// A REST call of a client with a certificate, on a member whose port
 /// requires one: `RETURN 1` naming the namespace, over HTTP/1.1.
 const REST_PROBE: &[u8] = b"POST /v1/query/cypher HTTP/1.1\r\nHost: member\r\n\

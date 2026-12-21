@@ -291,6 +291,29 @@ port's `request_timeout_secs`, and under `max_connections` as one limit shared
 by all REST calls together (the gRPC port applies it per connection); it stops
 within the same `shutdown_grace_secs` window.
 
+A verified client certificate identifies its client on the gRPC port. The
+client is named by the certificate's full subject distinguished name, scoped
+to the CA that signed the certificate: the nearest intermediate of the
+verified chain, or the `tls_ca` certificate when it signed the client
+certificate directly. The subject alternative names and the client's address
+play no part. Two certificates with different subjects are two clients. The
+same subject from two CAs is two clients too. A certificate reissued with the
+same subject, encoded the same way, under the same CA key is the same client
+under a new credential; the same name spelled in another string type or
+attribute order is another subject. The identity is read once, when the
+connection is accepted. A certificate chain that does not verify then refuses
+the connection, with or without `tls_require_client_auth`. With
+`tls_require_client_auth`, a connection whose certificate has an empty subject,
+or a subject longer than 1024 bytes in the form below, is refused. Without it,
+such a client is served without an identity, like one that presents no
+certificate. The subject is written as an RFC 4514 string: RDNs from last to
+first, attributes of one RDN joined by `+` in encoded order, and each
+attribute as its dotted OID, `=#` and the hex of its whole DER value
+(RFC 4514 §2.4). For example `CN=alice` in UTF8String is
+`2.5.4.3=#0c05616c696365`. The issuing CA is
+`x509-issuer-spki-sha256:` followed by the SHA-256 of that CA's
+SubjectPublicKeyInfo, in lowercase hex.
+
 The server refuses to start, before it binds a port, opens its store or joins
 a cluster, when `tls_cert` is set without `tls_key` or the reverse, when the
 key is not of a supported local identity algorithm, when the key is not the

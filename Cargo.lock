@@ -1239,6 +1239,7 @@ dependencies = [
  "rustls",
  "rustls-pki-types",
  "rustls-webpki",
+ "sha2 0.11.3",
  "tempfile",
  "tokio",
  "tokio-rustls",
@@ -1290,6 +1291,7 @@ version = "0.17.0"
 dependencies = [
  "arc-swap",
  "bytes",
+ "coordinode-core",
  "coordinode-workspace-hack",
  "der",
  "futures-util",
@@ -1304,6 +1306,7 @@ dependencies = [
  "rustls-pki-types",
  "rustls-webpki",
  "sec1",
+ "sha2 0.11.3",
  "sid-crypto",
  "socket2",
  "structured-zstd",

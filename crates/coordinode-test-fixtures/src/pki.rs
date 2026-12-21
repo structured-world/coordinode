@@ -233,6 +233,41 @@ impl TestPki {
         (vec![cert.der().clone()], key)
     }
 
+    /// Fresh credentials of a client whose subject is the single common name
+    /// `common_name`, carrying the URI SAN `uri`: two names are two client
+    /// subjects of this CA, and a second call with the same name is the same
+    /// subject reissued.
+    ///
+    /// # Panics
+    ///
+    /// The certificate cannot be issued.
+    #[must_use]
+    pub fn client_credentials(&self, common_name: &str, uri: &str) -> Credentials {
+        let key = KeyPair::generate().expect("client key");
+        let mut params = self.leaf_params(uri, None);
+        params.distinguished_name = rcgen::DistinguishedName::new();
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, common_name);
+        let cert = params
+            .signed_by(&key, &self.issuer)
+            .expect("client certificate");
+        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der()));
+        (vec![cert.der().clone()], key)
+    }
+
+    /// The SHA-256 of this CA's SubjectPublicKeyInfo, lowercase hex: the
+    /// issuer a client certificate it signs directly is scoped to.
+    ///
+    /// # Panics
+    ///
+    /// The CA certificate does not parse.
+    #[must_use]
+    pub fn spki_sha256_hex(&self) -> String {
+        let cert = webpki::EndEntityCert::try_from(&self.anchor).expect("the CA certificate");
+        sha256_hex(cert.subject_public_key_info().as_ref())
+    }
+
     /// Fresh credentials of node `node_id`.
     #[must_use]
     pub fn node_credentials(&self, node_id: u64) -> Credentials {
@@ -365,6 +400,25 @@ impl TestPki {
             subject: self.spiffe_id(node_id),
         })
     }
+}
+
+/// The SHA-256 of `bytes`, lowercase hex.
+#[must_use]
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::Digest as _;
+    hex_lower(&sha2::Sha256::digest(bytes))
+}
+
+/// `bytes` in lowercase hex.
+#[must_use]
+pub fn hex_lower(bytes: &[u8]) -> String {
+    use core::fmt::Write as _;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        // Writing to a String does not fail.
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
 }
 
 /// Serve `routes` on `addr` the way a server's port is served: TLS made

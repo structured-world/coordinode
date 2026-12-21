@@ -44,6 +44,7 @@ async fn a_client_connection_reaches_the_client_services() {
         remote: None,
         node: None,
         client_tls: None,
+        client: None,
     };
     for info in [None, Some(client)] {
         let answer = service

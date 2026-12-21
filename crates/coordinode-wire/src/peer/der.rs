@@ -1,7 +1,8 @@
 //! The few X.509 fields an identity check reads that the chain verifier
 //! does not expose: every subjectAltName URI and the keyUsage bits of a
-//! leaf. Strict DER (ITU-T X.690 §10): definite lengths in their shortest
-//! form only, nothing left over; anything else is refused, never guessed.
+//! leaf, and a Name written out whole. Strict DER (ITU-T X.690 §10):
+//! definite lengths in their shortest form only, nothing left over;
+//! anything else is refused, never guessed.
 
 /// A DER encoding the reader does not accept.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -11,6 +12,7 @@ pub struct DerError(pub &'static str);
 type Result<T> = core::result::Result<T, DerError>;
 
 const SEQUENCE: u8 = 0x30;
+const SET: u8 = 0x31;
 const OID: u8 = 0x06;
 const BOOLEAN: u8 = 0x01;
 const OCTET_STRING: u8 = 0x04;
@@ -120,6 +122,163 @@ pub fn leaf_fields(der: &[u8]) -> Result<LeafFields> {
     }
     tbs.finish()?;
     Ok(fields)
+}
+
+/// Why a Name gives no string.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum NameError {
+    /// The encoding is not a strict-DER Name.
+    #[error(transparent)]
+    Malformed(#[from] DerError),
+    /// The string would be longer than the limit it was asked to fit.
+    #[error("the name's string would exceed {limit} bytes")]
+    Longer {
+        /// The limit, in bytes.
+        limit: usize,
+    },
+}
+
+/// The Name whose content (the RDNSequence inside its SEQUENCE, RFC 5280
+/// §4.1.2.4) is `name`, as an RFC 4514 string of at most `limit` bytes that
+/// keeps every attribute: each type written as its dotted OID and each value
+/// as `#` and the hex of its whole DER encoding, tag included (RFC 4514
+/// §2.4), so one encoding gives one string and nothing is decoded, folded or
+/// dropped. The RDNs come last-first (RFC 4514 §2.1); the attributes of one
+/// RDN keep their encoded order, joined by `+`. An empty Name gives the
+/// empty string. The string stops growing at `limit`; it is never cut short.
+///
+/// # Errors
+///
+/// [`NameError::Malformed`]: the encoding is not strict DER, an RDN is empty
+/// (X.501 requires at least one attribute), or an OID is malformed.
+/// [`NameError::Longer`]: the string would exceed `limit`.
+pub fn name_rfc4514(name: &[u8], limit: usize) -> core::result::Result<String, NameError> {
+    // The RDNs, as borrowed slices: written out last-first below. The
+    // shortest an RDN can be written is `0.0=#0500` (9 bytes) and a comma
+    // between two, so no more of them are kept than could fit.
+    const SHORTEST_RDN: usize = 9;
+    let longer = NameError::Longer { limit };
+    let mut rdns = Reader::new(name);
+    let mut sets: Vec<&[u8]> = Vec::new();
+    while !rdns.is_empty() {
+        let set = rdns.expect(SET)?;
+        if set.is_empty() {
+            return Err(DerError("an empty relative distinguished name").into());
+        }
+        // `sets.len() + 1` RDNs need this many bytes at least.
+        if (sets.len() + 1) * (SHORTEST_RDN + 1) - 1 > limit {
+            return Err(longer);
+        }
+        sets.push(set.rest());
+    }
+    // A slice holds at most isize::MAX bytes, so twice its length fits.
+    let mut out = Bounded {
+        text: String::with_capacity(limit.min(name.len() * 2)),
+        limit,
+    };
+    for (index, rdn) in sets.iter().rev().enumerate() {
+        if index > 0 {
+            out.push(",")?;
+        }
+        let mut set = Reader::new(rdn);
+        let mut first = true;
+        while !set.is_empty() {
+            let mut attribute = set.expect(SEQUENCE)?;
+            let oid = attribute.expect(OID)?.rest();
+            let value = attribute.next_encoded()?;
+            attribute.finish()?;
+            if !first {
+                out.push("+")?;
+            }
+            first = false;
+            write_dotted_oid(&mut out, oid)?;
+            // The value's hex is a known size: refused before it is written.
+            out.room_for(2 + value.len() * 2)?;
+            out.text.push_str("=#");
+            for byte in value {
+                // Room was made above; writing to a String does not fail.
+                let _ = core::fmt::Write::write_fmt(&mut out.text, format_args!("{byte:02x}"));
+            }
+        }
+    }
+    Ok(out.text)
+}
+
+/// A string that never grows past `limit` bytes: a write that would refuses
+/// as [`NameError::Longer`] before anything is appended.
+struct Bounded {
+    text: String,
+    limit: usize,
+}
+
+impl Bounded {
+    /// Refuse unless `more` bytes still fit.
+    fn room_for(&self, more: usize) -> core::result::Result<(), NameError> {
+        // `more` is at most twice a slice's length plus a few bytes.
+        if self.text.len() + more > self.limit {
+            return Err(NameError::Longer { limit: self.limit });
+        }
+        Ok(())
+    }
+
+    /// Append `s` if it fits.
+    fn push(&mut self, s: &str) -> core::result::Result<(), NameError> {
+        self.room_for(s.len())?;
+        self.text.push_str(s);
+        Ok(())
+    }
+}
+
+impl core::fmt::Write for Bounded {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        self.push(s).map_err(|_| core::fmt::Error)
+    }
+}
+
+/// Append the OBJECT IDENTIFIER content `oid` in dotted form (X.690 §8.19):
+/// base-128 subidentifiers, the first one holding the first two arcs.
+/// Writing stops with [`NameError::Longer`] at the first piece that would
+/// not fit.
+fn write_dotted_oid(out: &mut Bounded, oid: &[u8]) -> core::result::Result<(), NameError> {
+    use core::fmt::Write as _;
+    if oid.is_empty() || oid.last().is_some_and(|last| last & 0x80 != 0) {
+        return Err(DerError("a truncated object identifier").into());
+    }
+    let longer = NameError::Longer { limit: out.limit };
+    let mut first = true;
+    let mut value: u128 = 0;
+    let mut start = true;
+    for &byte in oid {
+        // X.690 §8.19.2: a subidentifier is encoded in the fewest octets.
+        if start && byte == 0x80 {
+            return Err(DerError("an object identifier arc with a leading zero").into());
+        }
+        value = value
+            .checked_mul(128)
+            .and_then(|v| v.checked_add(u128::from(byte & 0x7F)))
+            .ok_or(DerError("an object identifier arc too large"))?;
+        start = byte & 0x80 == 0;
+        if !start {
+            continue;
+        }
+        // The only failure of a bounded write is running out of room.
+        let written = if first {
+            // X.690 §8.19.4: the first subidentifier is X * 40 + Y, with X
+            // at most 2.
+            let (arc0, arc1) = match value {
+                0..40 => (0, value),
+                40..80 => (1, value - 40),
+                _ => (2, value - 80),
+            };
+            first = false;
+            write!(out, "{arc0}.{arc1}")
+        } else {
+            write!(out, ".{value}")
+        };
+        written.map_err(|_| longer.clone())?;
+        value = 0;
+    }
+    Ok(())
 }
 
 /// The URIs of a GeneralNames value (RFC 5280 §4.2.1.6).
@@ -290,6 +449,13 @@ impl<'a> Reader<'a> {
         let (content, rest) = after_len.split_at(len);
         self.rest = rest;
         Ok((tag, content))
+    }
+
+    /// The next TLV whole, tag and length included.
+    fn next_encoded(&mut self) -> Result<&'a [u8]> {
+        let before = self.rest;
+        self.next_tlv()?;
+        Ok(&before[..before.len() - self.rest.len()])
     }
 
     /// The next TLV, which must carry `tag`, as a reader over its content.

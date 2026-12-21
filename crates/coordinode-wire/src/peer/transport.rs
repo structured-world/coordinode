@@ -20,6 +20,7 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use arc_swap::ArcSwap;
+use coordinode_core::access::AuthenticatedPrincipal;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
@@ -495,6 +496,11 @@ pub struct PeerConnectInfo {
     /// plain-text client. A server puts it where `Request::peer_certs` reads.
     pub client_tls:
         Option<tonic::transport::server::TlsConnectInfo<tonic::transport::server::TcpConnectInfo>>,
+    /// The principal the client's verified certificate established when the
+    /// connection was accepted, with that certificate as its basis; `None`
+    /// for a node, a client that presented no certificate, or one whose
+    /// certificate names no principal where certificates are optional.
+    pub client: Option<Arc<AuthenticatedPrincipal>>,
 }
 
 /// The node connections a listener has accepted and that are still open,
@@ -610,10 +616,12 @@ pub enum InboundStream {
         Option<SocketAddr>,
         NodeRegistration,
     ),
-    /// A client over TLS, with an ordinary certificate or none.
+    /// A client over TLS, with an ordinary certificate or none, and the
+    /// identity its certificate established, if any.
     ClientTls(
         tokio_rustls::server::TlsStream<TcpStream>,
         Option<SocketAddr>,
+        Option<Arc<AuthenticatedPrincipal>>,
     ),
     /// A client in plain text, on a port that accepts it.
     ClientPlain(TcpStream, Option<SocketAddr>),
@@ -628,16 +636,19 @@ impl tonic::transport::server::Connected for InboundStream {
                 remote: *remote,
                 node: Some(Arc::clone(&stream.peer)),
                 client_tls: None,
+                client: None,
             },
-            Self::ClientTls(stream, remote) => PeerConnectInfo {
+            Self::ClientTls(stream, remote, client) => PeerConnectInfo {
                 remote: *remote,
                 node: None,
                 client_tls: Some(tonic::transport::server::Connected::connect_info(stream)),
+                client: client.clone(),
             },
             Self::ClientPlain(_, remote) => PeerConnectInfo {
                 remote: *remote,
                 node: None,
                 client_tls: None,
+                client: None,
             },
         }
     }
@@ -656,7 +667,7 @@ impl AsyncRead for InboundStream {
                 }
                 Pin::new(s).poll_read(cx, buf)
             }
-            Self::ClientTls(s, _) => Pin::new(s).poll_read(cx, buf),
+            Self::ClientTls(s, _, _) => Pin::new(s).poll_read(cx, buf),
             Self::ClientPlain(s, _) => Pin::new(s).poll_read(cx, buf),
         }
     }
@@ -670,7 +681,7 @@ impl AsyncWrite for InboundStream {
     ) -> Poll<io::Result<usize>> {
         match self.get_mut() {
             Self::Node(s, _, _) => Pin::new(s).poll_write(cx, buf),
-            Self::ClientTls(s, _) => Pin::new(s).poll_write(cx, buf),
+            Self::ClientTls(s, _, _) => Pin::new(s).poll_write(cx, buf),
             Self::ClientPlain(s, _) => Pin::new(s).poll_write(cx, buf),
         }
     }
@@ -678,7 +689,7 @@ impl AsyncWrite for InboundStream {
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         match self.get_mut() {
             Self::Node(s, _, _) => Pin::new(s).poll_flush(cx),
-            Self::ClientTls(s, _) => Pin::new(s).poll_flush(cx),
+            Self::ClientTls(s, _, _) => Pin::new(s).poll_flush(cx),
             Self::ClientPlain(s, _) => Pin::new(s).poll_flush(cx),
         }
     }
@@ -686,7 +697,7 @@ impl AsyncWrite for InboundStream {
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         match self.get_mut() {
             Self::Node(s, _, _) => Pin::new(s).poll_shutdown(cx),
-            Self::ClientTls(s, _) => Pin::new(s).poll_shutdown(cx),
+            Self::ClientTls(s, _, _) => Pin::new(s).poll_shutdown(cx),
             Self::ClientPlain(s, _) => Pin::new(s).poll_shutdown(cx),
         }
     }
@@ -700,9 +711,122 @@ pub enum ClientProfile {
     /// so a client offering TLS is refused. Never a node: an inter-node
     /// service finds no node identity on such a connection.
     Plaintext,
-    /// Clients over TLS under this server configuration, built from the
-    /// client certificate and client trust, never from the node identity.
-    Tls(Arc<rustls::ServerConfig>),
+    /// Clients over TLS under this configuration, built from the client
+    /// certificate and client trust, never from the node identity.
+    Tls(ClientTls),
+}
+
+/// The client profile's TLS for the ports serving clients: one certificate,
+/// one client certificate verifier shared by the gRPC and HTTP
+/// configurations, and the trust a verified certificate's principal is read
+/// under, all built from the same roots and policy so they cannot disagree.
+#[derive(Clone)]
+pub struct ClientTls {
+    /// The gRPC configuration (ALPN `h2`).
+    grpc: Arc<rustls::ServerConfig>,
+    /// The HTTP configuration (ALPN `h2` and `http/1.1`).
+    http: Arc<rustls::ServerConfig>,
+    certificates: ClientCertificates,
+}
+
+/// Which client certificates a client profile verifies, and against which
+/// CA certificates.
+#[derive(Debug, Clone)]
+pub enum ClientCertificatePolicy {
+    /// None: clients connect without one, and none has a principal.
+    NotVerified,
+    /// Verified against these CAs when presented; a client may connect
+    /// without one.
+    Optional(Vec<CertificateDer<'static>>),
+    /// Required, and verified against these CAs.
+    Required(Vec<CertificateDer<'static>>),
+}
+
+impl ClientTls {
+    /// The client profile presenting `credentials` and verifying client
+    /// certificates as `policy` says. With `nodes`, a certificate proving a
+    /// node identity under that context's trust is refused as a client's.
+    ///
+    /// # Errors
+    ///
+    /// The host selected no provider, a CA certificate is not a usable
+    /// anchor, or the configuration cannot be built.
+    pub fn new(
+        credentials: &crate::tls::ClientCredentials,
+        policy: ClientCertificatePolicy,
+        nodes: Option<&Arc<SecurityContext>>,
+    ) -> Result<Self, crate::tls::TlsError> {
+        let (roots, required) = match policy {
+            ClientCertificatePolicy::NotVerified => (None, false),
+            ClientCertificatePolicy::Optional(roots) => (Some(roots), false),
+            ClientCertificatePolicy::Required(roots) => (Some(roots), true),
+        };
+        let (verifier, certificates) = match roots {
+            None => (None, ClientCertificates::NotVerified),
+            Some(roots) => {
+                let provider = crate::tls::selected_provider()?;
+                let trust = super::client::ClientTrust::new(&roots, &provider).map_err(|e| {
+                    crate::tls::TlsError::TrustAnchor(rustls::Error::General(e.to_string()))
+                })?;
+                let verifier = crate::tls::client_verifier(roots, required)?;
+                let verifier = match nodes {
+                    Some(nodes) => nodes.refusing_node_identities(verifier),
+                    None => verifier,
+                };
+                let trust = Arc::new(trust);
+                let certificates = if required {
+                    ClientCertificates::Required(trust)
+                } else {
+                    ClientCertificates::Optional(trust)
+                };
+                (Some(verifier), certificates)
+            }
+        };
+        let config = |protocols| {
+            crate::tls::client_server_config(credentials, verifier.clone(), protocols).map(Arc::new)
+        };
+        Ok(Self {
+            grpc: config(crate::tls::ClientProtocols::Grpc)?,
+            http: config(crate::tls::ClientProtocols::Http)?,
+            certificates,
+        })
+    }
+
+    /// The HTTP configuration, for a port serving HTTP clients.
+    #[must_use]
+    pub fn http_config(&self) -> &rustls::ServerConfig {
+        &self.http
+    }
+
+    /// Whether client certificates are verified.
+    #[must_use]
+    pub fn verifies_clients(&self) -> bool {
+        !matches!(self.certificates, ClientCertificates::NotVerified)
+    }
+}
+
+/// What a client profile does with client certificates. A verified
+/// certificate's principal is read under the trust once, as the connection
+/// is accepted; a chain that no longer verifies then refuses the connection
+/// under either profile.
+#[derive(Debug, Clone)]
+pub(crate) enum ClientCertificates {
+    /// None are verified, and no client has a principal.
+    NotVerified,
+    /// Verified when presented: a client without one, or with one naming no
+    /// usable subject, is served without a principal.
+    Optional(Arc<super::client::ClientTrust>),
+    /// Required: TLS refuses a client without one, and a certificate naming
+    /// no usable subject refuses the connection.
+    Required(Arc<super::client::ClientTrust>),
+}
+
+impl fmt::Debug for ClientTls {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ClientTls")
+            .field("certificates", &self.certificates)
+            .finish_non_exhaustive()
+    }
 }
 
 impl fmt::Debug for ClientProfile {
@@ -736,7 +860,7 @@ struct Profiles {
 /// Which configuration a ClientHello selects.
 enum Selected {
     Node(Arc<rustls::ServerConfig>),
-    Client(Arc<rustls::ServerConfig>),
+    Client(ClientTls),
 }
 
 impl Profiles {
@@ -750,7 +874,7 @@ impl Profiles {
         match (&self.nodes, &self.clients) {
             (Some(nodes), None) => Ok(Selected::Node(Arc::clone(nodes))),
             (Some(nodes), Some(_)) if peer => Ok(Selected::Node(Arc::clone(nodes))),
-            (_, Some(ClientProfile::Tls(clients))) => Ok(Selected::Client(Arc::clone(clients))),
+            (_, Some(ClientProfile::Tls(clients))) => Ok(Selected::Client(clients.clone())),
             (_, Some(ClientProfile::Plaintext)) => Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "TLS from a client on a port that serves clients in plain text",
@@ -915,10 +1039,16 @@ async fn authenticate(
     let start =
         tokio_rustls::LazyConfigAcceptor::new(rustls::server::Acceptor::default(), tcp).await?;
     match profiles.select(start.client_hello().server_name())? {
-        Selected::Client(config) => {
-            let tls = start.into_stream(config).await?;
+        Selected::Client(clients) => {
+            let tls = start.into_stream(Arc::clone(&clients.grpc)).await?;
             negotiated_h2(tls.get_ref().1.alpn_protocol())?;
-            Ok(Some(InboundStream::ClientTls(tls, Some(remote))))
+            let connection = tls.get_ref().1;
+            let client = client_identity(
+                &clients.certificates,
+                connection.peer_certificates(),
+                connection.handshake_kind(),
+            )?;
+            Ok(Some(InboundStream::ClientTls(tls, Some(remote), client)))
         }
         Selected::Node(config) => {
             let tls = start.into_stream(config).await?;
@@ -947,6 +1077,51 @@ async fn authenticate(
                 Some(remote),
                 registration,
             )))
+        }
+    }
+}
+
+/// The principal the client chain `chain` proves under `certificates`, read
+/// once as its connection is accepted after a `handshake`: `None` for a
+/// client without a certificate where none is required, or whose certificate
+/// names no usable subject where it is optional.
+///
+/// # Errors
+///
+/// The chain does not verify, under either profile; or a required
+/// certificate is missing or names no usable subject.
+fn client_identity(
+    certificates: &ClientCertificates,
+    chain: Option<&[CertificateDer<'static>]>,
+    handshake: Option<rustls::HandshakeKind>,
+) -> io::Result<Option<Arc<AuthenticatedPrincipal>>> {
+    use super::client::{ClientHandshake, ClientIdentityError};
+    let refused = |e: ClientIdentityError| io::Error::new(io::ErrorKind::PermissionDenied, e);
+    let (trust, required) = match certificates {
+        ClientCertificates::NotVerified => return Ok(None),
+        ClientCertificates::Optional(trust) => (trust, false),
+        ClientCertificates::Required(trust) => (trust, true),
+    };
+    let Some(chain) = chain else {
+        return if required {
+            Err(refused(ClientIdentityError::Chain("no certificate".into())))
+        } else {
+            Ok(None)
+        };
+    };
+    let handshake = match handshake {
+        Some(rustls::HandshakeKind::Full | rustls::HandshakeKind::FullWithHelloRetryRequest) => {
+            ClientHandshake::VerifiedNow
+        }
+        _ => ClientHandshake::Resumed,
+    };
+    match trust.identify(chain, UnixTime::now(), handshake) {
+        Ok(client) => Ok(Some(Arc::new(client))),
+        Err(e @ ClientIdentityError::Chain(_)) => Err(refused(e)),
+        Err(e) if required => Err(refused(e)),
+        Err(e) => {
+            tracing::debug!(error = %e, "an optional client certificate names no principal");
+            Ok(None)
         }
     }
 }

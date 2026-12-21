@@ -149,20 +149,23 @@ impl SessionServiceTrait for SessionSvc {
 
     async fn session(
         &self,
-        request: Request<Streaming<ClientFrame>>,
+        mut request: Request<Streaming<ClientFrame>>,
     ) -> Result<Response<Self::SessionStream>, Status> {
         // Capture the peer before consuming the request, so the session shows
         // up in introspection tagged with its remote address.
         // A cluster's shared port reports the address through the peer
         // listener's own connection info.
+        // The principal its connection proved when it was accepted: never
+        // verified again. The request's own copy of the connection's
+        // information is not read after this, so its handle is moved out.
+        let connection = request
+            .extensions_mut()
+            .get_mut::<coordinode_wire::peer::PeerConnectInfo>();
+        let remote = connection.as_ref().and_then(|info| info.remote);
+        let authenticated = connection.and_then(|info| info.client.take());
         let peer = request
             .remote_addr()
-            .or_else(|| {
-                request
-                    .extensions()
-                    .get::<coordinode_wire::peer::PeerConnectInfo>()
-                    .and_then(|info| info.remote)
-            })
+            .or(remote)
             .map(|a| a.to_string())
             .unwrap_or_default();
         let client = ClientApp::from_metadata(request.metadata());
@@ -190,7 +193,10 @@ impl SessionServiceTrait for SessionSvc {
             namespace: session_namespace,
             peer: peer.as_str().into(),
         };
-        tokio::spawn(self.manager.open_on(peer, engine).run(op_rx, ev_tx.clone()));
+        let opened = self.manager.open_on(peer, engine, authenticated);
+        #[cfg(feature = "test-faults")]
+        record_session_principal(opened.authenticated());
+        tokio::spawn(opened.run(op_rx, ev_tx.clone()));
 
         // The diagnostic build follows each request from its frame's receipt
         // to its last answer handed to the transport.
@@ -411,6 +417,46 @@ impl WithheldCommit {
             }
         }
         true
+    }
+}
+
+/// Test builds only: `COORDINODE_TEST_SESSION_PRINCIPALS` names a file that
+/// gets one line per opened session with the principal it was opened by,
+/// `<subject>\t<trust scope>\tcertificate:<sha256 hex>`, or `none`, so a test
+/// reads what the session itself holds without any client seeing it.
+#[cfg(feature = "test-faults")]
+fn record_session_principal(
+    authenticated: Option<&coordinode_core::access::AuthenticatedPrincipal>,
+) {
+    use std::fmt::Write as _;
+    use std::io::Write as _;
+
+    let Some(path) = std::env::var_os("COORDINODE_TEST_SESSION_PRINCIPALS") else {
+        return;
+    };
+    let line = match authenticated {
+        None => "none".to_owned(),
+        Some(authenticated) => {
+            let coordinode_core::access::AuthenticationBasis::ClientCertificate { sha256 } =
+                authenticated.basis;
+            let mut line = format!(
+                "{}\t{}\tcertificate:",
+                authenticated.principal.subject, authenticated.principal.trust_scope
+            );
+            for byte in sha256 {
+                // Writing to a String does not fail.
+                let _ = write!(line, "{byte:02x}");
+            }
+            line
+        }
+    };
+    let written = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .and_then(|mut file| writeln!(file, "{line}"));
+    if let Err(e) = written {
+        tracing::error!(%e, "test fault: recording a session's principal");
     }
 }
 
