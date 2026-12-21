@@ -882,7 +882,7 @@ h3 {
 }
 .status-pill.status-planned {
   background: var(--vp-c-bg-soft);
-  color: var(--vp-c-text-3);
+  color: var(--vp-c-text-2);
   border: 1px dashed var(--vp-c-divider);
 }
 .transport-pill {

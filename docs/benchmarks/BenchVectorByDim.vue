@@ -705,9 +705,11 @@ h3 {
 }
 /* A hidden series stays readable: the toggle dot says it is off, not a
    faded row. */
+/* Weight, not the brand colour, marks this engine's row: the site's brand
+   orange stays below 4.5:1 on the light theme's rows. */
 .legend-row.is-coordinode .engine-name {
   font-weight: 600;
-  color: var(--vp-c-brand-1);
+  color: var(--vp-c-text-1);
 }
 .toggle-dot {
   display: inline-block;
@@ -739,7 +741,7 @@ h3 {
 }
 .status-pill.status-pending {
   background: var(--vp-c-bg-soft);
-  color: var(--vp-c-text-3);
+  color: var(--vp-c-text-2);
   border: 1px dashed var(--vp-c-divider);
 }
 .status-pill.status-competitor {
