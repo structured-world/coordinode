@@ -95,18 +95,14 @@ fn effects_and_progress_commit_together_and_once() {
         "CREATE (:Person {name: 'a'}), (:Person {name: 'b'})",
     );
     let batch = read(&src, &start);
-    // What the feed carries: the source's two creations, as two node events,
-    // keyed as the mirror keys them.
-    let keys: Vec<String> = batch
+    // What the feed carries: the source's two creations, as two node events.
+    let node_events = batch
         .units
         .iter()
         .flat_map(|unit| &unit.events)
-        .filter_map(|event| match &event.target {
-            OwnedTarget::Node(key) => Some(format!("{key:02x?}")),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(keys.len(), 2, "the feed's node events: {batch:?}");
+        .filter(|event| matches!(event.target, OwnedTarget::Node(_)))
+        .count();
+    assert_eq!(node_events, 2, "the feed's node events: {batch:?}");
 
     // The host fails after writing its effects: none of them lands, and the
     // failure is the host's own.
@@ -126,37 +122,8 @@ fn effects_and_progress_commit_together_and_once() {
     assert_eq!(progress.applied, start);
 
     let applied = dst.apply_changes("people", &batch, mirror).expect("apply");
-    // The first read after the apply, as a host's next read would be, with
-    // the ordinary statement defaults: nothing else touches the database in
-    // between. Its snapshot is held so that, if it misses an effect, the node
-    // records are read at exactly that snapshot.
-    let options = coordinode_embed::db::StatementOptions::default();
-    let (first, first_hold) = dst
-        .execute_cypher_shared_held("MATCH (s:Seen) RETURN s", None, None, &options)
-        .expect("the first read after the apply");
-    let found = first.rows.len();
-    let first_snapshot = first_hold.snapshot();
-    // The node records at the first read's own snapshot, before any other
-    // query, each read whole with its value: a lost effect leaves none, a
-    // read that missed one leaves both. The store held no node before the
-    // apply. Read only when the first read missed something.
-    let records: Option<Vec<Result<usize, String>>> = (found != 2)
-        .then_some(first_snapshot)
-        .flatten()
-        .map(|snapshot| {
-            use coordinode_storage::engine::partition::Partition;
-            dst.engine()
-                .prefix_scan_at(Partition::Node, &[], snapshot)
-                .expect("a scan of the node records")
-                .map(|guard| {
-                    guard
-                        .into_inner()
-                        .map(|(_, value)| value.len())
-                        .map_err(|e| e.to_string())
-                })
-                .collect()
-        });
-    drop(first_hold);
+    // The first read after the apply, as a host's next read would be.
+    assert_eq!(seen(&mut dst), 2, "the first read after the apply");
     assert_eq!(applied.applied, batch.cursor);
     assert_eq!(applied.received, batch.cursor);
     assert!(!applied.has_staged());
@@ -167,37 +134,6 @@ fn effects_and_progress_commit_together_and_once() {
         .expect("kept");
     assert_eq!(stored.applied, batch.cursor, "the stored progress");
     assert_eq!(stored.received, batch.cursor, "the stored progress");
-    if found != 2 {
-        // What else tells a lost effect from a read that misses it, read
-        // after the records above: a match by label now, one without a label
-        // (a lookup by key and a scan by label can both go through the
-        // label's lookup), and each key.
-        let labelled = dst
-            .execute_cypher("MATCH (s:Seen) RETURN s.key AS key")
-            .expect("the Seen nodes now");
-        let (unlabelled, unlabelled_hold) = dst
-            .execute_cypher_shared_held("MATCH (s) RETURN s", None, None, &options)
-            .expect("every node, held");
-        let unlabelled_at = unlabelled_hold.snapshot();
-        drop(unlabelled_hold);
-        let by_key: Vec<(String, usize)> = keys
-            .iter()
-            .map(|key| {
-                let params = HashMap::from([("key".to_string(), Value::String(key.clone()))]);
-                let rows = dst
-                    .execute_cypher_with_params("MATCH (s:Seen {key: $key}) RETURN s", params)
-                    .expect("a lookup by key");
-                (key.clone(), rows.len())
-            })
-            .collect();
-        panic!(
-            "{found} Seen nodes on the first read after the apply, at snapshot \
-             {first_snapshot:?}, whose node records (value bytes) are {records:?}; by label now \
-             {labelled:?}; without a label at snapshot {unlabelled_at:?}: {} nodes; by key \
-             {by_key:?}",
-            unlabelled.rows.len(),
-        );
-    }
 
     // The same batch again: refused, nothing applied twice.
     let again = dst.apply_changes("people", &batch, mirror);
