@@ -1627,11 +1627,30 @@ fn a_columnar_table_dropped_leaves_its_namesake_alone() {
         "b's series alone stays: {out}"
     );
 
+    // The table created again reads nothing of the dropped one, on any level.
+    drop(
+        a.create_columnar_table("trades")
+            .expect("create a's trades again"),
+    );
+    assert_eq!(
+        a.columnar_scan("trades", a.snapshot()).expect("scan a"),
+        Vec::new(),
+        "the table created again starts empty"
+    );
     // The table created again is compacted as a new tree, and b's goes on
     // compacting new runs of its own.
     let before = pile_trades(&a, &oracle, b'c', 0);
     assert_eq!(before, 0, "the table created again starts empty");
     compacted_trades(&a, before, b'c', PILE_ROUNDS - 1);
+    // b kept every row through a's drop and creation, read before it is
+    // written again: a new pile over all its keys would hide a loss.
+    let rows = b.columnar_scan("trades", b.snapshot()).expect("scan b");
+    assert_eq!(rows.len(), 16, "b kept its rows");
+    assert!(
+        rows.iter()
+            .all(|(_, value)| value == &vec![b'b', PILE_ROUNDS - 1]),
+        "b kept its last round"
+    );
     let before = pile_trades(&b, &oracle, b'b', PILE_ROUNDS);
     compacted_trades(&b, before, b'b', 2 * PILE_ROUNDS - 1);
     series_until(&b, "both tables' series again", |out| {
