@@ -126,20 +126,36 @@ fn effects_and_progress_commit_together_and_once() {
     assert_eq!(progress.applied, start);
 
     let applied = dst.apply_changes("people", &batch, mirror).expect("apply");
+    // The first read after the apply, as a host's next read would be: nothing
+    // else touches the database in between.
+    let found = seen(&mut dst);
     assert_eq!(applied.applied, batch.cursor);
     assert_eq!(applied.received, batch.cursor);
     assert!(!applied.has_staged());
-    // The progress as stored, read back, and the effects as a reader finds
-    // them: each key on its own, then every Seen node. A difference between
-    // them tells a lost effect from a read that misses it.
+    // The progress as stored, read back.
     let stored = dst
         .projection_progress("people")
         .expect("read")
         .expect("kept");
     assert_eq!(stored.applied, batch.cursor, "the stored progress");
     assert_eq!(stored.received, batch.cursor, "the stored progress");
-    let found = seen(&mut dst);
     if found != 2 {
+        // What tells a lost effect from a read that misses it. A lookup by
+        // key and a scan by label can both go through the label's lookup, so
+        // the node records themselves are counted too, in one snapshot of the
+        // store, which held no node before the apply, beside a match that
+        // names no label.
+        use coordinode_storage::engine::partition::Partition;
+        let snapshot = dst.engine().snapshot();
+        let records = dst
+            .engine()
+            .prefix_scan_at(Partition::Node, &[], snapshot)
+            .expect("a scan of the node records")
+            .count();
+        let unlabelled = dst
+            .execute_cypher("MATCH (s) RETURN s")
+            .expect("every node")
+            .len();
         let by_key: Vec<(String, usize)> = keys
             .iter()
             .map(|key| {
@@ -153,7 +169,10 @@ fn effects_and_progress_commit_together_and_once() {
         let all = dst
             .execute_cypher("MATCH (s:Seen) RETURN s.key AS key")
             .expect("every Seen node");
-        panic!("{found} Seen nodes after the apply; by key {by_key:?}; all {all:?}");
+        panic!(
+            "{found} Seen nodes on the first read after the apply; node records {records}; \
+             nodes matched without a label {unlabelled}; by key {by_key:?}; by label now {all:?}"
+        );
     }
 
     // The same batch again: refused, nothing applied twice.
