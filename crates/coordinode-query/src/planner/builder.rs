@@ -4,19 +4,11 @@
 //! Each clause modifies the "current working set" by wrapping the previous
 //! operator in a new one.
 
-use super::logical::{
-    AggregateItem, FusionStrategy, LogicalOp, LogicalPlan, NumericCmp, ProjectItem, TemporalFilter,
-    VectorPredicate, YieldColumn, select_edge_vector_strategy,
-};
+use super::logical::{AggregateItem, LogicalOp, LogicalPlan, ProjectItem, YieldColumn};
 use crate::cypher::ast::{
-    AlterTriggerAction, AlterTriggerClause, BinaryOperator, CallYield, Clause, CreateClause,
-    CreateTriggerClause, CreateVectorIndexClause, Direction, EdgeFromSource, EdgePropertyDecl,
-    Expr, IndexMaintenanceChoice, LengthBound, MapProjectionItem, MatchClause,
-    MergeNodesConflictStrategy, MergeNodesDuplicateStrategy, NodePattern, OnErrorPolicy, Pattern,
-    PatternElement, ProfileChoice, Query, QueryHint, RedirectDirection, RelationshipPattern,
-    RemoveItem, ReturnClause, SetItem, SortItem, TableStorageLayout, TextIndexFieldSpec,
-    TransferEdgesEndpoints, TransferEdgesSpec, TriggerEvents, TriggerTarget, TriggerTiming,
-    ViolationMode, WithClause,
+    BinaryOperator, CallYield, Clause, CreateClause, Direction, Expr, MapProjectionItem,
+    MatchClause, NodePattern, Pattern, PatternElement, Query, RelationshipPattern, ReturnClause,
+    WithClause,
 };
 use crate::function::AggregateFn;
 use coordinode_core::graph::types::{Value, VectorConsistencyMode};

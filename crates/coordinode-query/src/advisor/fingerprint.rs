@@ -8,8 +8,7 @@ use sha2::{Digest, Sha256};
 
 use crate::cypher::ast::{
     BinaryOperator, Clause, Direction, Expr, ListPredicateKind, MapProjectionItem, Pattern,
-    PatternElement, Query, RedirectDirection, RemoveItem, ReturnItem, SetItem, StringOp,
-    TableStorageLayout, UnaryOperator,
+    PatternElement, Query, RemoveItem, ReturnItem, SetItem, StringOp, UnaryOperator,
 };
 
 /// Normalize an AST query into a canonical string with literals replaced by `$`.

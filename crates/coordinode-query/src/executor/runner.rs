@@ -40,10 +40,7 @@ use super::row::Row;
 use crate::index::{IndexDelta, IndexState, OnlineDuringBuild};
 use crate::plan::ViolationMode;
 use crate::plan::{Direction, LengthBound, Pattern, PatternElement};
-use crate::planner::logical::{
-    AggregateItem, FusionStrategy, LogicalOp, LogicalPlan, TemporalFilter, VectorPredicate,
-    YieldColumn,
-};
+use crate::planner::logical::{AggregateItem, LogicalOp, LogicalPlan};
 
 /// Default maximum hops for unbounded variable-length paths.
 /// Prevents exponential fan-out on `*` or `*1..` patterns.

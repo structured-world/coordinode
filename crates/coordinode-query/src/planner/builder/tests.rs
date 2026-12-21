@@ -1,5 +1,6 @@
 use super::*;
 use crate::cypher::parser::parse;
+use crate::planner::logical::TemporalFilter;
 
 /// Lower a cypher test expression into the neutral IR carried by operator fields.
 fn nx(e: crate::cypher::ast::Expr) -> crate::plan::expr::Expr {
