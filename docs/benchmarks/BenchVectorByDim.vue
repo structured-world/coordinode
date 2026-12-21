@@ -718,8 +718,10 @@ h3 {
 .toggle-dot.on {
   color: var(--vp-c-brand-1);
 }
+/* The hollow dot alone says a series is hidden: it keeps 3:1 against a
+   shaded row, which text-3 does not. */
 .toggle-dot.off {
-  color: var(--vp-c-text-3);
+  color: var(--vp-c-text-2);
 }
 .status-pill {
   display: inline-block;
