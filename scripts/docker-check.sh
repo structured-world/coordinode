@@ -122,14 +122,17 @@ SERVER_ID="$(docker run -d --health-interval 1s --health-start-period 0s "$IMAGE
 CONTAINERS+=("$SERVER_ID")
 healthy=false
 for _ in $(seq 1 60); do
-    case "$(docker inspect -f '{{.State.Health.Status}}' "$SERVER_ID")" in
+    status="$(docker inspect -f '{{.State.Health.Status}}' "$SERVER_ID" 2>&1)" ||
+        fail "$SERVER_ID" "docker inspect could not read the health state: $status"
+    case "$status" in
         healthy)
             healthy=true
             break
             ;;
+        # The check has not passed yet; poll again.
+        starting) ;;
         unhealthy) fail "$SERVER_ID" "the image's health check failed" ;;
-        # `starting`: the check has not passed yet; poll again.
-        *) ;;
+        *) fail "$SERVER_ID" "unexpected health state '$status'" ;;
     esac
     if [[ "$(docker inspect -f '{{.State.Running}}' "$SERVER_ID")" != "true" ]]; then
         fail "$SERVER_ID" "the server exited before it became healthy"

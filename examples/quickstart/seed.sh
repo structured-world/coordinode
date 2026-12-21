@@ -29,7 +29,9 @@ fi
 cypher() {
     local body="$1"
     local result
-    result=$(curl -sf -X POST "$CYPHER_URL" \
+    # --fail-with-body: a refused request still fails, and its body (the
+    # server's error) is kept for the report below.
+    result=$(curl -sS --fail-with-body -X POST "$CYPHER_URL" \
         -H "Content-Type: application/json" \
         -H "X-CoordiNode-Namespace: $NAMESPACE" \
         -d "$body" 2>&1) || {
