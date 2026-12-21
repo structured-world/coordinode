@@ -1436,76 +1436,20 @@ impl<'u, 'r, R: Room, F: FnMut(LogicalEvent<'u>, &mut R) -> Take> Projector<'u, 
         key: &[u8],
         unit_key: Option<&'u [u8]>,
     ) -> Result<(), ProjectStop> {
-        let owned = |key: &[u8]| -> Cow<'u, [u8]> {
-            match unit_key {
-                Some(unit_key) => Cow::Borrowed(unit_key),
-                None => Cow::Owned(key.to_vec()),
-            }
-        };
         match partition {
-            PartitionId::Node => {
-                let slot = self.slot()?;
-                if slot == Slot::Counted {
-                    return Ok(());
-                }
-                if slot == Slot::Delivered {
-                    self.keep_for_later(slot, key, unit_key, Cow::Borrowed(&[]))?;
-                    return Ok(());
-                }
-                // A run's key is copied into the event it is handed in.
-                let copied = if unit_key.is_some() {
-                    0
-                } else {
-                    key.len() as u64
-                };
-                self.with_routing(slot, copied, |this| {
-                    let before = this.required_labels(key, "removal")?;
-                    if this.keep_for_later(slot, key, unit_key, Cow::Borrowed(&[]))? {
-                        let routing = Routing {
-                            before,
-                            after: Cow::Borrowed(&[]),
-                        };
-                        this.hand(
-                            Action::Remove,
-                            Target::Node(owned(key)),
-                            None,
-                            Some(routing),
-                        );
-                    }
-                    Ok(())
-                })
-            }
-            PartitionId::EdgeProp => {
-                let part_of_removal = edgeprop_key(key)
-                    .is_some_and(|(pair, suffix)| suffix.is_none() && self.removed(pair));
-                // The pair's property record goes with the relationship.
-                if !part_of_removal && self.slot()? == Slot::Build {
-                    if edgeprop_key(key).is_none() {
-                        return Err(ProjectionError::Malformed(
-                            "an edge property key of no known shape".into(),
-                        )
-                        .into());
-                    }
-                    // A run's key is copied into the event it is handed in.
-                    let copied = if unit_key.is_some() {
-                        0
-                    } else {
-                        key.len() as u64
-                    };
-                    self.with_lists(copied, |this| {
-                        if let Ok(target) = edge_target(owned(key)) {
-                            this.hand(Action::Remove, target, None, None);
-                        }
-                    });
-                }
-                Ok(())
-            }
+            PartitionId::Node => self.delete_node(key, unit_key),
+            PartitionId::EdgeProp => self.delete_edge_props(key, unit_key),
             // A whole adjacency list goes with its node: the relationships it
             // held are named by forward removals or the context.
             PartitionId::Adj => Ok(()),
             _ if is_blob_owner(partition, key) => {
                 if self.slot()? == Slot::Build {
-                    self.hand(Action::Remove, Target::BlobOwner(owned(key)), None, None);
+                    self.hand(
+                        Action::Remove,
+                        Target::BlobOwner(deleted_key(key, unit_key)),
+                        None,
+                        None,
+                    );
                 }
                 Ok(())
             }
@@ -1516,6 +1460,62 @@ impl<'u, 'r, R: Room, F: FnMut(LogicalEvent<'u>, &mut R) -> Take> Projector<'u, 
                 Ok(())
             }
         }
+    }
+
+    /// A delete of node record `key`: its removal, routed by the labels it
+    /// had, unless the slot counts it only or delivered it already.
+    fn delete_node(&mut self, key: &[u8], unit_key: Option<&'u [u8]>) -> Result<(), ProjectStop> {
+        let slot = self.slot()?;
+        if slot == Slot::Counted {
+            return Ok(());
+        }
+        if slot == Slot::Delivered {
+            self.keep_for_later(slot, key, unit_key, Cow::Borrowed(&[]))?;
+            return Ok(());
+        }
+        self.with_routing(slot, copied_key_bytes(key, unit_key), |this| {
+            let before = this.required_labels(key, "removal")?;
+            if this.keep_for_later(slot, key, unit_key, Cow::Borrowed(&[]))? {
+                let routing = Routing {
+                    before,
+                    after: Cow::Borrowed(&[]),
+                };
+                this.hand(
+                    Action::Remove,
+                    Target::Node(deleted_key(key, unit_key)),
+                    None,
+                    Some(routing),
+                );
+            }
+            Ok(())
+        })
+    }
+
+    /// A delete of edge property record `key`: the relationship's removal,
+    /// unless it is part of the pair's removal, which names it already.
+    fn delete_edge_props(
+        &mut self,
+        key: &[u8],
+        unit_key: Option<&'u [u8]>,
+    ) -> Result<(), ProjectStop> {
+        let part_of_removal =
+            edgeprop_key(key).is_some_and(|(pair, suffix)| suffix.is_none() && self.removed(pair));
+        // The pair's property record goes with the relationship.
+        if part_of_removal || self.slot()? != Slot::Build {
+            return Ok(());
+        }
+        if edgeprop_key(key).is_none() {
+            return Err(ProjectionError::Malformed(
+                "an edge property key of no known shape".into(),
+            )
+            .into());
+        }
+        self.with_lists(copied_key_bytes(key, unit_key), |this| {
+            if let Ok(target) = edge_target(deleted_key(key, unit_key)) {
+                this.hand(Action::Remove, target, None, None);
+            }
+        });
+        Ok(())
     }
 
     fn merge(
@@ -1783,6 +1783,25 @@ fn edge_target(key: Cow<'_, [u8]>) -> Result<Target<'_>, ProjectionError> {
 enum AdjMembers<'o> {
     One(Option<(bool, u64)>),
     Added(core::slice::Iter<'o, [u8; 8]>),
+}
+
+/// The key a deleted record is handed under: the unit's own bytes as
+/// `unit_key`, or a copy of `key`, a key of a run.
+fn deleted_key<'u>(key: &[u8], unit_key: Option<&'u [u8]>) -> Cow<'u, [u8]> {
+    match unit_key {
+        Some(unit_key) => Cow::Borrowed(unit_key),
+        None => Cow::Owned(key.to_vec()),
+    }
+}
+
+/// The bytes a delete copies into the event it is handed in: a run's key,
+/// none of the unit's own.
+fn copied_key_bytes(key: &[u8], unit_key: Option<&[u8]>) -> u64 {
+    if unit_key.is_some() {
+        0
+    } else {
+        key.len() as u64
+    }
 }
 
 impl Iterator for AdjMembers<'_> {
