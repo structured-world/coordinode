@@ -1113,3 +1113,98 @@ fn a_string_holding_a_comment_marker_is_not_taken_for_one() {
         Some(&Value::String("z; // discriminator ab".into()))
     );
 }
+
+/// What a restore can leave in its target: the engine's commit position,
+/// an unfinished load's record, the nodes and the dictionary bindings.
+#[derive(Debug, PartialEq)]
+struct TargetState {
+    seqno: u64,
+    load_recorded: bool,
+    nodes: i64,
+    bindings: usize,
+}
+
+fn target_state(db: &mut Database) -> TargetState {
+    TargetState {
+        seqno: db.engine().current_seqno(),
+        load_recorded: load_recorded(db),
+        nodes: node_count(db),
+        bindings: db.interner().unwrap().iter().count(),
+    }
+}
+
+/// Restore `dump` into a fresh database: the outcome, and the target's
+/// state just before and just after the restore.
+fn restore_into_fresh(
+    dump: &[u8],
+    options: &RestoreOptions<'_>,
+) -> (
+    Result<restore::RestoreStats, restore::RestoreError>,
+    TargetState,
+    TargetState,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = Database::open(dir.path()).unwrap();
+    let before = target_state(&mut db);
+    let outcome = db.restore(BackupFormat::Binary, &dump, options);
+    let after = target_state(&mut db);
+    (outcome, before, after)
+}
+
+/// A whole binary dump of one node: its manifest, its dictionary and the
+/// node, which a restore writes.
+fn one_node_dump() -> Vec<u8> {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = Database::open(dir.path()).unwrap();
+    db.execute_cypher("CREATE (:User {name: 'Alice'})").unwrap();
+    let mut buf = Vec::new();
+    let snapshot = db.engine().snapshot();
+    export::export_binary(db.engine(), &db.interner().unwrap(), 1, &snapshot, &mut buf).unwrap();
+    buf
+}
+
+/// An empty input is no dump: it has no manifest, so it is refused as one
+/// that lacks it, and nothing is written.
+#[test]
+fn binary_restore_refuses_an_empty_input() {
+    let (outcome, before, after) = restore_into_fresh(&[], &RestoreOptions::default());
+    assert!(
+        matches!(outcome, Err(restore::RestoreError::IncompatibleVersion(_))),
+        "an empty input must be refused as missing its manifest, got {outcome:?} \
+         (target before {before:?}, after {after:?})"
+    );
+    assert_eq!(after, before, "the refused restore wrote into its target");
+}
+
+/// A dump cut inside the four-byte length of an entry is damaged, not
+/// ended: whatever whole entries precede the cut, the restore is refused,
+/// forced or not, and writes nothing, not even the record of its load.
+#[test]
+fn binary_restore_refuses_a_dump_cut_inside_an_entry_length() {
+    let whole = one_node_dump();
+    // The whole dump restores: the cut, not its records, is refused below.
+    let (outcome, before, after) = restore_into_fresh(&whole, &RestoreOptions::default());
+    assert!(
+        outcome.is_ok(),
+        "the whole dump did not restore: {outcome:?}"
+    );
+    assert_eq!(after.nodes, before.nodes + 1, "the whole dump's node");
+
+    let mut failures = Vec::new();
+    for cut in 1..=3usize {
+        for (forced_restore, options) in [(false, RestoreOptions::default()), (true, forced())] {
+            let mut dump = whole.clone();
+            // The first `cut` bytes of the next entry's length, little-endian.
+            dump.extend_from_slice(&64u32.to_le_bytes()[..cut]);
+            let (outcome, before, after) = restore_into_fresh(&dump, &options);
+            let refused = matches!(outcome, Err(restore::RestoreError::InvalidFormat(_)));
+            if !refused || after != before {
+                failures.push(format!(
+                    "cut after {cut} length byte(s), forced {forced_restore}: {outcome:?}, \
+                     target before {before:?}, after {after:?}"
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
