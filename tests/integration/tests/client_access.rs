@@ -130,6 +130,101 @@ impl Stand {
             tokio::time::sleep(Duration::from_millis(300)).await;
         }
     }
+
+    /// The deployment the member on `port` reports, once it reports one, read
+    /// over client TLS: the group's members serve no plain text.
+    async fn deployment(&self, port: u16) -> String {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            if let Ok(status) = self
+                .admin(port, None)
+                .get_cluster_status(GetClusterStatusRequest {})
+                .await
+                && !status.get_ref().deployment.is_empty()
+            {
+                return status.into_inner().deployment;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the first member reports no deployment"
+            );
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+
+    /// Join `member` as node `id` through the member on `port`, and wait
+    /// until the group counts `id` voters.
+    async fn join(&self, port: u16, id: u64, member: &CoordinodeProcess) {
+        self.admin(port, None)
+            .join_node(JoinNodeRequest {
+                node_id: id,
+                address: member.member_addr(),
+                pre_seeded: false,
+                node_identity: member.member_identity(),
+            })
+            .await
+            .expect("JoinNode");
+        let deadline = Instant::now() + Duration::from_secs(40);
+        loop {
+            let status = self
+                .admin(port, None)
+                .get_cluster_status(GetClusterStatusRequest {})
+                .await
+                .expect("status")
+                .into_inner();
+            let voters = status
+                .nodes
+                .iter()
+                .filter(|n| n.role != NodeRole::Learner as i32)
+                .count();
+            if voters == usize::try_from(id).expect("small") {
+                return;
+            }
+            assert!(Instant::now() < deadline, "member {id} never voted");
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+    }
+
+    /// A group of three members on `ports`, each serving `tls`, formed with
+    /// explicitly trusted access: the first starts the deployment, the others
+    /// join it and vote.
+    async fn form_group(&self, ports: &[u16; 3], tls: &str) -> Vec<Option<CoordinodeProcess>> {
+        let mut members = Vec::with_capacity(ports.len());
+        let mut deployment: Option<String> = None;
+        for id in 1..=3u64 {
+            let port = ports[usize::try_from(id - 1).expect("small")];
+            let peers = peers_of(ports, id);
+            let member = match &deployment {
+                None => {
+                    let member =
+                        CoordinodeProcess::start_cluster_member_with(id, port, &peers, &[], tls)
+                            .await;
+                    deployment = Some(self.deployment(ports[0]).await);
+                    member
+                }
+                Some(deployment) => {
+                    let member = CoordinodeProcess::start_cluster_member_joining(
+                        id, port, &peers, deployment, tls,
+                    )
+                    .await;
+                    self.join(ports[0], id, &member).await;
+                    member
+                }
+            };
+            members.push(Some(member));
+        }
+        members
+    }
+}
+
+/// The ports of the members of `ports` other than node `id`.
+fn peers_of(ports: &[u16; 3], id: u64) -> Vec<u16> {
+    ports
+        .iter()
+        .enumerate()
+        .filter(|&(at, _)| at as u64 + 1 != id)
+        .map(|(_, &p)| p)
+        .collect()
 }
 
 /// Assert `result` was refused as an access refusal: `PERMISSION_DENIED`
@@ -215,86 +310,8 @@ async fn sw_starts_under_principals_through_the_official_client() {
 
     // The group, formed with explicitly trusted access.
     let ports = [free_port(), free_port(), free_port()];
-    let peers = |id: u64| -> Vec<u16> {
-        ports
-            .iter()
-            .enumerate()
-            .filter(|&(at, _)| at as u64 + 1 != id)
-            .map(|(_, &p)| p)
-            .collect()
-    };
-    let mut members: Vec<Option<CoordinodeProcess>> = Vec::new();
-    let mut deployment: Option<String> = None;
-    for id in 1..=3u64 {
-        let port = ports[usize::try_from(id - 1).expect("small")];
-        let member = match &deployment {
-            None => {
-                CoordinodeProcess::start_cluster_member_with(id, port, &peers(id), &[], &tls).await
-            }
-            // The deployment a joining member joins, read from the first
-            // over client TLS: the group's members serve no plain text.
-            Some(deployment) => {
-                CoordinodeProcess::start_cluster_member_joining(
-                    id,
-                    port,
-                    &peers(id),
-                    deployment,
-                    &tls,
-                )
-                .await
-            }
-        };
-        if id == 1 {
-            let deadline = Instant::now() + Duration::from_secs(20);
-            deployment = loop {
-                if let Ok(status) = stand
-                    .admin(ports[0], None)
-                    .get_cluster_status(GetClusterStatusRequest {})
-                    .await
-                    && !status.get_ref().deployment.is_empty()
-                {
-                    break Some(status.into_inner().deployment);
-                }
-                assert!(
-                    Instant::now() < deadline,
-                    "the first member reports no deployment"
-                );
-                tokio::time::sleep(Duration::from_millis(200)).await;
-            };
-        }
-        if id > 1 {
-            stand
-                .admin(ports[0], None)
-                .join_node(JoinNodeRequest {
-                    node_id: id,
-                    address: member.member_addr(),
-                    pre_seeded: false,
-                    node_identity: member.member_identity(),
-                })
-                .await
-                .expect("JoinNode");
-            let deadline = Instant::now() + Duration::from_secs(40);
-            loop {
-                let status = stand
-                    .admin(ports[0], None)
-                    .get_cluster_status(GetClusterStatusRequest {})
-                    .await
-                    .expect("status")
-                    .into_inner();
-                let voters = status
-                    .nodes
-                    .iter()
-                    .filter(|n| n.role != NodeRole::Learner as i32)
-                    .count();
-                if voters == usize::try_from(id).expect("small") {
-                    break;
-                }
-                assert!(Instant::now() < deadline, "member {id} never voted");
-                tokio::time::sleep(Duration::from_millis(300)).await;
-            }
-        }
-        members.push(Some(member));
-    }
+    let peers = |id: u64| peers_of(&ports, id);
+    let mut members = stand.form_group(&ports, &tls).await;
 
     // Preparation, with ordinary statements.
     {
