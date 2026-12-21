@@ -68,13 +68,12 @@ fn is_segment_name(name: &str) -> bool {
 pub fn read(path: &Path) -> anyhow::Result<Segment> {
     let (reader, sealed) = match SegmentReader::open(path) {
         Ok(reader) => (reader, true),
-        Err(sealed_error) => match SegmentReader::open_active(path) {
-            Ok(reader) => (reader, false),
-            Err(_) => {
-                return Err(anyhow::Error::new(sealed_error)
-                    .context(format!("read segment {}", path.display())));
-            }
-        },
+        Err(sealed_error) => (
+            SegmentReader::open_active(path)
+                .map_err(|_| sealed_error)
+                .with_context(|| format!("read segment {}", path.display()))?,
+            false,
+        ),
     };
     Ok(Segment {
         shard_id: reader.header.shard_id,
