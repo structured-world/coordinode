@@ -17,8 +17,8 @@ const DOCS_API_DIR = join(ROOT, "docs", "api");
 
 const GITHUB_PROTO_BASE = "https://github.com/structured-world/coordinode-proto-ce/blob/main/coordinode";
 
-// Services in their display order.
-const SERVICE_ORDER = [
+// Services in their display order (a set iterates in insertion order).
+const SERVICE_ORDER = new Set([
   "CypherService",
   "VectorService",
   "TextService",
@@ -27,7 +27,7 @@ const SERVICE_ORDER = [
   "BlobService",
   "HealthService",
   "ClusterService",
-];
+]);
 
 // Inter-node services: their pages carry a warning banner.
 const INTERNAL_SERVICES = new Set(["RaftService"]);
@@ -128,10 +128,12 @@ const RPC_RE = /^\s*rpc\s+(\w+)\s*\((stream\s+)?([\w.]+)\)\s*returns\s*\((stream
 const MESSAGE_RE = /^\s*message\s+(\w+)\s*\{/;
 const ENUM_RE = /^\s*enum\s+(\w+)\s*\{/;
 const ONEOF_RE = /^\s*oneof\s+(\w+)\s*\{/;
+// A field's label, read before the field itself.
+const FIELD_LABEL_RE = /^\s*(repeated|optional)\s+/;
 // A field type is a dotted name or `map<K, V>`; either ends where the name begins.
-const FIELD_RE = /^\s*(repeated\s+|optional\s+)?([\w.]+|map\s*<[^>]*>)\s+(\w+)\s*=\s*(\d+)\s*;/;
+const FIELD_RE = /^\s*([\w.]+|map\s*<[^>]*>)\s+(\w+)\s*=\s*(\d+)\s*;/;
 const ENUM_VALUE_RE = /^\s*(\w+)\s*=\s*(\d+)\s*;/;
-const HTTP_LINE_RE = new RegExp(`^\\s*(${HTTP_METHODS.join("|")})\\s*:\\s*"([^"]+)"`);
+const HTTP_LINE_RE = new RegExp(String.raw`^\s*(${HTTP_METHODS.join("|")})\s*:\s*"([^"]+)"`);
 
 /** Group `n` of a match that is known to have matched. */
 function group(m: RegExpExecArray, n: number): string {
@@ -157,7 +159,7 @@ function collectComments(lines: string[], start: number): string {
     if (!m) break;
     comments.push(group(m, 1));
   }
-  return comments.reverse().join("\n").trim();
+  return comments.toReversed().join("\n").trim();
 }
 
 /** Index of the line closing the block opened on line `start`. */
@@ -229,6 +231,87 @@ function parseEnumBlock(lines: string[], start: number): ProtoEnum {
   return result;
 }
 
+/** Where the scan of a message body stands. */
+interface MessageScan {
+  msg: ProtoMessage;
+  /** The comment lines waiting for the next item. */
+  pending: string;
+  /** The oneof the scan is inside, if any. */
+  oneof: string | null;
+  /** Open braces of that oneof. */
+  oneofDepth: number;
+}
+
+/** A closing brace: of the current oneof, or of the message. */
+function closeBrace(scan: MessageScan): void {
+  if (scan.oneof === null || scan.oneofDepth <= 0) return;
+  scan.oneofDepth -= 1;
+  if (scan.oneofDepth === 0) scan.oneof = null;
+}
+
+/** A field line, added to the message or to the current oneof. */
+function addField(scan: MessageScan, line: string): void {
+  const label = FIELD_LABEL_RE.exec(line);
+  const fm = FIELD_RE.exec(label ? line.slice(label[0].length) : line);
+  if (!fm) return;
+  const field: ProtoField = {
+    name: group(fm, 2),
+    typeName: stripPackage(group(fm, 1).trim()),
+    number: Number(group(fm, 3)),
+    comment: scan.pending,
+    repeated: label?.[1] === "repeated",
+    isOneof: scan.oneof !== null,
+    oneofGroup: scan.oneof ?? "",
+  };
+  if (scan.oneof === null) scan.msg.fields.push(field);
+  else scan.msg.oneofs.get(scan.oneof)?.push(field);
+}
+
+/** One line of a message body; returns the index of the next line to read. */
+function scanMessageLine(lines: string[], i: number, scan: MessageScan): number {
+  const line = at(lines, i);
+  const trimmed = line.trim();
+  if (!trimmed) {
+    scan.pending = "";
+    return i + 1;
+  }
+  const cm = COMMENT_RE.exec(line);
+  if (cm) {
+    scan.pending = appendComment(scan.pending, group(cm, 1), " ");
+    return i + 1;
+  }
+  if (trimmed === "}") {
+    closeBrace(scan);
+    return i + 1;
+  }
+  if (ENUM_RE.test(line)) {
+    scan.msg.nestedEnums.push(parseEnumBlock(lines, i));
+    scan.pending = "";
+    return braceEnd(lines, i) + 1;
+  }
+  // Nested messages are not documented (none in the published protos).
+  if (MESSAGE_RE.test(line)) {
+    scan.pending = "";
+    return braceEnd(lines, i) + 1;
+  }
+  const om = ONEOF_RE.exec(line);
+  if (om) {
+    scan.oneof = group(om, 1);
+    scan.oneofDepth = 1;
+    scan.msg.oneofs.set(scan.oneof, []);
+    scan.pending = "";
+    return i + 1;
+  }
+  // An opening brace on its own line.
+  if (trimmed === "{") {
+    if (scan.oneof !== null) scan.oneofDepth += 1;
+    return i + 1;
+  }
+  addField(scan, line);
+  scan.pending = "";
+  return i + 1;
+}
+
 function parseMessageBlock(lines: string[], start: number): ProtoMessage {
   const m = MESSAGE_RE.exec(at(lines, start));
   const msg: ProtoMessage = {
@@ -239,88 +322,53 @@ function parseMessageBlock(lines: string[], start: number): ProtoMessage {
     nestedEnums: [],
   };
   const end = braceEnd(lines, start);
+  const scan: MessageScan = { msg, pending: "", oneof: null, oneofDepth: 0 };
   let i = start + 1;
-  let pending = "";
-  let currentOneof: string | null = null;
-  let oneofDepth = 0;
-
-  while (i <= end) {
-    const line = at(lines, i);
-    const trimmed = line.trim();
-
-    if (!trimmed) {
-      pending = "";
-      i += 1;
-      continue;
-    }
-
-    const cm = COMMENT_RE.exec(line);
-    if (cm) {
-      pending = appendComment(pending, group(cm, 1), " ");
-      i += 1;
-      continue;
-    }
-
-    // Closing brace of a oneof or of the message.
-    if (trimmed === "}") {
-      if (currentOneof !== null && oneofDepth > 0) {
-        oneofDepth -= 1;
-        if (oneofDepth === 0) currentOneof = null;
-      }
-      i += 1;
-      continue;
-    }
-
-    if (ENUM_RE.test(line)) {
-      msg.nestedEnums.push(parseEnumBlock(lines, i));
-      i = braceEnd(lines, i) + 1;
-      pending = "";
-      continue;
-    }
-
-    // Nested messages are not documented (none in the published protos).
-    if (MESSAGE_RE.test(line)) {
-      i = braceEnd(lines, i) + 1;
-      pending = "";
-      continue;
-    }
-
-    const om = ONEOF_RE.exec(line);
-    if (om) {
-      currentOneof = group(om, 1);
-      oneofDepth = 1;
-      msg.oneofs.set(currentOneof, []);
-      i += 1;
-      pending = "";
-      continue;
-    }
-
-    // An opening brace on its own line.
-    if (trimmed === "{") {
-      if (currentOneof !== null) oneofDepth += 1;
-      i += 1;
-      continue;
-    }
-
-    const fm = FIELD_RE.exec(line);
-    if (fm) {
-      const modifier = fm[1];
-      const field: ProtoField = {
-        name: group(fm, 3),
-        typeName: stripPackage(group(fm, 2).trim()),
-        number: Number(group(fm, 4)),
-        comment: pending,
-        repeated: modifier !== undefined && modifier.includes("repeated"),
-        isOneof: currentOneof !== null,
-        oneofGroup: currentOneof ?? "",
-      };
-      if (currentOneof !== null) msg.oneofs.get(currentOneof)?.push(field);
-      else msg.fields.push(field);
-    }
-    pending = "";
-    i += 1;
-  }
+  while (i <= end) i = scanMessageLine(lines, i, scan);
   return msg;
+}
+
+/** The RPC declared on line `j`, its HTTP binding read from its body. */
+function parseRpc(lines: string[], j: number, rm: RegExpExecArray, comment: string): RpcMethod {
+  const rpc: RpcMethod = {
+    name: group(rm, 1),
+    request: stripPackage(group(rm, 3)),
+    response: stripPackage(group(rm, 5)),
+    streamingRequest: rm[2] !== undefined,
+    streamingResponse: rm[4] !== undefined,
+    comment,
+    httpMethod: "",
+    httpPath: "",
+  };
+  if (at(lines, j).includes("{")) [rpc.httpMethod, rpc.httpPath] = extractHttpAnnotation(lines, j);
+  return rpc;
+}
+
+/** The service opened on line `start` (matched as `sm`), with its methods. */
+function parseServiceBlock(lines: string[], start: number, sm: RegExpExecArray): ProtoService {
+  const svc: ProtoService = { name: group(sm, 1), comment: collectComments(lines, start), methods: [] };
+  const svcEnd = braceEnd(lines, start);
+  let j = start + 1;
+  let pending = "";
+  while (j < svcEnd) {
+    const sline = at(lines, j);
+    const cm = COMMENT_RE.exec(sline);
+    const rm = cm ? null : RPC_RE.exec(sline);
+    if (cm) {
+      pending = appendComment(pending, group(cm, 1), "\n");
+      j += 1;
+    } else if (rm) {
+      svc.methods.push(parseRpc(lines, j, rm, pending));
+      pending = "";
+      // An RPC with a body ends where the body closes.
+      j = sline.includes("{") ? braceEnd(lines, j) + 1 : j + 1;
+    } else {
+      const st = sline.trim();
+      if (!st || st === "{" || st === "}") pending = "";
+      j += 1;
+    }
+  }
+  return svc;
 }
 
 function parseProtoFile(path: string): ParsedProto {
@@ -334,46 +382,8 @@ function parseProtoFile(path: string): ParsedProto {
 
     const sm = SERVICE_RE.exec(line);
     if (sm) {
-      const svc: ProtoService = { name: group(sm, 1), comment: collectComments(lines, i), methods: [] };
-      const svcEnd = braceEnd(lines, i);
-      let j = i + 1;
-      let pending = "";
-      while (j < svcEnd) {
-        const sline = at(lines, j);
-        const cm = COMMENT_RE.exec(sline);
-        if (cm) {
-          pending = appendComment(pending, group(cm, 1), "\n");
-          j += 1;
-          continue;
-        }
-        const rm = RPC_RE.exec(sline);
-        if (rm) {
-          const rpc: RpcMethod = {
-            name: group(rm, 1),
-            request: stripPackage(group(rm, 3)),
-            response: stripPackage(group(rm, 5)),
-            streamingRequest: rm[2] !== undefined,
-            streamingResponse: rm[4] !== undefined,
-            comment: pending,
-            httpMethod: "",
-            httpPath: "",
-          };
-          pending = "";
-          if (sline.includes("{")) {
-            [rpc.httpMethod, rpc.httpPath] = extractHttpAnnotation(lines, j);
-            j = braceEnd(lines, j) + 1;
-          } else {
-            j += 1;
-          }
-          svc.methods.push(rpc);
-          continue;
-        }
-        const st = sline.trim();
-        if (!st || st === "{" || st === "}") pending = "";
-        j += 1;
-      }
-      result.services.push(svc);
-      i = svcEnd + 1;
+      result.services.push(parseServiceBlock(lines, i, sm));
+      i = braceEnd(lines, i) + 1;
       continue;
     }
 
@@ -406,7 +416,7 @@ function fmtType(field: ProtoField): string {
 
 /** Escape what breaks a markdown table or VitePress' Vue parsing. */
 function escapeMd(text: string): string {
-  return text.replaceAll("|", "\\|").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+  return text.replaceAll("|", String.raw`\|`).replaceAll("<", "&lt;").replaceAll(">", "&gt;");
 }
 
 /** A multi-line comment flattened for a table cell or a YAML string. */
@@ -454,8 +464,7 @@ function messageSection(msg: ProtoMessage): string {
   parts.push(`### ${msg.name} {#${anchor(msg.name)}}\n`);
   if (msg.comment) parts.push(`${prose(msg.comment)}\n`);
   for (const ne of msg.nestedEnums) {
-    parts.push(`**\`${ne.name}\`** enum:\n`);
-    parts.push(enumTable(ne));
+    parts.push(`**\`${ne.name}\`** enum:\n`, enumTable(ne));
   }
   const fields = allFields(msg);
   parts.push(fields.length > 0 ? fieldTable(fields) : "_No fields._\n");
@@ -463,8 +472,13 @@ function messageSection(msg: ProtoMessage): string {
 }
 
 /** Code-point order, the order the published pages list names in. */
+function byCodePoint(a: string, b: string): number {
+  if (a < b) return -1;
+  return a > b ? 1 : 0;
+}
+
 function sortedNames(names: Iterable<string>): string[] {
-  return [...names].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  return [...names].sort(byCodePoint);
 }
 
 // ---------------------------------------------------------------------------
@@ -537,25 +551,25 @@ const CYPHER_PARAMETERS = [
     "vector index pushdown in the query planner.\n",
 ].join("\n");
 
-function generateServicePage(
-  svc: ProtoService,
-  messages: Map<string, ProtoMessage>,
-  enums: Map<string, ProtoEnum>,
-  protoPathHint: string,
-): string {
-  const lines: string[] = [];
+/** A top-level enum's section: heading, comment and value table. */
+function enumSection(lines: string[], name: string, en: ProtoEnum): void {
+  lines.push(`### ${name} {#${anchor(name)}}\n`);
+  if (en.comment) lines.push(`${prose(en.comment)}\n`);
+  lines.push(enumTable(en), "");
+}
 
+/** Front matter, title and the notes above a service's methods. */
+function serviceHeader(lines: string[], svc: ProtoService, protoPathHint: string): void {
   // Front matter: YAML, only double quotes escaped.
   lines.push("---");
   if (svc.comment) {
-    const safe = oneLine(svc.comment).replaceAll('"', '\\"');
+    const safe = oneLine(svc.comment).replaceAll('"', String.raw`\"`);
     lines.push(`description: "${svc.name} — ${safe}"`);
   }
-  lines.push("---\n");
-
-  lines.push(`# ${svc.name}\n`);
+  lines.push("---\n", `# ${svc.name}\n`);
   if (svc.comment) lines.push(`${prose(svc.comment)}\n`);
-  if (INTERNAL_SERVICES.has(svc.name)) {
+  const internal = INTERNAL_SERVICES.has(svc.name);
+  if (internal) {
     lines.push(
       "::: warning Internal API\n" +
         "This service is used for **inter-node communication only**. " +
@@ -566,9 +580,7 @@ function generateServicePage(
   if (protoPathHint) {
     lines.push(`::: tip Proto source\n[${protoPathHint}](${GITHUB_PROTO_BASE}/${protoPathHint})\n:::\n`);
   }
-
-  const hasHttp = svc.methods.some((m) => m.httpMethod);
-  if (hasHttp && !INTERNAL_SERVICES.has(svc.name)) {
+  if (!internal && svc.methods.some((m) => m.httpMethod)) {
     lines.push(
       "::: info Transport\n" +
         "All methods are available via:\n" +
@@ -577,59 +589,73 @@ function generateServicePage(
         ":::\n",
     );
   }
-
   if (svc.name === "CypherService") lines.push(CYPHER_PARAMETERS);
+}
 
-  if (svc.methods.length > 0) {
-    lines.push("## Methods\n");
-    for (const rpc of svc.methods) {
-      lines.push(`### ${rpc.name}\n`);
-      if (rpc.comment) lines.push(`${prose(rpc.comment)}\n`);
-      if (rpc.httpMethod && rpc.httpPath) {
-        lines.push(`**HTTP**: \`${rpc.httpMethod} ${rpc.httpPath}\`\n`);
-      } else if (rpc.streamingResponse && !rpc.httpPath) {
-        lines.push("**Transport:** Server-streaming gRPC only (no HTTP transcoding)\n");
-      }
-      messageBlock(lines, "Request", rpc.request, rpc.streamingRequest, messages);
-      messageBlock(lines, "Response", rpc.response, rpc.streamingResponse, messages);
+/** Each method: its comment, its HTTP binding and its request and response. */
+function methodsSection(lines: string[], svc: ProtoService, messages: Map<string, ProtoMessage>): void {
+  if (svc.methods.length === 0) return;
+  lines.push("## Methods\n");
+  for (const rpc of svc.methods) {
+    lines.push(`### ${rpc.name}\n`);
+    if (rpc.comment) lines.push(`${prose(rpc.comment)}\n`);
+    if (rpc.httpMethod && rpc.httpPath) {
+      lines.push(`**HTTP**: \`${rpc.httpMethod} ${rpc.httpPath}\`\n`);
+    } else if (rpc.streamingResponse && !rpc.httpPath) {
+      lines.push("**Transport:** Server-streaming gRPC only (no HTTP transcoding)\n");
     }
+    messageBlock(lines, "Request", rpc.request, rpc.streamingRequest, messages);
+    messageBlock(lines, "Response", rpc.response, rpc.streamingResponse, messages);
   }
+}
+
+/** Enums referenced by a service's messages and by its RPC requests and
+ * responses (nested enums are rendered inline with their message). */
+function serviceEnumNames(
+  svc: ProtoService,
+  localMsgs: string[],
+  messages: Map<string, ProtoMessage>,
+  enums: Map<string, ProtoEnum>,
+): Set<string> {
+  const referenced = new Set<string>();
+  const collect = (name: string): void => {
+    const msg = messages.get(name);
+    if (msg === undefined) return;
+    for (const f of allFields(msg)) if (enums.has(f.typeName)) referenced.add(f.typeName);
+  };
+  for (const name of localMsgs) collect(name);
+  for (const rpc of svc.methods) {
+    collect(rpc.request);
+    collect(rpc.response);
+  }
+  return referenced;
+}
+
+function generateServicePage(
+  svc: ProtoService,
+  messages: Map<string, ProtoMessage>,
+  enums: Map<string, ProtoEnum>,
+  protoPathHint: string,
+): string {
+  const lines: string[] = [];
+  serviceHeader(lines, svc, protoPathHint);
+  methodsSection(lines, svc, messages);
 
   const localMsgs = messageNamesForService(svc, messages);
   if (localMsgs.length > 0) {
     lines.push("## Types\n");
     for (const name of sortedNames(localMsgs)) {
       const msg = messages.get(name);
-      if (msg !== undefined) {
-        lines.push(messageSection(msg));
-        lines.push("");
-      }
+      if (msg !== undefined) lines.push(messageSection(msg), "");
     }
   }
 
-  // Enums referenced by this service's messages and by its RPC requests and
-  // responses (nested enums are rendered inline with their message).
-  const referencedEnums = new Set<string>();
-  const collectEnums = (name: string): void => {
-    const msg = messages.get(name);
-    if (msg === undefined) return;
-    for (const f of allFields(msg)) if (enums.has(f.typeName)) referencedEnums.add(f.typeName);
-  };
-  for (const name of localMsgs) collectEnums(name);
-  for (const rpc of svc.methods) {
-    collectEnums(rpc.request);
-    collectEnums(rpc.response);
-  }
-
+  const referencedEnums = serviceEnumNames(svc, localMsgs, messages, enums);
   if (referencedEnums.size > 0) {
     lines.push("## Enums\n");
     for (const ename of sortedNames(referencedEnums)) {
       const en = enums.get(ename);
-      if (en === undefined) continue;
-      lines.push(`### ${ename} {#${anchor(ename)}}\n`);
-      if (en.comment) lines.push(`${prose(en.comment)}\n`);
-      lines.push(enumTable(en));
-      lines.push("");
+      if (en !== undefined) enumSection(lines, ename, en);
     }
   }
 
@@ -656,17 +682,18 @@ matching the camelCase proto field name:
 > dedicated \`Vector\` proto type and enables vector index pushdown in the query planner.
 `;
 
-function generateCommonTypesPage(messages: Map<string, ProtoMessage>, enums: Map<string, ProtoEnum>): string {
-  const lines: string[] = [];
-  lines.push("---");
-  lines.push('description: "Common types shared across all CoordiNode gRPC services"');
-  lines.push("---\n");
-  lines.push("# Common Types\n");
-  lines.push(
-    "Types shared across multiple services. Each service page links here for shared message definitions.\n",
-  );
+// Service enums listed with the common types for reference.
+const COMMON_ENUMS = new Set(["ServingStatus", "TraversalDirection"]);
 
-  lines.push("## Messages\n");
+function generateCommonTypesPage(messages: Map<string, ProtoMessage>, enums: Map<string, ProtoEnum>): string {
+  const lines: string[] = [
+    "---",
+    'description: "Common types shared across all CoordiNode gRPC services"',
+    "---\n",
+    "# Common Types\n",
+    "Types shared across multiple services. Each service page links here for shared message definitions.\n",
+    "## Messages\n",
+  ];
   for (const name of sortedNames(COMMON_MESSAGES)) {
     const msg = messages.get(name);
     if (msg === undefined) continue;
@@ -679,14 +706,8 @@ function generateCommonTypesPage(messages: Map<string, ProtoMessage>, enums: Map
   if (commonEnums.length > 0) {
     lines.push("## Enums\n");
     for (const name of commonEnums) {
-      // Service enums listed with the common types for reference.
-      if (name !== "ServingStatus" && name !== "TraversalDirection") continue;
-      const en = enums.get(name);
-      if (en === undefined) continue;
-      lines.push(`### ${name} {#${anchor(name)}}\n`);
-      if (en.comment) lines.push(`${prose(en.comment)}\n`);
-      lines.push(enumTable(en));
-      lines.push("");
+      const en = COMMON_ENUMS.has(name) ? enums.get(name) : undefined;
+      if (en !== undefined) enumSection(lines, name, en);
     }
   }
 
@@ -694,36 +715,37 @@ function generateCommonTypesPage(messages: Map<string, ProtoMessage>, enums: Map
 }
 
 function generateIndexPage(services: ProtoService[]): string {
-  const lines: string[] = [];
-  lines.push("---");
-  lines.push('description: "CoordiNode API Reference — gRPC and REST"');
-  lines.push("---\n");
-  lines.push("# API Reference\n");
-  lines.push(
+  const lines: string[] = [
+    "---",
+    'description: "CoordiNode API Reference — gRPC and REST"',
+    "---\n",
+    "# API Reference\n",
     "CoordiNode exposes services via **gRPC on port 7080** and " +
       "**REST/JSON on port 7081** (HTTP/JSON transcoding via embedded structured-proxy). " +
       "Bolt protocol (7082) and WebSocket subscriptions (7083) are planned for a future release.\n",
-  );
-  lines.push("## Services\n");
-  lines.push("| Service | Description | Proto |");
-  lines.push("|---------|-------------|-------|");
+    "## Services\n",
+    "| Service | Description | Proto |",
+    "|---------|-------------|-------|",
+  ];
   for (const svc of services) {
     const slug = SERVICE_SLUG[svc.name] ?? svc.name.toLowerCase();
     const desc = svc.comment ? escapeMd(oneLine(svc.comment)) : "—";
     lines.push(`| [${svc.name}](./${slug}) | ${desc} | — |`);
   }
-  lines.push("");
-  lines.push("## Common Types\n");
-  lines.push("Messages and enums shared across services: [Common Types](./common-types)\n");
-  lines.push("## Ports\n");
-  lines.push("| Port | Protocol | Status | Purpose |");
-  lines.push("|------|----------|--------|---------|");
-  lines.push("| 7080 | gRPC (HTTP/2) | **Active** | Native gRPC API, inter-node communication |");
-  lines.push("| 7081 | HTTP/1.1 + JSON | **Active** | REST/JSON transcoding via structured-proxy |");
-  lines.push("| 7082 | Bolt | Planned | Neo4j wire protocol compatibility |");
-  lines.push("| 7083 | WebSocket | Planned | Subscriptions, live queries |");
-  lines.push("| 7084 | HTTP | **Active** | Prometheus `/metrics`, `/health`, `/ready` |");
-  lines.push("");
+  lines.push(
+    "",
+    "## Common Types\n",
+    "Messages and enums shared across services: [Common Types](./common-types)\n",
+    "## Ports\n",
+    "| Port | Protocol | Status | Purpose |",
+    "|------|----------|--------|---------|",
+    "| 7080 | gRPC (HTTP/2) | **Active** | Native gRPC API, inter-node communication |",
+    "| 7081 | HTTP/1.1 + JSON | **Active** | REST/JSON transcoding via structured-proxy |",
+    "| 7082 | Bolt | Planned | Neo4j wire protocol compatibility |",
+    "| 7083 | WebSocket | Planned | Subscriptions, live queries |",
+    "| 7084 | HTTP | **Active** | Prometheus `/metrics`, `/health`, `/ready` |",
+    "",
+  );
   return lines.join("\n");
 }
 
@@ -785,7 +807,7 @@ function main(): void {
     const svc = byName.get(name);
     if (svc !== undefined) ordered.push(svc);
   }
-  for (const svc of services) if (!SERVICE_ORDER.includes(svc.name)) ordered.push(svc);
+  for (const svc of services) if (!SERVICE_ORDER.has(svc.name)) ordered.push(svc);
 
   console.log("Generating API reference pages:");
   for (const svc of ordered) {
