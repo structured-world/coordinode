@@ -611,8 +611,16 @@ fn a_posting_written_whole_counts_the_pairs_it_changes() {
         &PostingList::from_sorted(vec![2, 4]).to_bytes().unwrap(),
     )
     .unwrap();
-    t.merge_adj_remove(&encode_adj_key_reverse(OWNS, node(3)), 1);
-    t.merge_adj_add(&encode_adj_key_reverse(OWNS, node(4)), 1);
+    // The reverse sides written whole too, so the pair gained reaches the
+    // counts only through the postings written whole.
+    t.delete(Partition::Adj, &encode_adj_key_reverse(OWNS, node(3)))
+        .unwrap();
+    t.put(
+        Partition::Adj,
+        &encode_adj_key_reverse(OWNS, node(4)),
+        &PostingList::from_sorted(vec![1]).to_bytes().unwrap(),
+    )
+    .unwrap();
     commit(&mut t).unwrap();
 
     let reverse = |target: u64| {
