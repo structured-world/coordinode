@@ -1036,6 +1036,9 @@ fn fills_of_two_segments_at_once_hold_no_more_than_the_target() {
         peak <= target,
         "the most held while the fills overlapped, {peak}, stays within the target {target}"
     );
+    // The fill that charged the room took all of it: the store's budget was
+    // used, by one fill at a time.
+    assert_eq!(peak, target, "the store's whole room taken by one fill");
 
     engine.set_change_feed_cache_bytes(0);
     assert_eq!(
