@@ -8,7 +8,7 @@ use std::path::{Component, Path};
 use anyhow::Context as _;
 use coordinode_core::txn::frame::{DecodeLimits, decode_proposal};
 use coordinode_core::txn::proposal::Mutation;
-use coordinode_storage::oplog::OplogOp;
+use coordinode_storage::oplog::{OplogEntry, OplogOp};
 
 use crate::oplog;
 
@@ -95,85 +95,119 @@ fn key_class(key: &[u8]) -> String {
 ///
 /// A segment or a proposal frame does not read.
 pub fn journal_stats(data: &Path, hottest: usize) -> anyhow::Result<JournalStats> {
-    let mut stats = JournalStats::default();
-    let mut classes: HashMap<String, ClassStats> = HashMap::new();
-    let mut per_key: HashMap<(String, Vec<u8>), u64> = HashMap::new();
-    let mut nodes = NodeTracker::default();
+    let mut tally = Tally::default();
     for path in oplog::segment_files(data)? {
-        let inside_checkpoint = path
-            .strip_prefix(data)
-            .map(|rel| {
-                rel.components()
-                    .any(|c| c == Component::Normal("checkpoints".as_ref()))
-            })
-            .unwrap_or(false);
-        if inside_checkpoint {
+        if inside_checkpoint(data, &path) {
             continue;
         }
         for entry in oplog::read(&path)?.entries {
-            stats.records += 1;
-            // Membership and blank entries carry no commit timestamp.
-            if entry.ts != 0 {
-                stats.span = Some(match stats.span {
-                    None => (entry.ts, entry.ts),
-                    Some((lo, hi)) => (lo.min(entry.ts), hi.max(entry.ts)),
-                });
-            }
-            for op in &entry.ops {
-                match op {
-                    OplogOp::RaftEntry { data } => stats.envelope_bytes += data.len() as u64,
-                    OplogOp::Unit { frame } => {
-                        stats.frame_bytes += frame.len() as u64;
-                        let proposal = decode_proposal(frame, &DecodeLimits::DEFAULT)
-                            .with_context(|| {
-                                format!("entry {} in {}", entry.index, path.display())
-                            })?;
-                        stats.proposals += 1;
-                        for m in &proposal.mutations {
-                            if let Mutation::Put {
-                                partition,
-                                key,
-                                value,
-                            } = m
-                            {
-                                use coordinode_core::txn::proposal::PartitionId;
-                                match partition {
-                                    PartitionId::Node => nodes.put(key, value),
-                                    PartitionId::Schema => nodes.name_label(key, value),
-                                    _ => {}
-                                }
-                            }
-                            let (class, key, value_len) = describe(m);
-                            let c = classes.entry(class.clone()).or_default();
-                            c.writes += 1;
-                            c.key_bytes += key.len() as u64;
-                            c.value_bytes += value_len;
-                            *per_key.entry((class, key.to_vec())).or_insert(0) += 1;
-                        }
+            tally.entry(&entry, &path)?;
+        }
+    }
+    Ok(tally.finish(hottest))
+}
+
+/// Whether the segment at `path` is a checkpoint's copy of the journal
+/// under `data` rather than the store's own.
+fn inside_checkpoint(data: &Path, path: &Path) -> bool {
+    path.strip_prefix(data)
+        .map(|rel| {
+            rel.components()
+                .any(|c| c == Component::Normal("checkpoints".as_ref()))
+        })
+        .unwrap_or(false)
+}
+
+/// What the journal read so far holds, before it is summed up.
+#[derive(Default)]
+struct Tally {
+    stats: JournalStats,
+    classes: HashMap<String, ClassStats>,
+    /// Writes per key, by key class.
+    per_key: HashMap<(String, Vec<u8>), u64>,
+    nodes: NodeTracker,
+}
+
+impl Tally {
+    /// Count one journal record of the segment at `path`.
+    fn entry(&mut self, entry: &OplogEntry, path: &Path) -> anyhow::Result<()> {
+        self.stats.records += 1;
+        // Membership and blank entries carry no commit timestamp.
+        if entry.ts != 0 {
+            self.stats.span = Some(match self.stats.span {
+                None => (entry.ts, entry.ts),
+                Some((lo, hi)) => (lo.min(entry.ts), hi.max(entry.ts)),
+            });
+        }
+        for op in &entry.ops {
+            match op {
+                OplogOp::RaftEntry { data } => self.stats.envelope_bytes += data.len() as u64,
+                OplogOp::Unit { frame } => {
+                    self.stats.frame_bytes += frame.len() as u64;
+                    let proposal = decode_proposal(frame, &DecodeLimits::DEFAULT)
+                        .with_context(|| format!("entry {} in {}", entry.index, path.display()))?;
+                    self.stats.proposals += 1;
+                    for m in &proposal.mutations {
+                        self.mutation(m);
                     }
-                    _ => {}
                 }
+                _ => {}
             }
         }
+        Ok(())
     }
-    for ((class, _), n) in &per_key {
-        if let Some(c) = classes.get_mut(class) {
-            c.distinct_keys += 1;
-            c.max_per_key = c.max_per_key.max(*n);
+
+    /// Count one mutation of a proposal: by its key class, by its key, and
+    /// against the node record or label name it writes.
+    fn mutation(&mut self, m: &Mutation) {
+        if let Mutation::Put {
+            partition,
+            key,
+            value,
+        } = m
+        {
+            use coordinode_core::txn::proposal::PartitionId;
+            match partition {
+                PartitionId::Node => self.nodes.put(key, value),
+                PartitionId::Schema => self.nodes.name_label(key, value),
+                _ => {}
+            }
         }
+        let (class, key, value_len) = describe(m);
+        let c = self.classes.entry(class.clone()).or_default();
+        c.writes += 1;
+        c.key_bytes += key.len() as u64;
+        c.value_bytes += value_len;
+        *self.per_key.entry((class, key.to_vec())).or_insert(0) += 1;
     }
-    let mut hot: Vec<_> = per_key.into_iter().collect();
-    hot.sort_by_key(|a| core::cmp::Reverse(a.1));
-    stats.hottest = hot
-        .into_iter()
-        .take(hottest)
-        .map(|((class, key), n)| (class, coordinode_storage::error::printable_key(&key), n))
-        .collect();
-    let mut classes: Vec<_> = classes.into_iter().collect();
-    classes.sort_by_key(|a| core::cmp::Reverse(a.1.key_bytes + a.1.value_bytes));
-    stats.classes = classes;
-    stats.node_rewrites = nodes.finish();
-    Ok(stats)
+
+    /// The totals, with the `hottest` most written keys.
+    fn finish(self, hottest: usize) -> JournalStats {
+        let Self {
+            mut stats,
+            mut classes,
+            per_key,
+            nodes,
+        } = self;
+        for ((class, _), n) in &per_key {
+            if let Some(c) = classes.get_mut(class) {
+                c.distinct_keys += 1;
+                c.max_per_key = c.max_per_key.max(*n);
+            }
+        }
+        let mut hot: Vec<_> = per_key.into_iter().collect();
+        hot.sort_by_key(|a| core::cmp::Reverse(a.1));
+        stats.hottest = hot
+            .into_iter()
+            .take(hottest)
+            .map(|((class, key), n)| (class, coordinode_storage::error::printable_key(&key), n))
+            .collect();
+        let mut classes: Vec<_> = classes.into_iter().collect();
+        classes.sort_by_key(|a| core::cmp::Reverse(a.1.key_bytes + a.1.value_bytes));
+        stats.classes = classes;
+        stats.node_rewrites = nodes.finish();
+        stats
+    }
 }
 
 /// Per property of a label: times it changed, and its size in the last
