@@ -1206,13 +1206,14 @@ async fn a_rebuild_the_log_cannot_complete_changes_nothing() {
     assert!(engine.pending_rebuilds().unwrap().is_empty());
 }
 
-/// The Schema tree rebuilt from a checkpoint holds the closure records of
-/// the entries the rebuild replays from the log, not only the checkpoint's:
-/// after the rebuild and a restart every position answers its own commit
-/// ceiling. Replaying only the proposals left the replayed positions
-/// answered with the checkpoint's last ceiling.
+/// The deployment tree, which keeps the closure ledger, rebuilt from a
+/// checkpoint holds the closure records of the entries the rebuild replays
+/// from the log, not only the checkpoint's: after the rebuild and a restart
+/// every position answers its own commit ceiling, and the neighbouring
+/// Schema tree is left as it was. Replaying only the proposals left the
+/// replayed positions answered with the checkpoint's last ceiling.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_schema_rebuilt_from_a_checkpoint_keeps_the_replayed_ceilings() {
+async fn a_deployment_rebuilt_from_a_checkpoint_keeps_the_replayed_ceilings() {
     let dir = tempfile::tempdir().expect("tempdir");
     let engine = open_dir(dir.path());
     let mut log = LogStore::open(Arc::clone(&engine)).unwrap();
@@ -1243,8 +1244,9 @@ async fn a_schema_rebuilt_from_a_checkpoint_keeps_the_replayed_ceilings() {
         .map(|i| engine.commit_ceiling_through(i).expect("ceiling"))
         .collect();
     assert_eq!(ceilings, [0, 1000, 2000, 3000, 4000, 5000, 6000]);
+    let schema = schema_rows(&engine);
 
-    rebuild_schema(&engine, log.oplog_handle(), &ckpt).await;
+    rebuild(&engine, log.oplog_handle(), &ckpt, Partition::Deployment).await;
     for (i, ceiling) in (0..=6).zip(&ceilings) {
         assert_eq!(
             engine.commit_ceiling_through(i).expect("ceiling"),
@@ -1252,6 +1254,7 @@ async fn a_schema_rebuilt_from_a_checkpoint_keeps_the_replayed_ceilings() {
             "position {i} after the rebuild"
         );
     }
+    assert_eq!(schema_rows(&engine), schema, "the neighbouring Schema rows");
 
     // Every owner of the store closes; the reopened store reads the ledger
     // from the rebuilt tree alone.
@@ -1269,6 +1272,11 @@ async fn a_schema_rebuilt_from_a_checkpoint_keeps_the_replayed_ceilings() {
             "position {i} after the store reopened"
         );
     }
+    assert_eq!(
+        schema_rows(&engine),
+        schema,
+        "the neighbouring Schema rows after the store reopened"
+    );
 }
 
 /// A member's seat follows the membership its state machine installs: none
@@ -1505,11 +1513,14 @@ fn schema_rows(engine: &StorageEngine) -> Vec<(Vec<u8>, Vec<u8>)> {
 
 /// A retransmitted proposal bound to a client operation (same id, same
 /// size, a later commit) is decided again by its binding when a rebuild
-/// replays it, as its apply decided it: the rebuilt Schema tree holds the
-/// same records, the durable mark of the refused retransmission included,
-/// and every position keeps its ceiling, the retransmission's commit too,
-/// after the rebuild and after a restart. The rebuild's filter of repeated
-/// proposals dropped it unmarked and left its commit out of the ledger.
+/// replays it, as its apply decided it: the rebuilt deployment tree holds
+/// the durable mark of the refused retransmission at its position, and every
+/// position keeps its ceiling, the retransmission's commit too, after the
+/// rebuild, the next apply and a restart; the neighbouring Schema tree is
+/// left as it was. The checkpoint is taken after the enrollment and before
+/// the first binding, so both proposals with that id are replayed. The
+/// rebuild's filter of repeated proposals dropped it unmarked and left its
+/// commit out of the ledger.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_rebuild_decides_a_retransmitted_bound_proposal_as_its_apply_did() {
     use openraft::entry::RaftEntry;
@@ -1525,16 +1536,16 @@ async fn a_rebuild_decides_a_retransmitted_bound_proposal_as_its_apply_did() {
     let first = vec![
         Entry::new_membership(log_id(1, 0), membership),
         bound_entry(1, 900, 1_000, 0),
-        bound_entry(2, 901, 2_000, 7),
     ];
     append_durable(&mut log, first.clone()).await;
     apply_entries(&mut sm, first).await;
     let ckpt_root = tempfile::tempdir().unwrap();
     let ckpt = ckpt_root.path().join("c");
     checkpoint_off_runtime(&engine, &ckpt).await;
-    // Another intent for the same operation, same id and size: the binding
-    // refuses it and marks the unit.
+    // The first binding, then another intent for the same operation with the
+    // same id and size: the binding refuses that one and marks the unit.
     let later = vec![
+        bound_entry(2, 901, 2_000, 7),
         bound_entry(3, 901, 3_000, 8),
         two_tree_merge_entry(4, 4_000),
     ];
@@ -1555,9 +1566,28 @@ async fn a_rebuild_decides_a_retransmitted_bound_proposal_as_its_apply_did() {
     );
     let rows = schema_rows(&engine);
     assert_eq!(ceilings_of(&engine, 4), [0, 1_000, 2_000, 3_000, 4_000]);
+    // Both proposals with id 901, at entries 2 and 3, lie in the range the
+    // rebuild replays: the checkpoint's deployment tree stands before them.
+    let base = {
+        let engine = Arc::clone(&engine);
+        let ckpt = ckpt.clone();
+        tokio::task::spawn_blocking(move || {
+            engine
+                .checkpoint_raft_partition(&ckpt, Partition::Deployment)
+                .expect("checkpoint")
+                .1
+                .base_next()
+        })
+        .await
+        .expect("checkpoint task")
+    };
+    assert!(
+        base <= 2,
+        "the checkpoint holds entry 2 (replay from {base})"
+    );
 
-    rebuild_schema(&engine, log.oplog_handle(), &ckpt).await;
-    assert_eq!(schema_rows(&engine), rows, "the rebuilt Schema rows");
+    rebuild(&engine, log.oplog_handle(), &ckpt, Partition::Deployment).await;
+    assert_eq!(schema_rows(&engine), rows, "the neighbouring Schema rows");
     assert!(marked(&engine), "the rebuild kept the mark");
     assert_eq!(
         ceilings_of(&engine, 4),
@@ -1608,13 +1638,18 @@ fn open_dir(dir: &std::path::Path) -> Arc<StorageEngine> {
     )
 }
 
-/// Rebuild the Schema tree of `engine` from the checkpoint at `ckpt` and the
+/// Rebuild `partition` of `engine` from the checkpoint at `ckpt` and the
 /// log `oplog`.
-async fn rebuild_schema(engine: &Arc<StorageEngine>, oplog: RaftLogHandle, ckpt: &std::path::Path) {
+async fn rebuild(
+    engine: &Arc<StorageEngine>,
+    oplog: RaftLogHandle,
+    ckpt: &std::path::Path,
+    partition: Partition,
+) {
     let engine = Arc::clone(engine);
     let ckpt = ckpt.to_path_buf();
     tokio::task::spawn_blocking(move || {
-        rebuild_partition_from_checkpoint(&engine, &oplog, &ckpt, Partition::Schema)
+        rebuild_partition_from_checkpoint(&engine, &oplog, &ckpt, partition)
     })
     .await
     .expect("rebuild task")
