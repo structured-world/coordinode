@@ -58,6 +58,7 @@
 //! Note: label-based server-side filtering is not yet supported because node
 //! keys do not embed the label. Client-side filtering is recommended.
 
+use std::borrow::Cow;
 use std::path::PathBuf;
 
 use crate::error::{StorageError, StorageResult};
@@ -430,16 +431,20 @@ impl OplogTailer {
 ///
 /// A unit whose operation binding `decisions` does not decide.
 fn effective_entry(
-    entry: OplogEntry,
+    mut entry: OplogEntry,
     decisions: Option<crate::oplog::convert::UnitDecisions<'_>>,
     filters: &CdcFilters,
 ) -> StorageResult<Option<OplogEntry>> {
-    let ops = expand_units_decided(&entry.ops, entry.index, decisions)?.into_owned();
-    if passes_filter(&entry, &ops, filters) {
-        Ok(Some(OplogEntry { ops, ..entry }))
-    } else {
-        Ok(None)
+    // An entry without unit frames is delivered as it is, its operations not
+    // copied.
+    let expanded = match expand_units_decided(&entry.ops, entry.index, decisions)? {
+        Cow::Borrowed(_) => None,
+        Cow::Owned(ops) => Some(ops),
+    };
+    if let Some(ops) = expanded {
+        entry.ops = ops;
     }
+    Ok(passes_filter(&entry, &entry.ops, filters).then_some(entry))
 }
 
 /// Every segment in `oplog_dirs`, as `(first index, path)` ascending.
