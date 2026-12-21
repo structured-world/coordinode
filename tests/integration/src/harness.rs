@@ -1244,7 +1244,9 @@ pub async fn start_cluster_member_expecting_refusal_with_env(
         port,
         peer_ports,
         deployment: deployment.as_deref(),
-        settings: "",
+        // The refusal under test comes after the access choice, as on every
+        // stand of this harness.
+        settings: StandAccess::Trusted.line(),
         valid_until: None,
     });
     let bin = binary_path();
