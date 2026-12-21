@@ -648,25 +648,11 @@ fn restore_binary<R: Read>(
     reader: &mut R,
     force: bool,
 ) -> Result<(), RestoreError> {
-    let storage = |e: coordinode_storage::error::StorageError| RestoreError::Storage(e.to_string());
+    let storage = storage_error;
     let mut adopted = false;
-    let mut len_buf = [0u8; 4];
     let mut entries = 0u64;
 
-    loop {
-        match reader.read_exact(&mut len_buf) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
-            Err(e) => return Err(RestoreError::Io(e)),
-        }
-
-        let entry_len = u32::from_le_bytes(len_buf) as usize;
-        let mut entry_buf = vec![0u8; entry_len];
-        reader.read_exact(&mut entry_buf)?;
-
-        let entry: BackupEntry = rmp_serde::from_slice(&entry_buf)
-            .map_err(|e| RestoreError::Deserialization(e.to_string()))?;
-
+    while let Some(entry) = read_binary_entry(reader)? {
         // The manifest must lead the dump. Any other first entry means a
         // pre-versioned or corrupt file; reject unless forced.
         let first_entry = entries == 0;
@@ -684,29 +670,14 @@ fn restore_binary<R: Read>(
                 format_version,
                 producer,
                 schema_fingerprint,
-            } => {
-                // An older dump is refused before any record of it is read:
-                // its records are laid out for a format this build does not
-                // read, and no conversion exists, so not even a forced
-                // restore may interpret them.
-                if format_version < super::export::BINARY_FORMAT_VERSION {
-                    return Err(RestoreError::IncompatibleVersion(format!(
-                        "dump format v{format_version} from {producer} is older than supported \
-                         v{}; restore it with the release that wrote it and export a logical \
-                         dump (json or cypher), which this build reads",
-                        super::export::BINARY_FORMAT_VERSION
-                    )));
-                }
-                // The rest is checked after the survey, once the load knows
-                // whether it resumes its own interrupted run.
-                if let Some(survey) = load.survey.as_mut() {
-                    survey.manifest = Some(Manifest {
-                        format_version,
-                        producer,
-                        schema_fingerprint,
-                    });
-                }
-            }
+            } => restore_manifest(
+                load,
+                Manifest {
+                    format_version,
+                    producer,
+                    schema_fingerprint,
+                },
+            )?,
             BackupEntry::Interner(data) => {
                 let bindings = FieldInterner::from_bytes(&data)
                     .map_err(|e| RestoreError::Deserialization(e.to_string()))?;
@@ -725,28 +696,7 @@ fn restore_binary<R: Read>(
                         .into(),
                 ));
             }
-            BackupEntry::Node { key, value } => {
-                if load.writes() {
-                    // A node's own record, or a version of a temporal node
-                    // into its timeline.
-                    load.stage(|_, txn| {
-                        txn.put(Partition::of_node_row(&key), &key, &value)
-                            .map_err(storage)
-                    })?;
-                    load.stats.nodes += 1;
-                } else {
-                    let (shard, id) = decode_node_key(&key)
-                        .or_else(|| {
-                            decode_temporal_node_key(&key).map(|(shard, id, _)| (shard, id))
-                        })
-                        .ok_or_else(|| {
-                            RestoreError::InvalidFormat(
-                                "the dump holds a malformed node key".into(),
-                            )
-                        })?;
-                    load.check_node(shard, id)?;
-                }
-            }
+            BackupEntry::Node { key, value } => restore_node(load, &key, &value)?,
             BackupEntry::Adj { key, value } => {
                 if load.writes() {
                     // A whole posting list: it replaces what the key held.
@@ -764,44 +714,114 @@ fn restore_binary<R: Read>(
                     })?;
                 }
             }
-            BackupEntry::Schema { key, value } => {
-                use coordinode_modality::{
-                    DuplicateRepairRecord, IndexBuildRecord, IndexDefinition, IndexIntegrityRecord,
-                    IndexType,
-                };
-                // The source catalog's bookkeeping names its own identities,
-                // builds and checks: an index is recreated in the target's
-                // catalog instead, and the built-in label lookup is the
-                // target's own.
-                let bookkeeping = key.as_slice() == IndexDefinition::ALLOCATOR_KEY
-                    || key.as_slice() == IndexDefinition::LABEL_LOOKUP_KEY
-                    || key.starts_with(IndexDefinition::NAME_PREFIX)
-                    || key.starts_with(IndexBuildRecord::PREFIX)
-                    || key.starts_with(IndexIntegrityRecord::PREFIX)
-                    || key.starts_with(DuplicateRepairRecord::PREFIX);
-                if bookkeeping {
-                    continue;
-                }
-                if key.starts_with(IndexDefinition::SCHEMA_PREFIX) {
-                    let def: IndexDefinition = rmp_serde::from_slice(&value)
-                        .map_err(|e| RestoreError::Deserialization(format!("index: {e}")))?;
-                    if def.index_type != IndexType::Labels && restore_index(load, def.descriptor)? {
-                        load.stats.schema_entries += 1;
-                    }
-                    continue;
-                }
-                if load.writes() {
-                    load.stage(|_, txn| {
-                        txn.put(Partition::Schema, &key, &value).map_err(storage)?;
-                        // A definition changed: attempts that evaluated
-                        // predicates under the old one are judged again.
-                        txn.note_schema_change();
-                        Ok(())
-                    })?;
-                    load.stats.schema_entries += 1;
-                }
-            }
+            BackupEntry::Schema { key, value } => restore_schema_entry(load, &key, &value)?,
         }
+    }
+    Ok(())
+}
+
+fn storage_error(e: coordinode_storage::error::StorageError) -> RestoreError {
+    RestoreError::Storage(e.to_string())
+}
+
+/// The next length-prefixed MessagePack entry of a binary dump, `None` at
+/// its end.
+fn read_binary_entry<R: Read>(reader: &mut R) -> Result<Option<BackupEntry>, RestoreError> {
+    let mut len_buf = [0u8; 4];
+    match reader.read_exact(&mut len_buf) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(e) => return Err(RestoreError::Io(e)),
+    }
+    let entry_len = u32::from_le_bytes(len_buf) as usize;
+    let mut entry_buf = vec![0u8; entry_len];
+    reader.read_exact(&mut entry_buf)?;
+    rmp_serde::from_slice(&entry_buf)
+        .map(Some)
+        .map_err(|e| RestoreError::Deserialization(e.to_string()))
+}
+
+/// A binary dump's manifest: an older format is refused here, the rest is
+/// kept for the check after the survey.
+fn restore_manifest(load: &mut Load<'_, '_>, manifest: Manifest) -> Result<(), RestoreError> {
+    // An older dump is refused before any record of it is read: its records
+    // are laid out for a format this build does not read, and no conversion
+    // exists, so not even a forced restore may interpret them.
+    if manifest.format_version < super::export::BINARY_FORMAT_VERSION {
+        return Err(RestoreError::IncompatibleVersion(format!(
+            "dump format v{} from {} is older than supported v{}; restore it with the release \
+             that wrote it and export a logical dump (json or cypher), which this build reads",
+            manifest.format_version,
+            manifest.producer,
+            super::export::BINARY_FORMAT_VERSION
+        )));
+    }
+    // The rest is checked after the survey, once the load knows whether it
+    // resumes its own interrupted run.
+    if let Some(survey) = load.survey.as_mut() {
+        survey.manifest = Some(manifest);
+    }
+    Ok(())
+}
+
+/// A node's own record, or a version of a temporal node into its timeline;
+/// a survey checks its key instead.
+fn restore_node(load: &mut Load<'_, '_>, key: &[u8], value: &[u8]) -> Result<(), RestoreError> {
+    if load.writes() {
+        load.stage(|_, txn| {
+            txn.put(Partition::of_node_row(key), key, value)
+                .map_err(storage_error)
+        })?;
+        load.stats.nodes += 1;
+        return Ok(());
+    }
+    let (shard, id) = decode_node_key(key)
+        .or_else(|| decode_temporal_node_key(key).map(|(shard, id, _)| (shard, id)))
+        .ok_or_else(|| RestoreError::InvalidFormat("the dump holds a malformed node key".into()))?;
+    load.check_node(shard, id)
+}
+
+/// A schema record of the dump: the source catalog's bookkeeping is left
+/// out, an index is recreated in the target's catalog, and the rest is
+/// written as it is.
+fn restore_schema_entry(
+    load: &mut Load<'_, '_>,
+    key: &[u8],
+    value: &[u8],
+) -> Result<(), RestoreError> {
+    use coordinode_modality::{
+        DuplicateRepairRecord, IndexBuildRecord, IndexDefinition, IndexIntegrityRecord, IndexType,
+    };
+    // The source catalog's bookkeeping names its own identities, builds and
+    // checks: an index is recreated in the target's catalog instead, and the
+    // built-in label lookup is the target's own.
+    let bookkeeping = key == IndexDefinition::ALLOCATOR_KEY
+        || key == IndexDefinition::LABEL_LOOKUP_KEY
+        || key.starts_with(IndexDefinition::NAME_PREFIX)
+        || key.starts_with(IndexBuildRecord::PREFIX)
+        || key.starts_with(IndexIntegrityRecord::PREFIX)
+        || key.starts_with(DuplicateRepairRecord::PREFIX);
+    if bookkeeping {
+        return Ok(());
+    }
+    if key.starts_with(IndexDefinition::SCHEMA_PREFIX) {
+        let def: IndexDefinition = rmp_serde::from_slice(value)
+            .map_err(|e| RestoreError::Deserialization(format!("index: {e}")))?;
+        if def.index_type != IndexType::Labels && restore_index(load, def.descriptor)? {
+            load.stats.schema_entries += 1;
+        }
+        return Ok(());
+    }
+    if load.writes() {
+        load.stage(|_, txn| {
+            txn.put(Partition::Schema, key, value)
+                .map_err(storage_error)?;
+            // A definition changed: attempts that evaluated predicates under
+            // the old one are judged again.
+            txn.note_schema_change();
+            Ok(())
+        })?;
+        load.stats.schema_entries += 1;
     }
     Ok(())
 }
