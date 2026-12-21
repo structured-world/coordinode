@@ -356,73 +356,112 @@ impl Worker {
         for def in &definitions {
             let (in_force, candidate) = self.interpretations(&def.label, snapshot)?;
             for property in &def.properties {
-                let Some((held, revision)) = self.registry.held_at(&def.label, property) else {
-                    continue;
-                };
-                let base_holds = held.base.as_ref() == Some(&in_force);
-                if candidate != in_force {
-                    // A change is certified: the index keeps both.
-                    let revision = if base_holds {
-                        revision
-                    } else {
-                        // Rebuilt under the facts in force, it follows the
-                        // change in this same pass: nothing else wakes the
-                        // worker for it, and the change waits for it.
-                        self.rebuild_plain(def, property, &interner)?;
-                        match self.registry.held_at(&def.label, property) {
-                            Some((rebuilt, revision))
-                                if rebuilt.base.as_ref() == Some(&in_force) =>
-                            {
-                                revision
-                            }
-                            _ => continue,
-                        }
-                    };
-                    if held.candidate != Some((candidate.clone(), true)) || !base_holds {
-                        self.prepare(def, property, (&in_force, &candidate), revision, &interner)?;
-                    }
-                    continue;
-                }
-                match held.candidate {
-                    None if base_holds => {}
-                    // The change the index followed was put in force.
-                    Some((followed, true)) if followed == in_force => {
-                        self.settle(def, property, (true, &in_force), revision)?;
-                    }
-                    // It was withdrawn: the facts the index's base holds stay.
-                    Some(_) if base_holds => {
-                        self.settle(def, property, (false, &in_force), revision)?;
-                    }
-                    // The index holds facts the catalog has left, as on a
-                    // member that applied the change before following it:
-                    // it follows the change to the facts now in force from
-                    // what it holds, refusing their readers as not ready
-                    // rather than answering them from the store, and
-                    // settles it in the same pass.
-                    _ => match held.base.clone() {
-                        // Built while the label had no identity, the index
-                        // holds no document: its label gaining one (its
-                        // first node) is no change to follow, and readers
-                        // are answered from the store while it is written
-                        // afresh.
-                        Some(None) => self.rebuild_plain(def, property, &interner)?,
-                        Some(base) => {
-                            self.prepare(def, property, (&base, &in_force), revision, &interner)?;
-                            if let Some((followed, revision)) =
-                                self.registry.held_at(&def.label, property)
-                                && followed.candidate == Some((in_force.clone(), true))
-                            {
-                                self.settle(def, property, (true, &in_force), revision)?;
-                            }
-                        }
-                        // The index holds nothing whole: it is written
-                        // afresh.
-                        None => self.rebuild_plain(def, property, &interner)?,
-                    },
-                }
+                self.sync_property(def, property, (&in_force, &candidate), &interner)?;
             }
         }
         Ok(())
+    }
+
+    /// Bring `def`'s index of `property` in line with the interpretations in
+    /// force and certified; an index the registry does not hold is left.
+    fn sync_property(
+        &self,
+        def: &coordinode_query::index::IndexDefinition,
+        property: &str,
+        (in_force, candidate): (&Option<LabelCarriers>, &Option<LabelCarriers>),
+        interner: &coordinode_core::graph::intern::FieldInterner,
+    ) -> Result<(), String> {
+        let Some((held, revision)) = self.registry.held_at(&def.label, property) else {
+            return Ok(());
+        };
+        if candidate != in_force {
+            return self.follow_candidate(
+                def,
+                property,
+                &held,
+                revision,
+                (in_force, candidate),
+                interner,
+            );
+        }
+        self.settle_or_rebuild(def, property, &held, revision, in_force, interner)
+    }
+
+    /// A change is certified: the index keeps the documents of both the
+    /// interpretation in force and the candidate.
+    fn follow_candidate(
+        &self,
+        def: &coordinode_query::index::IndexDefinition,
+        property: &str,
+        held: &Held,
+        revision: u64,
+        (in_force, candidate): (&Option<LabelCarriers>, &Option<LabelCarriers>),
+        interner: &coordinode_core::graph::intern::FieldInterner,
+    ) -> Result<(), String> {
+        let base_holds = held.base.as_ref() == Some(in_force);
+        let revision = if base_holds {
+            revision
+        } else {
+            // Rebuilt under the facts in force, it follows the change in
+            // this same pass: nothing else wakes the worker for it, and the
+            // change waits for it.
+            self.rebuild_plain(def, property, interner)?;
+            match self.registry.held_at(&def.label, property) {
+                Some((rebuilt, revision)) if rebuilt.base.as_ref() == Some(in_force) => revision,
+                _ => return Ok(()),
+            }
+        };
+        if held.candidate != Some((candidate.clone(), true)) || !base_holds {
+            self.prepare(def, property, (in_force, candidate), revision, interner)?;
+        }
+        Ok(())
+    }
+
+    /// No change is certified: one the index followed is settled as put in
+    /// force or withdrawn, and an index holding facts the catalog has left
+    /// follows them to the facts in force or is written afresh.
+    fn settle_or_rebuild(
+        &self,
+        def: &coordinode_query::index::IndexDefinition,
+        property: &str,
+        held: &Held,
+        revision: u64,
+        in_force: &Option<LabelCarriers>,
+        interner: &coordinode_core::graph::intern::FieldInterner,
+    ) -> Result<(), String> {
+        let base_holds = held.base.as_ref() == Some(in_force);
+        match &held.candidate {
+            None if base_holds => Ok(()),
+            // The change the index followed was put in force.
+            Some((followed, true)) if followed == in_force => {
+                self.settle(def, property, (true, in_force), revision)
+            }
+            // It was withdrawn: the facts the index's base holds stay.
+            Some(_) if base_holds => self.settle(def, property, (false, in_force), revision),
+            // The index holds facts the catalog has left, as on a member
+            // that applied the change before following it: it follows the
+            // change to the facts now in force from what it holds, refusing
+            // their readers as not ready rather than answering them from the
+            // store, and settles it in the same pass.
+            _ => match held.base.clone() {
+                // Built while the label had no identity, the index holds no
+                // document: its label gaining one (its first node) is no
+                // change to follow, and readers are answered from the store
+                // while it is written afresh.
+                Some(None) => self.rebuild_plain(def, property, interner),
+                Some(base) => {
+                    self.prepare(def, property, (&base, in_force), revision, interner)?;
+                    if let Some((followed, revision)) = self.registry.held_at(&def.label, property)
+                        && followed.candidate == Some((in_force.clone(), true))
+                    {
+                        self.settle(def, property, (true, in_force), revision)?;
+                    }
+                    Ok(())
+                }
+                // The index holds nothing whole: it is written afresh.
+                None => self.rebuild_plain(def, property, interner),
+            },
+        }
     }
 
     /// Rebuild `def`'s index of `property` from the store under the facts in
