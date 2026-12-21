@@ -7,7 +7,24 @@ use coordinode_core::graph::types::Value;
 use pest::Parser;
 use pest::iterators::{Pair, Pairs};
 
-use super::ast::*;
+use super::ast::{
+    AlterIndexClause, AlterLabelClause, AlterLabelHistoryClause, AlterNodeTypeImpliesClause,
+    AlterTriggerAction, AlterTriggerClause, AttachDocumentClause, BinaryOperator, CallClause,
+    CallSubqueryClause, CallYield, Clause, CloneNodeClause, CreateClause, CreateConstraintClause,
+    CreateEdgeTypeClause, CreateEncryptedIndexClause, CreateIndexClause, CreateNodeTypeClause,
+    CreateTableClause, CreateTextIndexClause, CreateTriggerClause, CreateVectorIndexClause,
+    DeleteClause, DetachDocumentClause, Direction, DropConstraintClause, DropEncryptedIndexClause,
+    DropIndexClause, DropTableClause, DropTextIndexClause, DropTriggerClause,
+    DropVectorIndexClause, EdgeFromSource, EdgePropertyDecl, Expr, ForeachClause,
+    IndexMaintenanceChoice, LengthBound, ListPredicateKind, MapProjectionItem, MatchClause,
+    MergeClause, MergeNodesClause, MergeNodesConflictStrategy, MergeNodesDuplicateStrategy,
+    NamespaceClause, NamespaceStorageClause, NodePattern, OnErrorPolicy, Pattern, PatternElement,
+    ProfileChoice, Query, QueryHint, RedirectDirection, RedirectEdgesClause, ReindexClause,
+    RelationshipPattern, RemoveItem, ReturnClause, ReturnItem, RetypeNodeClause, SetItem, SortItem,
+    StringOp, TableColumnDecl, TableStorageLayout, TextIndexFieldSpec, TransferEdgesEndpoints,
+    TransferEdgesSpec, TriggerEvents, TriggerTarget, TriggerTiming, UnaryOperator, UnionBranch,
+    UnwindClause, UpsertClause, ViolationMode, WithClause, YieldItem,
+};
 use super::errors::{ErrorSpan, ParseError};
 
 mod access;

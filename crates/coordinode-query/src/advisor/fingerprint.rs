@@ -6,7 +6,11 @@
 
 use sha2::{Digest, Sha256};
 
-use crate::cypher::ast::*;
+use crate::cypher::ast::{
+    BinaryOperator, Clause, Direction, Expr, ListPredicateKind, MapProjectionItem, Pattern,
+    PatternElement, Query, RedirectDirection, RemoveItem, ReturnItem, SetItem, StringOp,
+    TableStorageLayout, UnaryOperator,
+};
 
 /// Normalize an AST query into a canonical string with literals replaced by `$`.
 ///

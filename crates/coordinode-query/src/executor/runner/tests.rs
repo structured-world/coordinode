@@ -1,5 +1,6 @@
 use super::*;
 use crate::cypher::ast::{BinaryOperator, Expr};
+use crate::planner::logical::ProjectItem;
 // Adjacency key encoders are no longer used by production code in this
 // module (the typed EdgeStore wrappers own them) — only test fixtures
 // that plant/inspect raw adj posting lists need them.

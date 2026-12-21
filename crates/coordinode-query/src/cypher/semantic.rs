@@ -10,7 +10,11 @@ use std::collections::HashMap;
 
 use coordinode_core::schema::definition::{EdgeTypeSchema, LabelSchema};
 
-use super::ast::*;
+use super::ast::{
+    CallYield, Clause, CreateClause, DeleteClause, Expr, MapProjectionItem, MatchClause,
+    MergeClause, MergeNodesConflictStrategy, Pattern, PatternElement, Query, RemoveItem,
+    ReturnClause, SetItem, UnwindClause, UpsertClause, WithClause,
+};
 use crate::plan::TRANSFER_EDGE_VARIABLE;
 
 /// Semantic analysis error.
