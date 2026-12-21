@@ -14,6 +14,7 @@ use tempfile::TempDir;
 use super::{PowerRig, durable_cfg};
 use crate::engine::core::StorageEngine;
 use crate::engine::partition::Partition;
+use crate::engine::scope::TreeId;
 
 /// Apply Raft entry `index` committing at `ts` as the state machine does:
 /// its commit, the closure records it plans, then the plan installed.

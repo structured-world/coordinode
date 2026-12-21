@@ -10,7 +10,6 @@ use coordinode_core::graph::edge::PostingList;
 use coordinode_core::graph::node::NodeRecord;
 use coordinode_core::graph::types::Value;
 use coordinode_core::schema::label_id::LabelId;
-use coordinode_core::txn::proposal::Mutation;
 use tempfile::TempDir;
 
 /// The labels the records below store: the merge carries them through

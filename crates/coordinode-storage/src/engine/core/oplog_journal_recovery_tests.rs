@@ -22,7 +22,7 @@ use crate::engine::config::{Durability, EndpointConfig, Media, StorageConfig, Ti
 use crate::engine::partition::Partition;
 use crate::engine::scope::NamespaceId;
 use crate::error::{StorageError, StorageResult};
-use coordinode_core::txn::write_concern::{Journal, WriteConcern};
+use coordinode_core::txn::write_concern::Journal;
 
 mod records_transfer;
 

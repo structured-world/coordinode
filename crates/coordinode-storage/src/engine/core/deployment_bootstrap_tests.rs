@@ -19,6 +19,7 @@ use crate::engine::scope::TreeId;
 use crate::error::{StorageError, StorageResult};
 use coordinode_core::txn::proposal::{Mutation, PartitionId};
 use coordinode_core::txn::timestamp::TimestampOracle;
+use lsm_tree::AbstractTree;
 
 fn endpoint(id: &str, dir: &Path, tier: Tier) -> EndpointConfig {
     EndpointConfig::new(id, dir, Media::Hdd, Durability::Durable, tier)
