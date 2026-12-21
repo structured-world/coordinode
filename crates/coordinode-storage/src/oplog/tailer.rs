@@ -170,6 +170,32 @@ struct SegmentCursor {
     offset: u64,
 }
 
+impl SegmentCursor {
+    /// The end of a read `error` stopped: a truncation rewrote the segment,
+    /// or a purge took it, since the cursor was set or while it was read.
+    fn unreadable(&self, error: &StorageError) -> SegmentEnd {
+        tracing::debug!(
+            segment = %self.path.display(),
+            error = %error,
+            "segment not readable; the read resumes here"
+        );
+        SegmentEnd::Unreadable
+    }
+}
+
+/// How reading one segment ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SegmentEnd {
+    /// At the end of its complete frames.
+    Complete,
+    /// The page is full, or the segment reaches the read's limit.
+    Full,
+    /// It does not continue where the cursor expects: it was rewritten.
+    Stale,
+    /// It cannot be read now.
+    Unreadable,
+}
+
 impl OplogTailer {
     /// Create a new tailer over the segments in `oplog_dirs`, starting from
     /// `token`.
@@ -248,117 +274,8 @@ impl OplogTailer {
                 }
                 located = true;
             }
-            let Some(cursor) = self.cursor.as_mut() else {
-                break;
-            };
-            // Frame by frame from the cursor, up to the page's last entry: a
-            // page costs its entries, not the rest of the segment. A segment
-            // being written is read up to its last complete frame, the crc
-            // framing makes that safe.
-            let mut frames = match FrameCursor::open_at(&cursor.path, cursor.offset) {
-                Ok(frames) => frames,
-                Err(e) => {
-                    // Rewritten by a truncation, or purged, since the cursor
-                    // was set: resolve the position again rather than skip.
-                    tracing::debug!(
-                        segment = %cursor.path.display(),
-                        error = %e,
-                        "segment not readable; the read resumes here"
-                    );
-                    self.cursor = None;
-                    if located {
-                        break;
-                    }
-                    continue;
-                }
-            };
-            let mut reached = false;
-            let mut stale = false;
-            let mut full = false;
-            let mut unreadable = false;
-            loop {
-                let index = match frames.peek() {
-                    Ok(Peeked::Frame { index, .. }) => index,
-                    // The end of the complete frames.
-                    Ok(Peeked::End) => break,
-                    Err(e) => {
-                        tracing::debug!(
-                            segment = %cursor.path.display(),
-                            error = %e,
-                            "segment not readable; the read resumes here"
-                        );
-                        unreadable = true;
-                        break;
-                    }
-                };
-                if index < self.next {
-                    // Read before: passed without its payload.
-                    frames.skip();
-                    cursor.offset = frames.at();
-                    continue;
-                }
-                if index > self.next {
-                    // The segment does not continue where the cursor expects:
-                    // it was rewritten.
-                    stale = true;
-                    break;
-                }
-                if index >= until || result.len() >= max_entries {
-                    full = true;
-                    break;
-                }
-                let payload = match frames.read_payload() {
-                    Ok(Some(payload)) => payload,
-                    // A checksum that fails ends the complete frames.
-                    Ok(None) => break,
-                    Err(e) => {
-                        tracing::debug!(
-                            segment = %cursor.path.display(),
-                            error = %e,
-                            "segment not readable; the read resumes here"
-                        );
-                        unreadable = true;
-                        break;
-                    }
-                };
-                // A frame that does not decode ends the complete frames.
-                let Ok(mut entry) = OplogEntry::decode(&payload) else {
-                    break;
-                };
-                cursor.offset = frames.at();
-                self.next = entry.index + 1;
-                self.held = true;
-                reached = true;
-                // A reader sees the operations a unit frame encodes, and
-                // none of a unit that took no effect; one keeping frames sees
-                // the entry as stored.
-                let ops = if self.keep_frames {
-                    std::mem::take(&mut entry.ops)
-                } else {
-                    expand_units_decided(&entry.ops, entry.index, self.decisions.as_deref())?
-                        .into_owned()
-                };
-                if self.keep_frames || passes_filter(&entry, &ops, filters) {
-                    let token = ResumeToken {
-                        shard_id: self.shard_id,
-                        segment_id: cursor.first_index,
-                        entry_offset: self.next - cursor.first_index,
-                    };
-                    result.push((OplogEntry { ops, ..entry }, token));
-                }
-            }
-            if unreadable {
-                // Rewritten by a truncation, or purged, while it was read:
-                // resolve the position again rather than skip, once a call.
-                self.cursor = None;
-                if reached {
-                    located = false;
-                } else if located {
-                    break;
-                }
-                continue;
-            }
-            if full {
+            let (end, reached) = self.read_segment(&mut result, max_entries, filters, until)?;
+            if end == SegmentEnd::Full {
                 break;
             }
             if reached {
@@ -366,9 +283,10 @@ impl OplogTailer {
                 // for the following segment.
                 located = false;
             }
-            if stale || !reached {
+            if end != SegmentEnd::Complete || !reached {
                 // `next` is applied, so some segment holds it: the log moved
-                // on to a newer segment, or this one was rewritten.
+                // on to a newer segment, or this one was rewritten or purged.
+                // Resolve the position again rather than skip.
                 self.cursor = None;
                 if located {
                     break;
@@ -379,6 +297,82 @@ impl OplogTailer {
     }
 
     // ── private ───────────────────────────────────────────────────────────────
+
+    /// Read the cursor's segment on into `result`, up to `max_entries` in it
+    /// and below log index `until`: how the read ended, and whether it read
+    /// an entry.
+    ///
+    /// Frame by frame from the cursor, up to the page's last entry: a page
+    /// costs its entries, not the rest of the segment. A segment being
+    /// written is read up to its last complete frame, the crc framing makes
+    /// that safe.
+    ///
+    /// # Errors
+    ///
+    /// A unit whose operation binding nothing decided.
+    fn read_segment(
+        &mut self,
+        result: &mut Vec<(OplogEntry, ResumeToken)>,
+        max_entries: usize,
+        filters: &CdcFilters,
+        until: u64,
+    ) -> StorageResult<(SegmentEnd, bool)> {
+        let mut reached = false;
+        let Some(cursor) = self.cursor.as_mut() else {
+            return Ok((SegmentEnd::Complete, reached));
+        };
+        let mut frames = match FrameCursor::open_at(&cursor.path, cursor.offset) {
+            Ok(frames) => frames,
+            Err(e) => return Ok((cursor.unreadable(&e), reached)),
+        };
+        loop {
+            let index = match frames.peek() {
+                Ok(Peeked::Frame { index, .. }) => index,
+                // The end of the complete frames.
+                Ok(Peeked::End) => return Ok((SegmentEnd::Complete, reached)),
+                Err(e) => return Ok((cursor.unreadable(&e), reached)),
+            };
+            if index < self.next {
+                // Read before: passed without its payload.
+                frames.skip();
+                cursor.offset = frames.at();
+                continue;
+            }
+            if index > self.next {
+                return Ok((SegmentEnd::Stale, reached));
+            }
+            if index >= until || result.len() >= max_entries {
+                return Ok((SegmentEnd::Full, reached));
+            }
+            let payload = match frames.read_payload() {
+                Ok(Some(payload)) => payload,
+                // A checksum that fails ends the complete frames.
+                Ok(None) => return Ok((SegmentEnd::Complete, reached)),
+                Err(e) => return Ok((cursor.unreadable(&e), reached)),
+            };
+            // A frame that does not decode ends the complete frames.
+            let Ok(entry) = OplogEntry::decode(&payload) else {
+                return Ok((SegmentEnd::Complete, reached));
+            };
+            cursor.offset = frames.at();
+            self.next = entry.index + 1;
+            self.held = true;
+            reached = true;
+            let delivered = if self.keep_frames {
+                Some(entry)
+            } else {
+                effective_entry(entry, self.decisions.as_deref(), filters)?
+            };
+            if let Some(entry) = delivered {
+                let token = ResumeToken {
+                    shard_id: self.shard_id,
+                    segment_id: cursor.first_index,
+                    entry_offset: self.next - cursor.first_index,
+                };
+                result.push((entry, token));
+            }
+        }
+    }
 
     /// Point the cursor at the start of the segment holding `next`; `false`
     /// when there are no segments.
@@ -425,6 +419,26 @@ impl OplogTailer {
     /// List the segment files in every oplog directory, sorted by first_index.
     fn list_segments(&self) -> StorageResult<Vec<(u64, PathBuf)>> {
         list_segments(&self.oplog_dirs)
+    }
+}
+
+/// `entry` as a reader of effects gets it: the operations its unit frames
+/// encode, none of a unit `decisions` says took no effect; `None` when it
+/// does not pass `filters`.
+///
+/// # Errors
+///
+/// A unit whose operation binding `decisions` does not decide.
+fn effective_entry(
+    entry: OplogEntry,
+    decisions: Option<crate::oplog::convert::UnitDecisions<'_>>,
+    filters: &CdcFilters,
+) -> StorageResult<Option<OplogEntry>> {
+    let ops = expand_units_decided(&entry.ops, entry.index, decisions)?.into_owned();
+    if passes_filter(&entry, &ops, filters) {
+        Ok(Some(OplogEntry { ops, ..entry }))
+    } else {
+        Ok(None)
     }
 }
 
