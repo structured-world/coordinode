@@ -948,3 +948,110 @@ fn a_log_larger_than_the_target_reads_through_the_reader() {
         other => panic!("a frame past the reader's budget is the budget's, got {other:?}"),
     }
 }
+
+/// The first frame's payload and list of operations fit the room the store
+/// has left, its decoded units do not: the entry is decoded within its
+/// reader's budget and lent to it, the store holding nothing of it. A reader
+/// whose budget holds the frame but not its decoded units is refused as its
+/// budget's, holding nothing, and reads the same position once its budget
+/// suffices.
+#[test]
+fn an_entry_whose_units_outgrow_the_store_room_is_lent_to_its_reader() {
+    let data = tempfile::tempdir().unwrap();
+    let logs = tempfile::tempdir().unwrap();
+    let engine = open_engine(data.path());
+    let mut log = log_of(&engine, logs.path(), 100);
+    append(&mut log, 0..3, 1_000);
+    let dirs = vec![logs.path().to_path_buf()];
+
+    // The first frame's envelope, as a fill measures it.
+    let (_, holding) = crate::oplog::tailer::segment_holding(&dirs, 0).expect("segment");
+    let (_, path) = holding.expect("a segment holds entry 0");
+    let mut frames =
+        crate::oplog::segment::FrameCursor::open_at(&path, crate::oplog::segment::HEADER_SIZE)
+            .expect("frames");
+    let crate::oplog::segment::Peeked::Frame { len, index, ops } = frames.peek().expect("peek")
+    else {
+        panic!("the segment holds a frame");
+    };
+    assert_eq!(index, 0);
+    let envelope = len + ops * core::mem::size_of::<crate::oplog::OplogOpRef<'_>>() as u64;
+    drop(frames);
+    // Room for the envelope and the entry itself, none for its units.
+    engine.set_change_feed_cache_bytes(
+        usize::try_from(envelope).expect("small") + super::ENTRY_BYTES,
+    );
+    let decoded = engine.decoded_log(&dirs, None);
+
+    // One entry from 0, read with `limit` bytes of the reader's own budget.
+    let read_first = |limit: u64| {
+        let budget = QueryBudget::new(limit);
+        let mut charge = budget.empty_charge();
+        let mut reader = super::Reader {
+            budget: &budget,
+            charge: &mut charge,
+        };
+        decoded.read(&engine, 0, 3, 1, &mut reader)
+    };
+
+    let (entries, next) = read_first(64 << 20).expect("a reader with room reads");
+    assert_eq!(next, 1);
+    let [entry] = entries.as_slice() else {
+        panic!("one entry, got {}", entries.len());
+    };
+    assert_eq!(entry.index, 0);
+    assert_eq!(
+        entry
+            .units
+            .iter()
+            .map(|unit| unit.commit_ts)
+            .collect::<Vec<_>>(),
+        vec![1_000]
+    );
+    assert!(
+        entry._charge.is_none(),
+        "lent: charged to its reader, not to the store"
+    );
+    assert_eq!(
+        engine.change_feed_cache_bytes().1,
+        0,
+        "the store holds nothing of it"
+    );
+    drop(entries);
+
+    // The least reader budget that reads it; one byte less is refused while
+    // decoding, with room left for the frame itself.
+    let (mut short, mut enough) = (1u64, 64u64 << 20);
+    while enough - short > 1 {
+        let mid = short + (enough - short) / 2;
+        if read_first(mid).is_ok() {
+            enough = mid;
+        } else {
+            short = mid;
+        }
+    }
+    match read_first(short) {
+        Err(StorageError::Budget(coordinode_core::budget::BudgetStop::Memory {
+            requested,
+            used,
+            limit,
+        })) => {
+            assert_eq!(requested, envelope, "refused for the frame's entry");
+            assert!(
+                limit - used >= envelope,
+                "refused while decoding: {} bytes left held the frame of {envelope}",
+                limit - used
+            );
+        }
+        other => panic!("a budget short of the decoded units is the budget's, got {other:?}"),
+    }
+    assert_eq!(
+        engine.change_feed_cache_bytes().1,
+        0,
+        "a refused read holds nothing"
+    );
+    let (entries, next) = read_first(enough).expect("the same position with enough budget");
+    assert_eq!(next, 1);
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].index, 0);
+}
