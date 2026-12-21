@@ -95,13 +95,29 @@ fn effects_and_progress_commit_together_and_once() {
         "CREATE (:Person {name: 'a'}), (:Person {name: 'b'})",
     );
     let batch = read(&src, &start);
+    // What the feed carries: the source's two creations, as two node events,
+    // keyed as the mirror keys them.
+    let keys: Vec<String> = batch
+        .units
+        .iter()
+        .flat_map(|unit| &unit.events)
+        .filter_map(|event| match &event.target {
+            OwnedTarget::Node(key) => Some(format!("{key:02x?}")),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(keys.len(), 2, "the feed's node events: {batch:?}");
 
-    // The host fails after writing one effect: none of it lands.
+    // The host fails after writing its effects: none of them lands, and the
+    // failure is the host's own.
     let failed = dst.apply_changes("people", &batch, |tx, unit| {
         mirror(tx, unit)?;
         Err(DatabaseError::Other("the host stopped".into()))
     });
-    assert!(failed.is_err());
+    match failed {
+        Err(DatabaseError::Other(why)) if why == "the host stopped" => {}
+        other => panic!("the failed attempt ended as {other:?}"),
+    }
     assert_eq!(seen(&mut dst), 0);
     let progress = dst
         .projection_progress("people")
@@ -113,7 +129,32 @@ fn effects_and_progress_commit_together_and_once() {
     assert_eq!(applied.applied, batch.cursor);
     assert_eq!(applied.received, batch.cursor);
     assert!(!applied.has_staged());
-    assert_eq!(seen(&mut dst), 2);
+    // The progress as stored, read back, and the effects as a reader finds
+    // them: each key on its own, then every Seen node. A difference between
+    // them tells a lost effect from a read that misses it.
+    let stored = dst
+        .projection_progress("people")
+        .expect("read")
+        .expect("kept");
+    assert_eq!(stored.applied, batch.cursor, "the stored progress");
+    assert_eq!(stored.received, batch.cursor, "the stored progress");
+    let found = seen(&mut dst);
+    if found != 2 {
+        let by_key: Vec<(String, usize)> = keys
+            .iter()
+            .map(|key| {
+                let params = HashMap::from([("key".to_string(), Value::String(key.clone()))]);
+                let rows = dst
+                    .execute_cypher_with_params("MATCH (s:Seen {key: $key}) RETURN s", params)
+                    .expect("a lookup by key");
+                (key.clone(), rows.len())
+            })
+            .collect();
+        let all = dst
+            .execute_cypher("MATCH (s:Seen) RETURN s.key AS key")
+            .expect("every Seen node");
+        panic!("{found} Seen nodes after the apply; by key {by_key:?}; all {all:?}");
+    }
 
     // The same batch again: refused, nothing applied twice.
     let again = dst.apply_changes("people", &batch, mirror);

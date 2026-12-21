@@ -42,7 +42,7 @@ pub(crate) fn blocking<R>(f: impl FnOnce() -> R) -> R {
 ///   canonical code for "the resource is full").
 /// - A settled or foreign operation answers as its own reason.
 /// - A known caller lacking a right answers `PERMISSION_DENIED`,
-///   `ACCESS_REFUSED`, as a statement does ([`access_refused_status`]).
+///   `ACCESS_REFUSED`, as a statement does.
 /// - Every other variant answers `INTERNAL` with its description.
 pub fn db_err_to_status(context: &str, err: DatabaseError) -> Status {
     match &err {

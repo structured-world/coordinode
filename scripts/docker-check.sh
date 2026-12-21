@@ -92,11 +92,26 @@ docker run --rm "$IMAGE" version
 
 echo "==> the image chooses no client access"
 # Started as shipped, the server refuses to run until the operator names the
-# access, and says so.
-REFUSED="$(docker run --rm "$IMAGE" 2>&1 || true)"
-if [[ "$REFUSED" != *"client_access is not set"* ]]; then
-    echo "the image started without a chosen client access: $REFUSED" >&2
-    exit 1
+# access, and says so. A server that came up instead would run until the
+# container is removed, so the wait is bounded and the container is this
+# check's own, removed with the rest.
+UNCHOSEN_ID="$(docker create "$IMAGE")"
+CONTAINERS+=("$UNCHOSEN_ID")
+docker start "$UNCHOSEN_ID" >/dev/null
+for _ in $(seq 1 60); do
+    if [[ "$(docker inspect -f '{{.State.Running}}' "$UNCHOSEN_ID")" != "true" ]]; then
+        break
+    fi
+    sleep 1
+done
+if [[ "$(docker inspect -f '{{.State.Running}}' "$UNCHOSEN_ID")" == "true" ]]; then
+    fail "$UNCHOSEN_ID" "the image started without a chosen client access"
+fi
+if [[ "$(docker inspect -f '{{.State.ExitCode}}' "$UNCHOSEN_ID")" == "0" ]]; then
+    fail "$UNCHOSEN_ID" "the image exited cleanly without a chosen client access"
+fi
+if [[ "$(docker logs "$UNCHOSEN_ID" 2>&1)" != *"client_access is not set"* ]]; then
+    fail "$UNCHOSEN_ID" "the image refused to start for another reason"
 fi
 
 echo "==> the image's HEALTHCHECK"
