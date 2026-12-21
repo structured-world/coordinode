@@ -1048,6 +1048,92 @@ fn fills_of_two_segments_at_once_hold_no_more_than_the_target() {
     );
 }
 
+/// The target dropping to zero while a fill has decoded its page and not yet
+/// published it leaves nothing held once the reader lets go: the reader gets
+/// its entries and next position, the entries it holds stay charged while it
+/// does, and nothing stays charged after, with no later trim or read. A page
+/// published as held after the trim stayed charged past the target for good.
+#[test]
+fn a_page_published_after_the_target_dropped_is_not_held() {
+    let data = tempfile::tempdir().unwrap();
+    let logs = tempfile::tempdir().unwrap();
+    let engine = Arc::new(open_engine(data.path()));
+    let mut log = log_of(&engine, logs.path(), 100);
+    append(&mut log, 0..10, 1_000);
+    let dirs = vec![logs.path().to_path_buf()];
+    let decoded = engine.decoded_log(&dirs, None);
+    decoded.before_next_publish({
+        let engine = Arc::clone(&engine);
+        move || engine.set_change_feed_cache_bytes(0)
+    });
+
+    let budget = QueryBudget::new(64 << 20);
+    let mut charge = budget.empty_charge();
+    let mut reader = super::Reader {
+        budget: &budget,
+        charge: &mut charge,
+    };
+    let (entries, next) = decoded.read(&engine, 0, 10, 10, &mut reader).expect("read");
+    assert_eq!(next, 10);
+    assert_eq!(
+        entries
+            .iter()
+            .flat_map(|entry| entry.units.iter().map(|unit| unit.commit_ts))
+            .collect::<Vec<_>>(),
+        (0..10).map(|i| 1_000 + i).collect::<Vec<_>>()
+    );
+    assert_eq!(engine.change_feed_cache_bytes().0, 0, "the target dropped");
+    assert!(
+        engine.change_feed_cache_bytes().1 > 0,
+        "the entries the reader holds stay charged"
+    );
+    drop(entries);
+    drop(charge);
+    assert_eq!(
+        engine.change_feed_cache_bytes().1,
+        0,
+        "nothing stays charged once the reader lets go"
+    );
+}
+
+/// The target dropping to zero while a selection of a followed interest is
+/// made and not yet kept leaves nothing of it held once the read is done,
+/// while its follower still lives: the reader receives what a reader alone
+/// does, and nothing stays charged. A selection kept after the trim stayed
+/// charged past the target for as long as its follower lived.
+#[test]
+fn a_selection_kept_after_the_target_dropped_is_not_held() {
+    use crate::engine::change_feed::Interest;
+    let data = tempfile::tempdir().unwrap();
+    let logs = tempfile::tempdir().unwrap();
+    let engine = Arc::new(open_engine(data.path()));
+    let mut log = log_of(&engine, logs.path(), 100);
+    append_labelled(&mut log, 0..10);
+    let dirs = vec![logs.path().to_path_buf()];
+    let interest = Interest::new(labels(&[1]), None);
+    let alone = deliveries(&engine, &dirs, &interest, None, (0, 10), 10);
+    let decoded = engine.decoded_log(&dirs, None);
+    let follower = decoded.follow(&interest);
+    decoded.before_next_selection_publish({
+        let engine = Arc::clone(&engine);
+        move || engine.set_change_feed_cache_bytes(0)
+    });
+
+    let got = deliveries(&engine, &dirs, &interest, Some(&follower), (0, 10), 10);
+    assert_eq!(
+        got, alone,
+        "the follower's read receives what one alone does"
+    );
+    assert_eq!(engine.change_feed_cache_bytes().0, 0, "the target dropped");
+    // The follower lives on: its going would take the selections with it.
+    assert_eq!(
+        engine.change_feed_cache_bytes().1,
+        0,
+        "nothing stays charged while the follower lives"
+    );
+    drop(follower);
+}
+
 /// The first frame's payload and list of operations fit the room the store
 /// has left, its decoded units do not: the entry is decoded within its
 /// reader's budget and lent to it, the store holding nothing of it. A reader

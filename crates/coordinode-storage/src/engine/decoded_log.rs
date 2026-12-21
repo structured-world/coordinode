@@ -566,6 +566,10 @@ pub struct DecodedLog {
     /// happens to the log while a fill is late.
     #[cfg(test)]
     before_publish: LateHook,
+    /// Run once a selection ended and before it is kept: what happens to the
+    /// store while a selection is late.
+    #[cfg(test)]
+    before_selection_publish: LateHook,
     /// Run as each fill reaches the store's room for a frame.
     #[cfg(test)]
     charge_hook: ChargeHook,
@@ -631,6 +635,8 @@ impl DecodedLog {
             #[cfg(test)]
             before_publish: LateHook::default(),
             #[cfg(test)]
+            before_selection_publish: LateHook::default(),
+            #[cfg(test)]
             charge_hook: ChargeHook::default(),
         }
     }
@@ -654,6 +660,12 @@ impl DecodedLog {
     #[cfg(test)]
     fn before_next_publish(&self, late: impl FnOnce() + Send + 'static) {
         *self.before_publish.0.lock() = Some(Box::new(late));
+    }
+
+    /// Run `late` once the next selection ended, before it is kept.
+    #[cfg(test)]
+    fn before_next_selection_publish(&self, late: impl FnOnce() + Send + 'static) {
+        *self.before_selection_publish.0.lock() = Some(Box::new(late));
     }
 
     /// Make the next fill panic: of a selection when `selection`, of
@@ -831,6 +843,10 @@ impl DecodedLog {
                 Ok(selection) => Ok(selection.map(Arc::new)),
                 Err(e) => Err(e),
             };
+            #[cfg(test)]
+            if let Some(late) = self.before_selection_publish.0.lock().take() {
+                late();
+            }
             claim.done();
             {
                 let mut state = self.state.lock();
