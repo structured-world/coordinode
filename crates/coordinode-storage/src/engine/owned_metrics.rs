@@ -67,29 +67,27 @@ impl TableMetrics {
     /// while no table exists.
     pub fn render(&self, out: &mut String) {
         let series = self.series.lock();
-        // Each table with its labels: its namespace's id, then its name.
+        // Each table by its namespace and name, borrowed.
         let tables = || {
             series.iter().flat_map(|(namespace, tables)| {
-                let namespace = namespace.as_raw().to_string();
-                tables.iter().map(move |(table, s)| {
-                    (
-                        [("namespace", namespace.clone()), ("table", table.clone())],
-                        *s,
-                    )
-                })
+                tables
+                    .iter()
+                    .map(move |(table, s)| (Some(*namespace), table.as_str(), *s))
             })
         };
         push_family(
             out,
             "coordinode_storage_table_backpressure_tier",
             "Write-pressure tier of a STORAGE COLUMNAR table: 0 none, 1 slowdown, 2 stop.",
-            tables().map(|(labels, s)| (labels, u64::from(s.tier))),
+            "table",
+            tables().map(|(namespace, table, s)| (namespace, table, u64::from(s.tier))),
         );
         push_family(
             out,
             "coordinode_storage_table_compaction_debt_bytes",
             "Bytes compaction still owes a STORAGE COLUMNAR table's tree.",
-            tables().map(|(labels, s)| (labels, s.debt)),
+            "table",
+            tables().map(|(namespace, table, s)| (namespace, table, s.debt)),
         );
     }
 }
@@ -119,21 +117,24 @@ impl NodeCounts {
             out,
             "coordinode_graph_nodes_total",
             "Stored nodes per label.",
+            "label",
             series
                 .iter()
-                .map(|(label, count)| ([("label", label.clone())], *count)),
+                .map(|(label, count)| (None, label.as_str(), *count)),
         );
     }
 }
 
 /// Append one gauge family: its `HELP` and `TYPE` lines and a sample per
-/// `(labels, value)`, each label a `(name, value)` pair in the order given.
-/// Nothing at all for no samples, so no header is left without a sample.
-fn push_family<const N: usize>(
+/// `(namespace, name, value)`, labelled `namespace` by the namespace's id
+/// when the sample has one, then `label` by the name. Nothing at all for no
+/// samples, so no header is left without a sample.
+fn push_family<'a>(
     out: &mut String,
     name: &str,
     help: &str,
-    samples: impl Iterator<Item = ([(&'static str, String); N], u64)>,
+    label: &str,
+    samples: impl Iterator<Item = (Option<NamespaceId>, &'a str, u64)>,
 ) {
     let mut samples = samples.peekable();
     if samples.peek().is_none() {
@@ -146,21 +147,39 @@ fn push_family<const N: usize>(
         out.push_str(text);
         out.push('\n');
     }
-    for (labels, value) in samples {
+    for (namespace, value_of_label, value) in samples {
         out.push_str(name);
         out.push('{');
-        for (at, (label, value_of_label)) in labels.iter().enumerate() {
-            if at > 0 {
-                out.push(',');
-            }
-            out.push_str(label);
-            out.push_str("=\"");
-            push_label_value(out, value_of_label);
-            out.push('"');
+        if let Some(namespace) = namespace {
+            out.push_str("namespace=\"");
+            push_decimal(out, namespace.as_raw());
+            out.push_str("\",");
         }
-        out.push_str("} ");
-        out.push_str(&value.to_string());
+        out.push_str(label);
+        out.push_str("=\"");
+        push_label_value(out, value_of_label);
+        out.push_str("\"} ");
+        push_decimal(out, value);
         out.push('\n');
+    }
+}
+
+/// Append `n` in decimal.
+fn push_decimal(out: &mut String, mut n: u64) {
+    // u64::MAX has 20 digits.
+    let mut digits = [0u8; 20];
+    let mut at = digits.len();
+    loop {
+        at -= 1;
+        // A digit, below 10.
+        digits[at] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    for &digit in &digits[at..] {
+        out.push(char::from(digit));
     }
 }
 

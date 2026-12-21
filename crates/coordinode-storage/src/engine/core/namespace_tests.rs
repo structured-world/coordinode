@@ -1461,9 +1461,9 @@ fn l0_runs(engine: &StorageEngine) -> usize {
 /// creating it when missing: round `r` writes the same 16 rows as
 /// `[tag, first + r]` and is flushed into a run of its own. Nothing else
 /// flushes at the default write buffer, so only the background compaction
-/// folds them. Returns the runs in L0 before the pile.
+/// folds them.
 #[cfg(feature = "columnar")]
-fn pile_trades(engine: &StorageEngine, oracle: &TimestampOracle, tag: u8, first: u8) -> usize {
+fn pile_trades(engine: &StorageEngine, oracle: &TimestampOracle, tag: u8, first: u8) {
     if engine.columnar_table_tree("trades").is_none() {
         drop(
             engine
@@ -1471,7 +1471,6 @@ fn pile_trades(engine: &StorageEngine, oracle: &TimestampOracle, tag: u8, first:
                 .expect("create trades"),
         );
     }
-    let before = l0_runs(engine);
     for round in 0..PILE_ROUNDS {
         for i in 0..16u32 {
             engine
@@ -1485,17 +1484,32 @@ fn pile_trades(engine: &StorageEngine, oracle: &TimestampOracle, tag: u8, first:
         }
         engine.flush_columnar_table("trades").expect("flush");
     }
-    before
 }
 
-/// Wait until the background compaction folded runs of the pile that left
-/// `before` runs in L0: fewer than those and one a round. Then every row
-/// reads the pile's last round, `[tag, last]`.
+/// Assert `engine`'s `trades` reads exactly the rows of the round that wrote
+/// them as `[tag, round]`: every key once, no other, each at that value.
 #[cfg(feature = "columnar")]
-fn compacted_trades(engine: &StorageEngine, before: usize, tag: u8, last: u8) {
-    let piled = before + usize::from(PILE_ROUNDS);
+fn assert_trades_round(engine: &StorageEngine, tag: u8, round: u8) {
+    let expected: Vec<(Vec<u8>, Vec<u8>)> = (0..16u32)
+        .map(|i| (format!("row:{i:04}").into_bytes(), vec![tag, round]))
+        .collect();
+    assert_eq!(
+        engine
+            .columnar_scan("trades", engine.snapshot())
+            .expect("scan"),
+        expected,
+        "trades of {:?}",
+        engine.namespace()
+    );
+}
+
+/// Wait until the background compaction folded runs of the last pile: its
+/// rounds overlap, so all of them left in L0 are at least one run a round,
+/// whatever was there before. Then the table reads the pile's last round.
+#[cfg(feature = "columnar")]
+fn compacted_trades(engine: &StorageEngine, tag: u8, last: u8) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while l0_runs(engine) >= piled {
+    while l0_runs(engine) >= usize::from(PILE_ROUNDS) {
         assert!(
             std::time::Instant::now() < deadline,
             "trades of {:?} was never compacted: {} runs in L0",
@@ -1504,15 +1518,7 @@ fn compacted_trades(engine: &StorageEngine, before: usize, tag: u8, last: u8) {
         );
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
-    let rows = engine
-        .columnar_scan("trades", engine.snapshot())
-        .expect("scan");
-    assert_eq!(rows.len(), 16);
-    assert!(
-        rows.iter().all(|(_, value)| value == &vec![tag, last]),
-        "trades of {:?} reads its last round",
-        engine.namespace()
-    );
+    assert_trades_round(engine, tag, last);
 }
 
 /// The two write-pressure families every table has a series of.
@@ -1596,10 +1602,10 @@ fn columnar_tables_of_one_name_are_each_compacted_with_their_own_series() {
                 .expect("create trades"),
         );
     }
-    let a_before = pile_trades(&a, &oracle, b'a', 0);
-    let b_before = pile_trades(&b, &oracle, b'b', 0);
-    compacted_trades(&a, a_before, b'a', PILE_ROUNDS - 1);
-    compacted_trades(&b, b_before, b'b', PILE_ROUNDS - 1);
+    pile_trades(&a, &oracle, b'a', 0);
+    pile_trades(&b, &oracle, b'b', 0);
+    compacted_trades(&a, b'a', PILE_ROUNDS - 1);
+    compacted_trades(&b, b'b', PILE_ROUNDS - 1);
     series_until(&a, "each table's series under its namespace", |out| {
         has_trades_series(out, &a) && has_trades_series(out, &b)
     });
@@ -1621,10 +1627,10 @@ fn a_columnar_table_dropped_leaves_its_namesake_alone() {
     let b = deployment
         .engine(deployment.create_namespace("b").expect("b"))
         .expect("bind b");
-    let before = pile_trades(&b, &oracle, b'b', 0);
-    compacted_trades(&b, before, b'b', PILE_ROUNDS - 1);
-    let before = pile_trades(&a, &oracle, b'a', 0);
-    compacted_trades(&a, before, b'a', PILE_ROUNDS - 1);
+    pile_trades(&b, &oracle, b'b', 0);
+    compacted_trades(&b, b'b', PILE_ROUNDS - 1);
+    pile_trades(&a, &oracle, b'a', 0);
+    compacted_trades(&a, b'a', PILE_ROUNDS - 1);
     series_until(&a, "both tables' series", |out| {
         has_trades_series(out, &a) && has_trades_series(out, &b)
     });
@@ -1648,20 +1654,13 @@ fn a_columnar_table_dropped_leaves_its_namesake_alone() {
     );
     // The table created again is compacted as a new tree, and b's goes on
     // compacting new runs of its own.
-    let before = pile_trades(&a, &oracle, b'c', 0);
-    assert_eq!(before, 0, "the table created again starts empty");
-    compacted_trades(&a, before, b'c', PILE_ROUNDS - 1);
+    pile_trades(&a, &oracle, b'c', 0);
+    compacted_trades(&a, b'c', PILE_ROUNDS - 1);
     // b kept every row through a's drop and creation, read before it is
     // written again: a new pile over all its keys would hide a loss.
-    let rows = b.columnar_scan("trades", b.snapshot()).expect("scan b");
-    assert_eq!(rows.len(), 16, "b kept its rows");
-    assert!(
-        rows.iter()
-            .all(|(_, value)| value == &vec![b'b', PILE_ROUNDS - 1]),
-        "b kept its last round"
-    );
-    let before = pile_trades(&b, &oracle, b'b', PILE_ROUNDS);
-    compacted_trades(&b, before, b'b', 2 * PILE_ROUNDS - 1);
+    assert_trades_round(&b, b'b', PILE_ROUNDS - 1);
+    pile_trades(&b, &oracle, b'b', PILE_ROUNDS);
+    compacted_trades(&b, b'b', 2 * PILE_ROUNDS - 1);
     series_until(&b, "both tables' series again", |out| {
         has_trades_series(out, &a) && has_trades_series(out, &b)
     });

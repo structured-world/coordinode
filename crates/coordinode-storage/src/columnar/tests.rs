@@ -80,6 +80,66 @@ fn new_registry(base: &std::path::Path) -> ColumnarTableRegistry {
     registry
 }
 
+/// The registry of namespace `namespace` under `base`, its tables' series
+/// kept in `metrics` beside the other namespaces', as a deployment opens it.
+fn registry_of(
+    namespace: u64,
+    base: &std::path::Path,
+    metrics: &Arc<crate::engine::owned_metrics::TableMetrics>,
+) -> ColumnarTableRegistry {
+    let fs: Arc<dyn Fs> = Arc::new(lsm_tree::fs::StdFs);
+    let mut settings = settings(vec![base.to_path_buf()], Arc::clone(&fs), SyncMode::Full);
+    settings.namespace = crate::engine::scope::NamespaceId::from_raw(namespace);
+    settings.metrics = Arc::clone(metrics);
+    let (registry, repairs) = ColumnarTableRegistry::open(fs, settings).unwrap();
+    assert!(repairs.is_empty(), "{repairs:?}");
+    registry
+}
+
+/// Publish the verdict of `reg`'s `table` once, as the compaction monitor
+/// does when it judges it.
+fn publish(reg: &ColumnarTableRegistry, table: &str, tier: u8, debt: u64) {
+    reg.settings
+        .metrics
+        .set(reg.settings.namespace, table, tier, debt);
+}
+
+/// Dropping a table of one namespace leaves the series of the table of the
+/// same name in another, both families at their last values. Nothing sets
+/// the series between the drop and the read, so a drop that took them away
+/// is not covered by a later pass of the monitor.
+#[test]
+fn a_drop_leaves_the_series_of_a_namesake_in_another_namespace() {
+    let (a_dir, b_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let metrics = Arc::default();
+    let b = registry_of(2, b_dir.path(), &metrics);
+    drop(b.create_or_open("trades").unwrap());
+    publish(&b, "trades", 2, 4096);
+    let a = registry_of(1, a_dir.path(), &metrics);
+    drop(a.create_or_open("trades").unwrap());
+
+    a.drop_table("trades").unwrap();
+
+    let mut out = String::new();
+    metrics.render(&mut out);
+    // Whatever other labels a series carries.
+    let values = |family: &str| -> Vec<String> {
+        out.lines()
+            .filter(|line| line.starts_with(family) && line.contains("table=\"trades\""))
+            .filter_map(|line| line.rsplit(' ').next().map(str::to_owned))
+            .collect()
+    };
+    assert_eq!(
+        (
+            values("coordinode_storage_table_backpressure_tier{"),
+            values("coordinode_storage_table_compaction_debt_bytes{"),
+        ),
+        (vec!["2".to_owned()], vec!["4096".to_owned()]),
+        "b's series after a's drop: {out}"
+    );
+    assert!(b.get("trades").is_some(), "b's table lives");
+}
+
 #[test]
 fn registry_create_get_and_list() {
     let dir = tempfile::tempdir().unwrap();

@@ -89,6 +89,21 @@ fn a_table_has_one_sample_per_family() {
     );
 }
 
+/// The largest namespace id and value render with every digit.
+#[test]
+fn the_largest_numbers_render_whole() {
+    let metrics = TableMetrics::default();
+    metrics.set(ns(u64::MAX), "trades", 0, u64::MAX);
+    let mut out = String::new();
+    metrics.render(&mut out);
+    assert!(
+        out.contains(
+            "{namespace=\"18446744073709551615\",table=\"trades\"} 18446744073709551615\n"
+        ),
+        "{out}"
+    );
+}
+
 /// A label value is escaped as the exposition format requires.
 #[test]
 fn a_table_name_is_escaped() {
