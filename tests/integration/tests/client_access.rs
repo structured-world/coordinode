@@ -10,7 +10,9 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use coordinode_client::schema::{self, ScalarType, SchemaMode, SchemaPackage};
+use coordinode_client::schema::{
+    self, ScalarType, SchemaMode, SchemaPackage, SchemaReadinessState,
+};
 use coordinode_client::{
     ClientError, ClientTls, CommitOptions, CoordinodeClient, OperationOutcome, ReadPreference,
 };
@@ -340,7 +342,10 @@ async fn sw_starts_under_principals_through_the_official_client() {
 
     // The application of the certificate enters through the follower: its
     // first publication of a new label and its enrollment are decided by the
-    // leader, as if it had reached the leader.
+    // leader, as if it had reached the leader. The publication waits until
+    // the label is in force, as an application does before writing under it:
+    // a committed candidate is activated at its next revision, which a write
+    // that read the earlier one is refused for.
     let mut ledger = stand
         .client(follower, &[], "ledger", Credential::Certificate(&alice))
         .await;
@@ -351,11 +356,18 @@ async fn sw_starts_under_principals_through_the_official_client() {
                 SchemaMode::Strict,
                 vec![schema::property("event_id", ScalarType::String, true)],
             )],
+            ready_wait: Some(Duration::from_secs(30)),
             ..SchemaPackage::default()
         })
         .await
         .expect("the admin publishes its schema");
     assert!(published.committed, "{published:?}");
+    assert!(published.is_ready(), "{published:?}");
+    let event = published
+        .object("SwEvent")
+        .unwrap_or_else(|| panic!("SwEvent in the answer: {published:?}"));
+    assert_eq!(event.kind, schema::SchemaObjectKind::Label);
+    assert_eq!(event.readiness, SchemaReadinessState::Ready);
     // The session now carries a causal bound of its own, which a later
     // linearizable read on it must not take.
     let bookmark = ledger.causal_bookmark();
