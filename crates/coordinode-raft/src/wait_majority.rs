@@ -349,22 +349,7 @@ async fn submit_batch(
             Some(engine) => match crate::closure::stamp(raft, engine, &mut request).await {
                 Ok(stamped) => stamped,
                 Err(e) => {
-                    // An earlier attempt is in the log, where it may commit
-                    // or has: these refusals mean nothing was written only
-                    // for a first one.
-                    let e = match e {
-                        ProposalError::BelowClosedBound { .. }
-                        | ProposalError::LeaderNotReady { .. }
-                        | ProposalError::NotLeader { .. }
-                            if attempt > 0 =>
-                        {
-                            ProposalError::Timeout { retries: attempt }
-                        }
-                        e => e,
-                    };
-                    for entry in batch {
-                        let _ = entry.response_tx.send(Err(e.clone()));
-                    }
+                    refuse_all(batch, &stamp_refusal(e, attempt));
                     return;
                 }
             },
@@ -379,9 +364,7 @@ async fn submit_batch(
                 biased;
                 result = write => result,
                 lost = crate::authority::lost(raft, term) => {
-                    for entry in batch {
-                        let _ = entry.response_tx.send(Err(lost.clone()));
-                    }
+                    refuse_all(batch, &lost);
                     return;
                 }
             },
@@ -409,20 +392,7 @@ async fn submit_batch(
                 )
                 .increment(1);
                 metrics::histogram!("coordinode_raft_batch_duration_seconds").record(elapsed);
-                // A proposal's position in the entry is its place in the
-                // batch: the entry carries them in this order.
-                for (sub, entry) in batch.into_iter().enumerate() {
-                    let sub = u32::try_from(sub).ok();
-                    let answer = match (
-                        sub.and_then(|sub| response.data.refusal_of(sub)),
-                        sub.and_then(|sub| response.data.skip_of(sub)),
-                    ) {
-                        (Some(refusal), _) => Err(ProposalError::AccessRefused(refusal)),
-                        (None, Some(skip)) => Err(crate::proposal::skip_error(skip)),
-                        (None, None) => Ok(()),
-                    };
-                    let _ = entry.response_tx.send(answer);
-                }
+                answer_committed(batch, &response.data);
                 return;
             }
             Ok(Err(raft_err)) => {
@@ -436,46 +406,23 @@ async fn submit_batch(
                     }
                     e => e,
                 };
-                match &proposal_err {
+                // Neither a misdirected batch nor a fatal Raft error is
+                // retried.
+                let (status, message) = match &proposal_err {
                     ProposalError::NotLeader { .. } => {
-                        // Not retryable — forward immediately
-                        tracing::warn!(
-                            batch_size,
-                            kind,
-                            error = %raft_err,
-                            "batched proposal: not leader"
-                        );
-                        metrics::counter!(
-                            "coordinode_raft_batch_entries_total",
-                            "status" => "not_leader",
-                            "kind" => kind.to_owned()
-                        )
-                        .increment(1);
-                        for entry in batch {
-                            let _ = entry.response_tx.send(Err(proposal_err.clone()));
-                        }
-                        return;
+                        ("not_leader", "batched proposal: not leader")
                     }
-                    _ => {
-                        // Fatal Raft error — not retryable
-                        tracing::warn!(
-                            batch_size,
-                            kind,
-                            error = %raft_err,
-                            "batched proposal: fatal raft error"
-                        );
-                        metrics::counter!(
-                            "coordinode_raft_batch_entries_total",
-                            "status" => "error",
-                            "kind" => kind.to_owned()
-                        )
-                        .increment(1);
-                        for entry in batch {
-                            let _ = entry.response_tx.send(Err(proposal_err.clone()));
-                        }
-                        return;
-                    }
-                }
+                    _ => ("error", "batched proposal: fatal raft error"),
+                };
+                tracing::warn!(batch_size, kind, error = %raft_err, "{message}");
+                metrics::counter!(
+                    "coordinode_raft_batch_entries_total",
+                    "status" => status,
+                    "kind" => kind.to_owned()
+                )
+                .increment(1);
+                refuse_all(batch, &proposal_err);
+                return;
             }
             Err(_elapsed) => {
                 // Timeout — retry with exponential backoff
@@ -508,11 +455,52 @@ async fn submit_batch(
     )
     .increment(1);
     metrics::histogram!("coordinode_raft_batch_duration_seconds").record(elapsed);
-    let err = ProposalError::Timeout {
-        retries: BATCH_MAX_RETRIES,
-    };
+    refuse_all(
+        batch,
+        &ProposalError::Timeout {
+            retries: BATCH_MAX_RETRIES,
+        },
+    );
+}
+
+/// Answer every proposal of `batch` with `error`.
+fn refuse_all(batch: Vec<BatchEntry>, error: &ProposalError) {
     for entry in batch {
-        let _ = entry.response_tx.send(Err(err.clone()));
+        let _ = entry.response_tx.send(Err(error.clone()));
+    }
+}
+
+/// A refusal to stamp attempt `attempt` of a batch, as its proposals are
+/// answered: an earlier attempt is in the log, where it may commit or has,
+/// so these refusals mean nothing was written only for a first one.
+fn stamp_refusal(e: ProposalError, attempt: u32) -> ProposalError {
+    match e {
+        ProposalError::BelowClosedBound { .. }
+        | ProposalError::LeaderNotReady { .. }
+        | ProposalError::NotLeader { .. }
+            if attempt > 0 =>
+        {
+            ProposalError::Timeout { retries: attempt }
+        }
+        e => e,
+    }
+}
+
+/// Answer each proposal of a committed batch: its refusal or its skip, if
+/// the entry recorded one, else success. A proposal's position in the entry
+/// is its place in the batch: the entry carries them in this order.
+fn answer_committed(batch: Vec<BatchEntry>, data: &crate::storage::Response) {
+    for (sub, entry) in batch.into_iter().enumerate() {
+        let sub = u32::try_from(sub).ok();
+        let answer = match (
+            sub.and_then(|sub| data.refusal_of(sub)),
+            sub.and_then(|sub| data.skip_of(sub)),
+        ) {
+            (Some(refusal), _) => Err(ProposalError::AccessRefused(refusal)),
+            (None, Some(skip)) => Err(crate::proposal::skip_error(skip)),
+            (None, None) => Ok(()),
+        };
+        let _ = entry.response_tx.send(answer);
     }
 }
 
