@@ -13,6 +13,9 @@
 //! were indexed with, so a query word meets the stemmed form it was stored
 //! under.
 
+use core::iter::Peekable;
+use core::str::Chars;
+
 use tantivy::Term;
 use tantivy::query::{
     AllQuery, BooleanQuery, BoostQuery, FuzzyTermQuery, Occur, PhraseQuery, Query, TermQuery,
@@ -112,33 +115,9 @@ fn lex(text: &str) -> Result<Vec<Lexeme>, QuerySyntaxError> {
             out.push(Lexeme::Close);
         } else if c == '"' {
             chars.next();
-            let mut phrase = String::new();
-            loop {
-                match chars.next() {
-                    Some('"') => break,
-                    Some(c) => phrase.push(c),
-                    None => return Err(QuerySyntaxError("a phrase is not closed".into())),
-                }
-            }
-            // A modifier follows the closing quote directly.
-            let mut modifiers = String::new();
-            while let Some(&c) = chars.peek() {
-                if c.is_whitespace() || c == '(' || c == ')' || c == '"' {
-                    break;
-                }
-                modifiers.push(c);
-                chars.next();
-            }
-            out.push(Lexeme::Phrase(format!("\"{phrase}\"{modifiers}")));
+            out.push(lex_phrase(&mut chars)?);
         } else {
-            let mut word = String::new();
-            while let Some(&c) = chars.peek() {
-                if c.is_whitespace() || c == '(' || c == ')' || c == '"' {
-                    break;
-                }
-                word.push(c);
-                chars.next();
-            }
+            let word = take_bare(&mut chars);
             out.push(match word.as_str() {
                 "AND" | "&&" => Lexeme::And,
                 "OR" | "||" => Lexeme::Or,
@@ -148,6 +127,34 @@ fn lex(text: &str) -> Result<Vec<Lexeme>, QuerySyntaxError> {
         }
     }
     Ok(out)
+}
+
+/// A quoted phrase after its opening quote, with the modifier that follows
+/// the closing quote directly.
+fn lex_phrase(chars: &mut Peekable<Chars<'_>>) -> Result<Lexeme, QuerySyntaxError> {
+    let mut phrase = String::new();
+    loop {
+        match chars.next() {
+            Some('"') => break,
+            Some(c) => phrase.push(c),
+            None => return Err(QuerySyntaxError("a phrase is not closed".into())),
+        }
+    }
+    let modifiers = take_bare(chars);
+    Ok(Lexeme::Phrase(format!("\"{phrase}\"{modifiers}")))
+}
+
+/// The characters up to the next whitespace, parenthesis or quote.
+fn take_bare(chars: &mut Peekable<Chars<'_>>) -> String {
+    let mut out = String::new();
+    while let Some(&c) = chars.peek() {
+        if c.is_whitespace() || c == '(' || c == ')' || c == '"' {
+            break;
+        }
+        out.push(c);
+        chars.next();
+    }
+    out
 }
 
 struct Parser {
