@@ -86,6 +86,11 @@ pub struct StatementSource {
     pub version: String,
 }
 
+/// The protocol's number for a linearizable read concern
+/// (`READ_CONCERN_LEVEL_LINEARIZABLE`), as [`ConnectionSettings::read_concern`]
+/// carries it.
+const READ_CONCERN_LINEARIZABLE: u8 = 3;
+
 /// The settings a connection applies to statements that carry none.
 ///
 /// Each field is optional in the sense of "leave as it is": a client changes
@@ -173,8 +178,22 @@ impl ConnectionSettings {
 
     /// The settings a statement runs under: these, with every setting the
     /// statement names itself in place of this one.
+    ///
+    /// A statement that names a linearizable read itself does not take the
+    /// session's causal bound (`after_ts`, `after_position`): a linearizable
+    /// read already sees every write whose commit was answered as successful
+    /// before the read began, and the bound a session keeps from an earlier
+    /// write is not one it asked for. A write acknowledged before its commit
+    /// (a weaker write concern) is not covered. A bound the statement names
+    /// itself still goes with it, to be refused with a linearizable read on
+    /// admission as before. Every other setting, and every other level, is
+    /// taken from the session as usual.
     pub fn under(&self, statement: &ConnectionSettings) -> ConnectionSettings {
         let mut effective = self.clone();
+        if statement.read_concern == Some(READ_CONCERN_LINEARIZABLE) {
+            effective.after_ts = None;
+            effective.after_position = None;
+        }
         effective.apply(statement);
         effective
     }
