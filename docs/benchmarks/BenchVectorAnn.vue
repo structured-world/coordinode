@@ -137,6 +137,20 @@ const ratioMetric = ref<RatioMetric>("qps_at_0_95");
 // numerator and never appears in this set; only competitor subjects.
 const ratioBaselines = ref<Set<string>>(new Set());
 
+// Declared before the watchers that read it: a watcher evaluates its source
+// when it is set up, and `subjects` would not exist yet.
+const subjects = computed<string[]>(() => {
+  const s = new Set<string>();
+  for (const r of reports.value) s.add(r.subject);
+  return [...s].sort((a, b) => a.localeCompare(b));
+});
+
+watch(subjects, (list) => {
+  if (enabledSubjects.value.size === 0 && list.length > 0) {
+    enabledSubjects.value = new Set(list);
+  }
+});
+
 const COORDINODE = "coordinode";
 const competitors = computed<string[]>(() =>
   subjects.value.filter((s) => s.toLowerCase() !== COORDINODE),
@@ -216,18 +230,6 @@ function commitRecall(rep: BenchReport, m: RatioMetric): number | null {
 function ratioDirection(m: RatioMetric): "higher-better" | "lower-better" {
   return m === "p99_at_0_95" ? "lower-better" : "higher-better";
 }
-
-const subjects = computed<string[]>(() => {
-  const s = new Set<string>();
-  for (const r of reports.value) s.add(r.subject);
-  return [...s].sort((a, b) => a.localeCompare(b));
-});
-
-watch(subjects, (list) => {
-  if (enabledSubjects.value.size === 0 && list.length > 0) {
-    enabledSubjects.value = new Set(list);
-  }
-});
 
 function toggleSubject(subject: string) {
   if (enabledSubjects.value.has(subject)) {
