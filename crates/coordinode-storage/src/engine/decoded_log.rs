@@ -88,32 +88,31 @@ impl DecodedMemory {
     }
 
     /// Take `bytes` if they fit under the target with what is held, at once:
-    /// two takers never both fit into the same room.
+    /// two takers never both fit into the same room. Each attempt reads the
+    /// target as it stands then.
     fn try_take(&self, bytes: usize) -> bool {
-        let target = self.target();
         self.held
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |held| {
-                held.checked_add(bytes).filter(|after| *after <= target)
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |held| {
+                held.checked_add(bytes)
+                    .filter(|after| *after <= self.target())
             })
             .is_ok()
     }
 
     /// Take all the room left under the target, at once, when it holds at
     /// least `needed` bytes, and say how much: none, and nothing taken, when
-    /// it does not.
+    /// it does not. Each attempt reads the target as it stands then.
     fn take_room_for(&self, needed: usize) -> usize {
-        let target = self.target();
-        match self
+        let mut room = 0;
+        let taken = self
             .held
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |held| {
-                target
-                    .checked_sub(held)
-                    .filter(|room| *room >= needed)
-                    .map(|_| target)
-            }) {
-            Ok(before) => target - before,
-            Err(_) => 0,
-        }
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |held| {
+                let target = self.target();
+                room = target.checked_sub(held).filter(|room| *room >= needed)?;
+                Some(target)
+            });
+        // The room of the attempt that took it.
+        if taken.is_ok() { room } else { 0 }
     }
 
     fn give(&self, bytes: usize) {
@@ -242,13 +241,40 @@ fn path_id(path: &Path) -> u64 {
     hasher.finish()
 }
 
+/// Whether a fill of a segment, or of an interest's selections of it, runs,
+/// and whether what it makes is kept for later readers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum Filling {
+    /// No fill runs.
+    #[default]
+    Idle,
+    /// A fill runs; what it makes is kept for later readers when published.
+    Keeping,
+    /// A fill runs that the target dropped under while it ran: what it makes
+    /// goes to its reader only, nothing of it kept.
+    ForReaderOnly,
+}
+
+impl Filling {
+    fn runs(self) -> bool {
+        self != Self::Idle
+    }
+
+    /// A running fill keeps nothing of what it makes from here on.
+    fn hand_to_reader_only(&mut self) {
+        if *self == Self::Keeping {
+            *self = Self::ForReaderOnly;
+        }
+    }
+}
+
 /// What one followed interest selected of a segment's entries.
 #[derive(Debug, Default)]
 struct Selections {
     /// By entry index.
     entries: BTreeMap<u64, Arc<EntrySelection>>,
-    /// A fill of this interest's selections of the segment is running.
-    filling: bool,
+    /// A fill of this interest's selections of the segment.
+    filling: Filling,
 }
 
 /// What is decoded of one segment.
@@ -259,8 +285,8 @@ struct Segment {
     /// The log's cut count its entries were decoded under.
     cuts: u64,
     slots: BTreeMap<u64, Slot>,
-    /// A fill of this segment is running; readers needing it wait for it.
-    filling: bool,
+    /// A fill of this segment; readers needing it wait while it runs.
+    filling: Filling,
     /// What each followed interest selected of its entries, by the
     /// interest's [`Variant`] id.
     selections: rustc_hash::FxHashMap<u64, Selections>,
@@ -281,7 +307,7 @@ impl Segment {
             file,
             cuts,
             slots: BTreeMap::new(),
-            filling: false,
+            filling: Filling::Idle,
             selections: rustc_hash::FxHashMap::default(),
             marks: BTreeMap::new(),
             resume: None,
@@ -302,7 +328,7 @@ impl Segment {
 
     /// Whether a fill of the segment or of a selection of it runs.
     fn busy(&self) -> bool {
-        self.filling || self.selections.values().any(|s| s.filling)
+        self.filling.runs() || self.selections.values().any(|s| s.filling.runs())
     }
 
     /// Whether anything is left to look up in it.
@@ -347,7 +373,7 @@ impl Segment {
         for selections in self.selections.values_mut() {
             selections.entries.clear();
         }
-        self.selections.retain(|_, s| s.filling);
+        self.selections.retain(|_, s| s.filling.runs());
     }
 
     fn holds_any(&self) -> bool {
@@ -458,10 +484,10 @@ impl Drop for Claim<'_> {
             && segment.cuts == self.cuts
         {
             match self.variant {
-                None => segment.filling = false,
+                None => segment.filling = Filling::Idle,
                 Some(id) => {
                     if let Some(selections) = segment.selections.get_mut(&id) {
-                        selections.filling = false;
+                        selections.filling = Filling::Idle;
                     }
                 }
             }
@@ -829,13 +855,13 @@ impl DecodedLog {
                     n += 1;
                     continue;
                 }
-                if selections.filling {
+                if selections.filling.runs() {
                     // One selection of the segment at a time: wait for it,
                     // then look again.
                     self.filled.wait(&mut state);
                     continue;
                 }
-                selections.filling = true;
+                selections.filling = Filling::Keeping;
             }
             let claim = Claim::new(self, first, cuts, Some(variant.id));
             let selected = self.select_entry(entry, &variant.interest, first);
@@ -857,11 +883,16 @@ impl DecodedLog {
                     .filter(|s| s.cuts == cuts && s.file == file)
                     && let Some(selections) = segment.selections.get_mut(&variant.id)
                 {
-                    selections.filling = false;
-                    // Kept for later readers unless the log was cut back
-                    // meanwhile; a failed selection keeps nothing and the
-                    // next reader selects again.
-                    if current && let Ok(Some(selection)) = &selected {
+                    let keep = selections.filling == Filling::Keeping;
+                    selections.filling = Filling::Idle;
+                    // Kept for later readers unless the log was cut back or
+                    // the target dropped under it meanwhile; a failed
+                    // selection keeps nothing and the next reader selects
+                    // again.
+                    if keep
+                        && current
+                        && let Ok(Some(selection)) = &selected
+                    {
                         selections
                             .entries
                             .insert(entry.index, Arc::clone(selection));
@@ -1113,19 +1144,20 @@ impl DecodedLog {
         if *next != from || out.len() >= max {
             return None;
         }
-        if segment.filling {
+        if segment.filling.runs() {
             // One fill at a time per segment: wait for it, then look again.
             self.filled.wait(&mut state);
             return None;
         }
-        segment.filling = true;
+        segment.filling = Filling::Keeping;
         Some(segment.start_of(*next))
     }
 
     /// End segment `first`'s fill: keep what it decoded for later readers
-    /// unless the log was cut back meanwhile, wake its waiters, and hand
-    /// what it decoded to the reader that ran it; `None` when a cut overlapped
-    /// the fill, which is then read again.
+    /// unless the log was cut back or the target dropped under the fill
+    /// meanwhile, wake its waiters, and hand what it decoded to the reader
+    /// that ran it; `None` when a cut overlapped the fill, which is then read
+    /// again.
     fn publish(
         &self,
         first: u64,
@@ -1137,10 +1169,13 @@ impl DecodedLog {
         if let Some(segment) = state.segments.get_mut(&first)
             && segment.cuts == cuts
         {
-            segment.filling = false;
+            let keep = segment.filling == Filling::Keeping;
+            segment.filling = Filling::Idle;
             if current && let Ok(filled) = &filled {
                 for (entry, held) in &filled.decoded {
-                    let slot = if *held {
+                    // An entry held under a target that dropped since stays
+                    // charged only while readers hold it.
+                    let slot = if *held && keep {
                         Slot::Held(Arc::clone(entry))
                     } else {
                         Slot::Lent(Arc::downgrade(entry))
@@ -1190,7 +1225,10 @@ impl DecodedLog {
     }
 
     /// Let go of segments until what is held fits the target: a shrunk target
-    /// takes effect for what is held now, not only for later entries.
+    /// takes effect for what is held now, not only for later entries. Still
+    /// above it, the fills running now, of entries or of selections, keep
+    /// nothing of what they make: what they took counts as held already, so
+    /// once what is held fits, they fit too.
     pub(crate) fn trim(&self) {
         let mut state = self.state.lock();
         for segment in state.segments.values_mut() {
@@ -1198,6 +1236,14 @@ impl DecodedLog {
                 break;
             }
             segment.lend();
+        }
+        if self.memory.held() > self.memory.target() {
+            for segment in state.segments.values_mut() {
+                segment.filling.hand_to_reader_only();
+                for selections in segment.selections.values_mut() {
+                    selections.filling.hand_to_reader_only();
+                }
+            }
         }
         state.segments.retain(|_, segment| segment.kept());
     }
