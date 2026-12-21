@@ -225,6 +225,159 @@ fn flushed_within_deadline(mut done: impl FnMut() -> bool) -> bool {
     done()
 }
 
+/// Start a manager over `trees` that also flushes the tables `tables` lists,
+/// with a 1-byte size trigger and no age trigger.
+fn start_with_tables(
+    trees: &HashMap<Partition, lsm_tree::AnyTree>,
+    workers: usize,
+    tables: TableSource,
+) -> (FlushManager, Arc<Wake>) {
+    let wake = Arc::new(Wake::default());
+    let mgr = FlushManager::start(
+        sets_of(trees),
+        GcWatermarks::uniform(&Arc::new(AtomicU64::new(0))),
+        uniform(1),
+        workers,
+        0,
+        Arc::clone(&wake),
+        Arc::new(Wake::default()),
+        None,
+        MemtablePressure {
+            budget: Arc::new(lsm_tree::WriteBufferBudget::default()),
+            thresholds: crate::engine::config::BackpressureLimits::default().memtable_thresholds(),
+            tier: Arc::new(AtomicU8::new(0)),
+        },
+        Some(tables),
+        crate::engine::footprint::Footprints::default(),
+        Arc::new(Wake::default()),
+        Arc::new(AtomicBool::new(false)),
+    )
+    .expect("start FlushManager");
+    (mgr, wake)
+}
+
+/// A table tree of its own under `dir`, named `name` on disk.
+fn table_tree(
+    dir: &std::path::Path,
+    name: &str,
+    seqno: &lsm_tree::SharedSequenceNumberGenerator,
+) -> lsm_tree::AnyTree {
+    lsm_tree::Config::new_with_generators(dir.join(name), Arc::clone(seqno), Arc::clone(seqno))
+        .open()
+        .expect("open table tree")
+}
+
+/// Two live tables of one name in two namespaces are flushed apart: a flush
+/// of one, held on its tree, keeps no sealed memtable of the other waiting.
+/// The monitor kept a table's state by its name, so the held flush of one
+/// counted as the other's queued request and the other was never flushed.
+#[test]
+fn a_held_flush_of_one_table_does_not_hold_back_another_of_its_name() {
+    use crate::engine::scope::NamespaceId;
+    let (trees, dir) = make_test_trees();
+    let seqno: lsm_tree::SharedSequenceNumberGenerator =
+        Arc::new(lsm_tree::SequenceNumberCounter::default());
+    let (a, b) = (
+        table_tree(dir.path(), "a-trades", &seqno),
+        table_tree(dir.path(), "b-trades", &seqno),
+    );
+    let metrics = Arc::new(crate::engine::owned_metrics::TableMetrics::default());
+    let listed = vec![
+        TableTree::listed(
+            NamespaceId::from_raw(1),
+            "trades",
+            &a,
+            Arc::default(),
+            Arc::clone(&metrics),
+        ),
+        TableTree::listed(
+            NamespaceId::from_raw(2),
+            "trades",
+            &b,
+            Arc::default(),
+            Arc::clone(&metrics),
+        ),
+    ];
+    // A's flush waits on its tree's flush lock until the test lets it go.
+    let held = a.get_flush_lock();
+    a.insert(b"k", b"over the threshold", seqno.next());
+    b.insert(b"k", b"over the threshold", seqno.next());
+
+    // Two workers: one waits on A's flush, the other is free for B's.
+    let (mgr, _wake) = start_with_tables(&trees, 2, Box::new(move || listed.clone()));
+    assert!(
+        flushed_within_deadline(|| b.table_count() > 0),
+        "b's sealed memtable waited for a's held flush"
+    );
+    assert_eq!(a.table_count(), 0, "a's flush is still held");
+    drop(held);
+    assert!(
+        flushed_within_deadline(|| a.table_count() > 0),
+        "a flushed once let go"
+    );
+    drop(mgr);
+}
+
+/// A table dropped and created again under its name, with no monitor pass
+/// between, starts with a state of its own: the flush still running for the
+/// old tree keeps no sealed memtable of the new one waiting. The monitor kept
+/// a table's state by its name, so the new tree took the old one's queued
+/// request over and was never flushed while that request ran.
+#[test]
+fn a_table_created_again_under_its_name_takes_no_state_of_the_old_one() {
+    use crate::engine::scope::NamespaceId;
+    let (trees, dir) = make_test_trees();
+    let seqno: lsm_tree::SharedSequenceNumberGenerator =
+        Arc::new(lsm_tree::SequenceNumberCounter::default());
+    let (old, new) = (
+        table_tree(dir.path(), "old-trades", &seqno),
+        table_tree(dir.path(), "new-trades", &seqno),
+    );
+    let metrics = Arc::new(crate::engine::owned_metrics::TableMetrics::default());
+    let listed = Arc::new(parking_lot::Mutex::new(vec![TableTree::listed(
+        NamespaceId::from_raw(1),
+        "trades",
+        &old,
+        Arc::default(),
+        Arc::clone(&metrics),
+    )]));
+    // The old tree's flush waits on its flush lock until the test lets it go.
+    let held = old.get_flush_lock();
+    old.insert(b"k", b"over the threshold", seqno.next());
+
+    let source = {
+        let listed = Arc::clone(&listed);
+        Box::new(move || listed.lock().clone())
+    };
+    let (mgr, wake) = start_with_tables(&trees, 2, source);
+    // The monitor sealed the old tree's memtable and queued its flush.
+    assert!(
+        flushed_within_deadline(
+            || old.active_memtable().size() == 0 && old.sealed_memtable_count() > 0
+        ),
+        "the old tree's memtable was never sealed"
+    );
+    {
+        // No pass between the old table's drop and the new one's creation.
+        let _between_passes = mgr.hold_monitor();
+        *listed.lock() = vec![TableTree::listed(
+            NamespaceId::from_raw(1),
+            "trades",
+            &new,
+            Arc::default(),
+            Arc::clone(&metrics),
+        )];
+        new.insert(b"k", b"over the threshold", seqno.next());
+    }
+    wake.notify();
+    assert!(
+        flushed_within_deadline(|| new.table_count() > 0),
+        "the new table waited for the old one's flush"
+    );
+    drop(held);
+    drop(mgr);
+}
+
 /// A sealed memtable is flushed with no size or age trigger: the monitor
 /// queues every sealed memtable it finds.
 #[test]

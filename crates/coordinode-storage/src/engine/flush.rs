@@ -231,6 +231,26 @@ pub(crate) struct TableTree {
     pub(crate) metrics: Arc<crate::engine::owned_metrics::TableMetrics>,
 }
 
+#[cfg(test)]
+impl TableTree {
+    /// Table `id` of namespace `namespace` as a registry lists it: its tree
+    /// held weakly, its own verdict and the tables' series.
+    pub(crate) fn listed(
+        _namespace: crate::engine::scope::NamespaceId,
+        id: &str,
+        tree: &lsm_tree::AnyTree,
+        pressure: Arc<AtomicU8>,
+        metrics: Arc<crate::engine::owned_metrics::TableMetrics>,
+    ) -> Self {
+        Self {
+            id: id.to_owned(),
+            tree: tree.downgrade(),
+            pressure,
+            metrics,
+        }
+    }
+}
+
 /// The tree a flush or compaction is asked for: a partition's, which lives
 /// as long as the engine, or a table's, held weakly so that a dropped table
 /// closes without waiting for the requests queued for it.

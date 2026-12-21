@@ -828,3 +828,104 @@ fn compaction_scheduler_multiple_workers_no_panic() {
     std::thread::sleep(Duration::from_millis(150));
     drop(sched);
 }
+
+/// Two live tables of one name in two namespaces are each judged on their
+/// own tree and each asked to compact. The monitor kept a table by its name,
+/// so the one listed second replaced the first at every pass, and the first
+/// was never judged nor compacted.
+#[test]
+fn tables_of_one_name_are_each_judged_and_compacted() {
+    use crate::engine::scope::NamespaceId;
+    use std::sync::atomic::AtomicU8;
+    let (trees, _partition, dir) = make_test_trees();
+    let seqno: lsm_tree::SharedSequenceNumberGenerator =
+        Arc::new(lsm_tree::SequenceNumberCounter::default());
+    let metrics = Arc::new(crate::engine::owned_metrics::TableMetrics::default());
+    // Three overlapping runs past a stop threshold of two.
+    let table = |name: &str| {
+        let tree = lsm_tree::Config::new_with_generators(
+            dir.path().join(name),
+            Arc::clone(&seqno),
+            Arc::clone(&seqno),
+        )
+        .open()
+        .expect("open table tree");
+        if let lsm_tree::AnyTree::Standard(t) = &tree {
+            t.update_runtime_config(|cfg| {
+                cfg.backpressure = lsm_tree::BackpressureThresholds {
+                    l0_stop: Some(2),
+                    ..lsm_tree::BackpressureThresholds::OFF
+                };
+            })
+            .expect("thresholds");
+        }
+        for round in 0_u64..3 {
+            tree.insert(b"key", round.to_le_bytes(), seqno.next());
+            tree.rotate_memtable();
+            let lock = tree.get_flush_lock();
+            tree.flush(&lock, 0).expect("flush");
+        }
+        tree
+    };
+    let (a, b) = (table("a-trades"), table("b-trades"));
+    let (a_pressure, b_pressure) = (Arc::new(AtomicU8::new(0)), Arc::new(AtomicU8::new(0)));
+    let listed = vec![
+        TableTree::listed(
+            NamespaceId::from_raw(1),
+            "trades",
+            &a,
+            Arc::clone(&a_pressure),
+            Arc::clone(&metrics),
+        ),
+        TableTree::listed(
+            NamespaceId::from_raw(2),
+            "trades",
+            &b,
+            Arc::clone(&b_pressure),
+            Arc::clone(&metrics),
+        ),
+    ];
+
+    let (sender, receiver) = flume::bounded(64);
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let wake = Arc::new(Wake::default());
+    let monitor = {
+        let cfg = MonitorConfig {
+            sender,
+            gc_watermarks: GcWatermarks::uniform(&Arc::new(AtomicU64::new(0))),
+            l0_urgent_threshold: 8,
+            debt_urgent_bytes: 64 * 1024 * 1024 * 1024,
+            write_pressure: Arc::new(AtomicU8::new(0)),
+            shutdown: Arc::clone(&shutdown),
+            strategy: CompactionStrategyKind::Leveled,
+            tables: Some(Box::new(move || listed.clone())),
+            copies: no_copies(),
+        };
+        let wake = Arc::clone(&wake);
+        std::thread::spawn(move || compaction_monitor_loop(&trees, cfg, &wake))
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while a_pressure.load(Ordering::Relaxed) != 2 || b_pressure.load(Ordering::Relaxed) != 2 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "a table of the name was never judged: a {}, b {}",
+            a_pressure.load(Ordering::Relaxed),
+            b_pressure.load(Ordering::Relaxed)
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    shutdown.store(true, Ordering::Relaxed);
+    wake.notify();
+    monitor.join().expect("monitor");
+
+    // Each tree was asked to compact on its own.
+    let asked: std::collections::BTreeSet<_> = receiver
+        .drain()
+        .filter_map(|request| request.tree.with_live(|tree| tree.id()))
+        .collect();
+    assert_eq!(
+        asked,
+        std::collections::BTreeSet::from([a.id(), b.id()]),
+        "each table of the name asked to compact"
+    );
+}

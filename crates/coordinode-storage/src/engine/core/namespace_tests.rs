@@ -1442,6 +1442,159 @@ fn columnar_tables_of_one_name_stay_apart_through_a_crash() {
     );
 }
 
+/// A `STORAGE COLUMNAR` table `trades` of `engine`, created and filled past
+/// a 16 KiB flush threshold: the flush manager flushes it on its own, and the
+/// flush wakes the compaction monitor, which judges it.
+#[cfg(feature = "columnar")]
+fn fill_trades(engine: &StorageEngine, oracle: &TimestampOracle, tag: u8) {
+    drop(
+        engine
+            .create_columnar_table("trades")
+            .expect("create trades"),
+    );
+    for i in 0..64u32 {
+        engine
+            .columnar_insert(
+                "trades",
+                format!("row:{i:04}").into_bytes(),
+                vec![tag; 1024],
+                oracle.next().as_raw(),
+            )
+            .expect("row");
+    }
+}
+
+/// The write-pressure series of every table now, as an operator scrapes them.
+#[cfg(feature = "columnar")]
+fn table_series(engine: &StorageEngine) -> String {
+    let mut out = String::new();
+    engine.table_metrics().render(&mut out);
+    out
+}
+
+/// Wait until `done` holds of the series, which the compaction monitor sets
+/// once it judges a flushed table.
+#[cfg(feature = "columnar")]
+fn series_until(engine: &StorageEngine, what: &str, done: impl Fn(&str) -> bool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !done(&table_series(engine)) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{what}: {}",
+            table_series(engine)
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+/// `engine`'s `trades` table, flushed on its own by the flush manager, with
+/// every row it was filled with reading back.
+#[cfg(feature = "columnar")]
+fn assert_trades(engine: &StorageEngine, tag: u8) {
+    use lsm_tree::AbstractTree as _;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let tree = engine.columnar_table_tree("trades").expect("trades");
+        if tree.table_count() > 0 {
+            break;
+        }
+        drop(tree);
+        assert!(
+            std::time::Instant::now() < deadline,
+            "trades of {:?} was never flushed",
+            engine.namespace()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let rows = engine
+        .columnar_scan("trades", engine.snapshot())
+        .expect("scan");
+    assert_eq!(rows.len(), 64);
+    assert!(rows.iter().all(|(_, value)| value == &vec![tag; 1024]));
+}
+
+/// Two `STORAGE COLUMNAR` tables of one name in two namespaces each get a
+/// write-pressure series of their own, labelled by namespace and table, once
+/// the compaction monitor judges them on their own trees. The series were
+/// kept by the table's name alone, so the two tables shared one.
+#[cfg(feature = "columnar")]
+#[test]
+fn columnar_tables_of_one_name_each_have_their_own_series() {
+    let dir = TempDir::new().expect("tmp");
+    let mut config = durable_cfg(&dir);
+    config.max_write_buffer_bytes = 16 * 1024;
+    let (deployment, oracle) = open_deployment(&config);
+    let a = deployment
+        .engine(deployment.create_namespace("a").expect("a"))
+        .expect("bind a");
+    let b = deployment
+        .engine(deployment.create_namespace("b").expect("b"))
+        .expect("bind b");
+    fill_trades(&a, &oracle, b'a');
+    fill_trades(&b, &oracle, b'b');
+    let series = |engine: &StorageEngine| {
+        format!(
+            "coordinode_storage_table_backpressure_tier{{namespace=\"{}\",table=\"trades\"}} ",
+            engine.namespace().as_raw()
+        )
+    };
+    let (of_a, of_b) = (series(&a), series(&b));
+    series_until(&a, "each table judged under its namespace", |out| {
+        out.contains(&of_a) && out.contains(&of_b)
+    });
+    assert_trades(&a, b'a');
+    assert_trades(&b, b'b');
+}
+
+/// Dropping one of two `STORAGE COLUMNAR` tables of one name leaves the
+/// other's series, and the table created again under the name gets a series
+/// of its own once judged, beside the other's. The series were kept by the
+/// table's name alone: the drop of one took the other's away.
+#[cfg(feature = "columnar")]
+#[test]
+fn a_columnar_table_dropped_leaves_the_series_of_its_namesake() {
+    let dir = TempDir::new().expect("tmp");
+    let mut config = durable_cfg(&dir);
+    config.max_write_buffer_bytes = 16 * 1024;
+    let (deployment, oracle) = open_deployment(&config);
+    let a = deployment
+        .engine(deployment.create_namespace("a").expect("a"))
+        .expect("bind a");
+    let b = deployment
+        .engine(deployment.create_namespace("b").expect("b"))
+        .expect("bind b");
+    let tier_lines = |out: &str| {
+        out.lines()
+            .filter(|line| {
+                line.starts_with("coordinode_storage_table_backpressure_tier{")
+                    && line.contains("table=\"trades\"")
+            })
+            .count()
+    };
+    // b's table alone first: the one series of the name is b's.
+    fill_trades(&b, &oracle, b'b');
+    series_until(&b, "b's table judged", |out| tier_lines(out) == 1);
+    assert_trades(&b, b'b');
+    fill_trades(&a, &oracle, b'a');
+    assert_trades(&a, b'a');
+
+    a.drop_columnar_table("trades").expect("drop a's trades");
+    assert_eq!(
+        tier_lines(&table_series(&a)),
+        1,
+        "b's series stays: {}",
+        table_series(&a)
+    );
+    assert_trades(&b, b'b');
+
+    fill_trades(&a, &oracle, b'c');
+    series_until(&a, "the table created again judged beside b's", |out| {
+        tier_lines(out) == 2
+    });
+    assert_trades(&a, b'c');
+    assert_trades(&b, b'b');
+}
+
 /// A table rebuilt from a checkpoint takes the checkpoint's copy of its own
 /// namespace's table and replays only its own namespace's journalled rows,
 /// though a table of the same name in another namespace was written all
