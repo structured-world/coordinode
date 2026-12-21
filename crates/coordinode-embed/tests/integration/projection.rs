@@ -74,6 +74,21 @@ fn read(db: &Database, cursor: &ChangeCursor) -> ChangeBatch {
         .clone()
 }
 
+/// [`read`] once everything `db` has written is in its feed: a read stops
+/// below an entry still being applied, such as a node id range a statement's
+/// first draw has another thread reserve, which can sit below the
+/// statement's own entry. The feed's end for `interest`, the one `cursor`
+/// reads, is taken first, after the writes, and the batch must reach it.
+fn read_written(db: &Database, cursor: &ChangeCursor, interest: &ChangeInterest) -> ChangeBatch {
+    let written = db.change_cursor(interest).expect("the feed's end");
+    let batch = read(db, cursor);
+    assert!(
+        batch.cursor.continues(&written),
+        "the batch reaches every entry written before it: {batch:?}"
+    );
+    batch
+}
+
 /// A batch's effects and the projection's progress commit together: a batch
 /// whose host step fails applies nothing and leaves the progress, the same
 /// batch applied again takes effect once, and a batch applied twice is
@@ -94,7 +109,7 @@ fn effects_and_progress_commit_together_and_once() {
         &mut src,
         "CREATE (:Person {name: 'a'}), (:Person {name: 'b'})",
     );
-    let batch = read(&src, &start);
+    let batch = read_written(&src, &start, &ChangeInterest::default());
     // What the feed carries: the source's two creations, as two node events.
     let node_events = batch
         .units
@@ -105,10 +120,18 @@ fn effects_and_progress_commit_together_and_once() {
     assert_eq!(node_events, 2, "the feed's node events: {batch:?}");
 
     // The host fails after writing its effects: none of them lands, and the
-    // failure is the host's own.
+    // failure is the host's own. A unit with no node event (a field
+    // registration) passes; the host stops after mirroring the creations.
     let failed = dst.apply_changes("people", &batch, |tx, unit| {
         mirror(tx, unit)?;
-        Err(DatabaseError::Other("the host stopped".into()))
+        if unit
+            .events
+            .iter()
+            .any(|event| matches!(event.target, OwnedTarget::Node(_)))
+        {
+            return Err(DatabaseError::Other("the host stopped".into()));
+        }
+        Ok(())
     });
     match failed {
         Err(DatabaseError::Other(why)) if why == "the host stopped" => {}
@@ -145,7 +168,7 @@ fn effects_and_progress_commit_together_and_once() {
 
     // Deletions follow from where it stands.
     run(&mut src, "MATCH (n:Person {name: 'a'}) DELETE n");
-    let next = read(&src, &applied.received);
+    let next = read_written(&src, &applied.received, &ChangeInterest::default());
     dst.apply_changes("people", &next, mirror).expect("apply");
     assert_eq!(seen(&mut dst), 1);
 
@@ -327,9 +350,9 @@ fn a_batch_that_skips_or_reads_otherwise_is_refused() {
     dst.start_projection("people", &start).expect("start");
 
     run(&mut src, "CREATE (:Person {name: 'a'})");
-    let first = read(&src, &start);
+    let first = read_written(&src, &start, &ChangeInterest::default());
     run(&mut src, "CREATE (:Person {name: 'b'})");
-    let second = read(&src, &first.cursor);
+    let second = read_written(&src, &first.cursor, &ChangeInterest::default());
     let refuses = |dst: &Database, batch: &ChangeBatch| {
         let before = stands(dst, "people");
         let mut called = false;
@@ -347,17 +370,15 @@ fn a_batch_that_skips_or_reads_otherwise_is_refused() {
     // The second batch handed over as if it followed the start.
     refuses(&dst, &second);
     // The first batch, read for another interest.
+    let people = ChangeInterest {
+        labels: Some(vec!["Person".into()]),
+        edge_types: None,
+        blobs: false,
+    };
     let other = src
-        .change_cursor_at(
-            start.position(),
-            &ChangeInterest {
-                labels: Some(vec!["Person".into()]),
-                edge_types: None,
-                blobs: false,
-            },
-        )
+        .change_cursor_at(start.position(), &people)
         .expect("cursor");
-    refuses(&dst, &read(&src, &other));
+    refuses(&dst, &read_written(&src, &other, &people));
     assert_eq!(seen(&mut dst), 0);
 }
 
@@ -442,7 +463,7 @@ fn a_scope_change_is_reconciled_or_held_and_keeps_its_identity() {
         let start = src.change_cursor(&thing).expect("cursor");
         dst.start_projection("things", &start).expect("start");
         run(&mut src, "ALTER NODE TYPE Task SET IMPLIES (Thing)");
-        let batch = read(&src, &start);
+        let batch = read_written(&src, &start, &thing);
         let committed = scope_changes(&batch.units);
         assert_eq!(committed.len(), 1, "one activation: {:?}", batch.units);
         let activated_at = batch
