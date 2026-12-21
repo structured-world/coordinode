@@ -24,24 +24,29 @@ interface CrateResponse {
   versions?: { num?: unknown; yanked?: unknown }[];
 }
 
+/** A version's numeric core and its pre-release identifiers. */
+function versionParts(v: string): { core: number[]; pre: string[] } {
+  const match = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+.*)?$/.exec(v);
+  if (match === null) throw new Error(`${v}: not a semantic version`);
+  return { core: match.slice(1, 4).map(Number), pre: match[4]?.split(".") ?? [] };
+}
+
+/** Precedence of two different pre-release identifiers (semver.org, 11.4.1-3). */
+function compareIdentifiers(p: string, q: string): number {
+  const [pn, qn] = [/^\d+$/.test(p), /^\d+$/.test(q)];
+  if (pn && qn) return Number(p) - Number(q);
+  if (pn !== qn) return pn ? -1 : 1;
+  return p < q ? -1 : 1;
+}
+
 /** Semantic-version precedence (semver.org, section 11). */
 export function compareVersions(a: string, b: string): number {
-  const parts = (v: string) => {
-    const match = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+.*)?$/.exec(v);
-    if (match === null) throw new Error(`${v}: not a semantic version`);
-    return { core: match.slice(1, 4).map(Number), pre: match[4]?.split(".") ?? [] };
-  };
-  const x = parts(a);
-  const y = parts(b);
+  const x = versionParts(a);
+  const y = versionParts(b);
   for (let i = 0; i < 3; i++) if (x.core[i] !== y.core[i]) return x.core[i] - y.core[i];
   if (x.pre.length === 0 || y.pre.length === 0) return y.pre.length - x.pre.length;
   for (let i = 0; i < Math.min(x.pre.length, y.pre.length); i++) {
-    const [p, q] = [x.pre[i], y.pre[i]];
-    if (p === q) continue;
-    const [pn, qn] = [/^\d+$/.test(p), /^\d+$/.test(q)];
-    if (pn && qn) return Number(p) - Number(q);
-    if (pn !== qn) return pn ? -1 : 1;
-    return p < q ? -1 : 1;
+    if (x.pre[i] !== y.pre[i]) return compareIdentifiers(x.pre[i], y.pre[i]);
   }
   return x.pre.length - y.pre.length;
 }

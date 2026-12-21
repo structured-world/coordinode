@@ -160,42 +160,59 @@ async function main(): Promise<void> {
     throw new Error("release requires the authoritative repository");
   }
   if (process.env.GITHUB_REF !== "refs/heads/main") throw new Error("release requires the main branch");
-  let source = execFileSync("git", ["rev-parse", "HEAD"], { cwd: root, encoding: "utf8" }).trim();
+  const head = execFileSync("git", ["rev-parse", "HEAD"], { cwd: root, encoding: "utf8" }).trim();
   if (mode === "source") {
-    if (releasePr !== undefined) {
-      source = mergedReleaseRevision(gh(`repos/structured-world/coordinode/pulls/${releasePr}`) as Pull);
-      const inventory = parse(readFileSync(join(root, ".config/registry-packages.toml"), "utf8"));
-      if (source === inventory.withdrawn_candidate) throw new Error("cannot retry a withdrawn candidate");
-    }
-    execFileSync("git", ["merge-base", "--is-ancestor", source, "origin/main"], { cwd: root });
-    output(`commit=${source}\n`);
-    console.log(`Selected source commit: ${source}`);
+    selectSource(root, head, releasePr);
     return;
   }
   if (mode === "eligible") {
-    // This is release-plz's documented release_always=false contract. Check it
-    // before expensive preparation or checking an old server-only tag.
-    const pulls = gh(`repos/structured-world/coordinode/commits/${source}/pulls`) as
-      ({ number: number } & Pull)[];
-    const release = pulls.find(
-      (p) =>
-        p.merge_commit_sha === source && p.merged_at !== null &&
-        p.base.ref === "main" && p.head.ref.startsWith("release-plz-"),
-    );
-    let publication = source;
-    if (release !== undefined) {
-      const pages = gh(`repos/structured-world/coordinode/pulls/${release.number}/commits`, "--paginate", "--slurp") as
-        { sha: string; commit: { tree: { sha: string } } }[][];
-      const commits = pages.flat();
-      if (commits.length === 0) throw new Error("merged release PR has no recorded commits");
-      const releaseHead = commits[commits.length - 1];
-      publication = publicationRevision(root, source, releaseHead.sha, releaseHead.commit.tree.sha);
-      output(`release_head=${releaseHead.sha}\n`);
-    }
-    output(`publish=${release !== undefined}\npublication_commit=${publication}\nverified_commit=${source}\n`);
-    console.log(`Merged release PR: ${release !== undefined ? "True" : "False"}`);
+    recordEligibility(root, head);
     return;
   }
+  await checkPublication(mode, root, head);
+}
+
+/** Source mode: the commit to release, the checkout's HEAD or the merged
+ * release PR's revision, which must be on main. */
+function selectSource(root: string, head: string, releasePr: number | undefined): void {
+  let source = head;
+  if (releasePr !== undefined) {
+    source = mergedReleaseRevision(gh(`repos/structured-world/coordinode/pulls/${releasePr}`) as Pull);
+    const inventory = parse(readFileSync(join(root, ".config/registry-packages.toml"), "utf8"));
+    if (source === inventory.withdrawn_candidate) throw new Error("cannot retry a withdrawn candidate");
+  }
+  execFileSync("git", ["merge-base", "--is-ancestor", source, "origin/main"], { cwd: root });
+  output(`commit=${source}\n`);
+  console.log(`Selected source commit: ${source}`);
+}
+
+/** Eligible mode: whether `source` is a merged release PR, and the revision
+ * its packages are published from. */
+function recordEligibility(root: string, source: string): void {
+  // This is release-plz's documented release_always=false contract. Check it
+  // before expensive preparation or checking an old server-only tag.
+  const pulls = gh(`repos/structured-world/coordinode/commits/${source}/pulls`) as
+    ({ number: number } & Pull)[];
+  const release = pulls.find(
+    (p) =>
+      p.merge_commit_sha === source && p.merged_at !== null &&
+      p.base.ref === "main" && p.head.ref.startsWith("release-plz-"),
+  );
+  let publication = source;
+  if (release !== undefined) {
+    const pages = gh(`repos/structured-world/coordinode/pulls/${release.number}/commits`, "--paginate", "--slurp") as
+      { sha: string; commit: { tree: { sha: string } } }[][];
+    const releaseHead = pages.flat().at(-1);
+    if (releaseHead === undefined) throw new Error("merged release PR has no recorded commits");
+    publication = publicationRevision(root, source, releaseHead.sha, releaseHead.commit.tree.sha);
+    output(`release_head=${releaseHead.sha}\n`);
+  }
+  output(`publish=${release !== undefined}\npublication_commit=${publication}\nverified_commit=${source}\n`);
+  console.log(`Merged release PR: ${release !== undefined ? "True" : "False"}`);
+}
+
+/** Preflight and verify modes, against the qualification report of `source`. */
+async function checkPublication(mode: string, root: string, source: string): Promise<void> {
   const reportPath = join(root, "target/registry-preparation.json");
   const report = JSON.parse(readFileSync(reportPath, "utf8")) as Report;
   const names = (parse(readFileSync(join(root, ".config/registry-packages.toml"), "utf8")) as { packages: string[] })

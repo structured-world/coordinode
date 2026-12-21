@@ -75,29 +75,39 @@ export function prepareManifest(document: Table, version: string, names: Set<str
   }
   // A normalized registry manifest must never pull private fixtures into
   // dependency resolution. The complete source suite was run before this.
-  const lib = (doc.lib ??= {}) as Table;
+  doc.lib ??= {};
+  const lib = doc.lib as Table;
   lib.test = false;
   lib.bench = false;
-  if (codegen) {
-    // The prepared build script reads shipped bindings and needs no build
-    // dependency. A feature that enabled one must stop naming it, or the
-    // manifest refers to a dependency it no longer has.
-    const removed = new Set(Object.keys((doc["build-dependencies"] as Table | undefined) ?? {}).map((n) => `dep:${n}`));
-    delete doc["build-dependencies"];
-    const features = (doc.features as Record<string, string[]> | undefined) ?? {};
-    for (const [name, enables] of Object.entries(features)) {
-      features[name] = enables.filter((item) => !removed.has(item));
-    }
-  }
+  if (codegen) dropBuildDependencies(doc);
   for (const section of ["dependencies", "build-dependencies"]) {
-    for (const [name, dep] of Object.entries((doc[section] as Table | undefined) ?? {})) {
-      if (name === "coordinode-workspace-hack") throw new Error("hakari dependency was not removed");
-      if (names.has(name) && typeof dep === "object" && dep !== null && "path" in dep) {
-        (dep as Table).version = `=${version}`;
-      }
-    }
+    pinPathDependencies((doc[section] as Table | undefined) ?? {}, version, names);
   }
   return doc;
+}
+
+/**
+ * The prepared build script reads shipped bindings and needs no build
+ * dependency. A feature that enabled one must stop naming it, or the
+ * manifest refers to a dependency it no longer has.
+ */
+function dropBuildDependencies(doc: Table): void {
+  const removed = new Set(Object.keys((doc["build-dependencies"] as Table | undefined) ?? {}).map((n) => `dep:${n}`));
+  delete doc["build-dependencies"];
+  const features = (doc.features as Record<string, string[]> | undefined) ?? {};
+  for (const [name, enables] of Object.entries(features)) {
+    features[name] = enables.filter((item) => !removed.has(item));
+  }
+}
+
+/** Every path dependency on a released package requires exactly `version`. */
+function pinPathDependencies(dependencies: Table, version: string, names: Set<string>): void {
+  for (const [name, dep] of Object.entries(dependencies)) {
+    if (name === "coordinode-workspace-hack") throw new Error("hakari dependency was not removed");
+    if (names.has(name) && typeof dep === "object" && dep !== null && "path" in dep) {
+      (dep as Table).version = `=${version}`;
+    }
+  }
 }
 
 export type Build = (root: string, packages: string[]) => { status: number | null; stdout: string };
@@ -123,20 +133,9 @@ export function main(
   const { values } = parseArgs({ args: argv, options: { checkout: { type: "string" } } });
   if (values.checkout === undefined) throw new Error("--checkout is required (a dedicated disposable release checkout)");
   const root = resolve(values.checkout);
-  const config = parse(readFileSync(join(root, ".config/registry-packages.toml"), "utf8")) as {
-    entrypoints: string[];
-    packages: string[];
-    bindings: Record<string, string[]>;
-  };
+  const config = readInventory(root);
   const names = new Set(config.packages);
-  if (names.size !== config.packages.length) throw new Error("duplicate package in release inventory");
-  if (!Array.isArray(config.entrypoints) || config.entrypoints.length === 0) {
-    throw new Error("release inventory names no entrypoints");
-  }
   const generated = Object.keys(config.bindings).sort(byCodeUnit);
-  for (const name of generated) {
-    if (!names.has(name)) throw new Error(`bindings for ${name}, which is not in the release inventory`);
-  }
   const version = (parse(readFileSync(join(root, "Cargo.toml"), "utf8")) as { workspace: { package: { version: string } } })
     .workspace.package.version;
   const source = command(["git", "rev-parse", "HEAD"], root).trim();
@@ -169,22 +168,7 @@ export function main(
   // Build before replacing either build script. Cargo reports OUT_DIR even when
   // its fingerprint is fresh, so no filesystem guessing is required.
   const built = build(root, generated);
-  const outputs = new Map<string, string>();
-  for (const line of built.stdout.split("\n")) {
-    if (!line.trim()) continue;
-    const event = JSON.parse(line) as {
-      reason: string;
-      package_id?: string;
-      out_dir?: string;
-      message?: { rendered?: string };
-    };
-    if (event.reason === "build-script-executed") {
-      const name = byId.get(event.package_id as string);
-      if (name !== undefined && name in config.bindings) outputs.set(name, event.out_dir as string);
-    } else if (event.reason === "compiler-message") {
-      process.stdout.write(event.message?.rendered ?? "");
-    }
-  }
+  const outputs = buildOutputs(built.stdout, byId, config.bindings);
   if (built.status !== 0) throw new Error("source binding build failed");
   const unbuilt = generated.filter((name) => !outputs.has(name));
   if (unbuilt.length > 0) throw new Error(`no build script output for ${JSON.stringify(unbuilt)}`);
@@ -202,32 +186,84 @@ export function main(
     source_ci_commit: process.env.SOURCE_CI_COMMIT ?? null,
     dependency_licenses: external
       .map((p) => ({ name: p.name, version: p.version, license: p.license ?? null, source: p.source ?? null }))
-      .sort((a, b) => {
-        const [x, y] = [`${a.name}\0${a.version}`, `${b.name}\0${b.version}`];
-        return x < y ? -1 : x > y ? 1 : 0;
-      }),
+      .sort((a, b) => byCodeUnit(`${a.name}\0${a.version}`, `${b.name}\0${b.version}`)),
   };
   for (const name of config.packages) {
     const manifest = manifests.get(name) as string;
-    const folder = dirname(manifest);
-    if (name in config.bindings) {
-      const bindingDir = join(folder, "bindings");
-      mkdirSync(bindingDir);
-      const files = config.bindings[name];
-      for (const filename of files) copyFileSync(join(outputs.get(name) as string, filename), join(bindingDir, filename));
-      writeFileSync(join(bindingDir, "files.txt"), files.join("\n") + "\n");
-      copyFileSync(join(root, "scripts/release/prepared-build.rs"), join(folder, "build.rs"));
-    }
-    for (const filename of ["LICENSE", "NOTICES", "COPYRIGHT"]) {
-      if (!existsSync(join(folder, filename))) copyFileSync(join(root, filename), join(folder, filename));
-    }
-    const doc = prepareManifest(parse(readFileSync(manifest, "utf8")) as Table, version, names, name in config.bindings);
-    writeFileSync(manifest, stringify(doc));
+    const bindings = name in config.bindings ? { files: config.bindings[name], from: outputs.get(name) as string } : null;
+    preparePackage(root, manifest, bindings, version, names);
     report.packages[name] = { manifest_sha256: createHash("sha256").update(readFileSync(manifest)).digest("hex") };
   }
   mkdirSync(join(root, "target"), { recursive: true });
   writeFileSync(join(root, "target/registry-preparation.json"), JSON.stringify(report, null, 2) + "\n");
   console.log(`Prepared ${names.size} libraries at ${version} from ${source}; proto ${proto}`);
+}
+
+interface Inventory {
+  entrypoints: string[];
+  packages: string[];
+  bindings: Record<string, string[]>;
+}
+
+/** The release inventory, refused when it repeats a package, names no
+ * entrypoint or ships bindings of a package it does not release. */
+function readInventory(root: string): Inventory {
+  const config = parse(readFileSync(join(root, ".config/registry-packages.toml"), "utf8")) as Inventory;
+  const names = new Set(config.packages);
+  if (names.size !== config.packages.length) throw new Error("duplicate package in release inventory");
+  if (!Array.isArray(config.entrypoints) || config.entrypoints.length === 0) {
+    throw new Error("release inventory names no entrypoints");
+  }
+  for (const name of Object.keys(config.bindings).sort(byCodeUnit)) {
+    if (!names.has(name)) throw new Error(`bindings for ${name}, which is not in the release inventory`);
+  }
+  return config;
+}
+
+/** The OUT_DIR of each package whose bindings ship, from cargo's JSON
+ * messages; compiler messages are echoed as they come. */
+function buildOutputs(stdout: string, byId: Map<string, string>, bindings: Record<string, string[]>): Map<string, string> {
+  const outputs = new Map<string, string>();
+  for (const line of stdout.split("\n")) {
+    if (!line.trim()) continue;
+    const event = JSON.parse(line) as {
+      reason: string;
+      package_id?: string;
+      out_dir?: string;
+      message?: { rendered?: string };
+    };
+    if (event.reason === "build-script-executed") {
+      const name = byId.get(event.package_id as string);
+      if (name !== undefined && name in bindings) outputs.set(name, event.out_dir as string);
+    } else if (event.reason === "compiler-message") {
+      process.stdout.write(event.message?.rendered ?? "");
+    }
+  }
+  return outputs;
+}
+
+/** One package made ready for the registry: its shipped bindings and their
+ * build script, the license files, and its manifest. */
+function preparePackage(
+  root: string,
+  manifest: string,
+  bindings: { files: string[]; from: string } | null,
+  version: string,
+  names: Set<string>,
+): void {
+  const folder = dirname(manifest);
+  if (bindings !== null) {
+    const bindingDir = join(folder, "bindings");
+    mkdirSync(bindingDir);
+    for (const filename of bindings.files) copyFileSync(join(bindings.from, filename), join(bindingDir, filename));
+    writeFileSync(join(bindingDir, "files.txt"), bindings.files.join("\n") + "\n");
+    copyFileSync(join(root, "scripts/release/prepared-build.rs"), join(folder, "build.rs"));
+  }
+  for (const filename of ["LICENSE", "NOTICES", "COPYRIGHT"]) {
+    if (!existsSync(join(folder, filename))) copyFileSync(join(root, filename), join(folder, filename));
+  }
+  const doc = prepareManifest(parse(readFileSync(manifest, "utf8")) as Table, version, names, bindings !== null);
+  writeFileSync(manifest, stringify(doc));
 }
 
 if (import.meta.main) main();

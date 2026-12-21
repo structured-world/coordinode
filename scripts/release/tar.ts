@@ -40,11 +40,26 @@ function paxPath(data: Buffer): string | undefined {
   return undefined;
 }
 
+/** The name a GNU long-name (`L`) entry carries, without its NUL padding. */
+function gnuLongName(data: Buffer): string {
+  let end = data.length;
+  while (end > 0 && data[end - 1] === 0) end--;
+  return data.subarray(0, end).toString("utf8");
+}
+
+/** The name a ustar header gives its member: `prefix/name`, or the name alone. */
+function headerName(header: Buffer): string {
+  const prefix = field(header, 345, 155);
+  const short = field(header, 0, 100);
+  return prefix ? `${prefix}/${short}` : short;
+}
+
 /** Every member of a `.tar.gz` archive, in archive order. */
 export function readTarGz(archive: Buffer): TarMember[] {
   const tar = gunzipSync(archive);
   const members: TarMember[] = [];
   let offset = 0;
+  // A name an extension header gave the member that follows it.
   let longName: string | undefined;
   while (offset + BLOCK <= tar.length) {
     const header = tar.subarray(offset, offset + BLOCK);
@@ -53,22 +68,12 @@ export function readTarGz(archive: Buffer): TarMember[] {
     const type = field(header, 156, 1) || "0";
     const data = Buffer.from(tar.subarray(offset + BLOCK, offset + BLOCK + size));
     offset += BLOCK + Math.ceil(size / BLOCK) * BLOCK;
-    if (type === "L") {
-      let end = data.length;
-      while (end > 0 && data[end - 1] === 0) end--;
-      longName = data.subarray(0, end).toString("utf8");
-      continue;
+    if (type === "L") longName = gnuLongName(data);
+    else if (type === "x") longName = paxPath(data) ?? longName;
+    else if (type !== "g") {
+      members.push({ name: longName ?? headerName(header), type: type === "\0" ? "0" : type, data });
+      longName = undefined;
     }
-    if (type === "x") {
-      longName = paxPath(data) ?? longName;
-      continue;
-    }
-    if (type === "g") continue;
-    const prefix = field(header, 345, 155);
-    const short = field(header, 0, 100);
-    const name = longName ?? (prefix ? `${prefix}/${short}` : short);
-    longName = undefined;
-    members.push({ name, type: type === "\0" ? "0" : type, data });
   }
   return members;
 }

@@ -37,16 +37,9 @@ function hostTriple(prefix: string[], cwd: string, env: NodeJS.ProcessEnv, outpu
   return line.slice("host: ".length).trim();
 }
 
-/** Reject incomplete archives and unresolved source-workspace dependencies. */
-export function inspectArchive(
-  archive: string,
-  name: string,
-  version: string,
-  names: Set<string>,
-  bindings: string[],
-): { sha256: string; files: number } {
-  const bytes = readFileSync(archive);
-  const prefix = `${name}-${version}/`;
+/** The archive's files by their path inside the package, refusing paths
+ * outside `prefix`, entries that are not files and duplicates. */
+function archiveFiles(bytes: Buffer, prefix: string): Map<string, Buffer> {
   const files = new Map<string, Buffer>();
   for (const member of readTarGz(bytes)) {
     const parts = member.name.split("/");
@@ -58,6 +51,11 @@ export function inspectArchive(
     if (files.has(relative)) throw new Error(`duplicate archive entry: ${relative}`);
     files.set(relative, member.data);
   }
+  return files;
+}
+
+/** The files every archive ships, and those its generated bindings add. */
+function checkRequiredFiles(name: string, files: Map<string, Buffer>, bindings: string[]): void {
   const required = new Set(["Cargo.toml", "src/lib.rs", "LICENSE", "NOTICES", "COPYRIGHT", "README.md"]);
   for (const b of bindings) required.add(`bindings/${b}`);
   if (bindings.length > 0) {
@@ -66,8 +64,13 @@ export function inspectArchive(
   }
   const missing = [...required].filter((f) => !files.has(f)).sort(byCodeUnit);
   if (missing.length > 0) throw new Error(`${name}: missing archive files: ${JSON.stringify(missing)}`);
-  // A file a source embeds by literal path must ship: it may sit behind a
-  // feature no consumer build enables. Computed paths (OUT_DIR) name none.
+}
+
+/**
+ * A file a source embeds by literal path must ship: it may sit behind a
+ * feature no consumer build enables. Computed paths (OUT_DIR) name none.
+ */
+function checkEmbeddedFiles(name: string, files: Map<string, Buffer>): void {
   for (const [relative, data] of files) {
     if (!relative.endsWith(".rs")) continue;
     for (const match of data.toString("utf8").matchAll(EMBEDDED_FILE)) {
@@ -79,6 +82,36 @@ export function inspectArchive(
       if (!files.has(target)) throw new Error(`${name}: ${relative} embeds ${target}, absent from the archive`);
     }
   }
+}
+
+/** A manifest scope's dependencies: none source-only, none on a workspace
+ * path, Git or the feature-unification helper, and every released package
+ * bound to exactly `version`. */
+function checkDependencies(name: string, scope: Table, version: string, names: Set<string>): void {
+  const dev = scope["dev-dependencies"] as Table | undefined;
+  if (dev !== undefined && Object.keys(dev).length > 0) {
+    throw new Error(`${name}: source-only development dependencies remain`);
+  }
+  for (const kind of ["dependencies", "build-dependencies"]) {
+    for (const [alias, dependency] of Object.entries((scope[kind] as Table | undefined) ?? {})) {
+      const dep = (typeof dependency === "object" && dependency !== null ? dependency : { version: dependency }) as Table;
+      if (["path", "git", "workspace"].some((k) => k in dep)) {
+        throw new Error(`${name}: unresolved source dependency ${alias}`);
+      }
+      const actual = (dep.package as string | undefined) ?? alias;
+      if (actual === "coordinode-workspace-hack") {
+        throw new Error("workspace feature-unification helper leaked into archive");
+      }
+      if (names.has(actual) && dep.version !== `=${version}`) {
+        throw new Error(`${name}: ${actual} is not bound to the coordinated version`);
+      }
+    }
+  }
+}
+
+/** The archive's manifest: its identity, its license files and the
+ * dependencies of every scope. */
+function checkManifest(name: string, version: string, names: Set<string>, files: Map<string, Buffer>): void {
   const manifest = parse((files.get("Cargo.toml") as Buffer).toString("utf8")) as Table & { package: Table };
   if (manifest.package.name !== name || manifest.package.version !== version) {
     throw new Error(`${name}: archive identity mismatch`);
@@ -89,27 +122,22 @@ export function inspectArchive(
     }
   }
   const scopes = [manifest, ...Object.values((manifest.target as Table | undefined) ?? {})] as Table[];
-  for (const scope of scopes) {
-    const dev = scope["dev-dependencies"] as Table | undefined;
-    if (dev !== undefined && Object.keys(dev).length > 0) {
-      throw new Error(`${name}: source-only development dependencies remain`);
-    }
-    for (const kind of ["dependencies", "build-dependencies"]) {
-      for (const [alias, dependency] of Object.entries((scope[kind] as Table | undefined) ?? {})) {
-        const dep = (typeof dependency === "object" && dependency !== null ? dependency : { version: dependency }) as Table;
-        if (["path", "git", "workspace"].some((k) => k in dep)) {
-          throw new Error(`${name}: unresolved source dependency ${alias}`);
-        }
-        const actual = (dep.package as string | undefined) ?? alias;
-        if (actual === "coordinode-workspace-hack") {
-          throw new Error("workspace feature-unification helper leaked into archive");
-        }
-        if (names.has(actual) && dep.version !== `=${version}`) {
-          throw new Error(`${name}: ${actual} is not bound to the coordinated version`);
-        }
-      }
-    }
-  }
+  for (const scope of scopes) checkDependencies(name, scope, version, names);
+}
+
+/** Reject incomplete archives and unresolved source-workspace dependencies. */
+export function inspectArchive(
+  archive: string,
+  name: string,
+  version: string,
+  names: Set<string>,
+  bindings: string[],
+): { sha256: string; files: number } {
+  const bytes = readFileSync(archive);
+  const files = archiveFiles(bytes, `${name}-${version}/`);
+  checkRequiredFiles(name, files, bindings);
+  checkEmbeddedFiles(name, files);
+  checkManifest(name, version, names, files);
   if (bindings.length > 0) {
     const listing = (files.get("bindings/files.txt") as Buffer).toString("utf8").split("\n");
     if (listing[listing.length - 1] === "") listing.pop();
@@ -126,7 +154,7 @@ export const CLIENT = "coordinode-client";
 /** The example projects an application copies; each builds from registry packages. */
 export const EXAMPLES = [QUICKSTART, CLIENT_EXAMPLE];
 // Engine crates a network client must never pull in.
-const ENGINE = ["coordinode-embed", "coordinode-storage", "coordinode-query"];
+const ENGINE = new Set(["coordinode-embed", "coordinode-storage", "coordinode-query"]);
 
 /**
  * The client a consumer's lockfile resolved is the exact qualified archive:
@@ -148,7 +176,7 @@ export function checkClientLock(lockText: string, version: string, sha256: strin
   if (client.checksum !== sha256) {
     throw new Error(`${CLIENT_EXAMPLE}: ${CLIENT} checksum ${client.checksum} differs from the qualified archive ${sha256}`);
   }
-  const engine = packages.filter((p) => ENGINE.includes(p.name)).map((p) => p.name);
+  const engine = packages.filter((p) => ENGINE.has(p.name)).map((p) => p.name);
   if (engine.length > 0) throw new Error(`${CLIENT_EXAMPLE}: the client pulls in ${JSON.stringify(engine)}`);
 }
 
@@ -203,6 +231,17 @@ function runQuickstart(root: string, network: string[], prefix: string[], env: N
   for (let i = 0; i < 2; i++) run([...prefix, "cargo", "run", ...network, "--", data], { cwd: project, env });
 }
 
+/** How a consumer build of the release runs: from which checkout, with which
+ * network flags, toolchain prefix and environment, through which commands. */
+interface ConsumerBuild {
+  root: string;
+  network: string[];
+  prefix: string[];
+  env: NodeJS.ProcessEnv;
+  run: Run;
+  output: Output;
+}
+
 /**
  * Build the network-client example as published, against exactly the
  * qualified client, and check what its lockfile resolved. The build runs with
@@ -211,16 +250,12 @@ function runQuickstart(root: string, network: string[], prefix: string[], env: N
  * not run; the source suite exercises its behaviour against a live server.
  */
 function buildClientExample(
-  root: string,
-  network: string[],
-  prefix: string[],
-  env: NodeJS.ProcessEnv,
+  build: ConsumerBuild,
   workdir: string,
   version: string,
   sha256: string,
-  run: Run,
-  output: Output,
 ): { metadata: Metadata; lock: string } {
+  const { root, network, prefix, env, run, output } = build;
   const project = join(workdir, "rust-client");
   mkdirSync(join(project, "src"), { recursive: true });
   for (const relative of ["Cargo.toml", "src/main.rs"]) {
@@ -290,9 +325,11 @@ function mirrorFreshDependencies(
     const packages = join(discovery, "packages");
     mkdirSync(packages);
     for (const name of names) extractCrate(join(root, `target/package/${name}-${version}.crate`), packages);
-    const patches =
-      "[patch.crates-io]\n" +
-      names.map((name) => `${name}={path=${JSON.stringify(join(packages, `${name}-${version}`))}}\n`).join("");
+    const patch = (name: string): string => {
+      const unpacked = join(packages, `${name}-${version}`);
+      return `${name}={path=${JSON.stringify(unpacked)}}\n`;
+    };
+    const patches = "[patch.crates-io]\n" + names.map(patch).join("");
     const env = { ...process.env, CARGO_HOME: join(discovery, "cargo-home"), CARGO_TARGET_DIR: join(discovery, "target") };
     toolchains.forEach((toolchain, index) => {
       const consumer = join(discovery, String(index));
@@ -431,7 +468,12 @@ export function main(argv: string[] = process.argv.slice(2), run: Run = runComma
       runQuickstart(root, network, prefix, env, quickstart, run);
       const clientArchive = (report.packages[CLIENT]?.archive as { sha256?: string } | undefined)?.sha256;
       if (clientArchive === undefined) throw new Error(`${CLIENT}: the report holds no qualified archive checksum`);
-      const clientExample = buildClientExample(root, network, prefix, env, quickstart, version, clientArchive, run, output);
+      const clientExample = buildClientExample(
+        { root, network, prefix, env, run, output },
+        quickstart,
+        version,
+        clientArchive,
+      );
       const clientEvidence = writeEvidence(
         join(root, "target"),
         `${source}-${toolchain ?? "current"}-client`,

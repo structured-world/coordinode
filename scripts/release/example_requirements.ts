@@ -63,7 +63,7 @@ export function requirementFor(version: string): string {
 }
 
 function escape(text: string): string {
-  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return text.replace(/[.*+?^${}()|[\]\\]/g, String.raw`\$&`);
 }
 
 /**
@@ -77,9 +77,9 @@ export function updateManifest(text: string, names: Set<string>, version: string
   for (const [name, requirement] of Object.entries(manifest.dependencies ?? {})) {
     if (!names.has(name)) continue;
     if (typeof requirement !== "string") {
-      throw new Error(`${path}: ${name} must be a plain version requirement`);
+      throw new TypeError(`${path}: ${name} must be a plain version requirement`);
     }
-    const line = new RegExp(`^(${escape(name)}\\s*=\\s*)"[^"]*"`, "gm");
+    const line = new RegExp(String.raw`^(${escape(name)}\s*=\s*)"[^"]*"`, "gm");
     const count = [...updated.matchAll(line)].length;
     if (count !== 1) throw new Error(`${path}: ${name} is not one \`name = "version"\` line`);
     updated = updated.replace(line, `$1"${wanted}"`);
@@ -95,7 +95,7 @@ export function updateManifest(text: string, names: Set<string>, version: string
  */
 export function updateSnippets(text: string, names: Set<string>, version: string, path: string): string {
   const alternatives = [...names].map(escape).join("|");
-  const requirement = new RegExp(`(?<![\\w-])((?:${alternatives})\\s*=\\s*(?:\\{\\s*version\\s*=\\s*)?)"[^"]*"`, "g");
+  const requirement = new RegExp(String.raw`(?<![\w-])((?:${alternatives})\s*=\s*(?:\{\s*version\s*=\s*)?)"[^"]*"`, "g");
   if ([...text.matchAll(requirement)].length === 0) {
     throw new Error(`${path}: no registry package requirement in its installation snippets`);
   }

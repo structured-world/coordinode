@@ -64,7 +64,9 @@ export function measurement(text: string, sha: string, where: string): Measureme
   }
   const git = isRecord(data.git) ? data.git : {};
   if (git.sha !== sha) {
-    throw new Error(`${where} measured ${String(git.sha)}, not ${sha}`);
+    // A revision is a string; anything else is shown as its JSON.
+    const measured = typeof git.sha === "string" ? git.sha : JSON.stringify(git.sha);
+    throw new Error(`${where} measured ${measured}, not ${sha}`);
   }
   const metrics = isRecord(data.metrics) ? data.metrics : {};
   const { hnsw_m, quantization, search_threads, n_shards } = metrics;
@@ -75,9 +77,42 @@ export function measurement(text: string, sha: string, where: string): Measureme
     typeof search_threads !== "number" ||
     typeof n_shards !== "number"
   ) {
-    throw new Error(`${where} lacks its dataset, M, quantization, thread or shard count`);
+    throw new TypeError(`${where} lacks its dataset, M, quantization, thread or shard count`);
   }
   return { dataset: data.dataset, m: hnsw_m, quantization, threads: search_threads, shards: n_shards };
+}
+
+/** Where one result file of a cell's artifact goes. */
+interface ResultFile {
+  /** `<artifact>/<path inside it>`, as messages name it. */
+  where: string;
+  dataset: string;
+  /** The file name without `.json`. */
+  stem: string;
+}
+
+/** The dataset and name of a result at `parts` inside an artifact, or
+ * nothing when the path is not a result's. */
+function resultPath(artifact: string, parts: string[]): ResultFile | undefined {
+  const [modality, dataset, name] = parts;
+  if (parts.length !== 3 || modality !== "vector" || dataset === undefined || name === undefined) return undefined;
+  if (!NAME.test(dataset) || !NAME.test(name) || !name.endsWith(".json")) return undefined;
+  return { where: `${artifact}/${parts.join("/")}`, dataset, stem: name.slice(0, -".json".length) };
+}
+
+/** Keep the result at `file` as `<out>/vector/<dataset>/<stem>--<cell>.json`. */
+function keepResult(file: string, result: ResultFile, cell: string, sha: string, out: string): Measurement {
+  const text = readFileSync(file, "utf8");
+  const found = measurement(text, sha, result.where);
+  if (found.dataset !== result.dataset) {
+    throw new Error(`${result.where} measured ${found.dataset}, filed under ${result.dataset}`);
+  }
+  const dir = join(out, "vector", result.dataset);
+  const target = join(dir, `${result.stem}--${cell}.json`);
+  if (existsSync(target)) throw new Error(`two results would land at ${target}`);
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(target, text);
+  return found;
 }
 
 /** The measurements kept, written under `out`. */
@@ -98,31 +133,9 @@ export function collect(downloaded: string, out: string, sha: string): Measureme
     }
     for (const file of files(root)) {
       const parts = relative(root, file).split(sep);
-      const [modality, dataset, name] = parts;
-      if (
-        parts.length !== 3 ||
-        modality !== "vector" ||
-        dataset === undefined ||
-        name === undefined ||
-        !NAME.test(dataset) ||
-        !NAME.test(name) ||
-        !name.endsWith(".json")
-      ) {
-        console.warn(`left out ${artifact}/${parts.join("/")}: not a result path`);
-        continue;
-      }
-      const text = readFileSync(file, "utf8");
-      const where = `${artifact}/${parts.join("/")}`;
-      const found = measurement(text, sha, where);
-      if (found.dataset !== dataset) {
-        throw new Error(`${where} measured ${found.dataset}, filed under ${dataset}`);
-      }
-      const dir = join(out, modality, dataset);
-      const target = join(dir, `${name.slice(0, -".json".length)}--${cell}.json`);
-      if (existsSync(target)) throw new Error(`two results would land at ${target}`);
-      mkdirSync(dir, { recursive: true });
-      writeFileSync(target, text);
-      kept.push(found);
+      const result = resultPath(artifact, parts);
+      if (result === undefined) console.warn(`left out ${artifact}/${parts.join("/")}: not a result path`);
+      else kept.push(keepResult(file, result, cell, sha, out));
     }
   }
   return kept;

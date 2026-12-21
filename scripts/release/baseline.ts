@@ -70,6 +70,59 @@ function lockedEngine(dirs: string[]): string {
   return [...versions][0];
 }
 
+/** The published versions of each of `names` the registry knows, and
+ * whether each is yanked; a package never published is absent. */
+async function publishedVersions(names: string[], read: Read): Promise<Map<string, Map<string, boolean>>> {
+  const published = new Map<string, Map<string, boolean>>();
+  for (const name of names) {
+    const data = (await read(`crates/${name}`)) as { versions?: { num: string; yanked: boolean }[] } | null;
+    if (data === null) continue;
+    if (!Array.isArray(data.versions)) throw new Error(`${name}: unexpected registry response`);
+    published.set(name, new Map(data.versions.map((v) => [v.num, v.yanked])));
+  }
+  return published;
+}
+
+/** Download `name` at `version`, check it against the registry's checksum and
+ * unpack it under `out`; the unpacked package's directory. */
+async function unpackVerified(
+  name: string,
+  version: string,
+  out: string,
+  read: Read,
+  fetchArchive: Download,
+): Promise<string> {
+  const bytes = await fetchArchive(name, version);
+  const meta = (await read(`crates/${name}/${version}`)) as { version?: { checksum?: string } } | null;
+  const expected = meta?.version?.checksum;
+  const actual = createHash("sha256").update(bytes).digest("hex");
+  if (typeof expected !== "string" || expected !== actual) {
+    throw new Error(`${name} ${version}: archive checksum ${actual} does not match the registry's ${expected}`);
+  }
+  const archive = join(out, `${name}-${version}.crate`);
+  writeFileSync(archive, bytes);
+  const unpacked = spawnSync("tar", ["-xzf", archive, "-C", out], { stdio: "inherit" });
+  if (unpacked.status !== 0) throw new Error(`${name} ${version}: the archive did not unpack`);
+  return join(out, `${name}-${version}`);
+}
+
+/** In one dependency table, the release's libraries require each other by
+ * path and the storage engine is held to `engine`; the rest stay as published. */
+function bindToBaseline(table: Table, dirs: Map<string, string>, newest: string, engine: string): void {
+  for (const [key, value] of Object.entries(table)) {
+    const spec: Table = typeof value === "string" ? { version: value } : { ...(value as Table) };
+    const target = typeof spec.package === "string" ? spec.package : key;
+    if (dirs.has(target)) {
+      spec.path = `../${target}-${newest}`;
+    } else if (target === ENGINE) {
+      spec.version = `=${engine}`;
+    } else {
+      continue;
+    }
+    table[key] = spec;
+  }
+}
+
 /**
  * Write the baseline workspace for the newest published release of `names`
  * under `out` and return its manifest; `null` when there is nothing to compare
@@ -81,13 +134,7 @@ export async function prepareBaseline(
   read: Read,
   fetchArchive: Download,
 ): Promise<string | null> {
-  const published = new Map<string, Map<string, boolean>>();
-  for (const name of names) {
-    const data = (await read(`crates/${name}`)) as { versions?: { num: string; yanked: boolean }[] } | null;
-    if (data === null) continue;
-    if (!Array.isArray(data.versions)) throw new Error(`${name}: unexpected registry response`);
-    published.set(name, new Map(data.versions.map((v) => [v.num, v.yanked])));
-  }
+  const published = await publishedVersions(names, read);
   const newest = [...published.values()]
     .flatMap((versions) => [...versions.keys()])
     .reduce<string | null>((max, v) => (max === null || compareVersions(v, max) > 0 ? v : max), null);
@@ -98,37 +145,13 @@ export async function prepareBaseline(
   mkdirSync(out, { recursive: true });
   const dirs = new Map<string, string>();
   for (const name of members) {
-    const bytes = await fetchArchive(name, newest);
-    const meta = (await read(`crates/${name}/${newest}`)) as { version?: { checksum?: string } } | null;
-    const expected = meta?.version?.checksum;
-    const actual = createHash("sha256").update(bytes).digest("hex");
-    if (typeof expected !== "string" || expected !== actual) {
-      throw new Error(`${name} ${newest}: archive checksum ${actual} does not match the registry's ${expected}`);
-    }
-    const archive = join(out, `${name}-${newest}.crate`);
-    writeFileSync(archive, bytes);
-    const unpacked = spawnSync("tar", ["-xzf", archive, "-C", out], { stdio: "inherit" });
-    if (unpacked.status !== 0) throw new Error(`${name} ${newest}: the archive did not unpack`);
-    dirs.set(name, join(out, `${name}-${newest}`));
+    dirs.set(name, await unpackVerified(name, newest, out, read, fetchArchive));
   }
   const engine = lockedEngine([...dirs.values()]);
   for (const [name, dir] of dirs) {
     const manifestPath = join(dir, "Cargo.toml");
     const manifest = parse(readFileSync(manifestPath, "utf8")) as Table;
-    for (const table of dependencyTables(manifest)) {
-      for (const [key, value] of Object.entries(table)) {
-        const spec: Table = typeof value === "string" ? { version: value } : { ...(value as Table) };
-        const target = typeof spec.package === "string" ? spec.package : key;
-        if (dirs.has(target)) {
-          spec.path = `../${target}-${newest}`;
-        } else if (target === ENGINE) {
-          spec.version = `=${engine}`;
-        } else {
-          continue;
-        }
-        table[key] = spec;
-      }
-    }
+    for (const table of dependencyTables(manifest)) bindToBaseline(table, dirs, newest, engine);
     writeFileSync(manifestPath, stringify(manifest));
     console.log(`baseline ${name} ${newest}`);
   }
