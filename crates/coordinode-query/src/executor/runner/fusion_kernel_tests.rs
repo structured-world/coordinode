@@ -1,4 +1,4 @@
-use super::*;
+use super::{RankFuseMethodKind, fuse_raw_scores, min_max_normalise, zscore_normalise};
 use std::collections::BTreeMap;
 
 fn approx_eq(a: f64, b: f64, eps: f64) -> bool {

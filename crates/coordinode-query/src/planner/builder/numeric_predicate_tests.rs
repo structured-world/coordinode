@@ -1,4 +1,6 @@
-use super::*;
+use super::collect_simple_property_predicates;
+use crate::cypher::ast::Expr;
+use crate::planner::logical::LogicalOp;
 use coordinode_core::graph::types::Value;
 
 /// Lower a cypher test expression into the neutral IR carried by operator fields.
