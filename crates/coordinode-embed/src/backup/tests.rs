@@ -1176,6 +1176,21 @@ fn binary_restore_refuses_an_empty_input() {
     assert_eq!(after, before, "the refused restore wrote into its target");
 }
 
+/// Forcing lets whole entries without a manifest in, not an input with no
+/// entry at all: even an empty database exports its manifest and its
+/// dictionary, so an empty input is refused, forced too, and writes
+/// nothing.
+#[test]
+fn binary_restore_refuses_an_empty_input_even_forced() {
+    let (outcome, before, after) = restore_into_fresh(&[], &forced());
+    assert!(
+        matches!(outcome, Err(restore::RestoreError::InvalidFormat(_))),
+        "a forced empty input must be refused as holding no dump, got {outcome:?} \
+         (target before {before:?}, after {after:?})"
+    );
+    assert_eq!(after, before, "the refused restore wrote into its target");
+}
+
 /// A dump cut inside the four-byte length of an entry is damaged, not
 /// ended: whatever whole entries precede the cut, the restore is refused,
 /// forced or not, and writes nothing, not even the record of its load.
