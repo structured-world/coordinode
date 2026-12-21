@@ -98,14 +98,18 @@ impl DecodedMemory {
             .is_ok()
     }
 
-    /// Take all the room left under the target, at once, and say how much:
-    /// none when nothing is left.
-    fn take_room(&self) -> usize {
+    /// Take all the room left under the target, at once, when it holds at
+    /// least `needed` bytes, and say how much: none, and nothing taken, when
+    /// it does not.
+    fn take_room_for(&self, needed: usize) -> usize {
         let target = self.target();
         match self
             .held
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |held| {
-                (held < target).then_some(target)
+                target
+                    .checked_sub(held)
+                    .filter(|room| *room >= needed)
+                    .map(|_| target)
             }) {
             Ok(before) => target - before,
             Err(_) => 0,
@@ -1261,15 +1265,15 @@ impl DecodedLog {
             };
             self.make_room(needed, first);
             let segment = (first, path_id(path), cuts);
-            // All the room left, taken at once: a concurrent fill finds it
-            // taken until this one gives back what its entry does not keep.
+            // All the room left, taken at once when it holds the frame and the
+            // entry: a concurrent fill finds it taken until this one gives
+            // back what its entry does not keep. None taken otherwise.
             #[cfg(test)]
             self.at_charge(ChargePoint::Before);
-            let shared = self.memory.take_room();
+            let shared = self.memory.take_room_for(needed);
             #[cfg(test)]
             self.at_charge(ChargePoint::Decided);
-            if needed > shared && !decoded.is_empty() {
-                self.memory.give(shared);
+            if shared == 0 && !decoded.is_empty() {
                 // Past the store's budget: only the first entry of a fill
                 // goes through the reader's own.
                 break;
@@ -1280,7 +1284,7 @@ impl DecodedLog {
                 segment,
             };
             let mut payload = None;
-            if needed <= shared {
+            if shared != 0 {
                 match self.decode_shared(engine, &mut frames, &frame, shared, decoded.is_empty())? {
                     SharedDecode::Held(entry) => {
                         decoded.push((entry, true));
@@ -1292,7 +1296,7 @@ impl DecodedLog {
                 }
             }
             // Lent, or too short of the store's room to try: the room this
-            // fill took goes back once its reader covers the frame.
+            // fill took, if any, goes back once its reader covers the frame.
             let lent = self.decode_lent(engine, &mut frames, payload, &frame, reader, shared)?;
             if let Some(entry) = lent {
                 decoded.push((entry, false));
@@ -1318,8 +1322,8 @@ impl DecodedLog {
         shared: usize,
         first_of_fill: bool,
     ) -> StorageResult<SharedDecode> {
-        let bytes = match frames.read_payload() {
-            Ok(Some(bytes)) => bytes,
+        let payload = match frames.read_payload() {
+            Ok(Some(payload)) => payload,
             // A checksum that fails ends the complete frames.
             Ok(None) => {
                 self.memory.give(shared);
@@ -1334,8 +1338,10 @@ impl DecodedLog {
         // the fill took at least the frame and the entry.
         debug_assert!(shared >= frame.envelope + ENTRY_BYTES);
         let units_room = shared - frame.envelope - ENTRY_BYTES;
-        match self.decode(engine, &bytes, frame.index, units_room as u64) {
+        // The payload is freed before the room it took goes back.
+        match self.decode(engine, &payload, frame.index, units_room as u64) {
             Ok((units, kept)) => {
+                drop(payload);
                 // The units keep at most their room, so the entry fits in
                 // what was taken: only the rest goes back, the entry's bytes
                 // never free for another fill in between.
@@ -1352,12 +1358,14 @@ impl DecodedLog {
             }
             // Its units do not fit what the store has left: the first entry
             // of a fill goes through the reader's budget.
-            Err(EntryOutcome::NoRoom) if first_of_fill => Ok(SharedDecode::Lend(bytes)),
+            Err(EntryOutcome::NoRoom) if first_of_fill => Ok(SharedDecode::Lend(payload)),
             Err(EntryOutcome::NoRoom | EntryOutcome::Unreadable) => {
+                drop(payload);
                 self.memory.give(shared);
                 Ok(SharedDecode::Stop)
             }
             Err(EntryOutcome::Failed(e)) => {
+                drop(payload);
                 self.memory.give(shared);
                 Err(e)
             }
@@ -1386,8 +1394,19 @@ impl DecodedLog {
         } else {
             reader.charge.grow(room).map_err(StorageError::Budget)
         };
-        self.memory.give(taken);
-        covered?;
+        if let Err(refused) = covered {
+            // Uncovered: the payload is freed before the room it took goes
+            // back.
+            drop(payload);
+            if taken != 0 {
+                self.memory.give(taken);
+            }
+            return Err(refused);
+        }
+        // The reader's charge covers the payload now.
+        if taken != 0 {
+            self.memory.give(taken);
+        }
         let bytes = match payload {
             Some(bytes) => Ok(Some(bytes)),
             None => frames.read_payload(),
