@@ -21,7 +21,7 @@ fn deltas(values: &[i64]) -> Vec<Vec<u8>> {
 }
 
 fn refs(encoded: &[Vec<u8>]) -> Vec<&[u8]> {
-    encoded.iter().map(|v| v.as_slice()).collect()
+    encoded.iter().map(Vec::as_slice).collect()
 }
 
 /// A composite is an operand like any other, so composing composites has to

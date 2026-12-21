@@ -4205,10 +4205,9 @@ impl RaftNodeError {
         if crate::storage::PromiseUnqualified::of(&err).is_none() {
             return Self::Init(err.to_string());
         }
-        match err
-            .into_inner()
-            .map(|inner| inner.downcast::<crate::storage::PromiseUnqualified>())
-        {
+        match err.into_inner().map(
+            <dyn std::error::Error + Send + Sync>::downcast::<crate::storage::PromiseUnqualified>,
+        ) {
             Some(Ok(unqualified)) => Self::PromiseUnqualified(*unqualified),
             Some(Err(other)) => Self::Init(other.to_string()),
             None => Self::Init("the log could not be opened".to_owned()),

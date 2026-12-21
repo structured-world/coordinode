@@ -1,7 +1,7 @@
 use super::*;
 
 fn toks(words: &[&str]) -> Vec<String> {
-    words.iter().map(|w| w.to_string()).collect()
+    words.iter().map(ToString::to_string).collect()
 }
 
 /// A document counts once toward each distinct term it holds and by its

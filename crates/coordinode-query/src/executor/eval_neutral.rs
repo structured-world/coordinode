@@ -398,7 +398,7 @@ fn eval_property(
                 }
                 match val {
                     Value::Document(doc) => {
-                        let path_refs: Vec<&str> = remaining.iter().map(|s| s.as_str()).collect();
+                        let path_refs: Vec<&str> = remaining.iter().map(String::as_str).collect();
                         let extracted =
                             coordinode_core::graph::document::extract_at_path(doc, &path_refs);
                         return Ok(rmpv_to_value(&extracted));

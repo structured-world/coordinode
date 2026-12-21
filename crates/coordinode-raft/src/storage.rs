@@ -229,7 +229,8 @@ pub struct PromiseUnqualified {
 impl PromiseUnqualified {
     /// The refusal inside `err`, if `err` is one.
     pub fn of(err: &io::Error) -> Option<&Self> {
-        err.get_ref().and_then(|inner| inner.downcast_ref::<Self>())
+        err.get_ref()
+            .and_then(<dyn std::error::Error + Send + Sync>::downcast_ref::<Self>)
     }
 }
 

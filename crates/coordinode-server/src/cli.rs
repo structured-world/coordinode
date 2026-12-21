@@ -391,8 +391,8 @@ pub fn parse_args_from(args: &[String]) -> Command {
 /// - `coordinode admin node replace --node ADDR --old ID --id NEW_ID --addr ADDR --identity SPIFFE_ID`
 fn parse_admin_args(args: &[String]) -> Command {
     // args[1] = "admin", args[2] should be the admin object
-    let object = args.get(2).map(|s| s.as_str()).unwrap_or("");
-    let subcommand = args.get(3).map(|s| s.as_str()).unwrap_or("");
+    let object = args.get(2).map_or("", String::as_str);
+    let subcommand = args.get(3).map_or("", String::as_str);
 
     match (object, subcommand) {
         ("node", "join") => {

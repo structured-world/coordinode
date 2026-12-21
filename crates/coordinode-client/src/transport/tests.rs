@@ -70,7 +70,7 @@ impl Drop for Released {
 }
 
 impl tonic::server::NamedService for Member {
-    const NAME: &'static str = "coordinode.v1.query.CypherService";
+    const NAME: &str = "coordinode.v1.query.CypherService";
 }
 
 impl tonic::server::UnaryService<ExecuteCypherRequest> for Member {
@@ -139,7 +139,7 @@ struct SessionSeen {
 type Frames = Pin<Box<dyn tokio_stream::Stream<Item = Result<ServerFrame, tonic::Status>> + Send>>;
 
 impl tonic::server::NamedService for Echo {
-    const NAME: &'static str = "coordinode.v1.session.SessionService";
+    const NAME: &str = "coordinode.v1.session.SessionService";
 }
 
 impl tonic::server::StreamingService<ClientFrame> for Echo {

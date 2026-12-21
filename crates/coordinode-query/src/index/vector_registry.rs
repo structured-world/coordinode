@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use coordinode_cluster::VectorShardRouter;
 use coordinode_core::budget::Meter;
@@ -293,12 +293,12 @@ impl BuildOwner {
     /// Wait until the build has let its indexes go: it writes nothing to them
     /// afterwards.
     fn wait_released(&self) {
-        let mut released = self.released.lock().unwrap_or_else(|e| e.into_inner());
+        let mut released = self.released.lock().unwrap_or_else(PoisonError::into_inner);
         while !*released {
             released = self
                 .on_release
                 .wait(released)
-                .unwrap_or_else(|e| e.into_inner());
+                .unwrap_or_else(PoisonError::into_inner);
         }
     }
 }
@@ -330,7 +330,7 @@ impl BuildClaim {
     /// under one token. False, and nothing taken, when `other` was already
     /// cancelled: its index belongs to whoever cancelled it.
     pub fn absorb(&mut self, mut other: BuildClaim) -> bool {
-        let mut builds = self.builds.lock().unwrap_or_else(|e| e.into_inner());
+        let mut builds = self.builds.lock().unwrap_or_else(PoisonError::into_inner);
         // A cancel or a takeover stops an owner under this lock: one that
         // came first keeps `other`'s indexes, one that comes after finds
         // them under this claim and stops it.
@@ -352,7 +352,7 @@ impl BuildClaim {
 impl Drop for BuildClaim {
     fn drop(&mut self) {
         {
-            let mut builds = self.builds.lock().unwrap_or_else(|e| e.into_inner());
+            let mut builds = self.builds.lock().unwrap_or_else(PoisonError::into_inner);
             for generation in &self.generations {
                 if builds
                     .get(generation)
@@ -366,7 +366,7 @@ impl Drop for BuildClaim {
             .owner
             .released
             .lock()
-            .unwrap_or_else(|e| e.into_inner()) = true;
+            .unwrap_or_else(PoisonError::into_inner) = true;
         self.owner.on_release.notify_all();
     }
 }
@@ -450,7 +450,10 @@ impl VectorIndexRegistry {
     /// Learn from `coverage` which writes the indexes have not folded, so a
     /// search answers for them itself.
     pub fn set_coverage(&self, coverage: Arc<IndexCoverage>) {
-        *self.coverage.write().unwrap_or_else(|e| e.into_inner()) = Some(coverage);
+        *self
+            .coverage
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = Some(coverage);
     }
 
     /// Where searches learn the writes the indexes have not folded, if a
@@ -458,7 +461,7 @@ impl VectorIndexRegistry {
     pub fn coverage(&self) -> Option<Arc<IndexCoverage>> {
         self.coverage
             .read()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .clone()
     }
 
@@ -495,14 +498,14 @@ impl VectorIndexRegistry {
         let mut graphs: Vec<HnswHandle> = self
             .indexes
             .read()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .values()
             .cloned()
             .collect();
         for layout in self
             .sharded
             .read()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .values()
         {
             graphs.extend(layout.shards.iter().cloned());
@@ -534,7 +537,7 @@ impl VectorIndexRegistry {
         let mut out: Vec<(String, String, PublicationSnapshot)> = self
             .indexes
             .read()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .iter()
             .map(|((label, property), handle)| {
                 (
@@ -547,7 +550,7 @@ impl VectorIndexRegistry {
         out.extend(
             self.sharded
                 .read()
-                .unwrap_or_else(|e| e.into_inner())
+                .unwrap_or_else(PoisonError::into_inner)
                 .iter()
                 .map(|((label, property), layout)| {
                     (label.clone(), property.clone(), sum(&layout.shards))
@@ -607,7 +610,10 @@ impl VectorIndexRegistry {
         let key = (def.label.clone(), def.property().to_string());
         // Held from the check to the insert, so two registrations of one
         // generation cannot both pass the check.
-        let mut definitions = self.definitions.write().unwrap_or_else(|e| e.into_inner());
+        let mut definitions = self
+            .definitions
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
         if definitions
             .get(&key)
             .is_some_and(|registered| registered.generation == def.generation)
@@ -625,11 +631,11 @@ impl VectorIndexRegistry {
         self.forget_selection(&key);
         self.indexes
             .write()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .insert(key.clone(), hnsw);
         self.health
             .write()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .insert(key.clone(), health);
         definitions.insert(key, def);
         Some(claim)
@@ -663,7 +669,7 @@ impl VectorIndexRegistry {
         for def in defs {
             loop {
                 let previous = {
-                    let mut builds = self.builds.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut builds = self.builds.lock().unwrap_or_else(PoisonError::into_inner);
                     match builds.get(&def.generation) {
                         Some(entry) => entry.stop(),
                         None => {
@@ -681,7 +687,7 @@ impl VectorIndexRegistry {
                     }
                 };
                 take_over(&previous);
-                let mut builds = self.builds.lock().unwrap_or_else(|e| e.into_inner());
+                let mut builds = self.builds.lock().unwrap_or_else(PoisonError::into_inner);
                 // Taken over without waiting: the previous owner's claim
                 // leaves this entry alone when it is dropped.
                 if builds
@@ -714,15 +720,15 @@ impl VectorIndexRegistry {
         self.forget_selection(&key);
         self.indexes
             .write()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .insert(key.clone(), hnsw);
         self.health
             .write()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .insert(key.clone(), health);
         self.definitions
             .write()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .insert(key, def);
     }
 
@@ -805,15 +811,15 @@ impl VectorIndexRegistry {
         self.forget_selection(&key);
         self.sharded
             .write()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .insert(key.clone(), ShardedLayout { shards, router });
         self.health
             .write()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .insert(key.clone(), HealthSignal::new_ready());
         self.definitions
             .write()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .insert(key, def);
     }
 
@@ -824,7 +830,7 @@ impl VectorIndexRegistry {
     pub fn is_sharded(&self, label: &str, property: &str) -> bool {
         self.sharded
             .read()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .contains_key(&(label.to_string(), property.to_string()))
     }
 
@@ -948,15 +954,15 @@ impl VectorIndexRegistry {
         self.forget_selection(&key);
         self.indexes
             .write()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .insert(key.clone(), Arc::new(RwLock::new(hnsw)));
         self.health
             .write()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .insert(key.clone(), HealthSignal::new_ready());
         self.definitions
             .write()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .insert(key, def);
     }
 
@@ -968,19 +974,19 @@ impl VectorIndexRegistry {
         self.forget_selection(&key);
         self.indexes
             .write()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .remove(&key);
         self.sharded
             .write()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .remove(&key);
         self.health
             .write()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .remove(&key);
         self.definitions
             .write()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .remove(&key);
     }
 
@@ -988,7 +994,7 @@ impl VectorIndexRegistry {
     pub fn get(&self, label: &str, property: &str) -> Option<HnswHandle> {
         self.indexes
             .read()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .get(&(label.to_string(), property.to_string()))
             .cloned()
     }
@@ -999,7 +1005,7 @@ impl VectorIndexRegistry {
     pub fn health_handle(&self, label: &str, property: &str) -> Option<Arc<HealthSignal>> {
         self.health
             .read()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .get(&(label.to_string(), property.to_string()))
             .cloned()
     }
@@ -1020,7 +1026,7 @@ impl VectorIndexRegistry {
         for h in self
             .health
             .read()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .values()
         {
             h.advance_indexed_hlc(hlc);
@@ -1103,7 +1109,7 @@ impl VectorIndexRegistry {
     pub fn is_building(&self, generation: GenerationId) -> bool {
         self.builds
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .contains_key(&generation)
     }
 
@@ -1119,7 +1125,7 @@ impl VectorIndexRegistry {
         let owner = self
             .builds
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .get(&generation)
             .map(BuildEntry::stop);
         let Some(owner) = owner else {
@@ -1138,7 +1144,7 @@ impl VectorIndexRegistry {
         let owners: Vec<Arc<BuildOwner>> = self
             .builds
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .values()
             .map(BuildEntry::stop)
             .collect();
@@ -1151,7 +1157,7 @@ impl VectorIndexRegistry {
     pub fn running_builds(&self) -> Vec<String> {
         self.builds
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .values()
             .map(|h| h.index.clone())
             .collect()
@@ -1168,7 +1174,7 @@ impl VectorIndexRegistry {
         let running: Vec<(String, String, String)> = self
             .builds
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .values()
             .map(|h| (h.index.clone(), h.label.clone(), h.property.clone()))
             .collect();
@@ -1194,7 +1200,7 @@ impl VectorIndexRegistry {
     pub fn all_health(&self) -> Vec<(String, String, IndexHealthState)> {
         self.health
             .read()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .iter()
             .map(|((label, property), h)| (label.clone(), property.clone(), h.snapshot()))
             .collect()
@@ -1206,7 +1212,10 @@ impl VectorIndexRegistry {
     /// answer without going to disk. Returns `true` when an index was
     /// updated, `false` if no entry exists for the given (label, property).
     pub fn set_state(&self, label: &str, property: &str, state: crate::index::IndexState) -> bool {
-        let mut defs = self.definitions.write().unwrap_or_else(|e| e.into_inner());
+        let mut defs = self
+            .definitions
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
         if let Some(def) = defs.get_mut(&(label.to_string(), property.to_string())) {
             def.state = state;
             true
@@ -1227,7 +1236,10 @@ impl VectorIndexRegistry {
         crate::index::OnlineDuringBuild,
         HnswHandle,
     )> {
-        let defs = self.definitions.read().unwrap_or_else(|e| e.into_inner());
+        let defs = self
+            .definitions
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
         let key = (label.to_string(), property.to_string());
         let def = defs.get(&key)?;
         let state = def.state.clone();
@@ -1241,7 +1253,7 @@ impl VectorIndexRegistry {
     pub fn get_definition(&self, label: &str, property: &str) -> Option<IndexDefinition> {
         self.definitions
             .read()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .get(&(label.to_string(), property.to_string()))
             .cloned()
     }
@@ -1253,7 +1265,7 @@ impl VectorIndexRegistry {
     pub fn get_definition_by_name(&self, name: &str) -> Option<IndexDefinition> {
         self.definitions
             .read()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .values()
             .find(|def| def.name.as_deref() == Some(name))
             .cloned()
@@ -1263,7 +1275,7 @@ impl VectorIndexRegistry {
     pub fn indexes_for_label(&self, label: &str) -> Vec<(String, HnswHandle)> {
         self.indexes
             .read()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .iter()
             .filter(|((l, _), _)| l == label)
             .map(|((_, p), h)| (p.clone(), h.clone()))
@@ -1276,32 +1288,39 @@ impl VectorIndexRegistry {
         let key = (label.to_string(), property.to_string());
         self.indexes
             .read()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .contains_key(&key)
             || self
                 .sharded
                 .read()
-                .unwrap_or_else(|e| e.into_inner())
+                .unwrap_or_else(PoisonError::into_inner)
                 .contains_key(&key)
     }
 
     /// Number of registered vector indexes (Unsharded + sharded). A sharded
     /// label counts once, not once per partition.
     pub fn len(&self) -> usize {
-        self.indexes.read().unwrap_or_else(|e| e.into_inner()).len()
-            + self.sharded.read().unwrap_or_else(|e| e.into_inner()).len()
+        self.indexes
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
+            + self
+                .sharded
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .len()
     }
 
     /// Whether the registry is empty (no Unsharded and no sharded indexes).
     pub fn is_empty(&self) -> bool {
         self.indexes
             .read()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .is_empty()
             && self
                 .sharded
                 .read()
-                .unwrap_or_else(|e| e.into_inner())
+                .unwrap_or_else(PoisonError::into_inner)
                 .is_empty()
     }
 
@@ -1309,7 +1328,10 @@ impl VectorIndexRegistry {
     ///
     /// Used during startup to rebuild HNSW graphs from stored vectors.
     pub fn for_each_definition(&self, mut f: impl FnMut(&IndexDefinition)) {
-        let defs = self.definitions.read().unwrap_or_else(|e| e.into_inner());
+        let defs = self
+            .definitions
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
         for def in defs.values() {
             f(def);
         }
@@ -1319,7 +1341,7 @@ impl VectorIndexRegistry {
     pub fn all_definitions(&self) -> Vec<IndexDefinition> {
         self.definitions
             .read()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .values()
             .cloned()
             .collect()
@@ -1329,7 +1351,7 @@ impl VectorIndexRegistry {
     pub fn indexes_label(&self, label: &str) -> bool {
         self.definitions
             .read()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .keys()
             .any(|(l, _)| l == label)
     }
@@ -1340,7 +1362,7 @@ impl VectorIndexRegistry {
     pub fn indexed_properties(&self, label: &str) -> Vec<String> {
         self.definitions
             .read()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .keys()
             .filter(|(l, _)| l == label)
             .map(|(_, p)| p.clone())
@@ -1352,7 +1374,7 @@ impl VectorIndexRegistry {
     fn declared_dimension(&self, key: &VectorIndexKey) -> Option<usize> {
         self.definitions
             .read()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .get(key)?
             .vector_config
             .as_ref()
@@ -1380,7 +1402,7 @@ impl VectorIndexRegistry {
         let declared = self.declared_dimension(&key);
         let id = node_id.as_raw();
         {
-            let sharded = self.sharded.read().unwrap_or_else(|e| e.into_inner());
+            let sharded = self.sharded.read().unwrap_or_else(PoisonError::into_inner);
             if let Some(layout) = sharded.get(&key) {
                 return match layout.metric() {
                     Some(metric) => admit_all(
@@ -1464,7 +1486,7 @@ impl VectorIndexRegistry {
         let key = (label.to_string(), property.to_string());
         let declared = self.declared_dimension(&key);
         {
-            let sharded = self.sharded.read().unwrap_or_else(|e| e.into_inner());
+            let sharded = self.sharded.read().unwrap_or_else(PoisonError::into_inner);
             if let Some(layout) = sharded.get(&key) {
                 return Self::insert_batch_sharded(layout, declared, items);
             }
@@ -1507,7 +1529,7 @@ impl VectorIndexRegistry {
     /// Take `id` out of every graph of the index of `(label, property)`.
     fn remove_member(&self, label: &str, property: &str, id: u64) {
         {
-            let sharded = self.sharded.read().unwrap_or_else(|e| e.into_inner());
+            let sharded = self.sharded.read().unwrap_or_else(PoisonError::into_inner);
             if let Some(layout) = sharded.get(&(label.to_string(), property.to_string())) {
                 for shard in &layout.shards {
                     if let Ok(graph) = shard.read() {
@@ -1528,7 +1550,7 @@ impl VectorIndexRegistry {
     /// partitioned one, holds `node_id`.
     pub fn holds(&self, label: &str, property: &str, node_id: NodeId) -> bool {
         {
-            let sharded = self.sharded.read().unwrap_or_else(|e| e.into_inner());
+            let sharded = self.sharded.read().unwrap_or_else(PoisonError::into_inner);
             if let Some(layout) = sharded.get(&(label.to_string(), property.to_string())) {
                 return layout
                     .shards
@@ -1599,7 +1621,7 @@ impl VectorIndexRegistry {
         meter: &mut M,
     ) -> Result<Option<Vec<SearchResult>>, SearchError<M::Stop>> {
         {
-            let sharded = self.sharded.read().unwrap_or_else(|e| e.into_inner());
+            let sharded = self.sharded.read().unwrap_or_else(PoisonError::into_inner);
             if let Some(layout) = sharded.get(&(label.to_string(), property.to_string())) {
                 return self
                     .search_sharded(layout, query, k, (loader, admits), meter)

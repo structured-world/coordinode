@@ -8,7 +8,7 @@
 //! 1M keys = 8MB tracking data — fits comfortably in memory.
 
 use std::collections::HashMap;
-use std::sync::RwLock;
+use std::sync::{PoisonError, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::engine::scope::{Scope, TreeId};
@@ -67,10 +67,10 @@ impl AccessTracker {
         // Fast path: try read lock first to check if entry exists
         // (most accesses are to already-tracked keys)
         {
-            let stats = self.stats.read().unwrap_or_else(|e| e.into_inner());
+            let stats = self.stats.read().unwrap_or_else(PoisonError::into_inner);
             if stats.contains_key(&cache_key) {
                 drop(stats);
-                let mut stats = self.stats.write().unwrap_or_else(|e| e.into_inner());
+                let mut stats = self.stats.write().unwrap_or_else(PoisonError::into_inner);
                 if let Some(entry) = stats.get_mut(&cache_key) {
                     entry.record(now);
                     return;
@@ -79,7 +79,7 @@ impl AccessTracker {
         }
 
         // Slow path: new key, need write lock
-        let mut stats = self.stats.write().unwrap_or_else(|e| e.into_inner());
+        let mut stats = self.stats.write().unwrap_or_else(PoisonError::into_inner);
         stats
             .entry(cache_key)
             .and_modify(|e| e.record(now))
@@ -89,14 +89,14 @@ impl AccessTracker {
     /// Get access stats for `key` of `tree`, if tracked.
     pub fn get(&self, tree: TreeId, key: &[u8]) -> Option<AccessStats> {
         let cache_key = compute_cache_key(tree, key);
-        let stats = self.stats.read().unwrap_or_else(|e| e.into_inner());
+        let stats = self.stats.read().unwrap_or_else(PoisonError::into_inner);
         stats.get(&cache_key).copied()
     }
 
     /// Get the N coldest keys (lowest access count, then oldest last_access).
     /// Used by the eviction policy to select entries to remove.
     pub fn coldest(&self, n: usize) -> Vec<CacheKey> {
-        let stats = self.stats.read().unwrap_or_else(|e| e.into_inner());
+        let stats = self.stats.read().unwrap_or_else(PoisonError::into_inner);
         let mut entries: Vec<(CacheKey, AccessStats)> =
             stats.iter().map(|(&k, &v)| (k, v)).collect();
 
@@ -112,13 +112,13 @@ impl AccessTracker {
 
     /// Remove tracking for a key (e.g., after cache eviction).
     pub fn remove(&self, cache_key: CacheKey) {
-        let mut stats = self.stats.write().unwrap_or_else(|e| e.into_inner());
+        let mut stats = self.stats.write().unwrap_or_else(PoisonError::into_inner);
         stats.remove(&cache_key);
     }
 
     /// Number of tracked keys.
     pub fn len(&self) -> usize {
-        let stats = self.stats.read().unwrap_or_else(|e| e.into_inner());
+        let stats = self.stats.read().unwrap_or_else(PoisonError::into_inner);
         stats.len()
     }
 
@@ -129,7 +129,7 @@ impl AccessTracker {
 
     /// Aggregate statistics: total accesses, unique keys, hottest key.
     pub fn aggregate(&self) -> AggregateStats {
-        let stats = self.stats.read().unwrap_or_else(|e| e.into_inner());
+        let stats = self.stats.read().unwrap_or_else(PoisonError::into_inner);
         let mut total_accesses: u64 = 0;
         let mut max_count: u32 = 0;
         let mut hottest_key: Option<CacheKey> = None;

@@ -254,7 +254,9 @@ fn spill(
     out.write_all(&(run.items.len() as u64).to_be_bytes())?;
     out.write_all(&hash.digest().to_be_bytes())?;
     written += 4 + 8 + 8;
-    let mut file = out.into_inner().map_err(|e| e.into_error())?;
+    let mut file = out
+        .into_inner()
+        .map_err(std::io::IntoInnerError::into_error)?;
     use std::io::Seek as _;
     file.seek(std::io::SeekFrom::Start(0))?;
     Ok((file, written, charge))

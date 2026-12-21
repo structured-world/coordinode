@@ -41,7 +41,7 @@
 //! `oracle.advance_to(commit_ts)`. The same `HybridLogicalClock` struct is
 //! used in both CE and EE — no API change needed.
 
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// A monotonic timestamp used for MVCC version ordering.
@@ -309,7 +309,7 @@ fn wall_us_now() -> u64 {
 
 /// Acquire the mutex, recovering from poison (thread panicked while holding lock).
 fn lock_infallible(m: &Mutex<HlcInner>) -> MutexGuard<'_, HlcInner> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
+    m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 // ─── tests ───────────────────────────────────────────────────────────────────

@@ -662,7 +662,7 @@ fn plain_label_is_not_a_table_and_defaults_to_row() {
 fn constraint(name: &str, properties: &[&str], kind: ConstraintKind) -> NodeConstraint {
     NodeConstraint {
         name: name.to_string(),
-        properties: properties.iter().map(|p| p.to_string()).collect(),
+        properties: properties.iter().map(ToString::to_string).collect(),
         kind,
         state: ConstraintState::Active,
         scope: None,

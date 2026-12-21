@@ -151,7 +151,7 @@ impl CursorEngine for MockEngine {
 
 fn engine(columns: &[&str], rows: Vec<Vec<Value>>) -> Arc<dyn CursorEngine> {
     Arc::new(MockEngine {
-        columns: columns.iter().map(|s| s.to_string()).collect(),
+        columns: columns.iter().map(ToString::to_string).collect(),
         rows,
         fail: None,
         commit_ts: 0,

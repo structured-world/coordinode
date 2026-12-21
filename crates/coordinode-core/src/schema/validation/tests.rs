@@ -466,7 +466,7 @@ fn flexible_with(constraints: &[(&str, &[&str], ConstraintKind)]) -> LabelSchema
     for (name, properties, kind) in constraints {
         schema.add_constraint(NodeConstraint {
             name: (*name).to_string(),
-            properties: properties.iter().map(|p| p.to_string()).collect(),
+            properties: properties.iter().map(ToString::to_string).collect(),
             kind: kind.clone(),
             state: ConstraintState::Active,
             scope: None,

@@ -77,7 +77,7 @@ fn bench_full_scan(c: &mut Criterion) {
     let db_codes: Vec<RaBitQCode> = db.iter().map(|v| params.encode(v)).collect();
 
     // SQ8 pre-calibrate + quantize (once).
-    let refs: Vec<&[f32]> = db.iter().map(|v| v.as_slice()).collect();
+    let refs: Vec<&[f32]> = db.iter().map(Vec::as_slice).collect();
     let sq8 = Sq8Params::calibrate(&refs).expect("sq8 calibrate");
     let db_sq8: Vec<Vec<u8>> = db.iter().map(|v| sq8.quantize(v)).collect();
     let query_norm = metrics::norm_l2(query);

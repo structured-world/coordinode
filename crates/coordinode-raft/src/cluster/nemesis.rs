@@ -15,7 +15,7 @@
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{OnceLock, RwLock};
+use std::sync::{OnceLock, PoisonError, RwLock};
 
 /// Armed flag. `false` (default) → [`is_blocked`] is a single relaxed load.
 static ENABLED: AtomicBool = AtomicBool::new(false);
@@ -33,7 +33,7 @@ pub fn block(pairs: &[(u64, u64)]) {
     {
         // Poison-tolerant: a test that panicked mid-update must not wedge the
         // nemesis for the rest of the process — recover the guard and continue.
-        let mut g = matrix().write().unwrap_or_else(|e| e.into_inner());
+        let mut g = matrix().write().unwrap_or_else(PoisonError::into_inner);
         for &p in pairs {
             g.insert(p);
         }
@@ -55,7 +55,7 @@ pub fn isolate(node: u64, peers: &[u64]) {
 /// Heal all partitions and disarm the nemesis.
 pub fn heal() {
     if let Some(m) = BLOCKED.get() {
-        m.write().unwrap_or_else(|e| e.into_inner()).clear();
+        m.write().unwrap_or_else(PoisonError::into_inner).clear();
     }
     ENABLED.store(false, Ordering::Relaxed);
 }

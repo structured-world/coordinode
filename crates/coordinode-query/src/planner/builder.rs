@@ -1087,7 +1087,7 @@ fn default_edge_type(path: &[String]) -> String {
 /// Defaults to `Cosine` for unknown or None.
 fn parse_vector_metric(s: Option<&str>) -> coordinode_core::graph::types::VectorMetric {
     use coordinode_core::graph::types::VectorMetric;
-    match s.map(|m| m.to_lowercase()).as_deref() {
+    match s.map(str::to_lowercase).as_deref() {
         Some("cosine") | None => VectorMetric::Cosine,
         Some("euclidean") | Some("l2") => VectorMetric::L2,
         Some("dot") | Some("dotproduct") | Some("dot_product") => VectorMetric::DotProduct,
@@ -1113,7 +1113,7 @@ fn parse_vector_metric(s: Option<&str>) -> coordinode_core::graph::types::Vector
 /// is the last-resort fallback.)
 fn parse_quantization_codec(s: Option<&str>) -> coordinode_vector::hnsw::QuantizationCodec {
     use coordinode_vector::hnsw::QuantizationCodec;
-    match s.map(|q| q.to_lowercase()).as_deref() {
+    match s.map(str::to_lowercase).as_deref() {
         Some("none") | None => QuantizationCodec::None,
         Some("sq8") => QuantizationCodec::Sq8,
         Some("rabitq") | Some("rabitq-1bit") => QuantizationCodec::RaBitQ { bits: 1 },

@@ -15,7 +15,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
 use lsm_tree::config::{ColumnEncoding, ColumnEncodingPolicy};
 use lsm_tree::fs::Fs;
@@ -299,7 +299,7 @@ impl ColumnarTableRegistry {
 
     /// The registry's tables, locked.
     fn lock(&self) -> std::sync::MutexGuard<'_, Tables> {
-        self.trees.lock().unwrap_or_else(|e| e.into_inner())
+        self.trees.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Wait, releasing `tables`, until a drop finishes.
@@ -313,7 +313,10 @@ impl ColumnarTableRegistry {
             tables.waiting += 1;
             tables
         };
-        let tables = self.retired.wait(tables).unwrap_or_else(|e| e.into_inner());
+        let tables = self
+            .retired
+            .wait(tables)
+            .unwrap_or_else(PoisonError::into_inner);
         #[cfg(test)]
         let tables = {
             let mut tables = tables;
@@ -506,7 +509,7 @@ impl ColumnarTableRegistry {
                     let pause = self
                         .pause_after_drop_wait
                         .lock()
-                        .unwrap_or_else(|e| e.into_inner())
+                        .unwrap_or_else(PoisonError::into_inner)
                         .take();
                     if let Some(pause) = pause {
                         drop(tables);
@@ -552,7 +555,7 @@ impl ColumnarTableRegistry {
                 let hook = self
                     .after_close
                     .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .unwrap_or_else(PoisonError::into_inner)
                     .take();
                 if let Some(hook) = hook {
                     hook();

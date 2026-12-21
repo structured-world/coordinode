@@ -16,7 +16,7 @@ fn test_engine(dir: &std::path::Path) -> StorageEngine {
 /// `name` declared implying `implies`, at `revision`.
 fn declared(name: &str, implies: &[&str], revision: u64) -> LabelSchema {
     let mut schema = LabelSchema::new(name, PlacementPolicy::NodeId);
-    schema.set_implies(implies.iter().map(|l| l.to_string()).collect());
+    schema.set_implies(implies.iter().map(ToString::to_string).collect());
     schema.schema_revision = revision;
     schema
 }

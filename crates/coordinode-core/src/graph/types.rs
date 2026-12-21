@@ -428,7 +428,7 @@ impl Value {
             }
             Self::Blob(b) => rmpv::Value::Binary(b.clone()),
             Self::Binary(b) => rmpv::Value::Binary(b.clone()),
-            Self::Array(arr) => rmpv::Value::Array(arr.iter().map(|v| v.to_rmpv()).collect()),
+            Self::Array(arr) => rmpv::Value::Array(arr.iter().map(Self::to_rmpv).collect()),
             Self::Map(map) => rmpv::Value::Map(
                 map.iter()
                     .map(|(k, v)| (rmpv::Value::String(k.clone().into()), v.to_rmpv()))

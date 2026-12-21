@@ -26,7 +26,7 @@
     reason = "consumer of these accessors lands in the search-side wiring chunk on the same plan; tests already exercise the pool round-trip"
 )]
 
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError};
 
 use super::{Candidate, FarCandidate, M_MAX0};
 
@@ -96,7 +96,7 @@ impl SearchScratchPool {
         let mut scratch = self
             .pool
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .pop()
             .unwrap_or_else(|| SearchScratch::with_ef(ef));
         scratch.clear();
@@ -108,10 +108,7 @@ impl SearchScratchPool {
     }
 
     fn return_back(&self, scratch: SearchScratch) {
-        let mut pool = self
-            .pool
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut pool = self.pool.lock().unwrap_or_else(PoisonError::into_inner);
         if pool.len() < self.max_pool_size {
             pool.push(scratch);
         }

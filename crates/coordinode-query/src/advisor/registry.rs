@@ -4,8 +4,8 @@
 //! eviction when capacity is reached (CE: 1,000 entries).
 
 use std::collections::HashMap;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::source::{SourceContext, SourceLocationSnapshot, SourceTracker};
@@ -202,7 +202,7 @@ impl QueryRegistry {
         plan: Option<&LogicalPlan>,
     ) {
         self.queries_recorded.fetch_add(1, Ordering::Relaxed);
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         let entry = Self::entry(&mut inner, fingerprint, canonical_query);
         if let Some(plan) = plan {
             entry.note_plan(plan);
@@ -247,13 +247,13 @@ impl QueryRegistry {
 
     /// Get statistics for a specific fingerprint.
     pub fn get(&self, fingerprint: u64) -> Option<QueryStats> {
-        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         inner.entries.get(&fingerprint).map(|e| e.snapshot())
     }
 
     /// Get top N fingerprints by execution count.
     pub fn top_by_count(&self, n: usize) -> Vec<QueryStats> {
-        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         let mut stats: Vec<QueryStats> = inner.entries.values().map(|e| e.snapshot()).collect();
         stats.sort_by_key(|s| std::cmp::Reverse(s.count));
         stats.truncate(n);
@@ -262,7 +262,7 @@ impl QueryRegistry {
 
     /// Get top N fingerprints by p99 latency, filtered by minimum time.
     pub fn top_by_latency(&self, n: usize, min_p99_us: u64) -> Vec<QueryStats> {
-        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         let mut stats: Vec<QueryStats> = inner
             .entries
             .values()
@@ -276,7 +276,7 @@ impl QueryRegistry {
 
     /// Get top N fingerprints by impact score (count × p99).
     pub fn top_by_impact(&self, n: usize) -> Vec<QueryStats> {
-        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         let mut stats: Vec<QueryStats> = inner.entries.values().map(|e| e.snapshot()).collect();
         stats.sort_by(|a, b| {
             let impact_a = a.count.saturating_mul(a.p99_time_us);
@@ -289,7 +289,7 @@ impl QueryRegistry {
 
     /// Number of tracked fingerprints.
     pub fn fingerprint_count(&self) -> usize {
-        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         inner.entries.len()
     }
 
@@ -300,7 +300,7 @@ impl QueryRegistry {
 
     /// Reset all statistics.
     pub fn reset(&self) {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         inner.entries.clear();
         self.queries_recorded.store(0, Ordering::Relaxed);
     }

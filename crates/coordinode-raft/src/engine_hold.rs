@@ -75,8 +75,7 @@ mod record {
 
     /// Every live hold: (engine address, hold id, name). A handful at a time
     /// per engine, so a list is enough.
-    static LIVE: parking_lot::Mutex<Vec<(usize, u64, &'static str)>> =
-        parking_lot::Mutex::new(Vec::new());
+    static LIVE: parking_lot::Mutex<Vec<(usize, u64, &str)>> = parking_lot::Mutex::new(Vec::new());
     static NEXT: AtomicU64 = AtomicU64::new(0);
 
     pub(super) struct Record(u64);

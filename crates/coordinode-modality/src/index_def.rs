@@ -727,7 +727,7 @@ pub struct NamespaceIndexPolicy {
 
 impl NamespaceIndexPolicy {
     /// Schema catalog key of the policy.
-    pub const KEY: &'static [u8] = b"schema:index_policy";
+    pub const KEY: &[u8] = b"schema:index_policy";
 
     /// The binding a new index gets: `requested` as an override, or the
     /// namespace default at this revision.
@@ -987,7 +987,7 @@ impl IndexDescriptor {
 
     /// First (or only) property name.
     pub fn property(&self) -> &str {
-        self.properties.first().map_or("", |s| s.as_str())
+        self.properties.first().map_or("", String::as_str)
     }
 }
 
@@ -1366,19 +1366,19 @@ impl IndexDefinition {
     }
 
     /// Prefix of every definition record in the schema catalog.
-    pub const SCHEMA_PREFIX: &'static [u8] = b"schema:idx:";
+    pub const SCHEMA_PREFIX: &[u8] = b"schema:idx:";
 
     /// Prefix of every name binding in the schema catalog.
-    pub const NAME_PREFIX: &'static [u8] = b"schema:idxname:";
+    pub const NAME_PREFIX: &[u8] = b"schema:idxname:";
 
     /// Schema catalog key of the identity allocator: the next unallocated
     /// index and generation numbers. Outside both prefixes above.
-    pub const ALLOCATOR_KEY: &'static [u8] = b"schema:idx_alloc";
+    pub const ALLOCATOR_KEY: &[u8] = b"schema:idx_alloc";
 
     /// Schema catalog key naming the namespace's label lookup: the identity
     /// of its definition, written once, by the publication that creates it.
     /// Outside the definition and name prefixes.
-    pub const LABEL_LOOKUP_KEY: &'static [u8] = b"schema:idx_labels";
+    pub const LABEL_LOOKUP_KEY: &[u8] = b"schema:idx_labels";
 
     /// The catalog key of the definition of the index `id`.
     pub fn schema_key_of(id: IndexId) -> Vec<u8> {
@@ -1500,7 +1500,7 @@ pub struct IndexBuildRecord {
 impl IndexBuildRecord {
     /// Prefix of every build record in the schema catalog. Outside the
     /// definition and name prefixes.
-    pub const PREFIX: &'static [u8] = b"schema:idxbuild:";
+    pub const PREFIX: &[u8] = b"schema:idxbuild:";
 
     /// A build of `generation` of the index `index`, admitted and not taken,
     /// failing on the first duplicate it meets.
@@ -1557,7 +1557,7 @@ pub struct LabelCertificationRecord {
 
 impl LabelCertificationRecord {
     /// Prefix of every certification record in the schema catalog.
-    pub const PREFIX: &'static [u8] = b"schema:certify:";
+    pub const PREFIX: &[u8] = b"schema:certify:";
 
     /// A certification of `labels` admitted as `generation`, not taken.
     pub fn accepted(generation: GenerationId, labels: Vec<String>) -> Self {
@@ -1606,7 +1606,7 @@ pub struct DuplicateRepairRecord {
 
 impl DuplicateRepairRecord {
     /// Prefix of every repair record in the schema catalog.
-    pub const PREFIX: &'static [u8] = b"schema:idxrepair:";
+    pub const PREFIX: &[u8] = b"schema:idxrepair:";
 
     /// The prefix of the repairs of the build of `generation`.
     pub fn prefix_of(generation: GenerationId) -> Vec<u8> {
@@ -1929,7 +1929,7 @@ impl IndexIntegrityRecord {
 
     /// Prefix of every integrity record in the schema catalog. Outside the
     /// definition and name prefixes.
-    pub const PREFIX: &'static [u8] = b"schema:idxcheck:";
+    pub const PREFIX: &[u8] = b"schema:idxcheck:";
 
     /// The most distinct disagreements a record keeps.
     pub const MAX_EVIDENCE: usize = 64;

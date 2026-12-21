@@ -797,7 +797,7 @@ impl NodeRecord {
         let values: u64 = self
             .props
             .values()
-            .chain(self.extra.iter().flat_map(|e| e.values()))
+            .chain(self.extra.iter().flat_map(HashMap::values))
             .map(|v| v.held_bytes() - value as u64)
             .sum();
         (core::mem::size_of::<Self>() + labels + props + extra) as u64 + values

@@ -2546,7 +2546,7 @@ fn explain_op(op: &LogicalOp, indent: usize, output: &mut String) {
                 .map(|i| {
                     i.alias
                         .as_ref()
-                        .map_or_else(|| format!("{:?}", i.expr), |a| a.clone())
+                        .map_or_else(|| format!("{:?}", i.expr), Clone::clone)
                 })
                 .collect();
             output.push_str(&format!("{prefix}Project{dist}({})\n", cols.join(", ")));
@@ -2563,7 +2563,7 @@ fn explain_op(op: &LogicalOp, indent: usize, output: &mut String) {
                 .map(|a| {
                     a.alias
                         .as_ref()
-                        .map_or_else(|| a.function.clone(), |al| al.clone())
+                        .map_or_else(|| a.function.clone(), Clone::clone)
                 })
                 .collect();
             output.push_str(&format!(

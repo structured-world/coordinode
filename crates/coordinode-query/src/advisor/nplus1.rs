@@ -11,7 +11,7 @@
 //! when the window expires.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError};
 use std::time::Instant;
 
 use super::source::SourceContext;
@@ -180,7 +180,7 @@ impl NPlus1Detector {
     ) -> Option<NPlus1Alert> {
         let key = TrackingKey::from_context(fingerprint, source);
 
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
 
         // Evict oldest entries if at capacity
         if inner.entries.len() >= MAX_TRACKED_PAIRS && !inner.entries.contains_key(&key) {
@@ -233,7 +233,7 @@ impl NPlus1Detector {
     /// Check if a fingerprint+source pair is currently flagged as N+1.
     pub fn is_flagged(&self, fingerprint: u64, source: &SourceContext) -> bool {
         let key = TrackingKey::from_context(fingerprint, source);
-        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         inner
             .entries
             .get(&key)
@@ -242,7 +242,7 @@ impl NPlus1Detector {
 
     /// Get all currently active N+1 alerts.
     pub fn active_alerts(&self) -> Vec<NPlus1Alert> {
-        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         let mut alerts = Vec::new();
 
         for (key, entry) in &inner.entries {
@@ -275,7 +275,7 @@ impl NPlus1Detector {
 
     /// Reset all tracking state.
     pub fn reset(&self) {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         inner.entries.clear();
     }
 

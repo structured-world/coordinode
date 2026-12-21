@@ -28,7 +28,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Duration;
 
 use coordinode_core::txn::wake::Wake;
@@ -172,7 +172,7 @@ impl CacheLayer {
         let cache_key = compute_cache_key(tree, key);
 
         let meta = {
-            let idx = self.index.read().unwrap_or_else(|e| e.into_inner());
+            let idx = self.index.read().unwrap_or_else(PoisonError::into_inner);
             idx.get(&cache_key).copied()
         };
 
@@ -184,7 +184,7 @@ impl CacheLayer {
             }
         };
 
-        let mut file = self.file.lock().unwrap_or_else(|e| e.into_inner());
+        let mut file = self.file.lock().unwrap_or_else(PoisonError::into_inner);
         match Self::read_entry(&mut file, &meta) {
             Ok((read_tree, read_key, value)) => {
                 if read_tree == tree && read_key == key {
@@ -225,7 +225,7 @@ impl CacheLayer {
         // Evict if over capacity — collect evicted entries for drain-through
         let drained = self.evict_if_needed(total_size as u64);
 
-        let mut file = self.file.lock().unwrap_or_else(|e| e.into_inner());
+        let mut file = self.file.lock().unwrap_or_else(PoisonError::into_inner);
 
         if let Err(e) = file.seek(SeekFrom::End(0)) {
             debug!(error = %e, "cache seek error");
@@ -244,7 +244,7 @@ impl CacheLayer {
             return drained;
         }
 
-        let mut idx = self.index.write().unwrap_or_else(|e| e.into_inner());
+        let mut idx = self.index.write().unwrap_or_else(PoisonError::into_inner);
         if let Some(old) = idx.remove(&cache_key) {
             self.live_bytes
                 .fetch_sub(u64::from(old.total_size), Ordering::Relaxed);
@@ -274,7 +274,7 @@ impl CacheLayer {
     /// Remove entry from this layer.
     fn remove(&self, tree: TreeId, key: &[u8]) {
         let cache_key = compute_cache_key(tree, key);
-        let mut idx = self.index.write().unwrap_or_else(|e| e.into_inner());
+        let mut idx = self.index.write().unwrap_or_else(PoisonError::into_inner);
         if let Some(meta) = idx.remove(&cache_key) {
             self.live_bytes
                 .fetch_sub(u64::from(meta.total_size), Ordering::Relaxed);
@@ -284,7 +284,7 @@ impl CacheLayer {
     /// Remove the entry of `cache_key` if it still carries `stamp`: a stale
     /// entry found by a read, and not one a later fill put in its place.
     fn remove_stale(&self, cache_key: CacheKey, stamp: FillTicket) {
-        let mut idx = self.index.write().unwrap_or_else(|e| e.into_inner());
+        let mut idx = self.index.write().unwrap_or_else(PoisonError::into_inner);
         if idx.get(&cache_key).is_some_and(|meta| meta.stamp == stamp)
             && let Some(meta) = idx.remove(&cache_key)
         {
@@ -299,7 +299,7 @@ impl CacheLayer {
     /// stale cache hit would otherwise return a deleted value. Orphaned file
     /// bytes are reclaimed by the next compaction, mirroring [`Self::remove`].
     fn clear_partition(&self, tree: TreeId) {
-        let mut idx = self.index.write().unwrap_or_else(|e| e.into_inner());
+        let mut idx = self.index.write().unwrap_or_else(PoisonError::into_inner);
         let mut freed = 0u64;
         idx.retain(|_, meta| {
             if meta.tree == tree {
@@ -313,7 +313,10 @@ impl CacheLayer {
     }
 
     fn len(&self) -> usize {
-        self.index.read().unwrap_or_else(|e| e.into_inner()).len()
+        self.index
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
     }
 
     fn is_empty(&self) -> bool {
@@ -321,7 +324,7 @@ impl CacheLayer {
     }
 
     fn stats(&self) -> LayerStats {
-        let idx = self.index.read().unwrap_or_else(|e| e.into_inner());
+        let idx = self.index.read().unwrap_or_else(PoisonError::into_inner);
         LayerStats {
             hits: self.hits.load(Ordering::Relaxed),
             misses: self.misses.load(Ordering::Relaxed),
@@ -355,8 +358,8 @@ impl CacheLayer {
         let mut new_index = HashMap::new();
         let mut new_file_bytes = MAGIC.len() as u64;
 
-        let mut file = self.file.lock().unwrap_or_else(|e| e.into_inner());
-        let idx = self.index.read().unwrap_or_else(|e| e.into_inner());
+        let mut file = self.file.lock().unwrap_or_else(PoisonError::into_inner);
+        let idx = self.index.read().unwrap_or_else(PoisonError::into_inner);
 
         for (&cache_key, &meta) in idx.iter() {
             if let Ok(entry_bytes) = Self::read_entry_raw(&mut file, &meta) {
@@ -379,7 +382,7 @@ impl CacheLayer {
 
         *file = OpenOptions::new().read(true).write(true).open(&self.path)?;
 
-        let mut idx = self.index.write().unwrap_or_else(|e| e.into_inner());
+        let mut idx = self.index.write().unwrap_or_else(PoisonError::into_inner);
         *idx = new_index;
 
         let new_live = new_file_bytes.saturating_sub(MAGIC.len() as u64);
@@ -396,7 +399,7 @@ impl CacheLayer {
     fn evict_if_needed(&self, incoming_bytes: u64) -> Vec<Drained> {
         let current = self.live_bytes.load(Ordering::Relaxed);
         let entry_count = {
-            let idx = self.index.read().unwrap_or_else(|e| e.into_inner());
+            let idx = self.index.read().unwrap_or_else(PoisonError::into_inner);
             idx.len()
         };
 
@@ -407,8 +410,8 @@ impl CacheLayer {
         let target = self.max_bytes * 9 / 10;
         let to_free = (current + incoming_bytes).saturating_sub(target);
 
-        let mut file = self.file.lock().unwrap_or_else(|e| e.into_inner());
-        let mut idx = self.index.write().unwrap_or_else(|e| e.into_inner());
+        let mut file = self.file.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut idx = self.index.write().unwrap_or_else(PoisonError::into_inner);
 
         // Collect candidates sorted by weight ascending (lowest priority evicted first).
         // This ensures "hot" labels with high weights stay in cache longer.
@@ -760,17 +763,17 @@ impl TieredCache {
 
     /// Total entries across all layers.
     pub fn total_entries(&self) -> usize {
-        self.layers.iter().map(|l| l.len()).sum()
+        self.layers.iter().map(CacheLayer::len).sum()
     }
 
     /// Whether all layers are empty.
     pub fn is_empty(&self) -> bool {
-        self.layers.iter().all(|l| l.is_empty())
+        self.layers.iter().all(CacheLayer::is_empty)
     }
 
     /// Per-layer and aggregate statistics.
     pub fn stats(&self) -> TieredCacheStats {
-        let layer_stats: Vec<LayerStats> = self.layers.iter().map(|l| l.stats()).collect();
+        let layer_stats: Vec<LayerStats> = self.layers.iter().map(CacheLayer::stats).collect();
         let total_hits: u64 = layer_stats.iter().map(|s| s.hits).sum();
         let total_misses = if let Some(last) = layer_stats.last() {
             last.misses

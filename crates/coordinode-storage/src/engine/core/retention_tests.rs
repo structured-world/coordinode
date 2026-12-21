@@ -873,7 +873,7 @@ fn files_in(dir: &std::path::Path) -> u64 {
     entries
         .flatten()
         .filter_map(|e| e.metadata().ok())
-        .filter(|m| m.is_file())
+        .filter(std::fs::Metadata::is_file)
         .map(|m| m.len())
         .sum()
 }

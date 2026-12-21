@@ -279,7 +279,7 @@ impl SourceTracker {
     /// Snapshot of all tracked sources, sorted by call count descending.
     pub(crate) fn snapshot(&self) -> Vec<SourceLocationSnapshot> {
         let mut snaps: Vec<SourceLocationSnapshot> =
-            self.sources.iter().map(|s| s.snapshot()).collect();
+            self.sources.iter().map(TrackedSource::snapshot).collect();
         snaps.sort_by_key(|s| std::cmp::Reverse(s.call_count));
         snaps
     }

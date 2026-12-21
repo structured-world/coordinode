@@ -1619,9 +1619,9 @@ fn parse_cypher_node(body: &str) -> Result<CypherNode, RestoreError> {
         .map_err(|_| RestoreError::InvalidFormat(format!("bad node id: {id_str}")))?;
     let labels: Vec<String> = label_str
         .split(':')
-        .map(|s| s.trim())
+        .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(|s| s.to_string())
+        .map(str::to_string)
         .collect();
     Ok((id, labels, props))
 }
@@ -2018,7 +2018,7 @@ fn extract_import_ids(s: &str) -> Vec<u64> {
             let num: String = s[after + colon + 1..]
                 .trim_start()
                 .chars()
-                .take_while(|c| c.is_ascii_digit())
+                .take_while(char::is_ascii_digit)
                 .collect();
             if let Ok(n) = num.parse::<u64>() {
                 ids.push(n);

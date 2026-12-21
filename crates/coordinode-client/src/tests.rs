@@ -270,7 +270,7 @@ struct ServingMember {
 }
 
 impl tonic::server::NamedService for ServingMember {
-    const NAME: &'static str = "coordinode.v1.query.CypherService";
+    const NAME: &str = "coordinode.v1.query.CypherService";
 }
 
 impl tonic::server::UnaryService<ExecuteCypherRequest> for ServingMember {

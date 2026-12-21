@@ -439,7 +439,7 @@ pub(crate) fn list_segments(oplog_dirs: &[PathBuf]) -> StorageResult<Vec<(u64, P
                 return Err(StorageError::Io(format!("list oplog dir {dir:?}: {e}")));
             }
         };
-        segments.extend(entries.filter_map(|e| e.ok()).filter_map(|e| {
+        segments.extend(entries.filter_map(Result::ok).filter_map(|e| {
             let p = e.path();
             Some((segment_first_index(&p)?, p))
         }));

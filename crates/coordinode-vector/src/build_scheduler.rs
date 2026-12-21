@@ -30,7 +30,7 @@
 //!    available permits, not pending waiters.
 
 use std::collections::VecDeque;
-use std::sync::{Condvar, Mutex};
+use std::sync::{Condvar, Mutex, PoisonError};
 
 /// Priority hint for build requests. Emergency re-replication (after a DC
 /// failure) preempts the FIFO; normal rebuilds do
@@ -119,7 +119,7 @@ impl HnswBuildScheduler {
         // pathological 32-bit wrap is not a concern (would require ~10^11
         // builds before reuse).
         let my_ticket = {
-            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
             let ticket = inner.next_ticket;
             inner.next_ticket = inner.next_ticket.wrapping_add(1);
             match priority {
@@ -129,7 +129,7 @@ impl HnswBuildScheduler {
             ticket
         };
 
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         loop {
             // We can take the permit iff (a) there is a free slot AND
             // (b) we are at the head of the highest-priority non-empty
@@ -165,13 +165,13 @@ impl HnswBuildScheduler {
             inner = self
                 .available
                 .wait(inner)
-                .unwrap_or_else(|e| e.into_inner());
+                .unwrap_or_else(PoisonError::into_inner);
         }
     }
 
     /// Number of builds currently in flight (holding permits).
     pub fn in_flight(&self) -> usize {
-        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         inner.in_flight
     }
 
@@ -179,13 +179,13 @@ impl HnswBuildScheduler {
     /// migration planner to penalise targets with deep build
     /// queues when scoring candidate destinations.
     pub fn queue_depth(&self) -> usize {
-        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         inner.normal_waiters.len() + inner.emergency_waiters.len()
     }
 
     /// Internal release path. Invoked from `BuildPermit::drop`.
     fn release(&self) {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         debug_assert!(inner.in_flight > 0, "release without acquire");
         inner.in_flight = inner.in_flight.saturating_sub(1);
         // Wake every waiter — they will re-check priority + ticket order.

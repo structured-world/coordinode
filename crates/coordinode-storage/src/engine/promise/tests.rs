@@ -428,7 +428,7 @@ struct Bench {
 }
 
 impl Bench {
-    const DIR: &'static str = "/endpoint";
+    const DIR: &str = "/endpoint";
 
     fn new() -> Self {
         Self::with(SyncFailure::Dirty)

@@ -2146,8 +2146,7 @@ impl<'a> ExecutionContext<'a> {
         }
         let id = match self.label_registrar {
             Some(registrar) => registrar
-                .bind_labels(&[name], Some(&self.budget))
-                .map_err(ExecutionError::from)?
+                .bind_labels(&[name], Some(&self.budget))?
                 .first()
                 .copied()
                 .ok_or_else(|| {
@@ -8687,7 +8686,7 @@ fn label_lookup_scan(
         let count = if labels.len() == 1 {
             0
         } else {
-            counted_nodes(name, ctx)?.map_or(u64::MAX, |n| n.unsigned_abs())
+            counted_nodes(name, ctx)?.map_or(u64::MAX, i64::unsigned_abs)
         };
         if driving.is_none_or(|(fewest, _)| count < fewest) {
             driving = Some((count, id));
@@ -11798,7 +11797,7 @@ fn execute_single_hop_traverse(
                     input_row: row,
                     target_uid: hop.target,
                     incoming: hop.incoming,
-                    edge_type: params.edge_types.get(hop.edge_type).map(|s| s.as_str()),
+                    edge_type: params.edge_types.get(hop.edge_type).map(String::as_str),
                     edge_is_temporal: params
                         .edge_temporal
                         .get(hop.edge_type)
@@ -11813,7 +11812,7 @@ fn execute_single_hop_traverse(
             // Sequential path for normal fan-out
             for hop in neighbors {
                 let target_uid = hop.target;
-                let edge_type = params.edge_types.get(hop.edge_type).map(|s| s.as_str());
+                let edge_type = params.edge_types.get(hop.edge_type).map(String::as_str);
                 let edge_is_temporal = params
                     .edge_temporal
                     .get(hop.edge_type)
@@ -12234,7 +12233,7 @@ fn execute_varlen_traverse(
                         input_row: &hop_row,
                         target_uid: hop.target,
                         incoming: hop.incoming,
-                        edge_type: params.edge_types.get(hop.edge_type).map(|s| s.as_str()),
+                        edge_type: params.edge_types.get(hop.edge_type).map(String::as_str),
                         edge_is_temporal: params
                             .edge_temporal
                             .get(hop.edge_type)
@@ -12263,7 +12262,7 @@ fn execute_varlen_traverse(
                         &hop_row
                     };
 
-                    let edge_type = params.edge_types.get(et_idx).map(|s| s.as_str());
+                    let edge_type = params.edge_types.get(et_idx).map(String::as_str);
                     let edge_is_temporal =
                         params.edge_temporal.get(et_idx).copied().unwrap_or(false);
                     let trp = TargetRowParams {
@@ -13423,7 +13422,7 @@ fn fuse_raw_scores(
     weights: &std::collections::BTreeMap<String, f64>,
     use_zscore: bool,
 ) -> Vec<f64> {
-    let n_rows = raw.first().map(|c| c.len()).unwrap_or(0);
+    let n_rows = raw.first().map_or(0, Vec::len);
     let mut fused = vec![0.0_f64; n_rows];
     for (method_idx, column) in raw.iter().enumerate() {
         let category = match &kinds[method_idx] {

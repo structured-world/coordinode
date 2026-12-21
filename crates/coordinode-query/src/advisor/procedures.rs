@@ -8,7 +8,7 @@
 //! - `db.advisor.reset()` — clear all advisor state
 
 use std::collections::HashSet;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use coordinode_core::graph::types::Value;
 
@@ -40,19 +40,28 @@ impl DismissedSet {
 
     /// Dismiss a fingerprint. Returns true if newly dismissed.
     pub fn dismiss(&self, fingerprint: u64) -> bool {
-        let mut set = self.fingerprints.lock().unwrap_or_else(|e| e.into_inner());
+        let mut set = self
+            .fingerprints
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         set.insert(fingerprint)
     }
 
     /// Check if a fingerprint is dismissed.
     pub fn is_dismissed(&self, fingerprint: u64) -> bool {
-        let set = self.fingerprints.lock().unwrap_or_else(|e| e.into_inner());
+        let set = self
+            .fingerprints
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         set.contains(&fingerprint)
     }
 
     /// Clear all dismissals.
     pub fn reset(&self) {
-        let mut set = self.fingerprints.lock().unwrap_or_else(|e| e.into_inner());
+        let mut set = self
+            .fingerprints
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         set.clear();
     }
 }
