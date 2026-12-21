@@ -58,6 +58,7 @@ pub(crate) fn versions_held(
 /// pin taken at the present.
 pub(crate) fn read_held(
     db: &Database,
+    actor: coordinode_core::txn::command::ActingContext,
     query: &str,
     params: std::collections::HashMap<String, Value>,
 ) -> Result<
@@ -67,11 +68,15 @@ pub(crate) fn read_held(
     ),
     coordinode_embed::DatabaseError,
 > {
+    // The read discloses only what `actor` may read in the namespace.
     db.execute_cypher_shared_held(
         query,
         Some(params),
         None,
-        &coordinode_embed::db::StatementOptions::default(),
+        &coordinode_embed::db::StatementOptions {
+            actor: Some(actor),
+            ..Default::default()
+        },
     )
 }
 
@@ -125,16 +130,19 @@ impl GraphServiceImpl {
         Self { databases }
     }
 
-    /// Run the write `cypher` a typed call builds in `database`, carrying out
-    /// `operation` when the client named one.
+    /// Run the write `cypher` a typed call builds in `database` as `actor`,
+    /// carrying out `operation` when the client named one: it is applied only
+    /// where `actor` holds the right, as any write is.
     fn write(
         database: &RwLock<Database>,
+        actor: coordinode_core::txn::command::ActingContext,
         cypher: &str,
         params: std::collections::HashMap<String, Value>,
         operation: Option<coordinode_embed::operation::OperationDescriptor>,
     ) -> Result<coordinode_embed::db::CypherResult, coordinode_embed::DatabaseError> {
         let options = coordinode_embed::db::StatementOptions {
             operation,
+            actor: Some(actor),
             ..Default::default()
         };
         super::blocking(|| {
@@ -154,7 +162,7 @@ impl graph::graph_service_server::GraphService for GraphServiceImpl {
         &self,
         request: Request<graph::CreateNodeRequest>,
     ) -> Result<Response<graph::Node>, Status> {
-        let database = self.databases.for_call(request.metadata())?;
+        let (database, actor) = self.databases.bound(&request)?;
         let req = request.into_inner();
         let operation = super::operation::optional_descriptor("operation", req.operation.as_ref())?;
 
@@ -183,7 +191,7 @@ impl graph::graph_service_server::GraphService for GraphServiceImpl {
 
         let cypher = format!("CREATE (n{label_part}{props_part}) RETURN n");
 
-        let result = Self::write(&database, &cypher, params, operation)
+        let result = Self::write(&database, actor, &cypher, params, operation)
             .map_err(|e| db_err_to_status("create_node", e))?;
         // The version the node was created at, so a caller that means to
         // write it again conditionally already has what to state.
@@ -211,7 +219,7 @@ impl graph::graph_service_server::GraphService for GraphServiceImpl {
         &self,
         request: Request<graph::CreateNodesBatchRequest>,
     ) -> Result<Response<graph::CreateNodesBatchResponse>, Status> {
-        let database = self.databases.for_call(request.metadata())?;
+        let (database, actor) = self.databases.bound(&request)?;
         let req = request.into_inner();
         let operation = super::operation::optional_descriptor("operation", req.operation.as_ref())?;
         // The batch names its operation; one on an entry would bind part of
@@ -275,7 +283,7 @@ impl graph::graph_service_server::GraphService for GraphServiceImpl {
         let mut params: std::collections::HashMap<String, Value> = std::collections::HashMap::new();
         params.insert("rows".to_string(), Value::Array(rows));
 
-        let result = Self::write(&database, &cypher, params, operation)
+        let result = Self::write(&database, actor, &cypher, params, operation)
             .map_err(|e| db_err_to_status("create_nodes_batch", e))?;
         // One statement, one commit: the version of every node it created.
         let version = written_at(&result, "create_nodes_batch")?;
@@ -320,7 +328,7 @@ impl graph::graph_service_server::GraphService for GraphServiceImpl {
         &self,
         request: Request<graph::GetNodeRequest>,
     ) -> Result<Response<graph::Node>, Status> {
-        let database = self.databases.for_call(request.metadata())?;
+        let (database, actor) = self.databases.bound(&request)?;
         let req = request.into_inner();
 
         let mut params: std::collections::HashMap<String, Value> = std::collections::HashMap::new();
@@ -335,7 +343,7 @@ impl graph::graph_service_server::GraphService for GraphServiceImpl {
         // read saw, read on its snapshot under the same lock.
         let (rows, versions) = super::blocking(|| {
             let db = database.read();
-            let (result, hold) = read_held(&db, "MATCH (n) WHERE n = $id RETURN *", params)
+            let (result, hold) = read_held(&db, actor, "MATCH (n) WHERE n = $id RETURN *", params)
                 .map_err(|e| db_err_to_status("get_node", e))?;
             let versions = versions_held(&db, &hold, result.rows.iter().filter_map(node_of))?;
             Ok::<_, Status>((result.rows, versions))
@@ -386,7 +394,7 @@ impl graph::graph_service_server::GraphService for GraphServiceImpl {
         &self,
         request: Request<graph::CreateEdgeRequest>,
     ) -> Result<Response<graph::Edge>, Status> {
-        let database = self.databases.for_call(request.metadata())?;
+        let (database, actor) = self.databases.bound(&request)?;
         let req = request.into_inner();
         let operation = super::operation::optional_descriptor("operation", req.operation.as_ref())?;
 
@@ -417,7 +425,7 @@ impl graph::graph_service_server::GraphService for GraphServiceImpl {
              RETURN src, dst"
         );
 
-        let rows = Self::write(&database, &cypher, params, operation)
+        let rows = Self::write(&database, actor, &cypher, params, operation)
             .map_err(|e| db_err_to_status("create_edge", e))?
             .rows;
 
@@ -460,7 +468,7 @@ impl graph::graph_service_server::GraphService for GraphServiceImpl {
         &self,
         request: Request<graph::TraverseRequest>,
     ) -> Result<Response<graph::TraverseResponse>, Status> {
-        let database = self.databases.for_call(request.metadata())?;
+        let (database, actor) = self.databases.bound(&request)?;
         let req = request.into_inner();
 
         if req.start_node_id == 0 {
@@ -512,8 +520,8 @@ impl graph::graph_service_server::GraphService for GraphServiceImpl {
         // reports the version the traversal saw, read on its snapshot.
         let nodes = super::blocking(|| {
             let db = database.read();
-            let (result, hold) =
-                read_held(&db, &cypher, params).map_err(|e| db_err_to_status("traverse", e))?;
+            let (result, hold) = read_held(&db, actor, &cypher, params)
+                .map_err(|e| db_err_to_status("traverse", e))?;
             let versions = versions_held(&db, &hold, result.rows.iter().filter_map(node_of))?;
             traversed_nodes(&result.rows, &versions)
         })?;

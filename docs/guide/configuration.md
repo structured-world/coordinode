@@ -7,13 +7,15 @@ description: "Every CoordiNode setting: command-line flags, the YAML configurati
 CoordiNode resolves its configuration from a single in-code gate that layers
 three sources, lowest to highest precedence:
 
-1. **Built-in defaults** — every setting has a safe default.
+1. **Built-in defaults**, for every setting except `client_access`, which has
+   none: the server refuses to start until the file or `--client-access`
+   chooses it.
 2. **The YAML config file** — `coordinode serve --config <path>`, if given.
-3. **Command-line flags** — every setting also has a `serve` flag.
+3. **Command-line flags**, for the bootstrap-critical settings listed below.
 
 So the command line overrides the config file, which overrides the defaults.
-Each setting appears once in each layer, and every config-file key has a
-matching CLI flag of the same meaning. This page is the full reference for every
+Every setting is a config-file key; only the settings a process needs to start
+also have a flag. This page is the full reference for every
 setting, the environment variables the binary reads directly, the packaged
 config file, and the operating-system limits that matter in production.
 
@@ -72,6 +74,7 @@ apply when neither the config file nor a flag sets the value.
 | `--tls-cert` / `--tls-key` | (none) | PEM paths to the certificate and private key clients see on the gRPC and REST ports, on a standalone server and on a cluster member alike (the client TLS profile; pure-Rust crypto, no C FFI). Set both to serve clients over TLS 1.3 only; unset = plaintext (single-host dev). Independent of `node_identity`, under which only members are admitted. |
 | `--tls-ca` | (none) | PEM path to the CA that issues client certificates. The server verifies a client certificate against it; a client may connect presenting none unless `--tls-require-client-auth` is set. Needs `--tls-cert`. Members are never verified against it: they prove their node identity. |
 | `--tls-require-client-auth` | `false` | Require and verify a client certificate (mutual TLS) on incoming client connections. Needs `--tls-ca` and `--tls-cert`. |
+| `--client-access` | (none: required) | `principals` or `trusted`: who a client request acts as. The server refuses to start until this flag or the file's `client_access` chooses; nothing chooses `trusted` in their place. See [Client access](#client-access). |
 
 ### Config-file-only settings (no CLI flag)
 
@@ -305,8 +308,13 @@ connection is accepted. A certificate chain that does not verify then refuses
 the connection, with or without `tls_require_client_auth`. With
 `tls_require_client_auth`, a connection whose certificate has an empty subject,
 or a subject longer than 1024 bytes in the form below, is refused. Without it,
-such a client is served without an identity, like one that presents no
-certificate. The subject is written as an RFC 4514 string: RDNs from last to
+such a connection carries a certificate that proves no principal: under
+`client_access: principals` its requests are refused, with or without an API
+key, and under `client_access: trusted` they are served as every request is.
+The REST port does not yet read a principal from a client certificate: under
+`principals` a REST request that presents one is refused the same way (see
+[Client access](#client-access)). The subject is
+written as an RFC 4514 string: RDNs from last to
 first, attributes of one RDN joined by `+` in encoded order, and each
 attribute as its dotted OID, `=#` and the hex of its whole DER value
 (RFC 4514 §2.4). For example `CN=alice` in UTF8String is
@@ -329,6 +337,87 @@ certificate, clients point their trust at the certificate itself: a self-signed
 cert is its own trust anchor. If you want no certificate management on a
 standalone server, leave client TLS off (the default) and serve plaintext on a
 trusted network, rather than running TLS without verification.
+
+### Client access
+
+`client_access` says who a client request acts as, and must be set: a
+configuration that sets neither value refuses to start, and nothing (an absent
+setting, a missing credential, a failed authentication) ever selects full trust
+in its place.
+
+| Value | What a request acts as |
+|-------|------------------------|
+| `principals` | The principal its credential proves: the client certificate its connection presented (see above), or an API key from `api_keys`. Its rights are the grants that principal holds (`GRANT ... TO PRINCIPAL ...`). A request that proves none is refused `UNAUTHENTICATED`. |
+| `trusted` | Every caller with full trust, as one trust domain. No caller is told apart from another. |
+
+**Why.** A deployment that serves more than one application, or any network
+it does not control, needs every request tied to who sent it, so the grants of
+each namespace decide what it may read and change. A deployment whose every
+client is one trusted application on a closed network may choose `trusted`,
+and that choice is written down rather than assumed.
+
+**How.** Under `principals` every client entry acts as the request's
+principal: statements and sessions, Graph and Vector, schema publication and
+the other schema calls, blobs, text search and change streams, each checked
+against the principal's rights in the namespace it names. Operation control
+(enrolling an issuer, resolving its operations) is the deployment's: an issuer
+belongs to the principal that enrolled it, by its subject and trust scope, and
+an outcome stays resolvable by its owner after the namespace it wrote in is
+dropped. A request presents one credential: a certificate and a key together
+are refused. An API key is accepted only over TLS. The PostgreSQL port
+(`pg_addr`) verifies no credential, so under `principals` it refuses every
+query; it serves only under `trusted`. A member running `principals` runs no
+command another member routes to it acting with full trust, so every member of
+one deployment sets the same value.
+
+**Effects.** Under `principals` each statement, typed call and change-stream
+batch reads the principal's rights from the access catalog in the store:
+its deployment rights, its grant on the namespace and, where it holds roles,
+those roles. How many reads that takes grows with the roles it holds.
+`trusted` reads nothing and isolates nothing.
+
+**REST under `principals`.** The REST port does not yet read a principal from
+a client certificate. Under `principals` it serves only clients that
+authenticate with an API key and present no client certificate, which needs
+`api_keys` and leaves `tls_require_client_auth` off: with it on, a REST client
+without a certificate fails the TLS handshake, and one with a certificate is
+refused. The gRPC port serves both kinds of credential.
+
+**Cluster administration under `principals`.** Changing the cluster's
+membership (join, remove, replace, decommission) needs a credential like
+every other client call, and no principal's right covers it: under
+`principals` a client's membership change is refused `PERMISSION_DENIED`.
+A member's own graceful decommission, which it forwards over its node
+connection, is not a client call and still works.
+
+**When to change.** Set `principals` with `tls_cert`/`tls_key` and at least one
+source of principals: `tls_ca` for client certificates, or `api_keys`. The
+start is refused otherwise. Set `trusted` only where every client shares one
+trust boundary, and never on an address other networks reach. Restart to
+change.
+
+`api_keys` lists the API keys of the deployment, under `client_access:
+principals` only (the start is refused under `trusted`). Each entry is:
+
+| Field | Meaning |
+|-------|---------|
+| `sha256` | The SHA-256 of the key, 64 hex digits. The key itself is never stored in the configuration. |
+| `subject` | The principal's subject the key proves. |
+| `trust_scope` | The scope the subject belongs to, the second half of the principal's name. |
+
+A client sends the key in the `x-coordinode-api-key` metadata (on REST, the
+same HTTP header), over TLS. Replacing a key with a new one naming the same
+`subject` and `trust_scope` keeps the principal and its grants: list both
+during the change, then remove the old entry. The same key listed twice
+refuses the start. Restart to change.
+
+```yaml
+client_access: principals
+api_keys:
+  - sha256: 3f5e...c1d2
+    subject: ledger-service
+    trust_scope: deployment-keys
+```
 
 ### Node identity
 
@@ -382,7 +471,17 @@ no node identity before reading what it sent, and a node connection reaches
 no client service, except a member forwarding its own graceful decommission to
 the new leader. A member executes commands other members route to it only
 while the membership it applied names it under its own identity: a node that
-has not joined, or whose removal it applied, refuses them. A client
+has not joined, or whose removal it applied, refuses them. It also executes
+them only for a sender of its own deployment whose node identity that applied
+membership binds to a member, checked as the routing session opens and again
+before every command on it: a member refuses a node certified by the same CA
+that the group never added, or whose removal that member applied, and the
+refused node reports `NOT_SERVING` to its clients, which go to a member that
+serves. A
+member running with `client_access: principals` runs no routed command acting
+with full trust, whatever the sending member chose; mixing `principals` and
+`trusted` members in one deployment leaves the `trusted` ones unable to route
+to the others. A client
 certificate never counts as a node identity, even one from the same CA. An
 application may present an X.509-SVID of its own; it is a client as long as
 its trust domain is not one of `trust_bundles`. A certificate naming a SPIFFE
@@ -398,14 +497,17 @@ was withdrawn, or with a certificate that expired, stop carrying traffic. A new
 identity is a new member, not a renewal: a node that left the cluster joins
 again under a new identity, its old one stays refused.
 
-Single-node start:
+Single-node start, for development on this machine (every caller trusted, every
+port on loopback):
 
 ```bash
-coordinode serve --data /var/lib/coordinode
+coordinode serve --data /var/lib/coordinode --addr 127.0.0.1:7080 \
+  --rest-addr 127.0.0.1:7081 --ops-addr 127.0.0.1:7084 --client-access trusted
 ```
 
 Three-node cluster (run on each host, adjusting `--node-id`, `--addr`, the peer
-list and the identity files in the config file):
+list and the identity files in the config file, which also sets
+`client_access`):
 
 ```bash
 coordinode serve --config /etc/coordinode/coordinode.conf --node-id 1 \

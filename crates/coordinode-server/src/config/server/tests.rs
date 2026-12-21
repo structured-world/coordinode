@@ -746,6 +746,36 @@ fn cli_overrides_beat_the_config_file() {
     );
 }
 
+/// The client access is chosen on the command line as in the file, and the
+/// command line wins; leaving it out keeps the file's choice, and a file that
+/// chose none stays unchosen (the start then refuses). A value that names no
+/// access is refused, never read as trusted.
+#[test]
+fn client_access_is_chosen_on_the_command_line_or_in_the_file() {
+    let mut chosen_in_file = ServerConfig {
+        client_access: Some(ClientAccessSetting::Principals),
+        ..ServerConfig::default()
+    };
+    chosen_in_file.apply_overrides(&CliOverrides::default());
+    assert_eq!(
+        chosen_in_file.client_access,
+        Some(ClientAccessSetting::Principals)
+    );
+
+    let mut unchosen = ServerConfig::default();
+    unchosen.apply_overrides(&CliOverrides::default());
+    assert_eq!(unchosen.client_access, None);
+
+    unchosen.apply_overrides(&CliOverrides {
+        client_access: Some("trusted".parse().expect("a value")),
+        ..CliOverrides::default()
+    });
+    assert_eq!(unchosen.client_access, Some(ClientAccessSetting::Trusted));
+
+    assert!("trust".parse::<ClientAccessSetting>().is_err());
+    assert!("".parse::<ClientAccessSetting>().is_err());
+}
+
 #[test]
 fn unknown_key_is_rejected() {
     let dir = tempfile::tempdir().unwrap();
@@ -983,6 +1013,10 @@ fn packaged_conf_parses_against_current_schema() {
     // It ships the single-endpoint default (storage.endpoints empty).
     assert!(c.storage.endpoints.is_empty());
     assert_eq!(c.storage_endpoints().len(), 1);
+    // It chooses no client access: the operator does, and a package never
+    // ships full trust on whatever address it is installed to listen on.
+    assert!(c.client_access.is_none(), "{:?}", c.client_access);
+    assert!(c.api_keys.is_empty());
 }
 
 /// The node identity section of a joining member parses whole; one with an

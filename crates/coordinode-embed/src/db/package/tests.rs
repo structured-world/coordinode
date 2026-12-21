@@ -1899,6 +1899,7 @@ fn a_publication_staged_before_a_competing_commit_is_refused() {
     let (db, _dir) = open();
     let declared = vec![(user(None), super::Existing::from(Intent::Ensure))];
     db.bind_declared_labels(
+        None,
         declared.iter().map(|(schema, _)| schema),
         std::iter::empty(),
     )
@@ -1963,6 +1964,7 @@ async fn background_lookup_provisioning_does_not_refuse_a_lone_publication() {
     let declared = vec![(strict, super::Existing::from(Intent::Ensure))];
     session
         .bind_declared_labels(
+            None,
             declared.iter().map(|(schema, _)| schema),
             std::iter::empty(),
         )

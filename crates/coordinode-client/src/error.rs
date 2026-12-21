@@ -22,6 +22,12 @@ pub enum ClientError {
     #[error("invalid endpoint URI: {0}")]
     InvalidEndpoint(String),
 
+    /// The TLS the client was given cannot be used: a CA certificate,
+    /// client certificate or key that does not parse, or a key of an
+    /// unsupported algorithm.
+    #[error("TLS configuration: {0}")]
+    Tls(String),
+
     /// No connection to the endpoint the client was built for could be made
     /// while building it.
     #[error("connection failed: {0}")]

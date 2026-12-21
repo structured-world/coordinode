@@ -52,24 +52,32 @@ pub type OutEvent = (u64, SessionEvent);
 /// Rows pulled from a cursor per batch before the next `Rows` event is emitted.
 const CURSOR_BATCH: usize = 1024;
 
-/// Opens sessions backed by one engine and one shared registry.
-pub struct SessionManager {
-    engine: Arc<dyn CursorEngine>,
+/// What every session of a member shares, whatever engine it runs on: the
+/// registry, the connection state and the member's command slots. A binding
+/// that opens each session on its own engine (bound to the session's
+/// namespace and principal) holds this alone.
+pub struct SessionHost {
     registry: Arc<SessionRegistry>,
     connection: watch::Receiver<ConnectionState>,
     /// The member's slots its sessions' commands run in.
     slots: CommandSlots,
 }
 
-impl SessionManager {
-    /// Create a session manager backed by `engine` and the shared session
-    /// `registry` that powers operational introspection (`SHOW SESSIONS` /
-    /// `SHOW TRANSACTIONS`). Clients draw their transaction IDs.
+/// Opens sessions backed by one engine and one shared registry.
+pub struct SessionManager {
+    engine: Arc<dyn CursorEngine>,
+    host: SessionHost,
+}
+
+impl SessionHost {
+    /// Sessions registered in the shared session `registry` that powers
+    /// operational introspection (`SHOW SESSIONS` / `SHOW TRANSACTIONS`).
+    /// Clients draw their transaction IDs.
     ///
     /// Sessions report a connection that is always writable, which is the truth
     /// for an embedded database: there is no cluster to lose touch with. Use
     /// [`Self::with_connection`] where there is one.
-    pub fn new(engine: Arc<dyn CursorEngine>, registry: Arc<SessionRegistry>) -> Self {
+    pub fn new(registry: Arc<SessionRegistry>) -> Self {
         let (_tx, rx) = watch::channel(ConnectionState {
             writable: true,
             connected: true,
@@ -80,7 +88,6 @@ impl SessionManager {
             voters_reachable: 1,
         });
         Self {
-            engine,
             registry,
             connection: rx,
             // As many as can be counted: the binding that serves clients
@@ -107,12 +114,6 @@ impl SessionManager {
         self
     }
 
-    /// Open a new session for `peer`, registering it so it is visible to
-    /// introspection until its stream closes.
-    pub fn open(&self, peer: String) -> Session {
-        self.open_on(peer, Arc::clone(&self.engine), None)
-    }
-
     /// Open a new session for `peer` whose statements run on `engine`, the
     /// engine of the namespace the session was established in, opened by
     /// `authenticated` when its connection proved a principal: both fixed
@@ -134,6 +135,45 @@ impl SessionManager {
             cancels: Cancels::default(),
             slots: self.slots.session(),
         }
+    }
+}
+
+impl SessionManager {
+    /// Create a session manager backed by `engine` and the shared session
+    /// `registry`; see [`SessionHost::new`].
+    pub fn new(engine: Arc<dyn CursorEngine>, registry: Arc<SessionRegistry>) -> Self {
+        Self {
+            engine,
+            host: SessionHost::new(registry),
+        }
+    }
+
+    /// See [`SessionHost::with_command_slots`].
+    pub fn with_command_slots(mut self, slots: CommandSlots) -> Self {
+        self.host = self.host.with_command_slots(slots);
+        self
+    }
+
+    /// See [`SessionHost::with_connection`].
+    pub fn with_connection(mut self, connection: watch::Receiver<ConnectionState>) -> Self {
+        self.host = self.host.with_connection(connection);
+        self
+    }
+
+    /// Open a new session for `peer` on this manager's engine, registering it
+    /// so it is visible to introspection until its stream closes.
+    pub fn open(&self, peer: String) -> Session {
+        self.host.open_on(peer, Arc::clone(&self.engine), None)
+    }
+
+    /// See [`SessionHost::open_on`].
+    pub fn open_on(
+        &self,
+        peer: String,
+        engine: Arc<dyn CursorEngine>,
+        authenticated: Option<Arc<AuthenticatedPrincipal>>,
+    ) -> Session {
+        self.host.open_on(peer, engine, authenticated)
     }
 }
 

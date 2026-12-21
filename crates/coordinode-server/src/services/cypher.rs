@@ -15,7 +15,7 @@ use coordinode_query::advisor::source::{self, SourceContext, grpc_keys};
 use coordinode_raft::cluster::RaftNode;
 use coordinode_raft::read_fence::ReadPreference;
 
-use coordinode_core::txn::command::{ActingContext, TransactionId};
+use coordinode_core::txn::command::TransactionId;
 use coordinode_embed::replication::routing::{RoutedAnswer, RoutedStatement};
 
 use super::statement::{
@@ -952,33 +952,7 @@ pub(crate) fn db_error_to_status(err: DatabaseError) -> Status {
         }
         // The caller is known and lacks the right: gRPC's own code for it.
         DatabaseError::AccessRefused(refusal) => {
-            use coordinode_core::access::MissingRight;
-            let mut metadata = vec![
-                ("subject", refusal.principal.subject.to_string()),
-                ("trust_scope", refusal.principal.trust_scope.to_string()),
-            ];
-            match &refusal.missing {
-                MissingRight::Namespace { namespace, role } => {
-                    metadata.push(("missing", role.name().to_owned()));
-                    metadata.push(("namespace_id", namespace.as_raw().to_string()));
-                }
-                MissingRight::CreateNamespace => {
-                    metadata.push(("missing", "create_namespace".to_owned()));
-                }
-                MissingRight::DeploymentAdmin => {
-                    metadata.push(("missing", "deployment_admin".to_owned()));
-                }
-                MissingRight::Issuer(issuer) => {
-                    metadata.push(("missing", "issuer".to_owned()));
-                    metadata.push(("issuer", hex::encode(issuer.0)));
-                }
-            }
-            return status_with_reason(
-                Code::PermissionDenied,
-                rendered,
-                Reason::AccessRefused,
-                metadata,
-            );
+            return super::access_refused_status(rendered, refusal);
         }
         // The principal and the session disagree on the namespace: the call
         // is malformed as sent.
@@ -1292,16 +1266,19 @@ impl CypherServiceImpl {
         self.executor.database()
     }
 
-    /// The executor bound to the namespace a call's `metadata` names.
+    /// The executor bound to the namespace `request` names, acting as the
+    /// principal the request proves (or with explicitly chosen full trust).
     ///
     /// # Errors
     ///
-    /// The name is unreadable, unknown, or missing where the deployment holds
-    /// several namespaces.
-    fn bound(&self, metadata: &tonic::metadata::MetadataMap) -> Result<StatementExecutor, Status> {
-        let namespace = super::namespace::from_metadata(metadata)?;
+    /// `UNAUTHENTICATED` for a request that proves no principal where one is
+    /// required; the namespace name is unreadable, unknown, or missing where
+    /// the deployment holds several namespaces.
+    fn bound<T>(&self, request: &Request<T>) -> Result<StatementExecutor, Status> {
+        let authenticated = self.executor.authenticate(request)?;
+        let namespace = super::namespace::required(request.metadata())?;
         self.executor
-            .in_namespace(namespace.as_deref())
+            .bound_as(&namespace, &authenticated)
             .map_err(db_error_to_status)
     }
 }
@@ -1319,7 +1296,7 @@ async fn run_at(
 ) -> Result<Response<query::ExecuteCypherResponse>, Status> {
     let statement = RoutedStatement {
         namespace: executor.namespace(),
-        actor: ActingContext::Trusted,
+        actor: executor.actor()?.clone(),
         params: convert_params(&req.parameters)?,
         query: req.query,
         settings: routed_settings(requested),
@@ -1349,7 +1326,7 @@ fn forwarded_read(
 ) -> Result<RoutedStatement, Status> {
     Ok(RoutedStatement {
         namespace: executor.namespace(),
-        actor: ActingContext::Trusted,
+        actor: executor.actor()?.clone(),
         params: convert_params(&req.parameters)?,
         query: req.query.clone(),
         settings: coordinode_embed::replication::executor::forwarded_read_settings(
@@ -1764,7 +1741,7 @@ impl query::cypher_service_server::CypherService for CypherServiceImpl {
             })?;
         let mut source_ctx = extract_source_context(&request);
         // The call works in the namespace it names, and only there.
-        let mut executor = self.bound(request.metadata())?;
+        let mut executor = self.bound(&request)?;
         let cancel = coordinode_core::budget::CancelFlag::new();
         let _cancel_on_drop = CancelOnDrop(cancel.clone());
         let mut req = request.into_inner();
@@ -2044,7 +2021,7 @@ impl query::cypher_service_server::CypherService for CypherServiceImpl {
         &self,
         request: Request<query::ExplainCypherRequest>,
     ) -> Result<Response<query::ExplainCypherResponse>, Status> {
-        let executor = self.bound(request.metadata())?;
+        let executor = self.bound(&request)?;
         let req = request.into_inner();
 
         // The plan ExecuteCypher would run, index selection and push-down

@@ -98,6 +98,18 @@ impl std::str::FromStr for BlobId {
     }
 }
 
+/// How a blob is uploaded: the client operation it carries out and whom it
+/// acts for. The default is the embedding host's own upload, under no
+/// operation.
+#[derive(Debug, Clone, Default)]
+pub struct UploadOptions {
+    /// The client operation the upload carries out: it takes effect at most
+    /// once however the call is retried.
+    pub operation: Option<OperationDescriptor>,
+    /// Whom it acts for; `None` is the embedding host's trusted access.
+    pub actor: Option<coordinode_core::txn::command::ActingContext>,
+}
+
 /// A stored upload.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UploadedBlob {
@@ -194,18 +206,47 @@ impl Database {
         data: &[u8],
         operation: Option<&OperationDescriptor>,
     ) -> Result<UploadedBlob, DatabaseError> {
+        self.upload_blob_with(
+            data,
+            &UploadOptions {
+                operation: operation.copied(),
+                actor: None,
+            },
+        )
+    }
+
+    /// [`Self::upload_blob`] as `options` say: under a client operation, and
+    /// acting for a principal, which uploads only while it may write the
+    /// namespace and only under an issuer it owns.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::upload_blob`]; [`DatabaseError::AccessRefused`] for a
+    /// principal that may not write the namespace or does not own the
+    /// operation's issuer.
+    pub fn upload_blob_with(
+        &self,
+        data: &[u8],
+        options: &UploadOptions,
+    ) -> Result<UploadedBlob, DatabaseError> {
         self.refuse_blob_writes_in_a_group()?;
+        if let Some(actor) = &options.actor {
+            self.admit_call(actor, super::CallPurpose::Write)?;
+        }
+        let principal = self.statement_principal(options.actor.as_ref())?;
         if data.is_empty() {
             return Err(DatabaseError::Semantic(
                 "an empty blob has nothing to store".into(),
             ));
         }
         let store = self.blob_store();
+        let operation = options.operation.as_ref();
         let (id, bound) = match operation {
             Some(descriptor) => {
                 let intent = upload_intent(data);
-                // The host's own upload: no principal's issuer to check.
-                self.admit_operation(None, descriptor, &intent)?;
+                // Admitted only under an issuer the principal owns; the
+                // host's own upload has no issuer owner to check.
+                self.admit_operation(principal.as_ref(), descriptor, &intent)?;
                 #[cfg(any(test, feature = "test-hooks"))]
                 after_upload_admission();
                 (
@@ -230,7 +271,7 @@ impl Database {
             // still admit, the collision is not proven to be the operation's.
             Err(BlobError::OwnerExists) => {
                 if let (Some(descriptor), Some((_, intent))) = (operation, bound.as_ref()) {
-                    self.admit_operation(None, descriptor, intent)?;
+                    self.admit_operation(principal.as_ref(), descriptor, intent)?;
                 }
                 return Err(blob_error(BlobError::OwnerExists));
             }

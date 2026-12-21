@@ -877,7 +877,10 @@ impl Admitter {
             return Ok(router.clone());
         }
         let (target, channel) = CommandRouter::member_channel(node, member)?;
-        let router = CommandRouter::new(member, channel);
+        let router = match node.admission() {
+            Some(admission) => CommandRouter::stamped_by(member, channel, Arc::clone(admission)),
+            None => CommandRouter::new(member, channel),
+        };
         routers.insert(member, (target, router.clone()));
         Ok(router)
     }

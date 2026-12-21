@@ -20,7 +20,7 @@ pub use engine::{
     PreparedStatement, Preparing, QueryCursor, Ready, StatementCall, TransactionStart,
 };
 pub use registry::SessionRegistry;
-pub use session::{InOp, OutEvent, Session, SessionManager};
+pub use session::{InOp, OutEvent, Session, SessionHost, SessionManager};
 pub use slots::{
     Claim, CommandSlot, CommandSlots, EndingSlot, SessionSlots, SlotCount, SlotWait, SlotWaitEnd,
     SlotWaitFailed, TurnPlace, TurnRefused,

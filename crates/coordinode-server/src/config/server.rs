@@ -140,6 +140,49 @@ pub enum ElectionStanding {
     Last,
 }
 
+/// Who the client sessions of the gRPC port act as, as written in the file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClientAccessSetting {
+    /// Every session acts as the principal its credentials prove (a verified
+    /// client certificate or an API key) and does no tenant work without
+    /// one; the namespace ACL decides what it may do.
+    Principals,
+    /// Every caller that reaches the port acts with full trust: one trust
+    /// domain, no isolation between callers. For a loopback, development or
+    /// isolated trusted-network deployment only.
+    Trusted,
+}
+
+impl std::str::FromStr for ClientAccessSetting {
+    type Err = String;
+
+    /// The value as the file and `--client-access` spell it.
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "principals" => Ok(Self::Principals),
+            "trusted" => Ok(Self::Trusted),
+            other => Err(format!(
+                "client access is `principals` or `trusted`, not `{other}`"
+            )),
+        }
+    }
+}
+
+/// An API key clients may authenticate with: the SHA-256 of the key, never
+/// the key, and the principal it names. Replacing a key keeps its principal:
+/// the new key's digest is written with the same subject and trust scope.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiKeySetting {
+    /// The SHA-256 of the key, 64 lowercase or uppercase hex digits.
+    pub sha256: String,
+    /// The principal's subject, as the namespace ACL names it.
+    pub subject: String,
+    /// The principal's trust scope, as the namespace ACL names it.
+    pub trust_scope: String,
+}
+
 /// What ends an idle interactive transaction, as written in the file.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -611,6 +654,12 @@ pub struct ServerConfig {
     /// Require + verify a client certificate (mutual TLS) on incoming client
     /// connections. Needs `tls_ca` and `tls_cert`. Default false.
     pub tls_require_client_auth: bool,
+    /// Who client sessions act as; `None` when the file does not say, which
+    /// is kept apart from either explicit choice.
+    pub client_access: Option<ClientAccessSetting>,
+    /// The API keys clients may authenticate with under
+    /// `client_access: principals`.
+    pub api_keys: Vec<ApiKeySetting>,
     /// The node's inter-node identity; required with `peers`. Only members
     /// are admitted under it (its certificate itself is public to anyone
     /// naming the reserved peer server name); clients are served under
@@ -828,6 +877,8 @@ impl Default for ServerConfig {
             tls_key: None,
             tls_ca: None,
             tls_require_client_auth: false,
+            client_access: None,
+            api_keys: Vec::new(),
             node_identity: None,
             peer_connect_timeout_ms: None,
             peer_call_timeout_ms: None,
@@ -880,6 +931,9 @@ pub struct CliOverrides {
     pub tls_key: Option<String>,
     pub tls_ca: Option<String>,
     pub tls_require_client_auth: Option<bool>,
+    /// The client access chosen on the command line: required to start, as
+    /// in the file, so a container or a bare binary chooses it explicitly.
+    pub client_access: Option<ClientAccessSetting>,
 }
 
 impl ServerConfig {
@@ -1004,6 +1058,9 @@ impl ServerConfig {
         }
         if let Some(v) = o.tls_require_client_auth {
             self.tls_require_client_auth = v;
+        }
+        if o.client_access.is_some() {
+            self.client_access = o.client_access;
         }
     }
 

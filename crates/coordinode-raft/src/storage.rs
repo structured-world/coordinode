@@ -1589,16 +1589,51 @@ pub(crate) fn names_beside_another(
     membership.nodes().any(|(id, _)| *id == node_id) && membership.nodes().count() > 1
 }
 
-/// Whether the membership a member's state machine installed seats that
-/// member: binds its node number to its own identity. Computed when a
-/// membership is installed (at open, on a membership entry, on a snapshot),
-/// before the installation is published as applied, so a check reads one
-/// atomic and never the store or the group.
+/// What the membership a member's state machine installed says about one
+/// member: whether it seats that member (binds its node number to its own
+/// identity), and which identity it binds each member number to. Computed
+/// when a membership is installed (at open, on a membership entry, on a
+/// snapshot), before the installation is published as applied, and replaced
+/// whole, so a check reads both from one installed membership, in memory,
+/// never the store or the group. A newer membership another member only
+/// attests is not here.
 #[derive(Debug)]
 pub struct MembershipSeat {
     node_id: u64,
     identity: crate::member::MemberIdentity,
-    seated: core::sync::atomic::AtomicBool,
+    // no-std: spin::RwLock; held only to read a decision or replace it whole.
+    installed: parking_lot::RwLock<InstalledMembership>,
+}
+
+/// One installed membership as the seat holds it: nothing in it changes
+/// apart from the rest.
+#[derive(Debug, Default)]
+pub struct InstalledMembership {
+    seated: bool,
+    /// The identity bound to each member number, by number.
+    members: Vec<(u64, crate::member::MemberIdentity)>,
+}
+
+impl InstalledMembership {
+    /// Whether it seats the member whose seat holds it.
+    pub fn seated(&self) -> bool {
+        self.seated
+    }
+
+    /// The member it binds `identity` to, if any.
+    pub fn member_of(&self, identity: &crate::member::MemberIdentity) -> Option<u64> {
+        self.members
+            .iter()
+            .find(|(_, bound)| bound == identity)
+            .map(|&(id, _)| id)
+    }
+
+    /// Whether it binds member `id` to `identity`.
+    pub fn binds(&self, id: u64, identity: &crate::member::MemberIdentity) -> bool {
+        self.members
+            .binary_search_by_key(&id, |&(member, _)| member)
+            .is_ok_and(|at| &self.members[at].1 == identity)
+    }
 }
 
 impl MembershipSeat {
@@ -1608,28 +1643,39 @@ impl MembershipSeat {
         Arc::new(Self {
             node_id,
             identity,
-            seated: core::sync::atomic::AtomicBool::new(false),
+            installed: parking_lot::RwLock::new(InstalledMembership::default()),
         })
     }
 
-    /// Recompute from the installed `membership`.
+    /// Recompute from the installed `membership`, both parts at once.
     pub(crate) fn update(&self, membership: &openraft::Membership<u64, MemberNode>) {
+        // `nodes()` iterates a BTreeMap: the numbers come sorted, which the
+        // lookup by number relies on.
+        let members: Vec<_> = membership
+            .nodes()
+            .filter_map(|(&id, node)| node.identity.clone().map(|identity| (id, identity)))
+            .collect();
         let seated = membership
             .get_node(&self.node_id)
             .is_some_and(|node| node.identity.as_ref() == Some(&self.identity));
-        self.seated
-            .store(seated, core::sync::atomic::Ordering::Release);
+        *self.installed.write() = InstalledMembership { seated, members };
     }
 
-    /// Unseat while a membership is being installed.
+    /// Unseat, and bind no identity, while a membership is being installed.
     pub(crate) fn clear(&self) {
-        self.seated
-            .store(false, core::sync::atomic::Ordering::Release);
+        *self.installed.write() = InstalledMembership::default();
+    }
+
+    /// `decide` on the installed membership, both parts as one installation
+    /// left them. The read is held only while `decide` runs: it must not
+    /// wait or do I/O.
+    pub fn decide<R>(&self, decide: impl FnOnce(&InstalledMembership) -> R) -> R {
+        decide(&self.installed.read())
     }
 
     /// Whether the installed membership seats this member.
     pub fn seated(&self) -> bool {
-        self.seated.load(core::sync::atomic::Ordering::Acquire)
+        self.installed.read().seated
     }
 }
 

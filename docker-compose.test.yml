@@ -10,9 +10,11 @@ services:
     build: .
     image: coordinode:test
     container_name: coordinode-test
+    # Every caller trusted, so the ports are published to loopback only.
+    command: ["serve", "--addr", "[::]:7080", "--data", "/data", "--client-access", "trusted"]
     ports:
-      - "17080:7080"   # gRPC (test port offset)
-      - "17084:7084"   # Ops
+      - "127.0.0.1:17080:7080"   # gRPC (test port offset)
+      - "127.0.0.1:17084:7084"   # Ops
     tmpfs:
       - /data:size=256M
     environment:

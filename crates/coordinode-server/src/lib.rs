@@ -70,6 +70,7 @@ mod admin;
 mod builder;
 mod checkpoint;
 pub mod cli;
+mod client_access;
 pub mod config;
 mod grpc;
 mod healthcheck;

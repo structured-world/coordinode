@@ -5,12 +5,13 @@ use super::*;
 fn held_start(delay_ms: u64) -> CoordinodeProcess {
     let data_dir = tempfile::TempDir::new().expect("tempdir");
     let (port, ops_port, rest_port) = (free_port(), free_port(), free_port());
+    let config = stand_config(StandAccess::Trusted);
     let mut launch = standalone_launch(
         port,
         ops_port,
         rest_port,
         data_dir.path().to_path_buf(),
-        None,
+        Some(config.path()),
     );
     launch.set_env("COORDINODE_TEST_STARTUP_DELAY_MS", &delay_ms.to_string());
     CoordinodeProcess {
@@ -19,7 +20,7 @@ fn held_start(delay_ms: u64) -> CoordinodeProcess {
         ops_port,
         rest_port,
         data_dir: Some(data_dir),
-        config: None,
+        config: Some(config),
         identity: None,
         deployment: None,
         member_settings: String::new(),
@@ -129,6 +130,7 @@ async fn a_server_that_exits_during_startup_is_restarted_on_another_port() {
     let data_dir = tempfile::TempDir::new().expect("tempdir");
     let attempts = std::sync::atomic::AtomicU32::new(0);
     let first_port = std::sync::atomic::AtomicU32::new(0);
+    let config = super::stand_config(super::StandAccess::Trusted);
 
     let proc =
         CoordinodeProcess::spawn_on_free_port(data_dir, |port, ops_port, rest_port, data| {
@@ -143,7 +145,7 @@ async fn a_server_that_exits_during_startup_is_restarted_on_another_port() {
                 return (failing, None);
             }
             (
-                standalone_launch(port, ops_port, rest_port, data, None),
+                standalone_launch(port, ops_port, rest_port, data, Some(config.path())),
                 None,
             )
         })

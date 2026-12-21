@@ -588,6 +588,13 @@ impl From<coordinode_core::graph::intern::DictionaryError> for ExecutionError {
                     hard_limit_bytes,
                 },
             ),
+            // The refusal a commit lacking the right gives: the binding the
+            // statement needed was refused for its principal.
+            coordinode_core::graph::intern::DictionaryError::AccessRefused(refusal) => {
+                ExecutionError::Storage(coordinode_storage::error::StorageError::AccessRefused(
+                    refusal,
+                ))
+            }
             other => ExecutionError::FieldDictionary(other),
         }
     }
@@ -1534,8 +1541,10 @@ pub struct ExecutionContext<'a> {
     /// The principal the statement acts for: every commit it makes, its
     /// catalog changes and DDL entries included, names it and is applied
     /// only where it holds the rights. `None` for the store's own work and
-    /// for an explicitly trusted caller.
-    pub actor: Option<coordinode_core::access::PrincipalId>,
+    /// for an explicitly trusted caller. Borrowed from the statement's
+    /// transaction for as long as it runs: a copy is taken only where a write
+    /// names it.
+    pub actor: Option<&'a coordinode_core::access::PrincipalId>,
     /// Proposal ID generator. Shared across all transactions on this node.
     pub proposal_id_gen: Option<&'a ProposalIdGenerator>,
     /// Read concern level for this query. Controls snapshot selection:
@@ -3979,7 +3988,7 @@ impl<'a> ExecutionContext<'a> {
         };
         // A catalog change is the statement's and acts for its principal,
         // checked where the log applies it like the statement's own writes.
-        if let Some(actor) = &self.actor {
+        if let Some(actor) = self.actor {
             txn.act_as(actor.clone());
         }
         // What the change reads and stages is the statement's: charged to its
@@ -7695,7 +7704,7 @@ fn execute_op(op: &LogicalOp, ctx: &mut ExecutionContext<'_>) -> Result<Vec<Row>
             storage,
         } => crate::executor::namespaces::create(
             ctx.namespace_catalog,
-            ctx.actor.as_ref(),
+            ctx.actor,
             name,
             *if_not_exists,
             *storage,
@@ -7704,7 +7713,7 @@ fn execute_op(op: &LogicalOp, ctx: &mut ExecutionContext<'_>) -> Result<Vec<Row>
 
         LogicalOp::DropNamespace { name, if_exists } => crate::executor::namespaces::drop(
             ctx.namespace_catalog,
-            ctx.actor.as_ref(),
+            ctx.actor,
             name,
             *if_exists,
             &ctx.budget,
@@ -7713,7 +7722,7 @@ fn execute_op(op: &LogicalOp, ctx: &mut ExecutionContext<'_>) -> Result<Vec<Row>
         LogicalOp::SetNamespaceStorage { name, change } => {
             crate::executor::namespaces::set_storage(
                 ctx.namespace_catalog,
-                ctx.actor.as_ref(),
+                ctx.actor,
                 name,
                 *change,
                 &ctx.budget,
@@ -7721,7 +7730,7 @@ fn execute_op(op: &LogicalOp, ctx: &mut ExecutionContext<'_>) -> Result<Vec<Row>
         }
 
         LogicalOp::ShowNamespaces => {
-            crate::executor::namespaces::show(ctx.namespace_catalog, ctx.actor.as_ref())
+            crate::executor::namespaces::show(ctx.namespace_catalog, ctx.actor)
         }
 
         // Staged with the statement's own transaction: it commits in one log
@@ -23782,8 +23791,7 @@ fn execute_show_change_streams(ctx: &mut ExecutionContext<'_>) -> Result<Vec<Row
     let Some(ops) = ctx.operations else {
         return Ok(Vec::new());
     };
-    let actor = ctx.actor.clone();
-    let scope = match (actor.as_ref(), ctx.namespace_catalog) {
+    let scope = match (ctx.actor, ctx.namespace_catalog) {
         (None, _) => IntrospectionScope::everything(),
         (Some(principal), Some(catalog)) => catalog
             .introspection_scope(Some(principal))
@@ -23805,7 +23813,7 @@ fn execute_show_change_streams(ctx: &mut ExecutionContext<'_>) -> Result<Vec<Row
         {
             continue;
         }
-        let shown = scope.identities || (actor.is_some() && s.principal == actor);
+        let shown = scope.identities || (ctx.actor.is_some() && s.principal.as_ref() == ctx.actor);
         let from = s.delivered.unwrap_or(s.start);
         let mut row = Row::new();
         row.insert(
@@ -24754,7 +24762,7 @@ fn publish_index_build(
     // The repairs rewrite user data in the name of the statement asking for
     // them: its principal goes on the build record with the policy.
     let repair = repair.map(|repair| crate::index::DuplicateRepair {
-        issuer: ctx.actor.clone(),
+        issuer: ctx.actor.cloned(),
         ..repair
     });
     // Made durable with the statement's answer, once the build it admits

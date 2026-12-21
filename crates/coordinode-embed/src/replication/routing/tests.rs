@@ -263,6 +263,26 @@ impl CommandExecutor for Scripted {
         })
     }
 
+    /// Answers with what arrived, so a test sees the publication crossed
+    /// whole; a request of `b"refuse"` is refused as the leader refuses one.
+    fn publish_schema(
+        &self,
+        publication: RoutedPublication,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<Vec<u8>, DatabaseError> {
+        assert_eq!(publication.actor, principal());
+        if publication.request == b"refuse" {
+            return Err(DatabaseError::NotLeader { leader_id: Some(3) });
+        }
+        let mut answer = publication.namespace.into_bytes();
+        answer.push(b'|');
+        answer.extend_from_slice(&publication.request);
+        answer.push(b'|');
+        // Whether its time arrived with it, kept as an end on this member.
+        answer.push(if deadline.is_some() { b'1' } else { b'0' });
+        Ok(answer)
+    }
+
     /// A [`HELD_QUERY`] statement waits for its cancel here, as one waiting
     /// for a causal bound would; the others run whole.
     fn prepare(
@@ -374,6 +394,62 @@ async fn operation_calls_cross_both_ways() {
     );
 }
 
+/// A client's publication reaches the leading member whole: its namespace,
+/// the caller it acts for, its request bytes and its remaining time; the
+/// member's answer comes back byte for byte, and its refusal as the same
+/// error. Bug prevented: a publication routed from a follower lost its
+/// caller, namespace or deadline, or its refusal turned into another one.
+#[tokio::test]
+async fn a_publication_crosses_to_the_member_and_back_whole() {
+    let router = serve(Arc::new(Scripted::default())).await;
+    let publication = |request: &[u8], deadline| RoutedPublication {
+        namespace: "ns".to_owned(),
+        actor: principal(),
+        request: request.to_vec(),
+        deadline,
+    };
+
+    assert_eq!(
+        router
+            .publish_schema(publication(b"package", Some(Duration::from_secs(30))))
+            .await
+            .expect("published"),
+        b"ns|package|1".to_vec()
+    );
+    assert_eq!(
+        router
+            .publish_schema(publication(b"package", None))
+            .await
+            .expect("published without a time limit"),
+        b"ns|package|0".to_vec()
+    );
+    match router.publish_schema(publication(b"refuse", None)).await {
+        Err(DatabaseError::NotLeader { leader_id: Some(3) }) => {}
+        other => panic!("the member's refusal arrived as {other:?}"),
+    }
+}
+
+/// A publication that names no namespace is refused unrun: it would have
+/// no catalog to publish into. Bug prevented: an empty namespace reaching
+/// the executor and publishing into the deployment's default one.
+#[tokio::test]
+async fn a_publication_naming_no_namespace_is_refused_unrun() {
+    let router = serve(Arc::new(Scripted::default())).await;
+    match router
+        .publish_schema(RoutedPublication {
+            namespace: String::new(),
+            actor: principal(),
+            request: b"package".to_vec(),
+            deadline: None,
+        })
+        .await
+    {
+        Err(DatabaseError::PeerUnreachable { message, .. })
+            if message == "request: a routed publication must name its namespace" => {}
+        other => panic!("a publication naming no namespace answered {other:?}"),
+    }
+}
+
 fn txid() -> TransactionId {
     TransactionId::from_raw([0x2a; 16])
 }
@@ -406,7 +482,14 @@ async fn serve(executor: Arc<Scripted>) -> CommandRouter {
 }
 
 /// Serve `handler` on a local port and return a router to it.
+/// Serve `handler` for a deployment that is one trust domain: some of these
+/// tests' commands act with full trust.
 async fn serve_handler<E: CommandExecutor>(handler: CommandRoutingHandler<E>) -> CommandRouter {
+    serve_handler_as(handler.running_for(RoutedActors::TrustedAndPrincipals)).await
+}
+
+/// Serve `handler` as it is configured.
+async fn serve_handler_as<E: CommandExecutor>(handler: CommandRoutingHandler<E>) -> CommandRouter {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind");
@@ -1481,49 +1564,136 @@ async fn an_unread_answer_holds_back_no_other_command() {
     assert_eq!(read, ROWS);
 }
 
-/// Whether the test's admission lets the connection route commands.
-static ADMITTED: AtomicBool = AtomicBool::new(true);
+/// The test's admission answers a command with this verdict.
+const ADMITTED: u8 = 0;
+/// The executing member runs no routed command (its removal installed).
+const EXECUTOR_REFUSES: u8 = 1;
+/// The sender may not route here (its credential withdrawn).
+const SENDER_REFUSED: u8 = 2;
 
-fn scripted_admission(_: Option<&PeerConnectInfo>) -> Result<(), Status> {
-    if ADMITTED.load(Ordering::Acquire) {
-        Ok(())
-    } else {
-        Err(Status::unauthenticated("withdrawn"))
-    }
+/// An admission that opens every session and answers each command with the
+/// verdict `verdict` holds at that moment.
+fn scripted_admission(verdict: Arc<std::sync::atomic::AtomicU8>) -> SessionAdmission {
+    Arc::new(move |_, _| {
+        let verdict = Arc::clone(&verdict);
+        let readmit: CommandAdmission = Arc::new(move |_| match verdict.load(Ordering::Acquire) {
+            EXECUTOR_REFUSES => Err(RoutingRefusal::Executor(Status::failed_precondition(
+                "removed",
+            ))),
+            SENDER_REFUSED => Err(RoutingRefusal::Sender(Status::unauthenticated("withdrawn"))),
+            _ => Ok(()),
+        });
+        Ok(readmit)
+    })
 }
 
 /// Admission is checked before every command of an open session, not only
-/// when it opened: once the connection is no longer admitted, the next
-/// command is refused and does not run, though the session stays open.
+/// when it opened, and whose refusal it is decides what the ingress
+/// answers: once this member is unseated the next command is refused as the
+/// executor's (another member may run it: `PeerUnreachable`); once the
+/// sender's credential is withdrawn it is refused as the sender's (the
+/// ingress tells its client it does not serve: `NotServing`). Neither ran,
+/// and the session stays open.
 #[tokio::test]
 async fn every_command_of_an_open_session_is_admitted_again() {
     let executor = Arc::new(Scripted::default());
     *executor.answer.lock().unwrap() = Some(Script::Rows(RoutedAnswer::default()));
+    let verdict = Arc::new(std::sync::atomic::AtomicU8::new(ADMITTED));
     let router = serve_handler(
-        CommandRoutingHandler::new(Arc::clone(&executor)).admitting(Arc::new(scripted_admission)),
+        CommandRoutingHandler::new(Arc::clone(&executor))
+            .admitting(scripted_admission(Arc::clone(&verdict))),
     )
     .await;
     router.execute(statement(None)).await.expect("admitted");
     let session = current_session(&router).expect("a session");
 
-    ADMITTED.store(false, Ordering::Release);
+    verdict.store(EXECUTOR_REFUSES, Ordering::Release);
     let err = router
         .execute(statement(None))
         .await
-        .expect_err("no longer admitted");
+        .expect_err("this member no longer runs routed commands");
     assert!(
-        matches!(&err, DatabaseError::PeerUnreachable { member: MEMBER, message } if message.contains("admission")),
+        matches!(&err, DatabaseError::PeerUnreachable { member: MEMBER, message } if message.starts_with("executor:")),
         "{err:?}"
     );
+
+    verdict.store(SENDER_REFUSED, Ordering::Release);
+    let err = router
+        .execute(statement(None))
+        .await
+        .expect_err("the sender is no longer admitted");
+    assert!(matches!(err, DatabaseError::NotServing), "{err:?}");
+
     assert_eq!(
         executor.statements.lock().unwrap().len(),
         1,
-        "the refused command did not run"
+        "the refused commands did not run"
     );
     assert!(Arc::ptr_eq(
         &session,
         &current_session(&router).expect("a session")
     ));
+}
+
+/// A session the executing member refuses as it opens, because the sender
+/// may not route there, ends at the ingress as `NotServing`: none of its
+/// commands was read.
+#[tokio::test]
+async fn a_session_refused_for_its_sender_leaves_the_sender_serving_nothing() {
+    let executor = Arc::new(Scripted::default());
+    *executor.answer.lock().unwrap() = Some(Script::Rows(RoutedAnswer::default()));
+    let router = serve_handler(CommandRoutingHandler::new(Arc::clone(&executor)).admitting(
+        Arc::new(|_, _| {
+            Err(RoutingRefusal::Sender(Status::permission_denied(
+                "another deployment",
+            )))
+        }),
+    ))
+    .await;
+    let err = router
+        .execute(statement(None))
+        .await
+        .expect_err("the session never opened");
+    assert!(matches!(err, DatabaseError::NotServing), "{err:?}");
+    assert!(executor.statements.lock().unwrap().is_empty());
+}
+
+/// A member that runs routed commands for verified principals only refuses
+/// one acting with full trust, whoever sent it and however the session was
+/// admitted, before it reaches the executor: a peer still configured as one
+/// trust domain never brings full trust past this member's own choice. The
+/// same member runs a principal's command on the same session.
+#[tokio::test]
+async fn a_member_serving_principals_runs_no_routed_command_acting_with_full_trust() {
+    let executor = Arc::new(Scripted::default());
+    *executor.answer.lock().unwrap() = Some(Script::Rows(RoutedAnswer::default()));
+    let router = serve_handler_as(
+        CommandRoutingHandler::new(Arc::clone(&executor))
+            .admitting(scripted_admission(Arc::new(
+                std::sync::atomic::AtomicU8::new(ADMITTED),
+            )))
+            .running_for(RoutedActors::PrincipalsOnly),
+    )
+    .await;
+
+    let err = router
+        .execute(RoutedStatement {
+            actor: ActingContext::Trusted,
+            ..statement(None)
+        })
+        .await
+        .expect_err("full trust is refused");
+    assert!(matches!(err, DatabaseError::NotServing), "{err:?}");
+    assert!(
+        executor.statements.lock().unwrap().is_empty(),
+        "the trusted command never reached the executor"
+    );
+
+    router
+        .execute(statement(None))
+        .await
+        .expect("a principal's command runs on the same session");
+    assert_eq!(executor.statements.lock().unwrap().len(), 1);
 }
 
 /// A second command under a number already running on the session is
@@ -1859,12 +2029,18 @@ async fn a_queued_command_is_admitted_again_before_it_starts() {
     let router = serve_handler(
         CommandRoutingHandler::new(Arc::clone(&executor))
             .sharing(slots.clone())
-            .admitting(Arc::new(move |_| {
-                if admission.load(Ordering::Acquire) {
-                    Ok(())
-                } else {
-                    Err(Status::failed_precondition("removed"))
-                }
+            .admitting(Arc::new(move |_, _| {
+                let admission = Arc::clone(&admission);
+                let readmit: CommandAdmission = Arc::new(move |_| {
+                    if admission.load(Ordering::Acquire) {
+                        Ok(())
+                    } else {
+                        Err(RoutingRefusal::Executor(Status::failed_precondition(
+                            "removed",
+                        )))
+                    }
+                });
+                Ok(readmit)
             })),
     )
     .await;

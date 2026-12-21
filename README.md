@@ -17,15 +17,22 @@ Built in Rust. Zero GC. Single binary. OpenCypher-compatible. Clustering include
 
 ## Quick start
 
-Run the latest release from the container registry:
+Run the latest release from the container registry, for local development on
+this machine only:
 
 ```bash
 docker run -d --name coordinode \
-  -p 7080:7080 -p 7081:7081 -p 7084:7084 \
+  -p 127.0.0.1:7080:7080 -p 127.0.0.1:7081:7081 -p 127.0.0.1:7084:7084 \
   -v coordinode-data:/data \
-  ghcr.io/structured-world/coordinode:latest
+  ghcr.io/structured-world/coordinode:latest \
+  serve --addr [::]:7080 --data /data --client-access trusted
 curl http://localhost:7084/health
 ```
+
+The server starts only once you choose who its clients act as. `trusted` gives
+every caller full trust, so the ports above are published to loopback alone.
+Anything other networks reach runs `client_access: principals`, with client TLS
+and client certificates or API keys (see [Client access](docs/guide/configuration.md#client-access)).
 
 Or install a package from the [latest release](https://github.com/structured-world/coordinode/releases/latest): RPMs for Fedora 44 and 45, DEBs for Debian 12 and 13 and Ubuntu 24.04 and 26.04, and static binaries for linux-amd64 and linux-arm64.
 
@@ -35,7 +42,9 @@ From source (stable Rust, as `rust-toolchain.toml` selects):
 git clone https://github.com/structured-world/coordinode.git
 cd coordinode
 cargo build --release
-./target/release/coordinode serve --addr [::]:7080
+# Local development: listening on loopback, every caller trusted
+./target/release/coordinode serve --addr 127.0.0.1:7080 --rest-addr 127.0.0.1:7081 \
+  --ops-addr 127.0.0.1:7084 --client-access trusted
 
 # Optional CJK full-text analyzers
 cargo build --release --features cjk-zh,cjk-ja,cjk-ko

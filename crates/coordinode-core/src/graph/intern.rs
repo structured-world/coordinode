@@ -157,6 +157,10 @@ pub enum DictionaryError {
     /// published.
     #[error("field registration stopped: {0}")]
     Stopped(crate::budget::BudgetStop),
+    /// The principal the registration acted for lacks the right it needs
+    /// where the log applied it: nothing was bound.
+    #[error("field registration refused: {0}")]
+    AccessRefused(crate::access::AccessRefusal),
 }
 
 /// Check that a registration may carry `names` at all.

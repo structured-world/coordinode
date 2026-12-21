@@ -12,8 +12,8 @@ use coordinode_embed::DatabaseError;
 use coordinode_embed::replication::executor;
 use coordinode_embed::replication::routing::{
     AnswerWriter, CommandExecutor, PreparedRouted, RoutedBegin, RoutedCommit,
-    RoutedOperationAnswer, RoutedOperationCall, RoutedPreparing, RoutedRollback, RoutedStatement,
-    RoutedStats, RoutedWait,
+    RoutedOperationAnswer, RoutedOperationCall, RoutedPreparing, RoutedPublication, RoutedRollback,
+    RoutedStatement, RoutedStats, RoutedWait,
 };
 
 use crate::services::statement::{Admission, Admitted, StatementExecutor};
@@ -145,6 +145,45 @@ impl CommandExecutor for ServerCommandExecutor {
             &self.bound(&rollback.namespace)?.database().read(),
             rollback,
         )
+    }
+
+    fn publish_schema(
+        &self,
+        publication: RoutedPublication,
+        deadline: Option<Instant>,
+    ) -> Result<Vec<u8>, DatabaseError> {
+        // The client's own request, as this member's clients publish: the
+        // same decoding, publication, wait and answer, for the caller the
+        // routed command names, in its namespace.
+        // Its remaining time was fixed into `deadline` when it arrived, so
+        // its wait for a free slot is already spent from it.
+        let RoutedPublication {
+            namespace,
+            actor,
+            request,
+            ..
+        } = publication;
+        let request: crate::proto::v2::graph::PublishSchemaRequest =
+            prost::Message::decode(request.as_slice()).map_err(|e| {
+                DatabaseError::Other(format!("a routed publication that does not decode: {e}"))
+            })?;
+        // The ingress checked the request before it sent it.
+        let parsed = crate::services::schema::ParsedPublication::from_proto(request)
+            .map_err(|status| DatabaseError::Other(status.message().to_owned()))?;
+        // Decided only where the log is led, by this member's own account,
+        // as a write is fenced: a member that stopped leading while the
+        // publication waited would otherwise answer from its own catalog,
+        // finding a package in place it no longer holds the latest of and
+        // proposing nothing a commit could refuse. Refused, never routed on.
+        if let Some(leader) = self.executor.transaction_leader()? {
+            return Err(DatabaseError::NotLeader {
+                leader_id: Some(leader),
+            });
+        }
+        let bound = self.bound(&namespace)?;
+        let response =
+            crate::services::schema::publish_here(bound.database(), actor, parsed, deadline)?;
+        Ok(prost::Message::encode_to_vec(&response))
     }
 
     fn prepare(

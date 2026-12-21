@@ -2497,23 +2497,32 @@ async fn a_member_runs_routed_commands_only_once_the_group_has_added_it() {
             },
             ..in_transaction(draw_transaction_id(), "RETURN 1")
         };
+        // Routed as the founder routes: its sessions name its deployment.
+        let founder_admission = Arc::clone(
+            founder
+                .member()
+                .node()
+                .admission()
+                .expect("the founder admits peers"),
+        );
         let router = || {
-            CommandRouter::new(
+            CommandRouter::stamped_by(
                 2,
                 PKI.connections(1)
                     .channel(&PKI.target(2, addr(p2)))
                     .expect("a node channel"),
+                Arc::clone(&founder_admission),
             )
         };
 
         // Not added yet: the joiner serves its peers but runs nothing they
         // route. Only a session that did not open while the joiner binds is
-        // tried again; any answer of the executor is the verdict.
+        // tried again; the executor's own refusal is the verdict.
         let deadline = Instant::now() + Duration::from_secs(60);
         let refusal = loop {
             match router().execute(statement()).await {
                 Err(DatabaseError::PeerUnreachable { message, .. })
-                    if message.starts_with("admission:") =>
+                    if message.starts_with("executor:") =>
                 {
                     break message;
                 }
@@ -2537,7 +2546,7 @@ async fn a_member_runs_routed_commands_only_once_the_group_has_added_it() {
                 .member()
                 .node()
                 .admission()
-                .is_some_and(|admission| admission.admit_routed_command().is_ok())
+                .is_some_and(|admission| admission.seated())
         })
         .await;
         let answer = router()
@@ -2547,6 +2556,92 @@ async fn a_member_runs_routed_commands_only_once_the_group_has_added_it() {
         assert_eq!(answer.rows, vec![vec![Value::Int(1)]]);
 
         joined.shutdown().await.unwrap();
+        founder.shutdown().await.unwrap();
+    })
+    .await;
+    assert!(result.is_ok(), "TIMED OUT");
+}
+
+/// A member runs the commands another node routes only for a sender of its
+/// own deployment whose identity the membership it installed binds: a valid
+/// node certificate the group never added, or a session naming no
+/// deployment, is refused as the sender's, before any command is read. The
+/// sending node learns it serves nothing routed (`NotServing`), not that
+/// another member might run the command; the same command from a bound
+/// member of the deployment runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_member_runs_routed_commands_only_for_a_sender_its_membership_binds() {
+    use coordinode_embed::replication::routing::CommandRouter;
+    let result = tokio::time::timeout(TEST_TIMEOUT, async {
+        let dir = tempfile::tempdir().unwrap();
+        let port = alloc_port();
+        let founder = open(
+            1,
+            dir.path(),
+            port,
+            Founding::Form { deployment: None },
+            ElectionPreference::Ordinary,
+        )
+        .await
+        .unwrap();
+        let admission = Arc::clone(
+            founder
+                .member()
+                .node()
+                .admission()
+                .expect("the founder admits peers"),
+        );
+        let statement = || RoutedStatement {
+            transaction: None,
+            settings: coordinode_embed::replication::routing::RoutedSettings {
+                read_preference: Some(ReadPreference::Nearest),
+                read_concern: Some(coordinode_core::txn::read_concern::ReadConcernLevel::Local),
+                ..Default::default()
+            },
+            ..in_transaction(draw_transaction_id(), "RETURN 1")
+        };
+        // A node the deployment's CA certified, which the group never added.
+        let stranger = CommandRouter::stamped_by(
+            1,
+            PKI.connections(3)
+                .channel(&PKI.target(1, addr(port)))
+                .expect("a node channel"),
+            Arc::clone(&admission),
+        );
+        let refused = stranger
+            .execute(statement())
+            .await
+            .expect_err("an unbound node routes nothing here");
+        assert!(matches!(refused, DatabaseError::NotServing), "{refused:?}");
+
+        // The founder's own identity, bound by its membership, naming no
+        // deployment on the session.
+        let unnamed = CommandRouter::new(
+            1,
+            PKI.connections(1)
+                .channel(&PKI.target(1, addr(port)))
+                .expect("a node channel"),
+        );
+        let refused = unnamed
+            .execute(statement())
+            .await
+            .expect_err("a session must name the deployment");
+        assert!(matches!(refused, DatabaseError::NotServing), "{refused:?}");
+
+        // The same identity naming its deployment is admitted and served.
+        let bound = CommandRouter::stamped_by(
+            1,
+            PKI.connections(1)
+                .channel(&PKI.target(1, addr(port)))
+                .expect("a node channel"),
+            admission,
+        );
+        let answer = bound
+            .execute(statement())
+            .await
+            .expect("a bound member of the deployment routes here");
+        assert_eq!(answer.rows, vec![vec![Value::Int(1)]]);
+
         founder.shutdown().await.unwrap();
     })
     .await;

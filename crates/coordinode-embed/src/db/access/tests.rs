@@ -64,6 +64,150 @@ fn default_namespace(db: &Database) -> coordinode_core::namespace::NamespaceId {
         .expect("the default namespace")
 }
 
+/// Whether the namespace's dictionary binds a label identity to `name`.
+fn label_bound(db: &Database, name: &str) -> bool {
+    use coordinode_modality::{LocalSchemaStore, SchemaStore as _};
+    LocalSchemaStore::new(&db.engine)
+        .label_id(name)
+        .expect("the label dictionary")
+        .is_some()
+}
+
+/// A package declaring `label`, new to the namespace.
+fn declaring(label: &str) -> crate::db::SchemaPackage {
+    crate::db::SchemaPackage {
+        labels: vec![crate::db::LabelDeclaration {
+            schema: coordinode_core::schema::definition::LabelSchema::new_node_id(label),
+            intent: crate::db::Intent::Ensure,
+        }],
+        ..crate::db::SchemaPackage::default()
+    }
+}
+
+/// A principal's schema publication binds the new labels it declares in its
+/// own name, where the log applies the binding: an admin's new label is bound
+/// and defined; a reader's new label is refused for the right to write, and
+/// the namespace's label dictionary holds no identity for it afterwards, as
+/// before. The reader still reads the catalog: republishing what is already in
+/// place changes nothing and is not refused. Bug prevented: the binding was
+/// published with no principal, so a refused publication left the label bound;
+/// and then a binding carrying its principal after the namespace was rejected
+/// as a malformed unit rather than checked.
+#[test]
+fn a_publication_binds_new_labels_only_for_a_principal_that_may_write() {
+    let (db, _dir) = open();
+    let ns = default_namespace(&db);
+    for (subject, role) in [
+        ("ada", NamespaceRole::Admin),
+        ("rex", NamespaceRole::Reader),
+    ] {
+        db.change_access(&ActingContext::Trusted, grant("default", subject, role))
+            .expect("the host grants");
+    }
+    let as_subject = |subject: &str| crate::db::PublishOptions {
+        operation: None,
+        actor: Some(acting(subject)),
+    };
+
+    assert!(!label_bound(&db, "AdaEvent"));
+    let published = db
+        .publish_schema_with(declaring("AdaEvent"), &as_subject("ada"))
+        .expect("an admin publishes a new label");
+    assert!(published.committed);
+    assert!(label_bound(&db, "AdaEvent"), "the admin's label is bound");
+    assert!(
+        db.label_schemas()
+            .expect("labels")
+            .iter()
+            .any(|s| s.name == "AdaEvent"),
+        "and defined"
+    );
+
+    assert!(!label_bound(&db, "RexEvent"));
+    refused_for(
+        db.publish_schema_with(declaring("RexEvent"), &as_subject("rex"))
+            .map(drop),
+        "rex",
+        MissingRight::Namespace {
+            namespace: ns,
+            role: NamespaceRole::Writer,
+        },
+    );
+    assert!(
+        !label_bound(&db, "RexEvent"),
+        "a refused publication leaves no binding"
+    );
+
+    let unchanged = db
+        .publish_schema_with(declaring("AdaEvent"), &as_subject("rex"))
+        .expect("a reader republishes what is in place");
+    assert!(!unchanged.committed, "and changes nothing");
+}
+
+/// Whether the namespace's field dictionary binds an id to `name`.
+fn field_bound(db: &Database, name: &str) -> bool {
+    db.fields
+        .current()
+        .expect("the field dictionary")
+        .lookup(name)
+        .is_some()
+}
+
+/// A statement registers the label and field names its writes need for the
+/// first time in its principal's name, apart from its commit: a reader's
+/// statement creating a node of a new label is refused for the right to write
+/// and leaves no label identity; one setting a new field on a label already
+/// bound is refused the same way and leaves no field binding. Each is run on
+/// its own, so the label's refusal does not hide the field's path. A writer's
+/// statement binds both. Bug prevented: the registration was proposed for no
+/// principal, so a reader's refused statement still grew the dictionary.
+#[test]
+fn a_statement_registers_new_names_only_for_a_principal_that_may_write() {
+    let (mut db, _dir) = open();
+    let ns = default_namespace(&db);
+    for (subject, role) in [
+        ("wes", NamespaceRole::Writer),
+        ("rex", NamespaceRole::Reader),
+    ] {
+        db.change_access(&ActingContext::Trusted, grant("default", subject, role))
+            .expect("the host grants");
+    }
+    // A label the host already bound, so only the field below is new.
+    db.execute_cypher("CREATE (:KnownFlexible {known: 1})")
+        .expect("the host writes");
+    let writer = MissingRight::Namespace {
+        namespace: ns,
+        role: NamespaceRole::Writer,
+    };
+
+    assert!(!label_bound(&db, "FreshLabel"));
+    refused_for(
+        run_as(&db, "rex", "CREATE (:FreshLabel)"),
+        "rex",
+        writer.clone(),
+    );
+    assert!(
+        !label_bound(&db, "FreshLabel"),
+        "a refused reader binds no label"
+    );
+
+    assert!(label_bound(&db, "KnownFlexible"));
+    assert!(!field_bound(&db, "freshField"));
+    refused_for(
+        run_as(&db, "rex", "CREATE (:KnownFlexible {freshField: 1})"),
+        "rex",
+        writer,
+    );
+    assert!(
+        !field_bound(&db, "freshField"),
+        "a refused reader binds no field"
+    );
+
+    run_as(&db, "wes", "CREATE (:FreshLabel {freshField: 1})").expect("the writer writes");
+    assert!(label_bound(&db, "FreshLabel"));
+    assert!(field_bound(&db, "freshField"));
+}
+
 /// A principal without admin on a namespace cannot change its grants: the
 /// change is refused where the log applies it, naming the admin right it
 /// lacked, and nothing changes. The host grants it admin; from then on it

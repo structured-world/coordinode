@@ -69,6 +69,16 @@ pub struct LabelConstraint {
     pub operation: Option<GenerationId>,
 }
 
+/// Whom a typed catalog change acts for. The default is the embedding host's
+/// own change.
+#[derive(Debug, Clone, Default)]
+pub struct CatalogOptions {
+    /// Whom it acts for; `None` is the embedding host's trusted access. A
+    /// principal's change commits only where the log applies it with the
+    /// principal's rights there, label bindings included.
+    pub actor: Option<coordinode_core::txn::command::ActingContext>,
+}
+
 impl Database {
     /// Define label `schema`. A label that already has a definition is
     /// refused. Returns the published schema revision.
@@ -80,7 +90,23 @@ impl Database {
     /// [`Self::create_constraint`]); stored nodes of the label break it; or
     /// the catalog could not be written.
     pub fn define_label(&self, schema: LabelSchema) -> Result<u64, DatabaseError> {
-        self.publish_label_definition(schema, Existing::Refuse)
+        self.define_label_with(schema, &CatalogOptions::default())
+    }
+
+    /// [`Self::define_label`] as `options` say.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::define_label`]; [`DatabaseError::AccessRefused`] for a
+    /// principal lacking the right to change the schema where the log
+    /// applied the change: nothing changed.
+    pub fn define_label_with(
+        &self,
+        schema: LabelSchema,
+        options: &CatalogOptions,
+    ) -> Result<u64, DatabaseError> {
+        let principal = self.statement_principal(options.actor.as_ref())?;
+        self.publish_label_definition(principal, schema, Existing::Refuse)
     }
 
     /// Define label `schema`, or replace the type facts of its definition.
@@ -95,7 +121,7 @@ impl Database {
     /// cannot hold under it; stored nodes of the label break it; or the
     /// catalog could not be written.
     pub fn create_label_schema(&self, schema: LabelSchema) -> Result<u64, DatabaseError> {
-        self.publish_label_definition(schema, Existing::Replace)
+        self.publish_label_definition(None, schema, Existing::Replace)
     }
 
     /// Publish one label definition through the package core, in one
@@ -106,13 +132,14 @@ impl Database {
     /// commit, no pass over the label's nodes.
     fn publish_label_definition(
         &self,
+        principal: Option<coordinode_core::access::PrincipalId>,
         schema: LabelSchema,
         existing: Existing,
     ) -> Result<u64, DatabaseError> {
         check_label_declaration(&schema)?;
         let name = schema.name.clone();
         let published =
-            self.publish_declarations(vec![(schema, existing)], Vec::new(), Vec::new())?;
+            self.publish_declarations(principal, vec![(schema, existing)], Vec::new(), Vec::new())?;
         let Some(operation) = published.objects.first().and_then(|o| o.operation) else {
             return Ok(only_revision(&published));
         };
@@ -161,8 +188,28 @@ impl Database {
     ///
     /// The edge type already exists, or the catalog could not be written.
     pub fn define_edge_type(&self, schema: EdgeTypeSchema) -> Result<u64, DatabaseError> {
-        let published =
-            self.publish_declarations(Vec::new(), vec![(schema, Existing::Refuse)], Vec::new())?;
+        self.define_edge_type_with(schema, &CatalogOptions::default())
+    }
+
+    /// [`Self::define_edge_type`] as `options` say.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::define_edge_type`]; [`DatabaseError::AccessRefused`] for a
+    /// principal lacking the right to change the schema where the log
+    /// applied the change: nothing changed.
+    pub fn define_edge_type_with(
+        &self,
+        schema: EdgeTypeSchema,
+        options: &CatalogOptions,
+    ) -> Result<u64, DatabaseError> {
+        let principal = self.statement_principal(options.actor.as_ref())?;
+        let published = self.publish_declarations(
+            principal,
+            Vec::new(),
+            vec![(schema, Existing::Refuse)],
+            Vec::new(),
+        )?;
         Ok(only_revision(&published))
     }
 
@@ -177,8 +224,12 @@ impl Database {
     /// The definition changes the temporal flag or the discriminator, or the
     /// catalog could not be written.
     pub fn create_edge_type_schema(&self, schema: EdgeTypeSchema) -> Result<u64, DatabaseError> {
-        let published =
-            self.publish_declarations(Vec::new(), vec![(schema, Existing::Replace)], Vec::new())?;
+        let published = self.publish_declarations(
+            None,
+            Vec::new(),
+            vec![(schema, Existing::Replace)],
+            Vec::new(),
+        )?;
         Ok(only_revision(&published))
     }
 
@@ -241,6 +292,23 @@ impl Database {
         &self,
         declaration: ConstraintDeclaration,
     ) -> Result<LabelConstraint, DatabaseError> {
+        self.create_constraint_with(declaration, &CatalogOptions::default())
+    }
+
+    /// [`Self::create_constraint`] as `options` say: a principal's creation
+    /// runs as its own statement would, read only while it holds a right on
+    /// the namespace and committed only where the log applies it with the
+    /// right to change the schema.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::create_constraint`]; [`DatabaseError::AccessRefused`] for a
+    /// principal lacking the right it needs.
+    pub fn create_constraint_with(
+        &self,
+        declaration: ConstraintDeclaration,
+        options: &CatalogOptions,
+    ) -> Result<LabelConstraint, DatabaseError> {
         let ConstraintDeclaration {
             name,
             label,
@@ -251,16 +319,19 @@ impl Database {
             on_duplicate_rename,
             scope,
         } = declaration;
-        let rows = self.run_catalog_statement(LogicalOp::CreateConstraint {
-            name,
-            if_not_exists,
-            label,
-            properties,
-            kind,
-            wait,
-            on_duplicate_rename,
-            scope,
-        })?;
+        let rows = self.run_catalog_statement(
+            options,
+            LogicalOp::CreateConstraint {
+                name,
+                if_not_exists,
+                label,
+                properties,
+                kind,
+                wait,
+                on_duplicate_rename,
+                scope,
+            },
+        )?;
         let created = rows
             .first()
             .and_then(|row| match row.get("constraint") {
@@ -287,10 +358,29 @@ impl Database {
     /// No constraint has the name (unless `if_exists`), or the catalog could
     /// not be written.
     pub fn drop_constraint(&self, name: &str, if_exists: bool) -> Result<bool, DatabaseError> {
-        let rows = self.run_catalog_statement(LogicalOp::DropConstraint {
-            name: name.to_string(),
-            if_exists,
-        })?;
+        self.drop_constraint_with(name, if_exists, &CatalogOptions::default())
+    }
+
+    /// [`Self::drop_constraint`] as `options` say, as
+    /// [`Self::create_constraint_with`] runs a creation.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::drop_constraint`]; [`DatabaseError::AccessRefused`] for a
+    /// principal lacking the right it needs.
+    pub fn drop_constraint_with(
+        &self,
+        name: &str,
+        if_exists: bool,
+        options: &CatalogOptions,
+    ) -> Result<bool, DatabaseError> {
+        let rows = self.run_catalog_statement(
+            options,
+            LogicalOp::DropConstraint {
+                name: name.to_string(),
+                if_exists,
+            },
+        )?;
         Ok(rows.first().is_some_and(|row| {
             matches!(
                 row.get("dropped"),
@@ -333,11 +423,14 @@ impl Database {
     }
 
     /// Run one catalog operation as an auto-commit statement, the path every
-    /// statement takes.
+    /// statement takes, acting for whom `options` names: its catalog commit
+    /// carries that principal to where the log applies it.
     fn run_catalog_statement(
         &self,
+        options: &CatalogOptions,
         root: LogicalOp,
     ) -> Result<Vec<coordinode_query::executor::row::Row>, DatabaseError> {
+        let actor = self.statement_principal(options.actor.as_ref())?;
         let plan = LogicalPlan {
             root,
             snapshot_ts: None,
@@ -358,8 +451,7 @@ impl Database {
             after_commit_generation: 0,
             budget: super::statement_budget(self.query_memory_limit, None, None),
             operation: None,
-            // The host's own typed catalog call.
-            actor: None,
+            actor,
         };
         self.run_plan(
             Statement {

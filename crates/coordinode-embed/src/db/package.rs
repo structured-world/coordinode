@@ -280,6 +280,18 @@ impl StagedLabel {
     }
 }
 
+/// How a schema package is published: the client operation it carries out
+/// and whom it acts for. The default is the embedding host's own
+/// publication, under no operation.
+#[derive(Debug, Clone, Default)]
+pub struct PublishOptions {
+    /// The client operation the publication carries out: it takes effect at
+    /// most once however the call is retried.
+    pub operation: Option<crate::operation::OperationDescriptor>,
+    /// Whom it acts for; `None` is the embedding host's trusted access.
+    pub actor: Option<coordinode_core::txn::command::ActingContext>,
+}
+
 impl Database {
     /// Publish `package` in one catalog commit, or in none when every
     /// declaration is already in place. Returns each declared object with
@@ -300,7 +312,28 @@ impl Database {
         &self,
         package: SchemaPackage,
     ) -> Result<SchemaPublication, DatabaseError> {
-        self.publish_package(package, None)
+        self.publish_schema_with(package, &PublishOptions::default())
+    }
+
+    /// [`Self::publish_schema`] as `options` say: under a client operation,
+    /// and acting for a principal. A principal's publication reads the
+    /// catalog only while it holds a right on the namespace, and its commit
+    /// is checked where the log applies it: a principal lacking the right to
+    /// change the schema there commits a refusal that changes nothing.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::publish_schema`] and [`Self::publish_schema_as`];
+    /// [`DatabaseError::AccessRefused`] for a principal holding no right on
+    /// the namespace, or not owning the operation's issuer;
+    /// [`DatabaseError::NamespaceMismatch`] for a principal bound to another
+    /// namespace.
+    pub fn publish_schema_with(
+        &self,
+        package: SchemaPackage,
+        options: &PublishOptions,
+    ) -> Result<SchemaPublication, DatabaseError> {
+        self.publish_package(package, options)
     }
 
     /// [`Self::publish_schema`] as the client operation `operation`: the
@@ -320,25 +353,43 @@ impl Database {
         package: SchemaPackage,
         operation: &crate::operation::OperationDescriptor,
     ) -> Result<SchemaPublication, DatabaseError> {
-        self.publish_package(package, Some(operation))
+        self.publish_schema_with(
+            package,
+            &PublishOptions {
+                operation: Some(*operation),
+                actor: None,
+            },
+        )
     }
 
     fn publish_package(
         &self,
         package: SchemaPackage,
-        operation: Option<&crate::operation::OperationDescriptor>,
+        options: &PublishOptions,
     ) -> Result<SchemaPublication, DatabaseError> {
         check_package(&package)?;
-        let operation = match operation {
+        // Who publishes, settled before anything is read: a principal reads
+        // the catalog only while it holds a right on the namespace.
+        let principal = self.statement_principal(options.actor.as_ref())?;
+        #[cfg(feature = "tenancy")]
+        if let Some(principal) = &principal {
+            coordinode_storage::engine::access::may_read(
+                self.engine.deployment(),
+                principal,
+                self.engine.namespace(),
+            )?
+            .map_err(DatabaseError::AccessRefused)?;
+        }
+        let operation = match &options.operation {
             Some(descriptor) => {
                 let encoded = rmp_serde::to_vec(&package)
                     .map_err(|e| DatabaseError::Other(format!("encode the schema package: {e}")))?;
                 let intent = crate::operation::package_intent(&encoded);
                 // Before the catalog is read: a retry of a publication that
                 // committed is answered by its outcome, not by the conflict
-                // its own commit now makes for it.
-                // The host's own publication: no principal's issuer to check.
-                self.admit_operation(None, descriptor, &intent)?;
+                // its own commit now makes for it. A principal's operation is
+                // admitted only under an issuer it owns.
+                self.admit_operation(principal.as_ref(), descriptor, &intent)?;
                 Some((descriptor, intent))
             }
             None => None,
@@ -349,10 +400,16 @@ impl Database {
             constraints,
         } = package;
         self.bind_declared_labels(
+            principal.as_ref(),
             labels.iter().map(|d| &d.schema),
             constraints.iter().map(|c| c.label.as_str()),
         )?;
         let mut txn = self.begin_catalog_txn();
+        // The commit acts for the principal, checked where the log applies
+        // it.
+        if let Some(principal) = principal {
+            txn.act_as(principal);
+        }
         let staged = self.stage_declarations(
             &mut txn,
             labels
@@ -376,18 +433,25 @@ impl Database {
     }
 
     /// The publication core every schema entry point stages through: one
-    /// catalog read, one commit or none. `check_package` has passed.
+    /// catalog read, one commit or none, acting for `principal` when one is
+    /// named, its label bindings and its commit both checked where the log
+    /// applies them. `check_package` has passed.
     pub(super) fn publish_declarations(
         &self,
+        principal: Option<coordinode_core::access::PrincipalId>,
         labels: Vec<(LabelSchema, Existing)>,
         edge_types: Vec<(EdgeTypeSchema, Existing)>,
         constraints: Vec<PackageConstraint>,
     ) -> Result<SchemaPublication, DatabaseError> {
         self.bind_declared_labels(
+            principal.as_ref(),
             labels.iter().map(|(schema, _)| schema),
             constraints.iter().map(|c| c.label.as_str()),
         )?;
         let mut txn = self.begin_catalog_txn();
+        if let Some(principal) = principal {
+            txn.act_as(principal);
+        }
         let staged = self.stage_declarations(&mut txn, labels, edge_types, constraints)?;
         self.finish_publication(txn, staged)
     }
@@ -396,13 +460,15 @@ impl Database {
     /// before its catalog transaction begins: identities come from the one
     /// ordered allocator, so a first use racing the publication converges on
     /// the same identity, and the transaction's view holds the binding it
-    /// declares.
+    /// declares. A label not bound yet is bound acting for `principal`: the
+    /// member applying the binding checks it against the principal's right
+    /// to write the namespace, and binds nothing for one without it.
     fn bind_declared_labels<'s>(
         &self,
+        principal: Option<&coordinode_core::access::PrincipalId>,
         labels: impl Iterator<Item = &'s LabelSchema>,
         constrained: impl Iterator<Item = &'s str>,
     ) -> Result<(), DatabaseError> {
-        use coordinode_core::schema::label_id::LabelRegistrar as _;
         let mut names: Vec<&str> = Vec::new();
         for schema in labels {
             names.push(&schema.name);
@@ -412,8 +478,10 @@ impl Database {
         names.sort_unstable();
         names.dedup();
         for batch in names.chunks(coordinode_core::graph::intern::MAX_REGISTRATION_BATCH) {
+            // An access refusal stays one: the conversion carries it as the
+            // statement's commit would.
             self.fields
-                .bind_labels(batch, None)
+                .bind_labels_acting(principal, batch, None)
                 .map_err(|e| DatabaseError::from(ExecutionError::from(e)))?;
         }
         Ok(())

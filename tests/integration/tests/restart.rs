@@ -757,6 +757,7 @@ async fn a_unique_constraint_survives_a_crash() {
 /// log segments, frequent checkpoints, and the slowest table codec, so flushes
 /// are long enough for a stop to land in the middle of one.
 const CHURN_CONFIG: &str = "\
+client_access: trusted
 storage:
   endpoints: []
   compression:

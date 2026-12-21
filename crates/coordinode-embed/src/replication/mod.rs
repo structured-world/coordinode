@@ -1066,33 +1066,40 @@ impl Member {
     }
 
     /// Add the service peers route their clients' commands to, run here by
-    /// `executor`, refusing a caller that is not an admitted node before it
-    /// reads the message. Returns `false`, adding nothing, for a member
-    /// without peers.
+    /// `executor` for `actors`, refusing a caller that is not an admitted
+    /// node before it reads the message. Returns `false`, adding nothing, for
+    /// a member without peers.
     pub fn add_command_routing<E: routing::CommandExecutor>(
         &self,
         routes: &mut tonic::service::RoutesBuilder,
         executor: Arc<E>,
+        actors: routing::RoutedActors,
     ) -> bool {
-        use coordinode_raft::cluster::admission::nodes_only;
+        use coordinode_raft::cluster::admission::routing_nodes_only;
         use tonic::service::interceptor::InterceptedService;
 
         let (Some(_), Some(admission)) = (&self.handler, self.node.admission()) else {
             return false;
         };
-        // Each command: the connection still proves a node identity, and this
-        // member is still seated in the membership it installed.
+        // A session as it opens: the sender proved a node identity (refused
+        // before the session is read otherwise), names this deployment, and
+        // one membership this member installed both seats it and binds the
+        // sender. Each command after: all of it still holds.
         let admission = Arc::clone(admission);
-        let admit: routing::CommandAdmission = Arc::new(move |info| {
-            coordinode_raft::cluster::admission::node_admitted(info)?;
-            admission.admit_routed_command()
+        let admit: routing::SessionAdmission = Arc::new(move |extensions, metadata| {
+            let sender = admission.admit_routing_session(extensions, metadata)?;
+            let admission = Arc::clone(&admission);
+            let readmit: routing::CommandAdmission =
+                Arc::new(move |info| admission.readmit_routed_command(&sender, info));
+            Ok(readmit)
         });
         routes.add_service(InterceptedService::new(
             routing::CommandRoutingHandler::limited(executor, self.routing)
                 .sharing(self.command_slots.clone())
                 .admitting(admit)
+                .running_for(actors)
                 .into_service(routing::MAX_ROUTED_MESSAGE),
-            nodes_only,
+            routing_nodes_only,
         ));
         true
     }
@@ -1239,13 +1246,15 @@ impl ReplicatedDatabase {
             let mut routes = tonic::service::Routes::builder();
             member.add_inter_node_services(&mut routes, MAX_INTER_NODE_MESSAGE);
             // Commands its peers' hosts route here run as this member's own
-            // host's calls do.
+            // host's calls do: the embedding hosts of one deployment are one
+            // trust domain, and serve no client listener of their own.
             member.add_command_routing(
                 &mut routes,
                 Arc::new(executor::MemberCommandExecutor::new(
                     admitter,
                     tokio::runtime::Handle::current(),
                 )),
+                routing::RoutedActors::TrustedAndPrincipals,
             );
             let router = tonic::transport::Server::builder().add_routes(routes.routes());
             let (stop, stopped) = tokio::sync::oneshot::channel::<()>();

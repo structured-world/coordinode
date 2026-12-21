@@ -84,8 +84,16 @@ impl graph::blob_service_server::BlobService for BlobServiceImpl {
         &self,
         request: Request<Streaming<graph::BlobChunk>>,
     ) -> Result<Response<graph::UploadBlobResponse>, Status> {
-        let database = self.databases.for_call(request.metadata())?;
-        self.upload(database, request.into_inner())
+        // A caller that may not write is refused before any byte is taken in;
+        // the upload checks again, with the operation's issuer, as it stores.
+        let (database, actor) = self.databases.bound(&request)?;
+        super::blocking(|| {
+            database
+                .read()
+                .admit_call(&actor, coordinode_embed::CallPurpose::Write)
+        })
+        .map_err(db_error_to_status)?;
+        self.upload(database, actor, request.into_inner())
             .await
             .map(Response::new)
     }
@@ -94,7 +102,9 @@ impl graph::blob_service_server::BlobService for BlobServiceImpl {
         &self,
         request: Request<graph::DownloadBlobRequest>,
     ) -> Result<Response<Self::DownloadBlobStream>, Status> {
-        let database = self.databases.for_call(request.metadata())?;
+        let database = self
+            .databases
+            .admitted(&request, coordinode_embed::CallPurpose::Read)?;
         Self::download(database, &request.into_inner().blob_id)
             .await
             .map(Response::new)
@@ -104,7 +114,9 @@ impl graph::blob_service_server::BlobService for BlobServiceImpl {
         &self,
         request: Request<graph::DeleteBlobRequest>,
     ) -> Result<Response<graph::DeleteBlobResponse>, Status> {
-        let database = self.databases.for_call(request.metadata())?;
+        let database = self
+            .databases
+            .admitted(&request, coordinode_embed::CallPurpose::Write)?;
         self.delete(database, &request.into_inner().blob_id)
             .await
             .map(Response::new)
@@ -114,7 +126,9 @@ impl graph::blob_service_server::BlobService for BlobServiceImpl {
         &self,
         request: Request<graph::GetBlobMetaRequest>,
     ) -> Result<Response<graph::BlobMeta>, Status> {
-        let database = self.databases.for_call(request.metadata())?;
+        let database = self
+            .databases
+            .admitted(&request, coordinode_embed::CallPurpose::Read)?;
         Self::meta(database, &request.into_inner().blob_id)
             .await
             .map(Response::new)
@@ -122,11 +136,12 @@ impl graph::blob_service_server::BlobService for BlobServiceImpl {
 }
 
 impl BlobServiceImpl {
-    /// Store the object `stream` carries as a new blob of `database`, under
-    /// the operation its first message names, if any.
+    /// Store the object `stream` carries as a new blob of `database`, acting
+    /// for `actor`, under the operation its first message names, if any.
     async fn upload<S>(
         &self,
         database: Arc<RwLock<Database>>,
+        actor: coordinode_core::txn::command::ActingContext,
         mut stream: S,
     ) -> Result<graph::UploadBlobResponse, Status>
     where
@@ -166,28 +181,30 @@ impl BlobServiceImpl {
         // The chunks are durable before the blob naming them is published,
         // and both before the answer: an upload answered is one a crash
         // keeps. Flushing blocks, so it runs off the async runtime.
-        let descriptor = operation;
-        let uploaded = tokio::task::spawn_blocking(move || {
-            database.read().upload_blob(&data, descriptor.as_ref())
-        })
-        .await
-        .map_err(|e| Status::internal(format!("blob write did not finish: {e}")))?
-        .map_err(|e| match (e, &operation) {
-            (
-                e @ DatabaseError::OperationSettled {
-                    outcome,
-                    intent_differs,
-                    ..
-                },
-                Some(descriptor),
-            ) => super::operation::settled_status_naming(
-                format!("blob upload: {e}"),
-                outcome,
-                intent_differs,
-                vec![("blob_id", BlobId::for_operation(descriptor).to_string())],
-            ),
-            (e, _) => db_error_to_status(e),
-        })?;
+        let options = coordinode_embed::db::UploadOptions {
+            operation,
+            actor: Some(actor),
+        };
+        let uploaded =
+            tokio::task::spawn_blocking(move || database.read().upload_blob_with(&data, &options))
+                .await
+                .map_err(|e| Status::internal(format!("blob write did not finish: {e}")))?
+                .map_err(|e| match (e, &operation) {
+                    (
+                        e @ DatabaseError::OperationSettled {
+                            outcome,
+                            intent_differs,
+                            ..
+                        },
+                        Some(descriptor),
+                    ) => super::operation::settled_status_naming(
+                        format!("blob upload: {e}"),
+                        outcome,
+                        intent_differs,
+                        vec![("blob_id", BlobId::for_operation(descriptor).to_string())],
+                    ),
+                    (e, _) => db_error_to_status(e),
+                })?;
 
         let blob = &uploaded.record.blob;
         info!(

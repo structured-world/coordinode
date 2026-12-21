@@ -47,6 +47,24 @@ const MAX_LOCAL_ERROR_RESETS: usize = 1024;
 /// waits on the stream for window is never more than that.
 const WITH_HEADERS_MAX: usize = 65_535;
 
+/// How a client protects its connections, the same for every endpoint.
+#[derive(Clone)]
+pub(crate) enum Security {
+    /// Plain text, to `http` endpoints only.
+    Plaintext,
+    /// TLS under this configuration, to `https` endpoints only.
+    Tls(Arc<rustls::ClientConfig>),
+}
+
+impl std::fmt::Debug for Security {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Plaintext => "Plaintext",
+            Self::Tls(_) => "Tls",
+        })
+    }
+}
+
 /// The calls of a client to one endpoint. Clones share the connection,
 /// which is made when first needed and made again after it closes.
 #[derive(Clone, Debug)]
@@ -60,6 +78,9 @@ struct Shared {
     endpoint: String,
     scheme: Scheme,
     authority: Authority,
+    /// The TLS every connection to the endpoint is made under; `None` for
+    /// plain text.
+    tls: Option<Tls>,
     /// The open connection's sender and its write gate.
     open: parking_lot::Mutex<Option<Open>>,
     /// Held while a connection is made, so callers that find none make one
@@ -71,6 +92,21 @@ struct Shared {
 struct Open {
     sender: SendRequest<Bytes>,
     gate: Arc<WriteGate>,
+}
+
+/// The TLS of an endpoint: the connector and the name its certificate must
+/// carry.
+struct Tls {
+    connector: tokio_rustls::TlsConnector,
+    server_name: rustls::pki_types::ServerName<'static>,
+}
+
+impl std::fmt::Debug for Tls {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Tls")
+            .field("server_name", &self.server_name)
+            .finish_non_exhaustive()
+    }
 }
 
 /// A request that never left this client: no connection could be made to
@@ -85,8 +121,11 @@ pub(crate) struct NotSent {
 }
 
 impl Connection {
-    /// The calls to `endpoint` (`http://host:port`); nothing connects yet.
-    pub(crate) fn lazy(endpoint: &str) -> Result<Self, crate::ClientError> {
+    /// The calls to `endpoint` under `security`; nothing connects yet. An
+    /// `http` endpoint is reached in plain text and an `https` one over TLS,
+    /// and a client's security admits only its own kind: a TLS client never
+    /// falls back to plain text, nor a plain-text client to unverified TLS.
+    pub(crate) fn lazy(endpoint: &str, security: &Security) -> Result<Self, crate::ClientError> {
         let uri: Uri = endpoint
             .parse()
             .map_err(|e: tonic::codegen::http::uri::InvalidUri| {
@@ -98,31 +137,56 @@ impl Connection {
                 "{endpoint}: a scheme and an authority are required"
             )));
         };
-        // A plaintext connection: no TLS is built into this client.
-        if scheme != Scheme::HTTP {
-            return Err(crate::ClientError::InvalidEndpoint(format!(
-                "{endpoint}: only http endpoints are supported"
-            )));
-        }
+        let tls = match (&scheme, security) {
+            (s, Security::Plaintext) if *s == Scheme::HTTP => None,
+            (s, Security::Tls(config)) if *s == Scheme::HTTPS => {
+                let host = unbracketed(authority.host());
+                let server_name = rustls::pki_types::ServerName::try_from(host.to_owned())
+                    .map_err(|e| crate::ClientError::InvalidEndpoint(format!("{endpoint}: {e}")))?;
+                Some(Tls {
+                    connector: tokio_rustls::TlsConnector::from(Arc::clone(config)),
+                    server_name,
+                })
+            }
+            (s, Security::Plaintext) if *s == Scheme::HTTPS => {
+                return Err(crate::ClientError::InvalidEndpoint(format!(
+                    "{endpoint}: an https endpoint needs the client built with TLS"
+                )));
+            }
+            (s, Security::Tls(_)) if *s == Scheme::HTTP => {
+                return Err(crate::ClientError::InvalidEndpoint(format!(
+                    "{endpoint}: a client built with TLS reaches only https endpoints"
+                )));
+            }
+            _ => {
+                return Err(crate::ClientError::InvalidEndpoint(format!(
+                    "{endpoint}: only http and https endpoints are supported"
+                )));
+            }
+        };
         Ok(Self {
             shared: Arc::new(Shared {
                 endpoint: endpoint.to_owned(),
                 scheme,
                 authority,
+                tls,
                 open: parking_lot::Mutex::new(None),
                 connecting: tokio::sync::Mutex::new(()),
             }),
         })
     }
 
-    /// The calls to `endpoint`, connected now.
+    /// The calls to `endpoint` under `security`, connected now.
     ///
     /// # Errors
     /// [`crate::ClientError::InvalidEndpoint`] for an endpoint that is not
-    /// `http://host:port`; [`crate::ClientError::Connection`] when no
-    /// connection to it is made.
-    pub(crate) async fn connect(endpoint: &str) -> Result<Self, crate::ClientError> {
-        let connection = Self::lazy(endpoint)?;
+    /// `http(s)://host:port` or does not match `security`;
+    /// [`crate::ClientError::Connection`] when no connection to it is made.
+    pub(crate) async fn connect(
+        endpoint: &str,
+        security: &Security,
+    ) -> Result<Self, crate::ClientError> {
+        let connection = Self::lazy(endpoint, security)?;
         connection.open().await.map_err(|source| {
             crate::ClientError::Connection(crate::error::ConnectionError::new(endpoint, source))
         })?;
@@ -198,9 +262,26 @@ impl Connection {
 
     /// Open a connection and drive it on a task of its own until it ends.
     async fn handshake(&self) -> Result<Open, StdError> {
-        let socket = tokio::net::TcpStream::connect(socket_address(&self.shared.authority)).await?;
+        let address = socket_address(&self.shared.scheme, &self.shared.authority);
+        let socket = tokio::net::TcpStream::connect(address).await?;
         // Frames are written when they are whole; none waits to be merged.
         socket.set_nodelay(true)?;
+        let socket = match &self.shared.tls {
+            None => Io::Plain(socket),
+            Some(tls) => {
+                let stream = tls
+                    .connector
+                    .connect(tls.server_name.clone(), socket)
+                    .await?;
+                // HTTP/2 over TLS is spoken only once ALPN selected it
+                // (RFC 9113 §3.2); a server that chose nothing or another
+                // protocol is not one this client can talk to.
+                if stream.get_ref().1.alpn_protocol() != Some(b"h2") {
+                    return Err("the server did not negotiate HTTP/2 (ALPN h2)".into());
+                }
+                Io::Tls(Box::new(stream))
+            }
+        };
         let gate = Arc::new(WriteGate::default());
         let io = Gated {
             io: socket,
@@ -346,15 +427,85 @@ impl Connection {
 }
 
 /// The host and port to connect to for `authority`: an IPv6 literal without
-/// its brackets, and port 80 when none is named, as for any `http` URI
-/// (RFC 9110 4.2.1).
-fn socket_address(authority: &Authority) -> (&str, u16) {
-    let host = authority.host();
-    let host = host
-        .strip_prefix('[')
+/// its brackets, and, when none is named, port 80 for `http` and 443 for
+/// `https` (RFC 9110 4.2.1, 4.2.2).
+fn socket_address<'a>(scheme: &Scheme, authority: &'a Authority) -> (&'a str, u16) {
+    let default = if *scheme == Scheme::HTTPS { 443 } else { 80 };
+    (
+        unbracketed(authority.host()),
+        authority.port_u16().unwrap_or(default),
+    )
+}
+
+/// `host` without the brackets an IPv6 literal carries in a URI.
+fn unbracketed(host: &str) -> &str {
+    host.strip_prefix('[')
         .and_then(|h| h.strip_suffix(']'))
-        .unwrap_or(host);
-    (host, authority.port_u16().unwrap_or(80))
+        .unwrap_or(host)
+}
+
+/// The socket of a connection: plain text or TLS over it.
+enum Io {
+    Plain(tokio::net::TcpStream),
+    Tls(Box<tokio_rustls::client::TlsStream<tokio::net::TcpStream>>),
+}
+
+impl AsyncRead for Io {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(io) => Pin::new(io).poll_read(cx, buf),
+            Self::Tls(io) => Pin::new(io.as_mut()).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for Io {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            Self::Plain(io) => Pin::new(io).poll_write(cx, buf),
+            Self::Tls(io) => Pin::new(io.as_mut()).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            Self::Plain(io) => Pin::new(io).poll_write_vectored(cx, bufs),
+            Self::Tls(io) => Pin::new(io.as_mut()).poll_write_vectored(cx, bufs),
+        }
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        match self {
+            Self::Plain(io) => io.is_write_vectored(),
+            Self::Tls(io) => io.is_write_vectored(),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(io) => Pin::new(io).poll_flush(cx),
+            Self::Tls(io) => Pin::new(io.as_mut()).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(io) => Pin::new(io).poll_shutdown(cx),
+            Self::Tls(io) => Pin::new(io.as_mut()).poll_shutdown(cx),
+        }
+    }
 }
 
 /// Poll `body` for its next frame once, with the caller's waker.

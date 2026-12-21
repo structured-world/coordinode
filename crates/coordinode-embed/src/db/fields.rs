@@ -82,6 +82,9 @@ fn registration_refusal(e: ProposalError) -> DictionaryError {
             hard_limit_bytes,
         },
         ProposalError::NamespaceDropped(namespace) => DictionaryError::NamespaceDropped(namespace),
+        // The principal the registration acted for lacks the right: final,
+        // and the same refusal its statement's commit would give.
+        ProposalError::AccessRefused(refusal) => DictionaryError::AccessRefused(refusal),
         other => DictionaryError::Registration(other.to_string()),
     }
 }
@@ -200,8 +203,11 @@ impl FieldDictionary {
         Ok(published.view.clone())
     }
 
+    /// Publish `command`, acting for `principal` when one is named: the
+    /// member applying it checks it against the principal's rights there.
     fn propose(
         &self,
+        principal: Option<&coordinode_core::access::PrincipalId>,
         command: MetadataCommand,
         stop: Option<&QueryBudget>,
     ) -> Result<(), DictionaryError> {
@@ -214,13 +220,19 @@ impl FieldDictionary {
             .engine
             .pending_commits()
             .obligate(|| self.oracle.next().as_raw());
-        // A namespace's dictionary: the unit names the namespace first.
+        // The acting principal, when there is one, is the unit's first
+        // operation, where the unit's checks look for it; then the namespace
+        // whose dictionary it is; then the command. The host's own unit names
+        // no principal.
+        let mut mutations = Vec::with_capacity(3);
+        if let Some(principal) = principal {
+            mutations.push(Mutation::Actor(principal.clone()));
+        }
+        mutations.push(Mutation::Namespace(self.engine.namespace()));
+        mutations.push(Mutation::Command(command));
         let proposal = RaftProposal {
             id: self.proposal_ids.next(),
-            mutations: coordinode_core::txn::proposal::in_namespace(
-                self.engine.namespace(),
-                [Mutation::Command(command)],
-            ),
+            mutations,
             commit_ts: Timestamp::from_raw(commit_ts),
             start_ts: Timestamp::from_raw(0),
             bypass_rate_limiter: false,
@@ -260,6 +272,53 @@ impl FieldRegistrar for FieldDictionary {
         names: &[&str],
         stop: Option<&QueryBudget>,
     ) -> Result<Vec<u32>, DictionaryError> {
+        self.register_acting(None, names, stop)
+    }
+
+    fn adopt(&self, bindings: &FieldInterner) -> Result<(), DictionaryError> {
+        let mut pairs: Vec<(String, u32)> = bindings
+            .iter()
+            .map(|(name, id)| (name.to_owned(), id))
+            .collect();
+        pairs.sort_unstable_by_key(|&(_, id)| id);
+        for batch in pairs.chunks(MAX_REGISTRATION_BATCH) {
+            // A restore's own adoption, made for no statement.
+            self.propose(
+                None,
+                MetadataCommand::AdoptFields {
+                    bindings: batch.to_vec(),
+                },
+                None,
+            )?;
+        }
+        let view = self.view_or_err()?;
+        match pairs
+            .iter()
+            .find(|(name, id)| view.lookup(name) != Some(*id))
+        {
+            None => Ok(()),
+            Some((name, id)) => Err(DictionaryError::Registration(format!(
+                "{name:?} could not be bound to {id}: it contradicts a published binding"
+            ))),
+        }
+    }
+
+    fn view(&self) -> Result<FieldInterner, DictionaryError> {
+        self.view_or_err()
+    }
+}
+
+impl FieldDictionary {
+    /// Bind the field names `names` needs, acting for `principal` when one
+    /// is named: a registration the principal may not make is refused where
+    /// the log applies it ([`DictionaryError::AccessRefused`]), and nothing
+    /// is bound.
+    pub(crate) fn register_acting(
+        &self,
+        principal: Option<&coordinode_core::access::PrincipalId>,
+        names: &[&str],
+        stop: Option<&QueryBudget>,
+    ) -> Result<Vec<u32>, DictionaryError> {
         let mut view = self.view_or_err()?;
         let missing_from = |view: &FieldInterner| {
             let mut missing: Vec<&str> = Vec::new();
@@ -279,6 +338,7 @@ impl FieldRegistrar for FieldDictionary {
             for batch in missing_from(&view).chunks(MAX_REGISTRATION_BATCH) {
                 validate_registration(batch)?;
                 self.propose(
+                    principal,
                     MetadataCommand::RegisterFields {
                         names: batch.iter().map(|n| (*n).to_owned()).collect(),
                     },
@@ -304,36 +364,46 @@ impl FieldRegistrar for FieldDictionary {
             })
             .collect()
     }
+}
 
+/// The dictionary as one statement registers through it: the field names and
+/// label identities its writes need for the first time are proposed acting
+/// for the statement's principal, so the member applying them checks the
+/// registration against the principal's right to write there, as it checks
+/// the statement's own commit. The host's statement names no principal.
+pub(crate) struct ActingFields<'a> {
+    pub(crate) fields: &'a FieldDictionary,
+    /// Borrowed from the statement's transaction for as long as it runs: a
+    /// copy is taken only for the registration that writes it into the log.
+    pub(crate) principal: Option<&'a coordinode_core::access::PrincipalId>,
+}
+
+impl FieldRegistrar for ActingFields<'_> {
+    fn register(
+        &self,
+        names: &[&str],
+        stop: Option<&QueryBudget>,
+    ) -> Result<Vec<u32>, DictionaryError> {
+        self.fields.register_acting(self.principal, names, stop)
+    }
+
+    /// A restore's adoption is the host's alone, whoever runs the statement.
     fn adopt(&self, bindings: &FieldInterner) -> Result<(), DictionaryError> {
-        let mut pairs: Vec<(String, u32)> = bindings
-            .iter()
-            .map(|(name, id)| (name.to_owned(), id))
-            .collect();
-        pairs.sort_unstable_by_key(|&(_, id)| id);
-        for batch in pairs.chunks(MAX_REGISTRATION_BATCH) {
-            // A restore's own adoption, made for no statement.
-            self.propose(
-                MetadataCommand::AdoptFields {
-                    bindings: batch.to_vec(),
-                },
-                None,
-            )?;
-        }
-        let view = self.view_or_err()?;
-        match pairs
-            .iter()
-            .find(|(name, id)| view.lookup(name) != Some(*id))
-        {
-            None => Ok(()),
-            Some((name, id)) => Err(DictionaryError::Registration(format!(
-                "{name:?} could not be bound to {id}: it contradicts a published binding"
-            ))),
-        }
+        self.fields.adopt(bindings)
     }
 
     fn view(&self) -> Result<FieldInterner, DictionaryError> {
-        self.view_or_err()
+        self.fields.view()
+    }
+}
+
+impl coordinode_core::schema::label_id::LabelRegistrar for ActingFields<'_> {
+    fn bind_labels(
+        &self,
+        names: &[&str],
+        stop: Option<&QueryBudget>,
+    ) -> Result<Vec<coordinode_core::schema::label_id::LabelId>, DictionaryError> {
+        self.fields.bind_labels_acting(self.principal, names, stop)
     }
 }
 
@@ -344,6 +414,21 @@ impl FieldRegistrar for FieldDictionary {
 impl coordinode_core::schema::label_id::LabelRegistrar for FieldDictionary {
     fn bind_labels(
         &self,
+        names: &[&str],
+        stop: Option<&QueryBudget>,
+    ) -> Result<Vec<coordinode_core::schema::label_id::LabelId>, DictionaryError> {
+        self.bind_labels_acting(None, names, stop)
+    }
+}
+
+impl FieldDictionary {
+    /// Bind the label identities `names` needs, acting for `principal` when
+    /// one is named: a binding the principal may not make is refused where
+    /// the log applies it ([`DictionaryError::AccessRefused`]), and nothing
+    /// is bound.
+    pub(crate) fn bind_labels_acting(
+        &self,
+        principal: Option<&coordinode_core::access::PrincipalId>,
         names: &[&str],
         stop: Option<&QueryBudget>,
     ) -> Result<Vec<coordinode_core::schema::label_id::LabelId>, DictionaryError> {
@@ -382,17 +467,18 @@ impl coordinode_core::schema::label_id::LabelRegistrar for FieldDictionary {
             // A binding refused because a retirement of the name carries a
             // later timestamp than the command is proposed again, at a fresh
             // one; anything else that leaves a name unbound is reported below.
+            // A refusal for access is final: it is not proposed again.
             for _ in 0..MAX_BINDING_ATTEMPTS {
                 self.propose(
+                    principal,
                     MetadataCommand::BindLabels {
                         names: batch.iter().map(|n| (*n).to_owned()).collect(),
                     },
                     stop,
                 )?;
-                if batch
-                    .iter()
-                    .try_fold(true, |all, name| Ok(all && bound(&store, name)?.is_some()))?
-                {
+                if batch.iter().try_fold(true, |all, name| {
+                    Ok::<_, DictionaryError>(all && bound(&store, name)?.is_some())
+                })? {
                     break;
                 }
             }

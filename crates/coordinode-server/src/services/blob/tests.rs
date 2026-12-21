@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use coordinode_core::graph::blob;
+use coordinode_core::txn::command::ActingContext;
 use coordinode_embed::Database;
 use coordinode_embed::operation::IssuerId;
 use coordinode_storage::engine::config::{Durability, EndpointConfig, Media, StorageConfig, Tier};
@@ -46,7 +47,11 @@ fn messages(
 /// Upload `data` through the service.
 async fn upload(service: &BlobServiceImpl, data: &[u8]) -> graph::UploadBlobResponse {
     service
-        .upload(own(service), tokio_stream::iter(messages(data, None)))
+        .upload(
+            own(service),
+            ActingContext::Trusted,
+            tokio_stream::iter(messages(data, None)),
+        )
         .await
         .expect("upload")
 }
@@ -145,6 +150,7 @@ async fn an_upload_retried_under_its_operation_names_its_blob() {
     let stored = service
         .upload(
             own(&service),
+            ActingContext::Trusted,
             tokio_stream::iter(messages(&data, Some(reference.clone()))),
         )
         .await
@@ -152,6 +158,7 @@ async fn an_upload_retried_under_its_operation_names_its_blob() {
     let retried = service
         .upload(
             own(&service),
+            ActingContext::Trusted,
             tokio_stream::iter(messages(&data, Some(reference))),
         )
         .await
@@ -311,7 +318,11 @@ async fn an_operation_on_a_later_message_is_refused() {
         second.operation = Some(crate::proto::operation::OperationRef::default());
     }
     let refused = service
-        .upload(own(&service), tokio_stream::iter(parts))
+        .upload(
+            own(&service),
+            ActingContext::Trusted,
+            tokio_stream::iter(parts),
+        )
         .await
         .expect_err("refused");
     assert_eq!(refused.code(), tonic::Code::InvalidArgument);
@@ -474,6 +485,7 @@ async fn a_blob_write_in_a_group_is_refused_before_it_is_written() {
         service
             .upload(
                 own(&service),
+                ActingContext::Trusted,
                 tokio_stream::iter(messages(b"refused", None)),
             )
             .await

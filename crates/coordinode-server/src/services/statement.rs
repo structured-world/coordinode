@@ -52,6 +52,13 @@ pub struct StatementExecutor {
     statement_timeout_ms: Arc<std::sync::atomic::AtomicU64>,
     /// The query metrics' handles, shared by every clone.
     metrics: Arc<QueryMetrics>,
+    /// Who the client requests of this executor act as, chosen by the
+    /// deployment.
+    access: Arc<crate::client_access::ClientAccess>,
+    /// Who this executor's statements act as: the principal of the request
+    /// or session bound to its namespace, or explicitly chosen full trust;
+    /// `None` until a request under principal access binds it.
+    actor: Option<coordinode_core::txn::command::ActingContext>,
     /// Told the causal bound of each transaction start that has to wait for
     /// it, as the wait begins: a test then knows the start is waiting.
     #[cfg(test)]
@@ -83,7 +90,9 @@ impl StatementExecutor {
         Arc::strong_count(&self.metrics)
     }
 
-    /// An executor over `database`, standalone, with the built-in defaults.
+    /// An executor over `database`, standalone, with the built-in defaults,
+    /// for one trust domain: every request acts with explicitly chosen full
+    /// trust, as for an embedding host that answers for all its callers.
     pub fn new(database: Arc<RwLock<Database>>) -> Self {
         Self {
             admitter: Admitter::new(Arc::clone(&database)),
@@ -92,6 +101,8 @@ impl StatementExecutor {
             slots: CheckedRoutingLimits::default().command_slots(),
             statement_timeout_ms: default_statement_timeout(),
             metrics: Arc::default(),
+            access: Arc::new(crate::client_access::ClientAccess::Trusted),
+            actor: Some(coordinode_core::txn::command::ActingContext::Trusted),
             #[cfg(test)]
             start_waiting: None,
             #[cfg(test)]
@@ -156,13 +167,14 @@ impl StatementExecutor {
 
     /// An executor over the databases a member serves: its own, and a
     /// session of each further namespace a client names, started beside the
-    /// member as it opens.
+    /// member as it opens. Client requests act as `access` says.
     ///
     /// # Errors
     ///
     /// [`DatabaseError::NotServing`] before the member serves.
-    pub fn serving(
+    pub(crate) fn serving(
         served: coordinode_embed::replication::ServedDatabase,
+        access: Arc<crate::client_access::ClientAccess>,
     ) -> Result<Self, DatabaseError> {
         let database = Arc::clone(served.get().ok_or(DatabaseError::NotServing)?);
         Ok(Self {
@@ -172,6 +184,15 @@ impl StatementExecutor {
             slots: CheckedRoutingLimits::default().command_slots(),
             statement_timeout_ms: default_statement_timeout(),
             metrics: Arc::default(),
+            // Under principal access, bound to a request's principal with
+            // `bound_as` before any statement runs; never inferred.
+            actor: match *access {
+                crate::client_access::ClientAccess::Trusted => {
+                    Some(coordinode_core::txn::command::ActingContext::Trusted)
+                }
+                crate::client_access::ClientAccess::Principals(_) => None,
+            },
+            access,
             #[cfg(test)]
             start_waiting: None,
             #[cfg(test)]
@@ -212,6 +233,52 @@ impl StatementExecutor {
             admitter: self.admitter.in_namespace(binding),
             writer,
             ..self.clone()
+        })
+    }
+
+    /// What a client request acts as: its connection's verified client
+    /// certificate or the API key its metadata carries, as the deployment's
+    /// access requires.
+    ///
+    /// # Errors
+    ///
+    /// `UNAUTHENTICATED` under principal access for a request that proves no
+    /// principal.
+    pub(crate) fn authenticate<T>(
+        &self,
+        request: &tonic::Request<T>,
+    ) -> Result<crate::client_access::Authenticated, tonic::Status> {
+        self.access.authenticate_request(request)
+    }
+
+    /// This executor bound to `namespace`, a client request or session
+    /// names, acting as `authenticated` there: every statement, transaction
+    /// and routed command it runs carries that context.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::in_namespace`].
+    pub(crate) fn bound_as(
+        &self,
+        namespace: &str,
+        authenticated: &crate::client_access::Authenticated,
+    ) -> Result<Self, DatabaseError> {
+        let mut bound = self.in_namespace(Some(namespace))?;
+        bound.actor = Some(authenticated.acting(namespace));
+        Ok(bound)
+    }
+
+    /// Who this executor's statements act as.
+    ///
+    /// # Errors
+    ///
+    /// `UNAUTHENTICATED` for an executor no request bound to a principal
+    /// under principal access: it runs nothing.
+    pub(crate) fn actor(
+        &self,
+    ) -> Result<&coordinode_core::txn::command::ActingContext, tonic::Status> {
+        self.actor.as_ref().ok_or_else(|| {
+            tonic::Status::unauthenticated("the request is bound to no verified principal")
         })
     }
 
@@ -403,7 +470,24 @@ impl StatementExecutor {
         source: Option<&SourceContext>,
         admitted: &Admitted,
     ) -> Result<CypherResult, DatabaseError> {
-        self.execute_with(query, params, source, &admitted.options())
+        self.execute_with(query, params, source, &self.acting_options(admitted)?)
+    }
+
+    /// The options `admitted` runs under, acting as this executor's context.
+    ///
+    /// # Errors
+    ///
+    /// An executor no request bound to a principal under principal access:
+    /// a service ran a statement before binding it, and nothing runs.
+    fn acting_options(
+        &self,
+        admitted: &Admitted,
+    ) -> Result<coordinode_embed::db::StatementOptions, DatabaseError> {
+        let mut options = admitted.options();
+        options.actor = Some(self.actor.clone().ok_or_else(|| {
+            DatabaseError::Other("a statement reached no verified principal".into())
+        })?);
+        Ok(options)
     }
 
     /// Whether `admitted` starts in place on the calling worker rather than
@@ -444,7 +528,7 @@ impl StatementExecutor {
         source: Option<&SourceContext>,
         admitted: &Admitted,
     ) -> Result<coordinode_embed::db::FirstStep, DatabaseError> {
-        let options = admitted.options();
+        let options = self.acting_options(admitted)?;
         #[cfg(test)]
         if let Some(stop) = &self.stop {
             stop.wait(&options)?;

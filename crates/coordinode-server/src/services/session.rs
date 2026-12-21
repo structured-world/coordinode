@@ -21,7 +21,7 @@ use coordinode_query::advisor::source::grpc_keys;
 use coordinode_raft::cluster::RaftNode;
 use coordinode_session::{
     ConnectionSettings, ConnectionState, ErrorCode, Failure, InOp, OutEvent, SessionEvent,
-    SessionManager, SessionOp, SessionRegistry, SessionStats, StatementSource,
+    SessionOp, SessionRegistry, SessionStats, StatementSource,
 };
 use tokio::sync::{mpsc, watch};
 use tokio_stream::StreamExt as _;
@@ -55,7 +55,9 @@ const BUFFER: usize = 256;
 
 /// gRPC binding for the session core.
 pub struct SessionSvc {
-    manager: SessionManager,
+    /// What every session shares; each opens on its own engine, bound to
+    /// its namespace and principal.
+    host: coordinode_session::SessionHost,
     /// The statement path every session takes, bound to its session's
     /// namespace when the session opens.
     executor: StatementExecutor,
@@ -75,9 +77,8 @@ impl SessionSvc {
         // A session's commands take the member's slots, as unary calls and
         // the commands peers route here do.
         let slots = executor.command_slots().clone();
-        let engine = Arc::new(DatabaseCursorEngine::from_executor(executor.clone()));
         Self {
-            manager: SessionManager::new(engine, registry).with_command_slots(slots),
+            host: coordinode_session::SessionHost::new(registry).with_command_slots(slots),
             executor,
             change_streams: None,
             cluster: None,
@@ -112,7 +113,7 @@ impl SessionSvc {
                 }
             }
         });
-        self.manager = self.manager.with_connection(rx);
+        self.host = self.host.with_connection(rx);
         self
     }
 }
@@ -149,37 +150,39 @@ impl SessionServiceTrait for SessionSvc {
 
     async fn session(
         &self,
-        mut request: Request<Streaming<ClientFrame>>,
+        request: Request<Streaming<ClientFrame>>,
     ) -> Result<Response<Self::SessionStream>, Status> {
+        // Who the session acts as for its whole life, established once from
+        // its connection's verified certificate or the API key it carries: a
+        // session that proves no principal where principals are required
+        // opens nothing.
+        let authenticated = self.executor.authenticate(&request)?;
         // Capture the peer before consuming the request, so the session shows
-        // up in introspection tagged with its remote address.
-        // A cluster's shared port reports the address through the peer
-        // listener's own connection info.
-        // The principal its connection proved when it was accepted: never
-        // verified again. The request's own copy of the connection's
-        // information is not read after this, so its handle is moved out.
-        let connection = request
-            .extensions_mut()
-            .get_mut::<coordinode_wire::peer::PeerConnectInfo>();
-        let remote = connection.as_ref().and_then(|info| info.remote);
-        let authenticated = connection.and_then(|info| info.client.take());
+        // up in introspection tagged with its remote address. A cluster's
+        // shared port reports the address through the peer listener's own
+        // connection info.
         let peer = request
             .remote_addr()
-            .or(remote)
+            .or_else(|| {
+                request
+                    .extensions()
+                    .get::<coordinode_wire::peer::PeerConnectInfo>()
+                    .and_then(|info| info.remote)
+            })
             .map(|a| a.to_string())
             .unwrap_or_default();
         let client = ClientApp::from_metadata(request.metadata());
         // The session works in the namespace its stream named when it opened,
         // for its whole life: a session that cannot be bound performs nothing.
-        let namespace = super::namespace::from_metadata(request.metadata())?;
+        let namespace = super::namespace::required(request.metadata())?;
         let bound = self
             .executor
-            .in_namespace(namespace.as_deref())
+            .bound_as(&namespace, &authenticated)
             .map_err(super::cypher::db_error_to_status)?;
         // Its subscriptions read the same namespace's changes.
-        let session_namespace: Arc<str> = bound.namespace().into();
+        let session_namespace: Arc<str> = namespace.into();
         let engine: Arc<dyn coordinode_session::CursorEngine> =
-            Arc::new(DatabaseCursorEngine::from_executor(bound));
+            Arc::new(DatabaseCursorEngine::acting(bound)?);
         let mut inbound = request.into_inner();
         let (op_tx, op_rx) = mpsc::channel::<InOp>(BUFFER);
         let (ev_tx, mut ev_rx) = mpsc::channel::<OutEvent>(BUFFER);
@@ -191,9 +194,14 @@ impl SessionServiceTrait for SessionSvc {
         // transport-agnostic.
         let origin = SessionOrigin {
             namespace: session_namespace,
+            reader: authenticated
+                .principal()
+                .map(|proved| proved.principal.clone()),
             peer: peer.as_str().into(),
         };
-        let opened = self.manager.open_on(peer, engine, authenticated);
+        let opened = self
+            .host
+            .open_on(peer, engine, authenticated.principal().cloned());
         #[cfg(feature = "test-faults")]
         record_session_principal(opened.authenticated());
         tokio::spawn(opened.run(op_rx, ev_tx.clone()));
@@ -422,7 +430,7 @@ impl WithheldCommit {
 
 /// Test builds only: `COORDINODE_TEST_SESSION_PRINCIPALS` names a file that
 /// gets one line per opened session with the principal it was opened by,
-/// `<subject>\t<trust scope>\tcertificate:<sha256 hex>`, or `none`, so a test
+/// `<subject>\t<trust scope>\t<certificate|api-key>:<sha256 hex>`, or `none`, so a test
 /// reads what the session itself holds without any client seeing it.
 #[cfg(feature = "test-faults")]
 fn record_session_principal(
@@ -437,10 +445,13 @@ fn record_session_principal(
     let line = match authenticated {
         None => "none".to_owned(),
         Some(authenticated) => {
-            let coordinode_core::access::AuthenticationBasis::ClientCertificate { sha256 } =
-                authenticated.basis;
+            use coordinode_core::access::AuthenticationBasis;
+            let (kind, sha256) = match authenticated.basis {
+                AuthenticationBasis::ClientCertificate { sha256 } => ("certificate", sha256),
+                AuthenticationBasis::ApiKey { sha256 } => ("api-key", sha256),
+            };
             let mut line = format!(
-                "{}\t{}\tcertificate:",
+                "{}\t{}\t{kind}:",
                 authenticated.principal.subject, authenticated.principal.trust_scope
             );
             for byte in sha256 {
@@ -464,6 +475,9 @@ fn record_session_principal(
 struct SessionOrigin {
     /// The namespace the session works in, which its subscriptions read.
     namespace: Arc<str>,
+    /// The principal the session's connection proved, which its
+    /// subscriptions read for; `None` under explicitly trusted access.
+    reader: Option<coordinode_core::access::PrincipalId>,
     /// The client's address as the transport knows it; empty when unknown.
     peer: Arc<str>,
 }
@@ -527,6 +541,7 @@ fn serve_subscription_op(
             }
             let frames = frames.clone();
             let namespace = Arc::clone(namespace);
+            let reader = origin.reader.clone();
             let peer = Arc::clone(&origin.peer);
             let end = SessionEnd::new(request_id, Arc::clone(&credit), Arc::clone(subscriptions));
             tokio::spawn(async move {
@@ -536,7 +551,10 @@ fn serve_subscription_op(
                     credit: Arc::clone(&credit),
                     end,
                 };
-                let frame = match service.open(&namespace, &peer, request, delivery).await {
+                let frame = match service
+                    .open(&namespace, reader, &peer, request, delivery)
+                    .await
+                {
                     Ok(opened) => reply(Event::Subscribed(Subscribed {
                         incarnation: opened.incarnation.unwrap_or(0),
                         cursor: opened.cursor,
@@ -568,8 +586,9 @@ fn serve_subscription_op(
         Some(client_frame::Op::Acknowledge(ack)) => {
             let (service, frames) = (change_streams.cloned()?, frames.clone());
             let namespace = Arc::clone(namespace);
+            let reader = origin.reader.clone();
             tokio::spawn(async move {
-                let frame = match service.acknowledge(&namespace, ack).await {
+                let frame = match service.acknowledge(&namespace, reader.as_ref(), ack).await {
                     Ok(()) => reply(Event::Acknowledged(Acknowledged {})),
                     Err(status) => reply(Event::Error(session_error(&status))),
                 };
@@ -580,8 +599,9 @@ fn serve_subscription_op(
         Some(client_frame::Op::CancelSubscription(cancel)) => {
             let (service, frames) = (change_streams.cloned()?, frames.clone());
             let namespace = Arc::clone(namespace);
+            let reader = origin.reader.clone();
             tokio::spawn(async move {
-                let frame = match service.cancel(&namespace, cancel).await {
+                let frame = match service.cancel(&namespace, reader.as_ref(), cancel).await {
                     Ok(()) => reply(Event::SubscriptionCancelled(SubscriptionCancelled {})),
                     Err(status) => reply(Event::Error(session_error(&status))),
                 };

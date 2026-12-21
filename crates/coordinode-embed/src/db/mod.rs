@@ -2263,6 +2263,65 @@ impl Database {
             .map_err(|e| DatabaseError::SettingsRefused(e.to_string()))
     }
 
+    /// Admit a call acting for `actor` on this namespace for `purpose`, by
+    /// the rights the catalog holds now: a typed call that neither runs a
+    /// statement nor commits as its principal is checked here, before it
+    /// reads or changes anything. The trusted host is admitted to every
+    /// purpose.
+    ///
+    /// # Errors
+    ///
+    /// [`DatabaseError::AccessRefused`] naming the right the principal
+    /// lacks; [`DatabaseError::NamespaceMismatch`] for a principal bound to
+    /// another namespace; [`DatabaseError::WithoutTenancy`] for a principal
+    /// in a build without access control; the catalog cannot be read.
+    pub fn admit_call(
+        &self,
+        actor: &coordinode_core::txn::command::ActingContext,
+        purpose: CallPurpose,
+    ) -> Result<(), DatabaseError> {
+        let Some(principal) = self.statement_principal(Some(actor))? else {
+            return Ok(());
+        };
+        #[cfg(feature = "tenancy")]
+        {
+            use coordinode_core::access::{AccessRefusal, MissingRight, NamespaceRole};
+            use coordinode_storage::engine::access;
+            let deployment = self.engine.deployment();
+            let namespace = self.engine.namespace();
+            let least = match purpose {
+                CallPurpose::Read => {
+                    return access::may_read(deployment, &principal, namespace)?
+                        .map_err(DatabaseError::AccessRefused);
+                }
+                CallPurpose::Write => NamespaceRole::Writer,
+                CallPurpose::ChangeSchema => NamespaceRole::Admin,
+            };
+            // Each role grants what the ones below it do.
+            let enough = access::effective_role(deployment, &principal, namespace)?
+                .is_some_and(|held| held >= least);
+            if enough || access::deployment_rights(deployment, &principal)?.admin {
+                Ok(())
+            } else {
+                Err(DatabaseError::AccessRefused(AccessRefusal {
+                    principal,
+                    missing: MissingRight::Namespace {
+                        namespace,
+                        role: least,
+                    },
+                }))
+            }
+        }
+        // A build without access control admits no principal to anything.
+        #[cfg(not(feature = "tenancy"))]
+        {
+            let _unchecked = (principal, purpose);
+            Err(DatabaseError::WithoutTenancy(
+                "a call acting for a principal".to_owned(),
+            ))
+        }
+    }
+
     fn capture_session(&mut self) -> QuerySession {
         QuerySession {
             read_concern: self.read_concern,
@@ -4165,11 +4224,19 @@ impl Database {
                 None if first_step => coordinode_query::executor::runner::StatementStep::First,
                 None => coordinode_query::executor::runner::StatementStep::Whole,
             };
+            // The names and labels the statement's writes need first are
+            // registered acting for its principal: a registration lives apart
+            // from the commit, so only this keeps a refused principal's names
+            // out of the dictionary.
+            let registrar = fields::ActingFields {
+                fields: self.fields.as_ref(),
+                principal: actor.as_ref(),
+            };
             let mut ctx = ExecutionContext {
                 engine: &self.engine,
                 interner: &mut fields_view,
-                field_registrar: Some(self.fields.as_ref()),
-                label_registrar: Some(self.fields.as_ref()),
+                field_registrar: Some(&registrar),
+                label_registrar: Some(&registrar),
                 id_allocator: &self.allocator,
                 shard_id: self.shard_id,
                 scan_paging: scan_paging.clone(),
@@ -4227,7 +4294,8 @@ impl Database {
                 // The injected pipeline (Raft in cluster mode) — NOT a local
                 // engine-applying one. Writing past it breaks replication.
                 proposal_pipeline: Some(self.pipeline.as_ref()),
-                actor,
+                // The one owner is the local above, for the whole statement.
+                actor: actor.as_ref(),
                 proposal_id_gen: Some(&self.proposal_id_gen),
                 read_concern: session.read_concern,
                 write_concern: session.write_concern,
@@ -5678,8 +5746,8 @@ pub use access::{CatalogScope, DeploymentAdmin, GrantView, RoleView};
 pub use after_commit::{AfterCommitDispatchReport, TriggerDispatchConfig};
 #[cfg(any(test, feature = "test-hooks"))]
 pub use blob::{AFTER_UPLOAD_ADMISSION, UploadAdmittedHook};
-pub use blob::{BlobId, GroupMembers, UploadedBlob};
-pub use catalog::{ConstraintDeclaration, LabelConstraint};
+pub use blob::{BlobId, GroupMembers, UploadOptions, UploadedBlob};
+pub use catalog::{CatalogOptions, ConstraintDeclaration, LabelConstraint};
 pub use changes::{ChangeFollower, ChangeInterest, ChangePage};
 #[cfg(feature = "replication")]
 pub(crate) use consumers::GroupConsumers;
@@ -5698,10 +5766,24 @@ pub use interactive::{
 };
 pub use namespaces::NamespaceInfo;
 pub use node_cut::{NodeCut, NodeCutBatch, NodeCutPage};
+
+/// What a typed call needs of the principal it acts for
+/// ([`Database::admit_call`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallPurpose {
+    /// Reading the namespace's data or catalog: any right on it.
+    Read,
+    /// Writing the namespace's data: writer or admin on it, or the
+    /// deployment admin.
+    Write,
+    /// Changing the namespace's schema, indexes or their maintenance: admin
+    /// on it, or the deployment admin.
+    ChangeSchema,
+}
 pub use package::{
     Disposition, EdgeTypeDeclaration, Intent, LabelDeclaration, MAX_SCHEMA_PACKAGE_DECLARATIONS,
-    PackageConstraint, PublishedObject, Readiness, SchemaPackage, SchemaPublication,
-    SchemaReadiness,
+    PackageConstraint, PublishOptions, PublishedObject, Readiness, SchemaPackage,
+    SchemaPublication, SchemaReadiness,
 };
 pub use projection::{ProjectionProgress, ProjectionTransaction};
 pub use state_cut::{CutBatch, CutHistory, CutPage, CutResume, CutRows, CutScope, StateCut};

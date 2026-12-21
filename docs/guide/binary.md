@@ -83,9 +83,18 @@ portable builds preserve runtime CPU detection.
 
 ## Start the Server
 
+For development on this machine, every caller trusted and every port on
+loopback:
+
 ```bash
-coordinode serve --data /var/lib/coordinode
+coordinode serve --data /var/lib/coordinode --addr 127.0.0.1:7080 \
+  --rest-addr 127.0.0.1:7081 --ops-addr 127.0.0.1:7084 --client-access trusted
 ```
+
+The server starts only once you choose who its clients act as
+(`--client-access`, or `client_access` in the config file). A server other
+networks reach runs `principals`, with client TLS and client certificates or
+API keys, from a config file (see [Client access](configuration.md#client-access)).
 
 Key flags:
 
@@ -94,6 +103,7 @@ Key flags:
 | `--addr` | `[::]:7080` | gRPC listen address |
 | `--ops-addr` | `[::]:7084` | Health + metrics endpoint |
 | `--data` | `./data` | Data directory |
+| `--client-access` | (none: required) | `principals` or `trusted`; see [Client access](configuration.md#client-access) |
 | `--peers` | (none) | Peer addresses for cluster mode; the node then needs a [node identity](configuration.md#node-identity) |
 
 See [Configuration](/guide/configuration) for the full flag and environment reference, the packaged config file, and the open-file-descriptor limit.
@@ -125,7 +135,8 @@ Description=CoordiNode graph database
 After=network.target
 
 [Service]
-ExecStart=/usr/local/bin/coordinode serve --data /var/lib/coordinode
+# The config file sets client_access (required before the first start).
+ExecStart=/usr/local/bin/coordinode serve --config /etc/coordinode/coordinode.conf
 Restart=on-failure
 User=coordinode
 

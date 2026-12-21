@@ -8,7 +8,10 @@
 //! dialect-agnostic execution path the embedded API uses), and the result set is
 //! encoded back as Postgres rows.
 //!
-//! Scope: the Simple Query sub-protocol with trust authentication (no password).
+//! Scope: the Simple Query sub-protocol with trust authentication (no password),
+//! served only where the deployment chose `client_access: trusted`; a
+//! deployment serving verified principals refuses every query here, since
+//! this binding verifies no credential.
 //! A message may carry several statements, each run in turn under its own
 //! statement timeout, which a connection sets with `SET statement_timeout`
 //! (the [`timeout`] module). A small [`catalog`] shim answers the
@@ -308,6 +311,26 @@ impl SimpleQueryHandler for PgBackend {
                 e.to_string(),
             )))
         };
+        // Who the connection acts as, decided as for every client: it carries
+        // no credential this binding verifies, so it acts with full trust
+        // only where the deployment chose that explicitly, and is refused
+        // where it serves verified principals.
+        self.databases
+            .access()
+            .authenticate(
+                crate::client_access::PresentedCertificate::None,
+                &tonic::metadata::MetadataMap::new(),
+                false,
+            )
+            .map_err(|status| {
+                // invalid_authorization_specification: PostgreSQL's answer to
+                // a connection whose authentication fails.
+                PgWireError::UserError(Box::new(ErrorInfo::new(
+                    "FATAL".to_owned(),
+                    "28000".to_owned(),
+                    status.message().to_owned(),
+                )))
+            })?;
         // The namespace the connection named at startup: the startup
         // parameters are fixed for the connection's life, so it works in
         // that namespace alone, and one the deployment does not hold answers

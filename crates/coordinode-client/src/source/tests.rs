@@ -12,6 +12,8 @@ fn make_config(tracking: bool) -> ClientConfig {
         statement_timeout_ms: None,
         namespace: None,
         endpoints: Vec::new(),
+        security: crate::transport::Security::Plaintext,
+        api_key: None,
     }
 }
 
@@ -50,6 +52,8 @@ fn skips_empty_app_fields() {
         statement_timeout_ms: None,
         namespace: None,
         endpoints: Vec::new(),
+        security: crate::transport::Security::Plaintext,
+        api_key: None,
     };
 
     inject_grpc_metadata(&mut meta, loc, &config);

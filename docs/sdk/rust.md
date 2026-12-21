@@ -55,6 +55,59 @@ endpoint (one passed on from a leader that no longer serves it keeps what is
 left of its time), and the statements of an interactive transaction, whose
 causal bound is waited for unless `immediate_reads` is set.
 
+### TLS and credentials
+
+A server running `client_access: principals` serves each call as the
+principal its credential proves, over the client TLS of its gRPC port (see
+[Client access](../guide/configuration.md#client-access)). The client
+verifies the server against the CA you give it and proves itself with a
+client certificate or with an API key, one of the two:
+
+```rust
+use coordinode_client::{ClientTls, CoordinodeClient};
+
+// A client certificate and its key, from the CA the server verifies
+// clients with (`tls_ca`).
+let tls = ClientTls::from_ca_pem(&std::fs::read("server-ca.pem")?)?
+    .with_identity_pem(
+        &std::fs::read("client.crt")?,
+        &std::fs::read("client.key")?,
+    )?;
+let mut client = CoordinodeClient::builder("https://db.example:7080")
+    .namespace("ledger")
+    .tls(tls)
+    .build()
+    .await?;
+
+// Or an API key the deployment issued (`api_keys`), with no certificate.
+let tls = ClientTls::from_ca_pem(&std::fs::read("server-ca.pem")?)?;
+let mut client = CoordinodeClient::builder("https://db.example:7080")
+    .namespace("ledger")
+    .tls(tls)
+    .api_key(std::env::var("COORDINODE_API_KEY")?)
+    .build()
+    .await?;
+```
+
+- An `https` endpoint needs `tls`, and a client built with `tls` reaches only
+  `https` endpoints: it never falls back to plain text. The server is
+  verified by the name in the endpoint, against the CA given, over TLS 1.3.
+- The key is sent in the `x-coordinode-api-key` metadata, and `build` refuses
+  an `api_key` without `tls`. A certificate and a key together are refused by
+  the server.
+- The client key is ECDSA (P-256 or P-384) or Ed25519, in PEM.
+- Every endpoint of `endpoints` is reached with the same TLS and credential.
+- The principal is the certificate's subject under the CA that signed it, or
+  the key's subject: a reconnection, or a renewed certificate with the same
+  subject, acts as the same principal, with the same grants and the same
+  issuers.
+- A call the principal lacks the right for fails with `PERMISSION_DENIED` and
+  the reason `ACCESS_REFUSED`; one that proves no principal fails with
+  `UNAUTHENTICATED`.
+
+This is the client's own TLS. The node identity members of a cluster prove to
+each other (`node_identity`) is separate, and a client never presents it.
+
 ## Values
 
 Parameters and result columns are `coordinode_client::Value`. Each database

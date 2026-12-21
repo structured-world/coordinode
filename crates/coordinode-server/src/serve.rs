@@ -289,6 +289,8 @@ pub(crate) async fn serve(
         tls_key,
         tls_ca,
         tls_require_client_auth,
+        client_access: client_access_setting,
+        api_keys,
         node_identity: node_identity_settings,
         // Already captured above (peer_timeouts) before the move.
         peer_connect_timeout_ms: _,
@@ -397,6 +399,21 @@ pub(crate) async fn serve(
             return Err("tls_key is set without tls_cert: set both, or neither".into());
         }
     };
+    // Who client sessions act as, chosen by the configuration before any
+    // request and checked against the client profile above. A configuration
+    // that chooses nothing serves no client: nothing is put in force in its
+    // place.
+    let client_access = Arc::new(
+        crate::client_access::ClientAccess::from_config(
+            client_access_setting,
+            &api_keys,
+            client_tls.is_some(),
+            client_tls
+                .as_ref()
+                .is_some_and(coordinode_wire::peer::ClientTls::verifies_clients),
+        )
+        .map_err(|e| e.to_string())?,
+    );
 
     let cdc_tuning = {
         let default = services::cdc::CdcStreamTuning::default();
@@ -1288,25 +1305,29 @@ pub(crate) async fn serve(
     member
         .served_database()
         .set_session_limits(namespace_session_limits);
-    let databases = services::namespace::Databases::serving(Arc::clone(member.served_database()));
+    let databases = services::namespace::Databases::serving(
+        Arc::clone(member.served_database()),
+        Arc::clone(&client_access),
+    );
     let graph_service = services::graph::GraphServiceImpl::serving(databases.clone());
-    let schema_service = services::schema::SchemaServiceImpl::serving(databases.clone());
     // One path for every Cypher statement, whichever transport carries it:
     // the unary service and the session share the settings, fence and
     // forwarding; the database records each statement for the advisor.
     let statement_executor = {
         // Over every namespace the member serves: a client session names its
         // namespace, whose session opens beside the member on first use.
-        let executor =
-            services::statement::StatementExecutor::serving(Arc::clone(member.served_database()))?
-                .with_statement_defaults(statement_defaults)
-                // The member's slots: its clients' commands and the ones its
-                // peers route here run in the same ones.
-                .with_command_slots(member.command_slots().clone())
-                .with_slow_query_threshold(Some(slow_query_ms.map_or(
-                    services::statement::DEFAULT_SLOW_QUERY,
-                    std::time::Duration::from_millis,
-                )));
+        let executor = services::statement::StatementExecutor::serving(
+            Arc::clone(member.served_database()),
+            Arc::clone(&client_access),
+        )?
+        .with_statement_defaults(statement_defaults)
+        // The member's slots: its clients' commands and the ones its
+        // peers route here run in the same ones.
+        .with_command_slots(member.command_slots().clone())
+        .with_slow_query_threshold(Some(slow_query_ms.map_or(
+            services::statement::DEFAULT_SLOW_QUERY,
+            std::time::Duration::from_millis,
+        )));
         match raft_node_shared {
             Some(ref rn) => executor.with_raft_node(Arc::clone(rn)),
             None => executor,
@@ -1314,6 +1335,10 @@ pub(crate) async fn serve(
     };
     let cypher_service =
         services::cypher::CypherServiceImpl::from_executor(statement_executor.clone());
+    // A publication this member does not decide goes to the leader the
+    // statement path finds, carried whole.
+    let schema_service = services::schema::SchemaServiceImpl::serving(databases.clone())
+        .routing_through(statement_executor.clone());
     let vector_service = services::vector::VectorServiceImpl::serving(databases.clone());
     let text_service = services::text::TextServiceImpl::serving(databases.clone());
     let health_service = services::health::HealthServiceImpl;
@@ -1336,7 +1361,9 @@ pub(crate) async fn serve(
                 None,
             ),
         }
-        .with_tuning(cdc_tuning),
+        .with_tuning(cdc_tuning)
+        // Its clients' streams read for the principal they prove.
+        .with_client_access(Arc::clone(&client_access)),
     );
     // Let SHOW SESSIONS / SHOW TRANSACTIONS / SHOW CHANGE STREAMS read this
     // node's live sessions and change streams, before anything is served.
@@ -1349,9 +1376,12 @@ pub(crate) async fn serve(
 
     // ClusterService: cluster join/leave lifecycle.
     // Available only in cluster mode (requires a RaftNode).
-    let cluster_service = raft_node_shared
-        .as_ref()
-        .map(|rn| services::cluster::ClusterServiceImpl::new(Arc::clone(rn)));
+    let cluster_service = raft_node_shared.as_ref().map(|rn| {
+        // Its clients act as their credentials prove, as on every
+        // service; a member's forwarded decommission is admitted apart.
+        services::cluster::ClusterServiceImpl::new(Arc::clone(rn))
+            .with_client_access(Arc::clone(&client_access))
+    });
 
     // BlobService writes through the database, whose commits go through the
     // same log as every other write.
@@ -1416,6 +1446,12 @@ pub(crate) async fn serve(
         config
             .forwarded_headers
             .push(services::namespace::NAMESPACE_HEADER.to_owned());
+        // So does the API key it proves its principal with; the service
+        // accepts it only over the port's TLS, which the transcoded call
+        // carries as the gRPC port's own calls do.
+        config
+            .forwarded_headers
+            .push(crate::client_access::API_KEY_HEADER.to_owned());
         // The proxy would otherwise mount its own /health and /metrics on the
         // REST port, reporting proxy state. CoordiNode publishes those for the
         // database itself on the ops port, where the documented endpoints live.
@@ -1433,8 +1469,10 @@ pub(crate) async fn serve(
     if let Some(pg_addr) = pg_addr {
         match pg_addr.parse::<SocketAddr>() {
             Ok(pg_sockaddr) => {
-                let pg_db =
-                    services::namespace::Databases::serving(Arc::clone(member.served_database()));
+                let pg_db = services::namespace::Databases::serving(
+                    Arc::clone(member.served_database()),
+                    Arc::clone(&client_access),
+                );
                 // SQL statements run in the member's slots, as every other
                 // command does.
                 let pg_slots = member.command_slots().clone();
@@ -1794,12 +1832,14 @@ pub(crate) async fn serve(
         info!(node_id, "inter-node services registered on the shared port");
     }
     // Commands peers route here from the clients they serve run on the path
-    // this member's own clients take.
+    // this member's own clients take, for whom this member's own client
+    // access admits: a peer whose choice differs never brings full trust in.
     if member.add_command_routing(
         &mut routes,
         Arc::new(services::routing::ServerCommandExecutor::new(
             statement_executor.clone(),
         )),
+        client_access.routed_actors(),
     ) {
         inter_node.push(coordinode_raft::proto::ROUTING_DESCRIPTOR_SET);
     }

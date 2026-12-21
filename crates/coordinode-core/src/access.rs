@@ -81,6 +81,12 @@ pub enum AuthenticationBasis {
         /// SHA-256 of the leaf certificate's DER encoding.
         sha256: [u8; 32],
     },
+    /// An API key the deployment issued to the principal, by the SHA-256 of
+    /// the key: a replaced key changes the basis, never the principal.
+    ApiKey {
+        /// SHA-256 of the key.
+        sha256: [u8; 32],
+    },
 }
 
 /// A principal and the evidence that authenticated it.

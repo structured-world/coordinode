@@ -75,6 +75,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // Change streams, subscribed to as a consumer does.
                 format!("{proto_root_str}/coordinode/v1/replication/cdc.proto"),
                 format!("{proto_root_str}/coordinode/internode/handshake.proto"),
+                // The routing service, driven as a member's ingress drives it
+                // to check who it admits.
+                format!("{proto_root_str}/coordinode/internode/routing/routing.proto"),
             ],
             &includes,
         )?;

@@ -1327,8 +1327,31 @@ async fn the_membership_seat_follows_the_installed_membership() {
     for (index, (members, seated, why)) in (0u64..).zip(steps) {
         let entry = Entry::new_membership(log_id(1, index), membership(&members));
         append_durable(&mut log, vec![entry.clone()]).await;
+        // Appended alone, the membership binds nobody new: only its
+        // installation by the state machine does.
+        if index == 1 {
+            assert_eq!(
+                seat.decide(|installed| installed.member_of(&identity("b"))),
+                None,
+                "appended, not applied"
+            );
+        }
         apply_entries(&mut sm, vec![entry]).await;
-        assert_eq!(seat.seated(), seated, "{why}");
+        // The seat and every binding come from the one membership installed:
+        // each identity it records is bound to its number, and no other.
+        seat.decide(|installed| {
+            assert_eq!(installed.seated(), seated, "{why}");
+            for name in ["a", "b", "c"] {
+                let bound = members
+                    .iter()
+                    .find(|(_, member)| *member == name)
+                    .map(|(id, _)| *id);
+                assert_eq!(installed.member_of(&identity(name)), bound, "{why}: {name}");
+                if let Some(id) = bound {
+                    assert!(installed.binds(id, &identity(name)), "{why}: {name}");
+                }
+            }
+        });
     }
 
     drop(sm);

@@ -15,7 +15,11 @@ fn builder_defaults() {
         statement_timeout_ms: builder.statement_timeout_ms,
         namespace: None,
         endpoints: builder.endpoints.clone(),
+        security: crate::transport::Security::Plaintext,
+        api_key: None,
     };
+    assert!(builder.tls.is_none(), "no TLS unless configured");
+    assert!(builder.api_key.is_none(), "no API key unless configured");
     assert!(
         !config.immediate_reads,
         "a causal read waits for its bound unless the client asks to refuse at once"
@@ -67,6 +71,8 @@ fn source_tracking_flag_reflects_config() {
         statement_timeout_ms: None,
         namespace: None,
         endpoints: Vec::new(),
+        security: crate::transport::Security::Plaintext,
+        api_key: None,
     };
     let config_off = ClientConfig {
         debug_source_tracking: false,
@@ -139,6 +145,30 @@ async fn connect_invalid_endpoint_returns_error() {
         matches!(result, Err(ClientError::InvalidEndpoint(_))),
         "expected InvalidEndpoint error"
     );
+}
+
+/// A client given an API key without TLS is refused when it is built, before
+/// it connects or probes any endpoint, so the key never leaves the process in
+/// plain text. Bug prevented: building with several endpoints probed each with
+/// the key in clear text before the first statement.
+#[tokio::test]
+async fn an_api_key_without_tls_is_refused_before_any_connection() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let built = CoordinodeClient::builder(endpoint.clone())
+        .namespace("default")
+        .endpoints([endpoint])
+        .api_key("a-fictitious-key")
+        .build()
+        .await;
+    assert!(
+        matches!(built, Err(ClientError::Tls(_))),
+        "{:?}",
+        built.err()
+    );
+    let accepted =
+        tokio::time::timeout(std::time::Duration::from_millis(200), listener.accept()).await;
+    assert!(accepted.is_err(), "the client connected to its endpoint");
 }
 
 // ── CausalToken tests ─────────────────────────────────────────────────────
@@ -357,7 +387,9 @@ async fn building_a_client_opens_one_connection_per_endpoint() {
 fn route_to(endpoint: &str, rtt_ms: u64, node: u64) -> routing::Route {
     routing::Route {
         endpoint: endpoint.to_owned(),
-        cypher: CypherServiceClient::new(transport::Connection::lazy(endpoint).unwrap()),
+        cypher: CypherServiceClient::new(
+            transport::Connection::lazy(endpoint, &transport::Security::Plaintext).unwrap(),
+        ),
         rtt: std::time::Duration::from_millis(rtt_ms),
         node: Some(node),
     }

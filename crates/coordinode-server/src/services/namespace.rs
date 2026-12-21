@@ -11,6 +11,20 @@ use tonic::metadata::MetadataMap;
 /// The metadata key a client names its namespace under.
 pub const NAMESPACE_HEADER: &str = "x-coordinode-namespace";
 
+/// The namespace `metadata` names, which a tenant-data call must name.
+///
+/// # Errors
+///
+/// `INVALID_ARGUMENT` (`NAMESPACE_REQUIRED`) when it names none, or as
+/// [`from_metadata`] for an unreadable name.
+pub fn required(metadata: &MetadataMap) -> Result<String, Status> {
+    from_metadata(metadata)?.ok_or_else(|| {
+        crate::services::cypher::db_error_to_status(
+            coordinode_embed::DatabaseError::NamespaceRequired,
+        )
+    })
+}
+
 /// The namespace `metadata` names, `None` when it names none.
 ///
 /// # Errors
@@ -34,39 +48,136 @@ pub fn from_metadata(metadata: &MetadataMap) -> Result<Option<String>, Status> {
 #[derive(Clone)]
 pub struct Databases {
     served: coordinode_embed::replication::ServedDatabase,
+    /// Who the client requests of these databases act as, chosen by the
+    /// deployment.
+    access: std::sync::Arc<crate::client_access::ClientAccess>,
 }
 
 impl Databases {
-    /// The databases a member serves.
-    pub fn serving(served: coordinode_embed::replication::ServedDatabase) -> Self {
-        Self { served }
+    /// The databases a member serves; client requests act as `access` says.
+    pub(crate) fn serving(
+        served: coordinode_embed::replication::ServedDatabase,
+        access: std::sync::Arc<crate::client_access::ClientAccess>,
+    ) -> Self {
+        Self { served, access }
     }
 
-    /// `database` alone: a call naming its namespace reaches it, a call
-    /// naming another namespace of its deployment reaches a session of it.
+    /// `database` alone, for one trust domain: a call naming its namespace
+    /// reaches it, a call naming another namespace of its deployment reaches
+    /// a session of it, every call with explicitly chosen full trust.
     pub fn of(database: std::sync::Arc<parking_lot::RwLock<coordinode_embed::Database>>) -> Self {
         let served = coordinode_embed::replication::ServedDatabase::default();
         // A fresh registry serves nothing yet: the set cannot fail.
         let _ = served.set(database);
-        Self { served }
+        Self {
+            served,
+            access: std::sync::Arc::new(crate::client_access::ClientAccess::Trusted),
+        }
     }
 
-    /// The database of the namespace a call's `metadata` names.
+    /// The database of the namespace `request` names and who the request
+    /// acts as there: the verified caller every read and write of the call
+    /// carries, so the database decides what it may disclose or change.
     ///
     /// # Errors
     ///
-    /// `INVALID_ARGUMENT` (`NAMESPACE_REQUIRED`) when the call names none,
-    /// `NOT_FOUND` (`UNKNOWN_NAMESPACE`) for one the deployment does not
-    /// hold, `UNAVAILABLE` before the member serves.
-    pub fn for_call(
+    /// `UNAUTHENTICATED` for a request that proves no principal where one is
+    /// required; `INVALID_ARGUMENT` (`NAMESPACE_REQUIRED`) when the call names
+    /// no namespace, `NOT_FOUND` (`UNKNOWN_NAMESPACE`) for one the deployment
+    /// does not hold, `UNAVAILABLE` before the member serves.
+    pub(crate) fn bound<T>(
         &self,
-        metadata: &MetadataMap,
+        request: &tonic::Request<T>,
+    ) -> Result<
+        (
+            std::sync::Arc<parking_lot::RwLock<coordinode_embed::Database>>,
+            coordinode_core::txn::command::ActingContext,
+        ),
+        Status,
+    > {
+        let (namespace, actor) = self.acting_in(request)?;
+        Ok((self.database_of(&namespace)?, actor))
+    }
+
+    /// The namespace `request` names and who it acts as there, from its
+    /// verified caller, opening nothing: a call another member decides
+    /// carries both on without this member's view of the namespace.
+    ///
+    /// # Errors
+    ///
+    /// `UNAUTHENTICATED` for a request that proves no principal where one is
+    /// required; `INVALID_ARGUMENT` (`NAMESPACE_REQUIRED`) when it names no
+    /// namespace.
+    pub(crate) fn acting_in<T>(
+        &self,
+        request: &tonic::Request<T>,
+    ) -> Result<(String, coordinode_core::txn::command::ActingContext), Status> {
+        let authenticated = self.access.authenticate_request(request)?;
+        let namespace = required(request.metadata())?;
+        let actor = authenticated.acting(&namespace);
+        Ok((namespace, actor))
+    }
+
+    /// The database of `namespace` on this member.
+    ///
+    /// # Errors
+    ///
+    /// `NOT_FOUND` (`UNKNOWN_NAMESPACE`) for one the deployment does not
+    /// hold here, `UNAVAILABLE` before the member serves.
+    pub(crate) fn database_of(
+        &self,
+        namespace: &str,
     ) -> Result<std::sync::Arc<parking_lot::RwLock<coordinode_embed::Database>>, Status> {
-        let database = match from_metadata(metadata)? {
-            Some(namespace) => self.served.in_namespace(&namespace),
-            None => Err(coordinode_embed::DatabaseError::NamespaceRequired),
-        };
-        database.map_err(crate::services::cypher::db_error_to_status)
+        self.served
+            .in_namespace(namespace)
+            .map_err(crate::services::cypher::db_error_to_status)
+    }
+
+    /// How the callers of these databases are authenticated.
+    pub(crate) fn access(&self) -> &crate::client_access::ClientAccess {
+        &self.access
+    }
+
+    /// [`Self::bound`] for a typed call: the database of the namespace
+    /// `request` names and who the call acts as, once the verified caller is
+    /// admitted there for `purpose` by the rights the catalog holds now. A
+    /// call that changes anything carries the acting context on to its
+    /// commit, where the log checks it again.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::bound`]; `PERMISSION_DENIED` (`ACCESS_REFUSED`) naming the
+    /// right the caller lacks.
+    pub(crate) fn admitted_acting<T>(
+        &self,
+        request: &tonic::Request<T>,
+        purpose: coordinode_embed::CallPurpose,
+    ) -> Result<
+        (
+            std::sync::Arc<parking_lot::RwLock<coordinode_embed::Database>>,
+            coordinode_core::txn::command::ActingContext,
+        ),
+        Status,
+    > {
+        let (database, actor) = self.bound(request)?;
+        super::blocking(|| database.read().admit_call(&actor, purpose))
+            .map_err(crate::services::cypher::db_error_to_status)?;
+        Ok((database, actor))
+    }
+
+    /// [`Self::admitted_acting`] for a call that only reads, or whose change
+    /// no log entry carries: the database alone.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::admitted_acting`].
+    pub(crate) fn admitted<T>(
+        &self,
+        request: &tonic::Request<T>,
+        purpose: coordinode_embed::CallPurpose,
+    ) -> Result<std::sync::Arc<parking_lot::RwLock<coordinode_embed::Database>>, Status> {
+        self.admitted_acting(request, purpose)
+            .map(|(database, _)| database)
     }
 
     /// The database of `namespace`, for a transport that names it its own

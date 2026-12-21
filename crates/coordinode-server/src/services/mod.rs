@@ -41,6 +41,8 @@ pub(crate) fn blocking<R>(f: impl FnOnce() -> R) -> R {
 ///   the endpoint, usage and limit attached as structured metadata (gRPC's
 ///   canonical code for "the resource is full").
 /// - A settled or foreign operation answers as its own reason.
+/// - A known caller lacking a right answers `PERMISSION_DENIED`,
+///   `ACCESS_REFUSED`, as a statement does ([`access_refused_status`]).
 /// - Every other variant answers `INTERNAL` with its description.
 pub fn db_err_to_status(context: &str, err: DatabaseError) -> Status {
     match &err {
@@ -81,9 +83,48 @@ pub fn db_err_to_status(context: &str, err: DatabaseError) -> Status {
         DatabaseError::ForeignOperation { descriptor } => {
             return operation::foreign_status(format!("{context}: {err}"), *descriptor);
         }
+        DatabaseError::AccessRefused(refusal) => {
+            return access_refused_status(format!("{context}: {err}"), refusal);
+        }
         _ => {}
     }
     Status::internal(format!("{context}: {err}"))
+}
+
+/// The status of a call refused because its known caller lacks a right:
+/// gRPC's own code for it, with `ACCESS_REFUSED` naming the principal and
+/// the right it lacks, the same on every service.
+pub(crate) fn access_refused_status(
+    message: String,
+    refusal: &coordinode_core::access::AccessRefusal,
+) -> Status {
+    use coordinode_core::access::MissingRight;
+    let mut metadata = vec![
+        ("subject", refusal.principal.subject.to_string()),
+        ("trust_scope", refusal.principal.trust_scope.to_string()),
+    ];
+    match &refusal.missing {
+        MissingRight::Namespace { namespace, role } => {
+            metadata.push(("missing", role.name().to_owned()));
+            metadata.push(("namespace_id", namespace.as_raw().to_string()));
+        }
+        MissingRight::CreateNamespace => {
+            metadata.push(("missing", "create_namespace".to_owned()));
+        }
+        MissingRight::DeploymentAdmin => {
+            metadata.push(("missing", "deployment_admin".to_owned()));
+        }
+        MissingRight::Issuer(issuer) => {
+            metadata.push(("missing", "issuer".to_owned()));
+            metadata.push(("issuer", hex::encode(issuer.0)));
+        }
+    }
+    error_details::status_with_reason(
+        tonic::Code::PermissionDenied,
+        message,
+        error_details::Reason::AccessRefused,
+        metadata,
+    )
 }
 
 /// Same mapping for callers that hold a raw [`StorageError`]: subsystems

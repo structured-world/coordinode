@@ -65,12 +65,30 @@ static KEYSET_PAGES_FETCHED: std::sync::atomic::AtomicUsize =
 /// and the advisor.
 pub struct DatabaseCursorEngine {
     executor: StatementExecutor,
+    /// Who every statement, transaction and routed command of the session
+    /// acts as, fixed when it opened.
+    actor: ActingContext,
 }
 
 impl DatabaseCursorEngine {
-    /// An engine that runs statements through `executor`.
-    pub fn from_executor(executor: StatementExecutor) -> Self {
-        Self { executor }
+    /// An engine that runs statements through `executor`, as the context the
+    /// executor is bound to.
+    ///
+    /// # Errors
+    ///
+    /// `UNAUTHENTICATED` for an executor bound to no principal under
+    /// principal access.
+    pub(crate) fn acting(executor: StatementExecutor) -> Result<Self, tonic::Status> {
+        let actor = executor.actor()?.clone();
+        Ok(Self { executor, actor })
+    }
+
+    /// Test builds: an engine over an executor of explicitly trusted access,
+    /// as [`StatementExecutor::new`] builds one.
+    #[cfg(test)]
+    #[allow(clippy::expect_used)]
+    pub(crate) fn from_executor(executor: StatementExecutor) -> Self {
+        Self::acting(executor).expect("an executor of trusted access is bound")
     }
 
     fn database(&self) -> &Arc<RwLock<Database>> {
@@ -177,7 +195,7 @@ impl DatabaseCursorEngine {
     ) -> RoutedStatement {
         RoutedStatement {
             namespace: self.executor.namespace(),
-            actor: ActingContext::Trusted,
+            actor: self.actor.clone(),
             query: query.to_string(),
             params: params.unwrap_or_default(),
             settings: routed_settings(requested),
@@ -226,11 +244,12 @@ async fn unless_cancelled<T>(
     }
 }
 
-/// A statement of `transaction` as routed to the leader that holds it: the
-/// session's vector settings go with it, its concerns are the transaction's,
-/// and it carries what is left of its time until `deadline`.
+/// A statement of `transaction` as routed to the leader that holds it, in
+/// `engine`'s namespace and for its caller: the session's vector settings go
+/// with it, its concerns are the transaction's, and it carries what is left
+/// of its time until `deadline`.
 fn transaction_statement(
-    namespace: String,
+    engine: &DatabaseCursorEngine,
     query: &str,
     params: Option<HashMap<String, Value>>,
     settings: &ConnectionSettings,
@@ -239,8 +258,8 @@ fn transaction_statement(
     deadline: Option<Instant>,
 ) -> RoutedStatement {
     RoutedStatement {
-        namespace,
-        actor: ActingContext::Trusted,
+        namespace: engine.executor.namespace(),
+        actor: engine.actor.clone(),
         query: query.to_string(),
         params: params.unwrap_or_default(),
         settings: RoutedSettings {
@@ -333,7 +352,7 @@ impl CursorEngine for DatabaseCursorEngine {
             // Another member leads: the statement runs there.
             if let Some(leader) = self.transaction_leader()? {
                 let statement = transaction_statement(
-                    self.executor.namespace(),
+                    self,
                     query,
                     params,
                     settings,
@@ -397,7 +416,10 @@ impl CursorEngine for DatabaseCursorEngine {
                 return None;
             }
         }
-        let engine = Self::from_executor(self.executor.clone());
+        let engine = Self {
+            executor: self.executor.clone(),
+            actor: self.actor.clone(),
+        };
         // Another member leads the transaction: the statement runs there, its
         // start's wait included, and this member only waits for its answer.
         if slot.as_ref()?.transaction.is_some()
@@ -421,7 +443,7 @@ impl CursorEngine for DatabaseCursorEngine {
                 let params = (!params.is_empty()).then_some(params);
                 let source = source.as_deref().and_then(source_context);
                 let statement = transaction_statement(
-                    engine.executor.namespace(),
+                    &engine,
                     &query,
                     params,
                     &settings,
@@ -566,6 +588,7 @@ impl CursorEngine for DatabaseCursorEngine {
     ) -> Option<BeginReady> {
         let start = transaction_start(settings, operation);
         let (executor, cancel) = (self.executor.clone(), cancel.clone());
+        let actor = self.actor.clone();
         match self.transaction_leader() {
             // A transaction is held by the leader: the whole start runs
             // there, its wait included and ended by the command's deadline,
@@ -575,13 +598,8 @@ impl CursorEngine for DatabaseCursorEngine {
                 unless_cancelled(
                     &cancel,
                     router.begin(
-                        RoutedBegin::new(
-                            executor.namespace(),
-                            transaction,
-                            ActingContext::Trusted,
-                            start,
-                        )
-                        .until(until),
+                        RoutedBegin::new(executor.namespace(), transaction, actor, start)
+                            .until(until),
                     ),
                 )
                 .await?;
@@ -632,7 +650,7 @@ impl CursorEngine for DatabaseCursorEngine {
                     RoutedBegin::new(
                         self.executor.namespace(),
                         transaction,
-                        ActingContext::Trusted,
+                        self.actor.clone(),
                         start,
                     )
                     .until(until),
@@ -658,7 +676,7 @@ impl CursorEngine for DatabaseCursorEngine {
             let router = self.executor.router(leader).map_err(engine_error)?;
             let commit = RoutedCommit {
                 namespace: self.executor.namespace(),
-                actor: ActingContext::Trusted,
+                actor: self.actor.clone(),
                 transaction,
                 operation: operation.copied(),
                 deadline: left,
@@ -798,6 +816,7 @@ impl DatabaseCursorEngine {
                 .map_err(engine_error)?;
             let cursor = KeysetCursor::open(
                 Arc::clone(self.database()),
+                self.actor.clone(),
                 query.to_string(),
                 params,
                 source,
@@ -915,7 +934,7 @@ impl DatabaseCursorEngine {
             let router = self.executor.router(leader).map_err(engine_error)?;
             let rollback = RoutedRollback {
                 namespace: self.executor.namespace(),
-                actor: ActingContext::Trusted,
+                actor: self.actor.clone(),
                 transaction,
             };
             return self.block_on_routed(
@@ -1180,6 +1199,9 @@ fn requested(
 /// page so the whole scan reads against the same snapshot.
 struct KeysetCursor {
     database: Arc<RwLock<Database>>,
+    /// Who every page reads as: the session's context, so each page is
+    /// disclosed only where it may read now.
+    actor: ActingContext,
     query: String,
     params: Option<HashMap<String, Value>>,
     /// The client's call site, for the advisor record of the cursor.
@@ -1216,6 +1238,7 @@ impl KeysetCursor {
     #[allow(clippy::too_many_arguments)]
     fn open(
         database: Arc<RwLock<Database>>,
+        actor: ActingContext,
         query: String,
         params: Option<HashMap<String, Value>>,
         source: Option<SourceContext>,
@@ -1226,6 +1249,7 @@ impl KeysetCursor {
     ) -> Result<Self, EngineError> {
         let mut cursor = Self {
             database,
+            actor,
             query,
             params,
             source,
@@ -1260,7 +1284,7 @@ impl KeysetCursor {
             .database
             .read()
             .execute_cypher_paged_as(
-                None,
+                Some(&self.actor),
                 &self.query,
                 self.params.clone(),
                 self.read_ts,

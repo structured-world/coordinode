@@ -28,10 +28,11 @@ services:
   coordinode:
     image: ghcr.io/structured-world/coordinode:latest
     container_name: coordinode
+    command: ["serve", "--addr", "[::]:7080", "--data", "/data", "--client-access", "trusted"]
     ports:
-      - "7080:7080"
-      - "7081:7081"
-      - "7084:7084"
+      - "127.0.0.1:7080:7080"
+      - "127.0.0.1:7081:7081"
+      - "127.0.0.1:7084:7084"
     volumes:
       - coordinode-data:/data
     environment:
@@ -42,6 +43,14 @@ volumes:
   coordinode-data:
     driver: local
 ```
+
+The server starts only once the run chooses who its clients act as: the image
+chooses nothing. This file chooses `trusted`, every caller with full trust, for
+development on this machine, and publishes the ports to loopback alone. A
+deployment other networks reach mounts a config file that sets
+`client_access: principals` with client TLS and client certificates or API keys
+(see [Client access](configuration.md#client-access)), and is started with
+`--config`, as below.
 
 ## Start CoordiNode
 

@@ -682,6 +682,7 @@ async fn a_session_watch_ended_by_lost_history_is_let_go_before_its_error() {
     f.service
         .open(
             coordinode_core::namespace::DEFAULT_NAMESPACE,
+            None,
             "",
             SubscribeRequest {
                 cursor: from,
@@ -817,6 +818,7 @@ async fn an_unread_stream_holds_one_batch() {
     f.service
         .open(
             coordinode_core::namespace::DEFAULT_NAMESPACE,
+            None,
             "",
             register("unread", strict()),
             super::Delivery::Stream { tx },
@@ -849,6 +851,7 @@ async fn an_unread_session_holds_one_batch_per_subscription() {
         f.service
             .open(
                 coordinode_core::namespace::DEFAULT_NAMESPACE,
+                None,
                 "",
                 register(&format!("unread-{request_id}"), strict()),
                 super::Delivery::Session {
@@ -2101,6 +2104,7 @@ async fn a_cursor_of_another_history_namespace_or_interest_is_refused_before_the
         .service
         .open(
             coordinode_core::namespace::DEFAULT_NAMESPACE,
+            None,
             "",
             watch(foreign.clone()),
             session(frames),
@@ -2186,6 +2190,7 @@ async fn a_cursor_of_another_history_namespace_or_interest_is_refused_before_the
             .service
             .open(
                 coordinode_core::namespace::DEFAULT_NAMESPACE,
+                None,
                 "",
                 request,
                 session(frames),
@@ -2207,6 +2212,7 @@ async fn a_cursor_of_another_history_namespace_or_interest_is_refused_before_the
         .service
         .open(
             coordinode_core::namespace::DEFAULT_NAMESPACE,
+            None,
             "",
             watch(valid.clone()),
             session(frames),
@@ -2653,6 +2659,7 @@ async fn a_session_registration_ended_before_its_answer_ends_after_it() {
         .service
         .open(
             coordinode_core::namespace::DEFAULT_NAMESPACE,
+            None,
             "",
             register("early", strict()),
             super::Delivery::Session {
@@ -3174,6 +3181,7 @@ async fn two_ordinary_watches_progress_apart_when_one_runs_out_of_credit() {
         f.service
             .open(
                 coordinode_core::namespace::DEFAULT_NAMESPACE,
+                None,
                 "",
                 ordinary_from_start(),
                 watch(request_id, credit, frames),

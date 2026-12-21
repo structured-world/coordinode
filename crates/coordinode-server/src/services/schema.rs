@@ -932,10 +932,98 @@ fn readiness_of(
     }
 }
 
+/// A publication request, decoded and checked: what it publishes, under
+/// which operation, and how long it waits for readiness.
+pub(crate) struct ParsedPublication {
+    package: coordinode_embed::SchemaPackage,
+    operation: Option<coordinode_embed::operation::OperationDescriptor>,
+    ready_wait: Option<Duration>,
+}
+
+impl ParsedPublication {
+    /// Decode `request`.
+    ///
+    /// # Errors
+    ///
+    /// `INVALID_ARGUMENT` naming the field that does not decode.
+    pub(crate) fn from_proto(mut request: schema::PublishSchemaRequest) -> Result<Self, Status> {
+        let operation =
+            super::operation::optional_descriptor("operation", request.operation.take().as_ref())?;
+        let ready_wait = wait_from_proto("ready_wait", request.ready_wait.take())?;
+        Ok(Self {
+            package: package_from_proto(request)?,
+            operation,
+            ready_wait,
+        })
+    }
+}
+
+/// Publish `publication` in `database`, the namespace's, acting for `actor`,
+/// then wait for readiness as it asks within `deadline`: the answer a client
+/// gets from the member that decides the publication. Blocking.
+///
+/// # Errors
+///
+/// Why the publication or the wait failed.
+pub(crate) fn publish_here(
+    database: &RwLock<Database>,
+    actor: coordinode_core::txn::command::ActingContext,
+    publication: ParsedPublication,
+    deadline: Option<std::time::Instant>,
+) -> Result<schema::PublishSchemaResponse, coordinode_embed::DatabaseError> {
+    let ParsedPublication {
+        package,
+        operation,
+        ready_wait,
+    } = publication;
+    let options = coordinode_embed::PublishOptions {
+        operation,
+        actor: Some(actor),
+    };
+    // Shared: publication commits through the catalog's own guards, and the
+    // database serves everyone else meanwhile. Released before the wait, so
+    // the wait holds back no one who needs the database exclusively.
+    let published: SchemaPublication = database.read().publish_schema_with(package, &options)?;
+    // Outside the publication, which has committed: a wait that runs out
+    // leaves it standing and cancels nothing. Zero reports where each object
+    // stands now.
+    let wait = ready_wait
+        .unwrap_or(Duration::ZERO)
+        .min(deadline.map_or(Duration::MAX, |end| {
+            end.saturating_duration_since(std::time::Instant::now())
+        }));
+    let db = database.read();
+    let readiness = db.await_schema(&published, wait)?;
+    // Taken after the readiness was established, as a read taken then would
+    // be answered: the activation of each object reported READY is under it.
+    let receipt = db.causal_receipt();
+    Ok(schema::PublishSchemaResponse {
+        committed: published.committed,
+        objects: published
+            .objects
+            .iter()
+            .map(|o| {
+                let mut object = published_to_proto(o);
+                let (state, failure) = readiness_of(o, &readiness);
+                object.readiness = state as i32;
+                object.failure = failure;
+                object
+            })
+            .collect(),
+        receipt: Some(crate::proto::replication::CausalReceipt {
+            operation_time: receipt,
+            position: None,
+        }),
+    })
+}
+
 pub struct SchemaServiceImpl {
     /// The database of the namespace each call names: every namespace has a
     /// schema of its own.
     databases: super::namespace::Databases,
+    /// What finds the leader and reaches it, for a publication this member
+    /// does not decide; `None` for a server outside a group.
+    leading: Option<super::statement::StatementExecutor>,
 }
 
 impl SchemaServiceImpl {
@@ -948,7 +1036,41 @@ impl SchemaServiceImpl {
     /// A service answering from `databases`, each call in the namespace it
     /// names.
     pub fn serving(databases: super::namespace::Databases) -> Self {
-        Self { databases }
+        Self {
+            databases,
+            leading: None,
+        }
+    }
+
+    /// The same service carrying a publication it does not decide to the
+    /// leader `executor` finds, as statements go there.
+    pub(crate) fn routing_through(self, executor: super::statement::StatementExecutor) -> Self {
+        Self {
+            leading: Some(executor),
+            ..self
+        }
+    }
+
+    /// The router to the leader when this member does not lead; `None` when
+    /// it does, or serves no group.
+    ///
+    /// # Errors
+    ///
+    /// `UNAVAILABLE` during an election, when no member leads, or when the
+    /// leader cannot be reached.
+    fn leader_router(
+        &self,
+    ) -> Result<Option<coordinode_embed::replication::routing::CommandRouter>, Status> {
+        let Some(executor) = &self.leading else {
+            return Ok(None);
+        };
+        match executor.transaction_leader().map_err(db_error_to_status)? {
+            None => Ok(None),
+            Some(leader) => executor
+                .router(leader)
+                .map(Some)
+                .map_err(db_error_to_status),
+        }
     }
 
     /// The database a test's calls reach, for the test to read and write
@@ -965,7 +1087,9 @@ impl schema::schema_service_server::SchemaService for SchemaServiceImpl {
         &self,
         request: Request<schema::CreateLabelRequest>,
     ) -> Result<Response<schema::Label>, Status> {
-        let database = self.databases.for_call(request.metadata())?;
+        let (database, actor) = self
+            .databases
+            .admitted_acting(&request, coordinode_embed::CallPurpose::ChangeSchema)?;
         let req = request.into_inner();
         let definition = label_from_proto(
             "",
@@ -983,7 +1107,13 @@ impl schema::schema_service_server::SchemaService for SchemaServiceImpl {
         let name = req.name;
         let label = super::blocking(|| -> Result<schema::Label, Status> {
             let db = database.write();
-            db.define_label(definition).map_err(db_error_to_status)?;
+            // The definition commits as the caller's, checked where the log
+            // applies it.
+            db.define_label_with(
+                definition,
+                &coordinode_embed::CatalogOptions { actor: Some(actor) },
+            )
+            .map_err(db_error_to_status)?;
             db.label_schemas()
                 .map_err(db_error_to_status)?
                 .iter()
@@ -1000,70 +1130,55 @@ impl schema::schema_service_server::SchemaService for SchemaServiceImpl {
         &self,
         request: Request<schema::PublishSchemaRequest>,
     ) -> Result<Response<schema::PublishSchemaResponse>, Status> {
-        let database = self.databases.for_call(request.metadata())?;
+        // Published by the caller its credentials prove, in the namespace it
+        // names. Nothing of the namespace is opened here yet: a member that
+        // has not applied its creation still carries the call to the leader
+        // that created it.
+        let (namespace, actor) = self.databases.acting_in(&request)?;
         // The wait after the publication spends what is left of the call's
         // own deadline, counted from its receipt.
         let deadline = super::cypher::grpc_deadline(request.metadata());
-        let mut req = request.into_inner();
-        let operation =
-            super::operation::optional_descriptor("operation", req.operation.take().as_ref())?;
-        let ready_wait = wait_from_proto("ready_wait", req.ready_wait.take())?;
-        let package = package_from_proto(req)?;
-        let published = super::blocking(|| -> Result<SchemaPublication, Status> {
-            // Shared: publication commits through the catalog's own guards,
-            // and the database serves everyone else meanwhile.
-            let db = database.read();
-            match &operation {
-                Some(descriptor) => db.publish_schema_as(package, descriptor),
-                None => db.publish_schema(package),
-            }
-            .map_err(db_error_to_status)
-        })?;
-        // Outside the publication, which has committed: a wait that runs out
-        // leaves it standing and cancels nothing. Zero reports where each
-        // object stands now.
-        let wait =
-            ready_wait
-                .unwrap_or(Duration::ZERO)
-                .min(deadline.map_or(Duration::MAX, |end| {
-                    end.saturating_duration_since(std::time::Instant::now())
-                }));
-        let (readiness, receipt) = super::blocking(|| {
-            let db = database.read();
-            let readiness = db
-                .await_schema(&published, wait)
-                .map_err(db_error_to_status)?;
-            // Taken after the readiness was established, as a read taken then
-            // would be answered: the activation of each object reported READY
-            // is under it.
-            let receipt = db.causal_receipt();
-            Ok::<_, Status>((readiness, receipt))
-        })?;
-        Ok(Response::new(schema::PublishSchemaResponse {
-            committed: published.committed,
-            objects: published
-                .objects
-                .iter()
-                .map(|o| {
-                    let mut object = published_to_proto(o);
-                    let (state, failure) = readiness_of(o, &readiness);
-                    object.readiness = state as i32;
-                    object.failure = failure;
-                    object
+        let request = request.into_inner();
+        // A member that does not lead carries the whole request to the
+        // leader before it reads the catalog or binds a name: the leader
+        // decides the publication, a package in place included, and its
+        // answer is this call's.
+        let router = self.leader_router()?;
+        let routed = router
+            .as_ref()
+            .map(|_| prost::Message::encode_to_vec(&request));
+        // Checked here, whoever publishes it, so a request that does not
+        // decode is refused with the field it names and goes nowhere.
+        let parsed = ParsedPublication::from_proto(request)?;
+        if let (Some(router), Some(request)) = (router, routed) {
+            let answer = router
+                .publish_schema(coordinode_embed::replication::routing::RoutedPublication {
+                    namespace,
+                    actor,
+                    request,
+                    deadline: deadline
+                        .map(|end| end.saturating_duration_since(std::time::Instant::now())),
                 })
-                .collect(),
-            receipt: Some(crate::proto::replication::CausalReceipt {
-                operation_time: receipt,
-                position: None,
-            }),
-        }))
+                .await
+                .map_err(db_error_to_status)?;
+            return prost::Message::decode(answer.as_slice())
+                .map(Response::new)
+                .map_err(|e| Status::internal(format!("the leader's publication answer: {e}")));
+        }
+        // This member decides it: the namespace is opened where it runs.
+        let database = self.databases.database_of(&namespace)?;
+        super::blocking(|| publish_here(&database, actor, parsed, deadline))
+            .map(Response::new)
+            .map_err(db_error_to_status)
     }
 
     async fn await_schema(
         &self,
         request: Request<schema::AwaitSchemaRequest>,
     ) -> Result<Response<schema::AwaitSchemaResponse>, Status> {
-        let database = self.databases.for_call(request.metadata())?;
+        let database = self
+            .databases
+            .admitted(&request, coordinode_embed::CallPurpose::Read)?;
         let req = request.into_inner();
         let wait = wait_from_proto("wait", req.wait)?.unwrap_or(Duration::ZERO);
         let operations: Vec<GenerationId> = req
@@ -1101,7 +1216,9 @@ impl schema::schema_service_server::SchemaService for SchemaServiceImpl {
         &self,
         request: Request<schema::ListLabelsRequest>,
     ) -> Result<Response<schema::ListLabelsResponse>, Status> {
-        let database = self.databases.for_call(request.metadata())?;
+        let database = self
+            .databases
+            .admitted(&request, coordinode_embed::CallPurpose::Read)?;
         let labels = super::blocking(|| -> Result<Vec<schema::Label>, Status> {
             let db = database.read();
             let mut labels: std::collections::BTreeMap<String, schema::Label> = db
@@ -1127,7 +1244,9 @@ impl schema::schema_service_server::SchemaService for SchemaServiceImpl {
         &self,
         request: Request<schema::CreateEdgeTypeRequest>,
     ) -> Result<Response<schema::EdgeType>, Status> {
-        let database = self.databases.for_call(request.metadata())?;
+        let (database, actor) = self
+            .databases
+            .admitted_acting(&request, coordinode_embed::CallPurpose::ChangeSchema)?;
         let req = request.into_inner();
         let definition = edge_type_from_proto(
             "",
@@ -1140,8 +1259,11 @@ impl schema::schema_service_server::SchemaService for SchemaServiceImpl {
         let name = req.name;
         let edge_type = super::blocking(|| -> Result<schema::EdgeType, Status> {
             let db = database.write();
-            db.define_edge_type(definition)
-                .map_err(db_error_to_status)?;
+            db.define_edge_type_with(
+                definition,
+                &coordinode_embed::CatalogOptions { actor: Some(actor) },
+            )
+            .map_err(db_error_to_status)?;
             db.edge_type_schemas()
                 .map_err(db_error_to_status)?
                 .iter()
@@ -1158,7 +1280,9 @@ impl schema::schema_service_server::SchemaService for SchemaServiceImpl {
         &self,
         request: Request<schema::ListEdgeTypesRequest>,
     ) -> Result<Response<schema::ListEdgeTypesResponse>, Status> {
-        let database = self.databases.for_call(request.metadata())?;
+        let database = self
+            .databases
+            .admitted(&request, coordinode_embed::CallPurpose::Read)?;
         let edge_types = super::blocking(|| -> Result<Vec<schema::EdgeType>, Status> {
             let db = database.read();
             let mut types: std::collections::BTreeMap<String, schema::EdgeType> = db
@@ -1185,14 +1309,19 @@ impl schema::schema_service_server::SchemaService for SchemaServiceImpl {
         &self,
         request: Request<schema::CreateConstraintRequest>,
     ) -> Result<Response<schema::Constraint>, Status> {
-        let database = self.databases.for_call(request.metadata())?;
+        let (database, actor) = self
+            .databases
+            .admitted_acting(&request, coordinode_embed::CallPurpose::ChangeSchema)?;
         let declaration = declaration_from_proto(request.into_inner())?;
         let created = super::blocking(|| -> Result<schema::Constraint, Status> {
             // Shared: the call may wait for the build, and the database
             // serves everyone else meanwhile.
             let db = database.read();
             let created = db
-                .create_constraint(declaration)
+                .create_constraint_with(
+                    declaration,
+                    &coordinode_embed::CatalogOptions { actor: Some(actor) },
+                )
                 .map_err(db_error_to_status)?;
             let build = match created.operation {
                 Some(operation) => db
@@ -1209,7 +1338,9 @@ impl schema::schema_service_server::SchemaService for SchemaServiceImpl {
         &self,
         request: Request<schema::DropConstraintRequest>,
     ) -> Result<Response<()>, Status> {
-        let database = self.databases.for_call(request.metadata())?;
+        let (database, actor) = self
+            .databases
+            .admitted_acting(&request, coordinode_embed::CallPurpose::ChangeSchema)?;
         let req = request.into_inner();
         if req.name.is_empty() {
             return Err(invalid_field("name", "a constraint name is required"));
@@ -1217,7 +1348,11 @@ impl schema::schema_service_server::SchemaService for SchemaServiceImpl {
         super::blocking(|| {
             database
                 .write()
-                .drop_constraint(&req.name, req.if_exists)
+                .drop_constraint_with(
+                    &req.name,
+                    req.if_exists,
+                    &coordinode_embed::CatalogOptions { actor: Some(actor) },
+                )
                 .map_err(db_error_to_status)
         })?;
         Ok(Response::new(()))
@@ -1227,7 +1362,9 @@ impl schema::schema_service_server::SchemaService for SchemaServiceImpl {
         &self,
         request: Request<schema::ListConstraintsRequest>,
     ) -> Result<Response<schema::ListConstraintsResponse>, Status> {
-        let database = self.databases.for_call(request.metadata())?;
+        let database = self
+            .databases
+            .admitted(&request, coordinode_embed::CallPurpose::Read)?;
         let constraints = super::blocking(|| -> Result<Vec<schema::Constraint>, Status> {
             let db = database.read();
             let constraints = db.constraints().map_err(db_error_to_status)?;
@@ -1251,7 +1388,9 @@ impl schema::schema_service_server::SchemaService for SchemaServiceImpl {
         &self,
         request: Request<schema::ListIndexBuildsRequest>,
     ) -> Result<Response<schema::ListIndexBuildsResponse>, Status> {
-        let database = self.databases.for_call(request.metadata())?;
+        let database = self
+            .databases
+            .admitted(&request, coordinode_embed::CallPurpose::Read)?;
         let builds = super::blocking(|| {
             database
                 .read()
@@ -1267,7 +1406,9 @@ impl schema::schema_service_server::SchemaService for SchemaServiceImpl {
         &self,
         request: Request<schema::GetIndexBuildRequest>,
     ) -> Result<Response<schema::IndexBuild>, Status> {
-        let database = self.databases.for_call(request.metadata())?;
+        let database = self
+            .databases
+            .admitted(&request, coordinode_embed::CallPurpose::Read)?;
         let req = request.into_inner();
         let operation = operation_from_proto(req.operation)?;
         let wait = wait_from_proto("wait", req.wait)?.unwrap_or(Duration::ZERO);
@@ -1285,7 +1426,9 @@ impl schema::schema_service_server::SchemaService for SchemaServiceImpl {
         &self,
         request: Request<schema::CancelIndexBuildRequest>,
     ) -> Result<Response<schema::IndexBuild>, Status> {
-        let database = self.databases.for_call(request.metadata())?;
+        let database = self
+            .databases
+            .admitted(&request, coordinode_embed::CallPurpose::ChangeSchema)?;
         let req = request.into_inner();
         let operation = operation_from_proto(req.operation)?;
         let build = super::blocking(|| -> Result<schema::IndexBuild, Status> {
@@ -1315,7 +1458,9 @@ impl schema::schema_service_server::SchemaService for SchemaServiceImpl {
         &self,
         request: Request<schema::ListIndexBuildRepairsRequest>,
     ) -> Result<Response<schema::ListIndexBuildRepairsResponse>, Status> {
-        let database = self.databases.for_call(request.metadata())?;
+        let database = self
+            .databases
+            .admitted(&request, coordinode_embed::CallPurpose::Read)?;
         let operation = operation_from_proto(request.into_inner().operation)?;
         let repairs = super::blocking(|| {
             let db = database.read();
@@ -1347,7 +1492,9 @@ impl schema::schema_service_server::SchemaService for SchemaServiceImpl {
         &self,
         request: Request<schema::CheckIndexRequest>,
     ) -> Result<Response<schema::IndexCheck>, Status> {
-        let database = self.databases.for_call(request.metadata())?;
+        let database = self
+            .databases
+            .admitted(&request, coordinode_embed::CallPurpose::ChangeSchema)?;
         let selector = check_selector(request.into_inner().index)?;
         let check = super::blocking(|| -> Result<schema::IndexCheck, Status> {
             let db = database.read();
@@ -1361,7 +1508,9 @@ impl schema::schema_service_server::SchemaService for SchemaServiceImpl {
         &self,
         request: Request<schema::ListIndexChecksRequest>,
     ) -> Result<Response<schema::ListIndexChecksResponse>, Status> {
-        let database = self.databases.for_call(request.metadata())?;
+        let database = self
+            .databases
+            .admitted(&request, coordinode_embed::CallPurpose::Read)?;
         let checks = super::blocking(|| -> Result<Vec<schema::IndexCheck>, Status> {
             Ok(database
                 .read()
@@ -1378,7 +1527,9 @@ impl schema::schema_service_server::SchemaService for SchemaServiceImpl {
         &self,
         request: Request<schema::GetIndexCheckRequest>,
     ) -> Result<Response<schema::IndexCheck>, Status> {
-        let database = self.databases.for_call(request.metadata())?;
+        let database = self
+            .databases
+            .admitted(&request, coordinode_embed::CallPurpose::Read)?;
         let req = request.into_inner();
         let operation = operation_from_proto(req.operation)?;
         let wait = wait_from_proto("wait", req.wait)?.unwrap_or(Duration::ZERO);
@@ -1390,7 +1541,9 @@ impl schema::schema_service_server::SchemaService for SchemaServiceImpl {
         &self,
         request: Request<schema::CancelIndexCheckRequest>,
     ) -> Result<Response<schema::IndexCheck>, Status> {
-        let database = self.databases.for_call(request.metadata())?;
+        let database = self
+            .databases
+            .admitted(&request, coordinode_embed::CallPurpose::ChangeSchema)?;
         let operation = operation_from_proto(request.into_inner().operation)?;
         let check = super::blocking(|| -> Result<schema::IndexCheck, Status> {
             let db = database.read();
@@ -1405,7 +1558,9 @@ impl schema::schema_service_server::SchemaService for SchemaServiceImpl {
         &self,
         request: Request<schema::ReindexRequest>,
     ) -> Result<Response<schema::IndexBuild>, Status> {
-        let database = self.databases.for_call(request.metadata())?;
+        let database = self
+            .databases
+            .admitted(&request, coordinode_embed::CallPurpose::ChangeSchema)?;
         let req = request.into_inner();
         let selector = reindex_selector(req.index)?;
         let wait = wait_from_proto("wait", req.wait)?.unwrap_or(Duration::ZERO);

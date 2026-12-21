@@ -15,6 +15,7 @@
 //! | `get_cluster_status_standalone_reports_single_leader` | GetClusterStatus | Standalone node self-reports as leader |
 //! | `self_decommission_transfers_leadership_off_the_leader` | DecommissionNode | Leader decommissions itself: leadership transfers to a peer + membership shrinks (the `decommission_self` service path) |
 //! | `the_leader_of_a_pair_is_refused_its_own_decommission_and_keeps_leading` | DecommissionNode | The leader of two voters is refused before any leadership transfer; leader and members unchanged |
+//! | `a_removed_member_routes_nothing_and_a_removed_executor_runs_nothing` | RemoveNode, CommandRouting | A removed sender's open routing session and a new one are refused; a leader that removed itself refuses the commands routed to it; refused writes leave nothing |
 //! | `a_standalone_server_with_data_grows_into_a_cluster` | JoinNode | A machine that already holds data restarts with `--peers`, a second machine is added, and the pre-cluster data is on it |
 //! | `a_server_that_still_holds_data_is_refused_as_a_joiner` | serve | The same machine started as a joiner refuses at startup and names the empty directory as the fix |
 //! | `a_machine_with_data_grows_to_three_and_shrinks_to_the_quorum_floor` | JoinNode, DecommissionNode | A machine with data grows to three and back to two with its data on both members; the step to one is refused naming the rule |
@@ -46,6 +47,7 @@ use coordinode_integration::proto::admin::{
     DecommissionNodeRequest, GetClusterStatusRequest, JoinNodeRequest, NodeRole,
     cluster_service_client::ClusterServiceClient,
 };
+use coordinode_integration::proto::internode::routing as routing_wire;
 use coordinode_integration::proto::query::ExecuteCypherRequest;
 use coordinode_integration::proto::replication::ReadConcern;
 use tonic::transport::Channel;
@@ -313,6 +315,244 @@ async fn the_leader_of_a_pair_is_refused_its_own_decommission_and_keeps_leading(
         forced.message().contains("only a graceful decommission"),
         "{forced:?}"
     );
+}
+
+/// One routing session a member's ingress holds to another member: the
+/// stream every command it routes there travels on.
+struct RoutingSession {
+    requests: tokio::sync::mpsc::UnboundedSender<routing_wire::RoutedRequest>,
+    replies: tonic::Streaming<routing_wire::RoutedReply>,
+    next: u64,
+}
+
+/// Open a routing session to the member on `port` as the member on
+/// `as_port` does: under its node identity, naming `deployment`. The
+/// member's refusal of the opening is the error.
+async fn open_routing(
+    port: u16,
+    as_port: u16,
+    deployment: &[u8],
+) -> Result<RoutingSession, tonic::Status> {
+    use routing_wire::command_routing_service_client::CommandRoutingServiceClient;
+
+    let (requests, outbound) = tokio::sync::mpsc::unbounded_channel();
+    let mut request = tonic::Request::new(tokio_stream::wrappers::UnboundedReceiverStream::new(
+        outbound,
+    ));
+    // The routed error encoding an ingress of this version reads.
+    request.metadata_mut().insert(
+        "cn-routed-error-codec",
+        tonic::metadata::MetadataValue::from_static("2"),
+    );
+    request.metadata_mut().insert_bin(
+        "cn-deployment-bin",
+        tonic::metadata::MetadataValue::from_bytes(deployment),
+    );
+    let replies = CommandRoutingServiceClient::new(coordinode_integration::harness::node_channel(
+        port, as_port,
+    ))
+    .session(request)
+    .await?
+    .into_inner();
+    Ok(RoutingSession {
+        requests,
+        replies,
+        next: 1,
+    })
+}
+
+impl RoutingSession {
+    /// Route `query` as an autonomous statement of a trusted deployment in
+    /// the default namespace; the member's answer to it.
+    async fn run(&mut self, query: &str) -> routing_wire::routed_reply::Reply {
+        use routing_wire::acting_context::Context;
+        use routing_wire::routed_request::Request;
+
+        let call = self.next;
+        self.next += 1;
+        self.requests
+            .send(routing_wire::RoutedRequest {
+                call,
+                namespace: "default".to_owned(),
+                request: Some(Request::Execute(routing_wire::RoutedStatement {
+                    actor: Some(routing_wire::ActingContext {
+                        context: Some(Context::Trusted(routing_wire::Trusted {})),
+                    }),
+                    query: query.to_owned(),
+                    deadline_ms: 30_000,
+                    ..Default::default()
+                })),
+            })
+            .expect("the session is open");
+        loop {
+            let reply = tokio::time::timeout(Duration::from_secs(30), self.replies.message())
+                .await
+                .expect("answered in time")
+                .expect("the session holds")
+                .expect("a reply");
+            if reply.call == call {
+                return reply.reply.expect("an answer");
+            }
+        }
+    }
+}
+
+/// Whether a routed statement's answer is a run to its end.
+fn ran(reply: &routing_wire::routed_reply::Reply) -> bool {
+    use routing_wire::routed_reply::Reply;
+    use routing_wire::routed_statement_event::Event;
+    matches!(reply, Reply::Frame(frame)
+        if frame.events.iter().any(|e| matches!(e.event, Some(Event::End(_))))
+            && !frame.events.iter().any(|e| matches!(e.event, Some(Event::Error(_)))))
+}
+
+/// The reason a routed command was refused for, if it was.
+fn refused_for(reply: &routing_wire::routed_reply::Reply) -> Option<&str> {
+    match reply {
+        routing_wire::routed_reply::Reply::Refused(refusal) => Some(refusal.reason.as_str()),
+        _ => None,
+    }
+}
+
+/// The reason the member on `port` refused one session opened as the member
+/// on `as_port` for (its `cn-routing-refused`); `None` when it opened.
+async fn routing_open_refused_for(port: u16, as_port: u16, deployment: &[u8]) -> Option<String> {
+    match open_routing(port, as_port, deployment).await {
+        Ok(_) => None,
+        Err(status) => Some(
+            status
+                .metadata()
+                .get("cn-routing-refused")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_else(|| panic!("refused without a reason: {status:?}"))
+                .to_owned(),
+        ),
+    }
+}
+
+/// Removing members stops what they route and run, on the routing sessions
+/// already open, between separate server processes. Once the leader applied
+/// the removal of member 2, the next command on 2's open session is refused
+/// as the sender's before it runs, and so is a session 2 opens anew, while
+/// member 3's session goes on writing. Once the leader removed itself (it
+/// applies its own removal, OpenRaft's ordinary path, and keeps running), the
+/// next command on 3's session to it, open since before, is refused as the
+/// executor's, as is a new session. The refused writes left nothing: the
+/// surviving member holds exactly the admitted ones.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_removed_member_routes_nothing_and_a_removed_executor_runs_nothing() {
+    use coordinode_integration::proto::admin::RemoveNodeRequest;
+    use coordinode_integration::proto::common::property_value::Value as Pv;
+
+    let (p1, p2, p3) = (free_port(), free_port(), free_port());
+    let n1 = CoordinodeProcess::start_cluster_member(1, p1, &[p2, p3]).await;
+    let n2 = CoordinodeProcess::start_cluster_member(2, p2, &[p1, p3]).await;
+    let n3 = CoordinodeProcess::start_cluster_member(3, p3, &[p1, p2]).await;
+    let mut leader = n1.cluster_client().await;
+    for (id, member) in [(2, &n2), (3, &n3)] {
+        leader
+            .join_node(JoinNodeRequest {
+                node_id: id,
+                address: member.member_addr(),
+                pre_seeded: false,
+                node_identity: member.member_identity(),
+            })
+            .await
+            .expect("JoinNode must be accepted");
+        wait_for_voters(
+            &mut leader,
+            usize::try_from(id).expect("small"),
+            Duration::from_secs(40),
+        )
+        .await;
+    }
+    let status = leader
+        .get_cluster_status(GetClusterStatusRequest {})
+        .await
+        .expect("status")
+        .into_inner();
+    let deployment: Vec<u8> = (0..status.deployment.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&status.deployment[i..i + 2], 16).expect("a hex deployment"))
+        .collect();
+
+    // One session each, open and serving before any removal.
+    let mut from_two = open_routing(p1, p2, &deployment).await.expect("2 routes");
+    let mut from_three = open_routing(p1, p3, &deployment).await.expect("3 routes");
+    for (session, by) in [
+        (&mut from_two, "two-before"),
+        (&mut from_three, "three-before"),
+    ] {
+        let reply = session
+            .run(&format!("CREATE (:Probe {{by: '{by}'}})"))
+            .await;
+        assert!(ran(&reply), "{by}: {reply:?}");
+    }
+
+    // Member 2 removed. The leader installs the membership before it answers
+    // the change, so the very next command on 2's open session, sent at once,
+    // is refused, and so is one session 2 opens anew.
+    leader
+        .remove_node(RemoveNodeRequest {
+            node_id: "2".to_owned(),
+        })
+        .await
+        .expect("member 2 removed");
+    let reply = from_two.run("CREATE (:Probe {by: 'two-after'})").await;
+    assert_eq!(refused_for(&reply), Some("sender"), "{reply:?}");
+    assert_eq!(
+        routing_open_refused_for(p1, p2, &deployment)
+            .await
+            .as_deref(),
+        Some("sender")
+    );
+    let reply = from_three
+        .run("CREATE (:Probe {by: 'three-between'})")
+        .await;
+    assert!(ran(&reply), "a member still bound routes on: {reply:?}");
+
+    // The leader removes itself and keeps running. It answers the change
+    // once it installed the membership without itself (leadership passes on
+    // later), so the next command on 3's open session to it, sent at once,
+    // is refused as the executor's, and so is one session opened anew.
+    leader
+        .remove_node(RemoveNodeRequest {
+            node_id: "1".to_owned(),
+        })
+        .await
+        .expect("the leader removed itself");
+    let reply = from_three.run("CREATE (:Probe {by: 'three-after'})").await;
+    assert_eq!(refused_for(&reply), Some("executor"), "{reply:?}");
+    assert_eq!(
+        routing_open_refused_for(p1, p3, &deployment)
+            .await
+            .as_deref(),
+        Some("executor")
+    );
+
+    // What the survivor holds: the admitted writes and none refused.
+    let deadline = Instant::now() + Duration::from_secs(40);
+    let held = loop {
+        match cypher_on(&n3, "MATCH (p:Probe) RETURN p.by AS by ORDER BY by").await {
+            Ok(rows) => break rows,
+            Err(status) => {
+                assert!(
+                    Instant::now() < deadline,
+                    "no leader to read from: {status:?}"
+                );
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
+        }
+    };
+    let held: Vec<String> = held
+        .iter()
+        .map(|row| match &row.values[0].value {
+            Some(Pv::StringValue(by)) => by.clone(),
+            other => panic!("unexpected value {other:?}"),
+        })
+        .collect();
+    assert_eq!(held, ["three-before", "three-between", "two-before"]);
+    drop((n1, n2, n3));
 }
 
 /// A single machine that already holds data becomes a replicated one, driven

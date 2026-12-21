@@ -87,6 +87,27 @@ pub struct ChangeEventServiceImpl {
     tuning: CdcStreamTuning,
     /// The streams delivering now, of either transport.
     live: Arc<LiveStreams>,
+    /// Who a client call acts as.
+    access: Arc<crate::client_access::ClientAccess>,
+}
+
+/// Refuse a principal that may not read `engine`'s namespace now; the
+/// trusted host reads every one.
+fn admit_reader(
+    engine: &StorageEngine,
+    reader: Option<&coordinode_core::access::PrincipalId>,
+) -> Result<(), Status> {
+    let Some(principal) = reader else {
+        return Ok(());
+    };
+    coordinode_storage::engine::access::may_read(engine.deployment(), principal, engine.namespace())
+        .map_err(|e| Status::internal(format!("the access catalog: {e}")))?
+        .map_err(|refusal| {
+            super::access_refused_status(
+                "the change stream's principal may not read the namespace".to_owned(),
+                &refusal,
+            )
+        })
 }
 
 impl ChangeEventServiceImpl {
@@ -115,7 +136,18 @@ impl ChangeEventServiceImpl {
             applied_changes,
             tuning: CdcStreamTuning::default(),
             live: Arc::default(),
+            // The embedding host's own streams; a server names its clients'
+            // access with `with_client_access`.
+            access: Arc::new(crate::client_access::ClientAccess::Trusted),
         }
+    }
+
+    /// The same service authenticating its clients' calls by `access`.
+    pub(crate) fn with_client_access(
+        self,
+        access: Arc<crate::client_access::ClientAccess>,
+    ) -> Self {
+        Self { access, ..self }
     }
 
     /// The same service pacing its streams by `tuning`; the store holds
@@ -345,6 +377,7 @@ impl ChangeStreamService for ChangeEventServiceImpl {
         &self,
         request: Request<SubscribeRequest>,
     ) -> Result<Response<Self::SubscribeStream>, Status> {
+        let reader = self.reader(&request)?;
         let namespace = named_namespace(request.metadata())?;
         // The stream's slot keeps one batch on its way at a time; the
         // channel holds it, or the error that ends the stream.
@@ -362,6 +395,7 @@ impl ChangeStreamService for ChangeEventServiceImpl {
         let opened = self
             .open(
                 &namespace,
+                reader,
                 &peer,
                 request.into_inner(),
                 Delivery::Stream { tx },
@@ -387,8 +421,10 @@ impl ChangeStreamService for ChangeEventServiceImpl {
         &self,
         request: Request<CancelSubscriptionRequest>,
     ) -> Result<Response<CancelSubscriptionResponse>, Status> {
+        let reader = self.reader(&request)?;
         let namespace = named_namespace(request.metadata())?;
-        self.cancel(&namespace, request.into_inner()).await?;
+        self.cancel(&namespace, reader.as_ref(), request.into_inner())
+            .await?;
         Ok(Response::new(CancelSubscriptionResponse {}))
     }
 
@@ -396,9 +432,31 @@ impl ChangeStreamService for ChangeEventServiceImpl {
         &self,
         request: Request<AcknowledgeSubscriptionRequest>,
     ) -> Result<Response<AcknowledgeSubscriptionResponse>, Status> {
+        let reader = self.reader(&request)?;
         let namespace = named_namespace(request.metadata())?;
-        self.acknowledge(&namespace, request.into_inner()).await?;
+        self.acknowledge(&namespace, reader.as_ref(), request.into_inner())
+            .await?;
         Ok(Response::new(AcknowledgeSubscriptionResponse {}))
+    }
+}
+
+impl ChangeEventServiceImpl {
+    /// The principal `request` acts as, `None` for explicitly trusted
+    /// access.
+    ///
+    /// # Errors
+    ///
+    /// `UNAUTHENTICATED` for a request that proves no principal where one is
+    /// required.
+    fn reader<T>(
+        &self,
+        request: &Request<T>,
+    ) -> Result<Option<coordinode_core::access::PrincipalId>, Status> {
+        Ok(self
+            .access
+            .authenticate_request(request)?
+            .principal()
+            .map(|authenticated| authenticated.principal.clone()))
     }
 }
 
@@ -529,6 +587,7 @@ impl ChangeEventServiceImpl {
     pub(crate) async fn open(
         &self,
         namespace: &str,
+        reader: Option<coordinode_core::access::PrincipalId>,
         peer: &str,
         req: SubscribeRequest,
         delivery: Delivery,
@@ -557,6 +616,9 @@ impl ChangeEventServiceImpl {
             ));
         }
         let engine = self.engine_in(namespace)?;
+        // Before the stream tells anything of the namespace, its cursor or a
+        // registration included; each batch is checked again as it goes.
+        admit_reader(&engine, reader.as_ref())?;
         // A cursor reads what it was read with: the labels it names, by
         // identity, even when one was dropped and its name bound again.
         let (start, interest) = if req.cursor.is_empty() {
@@ -587,7 +649,9 @@ impl ChangeEventServiceImpl {
                     .change_cursor_at((self.applied)(), interest)
                     .map_err(|e| Status::internal(format!("change cursor: {e}")))?,
             };
-            return self.start(engine, cursor, None, delivery, listed).await;
+            return self
+                .start(engine, reader, cursor, None, delivery, listed)
+                .await;
         }
 
         let registry = self.registry.clone();
@@ -633,7 +697,7 @@ impl ChangeEventServiceImpl {
             registry,
             handle,
         };
-        self.start(engine, cursor, Some(registration), delivery, listed)
+        self.start(engine, reader, cursor, Some(registration), delivery, listed)
             .await
     }
 
@@ -642,6 +706,7 @@ impl ChangeEventServiceImpl {
     async fn start(
         &self,
         engine: Arc<StorageEngine>,
+        reader: Option<coordinode_core::access::PrincipalId>,
         cursor: ChangeCursor,
         registration: Option<Registration>,
         delivery: Delivery,
@@ -668,6 +733,7 @@ impl ChangeEventServiceImpl {
         tokio::spawn(stream_consumer(StreamState {
             live,
             engine,
+            reader,
             registration,
             cursor,
             follower,
@@ -689,12 +755,14 @@ impl ChangeEventServiceImpl {
     pub(crate) async fn cancel(
         &self,
         namespace: &str,
+        reader: Option<&coordinode_core::access::PrincipalId>,
         req: CancelSubscriptionRequest,
     ) -> Result<(), Status> {
         if req.consumer_id.is_empty() {
             return Err(Status::invalid_argument("cancelling needs a consumer_id"));
         }
         let engine = self.engine_in(namespace)?;
+        admit_reader(&engine, reader)?;
         let registry = self.registry.clone();
         let handle =
             RegisteredHandle::new(consumer_key(&engine, &req.consumer_id), req.incarnation);
@@ -711,6 +779,7 @@ impl ChangeEventServiceImpl {
     pub(crate) async fn acknowledge(
         &self,
         namespace: &str,
+        reader: Option<&coordinode_core::access::PrincipalId>,
         req: AcknowledgeSubscriptionRequest,
     ) -> Result<(), Status> {
         if req.consumer_id.is_empty() {
@@ -722,6 +791,7 @@ impl ChangeEventServiceImpl {
             return Err(Status::invalid_argument("acknowledging needs a cursor"));
         }
         let engine = self.engine_in(namespace)?;
+        admit_reader(&engine, reader)?;
         let cursor = ChangeCursor::from_bytes(&req.cursor)
             .map_err(|e| Status::invalid_argument(format!("cursor: {e}")))?;
         same_namespace(&engine, &cursor)?;
@@ -818,6 +888,10 @@ struct StreamState {
     /// ends.
     live: LiveGuard,
     engine: Arc<StorageEngine>,
+    /// The principal the stream reads for, admitted again before each batch
+    /// goes: a revocation ends the stream before it discloses more. `None`
+    /// for explicitly trusted access.
+    reader: Option<coordinode_core::access::PrincipalId>,
     /// The registration a named stream reads as; `None` for an ordinary
     /// watch, which owns nothing on the source.
     registration: Option<Registration>,
@@ -982,6 +1056,19 @@ async fn stream_consumer(mut s: StreamState) {
         // the one it stopped inside excepted. A cursor between two units of
         // an entry stopped at a transaction's boundary, not inside one.
         if !caught_up {
+            // The batch is disclosed only while its principal may still read
+            // the namespace, as the catalog holds now.
+            if s.reader.is_some() {
+                let (engine, reader) = (Arc::clone(&s.engine), s.reader.clone());
+                let admitted =
+                    tokio::task::spawn_blocking(move || admit_reader(&engine, reader.as_ref()))
+                        .await
+                        .unwrap_or_else(|e| Err(Status::internal(format!("access check: {e}"))));
+                if let Err(status) = admitted {
+                    s.delivery.fail(status).await;
+                    break;
+                }
+            }
             let delivers = Delivers {
                 stream: Arc::clone(s.live.stream()),
                 position: s.cursor.position(),

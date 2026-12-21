@@ -59,4 +59,9 @@ pub mod operation {
 #[allow(clippy::all, dead_code)]
 pub mod internode {
     include!(concat!(env!("OUT_DIR"), "/coordinode.internode.rs"));
+
+    #[allow(clippy::all, dead_code)]
+    pub mod routing {
+        include!(concat!(env!("OUT_DIR"), "/coordinode.internode.routing.rs"));
+    }
 }

@@ -26,15 +26,24 @@ struct Server {
     grpc_port: u16,
     ops_port: u16,
     _data: tempfile::TempDir,
+    /// Holds the server's config file.
+    _config: tempfile::TempDir,
 }
 
 impl Server {
     /// Start `serve`, with `extra` arguments ahead of the listener flags.
+    /// The fixture's only party is this test: its client access is trusted
+    /// by explicit choice, in a config file of its own.
     fn start(extra: &[&str]) -> Self {
         let data = tempfile::tempdir().expect("tempdir");
+        let config_dir = tempfile::tempdir().expect("tempdir");
+        let config = config_dir.path().join("coordinode.conf");
+        std::fs::write(&config, "client_access: trusted\n").expect("write config");
         let (grpc_port, ops_port) = (free_port(), free_port());
         let mut cmd = Command::new(binary_path());
         cmd.arg("serve")
+            .arg("--config")
+            .arg(&config)
             .args(extra)
             .arg("--addr")
             .arg(format!("[::1]:{grpc_port}"))
@@ -53,6 +62,7 @@ impl Server {
             grpc_port,
             ops_port,
             _data: data,
+            _config: config_dir,
         }
     }
 
@@ -144,7 +154,11 @@ fn the_check_reads_the_servers_config_file() {
     let dir = tempfile::tempdir().expect("tempdir");
     let config = dir.path().join("coordinode.conf");
     let ops_port = free_port();
-    std::fs::write(&config, format!("ops_addr: \"[::1]:{ops_port}\"\n")).expect("write config");
+    std::fs::write(
+        &config,
+        format!("client_access: trusted\nops_addr: \"[::1]:{ops_port}\"\n"),
+    )
+    .expect("write config");
     let config = config.to_str().expect("utf-8 path").to_owned();
 
     // The server takes its ops address from the same file: no --ops-addr.
@@ -165,6 +179,7 @@ fn the_check_reads_the_servers_config_file() {
         grpc_port,
         ops_port,
         _data: data,
+        _config: dir,
     };
     assert!(server.running(), "the server started");
 

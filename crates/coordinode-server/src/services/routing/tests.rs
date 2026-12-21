@@ -10,7 +10,7 @@ use coordinode_embed::DatabaseError;
 use coordinode_embed::operation::Resolve;
 use coordinode_embed::replication::routing::{
     AnswerWriter, CommandExecutor, CommandRouter, CommandRoutingHandler, MAX_ROUTED_MESSAGE,
-    RoutedBegin, RoutedCommit, RoutedOperationCall, RoutedRollback, RoutedSettings,
+    RoutedActors, RoutedBegin, RoutedCommit, RoutedOperationCall, RoutedRollback, RoutedSettings,
     RoutedStatement,
 };
 use tonic_types::StatusExt;
@@ -20,8 +20,17 @@ use crate::services::cypher::db_error_to_status;
 use crate::services::statement::tests::standalone;
 
 /// The same executor twice: called on this member, and served to a router
-/// over the routing service, as another member reaches it.
+/// over the routing service, as another member reaches it. The standalone
+/// executor acts with full trust, as a deployment that chose it explicitly
+/// does.
 async fn both_ways() -> (Arc<ServerCommandExecutor>, CommandRouter, tempfile::TempDir) {
+    both_ways_for(RoutedActors::TrustedAndPrincipals).await
+}
+
+/// [`both_ways`], the routing service running commands for `actors`.
+async fn both_ways_for(
+    actors: RoutedActors,
+) -> (Arc<ServerCommandExecutor>, CommandRouter, tempfile::TempDir) {
     let (executor, dir) = standalone();
     let executor = Arc::new(ServerCommandExecutor::new(executor));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -32,7 +41,11 @@ async fn both_ways() -> (Arc<ServerCommandExecutor>, CommandRouter, tempfile::Te
     let served = Arc::clone(&executor);
     tokio::spawn(async move {
         tonic::transport::Server::builder()
-            .add_service(CommandRoutingHandler::new(served).into_service(MAX_ROUTED_MESSAGE))
+            .add_service(
+                CommandRoutingHandler::new(served)
+                    .running_for(actors)
+                    .into_service(MAX_ROUTED_MESSAGE),
+            )
             .serve_with_incoming(incoming)
             .await
             .expect("serve");
@@ -273,4 +286,48 @@ async fn an_operation_call_fails_the_same_way_on_both_paths() {
         "{routed:?}"
     );
     assert_same("resolution under another deployment", local, routed);
+}
+
+/// A member still running trusted forwards an operation call acting with
+/// full trust to a member that serves principals: the receiving server
+/// refuses it before its executor runs it, as its own client access
+/// decides, and the forwarding member serves nothing routed (`NotServing`).
+/// The issuer was not enrolled: enrolled here afterwards, its first
+/// incarnation is the first one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_member_serving_principals_runs_no_forwarded_trusted_operation() {
+    // Chosen as `serve` chooses it: principals over client TLS verifying
+    // client certificates.
+    let principals = crate::client_access::ClientAccess::from_config(
+        Some(crate::config::ClientAccessSetting::Principals),
+        &[],
+        true,
+        true,
+    )
+    .expect("principals in force");
+    let (executor, router, _dir) = both_ways_for(principals.routed_actors()).await;
+    let issuer = IssuerId([7; 16]);
+
+    let refused = router
+        .operation(&ActingContext::Trusted, RoutedOperationCall::Enroll(issuer))
+        .await
+        .expect_err("full trust is refused");
+    assert!(matches!(refused, DatabaseError::NotServing), "{refused:?}");
+
+    let first = tokio::task::spawn_blocking(move || {
+        executor.operation(ActingContext::Trusted, RoutedOperationCall::Enroll(issuer))
+    })
+    .await
+    .expect("joined")
+    .expect("enrolled here");
+    assert!(
+        matches!(
+            first,
+            coordinode_embed::replication::routing::RoutedOperationAnswer::Enrolled {
+                incarnation: 1,
+                ..
+            }
+        ),
+        "the refused enrollment never ran: {first:?}"
+    );
 }

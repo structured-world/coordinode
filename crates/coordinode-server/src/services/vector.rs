@@ -168,7 +168,7 @@ impl query::vector_service_server::VectorService for VectorServiceImpl {
         &self,
         request: Request<query::VectorSearchRequest>,
     ) -> Result<Response<query::VectorSearchResponse>, Status> {
-        let database = self.databases.for_call(request.metadata())?;
+        let (database, actor) = self.databases.bound(&request)?;
         let req = request.into_inner();
 
         let query_vector = req
@@ -217,7 +217,7 @@ impl query::vector_service_server::VectorService for VectorServiceImpl {
             // A statement's failure: a query vector the metric cannot
             // evaluate is the caller's, answered INVALID_ARGUMENT.
             let (result, hold) =
-                super::graph::read_held(&db, &cypher, params).map_err(db_error_to_status)?;
+                super::graph::read_held(&db, actor, &cypher, params).map_err(db_error_to_status)?;
             // Each node's version as the search saw it.
             let versions = super::graph::versions_held(
                 &db,
@@ -248,7 +248,7 @@ impl query::vector_service_server::VectorService for VectorServiceImpl {
         &self,
         request: Request<query::HybridSearchRequest>,
     ) -> Result<Response<query::HybridSearchResponse>, Status> {
-        let database = self.databases.for_call(request.metadata())?;
+        let (database, actor) = self.databases.bound(&request)?;
         let req = request.into_inner();
 
         let query_vector = req
@@ -295,7 +295,7 @@ impl query::vector_service_server::VectorService for VectorServiceImpl {
         let (rows, versions) = super::blocking(|| {
             let db = database.read();
             let (result, hold) =
-                super::graph::read_held(&db, &cypher, params).map_err(db_error_to_status)?;
+                super::graph::read_held(&db, actor, &cypher, params).map_err(db_error_to_status)?;
             let versions = super::graph::versions_held(
                 &db,
                 &hold,

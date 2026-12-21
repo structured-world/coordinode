@@ -8,16 +8,21 @@
 #   7080 — gRPC (native API)
 #   7081 — REST/JSON (embedded structured-proxy inside coordinode binary)
 #   7084 — Prometheus /metrics, /health, /ready
+#
+# Every caller is trusted here (`--client-access trusted`), so the ports are
+# published to this machine's loopback only. A deployment other networks
+# reach runs `client_access: principals` with client TLS instead.
 
 services:
   coordinode:
     build: .
     image: coordinode:latest
     container_name: coordinode
+    command: ["serve", "--addr", "[::]:7080", "--data", "/data", "--client-access", "trusted"]
     ports:
-      - "7080:7080"   # gRPC
-      - "7081:7081"   # REST/JSON (embedded proxy, same binary)
-      - "7084:7084"   # Prometheus /metrics, /health, /ready
+      - "127.0.0.1:7080:7080"   # gRPC
+      - "127.0.0.1:7081:7081"   # REST/JSON (embedded proxy, same binary)
+      - "127.0.0.1:7084:7084"   # Prometheus /metrics, /health, /ready
     volumes:
       - coordinode-data:/data
     environment:

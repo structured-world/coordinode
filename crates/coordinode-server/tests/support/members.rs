@@ -10,7 +10,7 @@ use std::time::Duration;
 use coordinode_core::txn::timestamp::TimestampOracle;
 use coordinode_embed::Database;
 use coordinode_embed::replication::routing::{
-    CheckedRoutingLimits, CommandRoutingHandler, MAX_ROUTED_MESSAGE, RoutingLimits,
+    CheckedRoutingLimits, CommandRoutingHandler, MAX_ROUTED_MESSAGE, RoutedActors, RoutingLimits,
 };
 use coordinode_raft::cluster::RaftNode;
 use coordinode_raft::proposal::RaftProposalPipeline;
@@ -197,10 +197,13 @@ pub async fn open_node_routing(
         .with_change_streams(cdc);
     // What a member passes its clients' commands to the leader through.
     let routed = Arc::new(ServerCommandExecutor::new(executor.clone()));
+    // The members' executors act with full trust, as a deployment that chose
+    // it explicitly does.
     let handler = match limits {
         Some(limits) => CommandRoutingHandler::limited(routed, limits),
         None => CommandRoutingHandler::new(routed),
-    };
+    }
+    .running_for(RoutedActors::TrustedAndPrincipals);
     let routing = match slots {
         Some(slots) => handler.sharing(slots),
         None => handler,

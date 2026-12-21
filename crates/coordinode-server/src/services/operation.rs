@@ -146,23 +146,42 @@ impl OperationServiceImpl {
         Self { executor }
     }
 
-    /// Carry out `call` here; one this member refuses because it does not
-    /// lead goes to the leader over the routing service between members.
-    async fn decided(&self, call: RoutedOperationCall) -> Result<RoutedOperationAnswer, Status> {
+    /// Who `request` acts as on the deployment's operation records: the
+    /// verified principal, whose subject and trust scope own the issuer it
+    /// enrolls or controls, checked on every operation control; or full
+    /// trust where the deployment chose it explicitly. The namespace the
+    /// request names, if any, is carried along and never opened.
+    ///
+    /// # Errors
+    ///
+    /// `UNAUTHENTICATED` for a request that proves no principal where one is
+    /// required; `INVALID_ARGUMENT` for an unreadable namespace name.
+    fn actor<T>(&self, request: &Request<T>) -> Result<ActingContext, Status> {
+        let authenticated = self.executor.authenticate(request)?;
+        // Operation records belong to the deployment: an issuer is owned by
+        // the principal's subject and trust scope, and an outcome stays
+        // resolvable by its descriptor after the namespace it wrote in is
+        // dropped. No live namespace is needed or opened.
+        let namespace = super::namespace::from_metadata(request.metadata())?;
+        Ok(authenticated.acting_on_deployment(namespace.as_deref()))
+    }
+
+    /// Carry out `call` as `actor` here; one this member refuses because it
+    /// does not lead goes to the leader over the routing service between
+    /// members, acting for the same caller.
+    async fn decided(
+        &self,
+        actor: &ActingContext,
+        call: RoutedOperationCall,
+    ) -> Result<RoutedOperationAnswer, Status> {
         // A copy for the leader: the local attempt consumes the call.
         let onward = call.clone();
-        match super::blocking(|| {
-            run_operation(
-                &self.executor.database().read(),
-                &ActingContext::Trusted,
-                call,
-            )
-        }) {
+        match super::blocking(|| run_operation(&self.executor.database().read(), actor, call)) {
             Ok(answer) => Ok(answer),
             Err(e) => match leader_hint(&e) {
                 Some(leader) => {
                     let routed = match self.executor.router(leader) {
-                        Ok(router) => router.operation(&ActingContext::Trusted, onward).await,
+                        Ok(router) => router.operation(actor, onward).await,
                         Err(e) => Err(e),
                     };
                     routed.map_err(db_error_to_status)
@@ -187,8 +206,12 @@ impl wire::operation_service_server::OperationService for OperationServiceImpl {
         &self,
         request: Request<wire::EnrollIssuerRequest>,
     ) -> Result<Response<wire::EnrollIssuerResponse>, Status> {
+        let actor = self.actor(&request)?;
         let issuer = issuer_from_proto("issuer", &request.into_inner().issuer)?;
-        match self.decided(RoutedOperationCall::Enroll(issuer)).await? {
+        match self
+            .decided(&actor, RoutedOperationCall::Enroll(issuer))
+            .await?
+        {
             RoutedOperationAnswer::Enrolled {
                 incarnation,
                 next_sequence,
@@ -206,10 +229,14 @@ impl wire::operation_service_server::OperationService for OperationServiceImpl {
         &self,
         request: Request<wire::ResumeIssuerRequest>,
     ) -> Result<Response<wire::ResumeIssuerResponse>, Status> {
+        let actor = self.actor(&request)?;
         let req = request.into_inner();
         let issuer = issuer_from_proto("issuer", &req.issuer)?;
+        // Resumed by its owner only: a reissued credential of the same
+        // principal resumes it, another principal cannot.
         let resumed = super::blocking(|| {
-            self.executor.database().read().resume_issuer(
+            self.executor.database().read().resume_issuer_as(
+                &actor,
                 issuer,
                 req.incarnation,
                 req.next_sequence,
@@ -230,6 +257,7 @@ impl wire::operation_service_server::OperationService for OperationServiceImpl {
         &self,
         request: Request<wire::ResolveOperationRequest>,
     ) -> Result<Response<wire::ResolveOperationResponse>, Status> {
+        let actor = self.actor(&request)?;
         let req = request.into_inner();
         let reference = req
             .operation
@@ -242,7 +270,7 @@ impl wire::operation_service_server::OperationService for OperationServiceImpl {
             Resolve::Lookup
         };
         match self
-            .decided(RoutedOperationCall::Resolve(descriptor, resolve))
+            .decided(&actor, RoutedOperationCall::Resolve(descriptor, resolve))
             .await?
         {
             RoutedOperationAnswer::Outcome(outcome) => {
@@ -260,6 +288,7 @@ impl wire::operation_service_server::OperationService for OperationServiceImpl {
         &self,
         request: Request<wire::AcknowledgeOperationsRequest>,
     ) -> Result<Response<wire::AcknowledgeOperationsResponse>, Status> {
+        let actor = self.actor(&request)?;
         let req = request.into_inner();
         let issuer = issuer_from_proto("issuer", &req.issuer)?;
         let deployment = deployment_from_proto("deployment", &req.deployment)?;
@@ -276,7 +305,7 @@ impl wire::operation_service_server::OperationService for OperationServiceImpl {
             })
             .collect();
         match self
-            .decided(RoutedOperationCall::Acknowledge(descriptors))
+            .decided(&actor, RoutedOperationCall::Acknowledge(descriptors))
             .await?
         {
             RoutedOperationAnswer::Done => {
@@ -290,6 +319,7 @@ impl wire::operation_service_server::OperationService for OperationServiceImpl {
         &self,
         request: Request<wire::RetireOperationsRequest>,
     ) -> Result<Response<wire::RetireOperationsResponse>, Status> {
+        let actor = self.actor(&request)?;
         let req = request.into_inner();
         let bound = OperationDescriptor {
             op: OperationId {
@@ -299,7 +329,10 @@ impl wire::operation_service_server::OperationService for OperationServiceImpl {
             },
             deployment: deployment_from_proto("deployment", &req.deployment)?,
         };
-        match self.decided(RoutedOperationCall::Retire(bound)).await? {
+        match self
+            .decided(&actor, RoutedOperationCall::Retire(bound))
+            .await?
+        {
             RoutedOperationAnswer::Done => Ok(Response::new(wire::RetireOperationsResponse {})),
             other => Err(unexpected(other)),
         }

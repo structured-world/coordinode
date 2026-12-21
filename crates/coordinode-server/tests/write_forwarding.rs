@@ -175,3 +175,84 @@ async fn operation_identity_works_through_a_follower() {
         .unwrap();
     assert_eq!(rows.len(), 1, "the write took effect once");
 }
+
+/// A publication routed to a member that does not lead is refused there,
+/// even when the package is already in place in that member's catalog: only
+/// the leader decides it, a package in place included. The same request at
+/// the leader is answered, as a no-op the second time.
+///
+/// Bug prevented: a member that stopped leading while a publication waited
+/// for it answered from its own catalog. A package already in place there
+/// is decided without a proposal, so no commit refused it, and the caller
+/// was told nothing changed while the leader's schema had moved on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_publication_reaching_a_member_that_does_not_lead_is_refused_there() {
+    use coordinode_embed::DatabaseError;
+    use coordinode_embed::replication::routing::{CommandExecutor, RoutedPublication};
+    use coordinode_server::proto::v2::graph as schema;
+    use coordinode_server::services::routing::ServerCommandExecutor;
+
+    let ((n1, _p1), (n2, _p2)) = leader_and_follower().await;
+    let request = prost::Message::encode_to_vec(&schema::PublishSchemaRequest {
+        labels: vec![schema::LabelDeclaration {
+            name: "Published".to_owned(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    let publish = |executor: ServerCommandExecutor| {
+        let request = request.clone();
+        tokio::task::spawn_blocking(move || {
+            executor
+                .publish_schema(
+                    RoutedPublication {
+                        namespace: coordinode_core::namespace::DEFAULT_NAMESPACE.to_owned(),
+                        actor: coordinode_core::txn::command::ActingContext::Trusted,
+                        request,
+                        deadline: None,
+                    },
+                    None,
+                )
+                .map(|answer| {
+                    <schema::PublishSchemaResponse as prost::Message>::decode(answer.as_slice())
+                        .expect("an answer that decodes")
+                })
+        })
+    };
+    let committed = |answer: Result<schema::PublishSchemaResponse, DatabaseError>| {
+        answer.expect("the leader answers").committed
+    };
+
+    // Published at the leader, and applied by the follower through the same
+    // position: the follower's catalog holds the package exactly.
+    let first = publish(ServerCommandExecutor::new(n1.executor.clone()))
+        .await
+        .expect("joined");
+    assert!(committed(first), "the first publication changes the schema");
+    let through = n1.raft.applied_through();
+    let mut applied = n2.raft.subscribe_applied();
+    while *applied.borrow_and_update() < through {
+        applied.changed().await.expect("the follower applies");
+    }
+    assert!(
+        n2.db
+            .read()
+            .label_schemas()
+            .expect("the follower's catalog")
+            .iter()
+            .any(|label| label.name == "Published"),
+        "the follower holds the package"
+    );
+
+    match publish(ServerCommandExecutor::new(n2.executor.clone()))
+        .await
+        .expect("joined")
+    {
+        Err(DatabaseError::NotLeader { leader_id: Some(1) }) => {}
+        other => panic!("the follower decided a publication: {other:?}"),
+    }
+    let again = publish(ServerCommandExecutor::new(n1.executor.clone()))
+        .await
+        .expect("joined");
+    assert!(!committed(again), "the leader finds the package in place");
+}

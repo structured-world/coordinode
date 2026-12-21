@@ -151,14 +151,16 @@ async fn probe(
     let probed = tokio::time::timeout(PROBE_TIMEOUT, async {
         let channel = match connection {
             Some(connection) => connection,
-            None => Connection::connect(&endpoint).await.ok()?,
+            None => Connection::connect(&endpoint, &config.security)
+                .await
+                .ok()?,
         };
         let mut cypher = CypherServiceClient::new(channel);
         let mut request = tonic::Request::new(ExecuteCypherRequest {
             query: "RETURN 1".to_string(),
             ..Default::default()
         });
-        config.name_namespace(request.metadata_mut());
+        config.attach_namespace_and_credentials(request.metadata_mut());
         let started = Instant::now();
         let response = cypher.execute_cypher(request).await.ok()?;
         let rtt = started.elapsed();

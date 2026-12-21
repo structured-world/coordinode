@@ -6,7 +6,7 @@ use super::*;
 
 /// An endpoint that is never dialled: routing decisions need none.
 fn route(endpoint: &str, rtt_ms: u64, node: u64) -> Route {
-    let channel = Connection::lazy(endpoint).unwrap();
+    let channel = Connection::lazy(endpoint, &crate::transport::Security::Plaintext).unwrap();
     Route {
         endpoint: endpoint.to_owned(),
         cypher: CypherServiceClient::new(channel),

@@ -16,7 +16,11 @@
 //! use coordinode_client::CoordinodeClient;
 //! use coordinode_client::schema::{self, ScalarType, SchemaMode, SchemaPackage};
 //!
-//! let mut client = CoordinodeClient::connect("http://localhost:7080").await.unwrap();
+//! let mut client = CoordinodeClient::builder("http://localhost:7080")
+//!     .namespace("default")
+//!     .build()
+//!     .await
+//!     .unwrap();
 //! let publication = client
 //!     .publish_schema(SchemaPackage {
 //!         labels: vec![schema::label(

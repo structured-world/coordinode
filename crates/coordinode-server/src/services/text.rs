@@ -72,7 +72,11 @@ impl query::text_service_server::TextService for TextServiceImpl {
         &self,
         request: Request<query::TextSearchRequest>,
     ) -> Result<Response<query::TextSearchResponse>, Status> {
-        let database = self.databases.for_call(request.metadata())?;
+        // The registry's search reads the namespace's indexes and returns
+        // what they hold: the caller is admitted to read it first.
+        let database = self
+            .databases
+            .admitted(&request, coordinode_embed::CallPurpose::Read)?;
         let req = request.into_inner();
 
         if req.label.is_empty() {

@@ -83,7 +83,7 @@ impl CoordinodeProcess {
     ///
     /// Waits up to 15 seconds for the gRPC port to become available.
     pub async fn start() -> Self {
-        Self::start_configured(None).await
+        Self::start_configured(Some(stand_config(StandAccess::Trusted))).await
     }
 
     /// [`start`](Self::start) with `yaml` as the `--config` file; every
@@ -253,6 +253,24 @@ impl CoordinodeProcess {
         .await
     }
 
+    /// [`start_cluster_member_with`](Self::start_cluster_member_with) with
+    /// its client access chosen as `access`, kept by every restart.
+    pub async fn start_cluster_member_as(
+        node_id: u64,
+        port: u16,
+        peer_ports: &[u16],
+        access: StandAccess,
+        env: &[(&str, &str)],
+        settings: &str,
+    ) -> Self {
+        let data_dir = tempfile::TempDir::new().expect("tempdir");
+        let settings = format!("{}{settings}", access.line());
+        Self::start_member_configured(node_id, port, peer_ports, data_dir, env, &settings, None)
+            .await
+    }
+
+    /// A member of a stand this harness configures itself, trusted by
+    /// explicit choice; see [`StandAccess::Trusted`].
     async fn start_member(
         node_id: u64,
         port: u16,
@@ -262,11 +280,57 @@ impl CoordinodeProcess {
         settings: &str,
         valid_until: Option<std::time::SystemTime>,
     ) -> Self {
-        let (ops_port, rest_port) = (free_port(), free_port());
-        let env: Vec<(String, String)> = env
-            .iter()
-            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
-            .collect();
+        let settings = format!("{}{settings}", StandAccess::Trusted.line());
+        Self::start_member_configured(
+            node_id,
+            port,
+            peer_ports,
+            data_dir,
+            env,
+            &settings,
+            valid_until,
+        )
+        .await
+    }
+
+    /// A member joining the group of `deployment`, given rather than asked of
+    /// its peers in plain text: the way to start one beside members that
+    /// serve their clients over TLS only. Started with `settings`, trusted by
+    /// explicit choice, kept by every restart.
+    pub async fn start_cluster_member_joining(
+        node_id: u64,
+        port: u16,
+        peer_ports: &[u16],
+        deployment: &str,
+        settings: &str,
+    ) -> Self {
+        let data_dir = tempfile::TempDir::new().expect("tempdir");
+        let settings = format!("{}{settings}", StandAccess::Trusted.line());
+        Self::start_member_into(
+            node_id,
+            port,
+            peer_ports,
+            data_dir,
+            &[],
+            &settings,
+            None,
+            Some(deployment.to_owned()),
+        )
+        .await
+    }
+
+    /// Start a member whose config file carries `settings` whole, its
+    /// client access included; every restart keeps them.
+    async fn start_member_configured(
+        node_id: u64,
+        port: u16,
+        peer_ports: &[u16],
+        data_dir: tempfile::TempDir,
+        env: &[(&str, &str)],
+        settings: &str,
+        valid_until: Option<std::time::SystemTime>,
+    ) -> Self {
+        // A joining member asks its peers which deployment it joins.
         let deployment = if node_id > 1 {
             Some(
                 deployment_of(peer_ports, Duration::from_secs(15))
@@ -278,6 +342,37 @@ impl CoordinodeProcess {
         } else {
             None
         };
+        Self::start_member_into(
+            node_id,
+            port,
+            peer_ports,
+            data_dir,
+            env,
+            settings,
+            valid_until,
+            deployment,
+        )
+        .await
+    }
+
+    /// [`start_member_configured`](Self::start_member_configured) joining
+    /// `deployment` when it names one.
+    #[allow(clippy::too_many_arguments)]
+    async fn start_member_into(
+        node_id: u64,
+        port: u16,
+        peer_ports: &[u16],
+        data_dir: tempfile::TempDir,
+        env: &[(&str, &str)],
+        settings: &str,
+        valid_until: Option<std::time::SystemTime>,
+        deployment: Option<String>,
+    ) -> Self {
+        let (ops_port, rest_port) = (free_port(), free_port());
+        let env: Vec<(String, String)> = env
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect();
         let (launch, identity) = member_launch(
             Member {
                 node_id,
@@ -389,6 +484,23 @@ impl CoordinodeProcess {
             }
         }
         panic!("member {node_id} did not start again on port {port}: {last:?}");
+    }
+
+    /// [`restart_member`](Self::restart_member), gracefully and with the
+    /// variables it ran with, under `access` and `settings` from now on: a
+    /// group formed and prepared with explicitly trusted access, then served
+    /// to principals member by member, each on the port its group records.
+    pub async fn restart_member_as(
+        mut self,
+        node_id: u64,
+        peer_ports: &[u16],
+        access: StandAccess,
+        settings: &str,
+    ) -> Self {
+        self.member_settings = format!("{}{settings}", access.line());
+        let env = self.env.clone();
+        let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        self.restart_member(node_id, peer_ports, &env, false).await
     }
 
     /// The member's version report, from `GET /version` on its ops port.
@@ -510,7 +622,40 @@ impl CoordinodeProcess {
     /// The port changes because the old one may still be in `TIME_WAIT`, which
     /// is what a member's advertised address is for: peers dial what the
     /// membership records, not what it recorded yesterday.
-    pub async fn restart_as_cluster_member(mut self, node_id: u64, peer_ports: &[u16]) -> Self {
+    pub async fn restart_as_cluster_member(self, node_id: u64, peer_ports: &[u16]) -> Self {
+        // A member keeps its settings, its access among them; a standalone
+        // stand of this harness has none and is trusted by construction.
+        let settings = if self.member_settings.is_empty() {
+            StandAccess::Trusted.line().to_owned()
+        } else {
+            self.member_settings.clone()
+        };
+        self.restart_as_cluster_member_with(node_id, peer_ports, &settings)
+            .await
+    }
+
+    /// [`restart_as_cluster_member`](Self::restart_as_cluster_member) under
+    /// `access` and `settings` from now on: a stand prepared with explicitly
+    /// trusted access and then served to principals, the same store under
+    /// another configuration. Every later restart keeps them.
+    pub async fn restart_as_cluster_member_as(
+        self,
+        node_id: u64,
+        peer_ports: &[u16],
+        access: StandAccess,
+        settings: &str,
+    ) -> Self {
+        let settings = format!("{}{settings}", access.line());
+        self.restart_as_cluster_member_with(node_id, peer_ports, &settings)
+            .await
+    }
+
+    async fn restart_as_cluster_member_with(
+        mut self,
+        node_id: u64,
+        peer_ports: &[u16],
+        settings: &str,
+    ) -> Self {
         send_sigterm(&self.child);
         let deadline = Instant::now() + Duration::from_secs(10);
         while Instant::now() < deadline && !has_exited(&mut self.child) {
@@ -530,7 +675,7 @@ impl CoordinodeProcess {
         } else {
             None
         };
-        let settings = std::mem::take(&mut self.member_settings);
+        let settings = settings.to_owned();
         let mut proc = Self::spawn_on_free_port(data_dir, |port, ops_port, rest_port, data| {
             let (launch, identity) = member_launch(
                 Member {
@@ -558,6 +703,17 @@ impl CoordinodeProcess {
     /// gRPC endpoint URL for use with tonic.
     pub fn endpoint(&self) -> String {
         format!("http://[::1]:{}", self.port)
+    }
+
+    /// The gRPC port the process listens on now: a restart moves it.
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    /// The REST port the process listens on now. It serves the client
+    /// profile's TLS too, and answers native gRPC `UNIMPLEMENTED`.
+    pub fn rest_port(&self) -> u16 {
+        self.rest_port
     }
 
     /// This process's address as a cluster member (see [`member_addr`]).
@@ -1592,6 +1748,40 @@ static PKI: std::sync::LazyLock<coordinode_test_fixtures::TestPki> =
 
 /// The config file in a member's identity directory.
 const MEMBER_CONFIG: &str = "member.conf";
+
+/// The client access a stand this harness configures itself is started
+/// with, chosen explicitly by the constructor that creates it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StandAccess {
+    /// One test process is the only party reaching the stand's loopback
+    /// ports: every caller is trusted by explicit choice.
+    Trusted,
+    /// Every session acts as the principal its credentials prove.
+    Principals,
+}
+
+impl StandAccess {
+    /// The config line choosing this access.
+    fn line(self) -> &'static str {
+        match self {
+            Self::Trusted => "client_access: trusted\n",
+            Self::Principals => "client_access: principals\n",
+        }
+    }
+}
+
+/// The config file of a standalone stand this harness creates for itself
+/// with `access`, kept by every restart of the server.
+fn stand_config(access: StandAccess) -> tempfile::NamedTempFile {
+    use std::io::Write as _;
+    let mut file = tempfile::Builder::new()
+        .suffix(".conf")
+        .tempfile()
+        .expect("config tempfile");
+    file.write_all(access.line().as_bytes())
+        .expect("write the config");
+    file
+}
 
 /// The deployment a member among `peer_ports` reports in its cluster
 /// status, as an operator reads it to configure a joining node; `None` when

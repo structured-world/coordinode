@@ -163,6 +163,38 @@ struct Learning {
     asked_at: Option<Instant>,
 }
 
+/// Why a client command another member routed here is not run, which tells
+/// its ingress what to do: route it elsewhere, or stop serving itself.
+#[derive(Debug)]
+pub enum RoutingRefusal {
+    /// This member runs no routed command now: the membership it installed
+    /// does not seat it, or it does not know its deployment yet. Another
+    /// member may run the command.
+    Executor(Status),
+    /// The sender may not route here: its node identity does not verify (or
+    /// no longer does), it names another deployment, or the membership this
+    /// member installed binds it to no member. A verdict of this member's
+    /// installed membership, not of the group's: the refusal is the sender's
+    /// to act on, not a reason to route the command elsewhere.
+    Sender(Status),
+}
+
+/// A peer admitted to route client commands to this member, as its session's
+/// opening bound it: the identity its connection proved and the member the
+/// installed membership bound it to.
+#[derive(Debug, Clone)]
+pub struct RoutingSender {
+    identity: MemberIdentity,
+    member: u64,
+}
+
+impl RoutingSender {
+    /// The member the sender was bound to when its session opened.
+    pub fn member(&self) -> u64 {
+        self.member
+    }
+}
+
 /// One replica's admission of peers.
 pub struct Admission {
     node_id: u64,
@@ -203,25 +235,114 @@ impl Admission {
         }
     }
 
-    /// Refuse a client command another member routed here unless the
-    /// membership this member installed seats it: a node that has not joined
-    /// the group, or whose removal it installed, executes no routed client
-    /// command, whatever valid certificate either side holds. A newer
-    /// membership another member attests does not seat it.
+    /// Whether the membership this member installed seats it.
+    pub fn seated(&self) -> bool {
+        self.seat.seated()
+    }
+
+    /// Admit a session another member opens to route its clients' commands
+    /// here, from the call's `extensions` (the identity
+    /// [`routing_nodes_only`] found) and its opening `metadata`: the caller
+    /// names this member's deployment, and one installed membership both
+    /// seats this member and binds the identity to a member. A newer
+    /// membership another member only attests decides neither.
     ///
     /// # Errors
     ///
-    /// This member is not seated in its installed membership.
-    pub fn admit_routed_command(&self) -> Result<(), Status> {
-        if self.seat.seated() {
-            return Ok(());
+    /// [`RoutingRefusal::Executor`] when this member runs no routed command
+    /// (not seated, or no deployment known yet); [`RoutingRefusal::Sender`]
+    /// when the caller may not route here.
+    pub fn admit_routing_session(
+        &self,
+        extensions: &tonic::Extensions,
+        metadata: &MetadataMap,
+    ) -> Result<RoutingSender, RoutingRefusal> {
+        let ProvenNode(identity) = extensions.get::<ProvenNode>().cloned().ok_or_else(|| {
+            RoutingRefusal::Sender(refuse(
+                Code::Unauthenticated,
+                NOT_A_NODE,
+                "the connection proved no node identity".to_owned(),
+            ))
+        })?;
+        let ours = self.deployment().ok_or_else(|| {
+            RoutingRefusal::Executor(refuse(
+                Code::FailedPrecondition,
+                OTHER_DEPLOYMENT,
+                "this member does not know its deployment yet".to_owned(),
+            ))
+        })?;
+        let theirs = read_deployment(metadata);
+        if theirs != Some(ours) {
+            return Err(RoutingRefusal::Sender(refuse(
+                Code::PermissionDenied,
+                OTHER_DEPLOYMENT,
+                format!(
+                    "the caller belongs to deployment {}, this member to {ours}",
+                    theirs.map_or_else(|| "none".to_owned(), |d| d.to_string())
+                ),
+            )));
         }
-        Err(refuse(
+        let member = self.seat.decide(|installed| {
+            if !installed.seated() {
+                return Err(self.not_seated());
+            }
+            installed
+                .member_of(&identity)
+                .ok_or_else(|| self.not_bound(&identity))
+        })?;
+        Ok(RoutingSender { identity, member })
+    }
+
+    /// Admit again, before it runs (also when it leaves a slot's queue), a
+    /// command arriving on the session `sender` opened over the connection
+    /// `info` describes: one installed membership still both seats this
+    /// member and binds the sender's identity to the member it was bound to,
+    /// and that identity still verifies.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::admit_routing_session`].
+    pub fn readmit_routed_command(
+        &self,
+        sender: &RoutingSender,
+        info: Option<&PeerConnectInfo>,
+    ) -> Result<(), RoutingRefusal> {
+        self.seat.decide(|installed| {
+            if !installed.seated() {
+                return Err(self.not_seated());
+            }
+            if installed.binds(sender.member, &sender.identity) {
+                Ok(())
+            } else {
+                Err(self.not_bound(&sender.identity))
+            }
+        })?;
+        // Out of the read: a chain whose verdict lapsed is checked again.
+        still_verifies(info).map_err(RoutingRefusal::Sender)
+    }
+
+    /// The refusal of a member that runs no routed client command: one that
+    /// has not joined the group, or whose removal it installed, whatever
+    /// valid certificate either side holds.
+    fn not_seated(&self) -> RoutingRefusal {
+        RoutingRefusal::Executor(refuse(
             Code::FailedPrecondition,
             NOT_A_MEMBER,
             format!(
                 "node {} is no member of {} as its installed membership stands",
                 self.node_id, self.group
+            ),
+        ))
+    }
+
+    /// The refusal of a sender the installed membership does not bind.
+    fn not_bound(&self, identity: &MemberIdentity) -> RoutingRefusal {
+        RoutingRefusal::Sender(refuse(
+            Code::PermissionDenied,
+            NOT_A_MEMBER,
+            format!(
+                "{identity} is no member of {} as the membership node {} installed stands",
+                self.group, self.node_id
             ),
         ))
     }
@@ -524,16 +645,52 @@ pub fn nodes_only(request: tonic::Request<()>) -> Result<tonic::Request<()>, Sta
     Ok(request)
 }
 
+/// The node identity a routing session's connection proved, as
+/// [`routing_nodes_only`] found it before the session was read.
+#[derive(Debug, Clone)]
+pub struct ProvenNode(MemberIdentity);
+
+/// [`nodes_only`] for the routing service, which keeps the identity it
+/// found on the call ([`ProvenNode`]): the session's admission binds that
+/// one rather than deriving it again.
+///
+/// # Errors
+///
+/// As [`nodes_only`].
+pub fn routing_nodes_only(mut request: tonic::Request<()>) -> Result<tonic::Request<()>, Status> {
+    let identity = caller_identity(request.extensions().get::<PeerConnectInfo>())?;
+    request.extensions_mut().insert(ProvenNode(identity));
+    Ok(request)
+}
+
 /// Refuse unless the connection `info` describes still proves a node
-/// identity, as of now: the check a long-lived stream repeats before each
-/// command it carries, since the one made when it opened does not cover a
-/// credential that expired or was withdrawn since.
+/// identity, as of now.
 ///
 /// # Errors
 ///
 /// The connection is a client's, or its node identity no longer verifies.
 pub fn node_admitted(info: Option<&PeerConnectInfo>) -> Result<(), Status> {
     caller_identity(info).map(|_| ())
+}
+
+/// Refuse unless the node identity the connection proved still verifies, as
+/// of now, without deriving it again: the identity of a connection never
+/// changes, only whether its chain still establishes it.
+fn still_verifies(info: Option<&PeerConnectInfo>) -> Result<(), Status> {
+    let peer = info.and_then(|i| i.node.as_ref()).ok_or_else(|| {
+        refuse(
+            Code::Unauthenticated,
+            NOT_A_NODE,
+            "the connection proved no node identity".to_owned(),
+        )
+    })?;
+    peer.current().map(|_| ()).map_err(|e| {
+        refuse(
+            Code::Unauthenticated,
+            NOT_A_NODE,
+            format!("the node identity no longer verifies: {e}"),
+        )
+    })
 }
 
 /// The node identity the connection proved, as of now.

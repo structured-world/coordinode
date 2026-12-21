@@ -148,6 +148,14 @@ async fn node_info_headers_present_on_write_response() {
 
 // ── CE/EE mode validation tests ───────────────────────────────────────────────
 
+/// A config file in `dir` choosing trusted client access, so a start refused
+/// for another reason is refused for that one: the test is the only party.
+fn trusted_config(dir: &std::path::Path) -> std::path::PathBuf {
+    let path = dir.join("coordinode.conf");
+    std::fs::write(&path, "client_access: trusted\n").expect("write config");
+    path
+}
+
 /// `--mode=compute` must cause immediate startup failure in the CE binary.
 ///
 /// EE modes (compute, storage) are not available in CE. The binary must
@@ -158,8 +166,12 @@ async fn node_info_headers_present_on_write_response() {
 /// and starts in an unintended configuration.
 #[test]
 fn ee_mode_compute_rejected_at_startup() {
+    let dir = tempfile::tempdir().expect("tempdir");
     let output = std::process::Command::new(binary_path())
-        .args(["serve", "--mode", "compute", "--ops-addr", "[::1]:0"])
+        .arg("serve")
+        .arg("--config")
+        .arg(trusted_config(dir.path()))
+        .args(["--mode", "compute", "--ops-addr", "[::1]:0"])
         .output()
         .expect("failed to spawn coordinode binary");
 
@@ -182,8 +194,12 @@ fn ee_mode_compute_rejected_at_startup() {
 /// Same invariant as compute — both EE modes must be cleanly rejected.
 #[test]
 fn ee_mode_storage_rejected_at_startup() {
+    let dir = tempfile::tempdir().expect("tempdir");
     let output = std::process::Command::new(binary_path())
-        .args(["serve", "--mode", "storage", "--ops-addr", "[::1]:0"])
+        .arg("serve")
+        .arg("--config")
+        .arg(trusted_config(dir.path()))
+        .args(["--mode", "storage", "--ops-addr", "[::1]:0"])
         .output()
         .expect("failed to spawn coordinode binary");
 
@@ -212,7 +228,10 @@ fn busy_grpc_port_fails_the_start_before_storage_opens() {
     let data_dir = root.path().join("data");
 
     let output = std::process::Command::new(binary_path())
-        .args(["serve", "--ops-addr", "[::1]:0", "--addr"])
+        .arg("serve")
+        .arg("--config")
+        .arg(trusted_config(root.path()))
+        .args(["--ops-addr", "[::1]:0", "--addr"])
         .arg(addr.to_string())
         .arg("--data")
         .arg(&data_dir)
@@ -247,7 +266,9 @@ fn serve_with_one_port_taken(flag: &str) -> (std::process::ExitStatus, String, S
     let data_dir = root.path().join("data");
 
     let mut cmd = std::process::Command::new(binary_path());
-    cmd.arg("serve");
+    cmd.arg("serve")
+        .arg("--config")
+        .arg(trusted_config(root.path()));
     for listener in ["--addr", "--ops-addr", "--rest-addr"] {
         cmd.arg(listener);
         if listener == flag {

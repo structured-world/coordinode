@@ -108,4 +108,8 @@ HEALTHCHECK --interval=10s --timeout=5s --start-period=30s --retries=3 \
     CMD ["coordinode", "healthcheck"]
 
 ENTRYPOINT ["coordinode"]
+# The image chooses no client access: the server refuses to start until the
+# run names one, with a mounted --config file or on the command line, e.g.
+#   docker run ... coordinode serve --addr [::]:7080 --data /data --client-access trusted
+# (trusted only behind ports published to loopback or a network you control).
 CMD ["serve", "--addr", "[::]:7080", "--data", "/data"]

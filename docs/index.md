@@ -69,8 +69,10 @@ Today this query requires Neo4j + Pinecone + Elasticsearch + custom glue code. *
 ::: code-group
 
 ```bash [Docker]
-docker run -p 7080:7080 -p 7081:7081 -p 7084:7084 \
-  ghcr.io/structured-world/coordinode:latest
+# Local development: every caller trusted, ports on loopback only
+docker run -p 127.0.0.1:7080:7080 -p 127.0.0.1:7081:7081 -p 127.0.0.1:7084:7084 \
+  ghcr.io/structured-world/coordinode:latest \
+  serve --addr [::]:7080 --data /data --client-access trusted
 ```
 
 ```toml [Embedded (Cargo.toml)]

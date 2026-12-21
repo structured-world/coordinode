@@ -122,7 +122,7 @@ pub mod transaction;
 mod transport;
 mod value;
 
-pub use config::{ClientConfig, CoordinodeClientBuilder, Transport};
+pub use config::{ClientConfig, ClientTls, CoordinodeClientBuilder, Transport};
 pub use error::{ClientError, ConnectionError, Reason, ServerError};
 pub use operation::{Issuer, IssuerState, OperationOutcome, OperationRef, OperationStore};
 /// The MessagePack value type a [`Value::Document`] holds.
@@ -309,7 +309,7 @@ impl CoordinodeClient {
 
     /// Internal: connect using a fully-built [`ClientConfig`].
     pub(crate) async fn connect_with_config(config: ClientConfig) -> Result<Self, ClientError> {
-        let channel = transport::Connection::connect(&config.endpoint).await?;
+        let channel = transport::Connection::connect(&config.endpoint, &config.security).await?;
 
         let cypher = CypherServiceClient::new(channel.clone());
         let routes = routing::Routes::probe(&config, &channel).await;
@@ -397,7 +397,11 @@ impl CoordinodeClient {
     /// # tokio_test::block_on(async {
     /// use coordinode_client::{CoordinodeClient, SubscribeOptions};
     ///
-    /// let mut client = CoordinodeClient::connect("http://localhost:7080").await.unwrap();
+    /// let mut client = CoordinodeClient::builder("http://localhost:7080")
+    ///     .namespace("default")
+    ///     .build()
+    ///     .await
+    ///     .unwrap();
     /// let mut watch = client
     ///     .subscribe(SubscribeOptions::watch().labels(["Order"]))
     ///     .await
@@ -443,10 +447,12 @@ impl CoordinodeClient {
         Ok(link)
     }
 
-    /// `message` as a request naming this client's namespace.
+    /// `message` as a request naming this client's namespace and carrying
+    /// its credentials.
     fn request<T>(&self, message: T) -> tonic::Request<T> {
         let mut request = tonic::Request::new(message);
-        self.config.name_namespace(request.metadata_mut());
+        self.config
+            .attach_namespace_and_credentials(request.metadata_mut());
         request
     }
 
@@ -456,9 +462,23 @@ impl CoordinodeClient {
     ///
     /// ```no_run
     /// # tokio_test::block_on(async {
-    /// use coordinode_client::{CommitOptions, CoordinodeClient, Expect};
+    /// use coordinode_client::{ClientTls, CommitOptions, CoordinodeClient, Expect};
     ///
-    /// let mut client = CoordinodeClient::connect("http://localhost:7080").await.unwrap();
+    /// // A server serving principals: the client proves itself with its
+    /// // certificate, works in its namespace, and owns the issuer it enrolls.
+    /// let tls = ClientTls::from_ca_pem(&std::fs::read("ca.pem").unwrap())
+    ///     .unwrap()
+    ///     .with_identity_pem(
+    ///         &std::fs::read("client.crt").unwrap(),
+    ///         &std::fs::read("client.key").unwrap(),
+    ///     )
+    ///     .unwrap();
+    /// let mut client = CoordinodeClient::builder("https://db.example:7080")
+    ///     .namespace("ledger")
+    ///     .tls(tls)
+    ///     .build()
+    ///     .await
+    ///     .unwrap();
     /// let issuer = client.enroll_issuer(*b"my-service-id-01", None).await.unwrap();
     ///
     /// let version = client.node_version(42).await.unwrap().expect("the node exists");
@@ -656,9 +676,18 @@ impl CoordinodeClient {
     /// ```no_run
     /// # tokio_test::block_on(async {
     /// # use std::collections::HashMap;
-    /// use coordinode_client::{ClientError, CoordinodeClient};
+    /// use coordinode_client::{ClientError, ClientTls, CoordinodeClient};
     ///
-    /// let mut client = CoordinodeClient::connect("http://localhost:7080").await.unwrap();
+    /// // A server serving principals: the client authenticates with the API
+    /// // key the deployment issued it, over TLS, in its namespace.
+    /// let tls = ClientTls::from_ca_pem(&std::fs::read("ca.pem").unwrap()).unwrap();
+    /// let mut client = CoordinodeClient::builder("https://db.example:7080")
+    ///     .namespace("ledger")
+    ///     .tls(tls)
+    ///     .api_key(std::env::var("COORDINODE_API_KEY").unwrap())
+    ///     .build()
+    ///     .await
+    ///     .unwrap();
     /// let issuer = client.enroll_issuer(*b"my-service-id-01", None).await.unwrap();
     /// let op = issuer.allocate().unwrap();
     /// match client.execute_operation("CREATE (:Event {kind: 'tick'})", HashMap::new(), op).await {
@@ -821,7 +850,11 @@ impl CoordinodeClient {
     /// # tokio_test::block_on(async {
     /// # use std::collections::HashMap;
     /// # use coordinode_client::{CoordinodeClient, Value};
-    /// # let mut client = CoordinodeClient::connect("http://localhost:7080").await.unwrap();
+    /// # let mut client = CoordinodeClient::builder("http://localhost:7080")
+    /// #     .namespace("default")
+    /// #     .build()
+    /// #     .await
+    /// #     .unwrap();
     /// let mut params = HashMap::new();
     /// params.insert("id".to_string(), Value::Int(42));
     ///
@@ -1365,7 +1398,8 @@ impl CoordinodeClient {
         location: Option<&'static Location<'static>>,
     ) -> Result<(Vec<Row>, u64), ClientError> {
         let mut request = tonic::Request::new(request);
-        self.config.name_namespace(request.metadata_mut());
+        self.config
+            .attach_namespace_and_credentials(request.metadata_mut());
         if let Some(loc) = location {
             source::inject_grpc_metadata(request.metadata_mut(), loc, &self.config);
         }

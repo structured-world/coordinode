@@ -256,6 +256,26 @@ impl TestPki {
         (vec![cert.der().clone()], key)
     }
 
+    /// [`Self::client_credentials`] as PEM, the certificate and then its key,
+    /// as a client that loads its identity from files takes them.
+    ///
+    /// # Panics
+    ///
+    /// The certificate cannot be issued.
+    #[must_use]
+    pub fn client_credentials_pem(&self, common_name: &str, uri: &str) -> (String, String) {
+        let key = KeyPair::generate().expect("client key");
+        let mut params = self.leaf_params(uri, None);
+        params.distinguished_name = rcgen::DistinguishedName::new();
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, common_name);
+        let cert = params
+            .signed_by(&key, &self.issuer)
+            .expect("client certificate");
+        (cert.pem(), key.serialize_pem())
+    }
+
     /// The SHA-256 of this CA's SubjectPublicKeyInfo, lowercase hex: the
     /// issuer a client certificate it signs directly is scoped to.
     ///

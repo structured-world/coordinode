@@ -12,6 +12,45 @@ use crate::proto::session::{
     ClientFrame, ServerFrame, session_service_client::SessionServiceClient,
 };
 
+/// The plain-text calls to `endpoint`, nothing connected yet.
+fn plain(endpoint: &str) -> Connection {
+    Connection::lazy(endpoint, &Security::Plaintext).unwrap()
+}
+
+/// A client's security never admits the other kind of endpoint: a TLS
+/// client refuses an `http` endpoint, a plain-text client an `https` one,
+/// and neither takes another scheme. Bug prevented: a member named with
+/// `http` among TLS endpoints was reached in plain text, so a routed read
+/// left the protection the client was built with.
+#[test]
+fn a_clients_security_admits_only_its_own_endpoints() {
+    let config = Arc::new(
+        rustls::ClientConfig::builder_with_provider(Arc::new(
+            sid_crypto::tls::rustcrypto::provider(),
+        ))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_root_certificates(rustls::RootCertStore::empty())
+        .with_no_client_auth(),
+    );
+    let tls = Security::Tls(config);
+    assert!(Connection::lazy("https://db.example:7080", &tls).is_ok());
+    assert!(Connection::lazy("http://db.example:7080", &Security::Plaintext).is_ok());
+    for (endpoint, security) in [
+        ("http://db.example:7080", &tls),
+        ("https://db.example:7080", &Security::Plaintext),
+        ("ftp://db.example:7080", &tls),
+    ] {
+        assert!(
+            matches!(
+                Connection::lazy(endpoint, security),
+                Err(crate::ClientError::InvalidEndpoint(_))
+            ),
+            "{endpoint} under {security:?} was admitted"
+        );
+    }
+}
+
 /// A statement member: it answers a statement with its length in bytes, and
 /// holds the statement `hold` until the call goes away, saying when it starts
 /// holding it and when the call went away.
@@ -271,7 +310,7 @@ fn frames_of(writes: &[Vec<u8>]) -> Vec<WrittenFrame> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_ready_unary_message_leaves_with_its_headers_in_one_write() {
     let served = serve(65_535).await;
-    let connection = Connection::lazy(&served.endpoint).unwrap();
+    let connection = plain(&served.endpoint);
     let mut client = CypherServiceClient::new(connection.clone());
     // Warm: connected, settings exchanged.
     client.execute_cypher(statement("warm")).await.unwrap();
@@ -308,7 +347,7 @@ async fn a_ready_unary_message_leaves_with_its_headers_in_one_write() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_message_larger_than_the_window_goes_as_the_window_admits() {
     let served = serve(65_535).await;
-    let mut client = CypherServiceClient::new(Connection::lazy(&served.endpoint).unwrap());
+    let mut client = CypherServiceClient::new(plain(&served.endpoint));
     let big = "x".repeat(300_000);
     let answer = client.execute_cypher(statement(big)).await.unwrap();
     assert_eq!(answered_len(answer.get_ref()), 300_000);
@@ -320,7 +359,7 @@ async fn a_message_larger_than_the_window_goes_as_the_window_admits() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_call_dropped_before_its_answer_resets_its_stream() {
     let mut served = serve(65_535).await;
-    let mut client = CypherServiceClient::new(Connection::lazy(&served.endpoint).unwrap());
+    let mut client = CypherServiceClient::new(plain(&served.endpoint));
     let held = tokio::time::timeout(Duration::from_secs(5), async {
         tokio::select! {
             answer = client.execute_cypher(statement("hold")) => {
@@ -344,7 +383,7 @@ async fn a_call_dropped_before_its_answer_resets_its_stream() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_session_stream_runs_both_ways_at_once() {
     let served = serve(65_535).await;
-    let mut client = SessionServiceClient::new(Connection::lazy(&served.endpoint).unwrap());
+    let mut client = SessionServiceClient::new(plain(&served.endpoint));
     let (out, frames) = tokio::sync::mpsc::channel(1);
     let mut answers = client
         .session(ReceiverStream::new(frames))
@@ -378,7 +417,7 @@ async fn a_session_stream_runs_both_ways_at_once() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn frames_ready_before_the_stream_opens_each_arrive_once_in_order() {
     let mut served = serve(65_535).await;
-    let mut client = SessionServiceClient::new(Connection::lazy(&served.endpoint).unwrap());
+    let mut client = SessionServiceClient::new(plain(&served.endpoint));
     let (out, frames) = tokio::sync::mpsc::channel(2);
     out.send(frame(1, 40_000)).await.unwrap();
     out.send(frame(2, 10)).await.unwrap();
@@ -412,7 +451,7 @@ async fn frames_ready_before_the_stream_opens_each_arrive_once_in_order() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_body_failing_before_anything_is_sent_ends_with_its_status() {
     let mut served = serve(1_024).await;
-    let connection = Connection::lazy(&served.endpoint).unwrap();
+    let connection = plain(&served.endpoint);
     // The second frame is larger than the client lets a message be: its
     // encoding fails.
     let mut client =
@@ -453,19 +492,25 @@ async fn a_body_failing_before_anything_is_sent_ends_with_its_status() {
     assert!(seen.clean);
 }
 
-/// An endpoint is reached at its host and port: an `http` one naming no
-/// port on port 80, an IPv6 literal without its brackets.
+/// An endpoint is reached at its host and port: one naming no port on its
+/// scheme's default, 80 for `http` and 443 for `https`, and an IPv6 literal
+/// without its brackets.
 #[test]
 fn an_endpoint_is_reached_at_its_host_and_port() {
-    let at = |authority: &'static str| {
+    let at = |scheme: &Scheme, authority: &'static str| {
         let authority = Authority::from_static(authority);
-        let (host, port) = socket_address(&authority);
+        let (host, port) = socket_address(scheme, &authority);
         (host.to_owned(), port)
     };
-    assert_eq!(at("db.example"), ("db.example".to_owned(), 80));
-    assert_eq!(at("db.example:7080"), ("db.example".to_owned(), 7080));
-    assert_eq!(at("[::1]:7080"), ("::1".to_owned(), 7080));
-    assert_eq!(at("[::1]"), ("::1".to_owned(), 80));
+    let (http, https) = (Scheme::HTTP, Scheme::HTTPS);
+    assert_eq!(at(&http, "db.example"), ("db.example".to_owned(), 80));
+    assert_eq!(at(&https, "db.example"), ("db.example".to_owned(), 443));
+    assert_eq!(
+        at(&https, "db.example:7080"),
+        ("db.example".to_owned(), 7080)
+    );
+    assert_eq!(at(&http, "[::1]:7080"), ("::1".to_owned(), 7080));
+    assert_eq!(at(&https, "[::1]"), ("::1".to_owned(), 443));
 }
 
 /// A call to an IPv6 endpoint is answered.
@@ -483,7 +528,7 @@ async fn a_call_to_an_ipv6_endpoint_is_answered() {
             .add_service(Member { holding, released })
             .serve_with_incoming(TcpListenerStream::new(listener)),
     );
-    let mut client = CypherServiceClient::new(Connection::lazy(&endpoint).unwrap());
+    let mut client = CypherServiceClient::new(plain(&endpoint));
     let answer = client.execute_cypher(statement("RETURN 1")).await.unwrap();
     assert_eq!(answered_len(answer.get_ref()), 8);
 }
@@ -495,7 +540,7 @@ async fn a_call_no_connection_took_was_never_sent() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
     drop(listener);
-    let mut client = CypherServiceClient::new(Connection::lazy(&endpoint).unwrap());
+    let mut client = CypherServiceClient::new(plain(&endpoint));
     let status = client
         .execute_cypher(statement("RETURN 1"))
         .await
@@ -520,7 +565,7 @@ async fn a_call_lost_after_the_server_took_it_may_have_been_sent() {
             drop(request);
         }
     });
-    let mut client = CypherServiceClient::new(Connection::lazy(&endpoint).unwrap());
+    let mut client = CypherServiceClient::new(plain(&endpoint));
     let status = client
         .execute_cypher(statement("RETURN 1"))
         .await

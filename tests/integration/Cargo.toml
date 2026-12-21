@@ -43,6 +43,10 @@ path = "tests/session_subscriptions.rs"
 name = "disk_stall"
 path = "tests/disk_stall.rs"
 
+[[test]]
+name = "client_access"
+path = "tests/client_access.rs"
+
 [features]
 # The version-move tests run a server binary built with its own
 # `test-format-bump` feature (a workspace build with --all-features).

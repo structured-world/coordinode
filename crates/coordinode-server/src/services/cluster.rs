@@ -61,6 +61,8 @@ pub struct ClusterServiceImpl {
     /// Active join channels. Each JoinNode call inserts an entry; the background
     /// task removes it when the join completes or fails.
     join_registry: JoinRegistry,
+    /// Who a client call acts as.
+    access: Arc<crate::client_access::ClientAccess>,
 }
 
 impl ClusterServiceImpl {
@@ -68,6 +70,52 @@ impl ClusterServiceImpl {
         Self {
             raft_node,
             join_registry: Arc::new(Mutex::new(HashMap::new())),
+            // The embedding host's own administration; a server names its
+            // clients' access with `with_client_access`.
+            access: Arc::new(crate::client_access::ClientAccess::Trusted),
+        }
+    }
+
+    /// The same service authenticating its clients' calls by `access`.
+    pub(crate) fn with_client_access(
+        self,
+        access: Arc<crate::client_access::ClientAccess>,
+    ) -> Self {
+        Self { access, ..self }
+    }
+
+    /// Admit a client's read of the cluster's state: a caller proving a
+    /// principal where the deployment serves principals, any caller where it
+    /// chose full trust.
+    ///
+    /// # Errors
+    ///
+    /// `UNAUTHENTICATED` for a request that proves no principal where one is
+    /// required.
+    fn admit_status_read<T>(&self, request: &Request<T>) -> Result<(), Status> {
+        self.access.authenticate_request(request).map(|_| ())
+    }
+
+    /// Admit a client's change of the cluster's membership: every caller
+    /// where the deployment chose full trust; under principals the caller is
+    /// authenticated first, and no right a principal holds (a namespace's
+    /// admin, the right to create namespaces) controls membership, so the
+    /// change is refused before anything of it is done.
+    ///
+    /// # Errors
+    ///
+    /// `UNAUTHENTICATED` for a request that proves no principal;
+    /// `PERMISSION_DENIED` for a principal.
+    fn admit_membership_change<T>(&self, request: &Request<T>) -> Result<(), Status> {
+        match self.access.authenticate_request(request)? {
+            crate::client_access::Authenticated::Trusted => Ok(()),
+            crate::client_access::Authenticated::Principal(proved) => {
+                Err(Status::permission_denied(format!(
+                    "{} may not change the cluster's membership: under client_access: \
+                     principals no principal's right covers membership control",
+                    proved.principal.subject
+                )))
+            }
         }
     }
 }
@@ -145,8 +193,9 @@ impl ClusterService for ClusterServiceImpl {
 
     async fn get_cluster_status(
         &self,
-        _req: Request<GetClusterStatusRequest>,
+        req: Request<GetClusterStatusRequest>,
     ) -> Result<Response<ClusterStatus>, Status> {
+        self.admit_status_read(&req)?;
         let leader_id = self
             .raft_node
             .current_leader()
@@ -208,6 +257,7 @@ impl ClusterService for ClusterServiceImpl {
         &self,
         req: Request<JoinNodeRequest>,
     ) -> Result<Response<JoinNodeResponse>, Status> {
+        self.admit_membership_change(&req)?;
         let r = req.into_inner();
         let node_id = r.node_id;
         let addr = r.address;
@@ -296,6 +346,7 @@ impl ClusterService for ClusterServiceImpl {
         &self,
         req: Request<JoinProgressRequest>,
     ) -> Result<Response<Self::JoinProgressStream>, Status> {
+        self.admit_status_read(&req)?;
         let node_id = req.into_inner().node_id;
 
         let rx = {
@@ -353,6 +404,7 @@ impl ClusterService for ClusterServiceImpl {
         &self,
         req: Request<RemoveNodeRequest>,
     ) -> Result<Response<RemoveNodeResponse>, Status> {
+        self.admit_membership_change(&req)?;
         let node_id: u64 = req
             .into_inner()
             .node_id
@@ -386,6 +438,11 @@ impl ClusterService for ClusterServiceImpl {
             }
             _ => None,
         };
+        // A client's decommission is a membership change; a member's own,
+        // forwarded over its node connection, was admitted above.
+        if forwarded_by.is_none() {
+            self.admit_membership_change(&req)?;
+        }
         let r = req.into_inner();
         let node_id = r.node_id;
         let pruning = r.pruning;
@@ -460,6 +517,7 @@ impl ClusterService for ClusterServiceImpl {
         &self,
         req: Request<ReplaceNodeRequest>,
     ) -> Result<Response<ReplaceNodeResponse>, Status> {
+        self.admit_membership_change(&req)?;
         let r = req.into_inner();
         if r.old_node_id == r.new_node_id {
             return Err(Status::invalid_argument(format!(

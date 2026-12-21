@@ -231,7 +231,7 @@ fn attempt(
         vector_overfetch_factor: 1.2,
         vector_mvcc_stats: None,
         proposal_pipeline: log.map(|(pipeline, _)| pipeline),
-        actor: build.issuer.cloned(),
+        actor: build.issuer,
         proposal_id_gen: log.map(|(_, ids)| ids),
         read_concern: coordinode_core::txn::read_concern::ReadConcernLevel::default(),
         // A build's writes are durable whatever a session writes at.

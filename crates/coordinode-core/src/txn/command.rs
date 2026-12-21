@@ -163,7 +163,9 @@ pub struct Principal {
     pub subject: Arc<str>,
     /// The issuer or trust scope the subject belongs to.
     pub trust_scope: Arc<str>,
-    /// The namespace the caller is bound to.
+    /// The namespace the caller is bound to; empty for a command of the
+    /// deployment (operation control) whose request named none. A command on
+    /// tenant data always names one.
     pub namespace: Arc<str>,
 }
 

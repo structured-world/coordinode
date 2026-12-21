@@ -40,7 +40,7 @@ pub use coordinode_session::{
     Claim, CommandSlot, CommandSlots, SessionSlots, SlotCount, SlotWait, SlotWaitEnd,
 };
 use coordinode_wire::peer::PeerConnectInfo;
-use tonic::metadata::MetadataValue;
+use tonic::metadata::{MetadataMap, MetadataValue};
 use tonic::transport::Channel;
 use tonic::{Code, Request, Response, Status};
 
@@ -56,6 +56,22 @@ pub use errors::{ERROR_CODEC_VERSION, MAX_ROUTED_ERROR};
 
 /// Request metadata naming the error encoding the ingress reads.
 const CODEC_HEADER: &str = "cn-routed-error-codec";
+
+/// The refusal reason of a command this member may not run now (it is not
+/// seated in the membership it installed): another member may run it.
+const REFUSED_EXECUTOR: &str = "executor";
+
+/// The refusal reason of a command whose sender may not route here (its node
+/// identity no longer verifies, or the membership this member installed binds
+/// it to no member): the sender answers its client `NotServing`, and the
+/// client goes to a member that serves.
+const REFUSED_SENDER: &str = "sender";
+
+/// The refusal reason of a command acting with full trust at a member that
+/// runs routed commands for verified principals only: the sending member's
+/// client access differs from this one's, and it serves no data until it
+/// matches.
+const REFUSED_TRUSTED: &str = "trusted";
 
 /// Response metadata of a call refused before it was read: the command did
 /// not run. Its value says why.
@@ -446,6 +462,22 @@ pub struct RoutedRollback {
     pub transaction: TransactionId,
 }
 
+/// A client's schema publication, carried whole to the leader: the leader
+/// reads the catalog, binds the names, decides what is published and waits
+/// for readiness as the request asks, as if the client had reached it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoutedPublication {
+    /// The namespace the client's session is bound to.
+    pub namespace: String,
+    /// Who the publication acts for.
+    pub actor: ActingContext,
+    /// The client's request as the server's API encodes it, opaque to this
+    /// layer: the executing member decodes it as its own client's.
+    pub request: Vec<u8>,
+    /// What is left of the caller's time; `None` for none.
+    pub deadline: Option<Duration>,
+}
+
 /// A call on the records of client operations, decided by the leader's log.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RoutedOperationCall {
@@ -547,6 +579,27 @@ pub trait CommandExecutor: Send + Sync + 'static {
         call: RoutedOperationCall,
     ) -> Result<RoutedOperationAnswer, DatabaseError>;
 
+    /// Publish the schema package a client's request carries, as the
+    /// member's own client publication runs, and return its answer in the
+    /// same encoding. Its wait for readiness ends by `deadline`, fixed when
+    /// the command arrived. A member whose clients publish through no such
+    /// API (an embedded member, whose host publishes locally) runs none.
+    ///
+    /// # Errors
+    ///
+    /// Why the publication failed; [`DatabaseError::Unsupported`] for a
+    /// member that runs none.
+    fn publish_schema(
+        &self,
+        publication: RoutedPublication,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<Vec<u8>, DatabaseError> {
+        let _not_served = (publication, deadline);
+        Err(DatabaseError::Unsupported(
+            "this member serves no routed schema publication".to_owned(),
+        ))
+    }
+
     /// Admit the statement in `statement` on the runtime before it runs:
     /// its read fence and any causal wait it allows run there, holding no
     /// thread, until `cancel` is thrown. An executor that admits it takes it
@@ -612,15 +665,55 @@ const REFUSED_DEADLINE: &str = "deadline";
 /// did not run.
 const REFUSED_CANCELLED: &str = "cancelled";
 
-/// Decides, before each command of a session, whether the connection it
-/// arrived on may still route commands here, and whether this member may
-/// still execute them.
+/// Admits a session another member opens, from its call's extensions (the
+/// connection and the node identity the service's interceptor found) and
+/// its opening metadata, and returns the check every command of it passes
+/// before it runs.
+pub type SessionAdmission = Arc<
+    dyn Fn(&tonic::Extensions, &MetadataMap) -> Result<CommandAdmission, RoutingRefusal>
+        + Send
+        + Sync,
+>;
+
+/// Decides, before each command of an admitted session, whether the
+/// connection it arrived on may still route commands here, and whether this
+/// member may still execute them.
 pub type CommandAdmission =
-    Arc<dyn Fn(Option<&PeerConnectInfo>) -> Result<(), Status> + Send + Sync>;
+    Arc<dyn Fn(Option<&PeerConnectInfo>) -> Result<(), RoutingRefusal> + Send + Sync>;
+
+pub use coordinode_raft::cluster::admission::RoutingRefusal;
+
+/// For whom this member runs the commands its peers route: its own choice
+/// of client access, whatever the sending member chose.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RoutedActors {
+    /// Verified principals only: a command acting with full trust is
+    /// refused, on a session opened before the choice as after it.
+    PrincipalsOnly,
+    /// A deployment that is one trust domain, as each of its members chose
+    /// explicitly: commands acting with full trust run, as do principals'.
+    TrustedAndPrincipals,
+}
+
+impl RoutedActors {
+    /// Refuse a command acting as `actor` that this member does not run.
+    fn admit(self, actor: &ActingContext) -> Result<(), &'static str> {
+        match (self, actor) {
+            (Self::PrincipalsOnly, ActingContext::Trusted) => Err(
+                "this member runs routed commands for verified principals only, and the command \
+                 acts with full trust",
+            ),
+            _ => Ok(()),
+        }
+    }
+}
+
 /// The service a member serves its peers the commands they route with.
 pub struct CommandRoutingHandler<E> {
     executor: Arc<E>,
-    admit: Option<CommandAdmission>,
+    admit: Option<SessionAdmission>,
+    /// For whom the routed commands run.
+    actors: RoutedActors,
     limits: RoutingLimits,
     /// Replies one session may leave unread.
     session_replies: usize,
@@ -637,11 +730,13 @@ impl<E: CommandExecutor> CommandRoutingHandler<E> {
     }
 
     /// A handler that runs routed commands through `executor` within
-    /// `limits`, in slots of its own.
+    /// `limits`, in slots of its own, for verified principals only until
+    /// [`Self::running_for`] chooses otherwise.
     pub fn limited(executor: Arc<E>, limits: CheckedRoutingLimits) -> Self {
         Self {
             executor,
             admit: None,
+            actors: RoutedActors::PrincipalsOnly,
             session_replies: limits.session_replies,
             slots: limits.command_slots(),
             limits: limits.limits,
@@ -656,12 +751,21 @@ impl<E: CommandExecutor> CommandRoutingHandler<E> {
         self
     }
 
-    /// Check every command of a session with `admit` before it runs, not
-    /// only the session's opening: a credential that expired or was
-    /// withdrawn while the session stayed open stops the commands after it.
+    /// Admit each session with `admit` as it opens, and every command of it
+    /// with the check that admission returns, not only the opening: a
+    /// credential that expired or was withdrawn, or a membership change,
+    /// while the session stayed open stops the commands after it.
     #[must_use]
-    pub fn admitting(mut self, admit: CommandAdmission) -> Self {
+    pub fn admitting(mut self, admit: SessionAdmission) -> Self {
         self.admit = Some(admit);
+        self
+    }
+
+    /// Run routed commands for `actors`, the member's own choice of client
+    /// access.
+    #[must_use]
+    pub fn running_for(mut self, actors: RoutedActors) -> Self {
+        self.actors = actors;
         self
     }
 
@@ -976,9 +1080,12 @@ type RunningCalls = Arc<parking_lot::Mutex<rustc_hash::FxHashMap<u64, Running>>>
 /// One session at the executing member: reads the ingress's commands, runs
 /// each on the blocking pool and queues its replies.
 struct ServedSession<E> {
+    /// The check the session's admission returned when it opened.
     admit: Option<CommandAdmission>,
     /// The connection the session arrived on, rechecked before each command.
     connection: Option<PeerConnectInfo>,
+    /// For whom its commands run.
+    actors: RoutedActors,
     /// This session's slots, within the member's.
     slots: SessionSlots,
     commands: SessionCommands<E>,
@@ -1017,6 +1124,15 @@ impl<E> Clone for SessionCommands<E> {
     }
 }
 
+/// The reason and message a command not admitted for `refusal` is refused
+/// with: whose refusal it is decides what its ingress does.
+fn admission_refusal(refusal: RoutingRefusal) -> (&'static str, String) {
+    match refusal {
+        RoutingRefusal::Executor(status) => (REFUSED_EXECUTOR, status.message().to_owned()),
+        RoutingRefusal::Sender(status) => (REFUSED_SENDER, status.message().to_owned()),
+    }
+}
+
 /// A routed command read from its request, before it has its slot.
 enum Command {
     /// Boxed as on the wire: a statement is many times the other commands.
@@ -1024,6 +1140,7 @@ enum Command {
     Begin(RoutedBegin),
     Commit(RoutedCommit),
     Operation(ActingContext, RoutedOperationCall),
+    Publish(Box<RoutedPublication>),
 }
 
 impl Command {
@@ -1036,6 +1153,18 @@ impl Command {
                 .deadline
                 .map(|until| until.saturating_duration_since(std::time::Instant::now())),
             Self::Operation(..) => None,
+            Self::Publish(publication) => publication.deadline,
+        }
+    }
+
+    /// Whom it acts for.
+    fn actor(&self) -> &ActingContext {
+        match self {
+            Self::Execute(statement) => &statement.actor,
+            Self::Begin(begin) => &begin.actor,
+            Self::Commit(commit) => &commit.actor,
+            Self::Operation(actor, _) => actor,
+            Self::Publish(publication) => &publication.actor,
         }
     }
 }
@@ -1079,18 +1208,31 @@ impl<E: CommandExecutor> ServedSession<E> {
             }
             _ => {}
         }
-        // A credential that expired or was withdrawn since the session
-        // opened stops the commands that come after it.
+        // A credential that expired or was withdrawn, or a membership change,
+        // since the session opened stops the commands that come after it.
         if let Some(admit) = &self.admit
-            && let Err(status) = admit(self.connection.as_ref())
+            && let Err(refusal) = admit(self.connection.as_ref())
         {
-            self.commands
-                .refuse(call, "admission", status.message().to_owned());
+            let (reason, message) = admission_refusal(refusal);
+            self.commands.refuse(call, reason, message);
             return;
         }
         // A rollback only ends work: a member busy with other commands still
         // runs it, in one of the session's slots for that.
         if let Some(R::Rollback(rollback)) = request.request {
+            let rollback = match rollback_from_wire(rollback, namespace) {
+                Ok(rollback) => rollback,
+                Err(status) => {
+                    self.commands
+                        .refuse(call, "request", status.message().to_owned());
+                    return;
+                }
+            };
+            if let Err(message) = self.actors.admit(&rollback.actor) {
+                self.commands
+                    .refuse(call, REFUSED_TRUSTED, message.to_owned());
+                return;
+            }
             let Some(slot) = self.slots.take_ending() else {
                 self.commands.refuse(
                     call,
@@ -1099,20 +1241,15 @@ impl<E: CommandExecutor> ServedSession<E> {
                 );
                 return;
             };
-            match rollback_from_wire(rollback, namespace) {
-                Ok(rollback) => self.commands.answer(call, slot, move |e| {
-                    wire::routed_reply::Reply::RolledBack(wire::RoutedRolledBack {
-                        error: e
-                            .rollback(rollback)
-                            .err()
-                            .map(errors::encode)
-                            .unwrap_or_default(),
-                    })
-                }),
-                Err(status) => self
-                    .commands
-                    .refuse(call, "request", status.message().to_owned()),
-            }
+            self.commands.answer(call, slot, move |e| {
+                wire::routed_reply::Reply::RolledBack(wire::RoutedRolledBack {
+                    error: e
+                        .rollback(rollback)
+                        .err()
+                        .map(errors::encode)
+                        .unwrap_or_default(),
+                })
+            });
             return;
         }
         let command = match request.request {
@@ -1126,6 +1263,8 @@ impl<E: CommandExecutor> ServedSession<E> {
                     operation_call_from_wire(operation.call)?,
                 ))
             }),
+            Some(R::Publish(publication)) => publication_from_wire(publication, namespace)
+                .map(|publication| Command::Publish(Box::new(publication))),
             Some(R::Credit(_) | R::Cancel(_) | R::Rollback(_)) => return,
             None => Err(Status::invalid_argument(
                 "a routed request names no command",
@@ -1139,6 +1278,14 @@ impl<E: CommandExecutor> ServedSession<E> {
                 return;
             }
         };
+        // Whom a command acts for is this member's to admit, by its own
+        // choice of client access: a sender whose choice differs never
+        // brings full trust in.
+        if let Err(message) = self.actors.admit(command.actor()) {
+            self.commands
+                .refuse(call, REFUSED_TRUSTED, message.to_owned());
+            return;
+        }
         // A command that finds no slot free takes a waiting place, within its
         // time when it has a limit. One with no limit waits as long as its
         // ingress keeps it: a Cancel or the session's end stops the wait, so
@@ -1218,7 +1365,7 @@ impl<E: CommandExecutor> SessionCommands<E> {
         command: Command,
         wait: SlotWait,
         until: Option<std::time::Instant>,
-        readmit: Option<impl FnOnce() -> Result<(), Status> + Send + 'static>,
+        readmit: Option<impl FnOnce() -> Result<(), RoutingRefusal> + Send + 'static>,
     ) {
         let Some((cancel, credit)) = self.register(call) else {
             return;
@@ -1228,11 +1375,12 @@ impl<E: CommandExecutor> SessionCommands<E> {
             let slot = wait.slot_unless(until, cancel.thrown()).await;
             match slot {
                 Ok(slot) => {
-                    if let Some(Err(status)) = readmit.map(|readmit| readmit()) {
+                    if let Some(Err(refusal)) = readmit.map(|readmit| readmit()) {
                         // The slot goes back as it drops; the call was never run.
                         drop(slot);
                         commands.running.lock().remove(&call);
-                        commands.refuse(call, "admission", status.message().to_owned());
+                        let (reason, message) = admission_refusal(refusal);
+                        commands.refuse(call, reason, message);
                         return;
                     }
                     commands.run(call, command, slot, Some((cancel, credit)), until);
@@ -1357,6 +1505,18 @@ impl<E: CommandExecutor> SessionCommands<E> {
                     },
                 })
             }),
+            Command::Publish(publication) => self.answer(call, slot, move |e| {
+                wire::routed_reply::Reply::Published(match e.publish_schema(*publication, until) {
+                    Ok(response) => wire::RoutedPublished {
+                        response,
+                        error: Vec::new(),
+                    },
+                    Err(err) => wire::RoutedPublished {
+                        response: Vec::new(),
+                        error: errors::encode(err),
+                    },
+                })
+            }),
         }
     }
 
@@ -1452,9 +1612,22 @@ impl<E: CommandExecutor> CommandRoutingService for CommandRoutingHandler<E> {
     ) -> Result<Response<Self::SessionStream>, Status> {
         check_codec(&request)?;
         let connection = request.extensions().get::<PeerConnectInfo>().cloned();
+        // The session's sender and this member are admitted as it opens,
+        // before any command of it is read; the check this returns is
+        // repeated before each command.
+        let admit = match &self.admit {
+            Some(admit) => Some(admit(request.extensions(), request.metadata()).map_err(
+                |refusal| match refusal {
+                    RoutingRefusal::Executor(status) => refused(status, REFUSED_EXECUTOR),
+                    RoutingRefusal::Sender(status) => refused(status, REFUSED_SENDER),
+                },
+            )?),
+            None => None,
+        };
         let (replies, answers) = Replies::new(self.session_replies);
         let session = ServedSession {
-            admit: self.admit.clone(),
+            admit,
+            actors: self.actors,
             connection,
             slots: self.slots.session(),
             commands: SessionCommands {
@@ -1688,6 +1861,9 @@ pub struct CommandRouter {
 /// The way to one member: the connection, and the session open on it.
 struct Link {
     client: CommandRoutingServiceClient<Channel>,
+    /// What names this member's deployment on each session it opens, as the
+    /// executing member checks; `None` for a connection outside a group.
+    admission: Option<Arc<coordinode_raft::cluster::admission::Admission>>,
     // no-std: spin::Mutex; taken once per command to find the session.
     session: parking_lot::Mutex<Option<Arc<Session>>>,
 }
@@ -1703,18 +1879,38 @@ impl CommandRouter {
     /// member. Its commands share one session on the connection, opened on
     /// the first and again after the one before was lost.
     pub fn new(member: u64, channel: Channel) -> Self {
+        Self::over(member, channel, None)
+    }
+
+    /// A router over `channel` to `member` whose sessions name the
+    /// deployment `admission` belongs to, as a member of a group routes.
+    pub fn stamped_by(
+        member: u64,
+        channel: Channel,
+        admission: Arc<coordinode_raft::cluster::admission::Admission>,
+    ) -> Self {
+        Self::over(member, channel, Some(admission))
+    }
+
+    fn over(
+        member: u64,
+        channel: Channel,
+        admission: Option<Arc<coordinode_raft::cluster::admission::Admission>>,
+    ) -> Self {
         Self {
             member,
             link: Arc::new(Link {
                 client: CommandRoutingServiceClient::new(channel)
                     .max_decoding_message_size(MAX_ROUTED_MESSAGE),
+                admission,
                 session: parking_lot::Mutex::new(None),
             }),
         }
     }
 
     /// A router to `member`, over `node`'s connection to it: authenticated
-    /// both ways like the rest of the traffic between members.
+    /// both ways like the rest of the traffic between members, its sessions
+    /// naming `node`'s deployment.
     ///
     /// # Errors
     ///
@@ -1723,7 +1919,7 @@ impl CommandRouter {
     /// connection.
     pub fn to_member(node: &RaftNode, member: u64) -> Result<Self, DatabaseError> {
         let (_target, channel) = Self::member_channel(node, member)?;
-        Ok(Self::new(member, channel))
+        Ok(Self::over(member, channel, node.admission().cloned()))
     }
 
     /// Where `member` is, and `node`'s connection to it.
@@ -1778,7 +1974,11 @@ impl CommandRouter {
             match slot.as_ref() {
                 Some(session) if session.alive() => Arc::clone(session),
                 _ => {
-                    let session = Session::open(self.link.client.clone(), self.member);
+                    let session = Session::open(
+                        self.link.client.clone(),
+                        self.member,
+                        self.link.admission.clone(),
+                    );
                     *slot = Some(Arc::clone(&session));
                     session
                 }
@@ -1992,6 +2192,62 @@ impl CommandRouter {
         }
         operation_answer_from_wire(answer).map_err(|e| self.unreadable(e))
     }
+
+    /// Publish the schema package `publication` carries at the member, which
+    /// must lead, and return its answer in the request's own encoding. Sent
+    /// once: an answer lost on the way is reported, never sent again here.
+    ///
+    /// # Errors
+    ///
+    /// Why the member refused it, or how its answer was lost.
+    pub async fn publish_schema(
+        &self,
+        publication: RoutedPublication,
+    ) -> Result<Vec<u8>, DatabaseError> {
+        let RoutedPublication {
+            namespace,
+            actor,
+            request,
+            deadline,
+        } = publication;
+        let published = match self
+            .short(
+                wire::routed_request::Request::Publish(wire::RoutedPublication {
+                    actor: Some(actor_to_wire(&actor)),
+                    request,
+                    deadline_ms: deadline_to_wire(deadline),
+                }),
+                namespace,
+                deadline,
+            )
+            .await?
+        {
+            wire::routed_reply::Reply::Published(published) => published,
+            _ => {
+                return Err(self.unreadable("a publication answered as another command".to_owned()));
+            }
+        };
+        self.failure(&published.error)?;
+        Ok(published.response)
+    }
+}
+
+/// A publication as its ingress sent it, in `namespace`.
+fn publication_from_wire(
+    publication: wire::RoutedPublication,
+    namespace: String,
+) -> Result<RoutedPublication, Status> {
+    if namespace.is_empty() {
+        return Err(Status::invalid_argument(
+            "a routed publication must name its namespace",
+        ));
+    }
+    Ok(RoutedPublication {
+        namespace,
+        actor: actor_from_wire(publication.actor)?,
+        request: publication.request,
+        deadline: deadline_from_wire(publication.deadline_ms),
+    })
 }
 
 /// What arrives for one call: a reply, or how the session was lost.
@@ -2004,17 +2260,38 @@ enum Arrival {
 enum Loss {
     /// It never opened: the member read none of its commands.
     NotOpened(String),
+    /// It never opened because the member refuses this one as a sender, by
+    /// the membership it installed: it read none of its commands.
+    SenderRefused(String),
     /// It broke after it opened: a command in flight may have run.
     Broke(PeerFailure, String),
 }
 
 impl Loss {
+    /// How a session the member did not open was refused.
+    fn not_opened(status: &Status) -> Self {
+        let why = status
+            .metadata()
+            .get(REFUSED_HEADER)
+            .and_then(|v| v.to_str().ok());
+        match why {
+            Some(REFUSED_SENDER) => Self::SenderRefused(status.message().to_owned()),
+            // Named as a command's refusal is: `reason: message`.
+            Some(why) => Self::NotOpened(format!("{why}: {}", status.message())),
+            None => Self::NotOpened(status.message().to_owned()),
+        }
+    }
+
     fn error(&self, member: u64) -> DatabaseError {
         match self {
             Self::NotOpened(message) => DatabaseError::PeerUnreachable {
                 member,
                 message: message.clone(),
             },
+            Self::SenderRefused(message) => {
+                tracing::warn!(member, %message, "a member refuses the commands this one routes");
+                DatabaseError::NotServing
+            }
             Self::Broke(failure, message) => DatabaseError::PeerOutcomeUnknown {
                 member,
                 failure: *failure,
@@ -2044,15 +2321,26 @@ struct Session {
 }
 
 impl Session {
-    /// Open a session on `client` to `member`. The stream opens in the
+    /// Open a session on `client` to `member`, naming the deployment
+    /// `admission` belongs to when there is one. The stream opens in the
     /// background; commands sent before it did wait in the queue.
-    fn open(client: CommandRoutingServiceClient<Channel>, member: u64) -> Arc<Self> {
+    fn open(
+        client: CommandRoutingServiceClient<Channel>,
+        member: u64,
+        admission: Option<Arc<coordinode_raft::cluster::admission::Admission>>,
+    ) -> Arc<Self> {
         let (requests, outbound) = tokio::sync::mpsc::unbounded_channel();
         let waiting = Arc::new(parking_lot::Mutex::new(Waiting {
             closed: false,
             calls: rustc_hash::FxHashMap::default(),
         }));
-        tokio::spawn(Self::read(client, member, outbound, Arc::clone(&waiting)));
+        tokio::spawn(Self::read(
+            client,
+            member,
+            admission,
+            outbound,
+            Arc::clone(&waiting),
+        ));
         Arc::new(Self {
             requests,
             waiting,
@@ -2069,19 +2357,27 @@ impl Session {
     async fn read(
         mut client: CommandRoutingServiceClient<Channel>,
         member: u64,
+        admission: Option<Arc<coordinode_raft::cluster::admission::Admission>>,
         outbound: tokio::sync::mpsc::UnboundedReceiver<wire::RoutedRequest>,
         waiting: Arc<parking_lot::Mutex<Waiting>>,
     ) {
+        use coordinode_wire::peer::PeerAdmission as _;
+
         let mut request = Request::new(tokio_stream::wrappers::UnboundedReceiverStream::new(
             outbound,
         ));
         request
             .metadata_mut()
             .insert(CODEC_HEADER, MetadataValue::from(ERROR_CODEC_VERSION));
+        // The executing member admits the session only for a sender of its
+        // own deployment.
+        if let Some(admission) = &admission {
+            admission.stamp(request.metadata_mut());
+        }
         let lost = match client.session(request).await {
             // The member answers the session's opening before it reads any
             // command, so a session that did not open ran none of them.
-            Err(status) => Loss::NotOpened(status.message().to_owned()),
+            Err(status) => Loss::not_opened(&status),
             Ok(response) => {
                 let mut replies = response.into_inner();
                 loop {
@@ -2254,6 +2550,22 @@ impl Call {
                 Err(DatabaseError::Budget(
                     coordinode_core::budget::BudgetStop::Cancelled,
                 ))
+            }
+            // The member refuses this one as a sender, by the membership it
+            // installed, or the full trust it acts with: this member answers
+            // its client that it does not serve, and the client goes to one
+            // that does.
+            Some(Arrival::Reply(wire::routed_reply::Reply::Refused(refusal)))
+                if refusal.reason == REFUSED_SENDER || refusal.reason == REFUSED_TRUSTED =>
+            {
+                self.open = false;
+                tracing::warn!(
+                    member = self.member,
+                    reason = %refusal.reason,
+                    message = %refusal.message,
+                    "a member refuses the commands this one routes"
+                );
+                Err(DatabaseError::NotServing)
             }
             Some(Arrival::Reply(wire::routed_reply::Reply::Refused(refusal))) => {
                 self.open = false;
