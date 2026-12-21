@@ -222,37 +222,6 @@ fn read_held(txn: &mut Transaction, shard_id: u16, node_id: NodeId) -> StoreResu
     Ok(held)
 }
 
-/// Fill blocks with `assertions` of one commit in their order, a new part
-/// when one is full. The parts, and where each assertion landed: its valid
-/// start, part and entry.
-fn fill_blocks(assertions: &[&Held]) -> StoreResult<(Vec<BlockBuilder>, Vec<(i64, u16, u16)>)> {
-    let mut parts: Vec<BlockBuilder> = vec![BlockBuilder::new(BlockLimits::DEFAULT)];
-    let mut directory = Vec::with_capacity(assertions.len());
-    for h in assertions {
-        let push = |builder: &mut BlockBuilder| match &h.state {
-            Asserted::State(bounds, record) => {
-                builder.push_state(h.valid_from, None, record, *bounds)
-            }
-            Asserted::Removed => builder.push_removed(h.valid_from, None),
-        };
-        let last = parts.len() - 1;
-        match push(&mut parts[last]) {
-            Err(BlockError::Full) if !parts[last].is_empty() => {
-                parts.push(BlockBuilder::new(BlockLimits::DEFAULT));
-                let last = parts.len() - 1;
-                push(&mut parts[last]).map_err(block_failure)?;
-            }
-            other => other.map_err(block_failure)?,
-        }
-        let last = parts.len() - 1;
-        let part = u16::try_from(last).map_err(|_| block_failure(BlockError::Full))?;
-        let entry =
-            u16::try_from(parts[last].len() - 1).map_err(|_| block_failure(BlockError::Full))?;
-        directory.push((h.valid_from, part, entry));
-    }
-    Ok((parts, directory))
-}
-
 /// One relayout of a node's history into `target`.
 struct Relayout {
     shard_id: u16,
@@ -297,12 +266,7 @@ impl Relayout {
             }
             return Ok(());
         }
-        let (parts, directory) = fill_blocks(assertions)?;
-        for h in assertions {
-            if !self.placed(&h.value) {
-                self.moved.insert((h.valid_from, commit));
-            }
-        }
+        let (parts, directory) = self.fill_blocks(assertions)?;
         for (part, builder) in parts.iter().enumerate() {
             let part = u16::try_from(part).map_err(|_| block_failure(BlockError::Full))?;
             txn.put(
@@ -329,10 +293,51 @@ impl Relayout {
         Ok(())
     }
 
+    /// Fill blocks with `assertions` of one commit in their order, a new
+    /// part when one is full, marking as moved each assertion not placed
+    /// already. The parts, and where each assertion landed: its valid start,
+    /// part and entry.
+    fn fill_blocks(
+        &mut self,
+        assertions: &[&Held],
+    ) -> StoreResult<(Vec<BlockBuilder>, Vec<(i64, u16, u16)>)> {
+        let mut parts: Vec<BlockBuilder> = vec![BlockBuilder::new(BlockLimits::DEFAULT)];
+        let mut directory = Vec::with_capacity(assertions.len());
+        for h in assertions {
+            let push = |builder: &mut BlockBuilder| match &h.state {
+                Asserted::State(bounds, record) => {
+                    builder.push_state(h.valid_from, None, record, *bounds)
+                }
+                Asserted::Removed => builder.push_removed(h.valid_from, None),
+            };
+            let last = parts.len() - 1;
+            match push(&mut parts[last]) {
+                Err(BlockError::Full) if !parts[last].is_empty() => {
+                    parts.push(BlockBuilder::new(BlockLimits::DEFAULT));
+                    let last = parts.len() - 1;
+                    push(&mut parts[last]).map_err(block_failure)?;
+                }
+                other => other.map_err(block_failure)?,
+            }
+            let last = parts.len() - 1;
+            let part = u16::try_from(last).map_err(|_| block_failure(BlockError::Full))?;
+            let entry = u16::try_from(parts[last].len() - 1)
+                .map_err(|_| block_failure(BlockError::Full))?;
+            directory.push((h.valid_from, part, entry));
+            if !self.placed(&h.value) {
+                self.moved.insert((h.valid_from, h.commit));
+            }
+        }
+        Ok((parts, directory))
+    }
+
     /// Give every assertion of `held` not in a time record one.
     fn write_time_records(&mut self, txn: &mut Transaction, held: &[Held]) -> StoreResult<()> {
         let (shard_id, node_id) = (self.shard_id, self.node_id);
-        for h in held.iter().filter(|h| !self.placed(&h.value)) {
+        for h in held {
+            if self.placed(&h.value) {
+                continue;
+            }
             txn.put(
                 Partition::NodeHistory,
                 &time_record_key(shard_id, h.valid_from, node_id, h.commit),
