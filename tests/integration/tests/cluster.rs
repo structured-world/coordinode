@@ -484,7 +484,7 @@ async fn a_removed_member_routes_nothing_and_a_removed_executor_runs_nothing() {
         (&mut from_three, "three-before"),
     ] {
         let reply = session
-            .run(&format!("CREATE (:Probe {{by: '{by}'}})"))
+            .run(&format!("CREATE (:Probe {{tag: '{by}'}})"))
             .await;
         assert!(ran(&reply), "{by}: {reply:?}");
     }
@@ -498,7 +498,7 @@ async fn a_removed_member_routes_nothing_and_a_removed_executor_runs_nothing() {
         })
         .await
         .expect("member 2 removed");
-    let reply = from_two.run("CREATE (:Probe {by: 'two-after'})").await;
+    let reply = from_two.run("CREATE (:Probe {tag: 'two-after'})").await;
     assert_eq!(refused_for(&reply), Some("sender"), "{reply:?}");
     assert_eq!(
         routing_open_refused_for(p1, p2, &deployment)
@@ -507,7 +507,7 @@ async fn a_removed_member_routes_nothing_and_a_removed_executor_runs_nothing() {
         Some("sender")
     );
     let reply = from_three
-        .run("CREATE (:Probe {by: 'three-between'})")
+        .run("CREATE (:Probe {tag: 'three-between'})")
         .await;
     assert!(ran(&reply), "a member still bound routes on: {reply:?}");
 
@@ -521,7 +521,7 @@ async fn a_removed_member_routes_nothing_and_a_removed_executor_runs_nothing() {
         })
         .await
         .expect("the leader removed itself");
-    let reply = from_three.run("CREATE (:Probe {by: 'three-after'})").await;
+    let reply = from_three.run("CREATE (:Probe {tag: 'three-after'})").await;
     assert_eq!(refused_for(&reply), Some("executor"), "{reply:?}");
     assert_eq!(
         routing_open_refused_for(p1, p3, &deployment)
@@ -533,7 +533,7 @@ async fn a_removed_member_routes_nothing_and_a_removed_executor_runs_nothing() {
     // What the survivor holds: the admitted writes and none refused.
     let deadline = Instant::now() + Duration::from_secs(40);
     let held = loop {
-        match cypher_on(&n3, "MATCH (p:Probe) RETURN p.by AS by ORDER BY by").await {
+        match cypher_on(&n3, "MATCH (p:Probe) RETURN p.tag AS tag ORDER BY tag").await {
             Ok(rows) => break rows,
             Err(status) => {
                 assert!(
@@ -547,7 +547,7 @@ async fn a_removed_member_routes_nothing_and_a_removed_executor_runs_nothing() {
     let held: Vec<String> = held
         .iter()
         .map(|row| match &row.values[0].value {
-            Some(Pv::StringValue(by)) => by.clone(),
+            Some(Pv::StringValue(tag)) => tag.clone(),
             other => panic!("unexpected value {other:?}"),
         })
         .collect();

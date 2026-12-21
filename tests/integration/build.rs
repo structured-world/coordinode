@@ -75,10 +75,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // Change streams, subscribed to as a consumer does.
                 format!("{proto_root_str}/coordinode/v1/replication/cdc.proto"),
                 format!("{proto_root_str}/coordinode/internode/handshake.proto"),
-                // The routing service, driven as a member's ingress drives it
-                // to check who it admits.
-                format!("{proto_root_str}/coordinode/internode/routing/routing.proto"),
             ],
+            &includes,
+        )?;
+
+    // The routing service, driven as a member's ingress drives it to check
+    // who it admits. Its messages travel zstd-compressed between members, so
+    // the client speaks the members' own transport codec.
+    tonic_prost_build::configure()
+        .build_server(false)
+        .build_client(true)
+        .codec_path("coordinode_wire::ZstdCodec")
+        .compile_protos(
+            &[format!(
+                "{proto_root_str}/coordinode/internode/routing/routing.proto"
+            )],
             &includes,
         )?;
 

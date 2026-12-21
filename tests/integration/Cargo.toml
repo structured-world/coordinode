@@ -68,6 +68,8 @@ rand = { workspace = true }
 serde_json = { workspace = true }
 coordinode-client = { path = "../../crates/coordinode-client" }
 coordinode-test-fixtures = { path = "../../crates/coordinode-test-fixtures" }
+# The members' transport codec, which the routing client generated here speaks.
+coordinode-wire = { workspace = true }
 
 # Asks a spawned server to stop with a console control event, the Windows
 # counterpart of SIGTERM.

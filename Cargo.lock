@@ -881,6 +881,7 @@ version = "0.17.0"
 dependencies = [
  "coordinode-client",
  "coordinode-test-fixtures",
+ "coordinode-wire",
  "prost",
  "prost-types",
  "rand 0.10.5",
