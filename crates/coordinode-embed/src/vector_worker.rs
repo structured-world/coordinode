@@ -122,6 +122,28 @@ struct Owed {
     seq: u64,
 }
 
+/// What woke the worker's wait for the next round.
+enum Woken {
+    /// The first event of the next round.
+    Event(AppliedEvent),
+    /// The watermark caught up as far as it could: wait again.
+    Again,
+    /// No event: a change of what a type implies, or a stop.
+    Interrupted,
+}
+
+/// The events of one round, folded together.
+struct Round {
+    /// The keys the round's commits wrote.
+    keys: FxHashSet<Vec<u8>>,
+    /// Whether an event replaced the store's contents.
+    replaced: bool,
+    /// The last event of the round.
+    last_seq: u64,
+    /// The highest commit timestamp among the round's events.
+    last_commit: u64,
+}
+
 struct Worker {
     engine: Arc<StorageEngine>,
     applied: AppliedSubscription,
@@ -168,50 +190,16 @@ impl Worker {
                 }
                 continue;
             }
-            // Asleep until an entry applies, the catalog changes or the worker
-            // is stopped. While the watermark owes a commit, one look at the
-            // commits in flight decides the wait: one still at or below it is
-            // waited for until it withdraws (a withdrawal since that look is
-            // seen by the wait itself); with none, the cut is taken again
-            // before sleeping, and what still holds it (the closed bound, an
-            // entry not yet published, a newer event) comes as an event.
-            let pending = self.engine.pending_commits();
-            let first = match owed {
-                // The watermark is the deployment's complete cut, so every
-                // commit in flight holds it.
-                Some(o)
-                    if pending
-                        .in_flight_at(o.target, ViewScope::Deployment)
-                        .is_some() =>
-                {
-                    let mut withdrawn = pending.complete_at(o.target, ViewScope::Deployment);
-                    match self
-                        .applied
-                        .next_or(None, std::pin::Pin::new(&mut withdrawn))
-                    {
-                        AppliedWaitEnd::Event(event) => Some(event),
-                        AppliedWaitEnd::Ready => {
-                            owed = self.catch_up(o);
-                            continue;
-                        }
-                        AppliedWaitEnd::Interrupted => None,
+            let first = match self.wait_first(&mut owed) {
+                Woken::Event(event) => event,
+                Woken::Again => continue,
+                Woken::Interrupted => {
+                    // Woken for a change of what a type implies.
+                    if !self.stop.is_cancelled() {
+                        stale = self.sync_selections_logged();
                     }
+                    continue;
                 }
-                Some(o) => {
-                    owed = self.catch_up(o);
-                    if owed.is_none() {
-                        continue;
-                    }
-                    self.applied.next(None)
-                }
-                None => self.applied.next(None),
-            };
-            let Some(first) = first else {
-                // Woken for a change of what a type implies.
-                if !self.stop.is_cancelled() {
-                    stale = self.sync_selections_logged();
-                }
-                continue;
             };
             // A complete cut: every commit at or below it has landed here,
             // and a commit stages its event before it becomes visible, so
@@ -221,48 +209,10 @@ impl Worker {
             // timestamps in or reached this member's log in.
             let cut = self.engine.complete_cut();
             let offered = self.position.staged();
-            let mut keys: FxHashSet<Vec<u8>> = FxHashSet::default();
-            let mut replaced = false;
-            let mut last_seq = 0u64;
-            let mut last_commit = 0u64;
-            let mut taken = 0usize;
-            let mut event = Some(first);
-            while let Some(current) = event {
-                match current {
-                    AppliedEvent::Keys {
-                        seq,
-                        commit_ts,
-                        keys: written,
-                        ..
-                    } => {
-                        last_seq = last_seq.max(seq);
-                        last_commit = last_commit.max(commit_ts);
-                        keys.extend(written.iter().cloned());
-                    }
-                    AppliedEvent::Replaced => replaced = true,
-                }
-                taken += 1;
-                event = if taken < BATCH {
-                    self.applied.try_next()
-                } else {
-                    None
-                };
-            }
-
-            let covered = if replaced || behind {
-                self.rebuild()
-            } else {
-                match self.fold(keys) {
-                    Ok(()) => Some(last_seq),
-                    Err(e) => {
-                        // The entries are applied and stay in the store;
-                        // reading them all again is the one way not to drop
-                        // these.
-                        tracing::warn!(error = %e, "vector index worker could not fold applied nodes; rebuilding");
-                        self.rebuild()
-                    }
-                }
-            };
+            let round = self.take_round(first);
+            let replaced = round.replaced;
+            let last_commit = round.last_commit;
+            let covered = self.cover(round, behind);
             // A failed rebuild releases nothing and claims nothing: searches
             // keep answering those nodes from the store until a later round's
             // rebuild covers them.
@@ -293,6 +243,104 @@ impl Worker {
             };
         }
         tracing::info!("vector index worker stopped");
+    }
+
+    /// Asleep until an entry applies, the catalog changes or the worker is
+    /// stopped: the first event of the next round.
+    ///
+    /// While the watermark owes a commit, one look at the commits in flight
+    /// decides the wait: one still at or below it is waited for until it
+    /// withdraws (a withdrawal since that look is seen by the wait itself);
+    /// with none, the cut is taken again before sleeping, and what still
+    /// holds it (the closed bound, an entry not yet published, a newer event)
+    /// comes as an event.
+    fn wait_first(&self, owed: &mut Option<Owed>) -> Woken {
+        let pending = self.engine.pending_commits();
+        let first = match *owed {
+            // The watermark is the deployment's complete cut, so every commit
+            // in flight holds it.
+            Some(o)
+                if pending
+                    .in_flight_at(o.target, ViewScope::Deployment)
+                    .is_some() =>
+            {
+                let mut withdrawn = pending.complete_at(o.target, ViewScope::Deployment);
+                match self
+                    .applied
+                    .next_or(None, std::pin::Pin::new(&mut withdrawn))
+                {
+                    AppliedWaitEnd::Event(event) => Some(event),
+                    AppliedWaitEnd::Ready => {
+                        *owed = self.catch_up(o);
+                        return Woken::Again;
+                    }
+                    AppliedWaitEnd::Interrupted => None,
+                }
+            }
+            Some(o) => {
+                *owed = self.catch_up(o);
+                if owed.is_none() {
+                    return Woken::Again;
+                }
+                self.applied.next(None)
+            }
+            None => self.applied.next(None),
+        };
+        first.map_or(Woken::Interrupted, Woken::Event)
+    }
+
+    /// The events of one round, from `first` on: up to [`BATCH`] taken
+    /// without waiting.
+    fn take_round(&self, first: AppliedEvent) -> Round {
+        let mut round = Round {
+            keys: FxHashSet::default(),
+            replaced: false,
+            last_seq: 0,
+            last_commit: 0,
+        };
+        let mut taken = 0usize;
+        let mut event = Some(first);
+        while let Some(current) = event {
+            match current {
+                AppliedEvent::Keys {
+                    seq,
+                    commit_ts,
+                    keys: written,
+                    ..
+                } => {
+                    round.last_seq = round.last_seq.max(seq);
+                    round.last_commit = round.last_commit.max(commit_ts);
+                    round.keys.extend(written.iter().cloned());
+                }
+                AppliedEvent::Replaced => round.replaced = true,
+            }
+            taken += 1;
+            event = if taken < BATCH {
+                self.applied.try_next()
+            } else {
+                None
+            };
+        }
+        round
+    }
+
+    /// Bring a round into the indexes: folded, or rebuilt when it replaced
+    /// the store, when an earlier round fell `behind`, or when the fold
+    /// failed. The last event the indexes now cover, `None` when the rebuild
+    /// failed.
+    fn cover(&self, round: Round, behind: bool) -> Option<u64> {
+        if round.replaced || behind {
+            return self.rebuild();
+        }
+        match self.fold(round.keys) {
+            Ok(()) => Some(round.last_seq),
+            Err(e) => {
+                // The entries are applied and stay in the store; reading them
+                // all again is the one way not to drop these.
+                tracing::warn!(error = %e, "vector index worker could not fold applied nodes; rebuilding");
+                self.rebuild()
+            }
+        }
     }
 
     /// Raise the watermark to the complete cut as it stands, for what `owed`
