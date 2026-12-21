@@ -673,47 +673,8 @@ pub fn rebuild_partition_from_checkpoint(
                 let openraft::entry::EntryPayload::Normal(request) = &entry.payload else {
                     continue;
                 };
-                let mut commits = Vec::with_capacity(request.proposals.len());
-                for (sub, proposal) in request.proposals.iter().enumerate() {
-                    let sub = u32::try_from(sub).map_err(|_| {
-                        StorageError::Io(format!("entry {index} carries over 2^32 proposals"))
-                    })?;
-                    // A repeated proposal is skipped as its apply skipped it:
-                    // one bound to an operation is decided by its binding.
-                    let repeated = !decided_by_binding(proposal) && {
-                        let size = proposal.size_estimate();
-                        seen.insert(proposal.id.as_raw(), size) == Some(size)
-                    };
-                    let rebuilt = engine.tree_id(partition);
-                    if repeated {
-                        // Its mark, as its apply left it, lands in the rebuilt
-                        // tree only when that tree holds the marks.
-                        if !held.holds(index, sub) {
-                            engine.apply_raft_repeat(
-                                proposal.commit_ts.as_raw(),
-                                index,
-                                sub,
-                                |tree| tree != rebuilt,
-                            )?;
-                        }
-                        continue;
-                    }
-                    // A proposal the checkpoint holds still counts toward the
-                    // entry's ceiling; the ledger skips what it accounted for.
-                    commits.push((index, proposal.commit_ts.as_raw()));
-                    if held.holds(index, sub) {
-                        continue;
-                    }
-                    // Only the rebuilt tree takes the entry; every other
-                    // tree, of this namespace or another, already holds it.
-                    engine.apply_raft_proposal(
-                        &proposal.mutations,
-                        proposal.commit_ts.as_raw(),
-                        index,
-                        sub,
-                        |tree| tree != rebuilt,
-                    )?;
-                }
+                let commits =
+                    replay_entry_proposals(engine, partition, &held, &mut seen, index, request)?;
                 if let Some(closure) = &mut closure {
                     // At the position the apply writes it.
                     let sub = closure_position(request).ok_or_else(|| {
@@ -732,6 +693,59 @@ pub fn rebuild_partition_from_checkpoint(
             engine.finish_raft_rebuild(repair, to, payload)
         })
         .map_err(|e| io::Error::other(format!("rebuild {}: {e}", partition.name())))
+}
+
+/// Replay the proposals of the log entry at `index` into the rebuilt tree of
+/// `partition`, as its apply did: one the checkpoint lacks is applied to that
+/// tree alone, and a repeated one leaves its mark there when the tree holds
+/// the marks. The `(index, commit_ts)` of each proposal that counts toward
+/// the entry's closure ceiling, the ones the checkpoint holds included.
+fn replay_entry_proposals(
+    engine: &StorageEngine,
+    partition: Partition,
+    held: &coordinode_storage::engine::core::RaftHeld,
+    seen: &mut HashMap<u64, usize>,
+    index: u64,
+    request: &Request,
+) -> Result<Vec<(u64, u64)>, StorageError> {
+    let rebuilt = engine.tree_id(partition);
+    let mut commits = Vec::with_capacity(request.proposals.len());
+    for (sub, proposal) in request.proposals.iter().enumerate() {
+        let sub = u32::try_from(sub)
+            .map_err(|_| StorageError::Io(format!("entry {index} carries over 2^32 proposals")))?;
+        // A repeated proposal is skipped as its apply skipped it: one bound
+        // to an operation is decided by its binding.
+        let repeated = !decided_by_binding(proposal) && {
+            let size = proposal.size_estimate();
+            seen.insert(proposal.id.as_raw(), size) == Some(size)
+        };
+        if repeated {
+            // Its mark, as its apply left it, lands in the rebuilt tree only
+            // when that tree holds the marks.
+            if !held.holds(index, sub) {
+                engine.apply_raft_repeat(proposal.commit_ts.as_raw(), index, sub, |tree| {
+                    tree != rebuilt
+                })?;
+            }
+            continue;
+        }
+        // A proposal the checkpoint holds still counts toward the entry's
+        // ceiling; the ledger skips what it accounted for.
+        commits.push((index, proposal.commit_ts.as_raw()));
+        if held.holds(index, sub) {
+            continue;
+        }
+        // Only the rebuilt tree takes the entry; every other tree, of this
+        // namespace or another, already holds it.
+        engine.apply_raft_proposal(
+            &proposal.mutations,
+            proposal.commit_ts.as_raw(),
+            index,
+            sub,
+            |tree| tree != rebuilt,
+        )?;
+    }
+    Ok(commits)
 }
 
 // ── Log Store ─────────────────────────────────────────────────
