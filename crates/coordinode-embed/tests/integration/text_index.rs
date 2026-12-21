@@ -540,40 +540,151 @@ fn a_documented_fuzzy_term_matches_within_its_distance() {
     );
 }
 
-/// A worker that cannot fold a write, nor rebuild after it (its index
-/// directory is gone), releases nothing: the write stays in the delta, a
-/// search finds the node from the store, and nothing panics. Unix only:
-/// Windows refuses to delete the files a running index holds open, so its
-/// directory cannot vanish under the process there.
-#[cfg(unix)]
-#[test]
-fn a_write_the_worker_cannot_fold_is_answered_from_the_store() {
-    let (mut db, _dir) = open_db();
-    db.execute_cypher("CREATE TEXT INDEX article_body ON :Article(body)")
-        .expect("create text index");
-    db.execute_cypher("CREATE (:Article {title: 'a', body: 'stale rust words'})")
-        .expect("create a");
-    let registry = db.text_index_registry();
-    let coverage = registry.coverage().expect("the worker's coverage");
+/// Read the failure hooks of the `:Article(body)` text index.
+fn article_body_hooks<T>(
+    db: &Database,
+    read: impl FnOnce(&coordinode_search::tantivy::TestHooks) -> T,
+) -> T {
+    db.text_index_registry()
+        .with_index("Article", "body", |index, _| Ok(read(&index.inner().hooks)))
+        .expect("hooks")
+        .expect("registered")
+}
+
+/// Wait until `fired` holds of the `:Article(body)` index's hooks. A step
+/// on the index holds its lock to the end, and the hooks are read under the
+/// same lock, so a hook seen spent belongs to a step that has finished.
+fn await_hooks(
+    db: &Database,
+    what: &str,
+    fired: impl Fn(&coordinode_search::tantivy::TestHooks) -> bool,
+) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !article_body_hooks(db, &fired) {
+        assert!(std::time::Instant::now() < deadline, "never: {what}");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+/// Assert `refused` is the not-ready refusal of the `:Article(body)` index.
+fn assert_article_body_not_ready(refused: &coordinode_embed::DatabaseError) {
+    assert!(
+        matches!(
+            refused,
+            coordinode_embed::DatabaseError::TextIndexNotReady { label, property, .. }
+                if label == "Article" && property == "body"
+        ),
+        "{refused:?}"
+    );
+}
+
+/// Wait until the worker folded every write it was given.
+fn await_folded(db: &Database) {
+    let coverage = db
+        .text_index_registry()
+        .coverage()
+        .expect("the worker's coverage");
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     while !coverage.delta(1).is_empty() {
         assert!(std::time::Instant::now() < deadline, "never folded");
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
+}
 
-    std::fs::remove_dir_all(registry.base_dir()).expect("remove the index directory");
+/// A worker whose fold of a write is refused before it publishes anything,
+/// and whose rebuild after it is refused the same way, releases nothing: the
+/// write stays in the delta and a search finds the node from the store, while
+/// the index keeps serving the commit it holds. The test waits for both
+/// refused commits, not for a guessed time, and requires the delta to name b
+/// alone, so the searches below read a from the index, not every node from
+/// the store. Bug prevented: a write the index never took was released, so a
+/// search missed it.
+#[test]
+fn a_write_the_worker_cannot_fold_is_answered_from_the_store() {
+    use coordinode_core::graph::node::NodeId;
+    use coordinode_query::index::IndexDelta;
+    use core::sync::atomic::Ordering::{Acquire, Release};
+    let (mut db, _dir) = open_db();
+    db.execute_cypher("CREATE TEXT INDEX article_body ON :Article(body)")
+        .expect("create text index");
+    db.execute_cypher("CREATE (:Article {title: 'a', body: 'stale rust words'})")
+        .expect("create a");
+    let a = node_id(&mut db, "a");
+    await_folded(&db);
+
+    // Every later commit is refused before it is prepared.
+    article_body_hooks(&db, |hooks| hooks.refuse_commits.store(u32::MAX, Release));
     db.execute_cypher("CREATE (:Article {title: 'b', body: 'fresh golang words'})")
         .expect("create b");
     let b = node_id(&mut db, "b");
-    // Long enough for the worker to try the fold and the rebuild.
-    std::thread::sleep(std::time::Duration::from_millis(500));
+    // The fold of b, then the rebuild after it, both refused.
+    await_hooks(&db, "two refused commits", |hooks| {
+        hooks.refuse_commits.load(Acquire) <= u32::MAX - 2
+    });
+
+    let delta = db
+        .text_index_registry()
+        .coverage()
+        .expect("the worker's coverage")
+        .delta(1);
+    let IndexDelta::Nodes(nodes) = delta else {
+        panic!("the delta is known: {delta:?}");
+    };
     assert!(
-        coverage
-            .delta(1)
-            .contains(coordinode_core::graph::node::NodeId::from_raw(b)),
+        nodes.contains(&NodeId::from_raw(b)),
         "the unfolded write was released"
     );
+    assert!(
+        !nodes.contains(&NodeId::from_raw(a)),
+        "a, folded before, is the index's"
+    );
     assert_eq!(titles(&mut db, "golang"), ["b"]);
+    // The commit the index holds is still read: a's text comes from it.
+    assert_eq!(titles(&mut db, "rust"), ["a"]);
+}
+
+/// A commit whose outcome cannot be read back refuses every search of the
+/// index with the typed not-ready refusal, a statement's and a direct one
+/// alike, rather than answering from what the index may or may not hold.
+/// Bug prevented: searches answered from an index whose last commit is not
+/// known to have landed.
+#[test]
+fn a_commit_whose_outcome_is_unknown_refuses_searches() {
+    use coordinode_search::tantivy::multi_lang::TextRequest;
+    use coordinode_search::tantivy::pending::Matches;
+    use core::sync::atomic::Ordering::{Acquire, Release};
+    let (mut db, _dir) = open_db();
+    db.execute_cypher("CREATE TEXT INDEX article_body ON :Article(body)")
+        .expect("create text index");
+    db.execute_cypher("CREATE (:Article {title: 'a', body: 'stale rust words'})")
+        .expect("create a");
+    await_folded(&db);
+
+    article_body_hooks(&db, |hooks| hooks.lose_commit_readback.store(true, Release));
+    db.execute_cypher("CREATE (:Article {title: 'b', body: 'fresh golang words'})")
+        .expect("create b");
+    await_hooks(&db, "the commit's read-back lost", |hooks| {
+        !hooks.lose_commit_readback.load(Acquire)
+    });
+
+    let statement = db
+        .execute_cypher("MATCH (n:Article) WHERE text_match(n.body, 'golang') RETURN n")
+        .expect_err("a statement over an index of unknown state refuses");
+    let direct = db
+        .text_search(
+            "Article",
+            "body",
+            TextRequest::Terms {
+                query: "golang",
+                language: None,
+                snippets: false,
+            },
+            Matches::Top(10),
+        )
+        .expect_err("a direct search refuses");
+    for refused in [statement, direct] {
+        assert_article_body_not_ready(&refused);
+    }
 }
 
 /// When the writes the index lacks are not known (an event was dropped), a

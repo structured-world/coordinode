@@ -331,6 +331,10 @@ pub struct TestHooks {
     pub reload_attempts: core::sync::atomic::AtomicU64,
     /// The next commit lands, and then reads back as unknown.
     pub lose_commit_readback: core::sync::atomic::AtomicBool,
+    /// How many of the next commits are refused before anything is
+    /// prepared: the directory keeps the last commit, which the reader
+    /// still serves.
+    pub refuse_commits: core::sync::atomic::AtomicU32,
 }
 
 /// The schema of a text index and the fields the index reads by handle.
@@ -647,6 +651,20 @@ impl TextIndex {
     /// [`TextSearchError::CommitUnknown`] when whether it landed cannot be
     /// read back.
     fn commit_staged(&mut self) -> Result<(), TextSearchError> {
+        #[cfg(any(test, feature = "test-hooks"))]
+        {
+            use core::sync::atomic::Ordering;
+            if self
+                .hooks
+                .refuse_commits
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
+                .is_ok()
+            {
+                return Err(TextSearchError::IndexCorrupted(
+                    "the commit was refused before it was prepared, as the test asked".into(),
+                ));
+            }
+        }
         let mut prepared = self.writer.prepare_commit()?;
         prepared.set_payload(&encode_epoch(self.epoch));
         let opstamp = prepared.opstamp();
