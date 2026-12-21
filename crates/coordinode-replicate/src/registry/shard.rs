@@ -1151,70 +1151,99 @@ impl RegistryCore {
         // hold.
         let mut publish_at: Option<Instant> = Some(Instant::now());
         loop {
-            let (heartbeat, changed, stop) = {
-                let mut reasons = self.wake.reasons.lock();
-                loop {
-                    // A buffered heartbeat opens a window only when none is
-                    // open: the window already open flushes it.
-                    let opens = reasons.heartbeat_buffered && flush_at.is_none();
-                    if reasons.stop || reasons.registry_changed || opens {
-                        break;
-                    }
-                    let due = match (flush_at, publish_at) {
-                        (Some(a), Some(b)) => Some(a.min(b)),
-                        (a, b) => a.or(b),
-                    };
-                    match due {
-                        Some(due) if due <= Instant::now() => break,
-                        Some(due) => {
-                            self.wake.raised.wait_until(&mut reasons, due);
-                        }
-                        None => self.wake.raised.wait(&mut reasons),
-                    }
-                }
-                let heartbeat = flush_at.is_none() && reasons.heartbeat_buffered;
-                if heartbeat {
-                    reasons.heartbeat_buffered = false;
-                }
-                let changed = std::mem::take(&mut reasons.registry_changed);
-                (heartbeat, changed, reasons.stop)
-            };
-            if stop {
+            let woken = self.wait_reasons(flush_at, publish_at);
+            if woken.stop {
                 break;
             }
             let now = Instant::now();
-            if heartbeat {
+            if woken.heartbeat {
                 flush_at = Some(now + window);
             }
-            if changed {
+            if woken.changed {
                 publish_at = Some(now);
             }
-            if flush_at.is_some_and(|at| at <= now) {
-                flush_at = None;
-                if let Err(e) = self.flush_pending_heartbeats() {
-                    tracing::warn!(error = %e, "registry heartbeat flush failed");
-                    // The heartbeats stay buffered: try again a window on.
-                    flush_at = Some(Instant::now() + window);
-                }
-            }
-            if publish_at.is_some_and(|at| at <= now) {
-                // A registration ended or advanced through another member
-                // must reach the engine; a failed publication is tried again
-                // a window on.
-                publish_at = match self.recompute_floor() {
-                    Ok(_) => None,
-                    Err(e) => {
-                        tracing::warn!(error = %e, "registry floor publication failed");
-                        Some(now + window)
-                    }
-                };
-            }
+            self.flush_if_due(&mut flush_at, now, window);
+            self.publish_if_due(&mut publish_at, now, window);
         }
         // Final flush so no buffered heartbeat is lost on a stop.
         if let Err(e) = self.flush_pending_heartbeats() {
             tracing::warn!(error = %e, "registry final heartbeat flush failed");
         }
     }
+
+    /// Sleep until a reason to act: a stop, a registry change, a buffered
+    /// heartbeat with no window open, or the flush or publication falling
+    /// due. A buffered heartbeat taken here opens the window.
+    fn wait_reasons(&self, flush_at: Option<Instant>, publish_at: Option<Instant>) -> Woken {
+        let mut reasons = self.wake.reasons.lock();
+        loop {
+            // A buffered heartbeat opens a window only when none is open: the
+            // window already open flushes it.
+            let opens = reasons.heartbeat_buffered && flush_at.is_none();
+            if reasons.stop || reasons.registry_changed || opens {
+                break;
+            }
+            let due = match (flush_at, publish_at) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            match due {
+                Some(due) if due <= Instant::now() => break,
+                Some(due) => {
+                    self.wake.raised.wait_until(&mut reasons, due);
+                }
+                None => self.wake.raised.wait(&mut reasons),
+            }
+        }
+        let heartbeat = flush_at.is_none() && reasons.heartbeat_buffered;
+        if heartbeat {
+            reasons.heartbeat_buffered = false;
+        }
+        Woken {
+            heartbeat,
+            changed: std::mem::take(&mut reasons.registry_changed),
+            stop: reasons.stop,
+        }
+    }
+
+    /// Flush the buffered heartbeats once their window has passed; a failed
+    /// flush keeps them buffered and tries again a window on.
+    fn flush_if_due(&self, flush_at: &mut Option<Instant>, now: Instant, window: Duration) {
+        if !flush_at.is_some_and(|at| at <= now) {
+            return;
+        }
+        *flush_at = None;
+        if let Err(e) = self.flush_pending_heartbeats() {
+            tracing::warn!(error = %e, "registry heartbeat flush failed");
+            *flush_at = Some(Instant::now() + window);
+        }
+    }
+
+    /// Publish the floors once due: a registration ended or advanced through
+    /// another member must reach the engine; a failed publication is tried
+    /// again a window on.
+    fn publish_if_due(&self, publish_at: &mut Option<Instant>, now: Instant, window: Duration) {
+        if !publish_at.is_some_and(|at| at <= now) {
+            return;
+        }
+        *publish_at = match self.recompute_floor() {
+            Ok(_) => None,
+            Err(e) => {
+                tracing::warn!(error = %e, "registry floor publication failed");
+                Some(now + window)
+            }
+        };
+    }
+}
+
+/// Why the registry's background service woke.
+struct Woken {
+    /// A heartbeat was buffered with no window open: one opens now.
+    heartbeat: bool,
+    /// The registry changed: the floors are published again.
+    changed: bool,
+    /// The service is to stop.
+    stop: bool,
 }
 
 /// Handle to the running background service. Dropping it stops the service,
