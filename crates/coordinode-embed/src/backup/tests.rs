@@ -1114,8 +1114,14 @@ fn a_string_holding_a_comment_marker_is_not_taken_for_one() {
     );
 }
 
-/// What a restore can leave in its target: the engine's commit position,
-/// an unfinished load's record, the nodes and the dictionary bindings.
+/// What a restore can leave in its target: the position of the engine's
+/// sequence, an unfinished load's record, the nodes and the dictionary
+/// bindings.
+///
+/// The sequence is shared by writes and by the timestamps reads draw (a
+/// query here takes one), so `seqno` is read right before and right after
+/// the restore, with no read in between; a restore that writes nothing
+/// leaves it where it was.
 #[derive(Debug, PartialEq)]
 struct TargetState {
     seqno: u64,
@@ -1124,9 +1130,11 @@ struct TargetState {
     bindings: usize,
 }
 
-fn target_state(db: &mut Database) -> TargetState {
+/// The target's state, its sequence position given as `seqno`: the
+/// queries this makes move the sequence, so the caller reads it apart.
+fn target_state(db: &mut Database, seqno: u64) -> TargetState {
     TargetState {
-        seqno: db.engine().current_seqno(),
+        seqno,
         load_recorded: load_recorded(db),
         nodes: node_count(db),
         bindings: db.interner().unwrap().iter().count(),
@@ -1145,9 +1153,14 @@ fn restore_into_fresh(
 ) {
     let dir = tempfile::tempdir().unwrap();
     let mut db = Database::open(dir.path()).unwrap();
-    let before = target_state(&mut db);
+    let rest_before = target_state(&mut db, 0);
+    let before = TargetState {
+        seqno: db.engine().current_seqno(),
+        ..rest_before
+    };
     let outcome = db.restore(BackupFormat::Binary, &dump, options);
-    let after = target_state(&mut db);
+    let seqno_after = db.engine().current_seqno();
+    let after = target_state(&mut db, seqno_after);
     (outcome, before, after)
 }
 
