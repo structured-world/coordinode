@@ -129,6 +129,10 @@ impl NodeCounts {
 /// `(namespace, name, value)`, labelled `namespace` by the namespace's id
 /// when the sample has one, then `label` by the name. Nothing at all for no
 /// samples, so no header is left without a sample.
+#[expect(
+    clippy::expect_used,
+    reason = "a String's fmt::Write and an integer's Display never return an error"
+)]
 fn push_family<'a>(
     out: &mut String,
     name: &str,
@@ -152,14 +156,13 @@ fn push_family<'a>(
         out.push_str(name);
         out.push('{');
         if let Some(namespace) = namespace {
-            // Writing to a String cannot fail.
-            let _ = write!(out, "namespace=\"{}\",", namespace.as_raw());
+            write!(out, "namespace=\"{}\",", namespace.as_raw())
+                .expect("writing an integer to a String cannot fail");
         }
         out.push_str(label);
         out.push_str("=\"");
         push_label_value(out, value_of_label);
-        // Writing to a String cannot fail.
-        let _ = writeln!(out, "\"}} {value}");
+        writeln!(out, "\"}} {value}").expect("writing an integer to a String cannot fail");
     }
 }
 
