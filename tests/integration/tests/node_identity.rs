@@ -342,6 +342,7 @@ async fn a_port_that_requires_client_certificates_serves_only_those_clients() {
 #[cfg(feature = "test-faults")]
 #[tokio::test(flavor = "multi_thread")]
 async fn each_session_holds_the_principal_its_client_certificate_proves() {
+    use coordinode_integration::harness::StandAccess;
     use coordinode_integration::proto::session::session_service_client::SessionServiceClient;
     use coordinode_test_fixtures::pki::{hex_lower, sha256_hex};
 
@@ -351,11 +352,13 @@ async fn each_session_holds_the_principal_its_client_certificate_proves() {
     let recorded_env = recorded.display().to_string();
     let port = free_port();
     let other = free_port();
-    // Held for the test: dropping it stops the member.
-    let _member = CoordinodeProcess::start_cluster_member_with(
+    // Held for the test: dropping it stops the member. Served to principals:
+    // a trusted port names no principal, whatever certificate a client shows.
+    let _member = CoordinodeProcess::start_cluster_member_as(
         1,
         port,
         &[other],
+        StandAccess::Principals,
         &[("COORDINODE_TEST_SESSION_PRINCIPALS", &recorded_env)],
         &settings,
     )
@@ -408,26 +411,6 @@ async fn each_session_holds_the_principal_its_client_certificate_proves() {
         expected("bob", &bob),
         expected("alice", &alice_renewed),
     ];
-
-    // The member serves once it leads; the probe opens no session.
-    let deadline = Instant::now() + Duration::from_secs(20);
-    loop {
-        let probe = clients.client_credentials("probe", "spiffe://clients.test/app");
-        let answer = CypherServiceClient::with_interceptor(
-            channel(Some(probe)),
-            coordinode_integration::harness::NameNamespace,
-        )
-        .execute_cypher(ExecuteCypherRequest {
-            query: "RETURN 1".to_string(),
-            ..Default::default()
-        })
-        .await;
-        if answer.is_ok() {
-            break;
-        }
-        assert!(Instant::now() < deadline, "never served: {answer:?}");
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
 
     let _alice = open(Some(alice)).await.expect("alice's session");
     let _bob = open(Some(bob)).await.expect("bob's session");
