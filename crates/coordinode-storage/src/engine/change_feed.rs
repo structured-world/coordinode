@@ -1498,22 +1498,27 @@ impl<'u, 'r, R: Room, F: FnMut(LogicalEvent<'u>, &mut R) -> Take> Projector<'u, 
         key: &[u8],
         unit_key: Option<&'u [u8]>,
     ) -> Result<(), ProjectStop> {
-        let part_of_removal =
-            edgeprop_key(key).is_some_and(|(pair, suffix)| suffix.is_none() && self.removed(pair));
-        // The pair's property record goes with the relationship.
-        if part_of_removal || self.slot()? != Slot::Build {
+        let parsed = edgeprop_key(key);
+        // Clearing the pair's property record does not remove the edge; a
+        // removal of the pair in the same unit names it already.
+        if let Some((pair, None)) = parsed
+            && self.removed(pair)
+        {
             return Ok(());
         }
-        if edgeprop_key(key).is_none() {
+        if self.slot()? != Slot::Build {
+            return Ok(());
+        }
+        let Some((_, suffix)) = parsed else {
             return Err(ProjectionError::Malformed(
                 "an edge property key of no known shape".into(),
             )
             .into());
-        }
+        };
+        let instance = suffix.is_some();
         self.with_lists(copied_key_bytes(key, unit_key), |this| {
-            if let Ok(target) = edge_target(deleted_key(key, unit_key)) {
-                this.hand(Action::Remove, target, None, None);
-            }
+            let target = edge_property_target(deleted_key(key, unit_key), instance);
+            this.hand(Action::Remove, target, None, None);
         });
         Ok(())
     }
@@ -1769,12 +1774,24 @@ pub fn edgeprop_parts(key: &[u8]) -> Option<EdgePropParts<'_>> {
 
 /// The relationship target an edge property key names.
 fn edge_target(key: Cow<'_, [u8]>) -> Result<Target<'_>, ProjectionError> {
-    match edgeprop_key(&key) {
-        Some((_, None)) => Ok(Target::RelationshipProperties(key)),
-        Some((_, Some(_))) => Ok(Target::RelationshipInstance(key)),
-        None => Err(ProjectionError::Malformed(
-            "an edge property key of no known shape".into(),
-        )),
+    let instance = match edgeprop_key(&key) {
+        Some((_, suffix)) => suffix.is_some(),
+        None => {
+            return Err(ProjectionError::Malformed(
+                "an edge property key of no known shape".into(),
+            ));
+        }
+    };
+    Ok(edge_property_target(key, instance))
+}
+
+/// The target an edge property key names: one instance of the pair when the
+/// key carries its version or discriminator, the pair's properties otherwise.
+fn edge_property_target(key: Cow<'_, [u8]>, instance: bool) -> Target<'_> {
+    if instance {
+        Target::RelationshipInstance(key)
+    } else {
+        Target::RelationshipProperties(key)
     }
 }
 
