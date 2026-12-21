@@ -237,15 +237,10 @@ pub(crate) fn post_posting(
     Ok(plist)
 }
 
-/// Plan what the commit counts: the pairs of counted types its staged writes
-/// touch. One schema read per distinct edge type touched; a commit writing
-/// only unconstrained types finds no profile and plans nothing.
-pub(crate) fn plan(
-    engine: &StorageEngine,
-    staged: StagedAdj<'_>,
-    staged_points: StagedPoints<'_>,
-) -> StorageResult<CommitCounts> {
-    // A commit usually writes one or two types, so a short list beats a set.
+/// The edge types a commit's staged writes touch, each once, in the order
+/// first touched. A commit usually writes one or two types, so a short list
+/// beats a set.
+fn touched_types<'k>(staged: StagedAdj<'k>, staged_points: StagedPoints<'k>) -> Vec<&'k str> {
     let mut types: Vec<&str> = Vec::new();
     for (key, _) in staged {
         if let Some((edge_type, _, _)) = adj_parts(key)
@@ -266,8 +261,48 @@ pub(crate) fn plan(
             types.push(edge_type);
         }
     }
+    types
+}
+
+/// Note in `counts` a posting of a counted type written whole (`value`) or
+/// dropped (`None`) at `key`: it changes every pair it held and every pair it
+/// now holds. A drop only takes; a posting written whole may do either.
+fn note_posting_write(
+    engine: &StorageEngine,
+    counts: &mut CommitCounts,
+    key: &[u8],
+    value: Option<&[u8]>,
+) -> StorageResult<()> {
+    let Some((edge_type, direction, node)) = adj_parts(key) else {
+        return Ok(());
+    };
+    if !counts.profiles.contains_key(edge_type) {
+        return Ok(());
+    }
+    let held = committed_posting(engine, key)?.as_slice().to_vec();
+    let written = match value {
+        Some(bytes) => decode_posting(key, bytes)?.as_slice().to_vec(),
+        None => Vec::new(),
+    };
+    let grows = value.is_some();
+    for member in held.iter().chain(written.iter()) {
+        let (source, target) = pair_of(direction, node, *member);
+        counts.note(edge_type, source, target, grows, true);
+    }
+    counts.dropped.push((key.to_vec(), held));
+    Ok(())
+}
+
+/// Plan what the commit counts: the pairs of counted types its staged writes
+/// touch. One schema read per distinct edge type touched; a commit writing
+/// only unconstrained types finds no profile and plans nothing.
+pub(crate) fn plan(
+    engine: &StorageEngine,
+    staged: StagedAdj<'_>,
+    staged_points: StagedPoints<'_>,
+) -> StorageResult<CommitCounts> {
     let mut counts = CommitCounts::default();
-    for edge_type in types {
+    for edge_type in touched_types(staged, staged_points) {
         if let Some(profile) = load_profile(engine, edge_type)? {
             counts.profiles.insert(edge_type.to_string(), profile);
         }
@@ -292,28 +327,7 @@ pub(crate) fn plan(
     }
     for ((part, key), value) in staged_points {
         match part {
-            Partition::Adj => {
-                let Some((edge_type, direction, node)) = adj_parts(key) else {
-                    continue;
-                };
-                if !counts.profiles.contains_key(edge_type) {
-                    continue;
-                }
-                // A posting written whole changes every pair it held and
-                // every pair it now holds.
-                let held = committed_posting(engine, key)?.as_slice().to_vec();
-                let written = match value {
-                    Some(bytes) => decode_posting(key, bytes)?.as_slice().to_vec(),
-                    None => Vec::new(),
-                };
-                // A drop only takes; a posting written whole may do either.
-                let grows = value.is_some();
-                for member in held.iter().chain(written.iter()) {
-                    let (source, target) = pair_of(direction, node, *member);
-                    counts.note(edge_type, source, target, grows, true);
-                }
-                counts.dropped.push((key.clone(), held));
-            }
+            Partition::Adj => note_posting_write(engine, &mut counts, key, value.as_deref())?,
             Partition::EdgeProp => {
                 let Some((edge_type, source, target, _)) = split_discriminated_edgeprop_key(key)
                 else {
