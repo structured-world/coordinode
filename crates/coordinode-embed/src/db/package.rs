@@ -556,28 +556,7 @@ impl Database {
 
         let mut owned_indexes: Vec<(usize, OwnedIndex)> = Vec::new();
         for declaration in constraints {
-            let label = match staged.entry(declaration.label.clone()) {
-                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-                std::collections::btree_map::Entry::Vacant(entry) => {
-                    let current = store.load_label_for_update_txn(txn, &declaration.label)?;
-                    let read_revision = current.as_ref().map(|s| s.schema_revision);
-                    entry.insert(StagedLabel {
-                        schema: current.unwrap_or_else(|| {
-                            // A label without a definition is enforced as
-                            // FLEXIBLE; the definition the constraint gives
-                            // it keeps that.
-                            let mut s = LabelSchema::new_node_id(&declaration.label);
-                            s.set_mode(SchemaMode::Flexible);
-                            s
-                        }),
-                        read_revision,
-                        dirty: read_revision.is_none(),
-                        proved_over: None,
-                        checked_at_commit: false,
-                        implies_change: None,
-                    })
-                }
-            };
+            let label = label_for_constraint(&store, txn, &mut staged, &declaration.label)?;
             let holder = label.schema.name.clone();
             let (object, owned) = self.stage_constraint(&store, txn, label, declaration)?;
             if let Some(owned) = owned {
@@ -587,18 +566,7 @@ impl Database {
             objects.push(object);
         }
 
-        // What each created or changed label is to its nodes, judged with
-        // every label the package declares in place.
-        for label in staged.values().filter(|l| l.dirty) {
-            let declared = |name: &str| staged.get(name).map(StagedLabel::declared);
-            coordinode_query::executor::label_kinds::admit_label_kind(
-                &self.engine,
-                txn,
-                &label.declared(),
-                label.read_revision.is_none(),
-                &declared,
-            )?;
-        }
+        self.admit_label_kinds(txn, &staged)?;
         // The labels whose carriers the package's implication changes move,
         // judged with every one of them in place at once: they are put in
         // force together, so their moves are one change.
@@ -646,49 +614,8 @@ impl Database {
         }
         let mut certifications = Vec::new();
         for label in staged.values_mut().filter(|l| l.dirty) {
-            if let Some(read) = label.read_revision {
-                label.schema.schema_revision = read.checked_add(1).ok_or_else(|| {
-                    refused(format!(
-                        "label '{}' has no schema revision left",
-                        label.schema.name
-                    ))
-                })?;
-            }
-            // Declared facts that could refuse a stored node, or a changed
-            // implication, are published as a candidate, proved and
-            // reconciled in the background; the facts in force stay until
-            // the proof puts it in force.
-            let implies = label.implies_change.take();
-            if let Some(operation) = operation
-                && (label.proved_over.is_some() || implies.is_some())
-            {
-                let (declared, declared_mode) = match label.proved_over.take() {
-                    Some((properties, mode)) => (
-                        core::mem::replace(&mut label.schema.properties, properties),
-                        core::mem::replace(&mut label.schema.mode, mode),
-                    ),
-                    None => (label.schema.properties.clone(), label.schema.mode),
-                };
-                label.schema.set_candidate(LabelCandidate {
-                    properties: declared,
-                    mode: declared_mode,
-                    implies,
-                    operation,
-                });
-                certifications.push((label.schema.name.clone(), operation));
-            }
-            if label.checked_at_commit {
-                // Every stored node is checked against the definition at the
-                // commit, with writers under the old one held out.
-                store.save_label_txn(txn, &label.schema)?;
-            } else if label.schema.candidate().is_some() {
-                // Proved in the background; writers under the revision before
-                // are drained or refused at this commit, so the proof reads
-                // every node they wrote.
-                store.publish_candidate_txn(txn, &label.schema)?;
-            } else {
-                // Refuses no stored node: nothing to prove.
-                store.save_label_admitting_txn(txn, &label.schema)?;
+            if let Some(certified) = save_staged_label(&store, txn, label, operation)? {
+                certifications.push(certified);
             }
         }
         if let Some(operation) = operation {
@@ -702,34 +629,53 @@ impl Database {
                 None,
             )?;
         }
-        for (object, holder) in objects.iter_mut().zip(&revision_of) {
-            let certified_by = match object.object {
-                CatalogObject::Label if object.disposition != Disposition::Retained => {
-                    Some(object.name.as_str())
-                }
-                CatalogObject::Constraint
-                    if object.disposition == Disposition::Created
-                        && object.operation.is_none()
-                        && object.state == Some(ConstraintState::Validating) =>
-                {
-                    holder.as_deref()
-                }
-                _ => None,
-            };
-            if let Some((_, operation)) =
-                certified_by.and_then(|l| certifications.iter().find(|(c, _)| c == l))
-            {
-                object.operation = Some(*operation);
-            }
-        }
-        for (object, label) in objects.iter_mut().zip(&revision_of) {
-            if let Some(staged) = label.as_ref().and_then(|name| staged.get(name)) {
-                object.revision = staged.schema.schema_revision;
-            }
-        }
+        assign_operations_and_revisions(&mut objects, &revision_of, &certifications, &staged);
         for schema in &edge_writes {
             store.save_edge_type_txn(txn, schema)?;
         }
+        let published = self.publish_owned_indexes(txn, owned_indexes, &mut objects)?;
+        Ok(StagedPackage {
+            objects,
+            changes,
+            labels: staged
+                .into_values()
+                .filter(|l| l.dirty)
+                .map(|l| l.schema)
+                .collect(),
+            published,
+            certifications: operation.into_iter().collect(),
+        })
+    }
+
+    /// What each created or changed label is to its nodes, judged with every
+    /// label the package declares in place.
+    fn admit_label_kinds(
+        &self,
+        txn: &mut Transaction<'_>,
+        staged: &BTreeMap<String, StagedLabel>,
+    ) -> Result<(), DatabaseError> {
+        for label in staged.values().filter(|l| l.dirty) {
+            let declared = |name: &str| staged.get(name).map(StagedLabel::declared);
+            coordinode_query::executor::label_kinds::admit_label_kind(
+                &self.engine,
+                txn,
+                &label.declared(),
+                label.read_revision.is_none(),
+                &declared,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Stage the indexes the package's constraints own, each object taking
+    /// its index's generation as its operation; a name another index holds
+    /// is refused as taken.
+    fn publish_owned_indexes(
+        &self,
+        txn: &mut Transaction<'_>,
+        owned_indexes: Vec<(usize, OwnedIndex)>,
+        objects: &mut [PublishedObject],
+    ) -> Result<Vec<coordinode_query::index::IndexDefinition>, DatabaseError> {
         let mut published = Vec::with_capacity(owned_indexes.len());
         for (at, owned) in owned_indexes {
             let def = stage_owned_index(&self.engine, txn, owned).map_err(|e| match e {
@@ -744,17 +690,7 @@ impl Database {
             objects[at].operation = Some(def.generation);
             published.push(def);
         }
-        Ok(StagedPackage {
-            objects,
-            changes,
-            labels: staged
-                .into_values()
-                .filter(|l| l.dirty)
-                .map(|l| l.schema)
-                .collect(),
-            published,
-            certifications: operation.into_iter().collect(),
-        })
+        Ok(published)
     }
 
     /// Commit what [`Self::stage_declarations`] staged in `txn`, then
@@ -1448,6 +1384,133 @@ fn stage_edge_type(
         .ok_or_else(|| refused(format!("edge type '{name}' has no schema revision left")))?;
     let revision = schema.schema_revision;
     Ok((Some(schema), object(Disposition::Changed, revision)))
+}
+
+/// The staged label a constraint declares on: one the package already
+/// staged, or the stored definition read for update, or, for a label
+/// without one, a FLEXIBLE definition staged as new.
+fn label_for_constraint<'s>(
+    store: &LocalSchemaStore<'_>,
+    txn: &mut Transaction<'_>,
+    staged: &'s mut BTreeMap<String, StagedLabel>,
+    name: &str,
+) -> Result<&'s mut StagedLabel, DatabaseError> {
+    use std::collections::btree_map::Entry;
+    Ok(match staged.entry(name.to_owned()) {
+        Entry::Occupied(entry) => entry.into_mut(),
+        Entry::Vacant(entry) => {
+            let current = store.load_label_for_update_txn(txn, name)?;
+            let read_revision = current.as_ref().map(|s| s.schema_revision);
+            entry.insert(StagedLabel {
+                schema: current.unwrap_or_else(|| {
+                    // A label without a definition is enforced as FLEXIBLE;
+                    // the definition the constraint gives it keeps that.
+                    let mut s = LabelSchema::new_node_id(name);
+                    s.set_mode(SchemaMode::Flexible);
+                    s
+                }),
+                read_revision,
+                dirty: read_revision.is_none(),
+                proved_over: None,
+                checked_at_commit: false,
+                implies_change: None,
+            })
+        }
+    })
+}
+
+/// Write one created or changed label at its next revision: checked at the
+/// commit, published as a candidate the certification `operation` proves, or
+/// admitted as refusing no stored node. The label and the operation when it
+/// is certified.
+fn save_staged_label(
+    store: &LocalSchemaStore<'_>,
+    txn: &mut Transaction<'_>,
+    label: &mut StagedLabel,
+    operation: Option<GenerationId>,
+) -> Result<Option<(String, GenerationId)>, DatabaseError> {
+    if let Some(read) = label.read_revision {
+        label.schema.schema_revision = read.checked_add(1).ok_or_else(|| {
+            refused(format!(
+                "label '{}' has no schema revision left",
+                label.schema.name
+            ))
+        })?;
+    }
+    // Declared facts that could refuse a stored node, or a changed
+    // implication, are published as a candidate, proved and reconciled in
+    // the background; the facts in force stay until the proof puts it in
+    // force.
+    let implies = label.implies_change.take();
+    let mut certified = None;
+    if let Some(operation) = operation
+        && (label.proved_over.is_some() || implies.is_some())
+    {
+        let (declared, declared_mode) = match label.proved_over.take() {
+            Some((properties, mode)) => (
+                core::mem::replace(&mut label.schema.properties, properties),
+                core::mem::replace(&mut label.schema.mode, mode),
+            ),
+            None => (label.schema.properties.clone(), label.schema.mode),
+        };
+        label.schema.set_candidate(LabelCandidate {
+            properties: declared,
+            mode: declared_mode,
+            implies,
+            operation,
+        });
+        certified = Some((label.schema.name.clone(), operation));
+    }
+    if label.checked_at_commit {
+        // Every stored node is checked against the definition at the commit,
+        // with writers under the old one held out.
+        store.save_label_txn(txn, &label.schema)?;
+    } else if label.schema.candidate().is_some() {
+        // Proved in the background; writers under the revision before are
+        // drained or refused at this commit, so the proof reads every node
+        // they wrote.
+        store.publish_candidate_txn(txn, &label.schema)?;
+    } else {
+        // Refuses no stored node: nothing to prove.
+        store.save_label_admitting_txn(txn, &label.schema)?;
+    }
+    Ok(certified)
+}
+
+/// Each published object's operation (the certification that proves its
+/// label, or a validating constraint's holder) and the revision of the label
+/// it is published at.
+fn assign_operations_and_revisions(
+    objects: &mut [PublishedObject],
+    revision_of: &[Option<String>],
+    certifications: &[(String, GenerationId)],
+    staged: &BTreeMap<String, StagedLabel>,
+) {
+    for (object, holder) in objects.iter_mut().zip(revision_of) {
+        let certified_by = match object.object {
+            CatalogObject::Label if object.disposition != Disposition::Retained => {
+                Some(object.name.as_str())
+            }
+            CatalogObject::Constraint
+                if object.disposition == Disposition::Created
+                    && object.operation.is_none()
+                    && object.state == Some(ConstraintState::Validating) =>
+            {
+                holder.as_deref()
+            }
+            _ => None,
+        };
+        if let Some((_, operation)) =
+            certified_by.and_then(|l| certifications.iter().find(|(c, _)| c == l))
+        {
+            object.operation = Some(*operation);
+        }
+    }
+    for (object, label) in objects.iter_mut().zip(revision_of) {
+        if let Some(staged) = label.as_ref().and_then(|name| staged.get(name)) {
+            object.revision = staged.schema.schema_revision;
+        }
+    }
 }
 
 #[cfg(test)]
