@@ -4496,14 +4496,19 @@ fn a_consensus_entry_with_an_earlier_layout_row_in_its_second_unit_is_refused() 
     );
     let config = store_with_log(dir.path(), &[entry]);
     let before = tree_of(dir.path());
-    match coordinode_storage::engine::core::Deployment::open(&config) {
-        Err(coordinode_storage::error::StorageError::PreTimelineLayout { row, .. }) => assert_eq!(
-            row,
-            coordinode_core::graph::node_history::PreTimelineRow::VersionBesideNodes
+    let refusal = coordinode_storage::engine::core::Deployment::open(&config)
+        .err()
+        .expect("a store whose log holds the earlier layout is refused");
+    assert!(
+        matches!(
+            refusal,
+            coordinode_storage::error::StorageError::PreTimelineLayout {
+                row: coordinode_core::graph::node_history::PreTimelineRow::VersionBesideNodes,
+                ..
+            }
         ),
-        Err(other) => panic!("refused for another reason: {other}"),
-        Ok(_) => panic!("a store whose log holds the earlier layout opened"),
-    }
+        "refused for another reason: {refusal}"
+    );
     assert_eq!(
         before,
         tree_of(dir.path()),
