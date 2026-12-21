@@ -142,20 +142,35 @@ fn effects_and_progress_commit_together_and_once() {
     if found != 2 {
         // What tells a lost effect from a read that misses it. A lookup by
         // key and a scan by label can both go through the label's lookup, so
-        // the node records themselves are counted too, in one snapshot of the
-        // store, which held no node before the apply, beside a match that
-        // names no label.
+        // the node records themselves are read too, at the very snapshot the
+        // match by label read, in a store that held no node before the apply,
+        // beside a match that names no label.
         use coordinode_storage::engine::partition::Partition;
-        let snapshot = dst.engine().snapshot();
-        let records = dst
-            .engine()
-            .prefix_scan_at(Partition::Node, &[], snapshot)
-            .expect("a scan of the node records")
-            .count();
-        let unlabelled = dst
-            .execute_cypher("MATCH (s) RETURN s")
-            .expect("every node")
-            .len();
+        let options = coordinode_embed::db::StatementOptions::default();
+        let (labelled, hold) = dst
+            .execute_cypher_shared_held("MATCH (s:Seen) RETURN s.key AS key", None, None, &options)
+            .expect("the Seen nodes, held");
+        let snapshot = hold.snapshot();
+        // Each record read whole, its value included: a count of the scan's
+        // guards alone would not show the read.
+        let records: Option<Vec<Result<usize, String>>> = snapshot.map(|snapshot| {
+            dst.engine()
+                .prefix_scan_at(Partition::Node, &[], snapshot)
+                .expect("a scan of the node records")
+                .map(|guard| {
+                    guard
+                        .into_inner()
+                        .map(|(_, value)| value.len())
+                        .map_err(|e| e.to_string())
+                })
+                .collect()
+        });
+        drop(hold);
+        let (unlabelled, unlabelled_hold) = dst
+            .execute_cypher_shared_held("MATCH (s) RETURN s", None, None, &options)
+            .expect("every node, held");
+        let unlabelled_at = unlabelled_hold.snapshot();
+        drop(unlabelled_hold);
         let by_key: Vec<(String, usize)> = keys
             .iter()
             .map(|key| {
@@ -166,12 +181,12 @@ fn effects_and_progress_commit_together_and_once() {
                 (key.clone(), rows.len())
             })
             .collect();
-        let all = dst
-            .execute_cypher("MATCH (s:Seen) RETURN s.key AS key")
-            .expect("every Seen node");
         panic!(
-            "{found} Seen nodes on the first read after the apply; node records {records}; \
-             nodes matched without a label {unlabelled}; by key {by_key:?}; by label now {all:?}"
+            "{found} Seen nodes on the first read after the apply; at snapshot {snapshot:?} \
+             by label {:?} and node records (value bytes) {records:?}; without a label at \
+             snapshot {unlabelled_at:?}: {} nodes; by key {by_key:?}",
+            labelled.rows,
+            unlabelled.rows.len(),
         );
     }
 
