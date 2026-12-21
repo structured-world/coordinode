@@ -10,6 +10,7 @@ fn settings(roots: Vec<PathBuf>, fs: Arc<dyn Fs>, sync: SyncMode) -> TableTreeSe
         std::sync::Arc::new(lsm_tree::SequenceNumberCounter::default());
     let primary = roots[0].clone();
     TableTreeSettings {
+        namespace: crate::engine::scope::STORE_NAMESPACE,
         config: Box::new(move |table_id| {
             Config::new_with_generators(primary.join(table_id), seqno.clone(), seqno.clone())
                 .with_shared_fs(Arc::clone(&fs))
@@ -267,12 +268,20 @@ fn work_on_a_live_table_holds_its_drop_and_none_runs_after() {
     );
 }
 
+/// The labels of the registry's `table`'s series.
+fn labels_of(reg: &ColumnarTableRegistry, table: &str) -> String {
+    format!(
+        "{{namespace=\"{}\",table=\"{table}\"}}",
+        reg.settings.namespace.as_raw()
+    )
+}
+
 /// The series rendered for `table`, as `(tier, debt)` lines.
 fn series_of(reg: &ColumnarTableRegistry, table: &str) -> Vec<String> {
     let mut out = String::new();
     reg.settings.metrics.render(&mut out);
     out.lines()
-        .filter(|line| line.contains(&format!("{{table=\"{table}\"}}")))
+        .filter(|line| line.contains(&labels_of(reg, table)))
         .map(str::to_owned)
         .collect()
 }
@@ -289,7 +298,9 @@ fn a_second_drop_of_a_table_never_drops_the_one_created_after() {
     let reg = Arc::new(new_registry(dir.path()));
     let held = reg.create_or_open("t").unwrap();
     let old = reg.trees().pop().expect("the table");
-    reg.settings.metrics.set("t", 2, 100);
+    reg.settings
+        .metrics
+        .set(reg.settings.namespace, "t", 2, 100);
     assert_eq!(series_of(&reg, "t").len(), 2, "the old table's series");
 
     let first = {
@@ -325,7 +336,7 @@ fn a_second_drop_of_a_table_never_drops_the_one_created_after() {
     reg.create_or_open("t").unwrap();
     let new = reg.trees().pop().expect("the new table");
     assert!(!Arc::ptr_eq(&new.pressure, &old.pressure));
-    reg.settings.metrics.set("t", 0, 7);
+    reg.settings.metrics.set(reg.settings.namespace, "t", 0, 7);
     resume.send(()).unwrap();
     second.join().unwrap().unwrap();
 
@@ -335,8 +346,14 @@ fn a_second_drop_of_a_table_never_drops_the_one_created_after() {
     assert_eq!(
         series_of(&reg, "t"),
         vec![
-            "coordinode_storage_table_backpressure_tier{table=\"t\"} 0".to_owned(),
-            "coordinode_storage_table_compaction_debt_bytes{table=\"t\"} 7".to_owned(),
+            format!(
+                "coordinode_storage_table_backpressure_tier{} 0",
+                labels_of(&reg, "t")
+            ),
+            format!(
+                "coordinode_storage_table_compaction_debt_bytes{} 7",
+                labels_of(&reg, "t")
+            ),
         ],
         "its series is in place"
     );

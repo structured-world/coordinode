@@ -1,39 +1,79 @@
 use super::*;
 
+/// Namespace `raw` of the tests.
+fn ns(raw: u64) -> NamespaceId {
+    NamespaceId::from_raw(raw)
+}
+
 /// A live table renders one sample per family; a removed one renders none,
 /// and with no table left nothing at all, so no family header is orphaned.
 #[cfg(feature = "columnar")]
 #[test]
 fn a_removed_table_leaves_no_series() {
     let metrics = TableMetrics::default();
-    metrics.set("trades", 2, 4096);
-    metrics.set("orders", 0, 0);
+    metrics.set(ns(1), "trades", 2, 4096);
+    metrics.set(ns(1), "orders", 0, 0);
     let mut out = String::new();
     metrics.render(&mut out);
-    assert!(out.contains("coordinode_storage_table_backpressure_tier{table=\"trades\"} 2\n"));
-    assert!(
-        out.contains("coordinode_storage_table_compaction_debt_bytes{table=\"trades\"} 4096\n")
-    );
-    assert!(out.contains("coordinode_storage_table_backpressure_tier{table=\"orders\"} 0\n"));
+    assert!(out.contains(
+        "coordinode_storage_table_backpressure_tier{namespace=\"1\",table=\"trades\"} 2\n"
+    ));
+    assert!(out.contains(
+        "coordinode_storage_table_compaction_debt_bytes{namespace=\"1\",table=\"trades\"} 4096\n"
+    ));
+    assert!(out.contains(
+        "coordinode_storage_table_backpressure_tier{namespace=\"1\",table=\"orders\"} 0\n"
+    ));
 
-    metrics.remove("trades");
+    metrics.remove(ns(1), "trades");
     let mut out = String::new();
     metrics.render(&mut out);
     assert!(!out.contains("trades"), "{out}");
     assert!(out.contains("table=\"orders\""), "{out}");
 
-    metrics.remove("orders");
+    metrics.remove(ns(1), "orders");
     let mut out = String::new();
     metrics.render(&mut out);
     assert!(out.is_empty(), "{out}");
+}
+
+/// Tables of one name in two namespaces have a series each, and removing one
+/// leaves the other's.
+#[cfg(feature = "columnar")]
+#[test]
+fn tables_of_one_name_in_two_namespaces_have_their_own_series() {
+    let metrics = TableMetrics::default();
+    metrics.set(ns(1), "trades", 2, 4096);
+    metrics.set(ns(2), "trades", 0, 7);
+    let mut out = String::new();
+    metrics.render(&mut out);
+    for line in [
+        "coordinode_storage_table_backpressure_tier{namespace=\"1\",table=\"trades\"} 2\n",
+        "coordinode_storage_table_backpressure_tier{namespace=\"2\",table=\"trades\"} 0\n",
+        "coordinode_storage_table_compaction_debt_bytes{namespace=\"1\",table=\"trades\"} 4096\n",
+        "coordinode_storage_table_compaction_debt_bytes{namespace=\"2\",table=\"trades\"} 7\n",
+    ] {
+        assert!(out.contains(line), "{line:?} in {out}");
+    }
+
+    metrics.remove(ns(1), "trades");
+    let mut out = String::new();
+    metrics.render(&mut out);
+    assert!(!out.contains("namespace=\"1\""), "{out}");
+    assert!(
+        out.contains(
+            "coordinode_storage_table_backpressure_tier{namespace=\"2\",table=\"trades\"} 0\n"
+        ),
+        "{out}"
+    );
 }
 
 /// A later verdict replaces the earlier one: one sample per table.
 #[test]
 fn a_table_has_one_sample_per_family() {
     let metrics = TableMetrics::default();
-    metrics.set("trades", 1, 10);
-    metrics.set("trades", 0, 3);
+    metrics.set(ns(1), "trades", 1, 10);
+    metrics.set(ns(1), "trades", 0, 3);
     let mut out = String::new();
     metrics.render(&mut out);
     assert_eq!(
@@ -41,11 +81,11 @@ fn a_table_has_one_sample_per_family() {
         "# HELP coordinode_storage_table_backpressure_tier Write-pressure tier of a STORAGE \
          COLUMNAR table: 0 none, 1 slowdown, 2 stop.\n\
          # TYPE coordinode_storage_table_backpressure_tier gauge\n\
-         coordinode_storage_table_backpressure_tier{table=\"trades\"} 0\n\
+         coordinode_storage_table_backpressure_tier{namespace=\"1\",table=\"trades\"} 0\n\
          # HELP coordinode_storage_table_compaction_debt_bytes Bytes compaction still owes a \
          STORAGE COLUMNAR table's tree.\n\
          # TYPE coordinode_storage_table_compaction_debt_bytes gauge\n\
-         coordinode_storage_table_compaction_debt_bytes{table=\"trades\"} 3\n"
+         coordinode_storage_table_compaction_debt_bytes{namespace=\"1\",table=\"trades\"} 3\n"
     );
 }
 
@@ -53,10 +93,13 @@ fn a_table_has_one_sample_per_family() {
 #[test]
 fn a_table_name_is_escaped() {
     let metrics = TableMetrics::default();
-    metrics.set("a\"b\\c\nd", 0, 0);
+    metrics.set(ns(1), "a\"b\\c\nd", 0, 0);
     let mut out = String::new();
     metrics.render(&mut out);
-    assert!(out.contains("{table=\"a\\\"b\\\\c\\nd\"} 0\n"), "{out}");
+    assert!(
+        out.contains("{namespace=\"1\",table=\"a\\\"b\\\\c\\nd\"} 0\n"),
+        "{out}"
+    );
 }
 
 /// A sample replaces the last one whole: a label missing from it, its last

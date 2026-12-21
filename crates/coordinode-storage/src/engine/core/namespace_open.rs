@@ -221,6 +221,7 @@ impl TreeOpener {
         let (registry, repairs) = crate::columnar::ColumnarTableRegistry::open(
             fs,
             crate::columnar::TableTreeSettings {
+                namespace,
                 config: Box::new(tree_config),
                 roots: self
                     .config

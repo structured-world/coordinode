@@ -875,11 +875,15 @@ table that fell behind does not stop the graph and the graph does not stop
 the table. The memtable axis is shared and gates both. The tables appear in
 the metrics as one series, `partition="tables"` (the worst table's tier and
 the tables' total debt), and each table also as its own
-`coordinode_storage_table_backpressure_tier{table="…"}` and
-`coordinode_storage_table_compaction_debt_bytes{table="…"}`. A table's series
-exists exactly while the table does: `DROP TABLE` removes it at once, and a
-table created again under the name starts a series of its own. The warning
-logged on a stop names the table. Read-only traffic is unaffected, and replicated (Raft) entry
+`coordinode_storage_table_backpressure_tier{namespace="…",table="…"}` and
+`coordinode_storage_table_compaction_debt_bytes{namespace="…",table="…"}`,
+where `namespace` is the id of the namespace the table is named in: two
+namespaces may each hold a table of one name, and each is judged, flushed
+and compacted on its own. A table's series exists exactly while the table
+does: `DROP TABLE` removes it at once, leaving a table of the same name in
+another namespace untouched, and a table created again under the name
+starts a series of its own. The warning logged on a stop names the table and
+its namespace. Read-only traffic is unaffected, and replicated (Raft) entry
 application is never gated. Changing the thresholds requires a restart.
 
 ### Oplog

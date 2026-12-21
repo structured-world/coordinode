@@ -518,12 +518,13 @@ fn the_monitor_judges_each_table_into_its_own_verdict_and_one_series() {
             let lock = tree.get_flush_lock();
             tree.flush(&lock, 0).expect("flush");
         }
-        let listed = TableTree {
-            id: name.to_string(),
-            tree: tree.downgrade(),
-            pressure: Arc::new(std::sync::atomic::AtomicU8::new(0)),
-            metrics: Arc::clone(&table_metrics),
-        };
+        let listed = TableTree::listed(
+            crate::engine::scope::NamespaceId::from_raw(1),
+            name,
+            &tree,
+            Arc::new(std::sync::atomic::AtomicU8::new(0)),
+            Arc::clone(&table_metrics),
+        );
         // The registry's own handle; a dropped table's is closed.
         let held = if alive {
             Some(tree)
@@ -623,11 +624,15 @@ fn the_monitor_judges_each_table_into_its_own_verdict_and_one_series() {
     let mut rendered = String::new();
     table_metrics.render(&mut rendered);
     assert!(
-        rendered.contains("coordinode_storage_table_backpressure_tier{table=\"behind\"} 2\n"),
+        rendered.contains(
+            "coordinode_storage_table_backpressure_tier{namespace=\"1\",table=\"behind\"} 2\n"
+        ),
         "{rendered}"
     );
     assert!(
-        rendered.contains("coordinode_storage_table_backpressure_tier{table=\"idle\"} 0\n"),
+        rendered.contains(
+            "coordinode_storage_table_backpressure_tier{namespace=\"1\",table=\"idle\"} 0\n"
+        ),
         "{rendered}"
     );
     assert!(!rendered.contains("dropped"), "{rendered}");
@@ -658,12 +663,13 @@ fn a_pass_finding_the_queue_full_still_hands_the_table_over() {
         let lock = table.get_flush_lock();
         table.flush(&lock, 0).expect("flush");
     }
-    let listed = TableTree {
-        id: "trades".to_string(),
-        tree: table.downgrade(),
-        pressure: Arc::new(std::sync::atomic::AtomicU8::new(0)),
-        metrics: Arc::new(crate::engine::owned_metrics::TableMetrics::default()),
-    };
+    let listed = TableTree::listed(
+        crate::engine::scope::NamespaceId::from_raw(1),
+        "trades",
+        &table,
+        Arc::new(std::sync::atomic::AtomicU8::new(0)),
+        Arc::new(crate::engine::owned_metrics::TableMetrics::default()),
+    );
     // The monitor lists the tables at the start of each pass.
     let passes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
 

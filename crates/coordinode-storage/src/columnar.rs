@@ -198,6 +198,9 @@ impl TableRepair {
 
 /// What every table tree shares with the engine's partition trees.
 pub(crate) struct TableTreeSettings {
+    /// The namespace whose tables these are: a table is named within it, so
+    /// two namespaces may each hold a table of one name.
+    pub(crate) namespace: crate::engine::scope::NamespaceId,
     /// The tree config of a table, built as the engine builds a partition's
     /// (compression, level routing, sync mode, filesystem, page ECC) on the
     /// engine's sequence-number generator.
@@ -562,7 +565,9 @@ impl ColumnarTableRegistry {
                 }
             }
             closing.wait();
-            self.settings.metrics.remove(table_id);
+            self.settings
+                .metrics
+                .remove(self.settings.namespace, table_id);
         }
         for root in &self.settings.roots {
             match self.fs.remove_dir_all(&root.join(table_id)) {
@@ -604,11 +609,14 @@ impl ColumnarTableRegistry {
 
     /// Every registered table with its tree handle and verdict, unordered.
     pub(crate) fn trees(&self) -> Vec<TableTree> {
+        use lsm_tree::AbstractTree;
         self.lock()
             .live
             .iter()
             .map(|(id, entry)| TableTree {
+                namespace: self.settings.namespace,
                 id: id.clone(),
+                tree_id: entry.tree.id(),
                 tree: entry.tree.downgrade(),
                 pressure: Arc::clone(&entry.pressure),
                 metrics: Arc::clone(&self.settings.metrics),

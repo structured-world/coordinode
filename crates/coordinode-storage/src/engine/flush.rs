@@ -217,8 +217,14 @@ impl MemtablePressure {
 /// table's, with where its write-pressure verdict is latched.
 #[derive(Clone)]
 pub(crate) struct TableTree {
-    /// The table's id.
+    /// The namespace the table is named in.
+    pub(crate) namespace: crate::engine::scope::NamespaceId,
+    /// The table's id, unique within its namespace.
     pub(crate) id: String,
+    /// The tree's own id, unique in the process: what the monitors keep a
+    /// table's state by, so a table of the same name in another namespace,
+    /// or one created again under its name, never shares it.
+    pub(crate) tree_id: lsm_tree::TreeId,
     /// Its tree, held weakly: a dropped table closes without waiting for the
     /// monitors, and a closing one is not raised again.
     pub(crate) tree: lsm_tree::WeakTree,
@@ -236,14 +242,17 @@ impl TableTree {
     /// Table `id` of namespace `namespace` as a registry lists it: its tree
     /// held weakly, its own verdict and the tables' series.
     pub(crate) fn listed(
-        _namespace: crate::engine::scope::NamespaceId,
+        namespace: crate::engine::scope::NamespaceId,
         id: &str,
         tree: &lsm_tree::AnyTree,
         pressure: Arc<AtomicU8>,
         metrics: Arc<crate::engine::owned_metrics::TableMetrics>,
     ) -> Self {
+        use lsm_tree::AbstractTree;
         Self {
+            namespace,
             id: id.to_owned(),
+            tree_id: tree.id(),
             tree: tree.downgrade(),
             pressure,
             metrics,
@@ -288,14 +297,15 @@ pub(crate) type TableSource = Box<dyn Fn() -> Vec<TableTree> + Send>;
 /// Which tree a flush request is for: the name its log lines carry.
 enum FlushSource {
     Partition(TreeId),
-    Table(String),
+    /// A table, by its namespace and name.
+    Table(crate::engine::scope::NamespaceId, String),
 }
 
 impl std::fmt::Display for FlushSource {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Partition(tree) => write!(f, "{tree}"),
-            Self::Table(table) => f.write_str(table),
+            Self::Table(namespace, table) => write!(f, "{namespace} table {table}"),
         }
     }
 }
@@ -598,7 +608,7 @@ fn consider_tree(
     if tree.sealed_memtable_count() > 0 && !state.queued.load(Ordering::Acquire) {
         let (source, gc_watermark) = source();
         let req = FlushRequest {
-            tree: TreeRef::of(tree, matches!(source, FlushSource::Table(_))),
+            tree: TreeRef::of(tree, matches!(source, FlushSource::Table(..))),
             source,
             gc_watermark,
             queued: Arc::clone(&state.queued),
@@ -635,7 +645,9 @@ fn flush_monitor_loop(trees: &OpenSets, cfg: FlushMonitorConfig) {
     // the last pass loses it, one opened starts its age at the pass that
     // finds it.
     let mut states: HashMap<TreeId, TreeState> = HashMap::new();
-    let mut table_states: HashMap<String, TreeState> = HashMap::new();
+    // By the table tree's own id: a table of the same name in another
+    // namespace, or one created again under its name, has a state of its own.
+    let mut table_states: HashMap<lsm_tree::TreeId, TreeState> = HashMap::new();
 
     while !cfg.shutdown.load(Ordering::Relaxed) {
         #[cfg(test)]
@@ -679,9 +691,13 @@ fn flush_monitor_loop(trees: &OpenSets, cfg: FlushMonitorConfig) {
         }
         if let Some(tables) = &cfg.tables {
             let listed = tables();
-            table_states.retain(|table, _| listed.iter().any(|t| &t.id == table));
+            table_states.retain(|tree, _| listed.iter().any(|t| t.tree_id == *tree));
             for TableTree {
-                id: table, tree, ..
+                namespace,
+                id: table,
+                tree_id,
+                tree,
+                ..
             } in listed
             {
                 // Dropped since it was listed.
@@ -689,13 +705,13 @@ fn flush_monitor_loop(trees: &OpenSets, cfg: FlushMonitorConfig) {
                     continue;
                 };
                 let state = table_states
-                    .entry(table.clone())
+                    .entry(tree_id)
                     .or_insert_with(|| TreeState::new(now));
                 // The tables are node rows kept apart: they keep the
                 // versions the node partition keeps.
                 let source = || {
                     (
-                        FlushSource::Table(table),
+                        FlushSource::Table(namespace, table),
                         cfg.gc_watermarks.for_partition(Partition::Node),
                     )
                 };

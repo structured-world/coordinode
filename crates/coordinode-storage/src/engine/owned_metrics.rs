@@ -8,7 +8,10 @@
 
 use std::collections::BTreeMap;
 
-/// The write-pressure series of each live `STORAGE COLUMNAR` table.
+use crate::engine::scope::NamespaceId;
+
+/// The write-pressure series of each live `STORAGE COLUMNAR` table, by its
+/// namespace and name: two namespaces may each hold a table of one name.
 ///
 /// A table's series lives exactly as long as the table: the compaction
 /// monitor sets it only while the table's life holds, and `DROP TABLE`
@@ -17,7 +20,7 @@ use std::collections::BTreeMap;
 /// monitor of the table it replaced.
 #[derive(Debug, Default)]
 pub struct TableMetrics {
-    series: parking_lot::Mutex<BTreeMap<String, TableSeries>>,
+    series: parking_lot::Mutex<BTreeMap<NamespaceId, BTreeMap<String, TableSeries>>>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -29,43 +32,64 @@ struct TableSeries {
 }
 
 impl TableMetrics {
-    /// Record `table`'s verdict. Called under the table's life, never after
-    /// its drop.
-    pub(crate) fn set(&self, table: &str, tier: u8, debt: u64) {
+    /// Record the verdict of `table` of `namespace`. Called under the table's
+    /// life, never after its drop.
+    pub(crate) fn set(&self, namespace: NamespaceId, table: &str, tier: u8, debt: u64) {
         let mut series = self.series.lock();
-        match series.get_mut(table) {
-            Some(entry) => *entry = TableSeries { tier, debt },
+        let tables = series.entry(namespace).or_default();
+        let entry = TableSeries { tier, debt };
+        // The usual case, a table judged before, takes no copy of its name.
+        match tables.get_mut(table) {
+            Some(held) => *held = entry,
             None => {
-                series.insert(table.to_owned(), TableSeries { tier, debt });
+                tables.insert(table.to_owned(), entry);
             }
         }
     }
 
-    /// Remove `table`'s series. Called by its drop under the life it ends.
+    /// Remove the series of `table` of `namespace`. Called by its drop under
+    /// the life it ends.
     #[cfg(feature = "columnar")]
-    pub(crate) fn remove(&self, table: &str) {
-        self.series.lock().remove(table);
+    pub(crate) fn remove(&self, namespace: NamespaceId, table: &str) {
+        let mut series = self.series.lock();
+        if let Some(tables) = series.get_mut(&namespace) {
+            tables.remove(table);
+            if tables.is_empty() {
+                series.remove(&namespace);
+            }
+        }
     }
 
     /// Append the series in the Prometheus text exposition format: one
     /// `coordinode_storage_table_backpressure_tier` and one
-    /// `coordinode_storage_table_compaction_debt_bytes` sample per live table.
-    /// Nothing is written while no table exists.
+    /// `coordinode_storage_table_compaction_debt_bytes` sample per live table,
+    /// labelled by its `namespace` id and `table` name. Nothing is written
+    /// while no table exists.
     pub fn render(&self, out: &mut String) {
         let series = self.series.lock();
+        // Each table with its labels: its namespace's id, then its name.
+        let tables = || {
+            series.iter().flat_map(|(namespace, tables)| {
+                let namespace = namespace.as_raw().to_string();
+                tables.iter().map(move |(table, s)| {
+                    (
+                        [("namespace", namespace.clone()), ("table", table.clone())],
+                        *s,
+                    )
+                })
+            })
+        };
         push_family(
             out,
             "coordinode_storage_table_backpressure_tier",
             "Write-pressure tier of a STORAGE COLUMNAR table: 0 none, 1 slowdown, 2 stop.",
-            "table",
-            series.iter().map(|(t, s)| (t.as_str(), u64::from(s.tier))),
+            tables().map(|(labels, s)| (labels, u64::from(s.tier))),
         );
         push_family(
             out,
             "coordinode_storage_table_compaction_debt_bytes",
             "Bytes compaction still owes a STORAGE COLUMNAR table's tree.",
-            "table",
-            series.iter().map(|(t, s)| (t.as_str(), s.debt)),
+            tables().map(|(labels, s)| (labels, s.debt)),
         );
     }
 }
@@ -95,21 +119,21 @@ impl NodeCounts {
             out,
             "coordinode_graph_nodes_total",
             "Stored nodes per label.",
-            "label",
-            series.iter().map(|(label, count)| (label.as_str(), *count)),
+            series
+                .iter()
+                .map(|(label, count)| ([("label", label.clone())], *count)),
         );
     }
 }
 
-/// Append one gauge family with one label: its `HELP` and `TYPE` lines and a
-/// sample per `(label value, value)`. Nothing at all for no samples, so no
-/// header is left without a sample.
-fn push_family<'a>(
+/// Append one gauge family: its `HELP` and `TYPE` lines and a sample per
+/// `(labels, value)`, each label a `(name, value)` pair in the order given.
+/// Nothing at all for no samples, so no header is left without a sample.
+fn push_family<const N: usize>(
     out: &mut String,
     name: &str,
     help: &str,
-    label: &str,
-    samples: impl Iterator<Item = (&'a str, u64)>,
+    samples: impl Iterator<Item = ([(&'static str, String); N], u64)>,
 ) {
     let mut samples = samples.peekable();
     if samples.peek().is_none() {
@@ -122,13 +146,19 @@ fn push_family<'a>(
         out.push_str(text);
         out.push('\n');
     }
-    for (value_of_label, value) in samples {
+    for (labels, value) in samples {
         out.push_str(name);
         out.push('{');
-        out.push_str(label);
-        out.push_str("=\"");
-        push_label_value(out, value_of_label);
-        out.push_str("\"} ");
+        for (at, (label, value_of_label)) in labels.iter().enumerate() {
+            if at > 0 {
+                out.push(',');
+            }
+            out.push_str(label);
+            out.push_str("=\"");
+            push_label_value(out, value_of_label);
+            out.push('"');
+        }
+        out.push_str("} ");
         out.push_str(&value.to_string());
         out.push('\n');
     }

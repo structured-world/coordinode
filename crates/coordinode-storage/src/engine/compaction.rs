@@ -289,6 +289,8 @@ struct MonitoredTree {
 
 /// What the monitor keeps of a table beside its tree.
 struct MonitoredTable {
+    /// The namespace the table is named in.
+    namespace: crate::engine::scope::NamespaceId,
     id: String,
     pressure: Arc<std::sync::atomic::AtomicU8>,
     metrics: Arc<crate::engine::owned_metrics::TableMetrics>,
@@ -322,7 +324,9 @@ fn compaction_monitor_loop(sets: &OpenSets, cfg: MonitorConfig, wake: &Wake) {
     // the last pass loses it, one opened gets its own at the pass that finds
     // it.
     let mut trees: HashMap<TreeId, MonitoredTree> = HashMap::new();
-    let mut tables: HashMap<String, MonitoredTree> = HashMap::new();
+    // By the table tree's own id: a table of the same name in another
+    // namespace, or one created again under its name, is watched apart.
+    let mut tables: HashMap<lsm_tree::TreeId, MonitoredTree> = HashMap::new();
     while !cfg.shutdown.load(Ordering::Relaxed) {
         refresh_partition_trees(sets, &cfg, &mut trees);
         if let Some(source) = &cfg.tables {
@@ -374,41 +378,38 @@ fn refresh_partition_trees(
     }
 }
 
-/// Keep one monitored tree per live table `source` lists: a table dropped
-/// since the last pass loses its own, and one dropped and created again
-/// under its id is a new tree with a verdict of its own.
+/// Keep one monitored tree per live table `source` lists, by its tree: a
+/// table dropped since the last pass loses its own, and every tree listed
+/// for the first time, a table of the same name in another namespace or one
+/// created again under its name, gets a strategy and a verdict of its own.
 fn refresh_tables(
     source: &TableSource,
     cfg: &MonitorConfig,
-    tables: &mut HashMap<String, MonitoredTree>,
+    tables: &mut HashMap<lsm_tree::TreeId, MonitoredTree>,
 ) {
     let listed = source();
-    tables.retain(|table, _| listed.iter().any(|t| &t.id == table));
+    tables.retain(|tree, _| listed.iter().any(|t| t.tree_id == *tree));
     for TableTree {
+        namespace,
         id,
+        tree_id,
         tree,
         pressure,
         metrics,
     } in listed
     {
-        let known = tables.get(&id).and_then(|m| m.table.as_ref());
-        if known.is_some_and(|t| Arc::ptr_eq(&t.pressure, &pressure)) {
-            continue;
-        }
-        tables.insert(
-            id.clone(),
-            MonitoredTree {
-                tree: TreeRef::Table(tree),
-                source: CompactionSource::Table,
-                strategy: cfg.strategy.for_tree(),
-                table: Some(MonitoredTable {
-                    id,
-                    pressure,
-                    metrics,
-                }),
-                queued: Arc::default(),
-            },
-        );
+        tables.entry(tree_id).or_insert_with(|| MonitoredTree {
+            tree: TreeRef::Table(tree),
+            source: CompactionSource::Table,
+            strategy: cfg.strategy.for_tree(),
+            table: Some(MonitoredTable {
+                namespace,
+                id,
+                pressure,
+                metrics,
+            }),
+            queued: Arc::default(),
+        });
     }
 }
 
@@ -452,8 +453,14 @@ impl PressureTally {
                 lsm_tree::Backpressure::Slowdown { .. } => 1,
                 lsm_tree::Backpressure::Stop => 2,
             };
-            if let Some(MonitoredTable { id, metrics, .. }) = table {
-                metrics.set(id, tier, debt);
+            if let Some(MonitoredTable {
+                namespace,
+                id,
+                metrics,
+                ..
+            }) = table
+            {
+                metrics.set(*namespace, id, tier, debt);
             }
             (l0, debt, tier)
         })?;
@@ -475,6 +482,7 @@ impl PressureTally {
             // which tree tripped it and on which axis.
             tracing::warn!(
                 tree = %source,
+                namespace = table.as_ref().map(|t| t.namespace.as_raw()),
                 table = table.as_ref().map(|t| t.id.as_str()),
                 l0_run_count = l0,
                 compaction_debt_bytes = debt,

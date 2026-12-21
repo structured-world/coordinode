@@ -508,7 +508,15 @@ fn a_sealed_backlog_leaves_a_small_active_memtable_alone() {
             &tree,
             Partition::Node,
             state,
-            || (FlushSource::Table("node".into()), 0),
+            || {
+                (
+                    FlushSource::Table(
+                        crate::engine::scope::NamespaceId::from_raw(1),
+                        "node".into(),
+                    ),
+                    0,
+                )
+            },
             now,
             &cfg,
             false,
