@@ -197,44 +197,201 @@ fn release_created(
     refusal
 }
 
-/// The checks [`prepare`] makes holding every directory: an unfinished
-/// restore refuses the open, a published one's secondary claims go, and the
-/// primary is brought to the engine format.
+/// The checks [`prepare`] makes holding every directory ([`examine`]), then
+/// what they decided: a new primary marked, the previous format migrated, a
+/// store whose layout was read recorded, and a published restore's
+/// secondary claims removed, all only once every check has passed.
 fn prepare_held(
     config: &StorageConfig,
     dirs: &[&Path],
     resolved: &[PathBuf],
 ) -> StorageResult<FormatOpen> {
+    let examined = examine(config, dirs, resolved)?;
+    let runs = coordinode_core::version::engine_format_version();
+    let format = match (examined.format, dirs.first()) {
+        (FormatDecision::Volatile, _) | (_, None) => FormatOpen::Volatile,
+        // The layout was read whole by the examination: recorded, so no
+        // later open reads it again.
+        (
+            FormatDecision::Current {
+                layout: MarkerLayout::Unverified,
+            },
+            Some(&primary),
+        ) => {
+            write_marker(
+                primary,
+                runs,
+                MarkerLayout::Timeline,
+                &crate::engine::footprint::Footprints::default(),
+            )?;
+            FormatOpen::Current {
+                layout: MarkerLayout::Timeline,
+            }
+        }
+        (decision, Some(&primary)) => carry_out(primary, runs, decision)?,
+    };
+    for dir in examined.left_by_published {
+        remove_claim(dir)?;
+    }
+    Ok(format)
+}
+
+/// What reading a directory's marker decides of its format, before
+/// anything is written.
+enum FormatDecision<'s> {
+    /// No durable directory: every endpoint is volatile.
+    Volatile,
+    /// An empty directory, made a store of this format by the open.
+    Create,
+    /// A store of this format, with what its marker records of its layout.
+    Current { layout: MarkerLayout },
+    /// A store of the format before this one, which `step` brings forward.
+    Migrate {
+        step: &'s MigrationStep,
+        from: u32,
+        layout: MarkerLayout,
+    },
+}
+
+/// The format decision for `dir`, whose marker reads `marker`.
+///
+/// # Errors
+///
+/// [`StorageError::RevisionsMissing`] for this format without the revisions
+/// line; [`StorageError::UnsupportedFormat`] for a format no step leads
+/// from.
+fn decide_format<'s>(
+    dir: &Path,
+    marker: Option<Marker>,
+    runs: u32,
+    steps: &'s [MigrationStep],
+) -> StorageResult<FormatDecision<'s>> {
+    let marker = match marker {
+        Some(marker) => marker,
+        None if is_empty(dir)? => return Ok(FormatDecision::Create),
+        None => Marker {
+            format: 0,
+            revisions: false,
+            layout: MarkerLayout::Unverified,
+        },
+    };
+    let found = marker.format;
+    if found == runs {
+        // A directory of this format whose records were written without
+        // their revisions: its values would be read with a stamp they do
+        // not carry, so it is refused before anything is read.
+        if !marker.revisions {
+            return Err(StorageError::RevisionsMissing {
+                path: dir.display().to_string(),
+            });
+        }
+        return Ok(FormatDecision::Current {
+            layout: marker.layout,
+        });
+    }
+    let refuse = || StorageError::UnsupportedFormat {
+        path: dir.display().to_string(),
+        found,
+        runs,
+    };
+    // Format numbering starts at 1, so `runs - 1` exists.
+    if found != runs - 1 {
+        return Err(refuse());
+    }
+    let step = steps.iter().find(|s| s.from == found).ok_or_else(refuse)?;
+    Ok(FormatDecision::Migrate {
+        step,
+        from: found,
+        layout: marker.layout,
+    })
+}
+
+/// Carry out `decision` on `dir` for format `runs`: the writes the
+/// decision calls for, nothing else.
+fn carry_out(dir: &Path, runs: u32, decision: FormatDecision<'_>) -> StorageResult<FormatOpen> {
+    Ok(match decision {
+        FormatDecision::Volatile => FormatOpen::Volatile,
+        FormatDecision::Create => {
+            std::fs::create_dir_all(dir).map_err(|e| io_at("create", dir, e))?;
+            // Before the footprints are measured: open charges the marker
+            // with the rest of the directory. A directory this build makes
+            // holds nothing of the earlier temporal layout.
+            write_marker(
+                dir,
+                runs,
+                MarkerLayout::Timeline,
+                &crate::engine::footprint::Footprints::default(),
+            )?;
+            FormatOpen::Created
+        }
+        FormatDecision::Current { layout } => FormatOpen::Current { layout },
+        FormatDecision::Migrate { step, from, layout } => {
+            tracing::info!(dir = %dir.display(), from, to = runs, "migrating the data directory");
+            (step.migrate)(dir)?;
+            FormatOpen::Migrated {
+                dir: dir.to_path_buf(),
+                from,
+                to: runs,
+                layout,
+            }
+        }
+    })
+}
+
+/// What the checks of an open found of its directories, nothing written.
+struct Examined<'d> {
+    /// The primary's format decision; a store of this format whose marker
+    /// does not record its layout has had its layout read whole.
+    format: FormatDecision<'static>,
+    /// The claims a published restore left, which an open removes once its
+    /// checks have passed.
+    left_by_published: Vec<&'d Path>,
+}
+
+/// Every check an open makes before it writes, writing nothing: an
+/// unfinished restore or another set's claim refuses, the primary's marker
+/// (read once) decides the format, a tree outside the sets refuses, and a
+/// store of this format whose marker does not record its temporal layout is
+/// read whole for a row of the earlier one.
+///
+/// # Errors
+///
+/// [`StorageError::RestoreIncomplete`], [`StorageError::RestoreTarget`], a
+/// format refusal, [`StorageError::UnsupportedLayout`],
+/// [`StorageError::PreTimelineLayout`], or a directory, tree or log that
+/// cannot be read.
+fn examine<'d>(
+    config: &StorageConfig,
+    dirs: &[&'d Path],
+    resolved: &[PathBuf],
+) -> StorageResult<Examined<'d>> {
+    let primary = config
+        .endpoints
+        .first()
+        .filter(|endpoint| endpoint.durability != Durability::Volatile)
+        .and(dirs.first().copied());
     // A partial image is never served: only the restore installing it opens
     // the directories until that restore has finished, which the primary's
     // claim tells. A secondary's claim outlives it by a moment and binds the
     // directory to its whole set: removed by an open of that set, refused
     // to any other.
-    let primary_durable = config
-        .endpoints
-        .first()
-        .is_some_and(|endpoint| endpoint.durability != Durability::Volatile);
-    let unfinished = match dirs.first() {
-        Some(&primary) if primary_durable => read_claim(primary)?,
-        _ => None,
-    };
-    if let (Some(claim), Some(&primary)) = (&unfinished, dirs.first()) {
+    if let Some(primary) = primary
+        && let Some(claim) = read_claim(primary)?
+    {
         return Err(StorageError::RestoreIncomplete {
             path: primary.display().to_string(),
             image: claim.image,
         });
     }
+    let marker = match primary {
+        Some(primary) => parse_marker(primary)?,
+        None => None,
+    };
     // The claim writes the primary's format marker after the primary's
     // claim, so a secondary claim beside a marked, unclaimed primary is one
     // a published restore left; beside an unmarked primary it is a claim cut
     // short before the primary's.
-    let published = match dirs.first() {
-        Some(&primary) if primary_durable => read_marker(primary)?.is_some(),
-        _ => false,
-    };
-    // The claims a published restore left, removed only once every check
-    // below has passed: a refused open leaves the directories as it found
-    // them.
+    let published = marker.is_some();
     let mut left_by_published = Vec::new();
     for &dir in dirs {
         match read_claim(dir)? {
@@ -256,41 +413,54 @@ fn prepare_held(
     }
     // The format first: a store of another format is refused for that,
     // whatever its layout. One of this format whose trees lie outside the
-    // sets is refused before the engine opens anything in it.
-    let format = prepare_primary(config)?;
+    // sets is refused before anything is read of it.
+    let format = match primary {
+        Some(primary) => decide_format(
+            primary,
+            marker,
+            coordinode_core::version::engine_format_version(),
+            MIGRATIONS,
+        )?,
+        None => FormatDecision::Volatile,
+    };
     for &dir in dirs {
         refuse_flat_layout(dir)?;
     }
-    // A store whose marker does not record its temporal layout is read once,
-    // the whole of it and its log, before anything opens it: one holding a
-    // row of the earlier layout is refused unchanged, any other is recorded
-    // so no later open reads it again.
-    let format = match (&format, dirs.first()) {
-        (
-            FormatOpen::Current {
-                layout: MarkerLayout::Unverified,
-            },
-            Some(&primary),
-        ) => {
-            if let Some(found) = timeline::find_pre_timeline_row(config)? {
-                return Err(found.refusal(primary));
-            }
-            write_marker(
-                primary,
-                coordinode_core::version::engine_format_version(),
-                MarkerLayout::Timeline,
-                &crate::engine::footprint::Footprints::default(),
-            )?;
-            FormatOpen::Current {
-                layout: MarkerLayout::Timeline,
-            }
-        }
-        _ => format,
-    };
-    for dir in left_by_published {
-        remove_claim(dir)?;
+    // A store whose marker does not record its temporal layout is read
+    // whole, its trees and its log: one holding a row of the earlier layout
+    // is refused.
+    if let (
+        FormatDecision::Current {
+            layout: MarkerLayout::Unverified,
+        },
+        Some(primary),
+    ) = (&format, primary)
+        && let Some(found) = timeline::find_pre_timeline_row(config)?
+    {
+        return Err(found.refusal(primary));
     }
-    Ok(format)
+    Ok(Examined {
+        format,
+        left_by_published,
+    })
+}
+
+/// Whether an open of the store `config` names would get past every check
+/// it makes before it writes ([`examine`]): its restore claims, its engine
+/// format and revisions, the placement of its trees, and its temporal
+/// layout. Reads only, writes nothing, records nothing: what a tool that
+/// reports on a stopped server's directories asks. A directory an open
+/// would create or migrate passes. It says nothing about what the open
+/// finds past these checks.
+///
+/// # Errors
+///
+/// The refusal the open would give, or a directory, tree or log that cannot
+/// be read.
+pub fn check_store(config: &StorageConfig) -> StorageResult<()> {
+    let dirs = durable_dirs(config);
+    let resolved = canonical(&dirs)?;
+    examine(config, &dirs, &resolved).map(|_| ())
 }
 
 /// Refuse `dir` when it keeps a tree at its top level: a partition's tree
@@ -426,59 +596,8 @@ fn canonical(dirs: &[&Path]) -> StorageResult<Vec<PathBuf>> {
 
 /// [`prepare`] for one directory, a target format and a set of steps.
 pub fn prepare_dir(dir: &Path, runs: u32, steps: &[MigrationStep]) -> StorageResult<FormatOpen> {
-    let marker = match parse_marker(dir)? {
-        Some(marker) => marker,
-        None if is_empty(dir)? => {
-            std::fs::create_dir_all(dir).map_err(|e| io_at("create", dir, e))?;
-            // Before the footprints are measured: open charges the marker
-            // with the rest of the directory. A directory this build makes
-            // holds nothing of the earlier temporal layout.
-            write_marker(
-                dir,
-                runs,
-                MarkerLayout::Timeline,
-                &crate::engine::footprint::Footprints::default(),
-            )?;
-            return Ok(FormatOpen::Created);
-        }
-        None => Marker {
-            format: 0,
-            revisions: false,
-            layout: MarkerLayout::Unverified,
-        },
-    };
-    let found = marker.format;
-    if found == runs {
-        // A directory of this format whose records were written without
-        // their revisions: its values would be read with a stamp they do
-        // not carry, so it is refused before anything is read.
-        if !marker.revisions {
-            return Err(StorageError::RevisionsMissing {
-                path: dir.display().to_string(),
-            });
-        }
-        return Ok(FormatOpen::Current {
-            layout: marker.layout,
-        });
-    }
-    let refuse = || StorageError::UnsupportedFormat {
-        path: dir.display().to_string(),
-        found,
-        runs,
-    };
-    // Format numbering starts at 1, so `runs - 1` exists.
-    if found != runs - 1 {
-        return Err(refuse());
-    }
-    let step = steps.iter().find(|s| s.from == found).ok_or_else(refuse)?;
-    tracing::info!(dir = %dir.display(), from = found, to = runs, "migrating the data directory");
-    (step.migrate)(dir)?;
-    Ok(FormatOpen::Migrated {
-        dir: dir.to_path_buf(),
-        from: found,
-        to: runs,
-        layout: marker.layout,
-    })
+    let decision = decide_format(dir, parse_marker(dir)?, runs, steps)?;
+    carry_out(dir, runs, decision)
 }
 
 /// The line of the format marker saying every record of the directory

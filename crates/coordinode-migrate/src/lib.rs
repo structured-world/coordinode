@@ -218,52 +218,43 @@ pub fn open_store(dir: &Path) -> anyhow::Result<coordinode_storage::engine::core
         .with_context(|| format!("open the store {}", dir.display()))
 }
 
-/// The check every run makes first, the engine's own: a store of another
-/// engine format, or one holding temporal nodes in the layout releases
-/// before 0.14 wrote, is refused, as opening it refuses it. It reads the
-/// store and changes nothing, so it runs on the data directory itself.
+/// The check every run makes first, the engine's own: every check an open
+/// makes before it writes (restore claims, engine format and revisions,
+/// placement of the trees, temporal layout), run in place and writing
+/// nothing. A store an open would refuse is refused here for the same
+/// reason.
 pub static STORE_FORMAT: Migration = Migration {
     name: "store-format",
-    summary: "refuse a store of another engine format or holding temporal nodes outside \
-              their timeline",
+    summary: "refuse a store this build's open refuses before it writes",
     effect: Effect::Refuses,
     survey: survey_store_format,
     apply: refuse_store_format,
 };
 
-/// [`STORE_FORMAT`]'s findings: every store under `data` of another engine
-/// format, and every one of this format whose marker does not record its
-/// temporal layout and that holds a row of the earlier one.
+/// [`STORE_FORMAT`]'s findings: every store under `data` an open would
+/// refuse, with the open's reason.
 fn survey_store_format(data: &Path) -> anyhow::Result<Vec<Finding>> {
     use anyhow::Context as _;
-    use coordinode_storage::format::{MarkerLayout, marker_layout, read_marker, timeline};
-    let runs = coordinode_core::version::engine_format_version();
+    use coordinode_storage::error::StorageError;
     let mut findings = Vec::new();
     for dir in stores(data)? {
-        let found = read_marker(&dir)?;
-        if found != Some(runs) {
-            findings.push(Finding {
-                path: dir,
-                detail: format!(
-                    "engine format {}; this build opens only engine format {runs}",
-                    found.map_or_else(|| "unknown".to_owned(), |f| f.to_string())
-                ),
-            });
-            continue;
-        }
-        // Recorded by the open that read it, or true of a store this build
-        // made: nothing to read again.
-        if marker_layout(&dir)? == Some(MarkerLayout::Timeline) {
-            continue;
-        }
         let config = coordinode_storage::engine::config::StorageConfig::single_directory(&dir);
-        if let Some(found) = timeline::find_pre_timeline_row(&config)
-            .with_context(|| format!("read the store {}", dir.display()))?
-        {
-            findings.push(Finding {
+        match coordinode_storage::format::check_store(&config) {
+            Ok(()) => {}
+            Err(
+                refusal @ (StorageError::RestoreIncomplete { .. }
+                | StorageError::RestoreTarget { .. }
+                | StorageError::UnsupportedFormat { .. }
+                | StorageError::RevisionsMissing { .. }
+                | StorageError::UnsupportedLayout { .. }
+                | StorageError::PreTimelineLayout { .. }),
+            ) => findings.push(Finding {
                 path: dir,
-                detail: format!("{} in {}", found.row, found.place),
-            });
+                detail: refusal.to_string(),
+            }),
+            Err(e) => {
+                return Err(e).with_context(|| format!("read the store {}", dir.display()));
+            }
         }
     }
     Ok(findings)

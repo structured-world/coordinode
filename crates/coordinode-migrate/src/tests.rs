@@ -108,7 +108,7 @@ fn a_store_in_the_earlier_temporal_layout_is_refused_untouched() {
 
     let found = crate::survey(&data).expect("report");
     let refused: Vec<_> = crate::refusals(&found).collect();
-    assert_eq!(refused.len(), 1, "{found:?}");
+    assert_eq!(refused.len(), 1, "{:?}", findings(&found));
     assert!(
         refused[0].detail.contains("beside node records"),
         "{}",
@@ -121,7 +121,7 @@ fn a_store_in_the_earlier_temporal_layout_is_refused_untouched() {
     );
 
     let found = crate::apply(&data, "run").expect("a run");
-    assert_eq!(crate::refusals(&found).count(), 1, "{found:?}");
+    assert_eq!(crate::refusals(&found).count(), 1, "{:?}", findings(&found));
     assert_eq!(
         before,
         snapshot_tree(&data),
@@ -142,10 +142,86 @@ fn a_store_in_this_layout_needs_nothing_and_is_left_alone() {
     let before = snapshot_tree(&data);
 
     let found = crate::survey(&data).expect("report");
-    assert!(found.iter().all(|(_, f)| f.is_empty()), "{found:?}");
+    assert!(findings(&found).is_empty(), "{:?}", findings(&found));
     let found = crate::apply(&data, "run").expect("a run");
-    assert!(found.iter().all(|(_, f)| f.is_empty()), "{found:?}");
+    assert!(findings(&found).is_empty(), "{:?}", findings(&found));
     assert_eq!(before, snapshot_tree(&data), "the directory changed");
+}
+
+/// Every finding of a report or a run, each named with its migration.
+fn findings<'f>(
+    found: &'f [(&'static crate::Migration, Vec<crate::Finding>)],
+) -> Vec<(&'static str, &'f crate::Finding)> {
+    found
+        .iter()
+        .flat_map(|(migration, findings)| findings.iter().map(|f| (migration.name, f)))
+        .collect()
+}
+
+/// A store the server's open would refuse before it writes is refused by
+/// the report and by a run for the open's reason, and both change nothing
+/// and make no backup: a marker without the revisions line, a tree at the
+/// top level beside a marker that records the layout, an unfinished
+/// restore's primary claim. Bug prevented: the tool reporting a store fit
+/// that the server then refuses, because it checked less than the open.
+#[test]
+fn a_store_the_open_refuses_is_refused_by_the_tool_untouched() {
+    // Each case writes the directory at the path it is given.
+    type Make = fn(&Path);
+    let cases: [(&str, Make); 3] = [
+        ("revisions", |data| {
+            write_store(data, false);
+            std::fs::write(
+                data.join(MARKER_FILE),
+                format!("{}\n", coordinode_core::version::engine_format_version()),
+            )
+            .expect("marker");
+        }),
+        ("flat tree", |data| {
+            write_store(data, false);
+            coordinode_storage::format::write_marker(
+                data,
+                coordinode_core::version::engine_format_version(),
+                coordinode_storage::format::MarkerLayout::Timeline,
+                &coordinode_storage::engine::footprint::Footprints::default(),
+            )
+            .expect("marker");
+            std::fs::create_dir_all(data.join("schema")).expect("a tree at the top level");
+        }),
+        ("unfinished restore", |data| {
+            // A restore claims an empty directory, which then holds its claim
+            // and the format marker; dropped without its finish, the claim
+            // stays as a crash leaves it.
+            std::fs::create_dir_all(data).expect("mkdir");
+            let config = coordinode_storage::engine::config::StorageConfig::single_directory(data);
+            drop(coordinode_storage::format::begin_restore(&config, 7).expect("claim"));
+        }),
+    ];
+    for (name, make) in cases {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data = dir.path().join("data");
+        make(&data);
+        let before = snapshot_tree(&data);
+        let found = crate::survey(&data).expect("report");
+        assert_eq!(
+            crate::refusals(&found).count(),
+            1,
+            "{name}: {:?}",
+            findings(&found)
+        );
+        let found = crate::apply(&data, "run").expect("a run");
+        assert_eq!(
+            crate::refusals(&found).count(),
+            1,
+            "{name}: {:?}",
+            findings(&found)
+        );
+        assert_eq!(
+            before,
+            snapshot_tree(&data),
+            "{name}: the directory changed"
+        );
+    }
 }
 
 /// Whether a report or a run refused the directory: by name as an error

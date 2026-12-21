@@ -4372,6 +4372,14 @@ async fn a_hole_above_the_committed_index_ends_the_log_before_it() {
 
 // -- Temporal layout of the retained log --
 
+/// The ordinary key of node `id` in shard 1.
+fn node_key(id: u64) -> Vec<u8> {
+    coordinode_core::graph::node::encode_node_key(
+        1,
+        coordinode_core::graph::node::NodeId::from_raw(id),
+    )
+}
+
 /// A proposal writing `key` into the node partition.
 fn node_key_put(id: u64, commit_ts: u64, key: Vec<u8>) -> RaftProposal {
     RaftProposal {
@@ -4401,7 +4409,7 @@ fn store_with_log(dir: &std::path::Path, entries: &[Entry]) -> StorageConfig {
     {
         let engine = StorageEngine::open(&config).expect("open");
         engine
-            .put(Partition::Node, b"node:1:1", b"n")
+            .put(Partition::Node, &node_key(1), b"n")
             .expect("an ordinary node");
         engine.persist().expect("persist");
     }
@@ -4474,7 +4482,7 @@ fn a_consensus_entry_with_an_earlier_layout_row_in_its_second_unit_is_refused() 
     let entry = Entry::new_normal(
         log_id(1, 1),
         Request::batch(vec![
-            node_key_put(1, 100, b"node:1:2".to_vec()),
+            node_key_put(1, 100, node_key(2)),
             node_key_put(
                 2,
                 101,
@@ -4519,8 +4527,8 @@ fn a_consensus_log_in_this_layout_opens() {
         Entry::new_normal(
             log_id(1, 2),
             Request::batch(vec![
-                node_key_put(1, 100, b"node:1:2".to_vec()),
-                node_key_put(2, 101, b"node:1:3".to_vec()),
+                node_key_put(1, 100, node_key(2)),
+                node_key_put(2, 101, node_key(3)),
             ]),
         ),
     ];
