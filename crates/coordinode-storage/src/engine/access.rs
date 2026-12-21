@@ -690,23 +690,7 @@ pub(crate) fn decide(
         MetadataCommand::RevokeAccess {
             namespaces,
             grantee,
-        } => {
-            let Some(grantee) = grantee_of(grantee)? else {
-                return Ok(Some(Vec::new()));
-            };
-            let mut effects = Vec::with_capacity(namespaces.len());
-            for namespace in namespaces {
-                let Some(namespace) = live(namespace)? else {
-                    // One namespace not live refuses the whole revocation:
-                    // its rights go together or not at all.
-                    return Ok(Some(Vec::new()));
-                };
-                if grant(engine, namespace, &grantee)?.is_some() {
-                    effects.push(delete(grant_key(namespace, &grantee)));
-                }
-            }
-            effects
-        }
+        } => decide_access_revocation(engine, namespaces, grantee.as_ref())?,
         MetadataCommand::RevokeGrant {
             namespace,
             grantee,
@@ -785,115 +769,184 @@ pub(crate) fn decide(
             holder.as_ref(),
             commit_ts,
         )?,
-        MetadataCommand::DropRole { role } => {
-            let Some((role, record)) = live_role(engine, role)? else {
-                return Ok(Some(Vec::new()));
-            };
-            let mut effects = vec![
-                delete(role_record_key(role)),
-                delete(role_name_key(record.home, &record.name)),
-            ];
-            for holder in role_holders(engine, role)? {
-                effects.push(delete(role_holder_key(role, &holder)));
-                effects.push(delete(held_role_key(&holder, role)));
-            }
-            for guard in engine.system_prefix_scan(Partition::Deployment, ROLE_GRANT_PREFIX)? {
-                let (key, _) = guard.into_inner()?;
-                if matches!(decode_grant_key(&key), Some((_, Grantee::Role(r))) if r == role) {
-                    effects.push(delete(key.to_vec()));
-                }
-            }
-            effects
-        }
+        MetadataCommand::DropRole { role } => decide_role_drop(engine, role)?,
         MetadataCommand::SetRoleEligible { role, eligible } => {
-            let Some((role, record)) = live_role(engine, role)? else {
-                return Ok(Some(Vec::new()));
-            };
-            if record.eligible.is_none() {
-                return Ok(Some(Vec::new()));
-            }
-            let mut eligible = eligible.clone();
-            eligible.sort();
-            eligible.dedup();
-            let mut effects = Vec::new();
-            for holder in role_holders(engine, role)? {
-                if !eligible.contains(&holder) {
-                    effects.push(delete(role_holder_key(role, &holder)));
-                    effects.push(delete(held_role_key(&holder, role)));
-                }
-            }
-            effects.push(put(
-                role_record_key(role),
-                RoleRecord {
-                    eligible: Some(eligible),
-                    changed_ts: commit_ts,
-                    ..record
-                }
-                .encode(),
-            ));
-            effects
+            decide_role_eligible(engine, role, eligible, commit_ts)?
         }
-        MetadataCommand::GrantRole { role, to } => {
-            let Some((role, record)) = live_role(engine, role)? else {
-                return Ok(Some(Vec::new()));
-            };
-            let holders = role_holders(engine, role)?;
-            if holders.contains(to) {
-                return Ok(Some(Vec::new()));
-            }
-            if let Some(eligible) = &record.eligible
-                && (!holders.is_empty() || !eligible.contains(to))
-            {
-                return Ok(Some(Vec::new()));
-            }
-            hold(role, record, to, commit_ts)
-        }
+        MetadataCommand::GrantRole { role, to } => decide_role_grant(engine, role, to, commit_ts)?,
         MetadataCommand::RevokeRole { role, from } => {
-            let Some((role, record)) = live_role(engine, role)? else {
-                return Ok(Some(Vec::new()));
-            };
-            if !role_holders(engine, role)?.contains(from) {
-                return Ok(Some(Vec::new()));
-            }
-            vec![
-                delete(role_holder_key(role, from)),
-                delete(held_role_key(from, role)),
-                put(
-                    role_record_key(role),
-                    RoleRecord {
-                        changed_ts: commit_ts,
-                        ..record
-                    }
-                    .encode(),
-                ),
-            ]
+            decide_role_revocation(engine, role, from, commit_ts)?
         }
         MetadataCommand::TransferRole { role, from, to } => {
-            let Some((role, record)) = live_role(engine, role)? else {
-                return Ok(Some(Vec::new()));
-            };
-            let holders = role_holders(engine, role)?;
-            // A transfer to the holder it names is not a change: a repeat
-            // after an uncertain outcome finds itself the holder already.
-            if from == to
-                || !holders.contains(from)
-                || holders.contains(to)
-                || record
-                    .eligible
-                    .as_ref()
-                    .is_some_and(|eligible| !eligible.contains(to))
-            {
-                return Ok(Some(Vec::new()));
-            }
-            let mut effects = vec![
-                delete(role_holder_key(role, from)),
-                delete(held_role_key(from, role)),
-            ];
-            effects.extend(hold(role, record, to, commit_ts));
-            effects
+            decide_role_transfer(engine, role, from, to, commit_ts)?
         }
         _ => return Ok(None),
     }))
+}
+
+/// The effects of revoking every grant `grantee` holds in `namespaces`.
+/// One namespace not live refuses the whole revocation: its rights go
+/// together or not at all.
+fn decide_access_revocation(
+    engine: &Deployment,
+    namespaces: &[Option<NamespaceId>],
+    grantee: Option<&Grantee>,
+) -> StorageResult<Vec<Mutation>> {
+    let Some(grantee) = live_grantee(engine, grantee)? else {
+        return Ok(Vec::new());
+    };
+    let mut effects = Vec::with_capacity(namespaces.len());
+    for namespace in namespaces {
+        let Some(namespace) = live(engine, *namespace)? else {
+            return Ok(Vec::new());
+        };
+        if grant(engine, namespace, &grantee)?.is_some() {
+            effects.push(delete(grant_key(namespace, &grantee)));
+        }
+    }
+    Ok(effects)
+}
+
+/// The effects of dropping `target`: its record and name, its holders and
+/// the grants it holds.
+fn decide_role_drop(engine: &Deployment, target: &RoleTarget) -> StorageResult<Vec<Mutation>> {
+    let Some((role, record)) = live_role(engine, target)? else {
+        return Ok(Vec::new());
+    };
+    let mut effects = vec![
+        delete(role_record_key(role)),
+        delete(role_name_key(record.home, &record.name)),
+    ];
+    for holder in role_holders(engine, role)? {
+        effects.push(delete(role_holder_key(role, &holder)));
+        effects.push(delete(held_role_key(&holder, role)));
+    }
+    for guard in engine.system_prefix_scan(Partition::Deployment, ROLE_GRANT_PREFIX)? {
+        let (key, _) = guard.into_inner()?;
+        if matches!(decode_grant_key(&key), Some((_, Grantee::Role(r))) if r == role) {
+            effects.push(delete(key.to_vec()));
+        }
+    }
+    Ok(effects)
+}
+
+/// The effects of setting who is eligible to hold `target`, a role that
+/// names its eligible principals: holders no longer eligible let go of it.
+fn decide_role_eligible(
+    engine: &Deployment,
+    target: &RoleTarget,
+    eligible: &[PrincipalId],
+    commit_ts: u64,
+) -> StorageResult<Vec<Mutation>> {
+    let Some((role, record)) = live_role(engine, target)? else {
+        return Ok(Vec::new());
+    };
+    if record.eligible.is_none() {
+        return Ok(Vec::new());
+    }
+    let mut eligible = eligible.to_vec();
+    eligible.sort();
+    eligible.dedup();
+    let mut effects = Vec::new();
+    for holder in role_holders(engine, role)? {
+        if !eligible.contains(&holder) {
+            effects.push(delete(role_holder_key(role, &holder)));
+            effects.push(delete(held_role_key(&holder, role)));
+        }
+    }
+    effects.push(put(
+        role_record_key(role),
+        RoleRecord {
+            eligible: Some(eligible),
+            changed_ts: commit_ts,
+            ..record
+        }
+        .encode(),
+    ));
+    Ok(effects)
+}
+
+/// The effects of granting `target` to `to`: refused when `to` holds it
+/// already, or when the role names its eligible principals and is held or
+/// `to` is not among them.
+fn decide_role_grant(
+    engine: &Deployment,
+    target: &RoleTarget,
+    to: &PrincipalId,
+    commit_ts: u64,
+) -> StorageResult<Vec<Mutation>> {
+    let Some((role, record)) = live_role(engine, target)? else {
+        return Ok(Vec::new());
+    };
+    let holders = role_holders(engine, role)?;
+    if holders.contains(to) {
+        return Ok(Vec::new());
+    }
+    if let Some(eligible) = &record.eligible
+        && (!holders.is_empty() || !eligible.contains(to))
+    {
+        return Ok(Vec::new());
+    }
+    Ok(hold(role, record, to, commit_ts))
+}
+
+/// The effects of revoking `target` from its holder `from`.
+fn decide_role_revocation(
+    engine: &Deployment,
+    target: &RoleTarget,
+    from: &PrincipalId,
+    commit_ts: u64,
+) -> StorageResult<Vec<Mutation>> {
+    let Some((role, record)) = live_role(engine, target)? else {
+        return Ok(Vec::new());
+    };
+    if !role_holders(engine, role)?.contains(from) {
+        return Ok(Vec::new());
+    }
+    Ok(vec![
+        delete(role_holder_key(role, from)),
+        delete(held_role_key(from, role)),
+        put(
+            role_record_key(role),
+            RoleRecord {
+                changed_ts: commit_ts,
+                ..record
+            }
+            .encode(),
+        ),
+    ])
+}
+
+/// The effects of handing `target` from its holder `from` to `to`.
+fn decide_role_transfer(
+    engine: &Deployment,
+    target: &RoleTarget,
+    from: &PrincipalId,
+    to: &PrincipalId,
+    commit_ts: u64,
+) -> StorageResult<Vec<Mutation>> {
+    let Some((role, record)) = live_role(engine, target)? else {
+        return Ok(Vec::new());
+    };
+    let holders = role_holders(engine, role)?;
+    // A transfer to the holder it names is not a change: a repeat after an
+    // uncertain outcome finds itself the holder already.
+    if from == to
+        || !holders.contains(from)
+        || holders.contains(to)
+        || record
+            .eligible
+            .as_ref()
+            .is_some_and(|eligible| !eligible.contains(to))
+    {
+        return Ok(Vec::new());
+    }
+    let mut effects = vec![
+        delete(role_holder_key(role, from)),
+        delete(held_role_key(from, role)),
+    ];
+    effects.extend(hold(role, record, to, commit_ts));
+    Ok(effects)
 }
 
 /// The records making `to` a holder of `role` at `commit_ts`.
