@@ -30,6 +30,7 @@ import {
   MarkLineComponent,
   ToolboxComponent,
 } from "echarts/components";
+import { withOneTrailingSlash } from "./base-url";
 
 use([
   CanvasRenderer,
@@ -242,7 +243,7 @@ const visibleReports = computed<BenchReport[]>(() =>
 );
 
 async function loadManifest(): Promise<Manifest> {
-  const base = (import.meta.env.BASE_URL ?? "/").replace(/\/+$/, "/");
+  const base = withOneTrailingSlash(import.meta.env.BASE_URL ?? "/");
   const url = `${base}bench-data/index.json`;
   const r = await fetch(url, { cache: "no-store" });
   if (!r.ok) {
@@ -254,7 +255,7 @@ async function loadManifest(): Promise<Manifest> {
 }
 
 async function loadReport(path: string): Promise<BenchReport> {
-  const base = (import.meta.env.BASE_URL ?? "/").replace(/\/+$/, "/");
+  const base = withOneTrailingSlash(import.meta.env.BASE_URL ?? "/");
   const url = `${base}${path}`;
   const r = await fetch(url, { cache: "no-store" });
   if (!r.ok) throw new Error(`${path}: HTTP ${r.status}`);
@@ -277,17 +278,19 @@ const paretoOption = computed(() => {
       subjectMap.set(rep.subject, arr);
     }
   }
-  const series = [...subjectMap.entries()].map(([subject, points]) => ({
-    name: subject,
-    type: "line" as const,
-    smooth: true,
-    symbol: "circle",
-    symbolSize: 9,
-    data: points
-      .sort((a, b) => a.recall - b.recall)
-      .map((p) => [p.recall, p.y, p.ef, p.sha]),
-    emphasis: { focus: "series" as const },
-  }));
+  const series = [...subjectMap.entries()].map(([subject, points]) => {
+    // The map's own arrays, built above for this chart alone.
+    points.sort((a, b) => a.recall - b.recall);
+    return {
+      name: subject,
+      type: "line" as const,
+      smooth: true,
+      symbol: "circle",
+      symbolSize: 9,
+      data: points.map((p) => [p.recall, p.y, p.ef, p.sha]),
+      emphasis: { focus: "series" as const },
+    };
+  });
   const yIsLog = yMetric.value === "qps" && qpsLogScale.value;
   const yTitle = yMetric.value === "qps" ? "QPS (single-thread)" : "P99 latency (µs)";
   return {
@@ -869,9 +872,11 @@ h3 {
   border-radius: 10px;
   white-space: nowrap;
 }
+/* The theme's paired soft background and text colour keep their contrast
+   in the light and the dark theme alike. */
 .status-pill.status-live {
-  background: rgba(46, 160, 67, 0.16);
-  color: rgb(63, 185, 80);
+  background: var(--vp-c-green-soft);
+  color: var(--vp-c-green-1);
 }
 .status-pill.status-planned {
   background: var(--vp-c-bg-soft);
@@ -887,8 +892,8 @@ h3 {
   white-space: nowrap;
 }
 .transport-pill.transport-embedded {
-  background: rgba(56, 139, 253, 0.16);
-  color: var(--vp-c-brand-1, #388bfd);
+  background: var(--vp-c-brand-soft);
+  color: var(--vp-c-brand-1);
 }
 .transport-pill.transport-server {
   background: rgba(219, 109, 40, 0.16);

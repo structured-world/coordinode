@@ -325,7 +325,11 @@ const vectorView = ref<"product" | "engineering">("product");
   display: inline-flex;
   align-items: baseline;
   gap: 0.5rem;
-  transition: all 0.15s;
+  /* What the hover and active states change, and nothing else. */
+  transition:
+    background-color 0.15s,
+    border-color 0.15s,
+    color 0.15s;
 }
 .view-tab:hover {
   border-color: var(--vp-c-brand-1);

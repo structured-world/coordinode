@@ -32,6 +32,7 @@ import {
   ToolboxComponent,
   MarkLineComponent,
 } from "echarts/components";
+import { withOneTrailingSlash } from "./base-url";
 
 use([
   CanvasRenderer,
@@ -132,7 +133,7 @@ const mFilter = ref<number | null>(null);
 // ── Manifest + report loading ────────────────────────────────────────────────
 
 async function loadManifest(): Promise<Manifest> {
-  const base = (import.meta.env.BASE_URL ?? "/").replace(/\/+$/, "/");
+  const base = withOneTrailingSlash(import.meta.env.BASE_URL ?? "/");
   const url = `${base}bench-data/index.json`;
   const r = await fetch(url, { cache: "no-store" });
   if (!r.ok) {
@@ -142,7 +143,7 @@ async function loadManifest(): Promise<Manifest> {
 }
 
 async function loadReport(path: string): Promise<BenchReport> {
-  const base = (import.meta.env.BASE_URL ?? "/").replace(/\/+$/, "/");
+  const base = withOneTrailingSlash(import.meta.env.BASE_URL ?? "/");
   const r = await fetch(`${base}${path}`, { cache: "no-store" });
   if (!r.ok) throw new Error(`${path}: HTTP ${r.status}`);
   return r.json();
@@ -396,9 +397,11 @@ const qpsChartOption = computed(() => {
             const point = chartPoints.value.find(
               (cp) => displaySubject(cp.subject) === p.seriesName && cp.dim === dim
             );
-            const meta = point
-              ? ` <span style="opacity:.55">— M=${point.m}${point.is_coordinode && point.sha_short ? `, ${point.sha_short}` : ""}</span>`
-              : "";
+            let meta = "";
+            if (point) {
+              const sha = point.is_coordinode && point.sha_short ? `, ${point.sha_short}` : "";
+              meta = ` <span style="opacity:.55">— M=${point.m}${sha}</span>`;
+            }
             return `<span style="color:${p.color}">●</span> ${p.seriesName}: <strong>${p.data[1].toLocaleString()}</strong> QPS${meta}`;
           })
           .join("<br/>");
@@ -727,9 +730,11 @@ h3 {
   border-radius: 10px;
   white-space: nowrap;
 }
+/* The theme's paired soft background and text colour keep their contrast
+   in the light and the dark theme alike. */
 .status-pill.status-current {
-  background: rgba(46, 160, 67, 0.16);
-  color: rgb(63, 185, 80);
+  background: var(--vp-c-green-soft);
+  color: var(--vp-c-green-1);
 }
 .status-pill.status-pending {
   background: var(--vp-c-bg-soft);
