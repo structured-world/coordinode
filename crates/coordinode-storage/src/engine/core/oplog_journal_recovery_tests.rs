@@ -16,8 +16,12 @@ use coordinode_core::txn::proposal::{Mutation, PartitionId};
 use coordinode_core::txn::timestamp::TimestampOracle;
 use tempfile::TempDir;
 
-use super::*;
-use crate::engine::config::{Durability, EndpointConfig, Media, Tier};
+use super::{CrashKind, Deployment, LocalSync, LocalWrite, StorageEngine};
+use crate::engine::config::{Durability, EndpointConfig, Media, StorageConfig, Tier};
+use crate::engine::partition::Partition;
+use crate::engine::scope::NamespaceId;
+use crate::error::{StorageError, StorageResult};
+use coordinode_core::txn::write_concern::{Journal, WriteConcern};
 
 mod records_transfer;
 
@@ -3143,9 +3147,16 @@ mod derived {
     use coordinode_core::index::derive::{IndexInterpretation, KEY_CODEC, PropertyRef};
     use coordinode_core::index::encoding::{encode_entry_key, encode_tuple};
     use coordinode_core::index::identity::GenerationId;
-    use coordinode_core::txn::proposal::{DerivedIndexWork, DerivedSource, IndexBinding};
+    use coordinode_core::txn::proposal::{
+        DerivedIndexWork, DerivedSource, IndexBinding, Mutation, PartitionId,
+    };
+    use coordinode_core::txn::timestamp::TimestampOracle;
+    use std::sync::Arc;
+    use tempfile::TempDir;
 
-    use super::*;
+    use super::{PowerRig, durable_cfg, write_batch};
+    use crate::engine::core::StorageEngine;
+    use crate::engine::partition::Partition;
 
     /// The generation of the email index.
     const EMAIL_GEN: GenerationId = GenerationId::from_raw(1);

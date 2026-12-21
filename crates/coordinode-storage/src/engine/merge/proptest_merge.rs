@@ -1,4 +1,10 @@
-use super::*;
+use super::{
+    CounterMerge, DocumentMerge, PostingListMerge, decode_counter, encode_add, encode_add_batch,
+    encode_counter_delta, encode_remove,
+};
+use coordinode_core::graph::doc_delta::{DocDelta, PathTarget};
+use coordinode_core::graph::edge::PostingList;
+use lsm_tree::MergeOperator;
 use proptest::prelude::*;
 
 /// A single merge operation for proptest.

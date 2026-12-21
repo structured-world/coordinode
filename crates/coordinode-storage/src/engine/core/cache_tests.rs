@@ -1,9 +1,10 @@
 //! The tiered cache in front of the trees: a cached value is served only
 //! while no write has replaced it since it was read from the tree.
 
-use super::*;
+use super::StorageEngine;
 use crate::cache::config::{CacheLayerConfig, TieredCacheConfig};
-use crate::engine::config::{Durability, EndpointConfig, Media, Tier};
+use crate::engine::config::{Durability, EndpointConfig, Media, StorageConfig, Tier};
+use crate::engine::partition::Partition;
 use tempfile::TempDir;
 
 /// A store at `dir` with one cache layer beside it.

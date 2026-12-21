@@ -1,4 +1,6 @@
-use super::*;
+use lsm_tree::MergeOperator;
+
+use super::{CounterMerge, DocumentMerge, PostingListMerge, decode_counter, encode_counter_delta};
 
 /// Folding a prefix without a base and applying the result to the real base
 /// gives what the whole chain gives, at every split of the chain.

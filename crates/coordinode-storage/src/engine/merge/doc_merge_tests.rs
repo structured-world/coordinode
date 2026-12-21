@@ -1,7 +1,11 @@
-use super::*;
-use coordinode_core::graph::doc_delta::PathTarget;
+use super::{DocumentMerge, decode_node_record};
+use coordinode_core::graph::doc_delta::{
+    DocDelta, PREFIX_DOC_DELTA, PREFIX_DOC_DELTA_0_10, PREFIX_NODE_RECORD, PathTarget,
+};
+use coordinode_core::graph::node::NodeRecord;
 use coordinode_core::graph::types::Value;
 use coordinode_core::schema::label_id::LabelId;
+use lsm_tree::MergeOperator;
 
 /// The labels the records below store: the merge carries them through
 /// untouched, whatever they name.

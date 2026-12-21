@@ -2,8 +2,12 @@
 //! shared block cache's size, the scans' read-ahead, and the flush strategy
 //! of the devices under it.
 
-use super::*;
-use crate::engine::config::{Durability, EndpointConfig, Media, Tier};
+use std::path::Path;
+
+use super::StorageEngine;
+use crate::engine::config::{Durability, EndpointConfig, Media, StorageConfig, Tier};
+use crate::engine::partition::Partition;
+use crate::engine::scope::{Scope, TreeId};
 
 fn config(dir: &Path) -> StorageConfig {
     StorageConfig::with_endpoints(vec![EndpointConfig::new(

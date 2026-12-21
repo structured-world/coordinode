@@ -1,4 +1,6 @@
-use super::*;
+use super::db_err_to_status;
+use coordinode_embed::DatabaseError;
+use coordinode_storage::error::StorageError;
 use tonic::Code;
 
 #[test]

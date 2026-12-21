@@ -3,8 +3,11 @@
 //! consumers never see it, and a copy of the partition carries it
 //! explicitly.
 
-use super::*;
-use crate::engine::config::{Durability, EndpointConfig, Media, Tier};
+use super::{CommitCeiling, PartitionCopy, StorageEngine};
+use crate::engine::config::{Durability, EndpointConfig, Media, StorageConfig, Tier};
+use crate::engine::partition::Partition;
+use crate::engine::scope::TreeId;
+use crate::error::StorageResult;
 use coordinode_core::txn::proposal::{Mutation, PartitionId};
 
 fn config(dir: &std::path::Path) -> StorageConfig {

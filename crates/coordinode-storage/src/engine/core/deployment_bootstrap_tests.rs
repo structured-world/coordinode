@@ -8,9 +8,15 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use super::*;
-use crate::engine::config::{Durability, EndpointConfig, Media, Tier};
+use super::{
+    REBUILD_INTENT_DIR, RebuildTarget, StorageEngine, read_kept_rows, read_rebuild_intents,
+};
+use crate::engine::config::{Durability, EndpointConfig, Media, StorageConfig, Tier};
+use crate::engine::partition::Partition;
+use crate::engine::rebuild::{Rebuild, RebuildRefusal};
 use crate::engine::routing::PartitionRouting;
+use crate::engine::scope::TreeId;
+use crate::error::{StorageError, StorageResult};
 use coordinode_core::txn::proposal::{Mutation, PartitionId};
 use coordinode_core::txn::timestamp::TimestampOracle;
 

@@ -8,7 +8,15 @@
 //! that decline would lose data if they did not, which is why their refusal is
 //! a property to test rather than a default nobody looked at.
 
-use super::*;
+use coordinode_core::graph::doc_delta::{DocDelta, PathTarget};
+use coordinode_core::graph::edge::PostingList;
+use coordinode_core::graph::node::NodeRecord;
+use lsm_tree::MergeOperator;
+
+use super::{
+    CounterMerge, DocumentMerge, PostingListMerge, decode_counter, decode_node_record, encode_add,
+    encode_counter_delta, encode_node_record, encode_remove,
+};
 
 /// An independent model of a counter chain: a plain sum, with no encoding,
 /// no base and no folding.

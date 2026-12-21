@@ -1,11 +1,16 @@
-use super::*;
-use crate::engine::config::{Durability, EndpointConfig, Media, Tier};
+use std::sync::Arc;
+
+use super::StorageEngine;
+use crate::engine::config::{Durability, EndpointConfig, Media, StorageConfig, Tier};
 use crate::engine::merge::{encode_add, encode_add_batch, encode_remove};
+use crate::engine::partition::Partition;
+use crate::error::StorageError;
 use coordinode_core::graph::doc_delta::{DocDelta, PREFIX_NODE_RECORD, PathTarget};
 use coordinode_core::graph::edge::PostingList;
 use coordinode_core::graph::node::NodeRecord;
 use coordinode_core::graph::types::Value;
 use coordinode_core::schema::label_id::LabelId;
+use coordinode_core::txn::proposal::Mutation;
 use tempfile::TempDir;
 
 /// The labels the records below store: the merge carries them through

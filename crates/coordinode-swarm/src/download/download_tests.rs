@@ -1,8 +1,11 @@
 use std::collections::HashMap;
 
-use super::*;
-use crate::scheduler::Freshness;
-use crate::segment::{PieceEncoding, split_segment};
+use super::{PieceSource, swarm_download};
+use crate::scheduler::{Freshness, SourceCandidate};
+use crate::segment::{
+    PieceEncoding, PieceIndex, SegmentManifest, SwarmError, SwarmResult, split_segment,
+};
+use crate::state::{NodeId, PieceBitfield};
 
 /// In-memory [`PieceSource`] holding a subset of a segment's wire pieces.
 struct MemSource {

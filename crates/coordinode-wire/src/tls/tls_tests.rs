@@ -1,6 +1,13 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
-use super::*;
+use std::sync::Arc;
+
+use super::identity::IdentityKeyProvider;
+use super::{
+    ClientCredentials, ClientProtocols, CryptoProvider, TlsError, client_server_config,
+    client_verifier, install_crypto_provider, load_certs, load_private_key, rustcrypto_provider,
+    selected_provider,
+};
 use rcgen::{BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, KeyPair};
 
 /// Generate a self-signed CA: an [`rcgen::Issuer`] that owns the CA params

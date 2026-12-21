@@ -8,8 +8,13 @@ use coordinode_core::txn::proposal::{Mutation, PartitionId, in_namespace};
 use coordinode_core::txn::timestamp::TimestampOracle;
 use tempfile::TempDir;
 
-use super::*;
-use crate::engine::config::{Durability, EndpointConfig, Media, Tier};
+use super::{Deployment, StorageEngine, namespace_dirs};
+use crate::engine::config::{Durability, EndpointConfig, Media, StorageConfig, Tier};
+use crate::engine::open_sets::SetTrees;
+use crate::engine::partition::Partition;
+use crate::engine::rebuild::Rebuild;
+use crate::engine::scope::{NamespaceId, Scope};
+use crate::error::StorageError;
 
 fn durable_cfg(dir: &TempDir) -> StorageConfig {
     StorageConfig::with_endpoints(vec![EndpointConfig::new(

@@ -6,7 +6,14 @@
 //! holds and the transfer has not installed. A transfer run again from the
 //! start installs the copy's.
 
-use super::*;
+use std::sync::Arc;
+
+use coordinode_core::txn::timestamp::TimestampOracle;
+use tempfile::TempDir;
+
+use super::{PowerRig, durable_cfg};
+use crate::engine::core::StorageEngine;
+use crate::engine::partition::Partition;
 
 /// Apply Raft entry `index` committing at `ts` as the state machine does:
 /// its commit, the closure records it plans, then the plan installed.

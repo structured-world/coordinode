@@ -7,15 +7,18 @@ use std::sync::{Arc, Mutex};
 use coordinode_core::graph::node::{NodeId, NodeRecord, encode_node_key};
 use coordinode_core::schema::label_id::LabelId;
 use coordinode_core::txn::proposal::{
-    EFFECTS_INTERPRETATION, NodeBasis, ProposalError, ProposalIdGenerator, ProposalOutcome,
-    ProposalPipeline, RaftProposal, UnitEffects,
+    EFFECTS_INTERPRETATION, Mutation, NodeBasis, ProposalError, ProposalIdGenerator,
+    ProposalOutcome, ProposalPipeline, RaftProposal, UnitEffects,
 };
+use coordinode_core::txn::timestamp::{Timestamp, TimestampOracle};
 use coordinode_core::txn::write_concern::WriteConcern;
 use tempfile::TempDir;
 
-use super::*;
+use super::{CommitContext, Transaction};
 use crate::engine::config::{Durability, EndpointConfig, Media, StorageConfig, Tier};
+use crate::engine::core::StorageEngine;
 use crate::engine::local_pipeline::LocalProposalPipeline;
+use crate::engine::partition::Partition;
 
 fn test_engine() -> (Arc<StorageEngine>, Arc<TimestampOracle>, TempDir) {
     let dir = tempfile::tempdir().expect("tempdir");

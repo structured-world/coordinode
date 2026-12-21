@@ -1,4 +1,11 @@
-use super::*;
+use std::sync::Arc;
+
+use coordinode_embed::Database;
+use parking_lot::RwLock;
+use tonic::Status;
+
+use super::SchemaServiceImpl;
+use crate::proto::v2::graph as schema;
 use crate::proto::v2::graph::schema_service_server::SchemaService;
 use crate::services::error_details::ERROR_DOMAIN;
 // Every call here names the namespace it works in, as every client does.

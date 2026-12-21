@@ -1,8 +1,12 @@
 //! MVCC retention-window tests: the engine-owned time-travel window floor,
 //! which snapshots stay readable across compaction, and what is refused.
 
-use super::*;
-use crate::engine::config::{Durability, EndpointConfig, Media, Tier};
+use std::sync::Arc;
+
+use super::StorageEngine;
+use crate::engine::config::{Durability, EndpointConfig, Media, StorageConfig, Tier};
+use crate::engine::partition::Partition;
+use crate::error::{StorageError, StorageResult};
 use coordinode_core::txn::proposal::{Mutation, PartitionId};
 use coordinode_core::txn::timestamp::{Timestamp, TimestampOracle};
 use std::time::Duration;
