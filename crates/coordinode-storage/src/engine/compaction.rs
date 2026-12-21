@@ -324,148 +324,19 @@ fn compaction_monitor_loop(sets: &OpenSets, cfg: MonitorConfig, wake: &Wake) {
     let mut trees: HashMap<TreeId, MonitoredTree> = HashMap::new();
     let mut tables: HashMap<String, MonitoredTree> = HashMap::new();
     while !cfg.shutdown.load(Ordering::Relaxed) {
-        let listed = sets.list();
-        trees.retain(|id, _| listed.iter().any(|(listed, _)| listed == id));
-        for (id, tree) in listed {
-            trees.entry(id).or_insert_with(|| MonitoredTree {
-                tree: TreeRef::Partition(tree.downgrade()),
-                source: CompactionSource::Partition(id),
-                strategy: cfg.strategy.for_tree(),
-                table: None,
-                queued: Arc::default(),
-            });
-        }
+        refresh_partition_trees(sets, &cfg, &mut trees);
         if let Some(source) = &cfg.tables {
-            let listed = source();
-            tables.retain(|table, _| listed.iter().any(|t| &t.id == table));
-            for TableTree {
-                id,
-                tree,
-                pressure,
-                metrics,
-            } in listed
-            {
-                // A table dropped and created again under its id since the
-                // last pass is a new tree with a verdict of its own.
-                let known = tables.get(&id).and_then(|m| m.table.as_ref());
-                if known.is_some_and(|t| Arc::ptr_eq(&t.pressure, &pressure)) {
-                    continue;
-                }
-                tables.insert(
-                    id.clone(),
-                    MonitoredTree {
-                        tree: TreeRef::Table(tree),
-                        source: CompactionSource::Table,
-                        strategy: cfg.strategy.for_tree(),
-                        table: Some(MonitoredTable {
-                            id,
-                            pressure,
-                            metrics,
-                        }),
-                        queued: Arc::default(),
-                    },
-                );
-            }
+            refresh_tables(source, &cfg, &mut tables);
         }
         // Build requests sorted by priority: Urgent (0) first, Low (3) last.
-        // Along the way, judge every tree's backpressure: the partitions'
-        // worst gates the commit path, a table's gates that table's writes.
-        // The tables share one partition label, their worst tier and total
-        // debt, beside each live table's own series.
-        let mut worst_tier: u8 = 0;
-        let mut tables_tier: u8 = 0;
-        let mut tables_debt: u64 = 0;
-        // Per partition label, across every set holding one: the worst tier
-        // and the total debt, so the label set does not grow with the sets.
-        let mut by_label: HashMap<&'static str, (u8, u64)> = HashMap::new();
+        // Along the way, judge every tree's backpressure.
+        let mut pressure = PressureTally::default();
         let mut requests: Vec<CompactionRequest> = trees
             .values()
             .chain(tables.values())
-            .filter_map(|monitored| {
-                let MonitoredTree {
-                    tree: handle,
-                    source,
-                    strategy,
-                    table,
-                    queued,
-                } = monitored;
-                // A table being dropped is judged no more. Its series is set
-                // while the tree is held, and its drop removes the series
-                // once the tree has closed, so none outlives the table.
-                let (l0, debt, tier) = handle.with_live(|tree| {
-                    let l0 = tree.l0_run_count();
-                    let debt = tree.compaction_debt(strategy.as_ref());
-                    let tier = match tree.write_backpressure(strategy.as_ref()) {
-                        lsm_tree::Backpressure::None => 0u8,
-                        lsm_tree::Backpressure::Slowdown { .. } => 1,
-                        lsm_tree::Backpressure::Stop => 2,
-                    };
-                    if let Some(MonitoredTable { id, metrics, .. }) = table {
-                        metrics.set(id, tier, debt);
-                    }
-                    (l0, debt, tier)
-                })?;
-                // The tables are node rows kept apart: they keep the
-                // versions the node partition keeps.
-                let partition = match source {
-                    CompactionSource::Partition(tree) => tree.part,
-                    CompactionSource::Table => Partition::Node,
-                };
-                let priority = compaction_priority(
-                    partition,
-                    l0,
-                    cfg.l0_urgent_threshold,
-                    debt,
-                    cfg.debt_urgent_bytes,
-                );
-                if tier == 2 {
-                    // An operator seeing WRITE_BACKPRESSURE rejections needs
-                    // to know which tree tripped it and on which axis.
-                    tracing::warn!(
-                        tree = %source,
-                        table = table.as_ref().map(|t| t.id.as_str()),
-                        l0_run_count = l0,
-                        compaction_debt_bytes = debt,
-                        "write-backpressure STOP: shedding client writes until \
-                         compaction catches up"
-                    );
-                }
-                match table {
-                    Some(MonitoredTable { pressure, .. }) => {
-                        pressure.store(tier, Ordering::Relaxed);
-                        tables_tier = tables_tier.max(tier);
-                        // Bytes on the endpoints' disks: far below u64::MAX.
-                        tables_debt += debt;
-                    }
-                    None => {
-                        worst_tier = worst_tier.max(tier);
-                        let label = by_label.entry(source.name()).or_insert((0, 0));
-                        label.0 = label.0.max(tier);
-                        // Bytes on the endpoints' disks: far below u64::MAX.
-                        label.1 += debt;
-                    }
-                }
-                // Its waiting request will run: one more adds nothing.
-                if queued.swap(true, Ordering::AcqRel) {
-                    return None;
-                }
-                Some(CompactionRequest {
-                    tree: handle.clone(),
-                    source: source.clone(),
-                    strategy: Arc::clone(strategy),
-                    priority,
-                    gc_watermark: cfg.gc_watermarks.for_partition(partition),
-                    queued: Arc::clone(queued),
-                })
-            })
+            .filter_map(|monitored| pressure.judge(monitored, &cfg))
             .collect();
-        cfg.write_pressure.store(worst_tier, Ordering::Relaxed);
-        for (label, (tier, debt)) in by_label {
-            record_pressure(label, tier, debt);
-        }
-        if cfg.tables.is_some() {
-            record_pressure(CompactionSource::Table.name(), tables_tier, tables_debt);
-        }
+        pressure.publish(&cfg);
 
         requests.sort_by_key(|r| r.priority);
 
@@ -480,6 +351,192 @@ fn compaction_monitor_loop(sets: &OpenSets, cfg: MonitorConfig, wake: &Wake) {
         // event needs comes first, the count resuming after it.
         while (cfg.copies)() && !wake.is_pending() && !cfg.shutdown.load(Ordering::Relaxed) {}
         wake.wait(None);
+    }
+}
+
+/// Keep one monitored tree per partition tree of the open sets: one dropped
+/// since the last pass loses its strategy, one opened gets its own.
+fn refresh_partition_trees(
+    sets: &OpenSets,
+    cfg: &MonitorConfig,
+    trees: &mut HashMap<TreeId, MonitoredTree>,
+) {
+    let listed = sets.list();
+    trees.retain(|id, _| listed.iter().any(|(listed, _)| listed == id));
+    for (id, tree) in listed {
+        trees.entry(id).or_insert_with(|| MonitoredTree {
+            tree: TreeRef::Partition(tree.downgrade()),
+            source: CompactionSource::Partition(id),
+            strategy: cfg.strategy.for_tree(),
+            table: None,
+            queued: Arc::default(),
+        });
+    }
+}
+
+/// Keep one monitored tree per live table `source` lists: a table dropped
+/// since the last pass loses its own, and one dropped and created again
+/// under its id is a new tree with a verdict of its own.
+fn refresh_tables(
+    source: &TableSource,
+    cfg: &MonitorConfig,
+    tables: &mut HashMap<String, MonitoredTree>,
+) {
+    let listed = source();
+    tables.retain(|table, _| listed.iter().any(|t| &t.id == table));
+    for TableTree {
+        id,
+        tree,
+        pressure,
+        metrics,
+    } in listed
+    {
+        let known = tables.get(&id).and_then(|m| m.table.as_ref());
+        if known.is_some_and(|t| Arc::ptr_eq(&t.pressure, &pressure)) {
+            continue;
+        }
+        tables.insert(
+            id.clone(),
+            MonitoredTree {
+                tree: TreeRef::Table(tree),
+                source: CompactionSource::Table,
+                strategy: cfg.strategy.for_tree(),
+                table: Some(MonitoredTable {
+                    id,
+                    pressure,
+                    metrics,
+                }),
+                queued: Arc::default(),
+            },
+        );
+    }
+}
+
+/// The backpressure one monitor pass finds: the partitions' worst gates the
+/// commit path, a table's gates that table's writes. The tables share one
+/// partition label, their worst tier and total debt, beside each live
+/// table's own series.
+#[derive(Default)]
+struct PressureTally {
+    worst_tier: u8,
+    tables_tier: u8,
+    tables_debt: u64,
+    /// Per partition label, across every set holding one: the worst tier and
+    /// the total debt, so the label set does not grow with the sets.
+    by_label: HashMap<&'static str, (u8, u64)>,
+}
+
+impl PressureTally {
+    /// Judge `monitored`'s backpressure and compaction need, and the request
+    /// to queue for it: none for a tree gone or one whose request waits.
+    fn judge(
+        &mut self,
+        monitored: &MonitoredTree,
+        cfg: &MonitorConfig,
+    ) -> Option<CompactionRequest> {
+        let MonitoredTree {
+            tree: handle,
+            source,
+            strategy,
+            table,
+            queued,
+        } = monitored;
+        // A table being dropped is judged no more. Its series is set while
+        // the tree is held, and its drop removes the series once the tree has
+        // closed, so none outlives the table.
+        let (l0, debt, tier) = handle.with_live(|tree| {
+            let l0 = tree.l0_run_count();
+            let debt = tree.compaction_debt(strategy.as_ref());
+            let tier = match tree.write_backpressure(strategy.as_ref()) {
+                lsm_tree::Backpressure::None => 0u8,
+                lsm_tree::Backpressure::Slowdown { .. } => 1,
+                lsm_tree::Backpressure::Stop => 2,
+            };
+            if let Some(MonitoredTable { id, metrics, .. }) = table {
+                metrics.set(id, tier, debt);
+            }
+            (l0, debt, tier)
+        })?;
+        // The tables are node rows kept apart: they keep the versions the
+        // node partition keeps.
+        let partition = match source {
+            CompactionSource::Partition(tree) => tree.part,
+            CompactionSource::Table => Partition::Node,
+        };
+        let priority = compaction_priority(
+            partition,
+            l0,
+            cfg.l0_urgent_threshold,
+            debt,
+            cfg.debt_urgent_bytes,
+        );
+        if tier == 2 {
+            // An operator seeing WRITE_BACKPRESSURE rejections needs to know
+            // which tree tripped it and on which axis.
+            tracing::warn!(
+                tree = %source,
+                table = table.as_ref().map(|t| t.id.as_str()),
+                l0_run_count = l0,
+                compaction_debt_bytes = debt,
+                "write-backpressure STOP: shedding client writes until \
+                 compaction catches up"
+            );
+        }
+        self.note(source, table.as_ref(), tier, debt);
+        // Its waiting request will run: one more adds nothing.
+        if queued.swap(true, Ordering::AcqRel) {
+            return None;
+        }
+        Some(CompactionRequest {
+            tree: handle.clone(),
+            source: source.clone(),
+            strategy: Arc::clone(strategy),
+            priority,
+            gc_watermark: cfg.gc_watermarks.for_partition(partition),
+            queued: Arc::clone(queued),
+        })
+    }
+
+    /// Count one tree's tier and debt: a table's into its own verdict and the
+    /// tables' label, a partition's into the commit path's and its label.
+    fn note(
+        &mut self,
+        source: &CompactionSource,
+        table: Option<&MonitoredTable>,
+        tier: u8,
+        debt: u64,
+    ) {
+        match table {
+            Some(MonitoredTable { pressure, .. }) => {
+                pressure.store(tier, Ordering::Relaxed);
+                self.tables_tier = self.tables_tier.max(tier);
+                // Bytes on the endpoints' disks: far below u64::MAX.
+                self.tables_debt += debt;
+            }
+            None => {
+                self.worst_tier = self.worst_tier.max(tier);
+                let label = self.by_label.entry(source.name()).or_insert((0, 0));
+                label.0 = label.0.max(tier);
+                // Bytes on the endpoints' disks: far below u64::MAX.
+                label.1 += debt;
+            }
+        }
+    }
+
+    /// Latch the commit path's verdict and publish the labels' tiers and
+    /// debts.
+    fn publish(self, cfg: &MonitorConfig) {
+        cfg.write_pressure.store(self.worst_tier, Ordering::Relaxed);
+        for (label, (tier, debt)) in self.by_label {
+            record_pressure(label, tier, debt);
+        }
+        if cfg.tables.is_some() {
+            record_pressure(
+                CompactionSource::Table.name(),
+                self.tables_tier,
+                self.tables_debt,
+            );
+        }
     }
 }
 
