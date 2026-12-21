@@ -1624,6 +1624,81 @@ fn a_unique_value_taken_on_both_sides_after_the_proof_is_held_once() {
     }
 }
 
+/// A definition answers with the revision its proof put in force while a
+/// shared commit admitted after the proof is still in flight: the
+/// certification pauses after its proof, the commit is admitted from the
+/// same clock below the activation, and the definition's answer is taken
+/// before that commit lands. Bug prevented: the answer was read from a
+/// catalog view below the commit in flight, which showed the candidate's
+/// revision rather than the one in force.
+#[test]
+fn a_definition_answers_the_revision_its_proof_put_in_force() {
+    use coordinode_core::schema::definition::encode_label_current_revision_key;
+    use coordinode_core::schema::label_id::LabelBinding;
+    use coordinode_modality::SchemaStore as _;
+    use coordinode_storage::engine::partition::Partition;
+    use std::sync::mpsc;
+
+    let (db, _dir) = open();
+    let (reached, at_proof) = mpsc::channel::<()>();
+    let (resume, go_on) = mpsc::channel::<()>();
+    *coordinode_query::index::lifecycle::AFTER_PROOF.lock() = Some(Box::new(move || {
+        reached.send(()).expect("the test waits at the proof");
+        go_on
+            .recv_timeout(WAIT)
+            .expect("the test let the certification go on");
+    }));
+    std::thread::scope(|scope| {
+        let (done, answered) = mpsc::channel();
+        let db = &db;
+        scope.spawn(move || {
+            done.send(db.create_label_schema(LabelSchema::new_node_id("Person")))
+                .expect("the test waits for the answer");
+        });
+        at_proof.recv_timeout(WAIT).expect("the proof ran");
+        let pending = std::sync::Arc::clone(db.engine().pending_commits());
+        let (_, in_flight) = pending
+            .admit_allocated(
+                || db.oracle.next().as_raw(),
+                vec![(db.engine().tree_id(Partition::Node), b"unrelated".to_vec())],
+                Vec::new(),
+                None,
+            )
+            .expect("hold a shared commit");
+        resume.send(()).expect("resume the certification");
+        // Both taken while the commit is in flight; it is let go before any
+        // check, so a definition stuck behind it ends instead of the scope.
+        let answer = answered.recv_timeout(WAIT);
+        let bound = db
+            .engine()
+            .get(
+                Partition::Schema,
+                &encode_label_current_revision_key("Person"),
+            )
+            .map(|stored| {
+                stored
+                    .and_then(|bytes| LabelBinding::decode(&bytes))
+                    .map(|binding| binding.declared_revision())
+            });
+        drop(in_flight);
+        let bound = bound.expect("read the binding").expect("the name is bound");
+        let revision = answer
+            .expect("the definition answered while the commit was in flight")
+            .expect("the definition");
+        assert_eq!(
+            revision, bound,
+            "the revision in force, not the candidate's"
+        );
+        // The certification ended with the candidate put in force.
+        let schema = coordinode_modality::LocalSchemaStore::new(db.engine())
+            .load_label("Person")
+            .expect("load")
+            .expect("defined");
+        assert!(schema.candidate().is_none(), "{schema:?}");
+        assert_eq!(schema.schema_revision, revision);
+    });
+}
+
 /// An executor of a cancelled change, resumed while the next change of the
 /// same implication is being certified, writes nothing: the change `Task`
 /// implies `Thing` is published, its executor holds after its proof, and it
