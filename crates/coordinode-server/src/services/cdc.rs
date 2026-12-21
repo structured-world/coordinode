@@ -943,20 +943,32 @@ async fn stream_consumer(mut s: StreamState) {
         let Some((batch, next)) = s.read(read_from, until, room).await else {
             break;
         };
-        let progress = s.advance(next, read_from, until);
+        // A read stopped inside a transaction moves the cursor inside its
+        // entry, not past it; one that did not move it caught up.
+        if next == s.cursor {
+            // A read that found nothing gives its batch and slot back before
+            // the stream waits.
+            drop((batch, slot));
+            if s.wait_applied().await {
+                continue;
+            }
+            break;
+        }
+        // Every entry read uses credit, whether or not it carried a unit; a
+        // fragment of one uses one.
+        let entries = (next.position() - read_from).max(1);
+        // Applied entries left past the read, or the rest of a transaction:
+        // the room, not the log, ended it.
+        let more = next.position() < until || !next.at_entry_start();
+        s.cursor = next;
         // Sending is not delivery: the registration moves only when the
         // client acknowledges. A batch whose entries carried no unit still
         // moves the cursor, so a client whose interest matches little can
-        // acknowledge past them. A read that found nothing gives its slot
-        // back.
+        // acknowledge past them.
         // Delivered once the transport takes it: entries before the cursor,
         // the one it stopped inside excepted. A cursor between two units of
         // an entry stopped at a transaction's boundary, not inside one.
-        let goes_on = match progress {
-            None => s.wait_applied().await,
-            Some((entries, more)) => s.deliver(batch, slot, entries, more).await,
-        };
-        if !goes_on {
+        if !s.deliver(batch, slot, entries, more).await {
             break;
         }
     }
@@ -980,24 +992,6 @@ impl StreamState {
         if let Some(changes) = self.applied_changes.as_mut() {
             changes.borrow_and_update();
         }
-    }
-
-    /// Move the cursor to `next`, read from `read_from` with the applied
-    /// bound `until`: the credit the read used and whether more follows, or
-    /// `None` when the read caught up and moved nothing.
-    fn advance(&mut self, next: ChangeCursor, read_from: u64, until: u64) -> Option<(u64, bool)> {
-        let read_to = next.position();
-        // A read stopped inside a transaction moves the cursor inside its
-        // entry, not past it.
-        let caught_up = next == self.cursor;
-        // Every entry read uses credit, whether or not it carried a unit; a
-        // fragment of one uses one.
-        let entries = (read_to - read_from).max(u64::from(!caught_up));
-        // Applied entries left past the read, or the rest of a transaction:
-        // the room, not the log, ended it.
-        let more = read_to < until || !next.at_entry_start();
-        self.cursor = next;
-        (!caught_up).then_some((entries, more))
     }
 
     /// Whether the registration has ended; the client is told why.
