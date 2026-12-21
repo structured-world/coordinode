@@ -542,6 +542,9 @@ pub struct DecodedLog {
     /// happens to the log while a fill is late.
     #[cfg(test)]
     before_publish: LateHook,
+    /// Run as each fill reaches the store's room for a frame.
+    #[cfg(test)]
+    charge_hook: ChargeHook,
 }
 
 /// What a test runs while a fill is late.
@@ -553,6 +556,29 @@ struct LateHook(Mutex<Option<Box<dyn FnOnce() + Send>>>);
 impl core::fmt::Debug for LateHook {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str("LateHook")
+    }
+}
+
+/// Where a fill stands with the store's room for the frame it decodes next.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChargePoint {
+    /// About to charge the room it found.
+    Before,
+    /// Charged the room for the frame, or decided to go without it.
+    Decided,
+}
+
+/// What a test runs as fills reach the store's room.
+#[cfg(test)]
+#[derive(Default)]
+#[allow(clippy::type_complexity)]
+struct ChargeHook(Mutex<Option<Arc<dyn Fn(ChargePoint, &DecodedMemory) + Send + Sync>>>);
+
+#[cfg(test)]
+impl core::fmt::Debug for ChargeHook {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("ChargeHook")
     }
 }
 
@@ -580,6 +606,23 @@ impl DecodedLog {
             panic_next: Mutex::new(None),
             #[cfg(test)]
             before_publish: LateHook::default(),
+            #[cfg(test)]
+            charge_hook: ChargeHook::default(),
+        }
+    }
+
+    /// Run `hook` as each fill reaches the store's room for a frame.
+    #[cfg(test)]
+    fn on_charge(&self, hook: impl Fn(ChargePoint, &DecodedMemory) + Send + Sync + 'static) {
+        *self.charge_hook.0.lock() = Some(Arc::new(hook));
+    }
+
+    /// The test's hook at `point`, run without the hook's lock held.
+    #[cfg(test)]
+    fn at_charge(&self, point: ChargePoint) {
+        let hook = self.charge_hook.0.lock().clone();
+        if let Some(hook) = hook {
+            hook(point, &self.memory);
         }
     }
 
@@ -1193,7 +1236,11 @@ impl DecodedLog {
             self.make_room(envelope, first);
             let segment = (first, path_id(path), cuts);
             let shared = self.memory.room();
+            #[cfg(test)]
+            self.at_charge(ChargePoint::Before);
             if envelope > shared && !decoded.is_empty() {
+                #[cfg(test)]
+                self.at_charge(ChargePoint::Decided);
                 // Past the store's budget: only the first entry of a fill
                 // goes through the reader's own.
                 break;
@@ -1214,6 +1261,10 @@ impl DecodedLog {
                     SharedDecode::Lend(bytes) => payload = Some(bytes),
                     SharedDecode::Stop => break,
                 }
+            }
+            #[cfg(test)]
+            if envelope > shared {
+                self.at_charge(ChargePoint::Decided);
             }
             if let Some(entry) = self.decode_lent(engine, &mut frames, payload, &frame, reader)? {
                 decoded.push((entry, false));
@@ -1237,6 +1288,8 @@ impl DecodedLog {
         first_of_fill: bool,
     ) -> StorageResult<SharedDecode> {
         self.memory.take(shared);
+        #[cfg(test)]
+        self.at_charge(ChargePoint::Decided);
         let bytes = match frames.read_payload() {
             Ok(Some(bytes)) => bytes,
             // A checksum that fails ends the complete frames.

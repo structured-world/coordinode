@@ -949,6 +949,102 @@ fn a_log_larger_than_the_target_reads_through_the_reader() {
     }
 }
 
+/// Two reads of different segments of one log, filling at once under one
+/// target, never hold more than the target between them: both find the
+/// store's whole room free before either charges it, the one that charges it
+/// keeps its charge until the other has decided, and the most held while
+/// they overlap stays within the target. Both read their own entry and next
+/// position, and once they let go and the target drops to zero nothing stays
+/// charged. Two fills charging the same free room both took it, holding
+/// twice the target.
+#[test]
+fn fills_of_two_segments_at_once_hold_no_more_than_the_target() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let data = tempfile::tempdir().unwrap();
+    let logs = tempfile::tempdir().unwrap();
+    let engine = Arc::new(open_engine(data.path()));
+    // One entry a segment: each read fills one frame of its own segment.
+    let mut log = log_of(&engine, logs.path(), 1);
+    append(&mut log, 0..2, 1_000);
+    let dirs = vec![logs.path().to_path_buf()];
+    // Room for one decoded entry, all of it free.
+    engine.set_change_feed_cache_bytes(64 << 10);
+    let (target, held) = engine.change_feed_cache_bytes();
+    assert_eq!(held, 0);
+    let decoded = engine.decoded_log(&dirs, None);
+
+    let reached = Arc::new(Barrier::new(2));
+    let decided = Arc::new((parking_lot::Mutex::new(0usize), parking_lot::Condvar::new()));
+    let peak = Arc::new(AtomicUsize::new(0));
+    decoded.on_charge({
+        let (reached, decided, peak) = (
+            Arc::clone(&reached),
+            Arc::clone(&decided),
+            Arc::clone(&peak),
+        );
+        move |point, memory| match point {
+            // Both fills found the room before either charges it.
+            super::ChargePoint::Before => {
+                reached.wait();
+            }
+            // Each keeps what it charged until the other has decided too;
+            // neither waits for the other to win.
+            super::ChargePoint::Decided => {
+                peak.fetch_max(memory.held(), Ordering::SeqCst);
+                let (count, turned) = &*decided;
+                let mut count = count.lock();
+                *count += 1;
+                turned.notify_all();
+                while *count < 2 {
+                    turned.wait(&mut count);
+                }
+                drop(count);
+                peak.fetch_max(memory.held(), Ordering::SeqCst);
+            }
+        }
+    });
+
+    let readers: Vec<_> = [0u64, 1]
+        .into_iter()
+        .map(|from| {
+            let (engine, decoded) = (Arc::clone(&engine), Arc::clone(&decoded));
+            std::thread::spawn(move || {
+                let budget = QueryBudget::new(64 << 20);
+                let mut charge = budget.empty_charge();
+                let mut reader = super::Reader {
+                    budget: &budget,
+                    charge: &mut charge,
+                };
+                let (entries, next) = decoded
+                    .read(&engine, from, from + 1, 1, &mut reader)
+                    .expect("read");
+                let commits: Vec<u64> = entries
+                    .iter()
+                    .flat_map(|entry| entry.units.iter().map(|unit| unit.commit_ts))
+                    .collect();
+                (from, commits, next)
+            })
+        })
+        .collect();
+    for reader in readers {
+        let (from, commits, next) = reader.join().expect("reader");
+        assert_eq!(commits, vec![1_000 + from], "the read from {from}");
+        assert_eq!(next, from + 1, "the read from {from}");
+    }
+    let peak = peak.load(Ordering::SeqCst);
+    assert!(
+        peak <= target,
+        "the most held while the fills overlapped, {peak}, stays within the target {target}"
+    );
+
+    engine.set_change_feed_cache_bytes(0);
+    assert_eq!(
+        engine.change_feed_cache_bytes().1,
+        0,
+        "nothing stays charged"
+    );
+}
+
 /// The first frame's payload and list of operations fit the room the store
 /// has left, its decoded units do not: the entry is decoded within its
 /// reader's budget and lent to it, the store holding nothing of it. A reader
