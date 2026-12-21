@@ -8258,15 +8258,15 @@ fn replacing_relationships_in_one_statement_keeps_every_row() {
              WHERE s.v=3 RETURN a.id AS id,s.v AS v,z.id AS dst",
         )
         .expect("the key read on the relationship only");
-    // The relationship's key from the outer key and the target it reaches
+    // The relationship's key from the outer key and the source it leaves
     // together: an expression that reads both rows at once.
     let mixed = db
         .execute_cypher(
             "UNWIND [1,4] AS k \
-             MATCH (a:GST_UE {id:k})-[s:GST_UE_R {id: k + (z.id - 101)}]->(z:GST_UE {id:101}) \
+             MATCH (a:GST_UE {id:k})-[s:GST_UE_R {id: k + (a.id - k)}]->(z:GST_UE {id:101}) \
              WHERE s.v=3 RETURN a.id AS id,s.v AS v,z.id AS dst",
         )
-        .expect("the key from the outer row and the target");
+        .expect("the key from the outer row and the source");
 
     let int = |value: Option<&Value>| match value {
         Some(Value::Int(n)) => *n,
@@ -8304,11 +8304,11 @@ fn replacing_relationships_in_one_statement_keeps_every_row() {
         vec![(1, 3, 101), (4, 3, 101)],
         "the answer, stored after commit: {stored:?}; the final match as a read: {reread:?}; \
          the key on the relationship only: {on_the_edge:?}; the key from the outer row and \
-         the target: {mixed:?}"
+         the source: {mixed:?}"
     );
     assert_eq!(reread, returned, "the final match as a read");
     assert_eq!(on_the_edge, returned, "the key on the relationship only");
-    assert_eq!(mixed, returned, "the key from the outer row and the target");
+    assert_eq!(mixed, returned, "the key from the outer row and the source");
     // (source, id, v, target): sources 1 and 4 moved from 100 to 101 with v
     // 3; the other six are as created.
     assert_eq!(
