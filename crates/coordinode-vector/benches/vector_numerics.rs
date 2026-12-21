@@ -50,7 +50,7 @@ const SCAN_FLOATS: usize = 4 << 20;
 /// The measured API. Kept in one place so the same workloads run against the
 /// arithmetic before and after a change.
 mod api {
-    use super::*;
+    use super::{HnswIndex, SearchMode, VectorMetric};
     use coordinode_vector::metrics::exact;
 
     pub fn score(a: &[f32], b: &[f32], metric: VectorMetric) -> f64 {

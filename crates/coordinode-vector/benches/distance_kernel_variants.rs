@@ -52,7 +52,7 @@ fn l2_prod(a: &[f32], b: &[f32]) -> f32 {
     reason = "kept for forward-compat with edition 2024 unsafe_op_in_unsafe_fn"
 )]
 unsafe fn l2_single_fma_avx2(a: &[f32], b: &[f32]) -> f32 {
-    use std::arch::x86_64::*;
+    use std::arch::x86_64::{_mm256_fmadd_ps, _mm256_loadu_ps, _mm256_setzero_ps, _mm256_sub_ps};
     unsafe {
         let mut sum = _mm256_setzero_ps();
         let chunks = a.len() / 8;
@@ -80,7 +80,9 @@ unsafe fn l2_single_fma_avx2(a: &[f32], b: &[f32]) -> f32 {
     reason = "kept for forward-compat with edition 2024 unsafe_op_in_unsafe_fn"
 )]
 unsafe fn l2_hnswlib_avx2(a: &[f32], b: &[f32]) -> f32 {
-    use std::arch::x86_64::*;
+    use std::arch::x86_64::{
+        _mm256_add_ps, _mm256_loadu_ps, _mm256_mul_ps, _mm256_setzero_ps, _mm256_sub_ps,
+    };
     unsafe {
         let mut sum = _mm256_setzero_ps();
         // Process 16 dim per outer iter; tail handled below.
@@ -113,7 +115,10 @@ unsafe fn l2_hnswlib_avx2(a: &[f32], b: &[f32]) -> f32 {
     reason = "kept for forward-compat with edition 2024 unsafe_op_in_unsafe_fn"
 )]
 unsafe fn hsum256(v: std::arch::x86_64::__m256) -> f32 {
-    use std::arch::x86_64::*;
+    use std::arch::x86_64::{
+        _mm_add_ps, _mm_add_ss, _mm_cvtss_f32, _mm_movehdup_ps, _mm_movehl_ps,
+        _mm256_castps256_ps128, _mm256_extractf128_ps,
+    };
     unsafe {
         let hi = _mm256_extractf128_ps(v, 1);
         let lo = _mm256_castps256_ps128(v);
@@ -133,7 +138,7 @@ unsafe fn hsum256(v: std::arch::x86_64::__m256) -> f32 {
     reason = "kept for forward-compat with edition 2024 unsafe_op_in_unsafe_fn"
 )]
 unsafe fn l2_single_fma_neon(a: &[f32], b: &[f32]) -> f32 {
-    use std::arch::aarch64::*;
+    use std::arch::aarch64::{vaddvq_f32, vdupq_n_f32, vfmaq_f32, vld1q_f32, vsubq_f32};
     unsafe {
         let mut sum = vdupq_n_f32(0.0);
         let chunks = a.len() / 4;
@@ -161,7 +166,7 @@ unsafe fn l2_single_fma_neon(a: &[f32], b: &[f32]) -> f32 {
     reason = "kept for forward-compat with edition 2024 unsafe_op_in_unsafe_fn"
 )]
 unsafe fn l2_hnswlib_neon(a: &[f32], b: &[f32]) -> f32 {
-    use std::arch::aarch64::*;
+    use std::arch::aarch64::{vaddq_f32, vaddvq_f32, vdupq_n_f32, vld1q_f32, vmulq_f32, vsubq_f32};
     unsafe {
         let mut sum = vdupq_n_f32(0.0);
         let outer = a.len() / 16;

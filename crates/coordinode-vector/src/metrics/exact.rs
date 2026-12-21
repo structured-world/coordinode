@@ -592,7 +592,13 @@ fn tail(n: usize, term: impl Fn(usize) -> f64) -> Option<f64> {
 #[cfg(target_arch = "x86_64")]
 mod avx2 {
     use super::{BLOCK, Tree, tail};
-    use std::arch::x86_64::*;
+    use std::arch::x86_64::{
+        __m256d, _mm_add_pd, _mm_cvtsd_f64, _mm_hadd_pd, _mm_loadu_ps, _mm_unpackhi_pd,
+        _mm256_add_pd, _mm256_andnot_pd, _mm256_castpd256_pd128, _mm256_cvtps_pd,
+        _mm256_extractf128_pd, _mm256_hadd_pd, _mm256_mul_pd, _mm256_permute2f128_pd,
+        _mm256_permute4x64_pd, _mm256_set1_pd, _mm256_sub_pd, _mm256_unpackhi_pd,
+        _mm256_unpacklo_pd,
+    };
 
     /// The canonical reduction of the 16 terms in `p0..p3` (terms 0-3, 4-7,
     /// 8-11, 12-15).
@@ -789,7 +795,10 @@ mod avx2 {
 #[cfg(target_arch = "x86_64")]
 mod sse2 {
     use super::{BLOCK, Tree, tail};
-    use std::arch::x86_64::*;
+    use std::arch::x86_64::{
+        __m128, __m128d, _mm_add_pd, _mm_andnot_pd, _mm_cvtps_pd, _mm_cvtsd_f64, _mm_loadu_ps,
+        _mm_movehl_ps, _mm_mul_pd, _mm_set1_pd, _mm_sub_pd, _mm_unpackhi_pd, _mm_unpacklo_pd,
+    };
 
     /// `[x0 + x1, y0 + y1]`: the adjacent pairs of two registers.
     #[inline]
@@ -955,7 +964,10 @@ mod sse2 {
 #[cfg(target_arch = "aarch64")]
 mod neon {
     use super::{BLOCK, Tree, tail};
-    use std::arch::aarch64::*;
+    use std::arch::aarch64::{
+        float64x2_t, vabsq_f64, vcvt_f64_f32, vcvt_high_f64_f32, vget_low_f32, vld1q_f32,
+        vmulq_f64, vpaddd_f64, vpaddq_f64, vsubq_f64,
+    };
 
     /// The canonical reduction of the 16 terms in `p` (two per register, in
     /// term order).
