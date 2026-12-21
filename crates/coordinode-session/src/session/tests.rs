@@ -675,6 +675,105 @@ async fn a_statement_runs_under_its_session_settings_and_its_own() {
     assert_eq!(source, Some(here), "the source rides along");
 }
 
+/// A statement that names a linearizable read itself does not take the
+/// session's causal bound: it already sees every write whose commit was
+/// answered as successful before it began. A bound it names itself is passed
+/// on to the engine, whose admission refuses it with the linearizable read;
+/// another level, and a statement naming none, take the session's bound; the
+/// session's readiness goes with every one of them.
+/// Bug prevented: a client that wrote, then asked for a linearizable read on
+/// the same session, was refused for a causal bound it never named.
+#[tokio::test]
+async fn a_linearizable_statement_takes_no_causal_bound_from_its_session() {
+    use coordinode_core::group::{DeploymentId, GroupId};
+    use coordinode_core::txn::read_concern::{HistoryId, HistoryPosition, Readiness};
+    let recording = Arc::new(RecordingEngine::default());
+    let position = HistoryPosition {
+        history: HistoryId {
+            deployment: DeploymentId([7; 16]),
+            group: GroupId(1),
+        },
+        index: 40,
+    };
+    let session = ConnectionSettings {
+        read_concern: Some(2),
+        after_ts: Some(100),
+        after_position: Some(position),
+        readiness: Some(Readiness::Immediate),
+        ..ConnectionSettings::default()
+    };
+    let own = |query: &str, settings: ConnectionSettings| SessionOp::Execute {
+        query: query.to_string(),
+        params: HashMap::new(),
+        transaction: None,
+        settings,
+        source: None,
+        operation: None,
+        for_update: false,
+    };
+    run_session(
+        Arc::clone(&recording) as Arc<dyn CursorEngine>,
+        vec![
+            SessionOp::Configure(session.clone()),
+            statement("plain", None),
+            own(
+                "linearizable",
+                ConnectionSettings {
+                    read_concern: Some(3),
+                    ..ConnectionSettings::default()
+                },
+            ),
+            own(
+                "linearizable with its own bound",
+                ConnectionSettings {
+                    read_concern: Some(3),
+                    after_ts: Some(7),
+                    ..ConnectionSettings::default()
+                },
+            ),
+            own(
+                "majority",
+                ConnectionSettings {
+                    read_concern: Some(2),
+                    ..ConnectionSettings::default()
+                },
+            ),
+        ],
+    )
+    .await;
+
+    let settings_of = |query: &str| match recording.statement(query) {
+        Call::Statement { settings, .. } => *settings,
+        _ => unreachable!(),
+    };
+    assert_eq!(settings_of("plain"), session, "no setting of its own");
+    assert_eq!(
+        settings_of("linearizable"),
+        ConnectionSettings {
+            read_concern: Some(3),
+            after_ts: None,
+            after_position: None,
+            ..session.clone()
+        },
+        "a linearizable read takes no bound from the session"
+    );
+    assert_eq!(
+        settings_of("linearizable with its own bound"),
+        ConnectionSettings {
+            read_concern: Some(3),
+            after_ts: Some(7),
+            after_position: None,
+            ..session.clone()
+        },
+        "a bound it names itself goes with it"
+    );
+    assert_eq!(
+        settings_of("majority"),
+        session,
+        "another level takes the session's bound"
+    );
+}
+
 /// A statement inside a transaction that names a concern or a read
 /// preference of its own is refused before the engine sees it: the
 /// transaction runs under the settings its begin took from the session, and

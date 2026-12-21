@@ -356,6 +356,10 @@ async fn sw_starts_under_principals_through_the_official_client() {
         .await
         .expect("the admin publishes its schema");
     assert!(published.committed, "{published:?}");
+    // The session now carries a causal bound of its own, which a later
+    // linearizable read on it must not take.
+    let bookmark = ledger.causal_bookmark();
+    assert_ne!(bookmark.as_u64(), 0, "the publication left no bookmark");
     let issuer_id = *b"sw-ledger-app-01";
     let issuer = ledger
         .enroll_issuer(issuer_id, None)
@@ -374,6 +378,36 @@ async fn sw_starts_under_principals_through_the_official_client() {
         })
         .await
         .expect("the transaction commits under its operation");
+    // On the same session: a linearizable read sees the commit without the
+    // session's bound, the session's bookmark then covers the commit, and
+    // the session's ordinary read finds the same. Bug prevented: the
+    // linearizable read was refused for the causal bound the session had
+    // taken from the publication.
+    let (linearizable, _) = ledger
+        .execute_linearizable_read("MATCH (e:SwEvent) RETURN e.event_id AS id", HashMap::new())
+        .await
+        .expect("a linearizable read on the session that wrote");
+    let ids = |rows: &[coordinode_client::Row]| {
+        rows.iter()
+            .map(|r| r.get("id").cloned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        ids(&linearizable),
+        vec![Some(coordinode_client::Value::String("e-1".to_owned()))],
+        "the linearizable read sees the commit"
+    );
+    assert!(
+        ledger.causal_bookmark().as_u64() >= committed.commit_ts,
+        "the bookmark {:?} covers the commit at {}",
+        ledger.causal_bookmark(),
+        committed.commit_ts
+    );
+    let ordinary = ledger
+        .execute_cypher("MATCH (e:SwEvent) RETURN e.event_id AS id")
+        .await
+        .expect("an ordinary read on the same session");
+    assert_eq!(ids(&ordinary), ids(&linearizable), "the ordinary read");
 
     // The same subject in a namespace it holds no grant in.
     let mut elsewhere = stand
