@@ -818,12 +818,10 @@ h3 {
 .legend-row:hover {
   background: var(--vp-c-bg-soft);
 }
-.legend-row.is-off {
-  opacity: 0.55;
-}
+/* A hidden or planned engine stays readable: the toggle dot and the status
+   pill say which it is, not a faded row. */
 .legend-row.is-planned {
   cursor: not-allowed;
-  opacity: 0.45;
 }
 .legend-row.is-planned:hover {
   background: transparent;
@@ -872,11 +870,11 @@ h3 {
   border-radius: 10px;
   white-space: nowrap;
 }
-/* The theme's paired soft background and text colour keep their contrast
-   in the light and the dark theme alike. */
+/* Body text on the soft green keeps 4.5:1 in both themes, on plain and
+   shaded rows; the theme's own green text does not on a shaded light row. */
 .status-pill.status-live {
   background: var(--vp-c-green-soft);
-  color: var(--vp-c-green-1);
+  color: var(--vp-c-text-1);
 }
 .status-pill.status-planned {
   background: var(--vp-c-bg-soft);
@@ -891,9 +889,11 @@ h3 {
   border-radius: 10px;
   white-space: nowrap;
 }
+/* Indigo rather than the brand colour, which the site's theme overrides
+   with one too light for text on these rows. */
 .transport-pill.transport-embedded {
-  background: var(--vp-c-brand-soft);
-  color: var(--vp-c-brand-1);
+  background: var(--vp-c-indigo-soft);
+  color: var(--vp-c-indigo-1);
 }
 .transport-pill.transport-server {
   background: rgba(219, 109, 40, 0.16);

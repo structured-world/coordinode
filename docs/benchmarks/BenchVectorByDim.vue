@@ -703,9 +703,8 @@ h3 {
 .legend-row:hover {
   background: var(--vp-c-bg-soft);
 }
-.legend-row.is-off {
-  opacity: 0.55;
-}
+/* A hidden series stays readable: the toggle dot says it is off, not a
+   faded row. */
 .legend-row.is-coordinode .engine-name {
   font-weight: 600;
   color: var(--vp-c-brand-1);
@@ -730,11 +729,11 @@ h3 {
   border-radius: 10px;
   white-space: nowrap;
 }
-/* The theme's paired soft background and text colour keep their contrast
-   in the light and the dark theme alike. */
+/* Body text on the soft green keeps 4.5:1 in both themes, on plain and
+   shaded rows; the theme's own green text does not on a shaded light row. */
 .status-pill.status-current {
   background: var(--vp-c-green-soft);
-  color: var(--vp-c-green-1);
+  color: var(--vp-c-text-1);
 }
 .status-pill.status-pending {
   background: var(--vp-c-bg-soft);
