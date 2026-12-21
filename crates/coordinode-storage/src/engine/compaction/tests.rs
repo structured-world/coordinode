@@ -841,8 +841,8 @@ fn tables_of_one_name_are_each_judged_and_compacted() {
     let seqno: lsm_tree::SharedSequenceNumberGenerator =
         Arc::new(lsm_tree::SequenceNumberCounter::default());
     let metrics = Arc::new(crate::engine::owned_metrics::TableMetrics::default());
-    // Three overlapping runs past a stop threshold of two.
-    let table = |name: &str| {
+    // `runs` overlapping runs against a stop threshold of two.
+    let table = |name: &str, runs: u64| {
         let tree = lsm_tree::Config::new_with_generators(
             dir.path().join(name),
             Arc::clone(&seqno),
@@ -859,7 +859,7 @@ fn tables_of_one_name_are_each_judged_and_compacted() {
             })
             .expect("thresholds");
         }
-        for round in 0_u64..3 {
+        for round in 0..runs {
             tree.insert(b"key", round.to_le_bytes(), seqno.next());
             tree.rotate_memtable();
             let lock = tree.get_flush_lock();
@@ -867,8 +867,13 @@ fn tables_of_one_name_are_each_judged_and_compacted() {
         }
         tree
     };
-    let (a, b) = (table("a-trades"), table("b-trades"));
-    let (a_pressure, b_pressure) = (Arc::new(AtomicU8::new(0)), Arc::new(AtomicU8::new(0)));
+    // A past its stop threshold, B below it: their verdicts differ.
+    let (a, b) = (table("a-trades", 3), table("b-trades", 1));
+    // Not judged yet: no verdict a judge latches.
+    let (a_pressure, b_pressure) = (
+        Arc::new(AtomicU8::new(u8::MAX)),
+        Arc::new(AtomicU8::new(u8::MAX)),
+    );
     let listed = vec![
         TableTree::listed(
             NamespaceId::from_raw(1),
@@ -904,28 +909,48 @@ fn tables_of_one_name_are_each_judged_and_compacted() {
         let wake = Arc::clone(&wake);
         std::thread::spawn(move || compaction_monitor_loop(&trees, cfg, &wake))
     };
+    let judged = || {
+        a_pressure.load(Ordering::Relaxed) != u8::MAX
+            && b_pressure.load(Ordering::Relaxed) != u8::MAX
+    };
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while a_pressure.load(Ordering::Relaxed) != 2 || b_pressure.load(Ordering::Relaxed) != 2 {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "a table of the name was never judged: a {}, b {}",
-            a_pressure.load(Ordering::Relaxed),
-            b_pressure.load(Ordering::Relaxed)
-        );
+    while !judged() && std::time::Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(10));
     }
+    // The monitor stops before any assert.
     shutdown.store(true, Ordering::Relaxed);
     wake.notify();
     monitor.join().expect("monitor");
 
-    // Each tree was asked to compact on its own.
+    assert_eq!(
+        (
+            a_pressure.load(Ordering::Relaxed),
+            b_pressure.load(Ordering::Relaxed)
+        ),
+        (2, 0),
+        "each table of the name judged on its own tree"
+    );
+    // Each table's tree asked to compact; the partition's request is apart.
+    let tables = [a.id(), b.id()];
     let asked: std::collections::BTreeSet<_> = receiver
         .drain()
         .filter_map(|request| request.tree.with_live(|tree| tree.id()))
+        .filter(|id| tables.contains(id))
         .collect();
     assert_eq!(
         asked,
-        std::collections::BTreeSet::from([a.id(), b.id()]),
+        std::collections::BTreeSet::from(tables),
         "each table of the name asked to compact"
     );
+    // Each table's own verdict in its own series.
+    let mut rendered = String::new();
+    metrics.render(&mut rendered);
+    for line in [
+        "coordinode_storage_table_backpressure_tier{namespace=\"1\",table=\"trades\"} 2\n",
+        "coordinode_storage_table_backpressure_tier{namespace=\"2\",table=\"trades\"} 0\n",
+        "coordinode_storage_table_compaction_debt_bytes{namespace=\"1\",table=\"trades\"} ",
+        "coordinode_storage_table_compaction_debt_bytes{namespace=\"2\",table=\"trades\"} ",
+    ] {
+        assert!(rendered.contains(line), "{line:?} in {rendered}");
+    }
 }

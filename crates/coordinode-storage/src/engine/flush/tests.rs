@@ -299,23 +299,24 @@ fn a_held_flush_of_one_table_does_not_hold_back_another_of_its_name() {
         ),
     ];
     // A's flush waits on its tree's flush lock until the test lets it go.
-    let held = a.get_flush_lock();
+    let lock = a.get_flush_lock();
     a.insert(b"k", b"over the threshold", seqno.next());
     b.insert(b"k", b"over the threshold", seqno.next());
 
     // Two workers: one waits on A's flush, the other is free for B's.
     let (mgr, _wake) = start_with_tables(&trees, 2, Box::new(move || listed.clone()));
-    assert!(
-        flushed_within_deadline(|| b.table_count() > 0),
-        "b's sealed memtable waited for a's held flush"
-    );
-    assert_eq!(a.table_count(), 0, "a's flush is still held");
+    // Bound after the manager, so an unwinding drops it first.
+    let held = lock;
+    // Seen before A is let go, and A let go before any assert: a worker
+    // waits on A's flush lock, and the manager's drop waits for its workers.
+    let b_flushed = flushed_within_deadline(|| b.table_count() > 0);
+    let a_tables_held = a.table_count();
     drop(held);
-    assert!(
-        flushed_within_deadline(|| a.table_count() > 0),
-        "a flushed once let go"
-    );
+    let a_flushed = flushed_within_deadline(|| a.table_count() > 0);
     drop(mgr);
+    assert!(b_flushed, "b's sealed memtable waited for a's held flush");
+    assert_eq!(a_tables_held, 0, "a's flush was held");
+    assert!(a_flushed, "a flushed once let go");
 }
 
 /// A table dropped and created again under its name, with no monitor pass
@@ -342,7 +343,7 @@ fn a_table_created_again_under_its_name_takes_no_state_of_the_old_one() {
         Arc::clone(&metrics),
     )]));
     // The old tree's flush waits on its flush lock until the test lets it go.
-    let held = old.get_flush_lock();
+    let lock = old.get_flush_lock();
     old.insert(b"k", b"over the threshold", seqno.next());
 
     let source = {
@@ -350,6 +351,10 @@ fn a_table_created_again_under_its_name_takes_no_state_of_the_old_one() {
         Box::new(move || listed.lock().clone())
     };
     let (mgr, wake) = start_with_tables(&trees, 2, source);
+    // Bound after the manager, so an assert unwinding drops it first: a
+    // worker waits on the old tree's flush lock, and the manager's drop
+    // waits for its workers.
+    let held = lock;
     // The monitor sealed the old tree's memtable and queued its flush.
     assert!(
         flushed_within_deadline(
@@ -370,12 +375,11 @@ fn a_table_created_again_under_its_name_takes_no_state_of_the_old_one() {
         new.insert(b"k", b"over the threshold", seqno.next());
     }
     wake.notify();
-    assert!(
-        flushed_within_deadline(|| new.table_count() > 0),
-        "the new table waited for the old one's flush"
-    );
+    // Seen while the old flush is held, which is let go before any assert.
+    let new_flushed = flushed_within_deadline(|| new.table_count() > 0);
     drop(held);
     drop(mgr);
+    assert!(new_flushed, "the new table waited for the old one's flush");
 }
 
 /// A sealed memtable is flushed with no size or age trigger: the monitor

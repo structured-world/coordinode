@@ -1442,26 +1442,110 @@ fn columnar_tables_of_one_name_stay_apart_through_a_crash() {
     );
 }
 
-/// A `STORAGE COLUMNAR` table `trades` of `engine`, created and filled past
-/// a 16 KiB flush threshold: the flush manager flushes it on its own, and the
-/// flush wakes the compaction monitor, which judges it.
+/// The rounds of overlapping rows a pile writes, each into an L0 run of its
+/// own.
 #[cfg(feature = "columnar")]
-fn fill_trades(engine: &StorageEngine, oracle: &TimestampOracle, tag: u8) {
-    drop(
-        engine
-            .create_columnar_table("trades")
-            .expect("create trades"),
-    );
-    for i in 0..64u32 {
-        engine
-            .columnar_insert(
-                "trades",
-                format!("row:{i:04}").into_bytes(),
-                vec![tag; 1024],
-                oracle.next().as_raw(),
-            )
-            .expect("row");
+const PILE_ROUNDS: u8 = 12;
+
+/// The runs `engine`'s `trades` holds in L0 now.
+#[cfg(feature = "columnar")]
+fn l0_runs(engine: &StorageEngine) -> usize {
+    use lsm_tree::AbstractTree as _;
+    engine
+        .columnar_table_tree("trades")
+        .expect("trades")
+        .l0_run_count()
+}
+
+/// Pile [`PILE_ROUNDS`] overlapping L0 runs into `engine`'s `trades`,
+/// creating it when missing: round `r` writes the same 16 rows as
+/// `[tag, first + r]` and is flushed into a run of its own. Nothing else
+/// flushes at the default write buffer, so only the background compaction
+/// folds them. Returns the runs in L0 before the pile.
+#[cfg(feature = "columnar")]
+fn pile_trades(engine: &StorageEngine, oracle: &TimestampOracle, tag: u8, first: u8) -> usize {
+    if engine.columnar_table_tree("trades").is_none() {
+        drop(
+            engine
+                .create_columnar_table("trades")
+                .expect("create trades"),
+        );
     }
+    let before = l0_runs(engine);
+    for round in 0..PILE_ROUNDS {
+        for i in 0..16u32 {
+            engine
+                .columnar_insert(
+                    "trades",
+                    format!("row:{i:04}").into_bytes(),
+                    vec![tag, first + round],
+                    oracle.next().as_raw(),
+                )
+                .expect("row");
+        }
+        engine.flush_columnar_table("trades").expect("flush");
+    }
+    before
+}
+
+/// Wait until the background compaction folded runs of the pile that left
+/// `before` runs in L0: fewer than those and one a round. Then every row
+/// reads the pile's last round, `[tag, last]`.
+#[cfg(feature = "columnar")]
+fn compacted_trades(engine: &StorageEngine, before: usize, tag: u8, last: u8) {
+    let piled = before + usize::from(PILE_ROUNDS);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while l0_runs(engine) >= piled {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "trades of {:?} was never compacted: {} runs in L0",
+            engine.namespace(),
+            l0_runs(engine)
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let rows = engine
+        .columnar_scan("trades", engine.snapshot())
+        .expect("scan");
+    assert_eq!(rows.len(), 16);
+    assert!(
+        rows.iter().all(|(_, value)| value == &vec![tag, last]),
+        "trades of {:?} reads its last round",
+        engine.namespace()
+    );
+}
+
+/// The two write-pressure families every table has a series of.
+#[cfg(feature = "columnar")]
+const TABLE_FAMILIES: [&str; 2] = [
+    "coordinode_storage_table_backpressure_tier",
+    "coordinode_storage_table_compaction_debt_bytes",
+];
+
+/// The start of `engine`'s `trades` series in `family`: its namespace and
+/// table labels.
+#[cfg(feature = "columnar")]
+fn trades_series(engine: &StorageEngine, family: &str) -> String {
+    format!(
+        "{family}{{namespace=\"{}\",table=\"trades\"}} ",
+        engine.namespace().as_raw()
+    )
+}
+
+/// Whether `out` holds a series of `engine`'s `trades` in every family.
+#[cfg(feature = "columnar")]
+fn has_trades_series(out: &str, engine: &StorageEngine) -> bool {
+    TABLE_FAMILIES
+        .iter()
+        .all(|family| out.contains(&trades_series(engine, family)))
+}
+
+/// Whether `out` holds a series of `engine`'s `trades` in any family.
+#[cfg(feature = "columnar")]
+fn has_any_trades_series(out: &str, engine: &StorageEngine) -> bool {
+    TABLE_FAMILIES
+        .iter()
+        .any(|family| out.contains(&trades_series(engine, family)))
 }
 
 /// The write-pressure series of every table now, as an operator scrapes them.
@@ -1487,112 +1571,72 @@ fn series_until(engine: &StorageEngine, what: &str, done: impl Fn(&str) -> bool)
     }
 }
 
-/// `engine`'s `trades` table, flushed on its own by the flush manager, with
-/// every row it was filled with reading back.
-#[cfg(feature = "columnar")]
-fn assert_trades(engine: &StorageEngine, tag: u8) {
-    use lsm_tree::AbstractTree as _;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    loop {
-        let tree = engine.columnar_table_tree("trades").expect("trades");
-        if tree.table_count() > 0 {
-            break;
-        }
-        drop(tree);
-        assert!(
-            std::time::Instant::now() < deadline,
-            "trades of {:?} was never flushed",
-            engine.namespace()
-        );
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-    let rows = engine
-        .columnar_scan("trades", engine.snapshot())
-        .expect("scan");
-    assert_eq!(rows.len(), 64);
-    assert!(rows.iter().all(|(_, value)| value == &vec![tag; 1024]));
-}
-
-/// Two `STORAGE COLUMNAR` tables of one name in two namespaces each get a
-/// write-pressure series of their own, labelled by namespace and table, once
-/// the compaction monitor judges them on their own trees. The series were
-/// kept by the table's name alone, so the two tables shared one.
+/// Two `STORAGE COLUMNAR` tables of one name in two namespaces are each
+/// compacted in the background and each get series of their own in both
+/// families, labelled by namespace and table. The compaction monitor and the
+/// series kept a table by its name alone: one of the two was never compacted
+/// and they shared one series.
 #[cfg(feature = "columnar")]
 #[test]
-fn columnar_tables_of_one_name_each_have_their_own_series() {
+fn columnar_tables_of_one_name_are_each_compacted_with_their_own_series() {
     let dir = TempDir::new().expect("tmp");
-    let mut config = durable_cfg(&dir);
-    config.max_write_buffer_bytes = 16 * 1024;
-    let (deployment, oracle) = open_deployment(&config);
+    let (deployment, oracle) = open_deployment(&durable_cfg(&dir));
     let a = deployment
         .engine(deployment.create_namespace("a").expect("a"))
         .expect("bind a");
     let b = deployment
         .engine(deployment.create_namespace("b").expect("b"))
         .expect("bind b");
-    fill_trades(&a, &oracle, b'a');
-    fill_trades(&b, &oracle, b'b');
-    let series = |engine: &StorageEngine| {
-        format!(
-            "coordinode_storage_table_backpressure_tier{{namespace=\"{}\",table=\"trades\"}} ",
-            engine.namespace().as_raw()
-        )
-    };
-    let (of_a, of_b) = (series(&a), series(&b));
-    series_until(&a, "each table judged under its namespace", |out| {
-        out.contains(&of_a) && out.contains(&of_b)
+    let a_before = pile_trades(&a, &oracle, b'a', 0);
+    let b_before = pile_trades(&b, &oracle, b'b', 0);
+    compacted_trades(&a, a_before, b'a', PILE_ROUNDS - 1);
+    compacted_trades(&b, b_before, b'b', PILE_ROUNDS - 1);
+    series_until(&a, "each table's series under its namespace", |out| {
+        has_trades_series(out, &a) && has_trades_series(out, &b)
     });
-    assert_trades(&a, b'a');
-    assert_trades(&b, b'b');
 }
 
 /// Dropping one of two `STORAGE COLUMNAR` tables of one name leaves the
-/// other's series, and the table created again under the name gets a series
-/// of its own once judged, beside the other's. The series were kept by the
-/// table's name alone: the drop of one took the other's away.
+/// other's series and its compaction going; the table created again under
+/// the name is compacted afresh and gets series of its own beside the
+/// other's. The series were kept by the table's name alone, so the drop of
+/// one took the other's away.
 #[cfg(feature = "columnar")]
 #[test]
-fn a_columnar_table_dropped_leaves_the_series_of_its_namesake() {
+fn a_columnar_table_dropped_leaves_its_namesake_alone() {
     let dir = TempDir::new().expect("tmp");
-    let mut config = durable_cfg(&dir);
-    config.max_write_buffer_bytes = 16 * 1024;
-    let (deployment, oracle) = open_deployment(&config);
+    let (deployment, oracle) = open_deployment(&durable_cfg(&dir));
     let a = deployment
         .engine(deployment.create_namespace("a").expect("a"))
         .expect("bind a");
     let b = deployment
         .engine(deployment.create_namespace("b").expect("b"))
         .expect("bind b");
-    let tier_lines = |out: &str| {
-        out.lines()
-            .filter(|line| {
-                line.starts_with("coordinode_storage_table_backpressure_tier{")
-                    && line.contains("table=\"trades\"")
-            })
-            .count()
-    };
-    // b's table alone first: the one series of the name is b's.
-    fill_trades(&b, &oracle, b'b');
-    series_until(&b, "b's table judged", |out| tier_lines(out) == 1);
-    assert_trades(&b, b'b');
-    fill_trades(&a, &oracle, b'a');
-    assert_trades(&a, b'a');
+    let before = pile_trades(&b, &oracle, b'b', 0);
+    compacted_trades(&b, before, b'b', PILE_ROUNDS - 1);
+    let before = pile_trades(&a, &oracle, b'a', 0);
+    compacted_trades(&a, before, b'a', PILE_ROUNDS - 1);
+    series_until(&a, "both tables' series", |out| {
+        has_trades_series(out, &a) && has_trades_series(out, &b)
+    });
 
     a.drop_columnar_table("trades").expect("drop a's trades");
-    assert_eq!(
-        tier_lines(&table_series(&a)),
-        1,
-        "b's series stays: {}",
-        table_series(&a)
+    let out = table_series(&b);
+    assert!(
+        has_trades_series(&out, &b) && !has_any_trades_series(&out, &a),
+        "b's series alone stays: {out}"
     );
-    assert_trades(&b, b'b');
 
-    fill_trades(&a, &oracle, b'c');
-    series_until(&a, "the table created again judged beside b's", |out| {
-        tier_lines(out) == 2
+    // The table created again is compacted as a new tree, and b's goes on
+    // compacting new runs of its own.
+    let before = pile_trades(&a, &oracle, b'c', 0);
+    assert_eq!(before, 0, "the table created again starts empty");
+    compacted_trades(&a, before, b'c', PILE_ROUNDS - 1);
+    let before = pile_trades(&b, &oracle, b'b', PILE_ROUNDS);
+    compacted_trades(&b, before, b'b', 2 * PILE_ROUNDS - 1);
+    series_until(&b, "both tables' series again", |out| {
+        has_trades_series(out, &a) && has_trades_series(out, &b)
     });
-    assert_trades(&a, b'c');
-    assert_trades(&b, b'b');
 }
 
 /// A table rebuilt from a checkpoint takes the checkpoint's copy of its own
