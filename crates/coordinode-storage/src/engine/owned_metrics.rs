@@ -136,6 +136,7 @@ fn push_family<'a>(
     label: &str,
     samples: impl Iterator<Item = (Option<NamespaceId>, &'a str, u64)>,
 ) {
+    use core::fmt::Write as _;
     let mut samples = samples.peekable();
     if samples.peek().is_none() {
         return;
@@ -151,35 +152,14 @@ fn push_family<'a>(
         out.push_str(name);
         out.push('{');
         if let Some(namespace) = namespace {
-            out.push_str("namespace=\"");
-            push_decimal(out, namespace.as_raw());
-            out.push_str("\",");
+            // Writing to a String cannot fail.
+            let _ = write!(out, "namespace=\"{}\",", namespace.as_raw());
         }
         out.push_str(label);
         out.push_str("=\"");
         push_label_value(out, value_of_label);
-        out.push_str("\"} ");
-        push_decimal(out, value);
-        out.push('\n');
-    }
-}
-
-/// Append `n` in decimal.
-fn push_decimal(out: &mut String, mut n: u64) {
-    // u64::MAX has 20 digits.
-    let mut digits = [0u8; 20];
-    let mut at = digits.len();
-    loop {
-        at -= 1;
-        // A digit, below 10.
-        digits[at] = b'0' + (n % 10) as u8;
-        n /= 10;
-        if n == 0 {
-            break;
-        }
-    }
-    for &digit in &digits[at..] {
-        out.push(char::from(digit));
+        // Writing to a String cannot fail.
+        let _ = writeln!(out, "\"}} {value}");
     }
 }
 
