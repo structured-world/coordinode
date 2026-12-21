@@ -1877,45 +1877,20 @@ pub(crate) async fn serve(
     // reports itself ready, and stops with the gRPC port within the drain
     // window both count from the stop.
     #[cfg(feature = "rest-proxy")]
-    let rest_serving = {
-        // Outermost first: the gate, the timeout's status, the optional
-        // timeout over services whose error is already boxed, the optional
-        // cap on calls in flight (shared by every REST call, as one channel
-        // to the gRPC port shared it), the node layer, the services.
-        let upstream = tower::ServiceBuilder::new()
-            .layer_fn(rest::TranscodedOnly::new)
-            .map_err(rest::timeout_status as fn(tower::BoxError) -> tower::BoxError)
-            .option_layer(request_timeout_secs.map(|secs| {
-                tower::timeout::TimeoutLayer::new(std::time::Duration::from_secs(secs))
-            }))
-            .map_err(rest::never as fn(std::convert::Infallible) -> tower::BoxError)
-            .option_layer(max_connections.map(tower::limit::ConcurrencyLimitLayer::new))
-            .layer(node_info)
-            .service(rest_routes.prepare());
+    let rest_serving = rest::RestPort {
+        listener: rest_listener,
+        proxy: rest_proxy,
+        routes: rest_routes,
+        node_info,
+        request_timeout_secs,
+        max_connections,
         // The client profile of the gRPC port, with the very client
         // verifier, offering HTTP/1.1 beside HTTP/2.
-        let tls = client_tls.map(|tls| tls.rest);
-        info!(tls = tls.is_some(), "REST port serving");
-        // The drain is the window below, counted from the stop.
-        let mut options = structured_proxy::ServeOptions::new().drain_timeout(None);
-        if let Some(config) = tls {
-            options = options.tls(config);
-        }
-        let service = rest_proxy
-            .service(upstream)
-            .map_err(|e| format!("REST proxy: {e}"))?;
-        let mut stop = stopping_rx.clone();
-        let stopped = async move {
-            if stop.wait_for(|stopping| *stopping).await.is_err() {
-                tracing::debug!("the stop's sender is gone; the REST port stops");
-            }
-        };
-        tokio::spawn(drain_within(
-            structured_proxy::serve_with_shutdown(rest_listener, service, options, stopped),
-            stopping_rx.clone(),
-            grace,
-        ))
-    };
+        tls: client_tls.map(|tls| tls.rest),
+        stopping: stopping_rx.clone(),
+        grace,
+    }
+    .spawn()?;
 
     // The listener is bound and every service registered: connections that
     // arrive now are accepted as soon as the server below starts polling.
