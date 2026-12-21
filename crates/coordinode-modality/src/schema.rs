@@ -548,6 +548,31 @@ impl<'a> LocalSchemaStore<'a> {
             .ok_or_else(undecodable)
     }
 
+    /// The binding the commit at `commit_ts` gave label name `name`, read
+    /// from the name's history at exactly that commit; `None` when that
+    /// commit bound no such name, never an earlier binding in its place.
+    ///
+    /// # Errors
+    ///
+    /// A storage failure, or a history record that does not decode.
+    pub fn binding_written_by(
+        &self,
+        name: &str,
+        commit_ts: u64,
+    ) -> StoreResult<Option<LabelBinding>> {
+        let mut key = encode_label_binding_history_prefix(name);
+        key.extend_from_slice(&commit_ts.to_be_bytes());
+        let Some(value) = self.engine.get(Partition::Schema, &key)? else {
+            return Ok(None);
+        };
+        LabelBinding::decode(&value)
+            .map(Some)
+            .ok_or_else(|| StoreError::Decode {
+                kind: "label binding history",
+                message: format!("the binding of '{name}' at {commit_ts} does not decode"),
+            })
+    }
+
     /// The definition label name `name` was bound to at system time
     /// `known_at`, read from its binding history and the revision that names:
     /// `None` when the name was bound to no definition then (an implicit or

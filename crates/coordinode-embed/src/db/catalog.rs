@@ -154,10 +154,32 @@ impl Database {
                 {
                     self.engine.sync_applied()?;
                 }
-                Ok(LocalSchemaStore::new(&self.engine)
-                    .load_label(&name)
+                // The proof's conclusion, the activation and the name's
+                // binding history commit together: the revision this
+                // publication put in force is the one the name was bound to
+                // by that commit, whatever a view or a later change shows.
+                // The activation is done: a missing record of it is a broken
+                // catalog, not a refusal that changed nothing.
+                let broken = |what: &str| -> DatabaseError {
+                    ExecutionError::from(coordinode_modality::StoreError::Invariant(format!(
+                        "the definition of :{name} was put in force, but {what}"
+                    )))
+                    .into()
+                };
+                let concluded = self
+                    .engine
+                    .record_version(
+                        coordinode_storage::engine::partition::Partition::Schema,
+                        &coordinode_modality::LabelCertificationRecord::key_of(operation),
+                    )?
+                    .ok_or_else(|| broken("its certification has no record"))?;
+                let revision = LocalSchemaStore::new(&self.engine)
+                    .binding_written_by(&name, concluded)
                     .map_err(ExecutionError::from)?
-                    .map_or_else(|| only_revision(&published), |s| s.schema_revision))
+                    .map(|binding| binding.declared_revision())
+                    .filter(|&revision| revision != 0)
+                    .ok_or_else(|| broken("its certification's commit declared no revision"))?;
+                Ok(revision)
             }
             Some(IndexBuildOutcome::Failed(BuildError::Other(reason))) => {
                 Err(ExecutionError::SchemaViolation(reason).into())
