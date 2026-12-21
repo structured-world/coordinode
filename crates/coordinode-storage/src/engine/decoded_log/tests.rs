@@ -1096,6 +1096,51 @@ fn a_page_published_after_the_target_dropped_is_not_held() {
     );
 }
 
+/// The target dropping to zero after a fill read the old one and before it
+/// took the room against it leaves nothing held once the reader lets go: the
+/// reader gets its entries and next position, and nothing stays charged
+/// after, with no later trim or read. A trim that found nothing above the
+/// new target left the fill keeping, its take then succeeded against the old
+/// target, and the page it published stayed held.
+#[test]
+fn a_fill_taking_room_against_a_target_just_dropped_keeps_nothing() {
+    let data = tempfile::tempdir().unwrap();
+    let logs = tempfile::tempdir().unwrap();
+    let engine = Arc::new(open_engine(data.path()));
+    let mut log = log_of(&engine, logs.path(), 100);
+    append(&mut log, 0..10, 1_000);
+    let dirs = vec![logs.path().to_path_buf()];
+    let decoded = engine.decoded_log(&dirs, None);
+    decoded.memory.after_next_target_read({
+        let engine = Arc::clone(&engine);
+        move || engine.set_change_feed_cache_bytes(0)
+    });
+
+    let budget = QueryBudget::new(64 << 20);
+    let mut charge = budget.empty_charge();
+    let mut reader = super::Reader {
+        budget: &budget,
+        charge: &mut charge,
+    };
+    let (entries, next) = decoded.read(&engine, 0, 10, 10, &mut reader).expect("read");
+    assert_eq!(next, 10);
+    assert_eq!(
+        entries
+            .iter()
+            .flat_map(|entry| entry.units.iter().map(|unit| unit.commit_ts))
+            .collect::<Vec<_>>(),
+        (0..10).map(|i| 1_000 + i).collect::<Vec<_>>()
+    );
+    assert_eq!(engine.change_feed_cache_bytes().0, 0, "the target dropped");
+    drop(entries);
+    drop(charge);
+    assert_eq!(
+        engine.change_feed_cache_bytes().1,
+        0,
+        "nothing stays charged once the reader lets go"
+    );
+}
+
 /// The target dropping to zero while a selection of a followed interest is
 /// made and not yet kept leaves nothing of it held once the read is done,
 /// while its follower still lives: the reader receives what a reader alone

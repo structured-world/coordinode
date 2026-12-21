@@ -55,6 +55,10 @@ pub const DEFAULT_DECODED_BYTES: usize = 64 << 20;
 pub(crate) struct DecodedMemory {
     target: AtomicUsize,
     held: AtomicUsize,
+    /// Run once a fill taking the room has read the target and before it
+    /// takes: what happens to the target in between.
+    #[cfg(test)]
+    after_target_read: LateHook,
 }
 
 impl DecodedMemory {
@@ -63,7 +67,16 @@ impl DecodedMemory {
         Arc::new(Self {
             target: AtomicUsize::new(target),
             held: AtomicUsize::new(0),
+            #[cfg(test)]
+            after_target_read: LateHook::default(),
         })
+    }
+
+    /// Run `late` once the next fill taking the room has read the target,
+    /// before it takes.
+    #[cfg(test)]
+    fn after_next_target_read(&self, late: impl FnOnce() + Send + 'static) {
+        *self.after_target_read.0.lock() = Some(Box::new(late));
     }
 
     /// Change the target; what is held above it is let go as room is needed.
@@ -108,6 +121,10 @@ impl DecodedMemory {
             .held
             .try_update(Ordering::AcqRel, Ordering::Acquire, |held| {
                 let target = self.target();
+                #[cfg(test)]
+                if let Some(late) = self.after_target_read.0.lock().take() {
+                    late();
+                }
                 room = target.checked_sub(held).filter(|room| *room >= needed)?;
                 Some(target)
             });
