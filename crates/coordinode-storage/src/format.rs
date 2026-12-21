@@ -446,7 +446,7 @@ fn examine<'d>(
 }
 
 /// Whether an open of the store `config` names would get past every check
-/// it makes before it writes ([`examine`]): its restore claims, its engine
+/// it makes before it writes: its restore claims, its engine
 /// format and revisions, the placement of its trees, and its temporal
 /// layout. Reads only, writes nothing, records nothing: what a tool that
 /// reports on a stopped server's directories asks. A directory an open
