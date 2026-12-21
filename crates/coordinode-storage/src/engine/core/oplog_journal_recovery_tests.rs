@@ -14,6 +14,7 @@ use std::sync::Arc;
 
 use coordinode_core::txn::proposal::{Mutation, PartitionId};
 use coordinode_core::txn::timestamp::TimestampOracle;
+use lsm_tree::AbstractTree;
 use tempfile::TempDir;
 
 use super::{CrashKind, Deployment, LocalSync, LocalWrite, StorageEngine};
@@ -1086,7 +1087,6 @@ fn folded_coverage_survives_a_crash_and_later_entries_replay_once() {
 /// Every partition tree of `engine` holds no table: nothing it applied has
 /// been written to disk outside the journal.
 fn holds_no_table(engine: &StorageEngine) -> bool {
-    use lsm_tree::AbstractTree;
     Partition::all()
         .iter()
         .all(|&part| engine.tree(part).expect("tree").table_count() == 0)
@@ -1148,7 +1148,6 @@ fn entries_replayed_at_open_stay_in_the_journal() {
 /// table for every other partition.
 #[test]
 fn a_persist_writes_tables_only_for_trees_that_took_writes() {
-    use lsm_tree::AbstractTree;
     let rig = PowerRig::new();
     let (engine, oracle) = rig.open();
     let tables = |engine: &StorageEngine| -> Vec<usize> {
@@ -1191,7 +1190,6 @@ fn a_persist_writes_tables_only_for_trees_that_took_writes() {
 /// purged journal with every commit once.
 #[test]
 fn a_routine_fold_writes_only_the_trees_its_entries_reached() {
-    use lsm_tree::AbstractTree;
     let rig = PowerRig::new();
     let mut config = rig.config();
     config.oplog_segment_max_entries = 512;
@@ -1455,7 +1453,6 @@ fn a_tree_flush_syncs_the_member_local_journal_first() {
 /// journal with every record.
 #[test]
 fn a_compaction_shortens_the_member_local_journal_and_keeps_every_record() {
-    use lsm_tree::AbstractTree;
     let rig = PowerRig::new();
     let mut config = rig.config();
     config.oplog_segment_max_entries = 256;
@@ -3151,6 +3148,7 @@ mod derived {
         DerivedIndexWork, DerivedSource, IndexBinding, Mutation, PartitionId,
     };
     use coordinode_core::txn::timestamp::TimestampOracle;
+    use lsm_tree::AbstractTree;
     use std::sync::Arc;
     use tempfile::TempDir;
 

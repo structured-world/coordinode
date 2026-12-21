@@ -9,6 +9,7 @@ use crate::engine::partition::Partition;
 use crate::error::{StorageError, StorageResult};
 use coordinode_core::txn::proposal::{Mutation, PartitionId};
 use coordinode_core::txn::timestamp::{Timestamp, TimestampOracle};
+use lsm_tree::AbstractTree;
 use std::time::Duration;
 use tempfile::TempDir;
 
