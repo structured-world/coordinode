@@ -815,39 +815,17 @@ impl PendingCommits {
         // cancellation are checked on every pass, the last one included,
         // under the lock the admission is taken in.
         let outcome = loop {
-            if let Some(stop) = stop
-                && let Err(stopped) = stop.check()
-            {
-                break Err(Refusal::Stopped(stopped));
+            if let Some(stopped) = Self::stopped(stop) {
+                break Err(stopped);
             }
             // Behind another waiter: no reservation of its own until that one
             // is gone, so it does not jump the queue. Holding one, no other
             // waiter collides with it: a waiter reserves only when none does.
-            let behind = if in_turn && reservation.is_none() {
-                Self::refuse_reserved(&table, &candidate).err()
-            } else {
-                None
-            };
-            if behind.is_none() {
+            if Self::behind_waiter(&table, &candidate, in_turn, reservation).is_none() {
                 if Self::overlap(&table, &candidate).is_none() {
                     break Ok(());
                 }
-                if reservation.is_none() {
-                    let id = self
-                        .next_id
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    table.reserved.insert(
-                        id,
-                        Admitted {
-                            commit_ts: 0,
-                            owner: candidate.owner,
-                            footprint: candidate.footprint,
-                            scope: candidate.scope.clone(),
-                            guards: candidate.guards.clone(),
-                        },
-                    );
-                    reservation = Some(id);
-                }
+                reservation.get_or_insert_with(|| self.reserve(&mut table, &candidate));
             }
             let wait = self
                 .next_id
@@ -867,27 +845,14 @@ impl PendingCommits {
             after_wake(&mut table);
             // The command's own stop first: resumed past both its deadline
             // and the wait's, it ends with its own reason.
-            if let Some(stop) = stop
-                && let Err(stopped) = stop.check()
-            {
-                break Err(Refusal::Stopped(stopped));
+            if let Some(stopped) = Self::stopped(stop) {
+                break Err(stopped);
             }
-            if timed_out && Instant::now() >= deadline {
-                let still = if in_turn && reservation.is_none() {
-                    Self::refuse_reserved(&table, &candidate).err()
-                } else {
-                    None
-                };
-                if let Some(refusal) = still.or_else(|| Self::overlap(&table, &candidate)) {
-                    // In turn, the commit was never refused by the holder or
-                    // the waiter ahead: it ran out of the time it was given
-                    // to wait for them, which is its deadline, not a conflict.
-                    break Err(if in_turn {
-                        Refusal::Stopped(BudgetStop::Deadline)
-                    } else {
-                        refusal
-                    });
-                }
+            if timed_out
+                && Instant::now() >= deadline
+                && let Some(refusal) = Self::expired(&table, &candidate, in_turn, reservation)
+            {
+                break Err(refusal);
             }
         };
         if let Some(id) = reservation {
@@ -900,6 +865,71 @@ impl PendingCommits {
             self.wake_all(table);
         }
         admitted
+    }
+
+    /// The reservation of another waiter that a waiter in turn without one
+    /// of its own stands behind on `candidate`'s keys, as its refusal; none
+    /// for a waiter not in turn or holding its reservation.
+    fn behind_waiter(
+        table: &Table,
+        candidate: &Admitted,
+        in_turn: bool,
+        reservation: Option<u64>,
+    ) -> Option<Refusal> {
+        if in_turn && reservation.is_none() {
+            Self::refuse_reserved(table, candidate).err()
+        } else {
+            None
+        }
+    }
+
+    /// The refusal of a command whose own deadline passed or that was
+    /// cancelled, if it was.
+    fn stopped(stop: Option<&QueryBudget>) -> Option<Refusal> {
+        if let Some(stop) = stop
+            && let Err(stopped) = stop.check()
+        {
+            return Some(Refusal::Stopped(stopped));
+        }
+        None
+    }
+
+    /// How a wait that reached its deadline ends, if `candidate` still waits
+    /// behind another waiter or a commit on its keys: in turn, the commit was
+    /// never refused by the holder or the waiter ahead; it ran out of the
+    /// time it was given to wait for them, which is its deadline, not a
+    /// conflict.
+    fn expired(
+        table: &Table,
+        candidate: &Admitted,
+        in_turn: bool,
+        reservation: Option<u64>,
+    ) -> Option<Refusal> {
+        let still = Self::behind_waiter(table, candidate, in_turn, reservation)
+            .or_else(|| Self::overlap(table, candidate))?;
+        Some(if in_turn {
+            Refusal::Stopped(BudgetStop::Deadline)
+        } else {
+            still
+        })
+    }
+
+    /// Reserve `candidate`'s keys for a waiter in `table`, under a new id.
+    fn reserve(&self, table: &mut Table, candidate: &Admitted) -> u64 {
+        let id = self
+            .next_id
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        table.reserved.insert(
+            id,
+            Admitted {
+                commit_ts: 0,
+                owner: candidate.owner,
+                footprint: candidate.footprint,
+                scope: candidate.scope.clone(),
+                guards: candidate.guards.clone(),
+            },
+        );
+        id
     }
 
     /// Register `candidate` under a freshly allocated timestamp.
