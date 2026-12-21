@@ -548,82 +548,7 @@ impl AppliedFeed {
     fn stage_entry(&self, index: u64, commit_ts: u64, mutations: &[Mutation]) -> StagedApply {
         let mut staged = StagedApply::default();
         for subscriber in self.subscribers.read().iter() {
-            let mut keys = Vec::new();
-            let mut replaced = false;
-            // The namespace the mutations from here on write: the last
-            // marker's. A deployment partition's tree is the system set's
-            // whatever marker precedes it.
-            let mut namespace: Option<NamespaceId> = None;
-            let follows = |part: Partition, namespace: Option<NamespaceId>| {
-                follows_tree(subscriber.tree, part, namespace)
-            };
-            for mutation in mutations {
-                match mutation {
-                    Mutation::Namespace(id) => namespace = Some(*id),
-                    // An engine-reserved key is the engine's own bookkeeping
-                    // (the closure ledger): no consumer reads it.
-                    Mutation::Put { partition, key, .. }
-                    | Mutation::Delete { partition, key }
-                    | Mutation::Merge { partition, key, .. } => {
-                        let part = Partition::from(*partition);
-                        // A follower of node rows follows the versions of
-                        // temporal nodes too, kept in their timeline.
-                        let node_row = part == Partition::NodeHistory
-                            && Partition::of_node_row(key) == part
-                            && follows(Partition::Node, namespace);
-                        if (follows(part, namespace) || node_row)
-                            && !crate::engine::coverage::is_reserved(key)
-                        {
-                            keys.push(key.clone());
-                        }
-                    }
-                    Mutation::RemoveRange { partition, .. } => {
-                        if follows(Partition::from(*partition), namespace) {
-                            replaced = true;
-                        }
-                    }
-                    // A conditional registry write names the keys it may
-                    // write: a follower rereads those, and finds them changed
-                    // or not as the condition decided.
-                    Mutation::Command(
-                        coordinode_core::txn::proposal::MetadataCommand::ConditionalRegistryWrite {
-                            put,
-                            ..
-                        },
-                    ) => {
-                        if follows(Partition::Registry, namespace) {
-                            keys.extend(put.iter().map(|(key, _)| key.clone()));
-                        }
-                    }
-                    // The keys any other command writes are decided as it
-                    // applies and are not in the entry, so a follower of its
-                    // partition rereads.
-                    Mutation::Command(command) => {
-                        if follows(Partition::from(command.partition()), namespace) {
-                            replaced = true;
-                        }
-                    }
-                    Mutation::Operation(_) => {
-                        if follows(Partition::Deployment, namespace) {
-                            replaced = true;
-                        }
-                    }
-                    // Derived entry keys are likewise decided as the unit
-                    // applies, so an index-partition follower rereads.
-                    Mutation::Derive(_) => {
-                        if follows(Partition::Idx, namespace) {
-                            replaced = true;
-                        }
-                    }
-                    // Writes nothing: the keys it names are written by the
-                    // unit's own row changes, staged above.
-                    Mutation::Effects(_) => {}
-                    // Writes nothing. A unit its principal may not write
-                    // applies nothing; a follower that rereads the keys
-                    // staged above finds them unchanged.
-                    Mutation::Actor(_) => {}
-                }
-            }
+            let EntryEffect { keys, replaced } = entry_effect(subscriber.tree, mutations);
             let seq = if replaced {
                 stage(subscriber, |_| AppliedEvent::Replaced)
             } else if !keys.is_empty() {
@@ -641,6 +566,87 @@ impl AppliedFeed {
         }
         staged
     }
+}
+
+/// What an entry's mutations change in one followed tree.
+struct EntryEffect {
+    /// The keys of the tree the entry names, in the entry's order.
+    keys: Vec<Vec<u8>>,
+    /// The entry changes the tree in a way its keys do not name, so its
+    /// follower rereads it whole.
+    replaced: bool,
+}
+
+/// What `mutations` of one entry change in `tree`.
+fn entry_effect(tree: TreeId, mutations: &[Mutation]) -> EntryEffect {
+    let mut keys = Vec::new();
+    let mut replaced = false;
+    // The namespace the mutations from here on write: the last marker's. A
+    // deployment partition's tree is the system set's whatever marker
+    // precedes it.
+    let mut namespace: Option<NamespaceId> = None;
+    let follows =
+        |part: Partition, namespace: Option<NamespaceId>| follows_tree(tree, part, namespace);
+    for mutation in mutations {
+        match mutation {
+            Mutation::Namespace(id) => namespace = Some(*id),
+            // An engine-reserved key is the engine's own bookkeeping (the
+            // closure ledger): no consumer reads it.
+            Mutation::Put { partition, key, .. }
+            | Mutation::Delete { partition, key }
+            | Mutation::Merge { partition, key, .. } => {
+                let part = Partition::from(*partition);
+                // A follower of node rows follows the versions of temporal
+                // nodes too, kept in their timeline.
+                let node_row = part == Partition::NodeHistory
+                    && Partition::of_node_row(key) == part
+                    && follows(Partition::Node, namespace);
+                if (follows(part, namespace) || node_row)
+                    && !crate::engine::coverage::is_reserved(key)
+                {
+                    keys.push(key.clone());
+                }
+            }
+            Mutation::RemoveRange { partition, .. } => {
+                replaced |= follows(Partition::from(*partition), namespace);
+            }
+            // A conditional registry write names the keys it may write: a
+            // follower rereads those, and finds them changed or not as the
+            // condition decided.
+            Mutation::Command(
+                coordinode_core::txn::proposal::MetadataCommand::ConditionalRegistryWrite {
+                    put,
+                    ..
+                },
+            ) => {
+                if follows(Partition::Registry, namespace) {
+                    keys.extend(put.iter().map(|(key, _)| key.clone()));
+                }
+            }
+            // The keys any other command writes are decided as it applies
+            // and are not in the entry, so a follower of its partition
+            // rereads.
+            Mutation::Command(command) => {
+                replaced |= follows(Partition::from(command.partition()), namespace);
+            }
+            Mutation::Operation(_) => {
+                replaced |= follows(Partition::Deployment, namespace);
+            }
+            // Derived entry keys are likewise decided as the unit applies, so
+            // an index-partition follower rereads.
+            Mutation::Derive(_) => {
+                replaced |= follows(Partition::Idx, namespace);
+            }
+            // Writes nothing: the keys it names are written by the unit's own
+            // row changes, staged above.
+            Mutation::Effects(_) => {}
+            // Writes nothing. A unit its principal may not write applies
+            // nothing; a follower that rereads the keys staged above finds
+            // them unchanged.
+            Mutation::Actor(_) => {}
+        }
+    }
+    EntryEffect { keys, replaced }
 }
 
 /// Whether a write to `part`, under the namespace marker `namespace`, lands
