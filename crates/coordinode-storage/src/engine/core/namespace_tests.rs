@@ -1587,6 +1587,15 @@ fn columnar_tables_of_one_name_are_each_compacted_with_their_own_series() {
     let b = deployment
         .engine(deployment.create_namespace("b").expect("b"))
         .expect("bind b");
+    // Both tables live before either is piled: the monitors see two tables
+    // of the name from their first pass.
+    for engine in [&a, &b] {
+        drop(
+            engine
+                .create_columnar_table("trades")
+                .expect("create trades"),
+        );
+    }
     let a_before = pile_trades(&a, &oracle, b'a', 0);
     let b_before = pile_trades(&b, &oracle, b'b', 0);
     compacted_trades(&a, a_before, b'a', PILE_ROUNDS - 1);
