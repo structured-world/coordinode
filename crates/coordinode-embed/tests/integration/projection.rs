@@ -126,34 +126,25 @@ fn effects_and_progress_commit_together_and_once() {
     assert_eq!(progress.applied, start);
 
     let applied = dst.apply_changes("people", &batch, mirror).expect("apply");
-    // The first read after the apply, as a host's next read would be: nothing
-    // else touches the database in between.
-    let found = seen(&mut dst);
-    assert_eq!(applied.applied, batch.cursor);
-    assert_eq!(applied.received, batch.cursor);
-    assert!(!applied.has_staged());
-    // The progress as stored, read back.
-    let stored = dst
-        .projection_progress("people")
-        .expect("read")
-        .expect("kept");
-    assert_eq!(stored.applied, batch.cursor, "the stored progress");
-    assert_eq!(stored.received, batch.cursor, "the stored progress");
-    if found != 2 {
-        // What tells a lost effect from a read that misses it. A lookup by
-        // key and a scan by label can both go through the label's lookup, so
-        // the node records themselves are read too, at the very snapshot the
-        // match by label read, in a store that held no node before the apply,
-        // beside a match that names no label.
-        use coordinode_storage::engine::partition::Partition;
-        let options = coordinode_embed::db::StatementOptions::default();
-        let (labelled, hold) = dst
-            .execute_cypher_shared_held("MATCH (s:Seen) RETURN s.key AS key", None, None, &options)
-            .expect("the Seen nodes, held");
-        let snapshot = hold.snapshot();
-        // Each record read whole, its value included: a count of the scan's
-        // guards alone would not show the read.
-        let records: Option<Vec<Result<usize, String>>> = snapshot.map(|snapshot| {
+    // The first read after the apply, as a host's next read would be, with
+    // the ordinary statement defaults: nothing else touches the database in
+    // between. Its snapshot is held so that, if it misses an effect, the node
+    // records are read at exactly that snapshot.
+    let options = coordinode_embed::db::StatementOptions::default();
+    let (first, first_hold) = dst
+        .execute_cypher_shared_held("MATCH (s:Seen) RETURN s", None, None, &options)
+        .expect("the first read after the apply");
+    let found = first.rows.len();
+    let first_snapshot = first_hold.snapshot();
+    // The node records at the first read's own snapshot, before any other
+    // query, each read whole with its value: a lost effect leaves none, a
+    // read that missed one leaves both. The store held no node before the
+    // apply. Read only when the first read missed something.
+    let records: Option<Vec<Result<usize, String>>> = (found != 2)
+        .then_some(first_snapshot)
+        .flatten()
+        .map(|snapshot| {
+            use coordinode_storage::engine::partition::Partition;
             dst.engine()
                 .prefix_scan_at(Partition::Node, &[], snapshot)
                 .expect("a scan of the node records")
@@ -165,7 +156,25 @@ fn effects_and_progress_commit_together_and_once() {
                 })
                 .collect()
         });
-        drop(hold);
+    drop(first_hold);
+    assert_eq!(applied.applied, batch.cursor);
+    assert_eq!(applied.received, batch.cursor);
+    assert!(!applied.has_staged());
+    // The progress as stored, read back.
+    let stored = dst
+        .projection_progress("people")
+        .expect("read")
+        .expect("kept");
+    assert_eq!(stored.applied, batch.cursor, "the stored progress");
+    assert_eq!(stored.received, batch.cursor, "the stored progress");
+    if found != 2 {
+        // What else tells a lost effect from a read that misses it, read
+        // after the records above: a match by label now, one without a label
+        // (a lookup by key and a scan by label can both go through the
+        // label's lookup), and each key.
+        let labelled = dst
+            .execute_cypher("MATCH (s:Seen) RETURN s.key AS key")
+            .expect("the Seen nodes now");
         let (unlabelled, unlabelled_hold) = dst
             .execute_cypher_shared_held("MATCH (s) RETURN s", None, None, &options)
             .expect("every node, held");
@@ -182,10 +191,10 @@ fn effects_and_progress_commit_together_and_once() {
             })
             .collect();
         panic!(
-            "{found} Seen nodes on the first read after the apply; at snapshot {snapshot:?} \
-             by label {:?} and node records (value bytes) {records:?}; without a label at \
-             snapshot {unlabelled_at:?}: {} nodes; by key {by_key:?}",
-            labelled.rows,
+            "{found} Seen nodes on the first read after the apply, at snapshot \
+             {first_snapshot:?}, whose node records (value bytes) are {records:?}; by label now \
+             {labelled:?}; without a label at snapshot {unlabelled_at:?}: {} nodes; by key \
+             {by_key:?}",
             unlabelled.rows.len(),
         );
     }
