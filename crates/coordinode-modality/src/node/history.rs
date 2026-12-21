@@ -149,35 +149,69 @@ pub(crate) fn relayout(
     node_id: NodeId,
     target: HistoryLayout,
 ) -> StoreResult<usize> {
+    let held = read_held(txn, shard_id, node_id)?;
+    let mut relayout = Relayout {
+        shard_id,
+        node_id,
+        target,
+        moved: std::collections::BTreeSet::new(),
+        kept_blocks: std::collections::BTreeSet::new(),
+    };
+    if target.uses_blocks() {
+        // Per asserting commit, its assertions in valid start order.
+        let mut by_commit: BTreeMap<u64, Vec<&Held>> = BTreeMap::new();
+        for h in &held {
+            by_commit.entry(h.commit).or_default().push(h);
+        }
+        for (commit, assertions) in by_commit {
+            relayout.rebuild_commit(txn, commit, &assertions)?;
+        }
+    } else {
+        relayout.write_time_records(txn, &held)?;
+    }
+    relayout.drop_unnamed(txn, &held)?;
+    Ok(relayout.moved.len())
+}
+
+/// An assertion of a node's history, as a relayout reads it: its key, its
+/// directory value and its state.
+struct Held {
+    valid_from: i64,
+    commit: u64,
+    value: DirectoryValue,
+    state: Asserted,
+}
+
+/// A history that does not decode.
+fn undecodable_history(message: &str) -> StoreError {
+    StoreError::Decode {
+        kind: "node history",
+        message: message.to_owned(),
+    }
+}
+
+/// Every assertion of `node_id`'s history at `txn`'s snapshot, with its
+/// directory value and its state.
+fn read_held(txn: &mut Transaction, shard_id: u16, node_id: NodeId) -> StoreResult<Vec<Held>> {
     let Some(view) = txn.snapshot() else {
         return Err(StoreError::Invariant(
             "a history relayout reads the history at no snapshot".into(),
         ));
     };
-    let undecodable = |message: &str| StoreError::Decode {
-        kind: "node history",
-        message: message.to_owned(),
-    };
-    // Every assertion of the node, its directory value and its state.
     let rows = txn.prefix_scan(
         Partition::NodeHistory,
         &coordinode_core::graph::node::node_history_id_prefix(shard_id, node_id),
     )?;
     let budget = coordinode_core::budget::QueryBudget::new(u64::MAX);
     let mut reader = BlockReader::new(txn.engine(), view, &budget);
-    struct Held {
-        valid_from: i64,
-        commit: u64,
-        value: DirectoryValue,
-        state: Asserted,
-    }
     let mut held = Vec::with_capacity(rows.len());
     for (key, value) in rows {
         let id = coordinode_core::graph::node::decode_node_history_key(&key)
             .filter(|id| id.shard_id == shard_id && id.node_id == node_id)
-            .ok_or_else(|| undecodable("a key under a history names no assertion of it"))?;
+            .ok_or_else(|| undecodable_history("a key under a history names no assertion of it"))?;
         let state = reader.resolve(shard_id, node_id, id.valid_from, id.commit, &value)?;
-        let value = DirectoryValue::decode(&value).map_err(|e| undecodable(&e.to_string()))?;
+        let value =
+            DirectoryValue::decode(&value).map_err(|e| undecodable_history(&e.to_string()))?;
         held.push(Held {
             valid_from: id.valid_from,
             commit: id.commit,
@@ -185,11 +219,57 @@ pub(crate) fn relayout(
             state,
         });
     }
-    drop(reader);
+    Ok(held)
+}
 
-    let in_target = |value: &DirectoryValue| {
+/// Fill blocks with `assertions` of one commit in their order, a new part
+/// when one is full. The parts, and where each assertion landed: its valid
+/// start, part and entry.
+fn fill_blocks(assertions: &[&Held]) -> StoreResult<(Vec<BlockBuilder>, Vec<(i64, u16, u16)>)> {
+    let mut parts: Vec<BlockBuilder> = vec![BlockBuilder::new(BlockLimits::DEFAULT)];
+    let mut directory = Vec::with_capacity(assertions.len());
+    for h in assertions {
+        let push = |builder: &mut BlockBuilder| match &h.state {
+            Asserted::State(bounds, record) => {
+                builder.push_state(h.valid_from, None, record, *bounds)
+            }
+            Asserted::Removed => builder.push_removed(h.valid_from, None),
+        };
+        let last = parts.len() - 1;
+        match push(&mut parts[last]) {
+            Err(BlockError::Full) if !parts[last].is_empty() => {
+                parts.push(BlockBuilder::new(BlockLimits::DEFAULT));
+                let last = parts.len() - 1;
+                push(&mut parts[last]).map_err(block_failure)?;
+            }
+            other => other.map_err(block_failure)?,
+        }
+        let last = parts.len() - 1;
+        let part = u16::try_from(last).map_err(|_| block_failure(BlockError::Full))?;
+        let entry =
+            u16::try_from(parts[last].len() - 1).map_err(|_| block_failure(BlockError::Full))?;
+        directory.push((h.valid_from, part, entry));
+    }
+    Ok((parts, directory))
+}
+
+/// One relayout of a node's history into `target`.
+struct Relayout {
+    shard_id: u16,
+    node_id: NodeId,
+    target: HistoryLayout,
+    /// The assertions, by valid start and commit, whose placement changed.
+    moved: std::collections::BTreeSet<(i64, u64)>,
+    /// The blocks every assertion names once moved, to keep.
+    kept_blocks: std::collections::BTreeSet<(u16, u64)>,
+}
+
+impl Relayout {
+    /// Whether an assertion whose directory value is `value` already lives
+    /// where the target keeps states.
+    fn placed(&self, value: &DirectoryValue) -> bool {
         matches!(
-            (target.uses_blocks(), value),
+            (self.target.uses_blocks(), value),
             (
                 true,
                 DirectoryValue::Block {
@@ -198,79 +278,61 @@ pub(crate) fn relayout(
                 },
             ) | (false, DirectoryValue::Time)
         )
-    };
-    // The assertions, by valid start and commit, whose placement changed.
-    let mut moved: std::collections::BTreeSet<(i64, u64)> = std::collections::BTreeSet::new();
-    // The blocks every assertion names once moved, to keep.
-    let mut kept_blocks: std::collections::BTreeSet<(u16, u64)> = std::collections::BTreeSet::new();
-    if target.uses_blocks() {
-        // Per asserting commit, its assertions in valid start order.
-        let mut by_commit: BTreeMap<u64, Vec<&Held>> = BTreeMap::new();
-        for h in &held {
-            by_commit.entry(h.commit).or_default().push(h);
+    }
+
+    /// Rebuild the blocks of `commit` from its `assertions`, as that commit
+    /// would have written them, unless every one of them is in its own
+    /// generation's blocks already.
+    fn rebuild_commit(
+        &mut self,
+        txn: &mut Transaction,
+        commit: u64,
+        assertions: &[&Held],
+    ) -> StoreResult<()> {
+        if assertions.iter().all(|h| self.placed(&h.value)) {
+            for h in assertions {
+                if let DirectoryValue::Block { part, .. } = h.value {
+                    self.kept_blocks.insert((part, commit));
+                }
+            }
+            return Ok(());
         }
-        for (commit, assertions) in by_commit {
-            if assertions.iter().all(|h| in_target(&h.value)) {
-                for h in &assertions {
-                    if let DirectoryValue::Block { part, .. } = h.value {
-                        kept_blocks.insert((part, commit));
-                    }
-                }
-                continue;
-            }
-            let mut parts: Vec<BlockBuilder> = vec![BlockBuilder::new(BlockLimits::DEFAULT)];
-            let mut directory = Vec::with_capacity(assertions.len());
-            for h in &assertions {
-                let push = |builder: &mut BlockBuilder| match &h.state {
-                    Asserted::State(bounds, record) => {
-                        builder.push_state(h.valid_from, None, record, *bounds)
-                    }
-                    Asserted::Removed => builder.push_removed(h.valid_from, None),
-                };
-                let last = parts.len() - 1;
-                match push(&mut parts[last]) {
-                    Err(BlockError::Full) if !parts[last].is_empty() => {
-                        parts.push(BlockBuilder::new(BlockLimits::DEFAULT));
-                        let last = parts.len() - 1;
-                        push(&mut parts[last]).map_err(block_failure)?;
-                    }
-                    other => other.map_err(block_failure)?,
-                }
-                let last = parts.len() - 1;
-                let part = u16::try_from(last).map_err(|_| block_failure(BlockError::Full))?;
-                let entry = u16::try_from(parts[last].len() - 1)
-                    .map_err(|_| block_failure(BlockError::Full))?;
-                directory.push((h.valid_from, part, entry));
-                if !in_target(&h.value) {
-                    moved.insert((h.valid_from, commit));
-                }
-            }
-            for (part, builder) in parts.iter().enumerate() {
-                let part = u16::try_from(part).map_err(|_| block_failure(BlockError::Full))?;
-                txn.put(
-                    Partition::NodeHistory,
-                    &block_key(shard_id, node_id, part, commit),
-                    &builder.encode().map_err(block_failure)?,
-                )?;
-                kept_blocks.insert((part, commit));
-            }
-            for (valid_from, part, entry) in directory {
-                let mut key = encode_node_history_prefix(shard_id, node_id, valid_from);
-                key.extend_from_slice(&commit.to_be_bytes());
-                txn.put(
-                    Partition::NodeHistory,
-                    &key,
-                    &DirectoryValue::Block {
-                        generation: Generation::Own,
-                        part,
-                        entry,
-                    }
-                    .encode(),
-                )?;
+        let (parts, directory) = fill_blocks(assertions)?;
+        for h in assertions {
+            if !self.placed(&h.value) {
+                self.moved.insert((h.valid_from, commit));
             }
         }
-    } else {
-        for h in held.iter().filter(|h| !in_target(&h.value)) {
+        for (part, builder) in parts.iter().enumerate() {
+            let part = u16::try_from(part).map_err(|_| block_failure(BlockError::Full))?;
+            txn.put(
+                Partition::NodeHistory,
+                &block_key(self.shard_id, self.node_id, part, commit),
+                &builder.encode().map_err(block_failure)?,
+            )?;
+            self.kept_blocks.insert((part, commit));
+        }
+        for (valid_from, part, entry) in directory {
+            let mut key = encode_node_history_prefix(self.shard_id, self.node_id, valid_from);
+            key.extend_from_slice(&commit.to_be_bytes());
+            txn.put(
+                Partition::NodeHistory,
+                &key,
+                &DirectoryValue::Block {
+                    generation: Generation::Own,
+                    part,
+                    entry,
+                }
+                .encode(),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Give every assertion of `held` not in a time record one.
+    fn write_time_records(&mut self, txn: &mut Transaction, held: &[Held]) -> StoreResult<()> {
+        let (shard_id, node_id) = (self.shard_id, self.node_id);
+        for h in held.iter().filter(|h| !self.placed(&h.value)) {
             txn.put(
                 Partition::NodeHistory,
                 &time_record_key(shard_id, h.valid_from, node_id, h.commit),
@@ -279,52 +341,60 @@ pub(crate) fn relayout(
             let mut key = encode_node_history_prefix(shard_id, node_id, h.valid_from);
             key.extend_from_slice(&h.commit.to_be_bytes());
             txn.put(Partition::NodeHistory, &key, &DirectoryValue::Time.encode())?;
-            moved.insert((h.valid_from, h.commit));
+            self.moved.insert((h.valid_from, h.commit));
         }
+        Ok(())
     }
 
-    // What no assertion names any more: blocks off `kept_blocks`, and the
-    // time records of assertions now in blocks.
-    for (key, _) in txn.prefix_scan(Partition::NodeHistory, &block_key_prefix(shard_id, node_id))? {
-        let (_, _, part, generation) = coordinode_core::graph::node_history::decode_block_key(&key)
-            .ok_or_else(|| undecodable("a key under a node's blocks names no block"))?;
-        if !kept_blocks.contains(&(part, generation)) {
-            txn.delete(Partition::NodeHistory, &key)?;
-        }
-    }
-    for h in &held {
-        let record = time_record_key(shard_id, h.valid_from, node_id, h.commit);
-        if target.uses_blocks()
-            && txn
-                .read_untracked(Partition::NodeHistory, &record)?
-                .is_some()
+    /// Remove what no assertion names any more: blocks off `kept_blocks`, and
+    /// the time records of assertions now in blocks; and bring the
+    /// time-ordered index of `held` to the target, which holds every
+    /// assertion in `both` and none otherwise.
+    fn drop_unnamed(&mut self, txn: &mut Transaction, held: &[Held]) -> StoreResult<()> {
+        let (shard_id, node_id) = (self.shard_id, self.node_id);
+        for (key, _) in
+            txn.prefix_scan(Partition::NodeHistory, &block_key_prefix(shard_id, node_id))?
         {
-            txn.delete(Partition::NodeHistory, &record)?;
-        }
-        // The time-ordered index holds every assertion in `both`, none
-        // otherwise.
-        let index = coordinode_core::graph::node_history::time_index_key(
-            shard_id,
-            h.valid_from,
-            node_id,
-            h.commit,
-        );
-        let indexed = txn
-            .read_untracked(Partition::NodeHistory, &index)?
-            .is_some();
-        match (target == HistoryLayout::Both, indexed) {
-            (true, false) => {
-                txn.put(Partition::NodeHistory, &index, &[])?;
-                moved.insert((h.valid_from, h.commit));
+            let (_, _, part, generation) =
+                coordinode_core::graph::node_history::decode_block_key(&key).ok_or_else(|| {
+                    undecodable_history("a key under a node's blocks names no block")
+                })?;
+            if !self.kept_blocks.contains(&(part, generation)) {
+                txn.delete(Partition::NodeHistory, &key)?;
             }
-            (false, true) => {
-                txn.delete(Partition::NodeHistory, &index)?;
-                moved.insert((h.valid_from, h.commit));
-            }
-            _ => {}
         }
+        for h in held {
+            let record = time_record_key(shard_id, h.valid_from, node_id, h.commit);
+            if self.target.uses_blocks()
+                && txn
+                    .read_untracked(Partition::NodeHistory, &record)?
+                    .is_some()
+            {
+                txn.delete(Partition::NodeHistory, &record)?;
+            }
+            let index = coordinode_core::graph::node_history::time_index_key(
+                shard_id,
+                h.valid_from,
+                node_id,
+                h.commit,
+            );
+            let indexed = txn
+                .read_untracked(Partition::NodeHistory, &index)?
+                .is_some();
+            match (self.target == HistoryLayout::Both, indexed) {
+                (true, false) => {
+                    txn.put(Partition::NodeHistory, &index, &[])?;
+                    self.moved.insert((h.valid_from, h.commit));
+                }
+                (false, true) => {
+                    txn.delete(Partition::NodeHistory, &index)?;
+                    self.moved.insert((h.valid_from, h.commit));
+                }
+                _ => {}
+            }
+        }
+        Ok(())
     }
-    Ok(moved.len())
 }
 
 /// [`stage`] for the layouts that keep states in blocks.
