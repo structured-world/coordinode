@@ -1,15 +1,11 @@
 //! The migrations this build ships, one module per release they lead from:
 //! a module brings a data directory that release wrote to the shape of the
-//! release after it. A run applies the modules in order, so a directory
-//! several releases behind goes through every step between, and each step
-//! is a unit of its own for a rollout that moves a cluster one release at a
-//! time. A build ships the step from the release before it only. Only
-//! stores in the on-disk format of lsm-tree 8.0 and later (release 0.11
-//! onward) are carried forward; the first step leads from 0.11.
+//! release after it, recognising what it rewrites from the bytes. A build
+//! ships a step only when the release before it wrote something this build
+//! reads differently; when nothing changed, the list is empty and a
+//! directory of the release before opens as it is.
 
 use crate::Migration;
-
-mod v0_13;
 
 /// The migrations from one release to the next.
 pub struct ReleaseStep {
@@ -19,11 +15,9 @@ pub struct ReleaseStep {
     pub migrations: &'static [Migration],
 }
 
-/// The release steps, oldest first.
-pub static RELEASE_STEPS: &[ReleaseStep] = &[ReleaseStep {
-    from: "0.13",
-    migrations: v0_13::MIGRATIONS,
-}];
+/// The release steps, oldest first. The release before this build wrote
+/// nothing this build reads differently.
+pub static RELEASE_STEPS: &[ReleaseStep] = &[];
 
 /// Every migration of every step, in the order a run applies them.
 pub fn migrations() -> impl Iterator<Item = &'static Migration> {

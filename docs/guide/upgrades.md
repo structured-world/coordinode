@@ -14,10 +14,11 @@ Members are matched on a **version pair**:
 | Engine format version | The CoordiNode release | A release changes what members send each other or what the data directory holds |
 | Host format epoch | The application embedding CoordiNode | The application changes the format of what it stores. A server always runs epoch `0` |
 
-Releases that share an engine format version are identical on the wire and on
-disk and mix freely in one group: nothing moves. Two members whose pairs
-differ exchange only a version handshake, nothing else: no replication, no
-votes, no routed writes.
+Two members whose pairs differ exchange only a version handshake, nothing
+else: no replication, no votes, no routed writes. A matching pair is what
+lets members talk; it does not make two different releases interchangeable,
+so a group runs one release on every member and moves to the next as
+described below.
 
 ## Updating a replica set
 
@@ -36,8 +37,9 @@ votes, no routed writes.
 Reads are served by every member throughout. Writes pause once per move, for
 the time it takes the completing member to restart, win an election and bring
 enough members up to date. A move can be abandoned only before the new
-version is recorded: remove the updated members, wipe them, and add them back
-at the old version. A data directory that a newer release has opened is never
+version is recorded: remove the updated members and add them back at the old
+version, each from a fresh directory while the members that stayed hold the
+group's data. A data directory that a newer release has opened is never
 opened by an older one again.
 
 ## Read-only members
@@ -59,57 +61,60 @@ it no longer shares with the group.
 
 A data directory records the engine format that wrote it in an
 `ENGINE_FORMAT` file. A release opens only a directory of its own format; one
-written by any other format is refused by name and left untouched. A member
-whose directory is refused is removed from its group and added back empty.
+written by any other format is refused by name and left untouched. A refused
+directory is kept as it is: it still opens with the release that wrote it.
+Never delete it to make room for a member added back empty unless the group's
+other members hold its data.
 
-## Bringing a directory from the previous release
+The same file records, on a line `temporal-timeline`, that the store keeps
+its temporal nodes only in their timeline: every version of a temporal node in
+the node's history, every statement of that history as a directory entry. A
+directory this release creates carries the line. A directory without it (one
+an earlier release wrote, a store received from a peer, a restored image) is
+read once on its first open, before anything in it is changed: the node and
+history trees of every namespace and every entry its retained log still
+holds. That first open takes as long as reading those trees and that log;
+later opens read only the marker.
 
-A directory the previous release wrote is brought to this one offline, with
-the server stopped, by `coordinode-migrate`, built from the same source tree:
+A store holding temporal nodes in the layout releases before 0.14 wrote
+(versions beside node records, history statements as full records) is
+refused on that first open with an error naming what it found and where,
+and nothing in it is changed. This holds for the trees and for the retained
+log alike: a log entry is refused even when the trees already cover it,
+because a change stream reading from the start of the log, or a member
+catching up, would still be handed it. A snapshot or image in that layout is
+refused before the member or restore target it was meant for changes. This
+release does not convert that layout; the store stays with the release that
+reads it.
+
+## Moving a directory from the previous release
+
+A directory the previous release (0.17) wrote holds nothing this release
+reads differently: it opens as it is, and its first open records its layout
+as described above. No conversion runs.
+
+`coordinode-migrate`, built from the same source tree, checks the stores of a
+data directory offline, with the server stopped:
 
 ```bash
 cargo run --release -p coordinode-migrate -- --data /var/lib/coordinode        # report
-cargo run --release -p coordinode-migrate -- --data /var/lib/coordinode --apply # rewrite
+cargo run --release -p coordinode-migrate -- --data /var/lib/coordinode --apply # apply
 ```
 
-Only the step from the release just before this one ships: a directory of an
-older release goes through each release in turn. Directories are carried
-forward from release 0.11 on, the first written in the storage format of
-lsm-tree 8.0; a directory an earlier release wrote is not, and is refused by
-name before anything in it is changed.
+It finds every store under the directory (the data directory, its
+checkpoints, the capture a snapshot is served from) and runs the same layout
+check the open runs, reading each store in place. A report changes nothing:
+every file and directory keeps its name and its bytes, and it records nothing
+in the marker. A store this release refuses is listed with what was found,
+and the run exits with a failure. `--apply` checks the same way first: when a
+store is refused, or nothing is left to rewrite, it ends there, makes no
+backup and changes nothing. This release ships no rewrite step, so `--apply`
+does nothing a report does not.
 
-This release ships the step from 0.13. It moves each stored version of a
-temporal node out of the node partition into the node's timeline, under the
-same key, and rewrites the history of what each commit stated of a version
-from one full record per statement into the blocks of that commit. What the
-history answers is unchanged: every version known at a commit, with its
-valid end and deleted flag, a correction from its own commit on, a removal
-from its commit on. A directory 0.13 wrote that holds no temporal nodes has
-nothing to rewrite.
-
-A report changes nothing: every file of the directory keeps its name and its
-bytes, the trees' manifests included. It opens the stores in a working copy
-in a directory of its own under `<dir>/migrate-backup/`, which it removes
-when done; table and blob files are linked into it, the rest is copied. A
-report that finds a refused store says so and exits with a failure. `--apply`
-finds what to rewrite the same way, without opening the stores themselves;
-before it opens a store, every file of it is kept under
-`<dir>/migrate-backup/<run>/`, table and blob files as hard links and the
-rest (manifests, edit logs, the journal) as copies, so the kept store stays
-as the release left it.
-
-Plan free space on the data directory's filesystem for these copies: the
-manifests, edit logs and journal of the stores for a report, and the same
-again for each `--apply` run, whose backup stays until you remove it. Where
-the filesystem has no hard links, table and blob files are copied too, and
-a report or a run then needs about the size of the stores again. A moved tree is moved
-back by renaming its directory. Each run keeps its backup in a directory of
-its own; a run never reuses one an earlier attempt left. The step moves
-versions in batches of about 4 MiB and reads the history one node at a
-time, so its memory follows the largest single node's history, not the
-store's size. A run stopped part way, by an error, a full disk or the
-process being killed, leaves the directory in a shape the next run
-finishes: run `--apply` again. A second run finds nothing to do.
+A directory a release before 0.11 wrote, which has no `ENGINE_FORMAT` file,
+is refused by name before anything in it is changed. Releases older than the
+previous one are not guaranteed to move to this one, directly or through the
+releases between.
 
 An index definition of unknown version gets a version of its own once, by
 writing the definition again as it stands: a store the server alone writes

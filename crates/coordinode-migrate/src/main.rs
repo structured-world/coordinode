@@ -6,11 +6,12 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 const USAGE: &str = "usage: coordinode-migrate --data <dir> [--apply | --check | --journal-stats]\n\n\
-    Reports what in the data directory an earlier build wrote in a shape this\n\
-    build no longer reads and a migration knows. --apply rewrites it; first\n\
-    every file of a store is kept under <dir>/migrate-backup/<run>/, table\n\
-    and blob files as hard links where the filesystem has them, the rest as\n\
-    copies.\n\
+    Reports every store in the data directory this build refuses, changing\n\
+    nothing, and what an earlier build wrote in a shape this build no longer\n\
+    reads and a migration knows. --apply ends without a change when a store is\n\
+    refused or nothing is left to rewrite; otherwise it rewrites, first keeping\n\
+    every file of a store under <dir>/migrate-backup/<run>/, table and blob\n\
+    files as hard links where the filesystem has them, the rest as copies.\n\
     --check decodes every catalog record of the store and its checkpoints and\n\
     lists the ones this build cannot read, migrated or not. --journal-stats\n\
     totals what the store's journal holds, by kind of write and key prefix.\n\
@@ -102,7 +103,7 @@ fn migrate(data: &Path, apply: bool) -> anyhow::Result<bool> {
         return Ok(false);
     }
     match (total, apply) {
-        (0, _) => println!("nothing a migration knows is left to rewrite"),
+        (0, _) => println!("this build reads every store here as it is; nothing to rewrite"),
         (n, false) => println!("{n} places to rewrite; run again with --apply"),
         (n, true) => println!("{n} places rewritten"),
     }

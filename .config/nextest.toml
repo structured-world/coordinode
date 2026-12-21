@@ -85,7 +85,6 @@ default-filter = '''not (
       + test(=index::vector_build::tests::every_node_written_across_a_large_build_is_a_member)
     ))
   + (binary_id(coordinode-embed) & test(=repair::tests::database_open_finishes_an_interrupted_rebuild))
-  + (binary_id(coordinode-migrate) & test(=migrations::v0_13::tests::a_run_killed_at_any_write_is_finished_by_the_next))
   + (binary_id(coordinode-embed::integration) & (
       test(/^integration::kill_fuzz::/)
       + test(=integration::crash::crash_child_writes_then_aborts)

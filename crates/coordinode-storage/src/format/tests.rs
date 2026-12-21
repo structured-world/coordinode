@@ -1,9 +1,15 @@
 use super::*;
 use crate::engine::footprint::Footprints;
 
-/// The marker written outside any engine: nothing to charge.
+/// The marker written outside any engine, as a release before the layout
+/// line wrote it: nothing to charge.
 fn mark(dir: &Path, format: u32) -> StorageResult<()> {
-    write_marker(dir, format, &Footprints::default())
+    write_marker(
+        dir,
+        format,
+        MarkerLayout::Unverified,
+        &Footprints::default(),
+    )
 }
 
 fn touch(dir: &Path, name: &str) {
@@ -305,7 +311,9 @@ fn a_new_directory_is_marked_with_the_current_format() {
     assert_eq!(read_marker(&dir).expect("read"), Some(5));
     assert_eq!(
         prepare_dir(&dir, 5, STEPS).expect("reopen"),
-        FormatOpen::Current
+        FormatOpen::Current {
+            layout: MarkerLayout::Timeline
+        }
     );
 }
 

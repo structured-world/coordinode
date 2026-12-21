@@ -35,6 +35,24 @@ fn build_full_snapshot(engine: &StorageEngine) -> io::Result<Vec<u8>> {
     Ok(buf.into_inner())
 }
 
+/// The key of the one history record the tests write: an assertion of a
+/// temporal node's version.
+fn history_key() -> Vec<u8> {
+    let mut key = coordinode_core::graph::node::encode_node_history_prefix(
+        1,
+        coordinode_core::graph::node::NodeId::from_raw(7),
+        10,
+    );
+    key.extend_from_slice(&100u64.to_be_bytes());
+    key
+}
+
+/// The value of [`history_key`]: a directory entry, as this build stores an
+/// assertion.
+fn history_value() -> Vec<u8> {
+    coordinode_core::graph::node_history::DirectoryValue::Time.encode()
+}
+
 /// Bind `engine` to deployment `id` and give it one history record, as a
 /// store that founded its domain with its first history holds them.
 fn with_history(engine: &StorageEngine, id: u8) {
@@ -46,7 +64,7 @@ fn with_history(engine: &StorageEngine, id: u8) {
         )
         .unwrap();
     engine
-        .put(Partition::NodeHistory, b"nhist:history", b"state")
+        .put(Partition::NodeHistory, &history_key(), &history_value())
         .unwrap();
 }
 
@@ -500,7 +518,7 @@ fn a_snapshot_installs_history_only_into_its_domain() {
     assert!(other.get(Partition::Node, b"node:mine").unwrap().is_some());
     assert!(
         other
-            .get(Partition::NodeHistory, b"nhist:history")
+            .get(Partition::NodeHistory, &history_key())
             .unwrap()
             .is_none()
     );
@@ -516,7 +534,7 @@ fn a_snapshot_installs_history_only_into_its_domain() {
     .unwrap();
     install_full_snapshot(&same, &data).expect("the same domain");
     assert!(
-        same.get(Partition::NodeHistory, b"nhist:history")
+        same.get(Partition::NodeHistory, &history_key())
             .unwrap()
             .is_some()
     );
@@ -527,7 +545,7 @@ fn a_snapshot_installs_history_only_into_its_domain() {
     assert_eq!(domain_of(&fresh), Some(DeploymentId([1; 16])));
     assert!(
         fresh
-            .get(Partition::NodeHistory, b"nhist:history")
+            .get(Partition::NodeHistory, &history_key())
             .unwrap()
             .is_some()
     );
@@ -593,7 +611,7 @@ fn a_replaced_database_takes_the_images_domain() {
     assert_eq!(domain_of(&target), Some(DeploymentId([1; 16])));
     assert!(
         target
-            .get(Partition::NodeHistory, b"nhist:history")
+            .get(Partition::NodeHistory, &history_key())
             .unwrap()
             .is_some()
     );
@@ -601,13 +619,50 @@ fn a_replaced_database_takes_the_images_domain() {
     let unbound_dir = tempdir().unwrap();
     let unbound_source = open_engine(unbound_dir.path());
     unbound_source
-        .put(Partition::NodeHistory, b"nhist:history", b"state")
+        .put(Partition::NodeHistory, &history_key(), &history_value())
         .unwrap();
     let data = build_full_snapshot(&unbound_source).unwrap();
     let refused =
         check_image(&mut io::Cursor::new(&data), &budget).expect_err("history without a domain");
     assert!(refused.to_string().contains("names no domain"), "{refused}");
     assert_eq!(domain_of(&target), Some(DeploymentId([1; 16])));
+}
+
+/// An image holding a temporal version beside node records is refused by
+/// the image check a restore makes before it claims its target, and by a
+/// member's install before the receiver changes: the receiver keeps what it
+/// held. Bug prevented: an image of a store in the earlier layout installed
+/// into a store whose open no longer reads it.
+#[test]
+fn an_image_in_the_earlier_temporal_layout_is_refused_before_the_target_changes() {
+    let dir = tempdir().unwrap();
+    let source = open_engine(dir.path());
+    let version = coordinode_core::graph::node::encode_temporal_node_key(
+        1,
+        coordinode_core::graph::node::NodeId::from_raw(7),
+        10,
+    );
+    source.put(Partition::Node, &version, b"v").unwrap();
+    let data = build_full_snapshot(&source).unwrap();
+
+    let budget = QueryBudget::new(1 << 20);
+    let refused =
+        check_image(&mut io::Cursor::new(&data), &budget).expect_err("the earlier layout");
+    assert!(
+        refused.to_string().contains("beside node records"),
+        "{refused}"
+    );
+
+    let target_dir = tempdir().unwrap();
+    let target = open_engine(target_dir.path());
+    target.put(Partition::Node, b"node:mine", b"kept").unwrap();
+    let refused = install_full_snapshot(&target, &data).expect_err("the earlier layout");
+    assert!(
+        refused.to_string().contains("beside node records"),
+        "{refused}"
+    );
+    assert!(target.get(Partition::Node, b"node:mine").unwrap().is_some());
+    assert!(target.get(Partition::Node, &version).unwrap().is_none());
 }
 
 /// History a snapshot names no domain for is refused: a receiver cannot
@@ -617,7 +672,7 @@ fn a_snapshot_of_history_without_a_domain_is_refused() {
     let dir = tempdir().unwrap();
     let source = open_engine(dir.path());
     source
-        .put(Partition::NodeHistory, b"nhist:history", b"state")
+        .put(Partition::NodeHistory, &history_key(), &history_value())
         .unwrap();
     let data = build_full_snapshot(&source).unwrap();
     let fresh_dir = tempdir().unwrap();
@@ -626,7 +681,7 @@ fn a_snapshot_of_history_without_a_domain_is_refused() {
     assert!(refused.to_string().contains("names no domain"), "{refused}");
     assert!(
         fresh
-            .get(Partition::NodeHistory, b"nhist:history")
+            .get(Partition::NodeHistory, &history_key())
             .unwrap()
             .is_none()
     );

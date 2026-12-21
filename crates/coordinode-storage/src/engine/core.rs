@@ -4268,10 +4268,12 @@ impl Deployment {
                 StorageError::Io(format!("flush the device caches under {target:?}: {e}"))
             })?;
         }
-        // The copy is a directory of this engine's format, opened as one.
+        // The copy is a directory of this engine's format, opened as one. It
+        // is a copy of this open store, whose layout its own open read.
         crate::format::write_marker(
             target,
             coordinode_core::version::engine_format_version(),
+            crate::format::MarkerLayout::Timeline,
             &self.footprints,
         )
     }
@@ -4288,15 +4290,7 @@ impl Deployment {
     ///
     /// The errors of [`Self::open`].
     pub fn open_checkpoint(checkpoint_dir: &Path) -> StorageResult<Arc<Self>> {
-        use crate::engine::config::{Durability, EndpointConfig, Media, Tier};
-        let mut config = StorageConfig::with_endpoints(vec![EndpointConfig::new(
-            "default",
-            checkpoint_dir,
-            Media::Hdd,
-            Durability::Durable,
-            Tier::Warm,
-        )])
-        .relocated();
+        let mut config = StorageConfig::single_directory(checkpoint_dir);
         // A repair base is read, never maintained: no compaction rewrites
         // it, and it serves every snapshot it physically holds. Its seqnos
         // are the clock that wrote them, so it opens on a clock, as every
@@ -12785,32 +12779,9 @@ fn load_or_init_partition_routing(
     partition: Partition,
     relocated: bool,
 ) -> StorageResult<PartitionRouting> {
-    use lsm_tree::AbstractTree;
     let key = routing_key_for(partition);
-    let read_seqno = seqno.get();
-    let persisted = if relocated {
-        None
-    } else {
-        records
-            .get(&key, read_seqno)
-            .map_err(|e| StorageError::Io(format!("get routing for {}: {e}", partition.name())))?
-    };
-    match persisted {
-        Some(bytes) => {
-            // Existing routing — decode and validate against current
-            // endpoint set.
-            let bytes = crate::engine::revision::payload_of(&bytes)?;
-            let routing: PartitionRouting = rmp_serde::from_slice(bytes).map_err(|e| {
-                StorageError::Io(format!(
-                    "decode persisted routing for {}: {e}",
-                    partition.name()
-                ))
-            })?;
-            routing
-                .validate(endpoints)
-                .map_err(|e| StorageError::Io(e.to_string()))?;
-            Ok(routing)
-        }
+    match persisted_partition_routing(records, seqno.get(), endpoints, partition, relocated)? {
+        Some(routing) => Ok(routing),
         None => {
             // First open against this endpoint set, or a relocated store:
             // compute default, persist, return.
@@ -12828,7 +12799,7 @@ fn load_or_init_partition_routing(
                 crate::engine::revision::stored(Partition::Deployment, &key, &encoded, write_seqno)
                     .as_ref(),
             );
-            records.apply_batch(batch, write_seqno).map_err(|e| {
+            lsm_tree::AbstractTree::apply_batch(records, batch, write_seqno).map_err(|e| {
                 StorageError::Io(format!("persist routing for {}: {e}", partition.name()))
             })?;
             tracing::info!(
@@ -12839,6 +12810,45 @@ fn load_or_init_partition_routing(
             Ok(routing)
         }
     }
+}
+
+/// The routing `records` holds for `partition` at `seqno`, validated against
+/// `endpoints`; `None` when none is recorded, or when the store was
+/// `relocated` and its record no longer names where its tables lie. Nothing
+/// is written.
+///
+/// # Errors
+///
+/// The record cannot be read or decoded, or names an endpoint `endpoints`
+/// lacks.
+pub(crate) fn persisted_partition_routing(
+    records: &lsm_tree::AnyTree,
+    seqno: lsm_tree::SeqNo,
+    endpoints: &[EndpointConfig],
+    partition: Partition,
+    relocated: bool,
+) -> StorageResult<Option<PartitionRouting>> {
+    use lsm_tree::AbstractTree;
+    if relocated {
+        return Ok(None);
+    }
+    let Some(bytes) = records
+        .get(routing_key_for(partition), seqno)
+        .map_err(|e| StorageError::Io(format!("get routing for {}: {e}", partition.name())))?
+    else {
+        return Ok(None);
+    };
+    let bytes = crate::engine::revision::payload_of(&bytes)?;
+    let routing: PartitionRouting = rmp_serde::from_slice(bytes).map_err(|e| {
+        StorageError::Io(format!(
+            "decode persisted routing for {}: {e}",
+            partition.name()
+        ))
+    })?;
+    routing
+        .validate(endpoints)
+        .map_err(|e| StorageError::Io(e.to_string()))?;
+    Ok(Some(routing))
 }
 
 /// A running repair of one partition, from the step that announces it to
@@ -13826,7 +13836,7 @@ fn apply_columnar_row(
 
 mod deployment_bootstrap;
 mod namespace_gates;
-mod namespace_open;
+pub(crate) mod namespace_open;
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod namespace_tests;

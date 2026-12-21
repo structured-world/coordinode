@@ -1171,6 +1171,21 @@ impl StorageConfig {
         self
     }
 
+    /// A store whose every table lies in the one directory `dir`, under the
+    /// endpoint id a single-directory server uses: how a checkpoint, a
+    /// received store or a directory an offline tool reads is opened.
+    #[must_use]
+    pub fn single_directory(dir: &Path) -> Self {
+        Self::with_endpoints(vec![EndpointConfig::new(
+            "default",
+            dir,
+            Media::Hdd,
+            Durability::Durable,
+            Tier::Warm,
+        )])
+        .relocated()
+    }
+
     /// Builder: attach a custom filesystem backend (e.g. `MemFs` for
     /// in-memory testing). Default backend is the OS filesystem.
     pub fn with_fs(mut self, fs: Arc<dyn lsm_tree::fs::Fs>) -> Self {

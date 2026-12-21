@@ -463,6 +463,21 @@ fn parse_body(reader: &mut impl IoRead) -> io::Result<ParsedSnapshot> {
             .ok_or_else(|| io::Error::other(format!("unknown partition tag: {}", tag[0])))?;
         let mut entries = read_entries(reader)?;
         entries.retain(|(key, _)| installable(partition, key));
+        // A snapshot in the earlier temporal layout is refused as it is read,
+        // before the receiver changes: no install reads that layout. Its
+        // records carry their values without a revision.
+        if matches!(partition, Partition::Node | Partition::NodeHistory) {
+            for (key, value) in &entries {
+                if let Some(row) =
+                    coordinode_storage::format::timeline::record_row(partition, key, value)
+                {
+                    return Err(io::Error::other(format!(
+                        "the snapshot holds {row}: this release reads temporal nodes only \
+                         from their timeline and does not convert the earlier layout"
+                    )));
+                }
+            }
+        }
         if partition != Partition::Raft {
             partitions.push((partition, entries));
         }
@@ -1153,6 +1168,17 @@ pub fn check_image<'b>(
             mut charge: MemoryCharge<'b>,
         ) -> io::Result<()> {
             self.history |= partition == Partition::NodeHistory;
+            // An image of a store in the earlier temporal layout is refused
+            // before any target is touched: no install reads that layout.
+            // Image records carry their values without a revision.
+            if let Some(row) =
+                coordinode_storage::format::timeline::record_row(partition, &key, &value)
+            {
+                return Err(io::Error::other(format!(
+                    "the image holds {row}: this release reads temporal nodes only from their \
+                     timeline and does not convert the earlier layout"
+                )));
+            }
             // What its install will hold of it must fit too: refused here,
             // before any target is touched.
             let data = (key.len() + value.len()) as u64;

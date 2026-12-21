@@ -780,6 +780,55 @@ impl DirectoryValue {
     }
 }
 
+/// A row in the layout of temporal nodes that releases before 0.14 wrote
+/// and this build does not read: what a store holding one is refused for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreTimelineRow {
+    /// A version of a temporal node kept beside nodes' own records, in the
+    /// node partition, instead of in its timeline.
+    VersionBesideNodes,
+    /// An entry under the history's prefix that is not an assertion this
+    /// build's directory holds: a full record of the earlier layout, or a
+    /// key naming no assertion.
+    AssertionOutsideDirectory,
+}
+
+impl std::fmt::Display for PreTimelineRow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::VersionBesideNodes => "a temporal node version kept beside node records",
+            Self::AssertionOutsideDirectory => "a history assertion that is not a directory entry",
+        })
+    }
+}
+
+/// Whether writing `key` into the node partition puts a row of the earlier
+/// temporal layout there: a version key, which this build keeps in the node
+/// history partition only. A node's ordinary key, a copy of a node included,
+/// is never one.
+#[must_use]
+pub fn pre_timeline_node_row(key: &[u8]) -> Option<PreTimelineRow> {
+    super::node::decode_temporal_node_key(key).map(|_| PreTimelineRow::VersionBesideNodes)
+}
+
+/// Whether `payload` written at `key` of the node history partition is a
+/// row of the earlier temporal layout. Only the history's own prefix is
+/// judged: blocks, time records, their index and the versions live under
+/// other prefixes. `payload` is the value as written, without the revision a
+/// stored record carries.
+#[must_use]
+pub fn pre_timeline_history_row(key: &[u8], payload: &[u8]) -> Option<PreTimelineRow> {
+    if !key.starts_with(super::node::NODE_HISTORY_PREFIX) {
+        return None;
+    }
+    if super::node::decode_node_history_key(key).is_some()
+        && DirectoryValue::decode(payload).is_ok()
+    {
+        return None;
+    }
+    Some(PreTimelineRow::AssertionOutsideDirectory)
+}
+
 /// Prefix of the history blocks of temporal nodes.
 pub const BLOCK_PREFIX: &[u8] = b"nhblk:";
 /// Prefix of the time-ordered full records of the `time` layout.

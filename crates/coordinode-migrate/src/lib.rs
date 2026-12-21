@@ -218,33 +218,101 @@ pub fn open_store(dir: &Path) -> anyhow::Result<coordinode_storage::engine::core
         .with_context(|| format!("open the store {}", dir.display()))
 }
 
+/// The check every run makes first, the engine's own: a store of another
+/// engine format, or one holding temporal nodes in the layout releases
+/// before 0.14 wrote, is refused, as opening it refuses it. It reads the
+/// store and changes nothing, so it runs on the data directory itself.
+pub static STORE_FORMAT: Migration = Migration {
+    name: "store-format",
+    summary: "refuse a store of another engine format or holding temporal nodes outside \
+              their timeline",
+    effect: Effect::Refuses,
+    survey: survey_store_format,
+    apply: refuse_store_format,
+};
+
+/// [`STORE_FORMAT`]'s findings: every store under `data` of another engine
+/// format, and every one of this format whose marker does not record its
+/// temporal layout and that holds a row of the earlier one.
+fn survey_store_format(data: &Path) -> anyhow::Result<Vec<Finding>> {
+    use anyhow::Context as _;
+    use coordinode_storage::format::{MarkerLayout, marker_layout, read_marker, timeline};
+    let runs = coordinode_core::version::engine_format_version();
+    let mut findings = Vec::new();
+    for dir in stores(data)? {
+        let found = read_marker(&dir)?;
+        if found != Some(runs) {
+            findings.push(Finding {
+                path: dir,
+                detail: format!(
+                    "engine format {}; this build opens only engine format {runs}",
+                    found.map_or_else(|| "unknown".to_owned(), |f| f.to_string())
+                ),
+            });
+            continue;
+        }
+        // Recorded by the open that read it, or true of a store this build
+        // made: nothing to read again.
+        if marker_layout(&dir)? == Some(MarkerLayout::Timeline) {
+            continue;
+        }
+        let config = coordinode_storage::engine::config::StorageConfig::single_directory(&dir);
+        if let Some(found) = timeline::find_pre_timeline_row(&config)
+            .with_context(|| format!("read the store {}", dir.display()))?
+        {
+            findings.push(Finding {
+                path: dir,
+                detail: format!("{} in {}", found.row, found.place),
+            });
+        }
+    }
+    Ok(findings)
+}
+
+/// A refusal is never applied: [`apply`] ends before it changes anything.
+fn refuse_store_format(finding: &Finding, _: &Backup) -> anyhow::Result<()> {
+    anyhow::bail!(
+        "{}: {}; this build does not bring that store forward",
+        finding.path.display(),
+        finding.detail
+    )
+}
+
 /// Everything every migration finds in `data`, in migration order, up to
 /// and including the first that refuses the directory: what the ones after
 /// it would rewrite is then beside the point, and they are not asked.
-/// Nothing in `data` is changed: the stores are opened in a working copy
-/// under the backup directory, which is removed again.
+/// [`STORE_FORMAT`] comes first. Nothing in `data` is changed: the release
+/// steps open the stores in a working copy under the backup directory, which
+/// is removed again, and a build without steps makes none.
 ///
 /// # Errors
 ///
-/// `data` is refused, cannot be copied, or a migration cannot read what it
-/// surveys.
+/// `data` is refused, cannot be read or copied, or a migration cannot read
+/// what it surveys.
 pub fn survey(data: &Path) -> anyhow::Result<Vec<(&'static Migration, Vec<Finding>)>> {
     refuse_unmarked(data)?;
+    let format = (STORE_FORMAT.survey)(data)?;
+    let refused = !format.is_empty();
+    let mut found = vec![(&STORE_FORMAT, format)];
+    if refused || migrations().next().is_none() {
+        return Ok(found);
+    }
     let copy = report::ReportCopy::new(data)?;
-    let found = survey_in(copy.path())?;
-    Ok(found
-        .into_iter()
-        .map(|(migration, findings)| {
-            let findings = findings
-                .into_iter()
-                .map(|finding| Finding {
-                    path: copy.original(&finding.path),
-                    detail: finding.detail,
-                })
-                .collect();
-            (migration, findings)
-        })
-        .collect())
+    found.extend(
+        survey_in(copy.path())?
+            .into_iter()
+            .map(|(migration, findings)| {
+                let findings = findings
+                    .into_iter()
+                    .map(|finding| Finding {
+                        path: copy.original(&finding.path),
+                        detail: finding.detail,
+                    })
+                    .collect();
+                (migration, findings)
+            }),
+    );
+    Ok(found)
 }
 
 /// [`survey`] of the stores in `data` themselves, which opening them changes.
@@ -272,17 +340,20 @@ pub fn refusals<'f>(
 }
 
 /// Survey `data` and rewrite every finding, keeping what is replaced under
-/// the backup named `run`. Returns what was rewritten.
+/// the backup named `run`. Returns what was found: when a finding refuses
+/// the directory, or nothing is left to rewrite, that and nothing else, no
+/// backup made and nothing changed.
 ///
 /// # Errors
 ///
-/// A finding refuses the directory: nothing was changed. Otherwise the first
-/// finding that cannot be rewritten; the ones before it are done and kept in
-/// the backup, the ones after it are untouched.
+/// The survey fails, or the backup cannot be made; then nothing was
+/// changed. Otherwise the first finding that cannot be rewritten; the ones
+/// before it are done and kept in the backup, the ones after it are
+/// untouched.
 pub fn apply(data: &Path, run: &str) -> anyhow::Result<Vec<(&'static Migration, Vec<Finding>)>> {
     // Found without opening `data`: each store is kept before it is opened.
     let found = survey(data)?;
-    if found.iter().all(|(_, findings)| findings.is_empty()) {
+    if refusals(&found).next().is_some() || found.iter().all(|(_, findings)| findings.is_empty()) {
         return Ok(found);
     }
     let backup = Backup::create(data, run)?;

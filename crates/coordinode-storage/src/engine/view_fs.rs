@@ -46,7 +46,7 @@ impl Marks {
 
 /// The host's files, read as they stand; every change kept in memory.
 pub(crate) struct ViewFs {
-    host: StdFs,
+    host: std::sync::Arc<dyn Fs>,
     view: MemFs,
     // parking_lot: uncontended path never enters the kernel.
     marks: parking_lot::Mutex<Marks>,
@@ -73,10 +73,17 @@ fn already_exists(path: &Path) -> io::Error {
 }
 
 impl ViewFs {
-    /// A view that has changed nothing yet.
+    /// A view of the operating system's files that has changed nothing yet.
     pub(crate) fn new() -> Self {
+        Self::over(std::sync::Arc::new(StdFs))
+    }
+
+    /// A view of the files `host` holds that has changed nothing yet: the
+    /// filesystem a store's trees actually live on, which need not be the
+    /// operating system's.
+    pub(crate) fn over(host: std::sync::Arc<dyn Fs>) -> Self {
         Self {
-            host: StdFs,
+            host,
             view: MemFs::new(),
             marks: parking_lot::Mutex::new(Marks::default()),
         }

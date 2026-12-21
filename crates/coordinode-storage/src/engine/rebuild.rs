@@ -241,14 +241,17 @@ pub struct StoredVersion<'a> {
 }
 
 /// `config` with its trees opened through a view of the files as they
-/// stand: what opening a tree writes (its manifest rolled over, its lock)
-/// stays in memory, and the directory keeps its files, names and bytes.
-fn inspecting(
+/// stand on the store's own filesystem: what opening a tree writes (its
+/// manifest rolled over, its lock) stays in memory, and the directory keeps
+/// its files, names and bytes.
+pub(crate) fn inspecting(
     config: &crate::engine::config::StorageConfig,
 ) -> crate::engine::config::StorageConfig {
-    config
-        .clone()
-        .with_fs(std::sync::Arc::new(crate::engine::view_fs::ViewFs::new()))
+    let view = match &config.fs {
+        Some(fs) => crate::engine::view_fs::ViewFs::over(std::sync::Arc::clone(fs)),
+        None => crate::engine::view_fs::ViewFs::new(),
+    };
+    config.clone().with_fs(std::sync::Arc::new(view))
 }
 
 /// The keys the tree of partition `part` at the directory `from` under the

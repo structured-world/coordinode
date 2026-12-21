@@ -21,6 +21,8 @@ use std::path::{Path, PathBuf};
 use crate::engine::config::{Durability, StorageConfig};
 use crate::error::{StorageError, StorageResult};
 
+pub mod timeline;
+
 /// Name of the marker file in the primary endpoint's directory.
 pub const MARKER_FILE: &str = "ENGINE_FORMAT";
 
@@ -66,7 +68,11 @@ pub enum FormatOpen {
     /// A new directory, now marked with the current format.
     Created,
     /// Already in the current format.
-    Current,
+    Current {
+        /// What the marker records of the store's temporal layout as the
+        /// open found it.
+        layout: MarkerLayout,
+    },
     /// Migrated from the named format to the current one; the marker moves
     /// when [`settle`] is called after the open succeeds.
     Migrated {
@@ -76,7 +82,24 @@ pub enum FormatOpen {
         from: u32,
         /// The format it is in now.
         to: u32,
+        /// What the old marker recorded of the store's temporal layout,
+        /// which the step leaves as it was.
+        layout: MarkerLayout,
     },
+}
+
+/// What a format marker records of the store's temporal layout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MarkerLayout {
+    /// Every temporal node version lies in its timeline and every history
+    /// assertion in its directory ([`TIMELINE_LINE`]): established by
+    /// reading the whole store and its log, or true of a directory this
+    /// build made.
+    Timeline,
+    /// Not established: a store whose layout an open has not read yet, or
+    /// files written from a source this build has not judged (a stream from
+    /// a peer, a restored image). The next open reads it once.
+    Unverified,
 }
 
 /// Record the format a migration reached, once the open that ran it has
@@ -87,7 +110,9 @@ pub fn settle(
     footprints: &crate::engine::footprint::Footprints,
 ) -> StorageResult<()> {
     match opened {
-        FormatOpen::Migrated { dir, to, .. } => write_marker(dir, *to, footprints),
+        FormatOpen::Migrated {
+            dir, to, layout, ..
+        } => write_marker(dir, *to, *layout, footprints),
         _ => Ok(()),
     }
 }
@@ -207,10 +232,14 @@ fn prepare_held(
         Some(&primary) if primary_durable => read_marker(primary)?.is_some(),
         _ => false,
     };
+    // The claims a published restore left, removed only once every check
+    // below has passed: a refused open leaves the directories as it found
+    // them.
+    let mut left_by_published = Vec::new();
     for &dir in dirs {
         match read_claim(dir)? {
             None => {}
-            Some(claim) if claim.endpoints == resolved && published => remove_claim(dir)?,
+            Some(claim) if claim.endpoints == resolved && published => left_by_published.push(dir),
             Some(claim) if claim.endpoints == resolved => {
                 return Err(StorageError::RestoreIncomplete {
                     path: dir.display().to_string(),
@@ -231,6 +260,35 @@ fn prepare_held(
     let format = prepare_primary(config)?;
     for &dir in dirs {
         refuse_flat_layout(dir)?;
+    }
+    // A store whose marker does not record its temporal layout is read once,
+    // the whole of it and its log, before anything opens it: one holding a
+    // row of the earlier layout is refused unchanged, any other is recorded
+    // so no later open reads it again.
+    let format = match (&format, dirs.first()) {
+        (
+            FormatOpen::Current {
+                layout: MarkerLayout::Unverified,
+            },
+            Some(&primary),
+        ) => {
+            if let Some(found) = timeline::find_pre_timeline_row(config)? {
+                return Err(found.refusal(primary));
+            }
+            write_marker(
+                primary,
+                coordinode_core::version::engine_format_version(),
+                MarkerLayout::Timeline,
+                &crate::engine::footprint::Footprints::default(),
+            )?;
+            FormatOpen::Current {
+                layout: MarkerLayout::Timeline,
+            }
+        }
+        _ => format,
+    };
+    for dir in left_by_published {
+        remove_claim(dir)?;
     }
     Ok(format)
 }
@@ -368,27 +426,40 @@ fn canonical(dirs: &[&Path]) -> StorageResult<Vec<PathBuf>> {
 
 /// [`prepare`] for one directory, a target format and a set of steps.
 pub fn prepare_dir(dir: &Path, runs: u32, steps: &[MigrationStep]) -> StorageResult<FormatOpen> {
-    let found = match read_marker(dir)? {
-        Some(found) => found,
+    let marker = match parse_marker(dir)? {
+        Some(marker) => marker,
         None if is_empty(dir)? => {
             std::fs::create_dir_all(dir).map_err(|e| io_at("create", dir, e))?;
             // Before the footprints are measured: open charges the marker
-            // with the rest of the directory.
-            write_marker(dir, runs, &crate::engine::footprint::Footprints::default())?;
+            // with the rest of the directory. A directory this build makes
+            // holds nothing of the earlier temporal layout.
+            write_marker(
+                dir,
+                runs,
+                MarkerLayout::Timeline,
+                &crate::engine::footprint::Footprints::default(),
+            )?;
             return Ok(FormatOpen::Created);
         }
-        None => 0,
+        None => Marker {
+            format: 0,
+            revisions: false,
+            layout: MarkerLayout::Unverified,
+        },
     };
+    let found = marker.format;
     if found == runs {
         // A directory of this format whose records were written without
         // their revisions: its values would be read with a stamp they do
         // not carry, so it is refused before anything is read.
-        if !marker_has_revisions(dir)? {
+        if !marker.revisions {
             return Err(StorageError::RevisionsMissing {
                 path: dir.display().to_string(),
             });
         }
-        return Ok(FormatOpen::Current);
+        return Ok(FormatOpen::Current {
+            layout: marker.layout,
+        });
     }
     let refuse = || StorageError::UnsupportedFormat {
         path: dir.display().to_string(),
@@ -406,6 +477,7 @@ pub fn prepare_dir(dir: &Path, runs: u32, steps: &[MigrationStep]) -> StorageRes
         dir: dir.to_path_buf(),
         from: found,
         to: runs,
+        layout: marker.layout,
     })
 }
 
@@ -424,18 +496,56 @@ fn marker_text(dir: &Path) -> StorageResult<Option<String>> {
     }
 }
 
-/// The format a directory's marker names, `None` without a marker.
-pub fn read_marker(dir: &Path) -> StorageResult<Option<u32>> {
+/// The line of the format marker saying the store holds temporal nodes only
+/// in their timeline ([`MarkerLayout::Timeline`]).
+pub const TIMELINE_LINE: &str = "temporal-timeline";
+
+/// What a directory's marker records, read once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Marker {
+    /// The engine format it names.
+    format: u32,
+    /// Whether it carries [`REVISIONS_LINE`].
+    revisions: bool,
+    /// Whether it carries [`TIMELINE_LINE`].
+    layout: MarkerLayout,
+}
+
+/// The directory's marker, `None` without one.
+fn parse_marker(dir: &Path) -> StorageResult<Option<Marker>> {
     let Some(text) = marker_text(dir)? else {
         return Ok(None);
     };
-    let format = text.lines().next().unwrap_or_default();
-    format.trim().parse().map(Some).map_err(|_| {
-        StorageError::Io(format!(
-            "{} does not name an engine format: {text:?}",
-            dir.join(MARKER_FILE).display()
-        ))
-    })
+    let mut lines = text.lines();
+    let format = lines
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .parse()
+        .map_err(|_| {
+            StorageError::Io(format!(
+                "{} does not name an engine format: {text:?}",
+                dir.join(MARKER_FILE).display()
+            ))
+        })?;
+    let mut marker = Marker {
+        format,
+        revisions: false,
+        layout: MarkerLayout::Unverified,
+    };
+    for line in lines {
+        if line == REVISIONS_LINE {
+            marker.revisions = true;
+        } else if line == TIMELINE_LINE {
+            marker.layout = MarkerLayout::Timeline;
+        }
+    }
+    Ok(Some(marker))
+}
+
+/// The format a directory's marker names, `None` without a marker.
+pub fn read_marker(dir: &Path) -> StorageResult<Option<u32>> {
+    Ok(parse_marker(dir)?.map(|marker| marker.format))
 }
 
 /// Whether the directory's marker says its records carry their revisions
@@ -445,24 +555,35 @@ pub fn read_marker(dir: &Path) -> StorageResult<Option<u32>> {
 ///
 /// The marker cannot be read.
 pub fn marker_has_revisions(dir: &Path) -> StorageResult<bool> {
-    Ok(marker_text(dir)?.is_some_and(|text| text.lines().skip(1).any(|l| l == REVISIONS_LINE)))
+    Ok(parse_marker(dir)?.is_some_and(|marker| marker.revisions))
+}
+
+/// What the directory's marker records of the store's temporal layout,
+/// `None` without a marker.
+///
+/// # Errors
+///
+/// The marker cannot be read.
+pub fn marker_layout(dir: &Path) -> StorageResult<Option<MarkerLayout>> {
+    Ok(parse_marker(dir)?.map(|marker| marker.layout))
 }
 
 /// Record `format` as the directory's format, its records carrying their
-/// revisions: written aside, made durable, then renamed over the marker, so
-/// a crash leaves the old marker or the new one and never a torn one. The
-/// marker is charged to `footprints` before it is written.
+/// revisions, and `layout` as what is established of its temporal layout:
+/// written aside, made durable, then renamed over the marker, so a crash
+/// leaves the old marker or the new one and never a torn one. The marker is
+/// charged to `footprints` before it is written.
 pub fn write_marker(
     dir: &Path,
     format: u32,
+    layout: MarkerLayout,
     footprints: &crate::engine::footprint::Footprints,
 ) -> StorageResult<()> {
-    write_atomically(
-        dir,
-        MARKER_FILE,
-        &format!("{format}\n{REVISIONS_LINE}\n"),
-        footprints,
-    )
+    let text = match layout {
+        MarkerLayout::Timeline => format!("{format}\n{REVISIONS_LINE}\n{TIMELINE_LINE}\n"),
+        MarkerLayout::Unverified => format!("{format}\n{REVISIONS_LINE}\n"),
+    };
+    write_atomically(dir, MARKER_FILE, &text, footprints)
 }
 
 /// Name of the file each claimed endpoint directory holds while a restore
@@ -643,9 +764,11 @@ pub(crate) fn begin_restore_with(
         }
     }
     if read_marker(primary)?.is_none() {
+        // The image is not judged here: its first open reads its layout.
         write_marker(
             primary,
             coordinode_core::version::engine_format_version(),
+            MarkerLayout::Unverified,
             &none,
         )?;
         step()?;

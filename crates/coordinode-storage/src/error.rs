@@ -200,6 +200,23 @@ pub enum StorageError {
         tree: String,
     },
 
+    /// The store, its retained log or an image of it holds a row in the
+    /// layout of temporal nodes that releases before 0.14 wrote, which this
+    /// release neither reads nor converts. Refusing it changes nothing.
+    #[error(
+        "{path} holds {row} in {place}; this release reads temporal nodes only from their \
+         timeline and does not convert the earlier layout, so the store stays with the release \
+         that reads it"
+    )]
+    PreTimelineLayout {
+        /// The directory or image refused.
+        path: String,
+        /// Where the row was found: a tree of a namespace, a log entry.
+        place: String,
+        /// What the row is.
+        row: coordinode_core::graph::node_history::PreTimelineRow,
+    },
+
     /// A restore into the data directory began and has not finished: the
     /// image there may be partial, so nothing opens it but the restore of
     /// the same image, run again. Opening it changes nothing.

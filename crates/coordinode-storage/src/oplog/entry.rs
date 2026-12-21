@@ -68,12 +68,13 @@ pub enum OplogOp {
     },
     /// No-op heartbeat / gap-fill entry.
     Noop,
-    /// Serialized openraft log entry (Normal or Membership payload).
+    /// The envelope of an openraft log entry, always the entry's first op.
     ///
-    /// Used by the Raft log storage to persist complete openraft
-    /// `Entry<TypeConfig>` objects — including both application data and
-    /// membership change payloads — as oplog entries. The `data` field
-    /// contains the full msgpack-serialized entry.
+    /// `data` is the msgpack-serialized openraft `Entry<TypeConfig>`. A
+    /// membership or blank entry is held whole. A normal entry's envelope
+    /// keeps only its closed bound, with no proposals: each proposal follows
+    /// as its own [`OplogOp::Unit`], the frame a journal records a unit in,
+    /// and reading the entry back puts them in again.
     RaftEntry {
         #[serde(with = "serde_bytes")]
         data: Vec<u8>,

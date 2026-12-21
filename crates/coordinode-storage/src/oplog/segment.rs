@@ -1762,6 +1762,44 @@ impl SegmentReader {
         })
     }
 
+    /// The complete entries of the unsealed segment at `path` that end at
+    /// `end`, as recovery found them ([`SegmentWriter::inspect_tail`]): what
+    /// it keeps when it seals the segment there, read without sealing it.
+    ///
+    /// # Errors
+    ///
+    /// The file cannot be read, is shorter than `end`, or its header is of
+    /// another format.
+    pub(crate) fn complete_prefix(path: &Path, end: u64) -> StorageResult<Vec<OplogEntry>> {
+        let data = std::fs::read(path)
+            .map_err(|e| StorageError::Io(format!("read segment {:?}: {e}", path)))?;
+        let end = usize::try_from(end)
+            .ok()
+            .filter(|&end| end <= data.len() && end as u64 >= HEADER_SIZE)
+            .ok_or_else(|| {
+                StorageError::Io(format!(
+                    "segment {:?} holds {} bytes, short of its complete entries' end {end}",
+                    path,
+                    data.len()
+                ))
+            })?;
+        let header = read_header(&mut Cursor::new(&data))?;
+        if header.version != FORMAT_VERSION {
+            return Err(StorageError::Io(format!(
+                "unsupported oplog version {} in {:?}",
+                header.version, path
+            )));
+        }
+        let prefix = read_frame_prefix(&data[..end]);
+        if prefix.end != end as u64 {
+            return Err(StorageError::Io(format!(
+                "segment {:?}: its entries stop at {} before their end {end}",
+                path, prefix.end
+            )));
+        }
+        Ok(prefix.entries)
+    }
+
     /// All entries in this segment in order.
     pub fn entries(&self) -> &[OplogEntry] {
         &self.entries

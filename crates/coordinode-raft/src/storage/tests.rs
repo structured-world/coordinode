@@ -4369,3 +4369,165 @@ async fn a_hole_above_the_committed_index_ends_the_log_before_it() {
         vec![1, 2]
     );
 }
+
+// -- Temporal layout of the retained log --
+
+/// A proposal writing `key` into the node partition.
+fn node_key_put(id: u64, commit_ts: u64, key: Vec<u8>) -> RaftProposal {
+    RaftProposal {
+        id: coordinode_core::txn::proposal::ProposalId::from_raw(id),
+        mutations: unit![Mutation::Put {
+            partition: PartitionId::Node,
+            key,
+            value: b"v".to_vec(),
+        }],
+        commit_ts: Timestamp::from_raw(commit_ts),
+        start_ts: Timestamp::from_raw(commit_ts - 1),
+        bypass_rate_limiter: false,
+    }
+}
+
+/// A store at `dir` whose trees hold one ordinary node and whose consensus
+/// log holds `entries` as this build writes them ([`LogStore::entry_to_oplog`]),
+/// its marker as a release before the layout line left it.
+fn store_with_log(dir: &std::path::Path, entries: &[Entry]) -> StorageConfig {
+    let config = StorageConfig::with_endpoints(vec![EndpointConfig::new(
+        "default",
+        dir,
+        Media::Hdd,
+        Durability::Durable,
+        Tier::Warm,
+    )]);
+    {
+        let engine = StorageEngine::open(&config).expect("open");
+        engine
+            .put(Partition::Node, b"node:1:1", b"n")
+            .expect("an ordinary node");
+        engine.persist().expect("persist");
+    }
+    let records: Vec<_> = entries
+        .iter()
+        .map(|entry| LogStore::entry_to_oplog(entry).expect("encode"))
+        .collect();
+    let first = records.first().map_or(1, |r| r.index);
+    let path = dir
+        .join("oplog")
+        .join("0")
+        .join(format!("oplog-{first:020}.bin"));
+    std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+    let mut writer = coordinode_storage::oplog::SegmentWriter::create(
+        &path,
+        0,
+        first,
+        coordinode_storage::engine::config::SyncMethod::Full,
+    )
+    .expect("create");
+    for record in &records {
+        writer.append(record).expect("append");
+    }
+    writer.seal().expect("seal");
+    coordinode_storage::format::write_marker(
+        dir,
+        coordinode_core::version::engine_format_version(),
+        coordinode_storage::format::MarkerLayout::Unverified,
+        &coordinode_storage::engine::footprint::Footprints::default(),
+    )
+    .expect("marker");
+    config
+}
+
+/// Every file and directory under `dir`, with the bytes of each file.
+fn tree_of(dir: &std::path::Path) -> Vec<(std::path::PathBuf, Option<Vec<u8>>)> {
+    fn walk(
+        root: &std::path::Path,
+        dir: &std::path::Path,
+        out: &mut Vec<(std::path::PathBuf, Option<Vec<u8>>)>,
+    ) {
+        for entry in std::fs::read_dir(dir).expect("list") {
+            let path = entry.expect("entry").path();
+            let relative = path.strip_prefix(root).expect("inside").to_path_buf();
+            if path.is_dir() {
+                out.push((relative, None));
+                walk(root, &path, out);
+            } else {
+                out.push((relative, Some(std::fs::read(&path).expect("read"))));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(dir, dir, &mut out);
+    out.sort();
+    out
+}
+
+/// A consensus entry whose proposals follow its envelope as unit frames,
+/// the first in this build's layout and the second writing a temporal
+/// version beside node records: the store is refused on open and keeps
+/// every file as it was, its trees holding nothing of the earlier layout.
+/// Bug prevented: the check reading only the envelope, whose proposals are
+/// empty, or only the first unit, and recording a log a catching-up member
+/// would apply the earlier layout from.
+#[test]
+fn a_consensus_entry_with_an_earlier_layout_row_in_its_second_unit_is_refused() {
+    use openraft::entry::RaftEntry as _;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let entry = Entry::new_normal(
+        log_id(1, 1),
+        Request::batch(vec![
+            node_key_put(1, 100, b"node:1:2".to_vec()),
+            node_key_put(
+                2,
+                101,
+                coordinode_core::graph::node::encode_temporal_node_key(
+                    1,
+                    coordinode_core::graph::node::NodeId::from_raw(7),
+                    10,
+                ),
+            ),
+        ]),
+    );
+    let config = store_with_log(dir.path(), &[entry]);
+    let before = tree_of(dir.path());
+    match coordinode_storage::engine::core::Deployment::open(&config) {
+        Err(coordinode_storage::error::StorageError::PreTimelineLayout { row, .. }) => assert_eq!(
+            row,
+            coordinode_core::graph::node_history::PreTimelineRow::VersionBesideNodes
+        ),
+        Err(other) => panic!("refused for another reason: {other}"),
+        Ok(_) => panic!("a store whose log holds the earlier layout opened"),
+    }
+    assert_eq!(
+        before,
+        tree_of(dir.path()),
+        "the refused open changed the store"
+    );
+}
+
+/// The same log with every unit in this build's layout, and a membership
+/// entry that carries no unit, opens and records its layout.
+#[test]
+fn a_consensus_log_in_this_layout_opens() {
+    use openraft::entry::RaftEntry as _;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let membership = openraft::Membership::new(
+        vec![std::collections::BTreeSet::from([1])],
+        std::collections::BTreeMap::from([(1, MemberNode::new("http://node-1".into(), None))]),
+    )
+    .expect("a uniform configuration");
+    let entries = [
+        Entry::new_membership(log_id(1, 1), membership),
+        Entry::new_normal(
+            log_id(1, 2),
+            Request::batch(vec![
+                node_key_put(1, 100, b"node:1:2".to_vec()),
+                node_key_put(2, 101, b"node:1:3".to_vec()),
+            ]),
+        ),
+    ];
+    let config = store_with_log(dir.path(), &entries);
+    drop(coordinode_storage::engine::core::Deployment::open(&config).expect("opens"));
+    assert_eq!(
+        coordinode_storage::format::marker_layout(dir.path()).expect("marker"),
+        Some(coordinode_storage::format::MarkerLayout::Timeline)
+    );
+}

@@ -77,6 +77,40 @@ fn recover_segments(
     shard_id: ShardId,
     must_hold: Option<u64>,
 ) -> StorageResult<Vec<(u64, PathBuf)>> {
+    let plan = plan_recovery(paths, shard_id, must_hold)?;
+    apply_repairs(plan.repairs, plan.lost_from)?;
+    Ok(plan
+        .kept
+        .into_iter()
+        .map(|(first, path, _)| (first, path))
+        .collect())
+}
+
+/// How a segment the log keeps after recovery holds its entries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeptAs {
+    /// Sealed: every entry its footer counts.
+    Sealed,
+    /// Its complete entries, which end at `end`; recovery seals it there.
+    Unsealed { end: u64 },
+}
+
+/// What [`recover_segments`] decides before it changes any file.
+struct RecoveryPlan {
+    /// The segments the log keeps, sorted by first index.
+    kept: Vec<(u64, PathBuf, KeptAs)>,
+    /// The changes to make.
+    repairs: Vec<Repair>,
+    /// The first index the log no longer holds, once a segment skips it.
+    lost_from: Option<u64>,
+}
+
+/// The decisions of [`recover_segments`], made without changing a file.
+fn plan_recovery(
+    paths: Vec<(u64, PathBuf)>,
+    shard_id: ShardId,
+    must_hold: Option<u64>,
+) -> StorageResult<RecoveryPlan> {
     let mut kept = Vec::with_capacity(paths.len());
     let mut repairs = Vec::new();
     // Where the next segment must start, known after a recovered one.
@@ -118,7 +152,7 @@ fn recover_segments(
         match tail {
             TailState::Sealed => {
                 next = None;
-                kept.push((first, path));
+                kept.push((first, path, KeptAs::Sealed));
             }
             TailState::Unsealed {
                 footer,
@@ -134,7 +168,7 @@ fn recover_segments(
                     footer,
                     discarded_bytes,
                 });
-                kept.push((first, path));
+                kept.push((first, path, KeptAs::Unsealed { end }));
             }
             TailState::Empty => {
                 // Named after the first index it was to hold.
@@ -154,7 +188,15 @@ fn recover_segments(
              through index {must_hold} were acknowledged"
         )));
     }
+    Ok(RecoveryPlan {
+        kept,
+        repairs,
+        lost_from,
+    })
+}
 
+/// Make the changes [`plan_recovery`] decided.
+fn apply_repairs(repairs: Vec<Repair>, lost_from: Option<u64>) -> StorageResult<()> {
     for repair in repairs {
         match repair {
             Repair::Seal {
@@ -195,7 +237,72 @@ fn recover_segments(
             }
         }
     }
-    Ok(kept)
+    Ok(())
+}
+
+/// Every segment of shard `shard_id` under `dirs`, as `(first index, path)`
+/// ascending, the way an open of the log lists them: a directory that does
+/// not exist holds none, two segments of one first index are refused.
+///
+/// # Errors
+///
+/// A directory or one of its entries cannot be read, or two segments share
+/// a first index.
+fn list_shard_segments(dirs: &[PathBuf]) -> StorageResult<Vec<(u64, PathBuf)>> {
+    let mut paths: Vec<(u64, PathBuf)> = Vec::new();
+    for dir in dirs {
+        let entries = match std::fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(StorageError::Io(format!("read oplog dir {dir:?}: {e}"))),
+        };
+        for entry in entries {
+            let entry =
+                entry.map_err(|e| StorageError::Io(format!("read oplog dir {dir:?}: {e}")))?;
+            let p = entry.path();
+            if let Some(idx) = parse_first_index(&p) {
+                paths.push((idx, p));
+            }
+        }
+    }
+    paths.sort_by_key(|&(idx, _)| idx);
+    if let Some(window) = paths.windows(2).find(|w| w[0].0 == w[1].0) {
+        return Err(StorageError::Io(format!(
+            "duplicate oplog segment first_index={} across endpoints: {:?} and {:?}",
+            window[0].0, window[0].1, window[1].1,
+        )));
+    }
+    Ok(paths)
+}
+
+/// Hand `visit` every entry the log of shard `shard_id` under `dirs` keeps
+/// once an open recovers it, in index order, changing no file: what recovery
+/// would cut off, remove or set aside is not read, a sealed segment is read
+/// with every checksum checked, and an unsealed one up to the end of its
+/// complete entries. `visit` returns `false` to stop.
+///
+/// # Errors
+///
+/// A segment cannot be listed or read, or a kept entry fails its checksum
+/// or does not decode; `visit`'s error.
+pub(crate) fn visit_retained_entries(
+    dirs: &[PathBuf],
+    shard_id: ShardId,
+    mut visit: impl FnMut(&OplogEntry) -> StorageResult<bool>,
+) -> StorageResult<()> {
+    let plan = plan_recovery(list_shard_segments(dirs)?, shard_id, None)?;
+    for (_, path, kept) in plan.kept {
+        let entries = match kept {
+            KeptAs::Sealed => SegmentReader::open(&path)?.into_entries(),
+            KeptAs::Unsealed { end } => SegmentReader::complete_prefix(&path, end)?,
+        };
+        for entry in &entries {
+            if !visit(entry)? {
+                return Ok(());
+            }
+        }
+    }
+    Ok(())
 }
 
 // ── RetainedFloor ─────────────────────────────────────────────────────────────

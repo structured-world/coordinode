@@ -565,10 +565,12 @@ impl StorageEngine {
             StorageError::Io(format!("capture partition {}: {e}", partition.name()))
         })?;
         // The capture is opened as an engine directory, which names its
-        // format like any other.
+        // format like any other. It is a tree of this open store, whose
+        // layout its own open read.
         crate::format::write_marker(
             target,
             coordinode_core::version::engine_format_version(),
+            crate::format::MarkerLayout::Timeline,
             &self.footprints,
         )
     }

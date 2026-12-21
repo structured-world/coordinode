@@ -936,10 +936,13 @@ pub fn receive_store(reader: &mut impl Read, dir: &Path) -> StorageResult<Receiv
         restore_tree(dir, tree)?;
     }
     // A received store is measured by the engine that opens it; the transfer
-    // writes beside the member's store unheld by its footprint.
+    // writes beside the member's store unheld by its footprint. What a peer
+    // sent is not judged here: the open of the received store reads its
+    // layout before anything installs it.
     crate::format::write_marker(
         dir,
         coordinode_core::version::engine_format_version(),
+        crate::format::MarkerLayout::Unverified,
         &crate::engine::footprint::Footprints::default(),
     )?;
     Ok(received)
