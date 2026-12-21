@@ -643,7 +643,7 @@ impl<'t, 'a> Load<'t, 'a> {
 /// carries ahead of them: those exact bindings are published through
 /// `fields` before any record is written, and a dump whose bindings
 /// contradict the target's is refused.
-fn restore_binary<R: BufRead>(
+fn restore_binary<R: Read>(
     load: &mut Load<'_, '_>,
     reader: &mut R,
     force: bool,
@@ -652,11 +652,6 @@ fn restore_binary<R: BufRead>(
     let mut adopted = false;
     let mut entries = 0u64;
 
-    // An empty input has no manifest to lead it, as an unforced restore
-    // requires.
-    if !force && reader.fill_buf()?.is_empty() {
-        return Err(missing_manifest());
-    }
     while let Some(entry) = read_binary_entry(reader)? {
         // The manifest must lead the dump. Any other first entry means a
         // pre-versioned or corrupt file; reject unless forced.
@@ -718,6 +713,16 @@ fn restore_binary<R: BufRead>(
             BackupEntry::Schema { key, value } => restore_schema_entry(load, &key, &value)?,
         }
     }
+    // Even an empty database exports its manifest and its dictionary: an
+    // input with no entry is no dump. Forcing admits whole entries without a
+    // manifest, not this. Refused in the survey, before anything is written.
+    if entries == 0 {
+        return Err(if force {
+            RestoreError::InvalidFormat("the input holds no entry of a binary dump".into())
+        } else {
+            missing_manifest()
+        });
+    }
     Ok(())
 }
 
@@ -736,13 +741,20 @@ fn storage_error(e: coordinode_storage::error::StorageError) -> RestoreError {
 
 /// The next length-prefixed MessagePack entry of a binary dump, `None` at
 /// its end.
-fn read_binary_entry<R: BufRead>(reader: &mut R) -> Result<Option<BackupEntry>, RestoreError> {
+fn read_binary_entry<R: Read>(reader: &mut R) -> Result<Option<BackupEntry>, RestoreError> {
+    let mut len_buf = [0u8; 4];
+    let first = loop {
+        match reader.read(&mut len_buf) {
+            Ok(n) => break n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(RestoreError::Io(e)),
+        }
+    };
     // A dump ends only between entries: no byte is left before a length.
-    if reader.fill_buf()?.is_empty() {
+    if first == 0 {
         return Ok(None);
     }
-    let mut len_buf = [0u8; 4];
-    match reader.read_exact(&mut len_buf) {
+    match reader.read_exact(&mut len_buf[first..]) {
         Ok(()) => {}
         // Some bytes of a length and then nothing: the dump was cut, which
         // no option makes readable.
