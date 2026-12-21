@@ -1666,6 +1666,155 @@ fn a_columnar_table_dropped_leaves_its_namesake_alone() {
     });
 }
 
+/// Namespaces `a` and `b` of one deployment, each with a `trades` of its own
+/// rows whose series in both families show.
+#[cfg(feature = "columnar")]
+struct Namesakes {
+    deployment: Arc<Deployment>,
+    a: NamespaceId,
+    /// The start of each series of a's `trades`.
+    a_series: [String; 2],
+    a_dir: std::path::PathBuf,
+    b: StorageEngine,
+}
+
+#[cfg(feature = "columnar")]
+impl Namesakes {
+    fn open(dir: &TempDir) -> Self {
+        let (deployment, oracle) = open_deployment(&durable_cfg(dir));
+        let a = deployment
+            .engine(deployment.create_namespace("a").expect("a"))
+            .expect("bind a");
+        let b = deployment
+            .engine(deployment.create_namespace("b").expect("b"))
+            .expect("bind b");
+        pile_trades(&a, &oracle, b'a', 0);
+        pile_trades(&b, &oracle, b'b', 0);
+        series_until(&b, "both tables' series", |out| {
+            has_trades_series(out, &a) && has_trades_series(out, &b)
+        });
+        Self {
+            a: a.namespace(),
+            a_series: TABLE_FAMILIES.map(|family| trades_series(&a, family)),
+            a_dir: dir.path().join(Scope::Namespace(a.namespace()).dir()),
+            b,
+            deployment,
+        }
+    }
+
+    /// Assert both series of each namespace's `trades` show, as b's engine
+    /// renders them.
+    fn assert_both(&self, when: &str) {
+        let out = table_series(&self.b);
+        assert!(
+            has_trades_series(&out, &self.b) && self.a_series.iter().all(|s| out.contains(s)),
+            "{when}, both tables keep both series: {out}"
+        );
+    }
+
+    /// Assert no series of a's `trades` shows and both of b's do.
+    fn assert_b_alone(&self, when: &str) {
+        let out = table_series(&self.b);
+        assert!(
+            has_trades_series(&out, &self.b) && !self.a_series.iter().any(|s| out.contains(s)),
+            "{when}, b's series alone show: {out}"
+        );
+    }
+
+    /// Assert a's files go and that b then still has its series and rows.
+    fn assert_a_gone_and_b_whole(&self) {
+        assert!(
+            removed_once_closed(&self.a_dir),
+            "the dropped namespace's files stay: {:?}",
+            walk(&self.a_dir)
+        );
+        self.assert_b_alone("with a's files gone");
+        assert_trades_round(&self.b, b'b', PILE_ROUNDS - 1);
+    }
+}
+
+/// A dropped namespace's tables lose their series with the drop itself, its
+/// trees still open behind it, and a monitor pass that listed them before the
+/// drop brings none back. The other namespace's table of the name keeps its
+/// series and rows. Bug prevented: the drop closed the trees and never
+/// removed the series, which showed a dropped table for the engine's life.
+#[cfg(feature = "columnar")]
+#[test]
+fn a_dropped_namespace_takes_its_tables_series_at_once() {
+    use crate::engine::compaction::listed_pass::ListedPass;
+    let dir = TempDir::new().expect("tmp");
+    let namesakes = Namesakes::open(&dir);
+    let deployment = &namesakes.deployment;
+    let late = ListedPass::over(deployment.coordinator.sets().table_trees());
+
+    deployment.hold_namespace_closes(true);
+    deployment.drop_namespace("a").expect("drop a");
+    namesakes.assert_b_alone("after the drop");
+    assert_eq!(late.judge(), 2, "a's tree is still open to the late pass");
+    namesakes.assert_b_alone("after the late pass");
+
+    deployment.hold_namespace_closes(false);
+    namesakes.assert_a_gone_and_b_whole();
+    assert_eq!(late.judge(), 1, "a's tree stays open");
+    namesakes.assert_b_alone("after a pass over the closed tree");
+}
+
+/// A live namespace closed for being idle keeps its tables' series, closed
+/// and opened again; dropped while closed, it loses them with the drop. Bug
+/// prevented: a drop that finds no open set closes nothing, so series
+/// removed only with the trees' close would stay.
+#[cfg(feature = "columnar")]
+#[test]
+fn an_idle_namespaces_series_stay_until_its_drop() {
+    let dir = TempDir::new().expect("tmp");
+    let namesakes = Namesakes::open(&dir);
+    let deployment = &namesakes.deployment;
+
+    close_idle(deployment, &[namesakes.a]);
+    namesakes.assert_both("with a closed");
+    let again = deployment.engine(namesakes.a).expect("a again");
+    namesakes.assert_both("with a open again");
+    assert_trades_round(&again, b'a', PILE_ROUNDS - 1);
+    drop(again);
+    close_idle(deployment, &[namesakes.a]);
+
+    deployment.drop_namespace("a").expect("drop a");
+    namesakes.assert_b_alone("after the drop");
+    namesakes.assert_a_gone_and_b_whole();
+}
+
+/// A catalog replaced whole, as an installed snapshot replaces it, takes a
+/// namespace it no longer holds live out although its set is closed for being
+/// idle: its tables' series and its files go. Bug prevented: only open
+/// namespaces were held against the new catalog.
+#[cfg(feature = "columnar")]
+#[test]
+fn a_replaced_catalog_retires_an_idle_namespace_too() {
+    use coordinode_core::namespace::{NamespaceState, namespace_record_key};
+    let dir = TempDir::new().expect("tmp");
+    let namesakes = Namesakes::open(&dir);
+    let deployment = &namesakes.deployment;
+    close_idle(deployment, &[namesakes.a]);
+
+    // The record lands as a snapshot's rows do: no drop passes through here.
+    let mut record = crate::engine::metadata::namespace_record(deployment, namesakes.a)
+        .expect("catalog")
+        .expect("a's record");
+    record.state = NamespaceState::Dropping;
+    namesakes
+        .b
+        .put(
+            Partition::Deployment,
+            &namespace_record_key(namesakes.a),
+            &record.encode(),
+        )
+        .expect("the new catalog's record");
+    namesakes.assert_both("before the catalog is adopted");
+    deployment.adopt_catalog().expect("adopt");
+    namesakes.assert_b_alone("after the catalog is adopted");
+    namesakes.assert_a_gone_and_b_whole();
+}
+
 /// A table rebuilt from a checkpoint takes the checkpoint's copy of its own
 /// namespace's table and replays only its own namespace's journalled rows,
 /// though a table of the same name in another namespace was written all

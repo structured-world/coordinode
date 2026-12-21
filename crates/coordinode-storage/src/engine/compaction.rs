@@ -637,6 +637,8 @@ fn compaction_worker_loop(
     }
 }
 
+#[cfg(all(test, feature = "columnar"))]
+pub(crate) mod listed_pass;
 #[cfg(test)]
 #[allow(clippy::expect_used)]
 mod tests;
