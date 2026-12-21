@@ -983,18 +983,55 @@ fn an_entry_whose_units_outgrow_the_store_room_is_lent_to_its_reader() {
     );
     let decoded = engine.decoded_log(&dirs, None);
 
-    // One entry from 0, read with `limit` bytes of the reader's own budget.
-    let read_first = |limit: u64| {
-        let budget = QueryBudget::new(limit);
-        let mut charge = budget.empty_charge();
-        let mut reader = super::Reader {
-            budget: &budget,
-            charge: &mut charge,
-        };
-        decoded.read(&engine, 0, 3, 1, &mut reader)
-    };
+    // What a read of one entry from a cold frame charges its reader for its
+    // lists before it decodes: the list it hands back, room for one entry,
+    // and the fill's list of what it decoded, one page step.
+    let lists = (core::mem::size_of::<Arc<super::DecodedEntry>>()
+        + super::PAGE_STEP * core::mem::size_of::<(Arc<super::DecodedEntry>, bool)>())
+        as u64;
 
-    let (entries, next) = read_first(64 << 20).expect("a reader with room reads");
+    // A reader budget holding the lists, the frame and the entry itself,
+    // nothing for its units: refused while decoding, with room left that
+    // held the frame.
+    let budget = QueryBudget::new(lists + envelope + super::ENTRY_BYTES as u64);
+    let mut charge = budget.empty_charge();
+    let mut reader = super::Reader {
+        budget: &budget,
+        charge: &mut charge,
+    };
+    match decoded.read(&engine, 0, 3, 1, &mut reader) {
+        Err(StorageError::Budget(coordinode_core::budget::BudgetStop::Memory {
+            requested,
+            used,
+            limit,
+        })) => {
+            assert_eq!(requested, envelope, "refused for the frame's entry");
+            assert!(
+                limit - used >= envelope,
+                "refused while decoding: {} bytes left held the frame of {envelope}",
+                limit - used
+            );
+        }
+        other => panic!("a budget short of the decoded units is the budget's, got {other:?}"),
+    }
+    assert_eq!(
+        engine.change_feed_cache_bytes().1,
+        0,
+        "a refused read holds nothing"
+    );
+    drop(charge);
+
+    // The same position with room for its units: the entry, lent to its
+    // reader and charged to it while it lives, the store holding nothing.
+    let budget = QueryBudget::new(64 << 20);
+    let mut charge = budget.empty_charge();
+    let mut reader = super::Reader {
+        budget: &budget,
+        charge: &mut charge,
+    };
+    let (entries, next) = decoded
+        .read(&engine, 0, 3, 1, &mut reader)
+        .expect("a reader with room reads");
     assert_eq!(next, 1);
     let [entry] = entries.as_slice() else {
         panic!("one entry, got {}", entries.len());
@@ -1017,41 +1054,12 @@ fn an_entry_whose_units_outgrow_the_store_room_is_lent_to_its_reader() {
         0,
         "the store holds nothing of it"
     );
-    drop(entries);
-
-    // The least reader budget that reads it; one byte less is refused while
-    // decoding, with room left for the frame itself.
-    let (mut short, mut enough) = (1u64, 64u64 << 20);
-    while enough - short > 1 {
-        let mid = short + (enough - short) / 2;
-        if read_first(mid).is_ok() {
-            enough = mid;
-        } else {
-            short = mid;
-        }
-    }
-    match read_first(short) {
-        Err(StorageError::Budget(coordinode_core::budget::BudgetStop::Memory {
-            requested,
-            used,
-            limit,
-        })) => {
-            assert_eq!(requested, envelope, "refused for the frame's entry");
-            assert!(
-                limit - used >= envelope,
-                "refused while decoding: {} bytes left held the frame of {envelope}",
-                limit - used
-            );
-        }
-        other => panic!("a budget short of the decoded units is the budget's, got {other:?}"),
-    }
-    assert_eq!(
-        engine.change_feed_cache_bytes().1,
-        0,
-        "a refused read holds nothing"
+    assert!(
+        budget.memory_used() > lists,
+        "the reader carries the entry beyond its lists: {} bytes of {lists}",
+        budget.memory_used()
     );
-    let (entries, next) = read_first(enough).expect("the same position with enough budget");
-    assert_eq!(next, 1);
-    assert_eq!(entries.len(), 1);
-    assert_eq!(entries[0].index, 0);
+    drop(entries);
+    drop(charge);
+    assert_eq!(budget.memory_used(), 0, "the reader's charge given back");
 }
