@@ -2,6 +2,36 @@
 
 All notable changes to this crate are documented in this file.
 
+## v0.18.0 - 2026-12-21
+
+### Added
+
+- *(access)* bind client entries to verified principals
+
+### Fixed
+
+- *(query)* resolve traversal filters against the correlated outer row
+- *(schema)* read the catalog above unrelated node commits
+- *(index)* read implication changes above unrelated commits
+- *(index)* read a build's catalog moves past foreign node writes
+- *(index)* judge a unique holder by its view's catalog
+- *(index)* read past commits a shard scan proves foreign
+- *(index)* hand the concluded definition over whole
+- *(index)* build on a lookup readied by its own build
+- *(embed)* provision the label lookup before a publication allocates
+
+### Refactored
+
+- *(index)* name node row trees in the node store
+
+### Testing
+
+- *(query)* read an outer binding in a traversal's inline filters
+- *(index)* a withdrawal behind an unknown commit drops the name
+- *(index)* a withdrawn index's name goes with it under load
+- *(index)* release the change transaction before the build
+- *(index)* cover lookup readiness, part cleanup and lone publication
+
 ## v0.17.0 - 2026-12-20
 
 ### Fixed

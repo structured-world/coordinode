@@ -2,6 +2,31 @@
 
 All notable changes to this crate are documented in this file.
 
+## v0.18.0 - 2026-12-21
+
+### Added
+
+- *(access)* bind client entries to verified principals
+
+### Documentation
+
+- *(storage)* drop the private helper link from check_store
+
+### Fixed
+
+- *(storage)* share the open's pre-write checks with the offline tool
+- *(storage)* refuse the pre-timeline temporal layout on open
+- *(index)* read a build's catalog moves past foreign node writes
+- *(index)* read past commits a shard scan proves foreign
+- *(index)* build on a lookup readied by its own build
+- *(embed)* provision the label lookup before a publication allocates
+
+### Testing
+
+- *(namespace)* late catalog work after a drop is refused
+- *(index)* release the change transaction before the build
+- *(embed)* lone publications beside the background lookup provisioning
+
 ## v0.17.0 - 2026-12-20
 
 ### Documentation

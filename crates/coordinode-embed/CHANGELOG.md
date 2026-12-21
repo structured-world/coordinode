@@ -2,6 +2,39 @@
 
 All notable changes to this crate are documented in this file.
 
+## v0.18.0 - 2026-12-21
+
+### Added
+
+- *(access)* bind client entries to verified principals
+
+### Fixed
+
+- *(embed)* answer a definition with the revision its proof put in force
+- *(server)* keep the API docs free of private links
+- *(tls)* separate the client and inter-node TLS profiles
+- *(index)* read implication changes above unrelated commits
+- *(index)* read past commits a shard scan proves foreign
+- *(embed)* provision the label lookup before a publication allocates
+
+### Testing
+
+- *(embed)* a definition answers the revision its proof put in force
+- *(embed)* observe the member's own deadline on an unread answer
+- *(embed)* read the feed through every entry written
+- *(embed)* read a projection's effects plainly after the apply
+- *(query)* read the mixed relationship key from the bound source
+- *(query)* read a relationship key from both rows at once
+- *(query)* read an outer binding in a traversal's inline filters
+- *(embed)* hold the projection's first read for its records
+- *(embed)* read a missing projection effect at the match's snapshot
+- *(embed)* read a projection's effects first after its apply
+- *(embed)* refuse text index commits instead of deleting the index
+- *(routing)* assert the joiner's routed read by its admission alone
+- *(index)* a change behind an unrelated commit reaches its carriers
+- *(index)* cover lookup readiness, part cleanup and lone publication
+- *(embed)* lone publications beside the background lookup provisioning
+
 ## v0.17.0 - 2026-12-20
 
 ### Fixed

@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## v0.18.0 - 2026-12-21
+
+### Fixed
+
+- *(storage)* share the open's pre-write checks with the offline tool
+- *(storage)* refuse the pre-timeline temporal layout on open
+
 ## v0.14.0 - 2026-12-13
 
 ### Added
