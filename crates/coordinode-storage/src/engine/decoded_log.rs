@@ -141,6 +141,16 @@ impl Reader<'_, '_> {
         self.budget.memory_limit() - self.budget.memory_used()
     }
 
+    /// The refusal of an entry of `requested` bytes the reader's budget
+    /// cannot decode.
+    fn out_of_memory(&self, requested: usize) -> StorageError {
+        StorageError::Budget(coordinode_core::budget::BudgetStop::Memory {
+            requested: requested as u64,
+            used: self.budget.memory_used(),
+            limit: self.budget.memory_limit(),
+        })
+    }
+
     /// Room in `out` for `more` entries, charged to the reader before the
     /// list grows: the old and the new buffer while the entries move, then
     /// the new one only. `false`, nothing grown, when its budget refuses.
@@ -472,6 +482,25 @@ struct Filled {
     decoded: Vec<(Arc<DecodedEntry>, bool)>,
     /// `(index, offset)` of frames about [`MARK_SPACING`] apart.
     marks: Vec<(u64, u64)>,
+}
+
+/// The frame a fill decodes next: its entry's index, the bytes of its payload
+/// and list of operations, and the segment it is in.
+struct FrameEntry {
+    index: u64,
+    envelope: usize,
+    segment: (u64, u64, u64),
+}
+
+/// How decoding an entry within the store's budget ended.
+enum SharedDecode {
+    /// Decoded and held for later readers.
+    Held(Arc<DecodedEntry>),
+    /// Its units do not fit what the store has left: the frame's payload, to
+    /// decode within the reader's budget.
+    Lend(Vec<u8>),
+    /// The fill stops before this frame.
+    Stop,
 }
 
 #[derive(Debug, Default)]
@@ -1169,100 +1198,133 @@ impl DecodedLog {
                 // goes through the reader's own.
                 break;
             }
+            let frame = FrameEntry {
+                index,
+                envelope,
+                segment,
+            };
             let mut payload = None;
             if envelope <= shared {
-                // The payload, its list of operations and the decoding's
-                // working room count against the store's budget while the
-                // entry is decoded, so concurrent fills see them taken.
-                self.memory.take(shared);
-                let bytes = match frames.read_payload() {
-                    Ok(Some(bytes)) => bytes,
-                    // A checksum that fails ends the complete frames.
-                    Ok(None) => {
-                        self.memory.give(shared);
-                        break;
-                    }
-                    Err(e) => {
-                        self.memory.give(shared);
-                        return Err(e);
-                    }
-                };
-                // Room for the entry itself is kept out of what its units may take.
-                let units_room = shared - envelope - ENTRY_BYTES.min(shared - envelope);
-                let held = self.decode(engine, &bytes, index, units_room as u64);
-                self.memory.give(shared);
-                match held {
-                    Ok((units, kept)) => {
-                        let bytes = kept + ENTRY_BYTES;
-                        self.memory.take(bytes);
-                        decoded.push((
-                            self.entry(index, units, frames.at(), segment, Some(bytes)),
-                            true,
-                        ));
+                match self.decode_shared(engine, &mut frames, &frame, shared, decoded.is_empty())? {
+                    SharedDecode::Held(entry) => {
+                        decoded.push((entry, true));
                         expect = index + 1;
                         continue;
                     }
-                    // Its units do not fit what the store has left: the first
-                    // entry of a fill goes through the reader's budget.
-                    Err(EntryOutcome::NoRoom) if decoded.is_empty() => payload = Some(bytes),
-                    Err(EntryOutcome::NoRoom | EntryOutcome::Unreadable) => break,
-                    Err(EntryOutcome::Failed(e)) => return Err(e),
+                    SharedDecode::Lend(bytes) => payload = Some(bytes),
+                    SharedDecode::Stop => break,
                 }
             }
-            // Decoded within the reader's own budget, charged to it before
-            // anything of the entry is allocated, as a read the store shares
-            // nothing of is; lent to other readers while it lives.
-            let room = reader.room();
-            if envelope as u64 > room {
-                return Err(StorageError::Budget(
-                    coordinode_core::budget::BudgetStop::Memory {
-                        requested: envelope as u64,
-                        used: reader.budget.memory_used(),
-                        limit: reader.budget.memory_limit(),
-                    },
-                ));
-            }
-            reader.charge.grow(room).map_err(StorageError::Budget)?;
-            let bytes = match payload {
-                Some(bytes) => Ok(Some(bytes)),
-                None => frames.read_payload(),
-            };
-            // Room for the entry itself is kept out of what its units may take.
-            let units_room = room - envelope as u64;
-            let units_room = units_room - (ENTRY_BYTES as u64).min(units_room);
-            let outcome = match bytes {
-                Ok(Some(bytes)) => self.decode(engine, &bytes, index, units_room),
-                Ok(None) => Err(EntryOutcome::Unreadable),
-                Err(e) => Err(EntryOutcome::Failed(e)),
-            };
-            match outcome {
-                Ok((units, kept)) => {
-                    let bytes = (kept + ENTRY_BYTES) as u64;
-                    // What the entry does not keep returns to the reader.
-                    reader.charge.shrink(room - bytes.min(room));
-                    decoded.push((self.entry(index, units, frames.at(), segment, None), false));
-                }
-                Err(failed) => {
-                    reader.charge.shrink(room);
-                    match failed {
-                        EntryOutcome::NoRoom => {
-                            return Err(StorageError::Budget(
-                                coordinode_core::budget::BudgetStop::Memory {
-                                    requested: envelope as u64,
-                                    used: reader.budget.memory_used(),
-                                    limit: reader.budget.memory_limit(),
-                                },
-                            ));
-                        }
-                        EntryOutcome::Unreadable => {}
-                        EntryOutcome::Failed(e) => return Err(e),
-                    }
-                }
+            if let Some(entry) = self.decode_lent(engine, &mut frames, payload, &frame, reader)? {
+                decoded.push((entry, false));
             }
             // One entry past the store's budget at a time.
             break;
         }
         Ok(Filled { decoded, marks })
+    }
+
+    /// Decode `frame`'s entry within the store's budget, `shared` bytes of
+    /// which are free. The payload, its list of operations and the decoding's
+    /// working room count against the store's budget while the entry is
+    /// decoded, so concurrent fills see them taken.
+    fn decode_shared(
+        &self,
+        engine: &Deployment,
+        frames: &mut FrameCursor,
+        frame: &FrameEntry,
+        shared: usize,
+        first_of_fill: bool,
+    ) -> StorageResult<SharedDecode> {
+        self.memory.take(shared);
+        let bytes = match frames.read_payload() {
+            Ok(Some(bytes)) => bytes,
+            // A checksum that fails ends the complete frames.
+            Ok(None) => {
+                self.memory.give(shared);
+                return Ok(SharedDecode::Stop);
+            }
+            Err(e) => {
+                self.memory.give(shared);
+                return Err(e);
+            }
+        };
+        // Room for the entry itself is kept out of what its units may take.
+        let units_room = shared - frame.envelope - ENTRY_BYTES.min(shared - frame.envelope);
+        let held = self.decode(engine, &bytes, frame.index, units_room as u64);
+        self.memory.give(shared);
+        match held {
+            Ok((units, kept)) => {
+                let bytes = kept + ENTRY_BYTES;
+                self.memory.take(bytes);
+                Ok(SharedDecode::Held(self.entry(
+                    frame.index,
+                    units,
+                    frames.at(),
+                    frame.segment,
+                    Some(bytes),
+                )))
+            }
+            // Its units do not fit what the store has left: the first entry
+            // of a fill goes through the reader's budget.
+            Err(EntryOutcome::NoRoom) if first_of_fill => Ok(SharedDecode::Lend(bytes)),
+            Err(EntryOutcome::NoRoom | EntryOutcome::Unreadable) => Ok(SharedDecode::Stop),
+            Err(EntryOutcome::Failed(e)) => Err(e),
+        }
+    }
+
+    /// Decode `frame`'s entry within the reader's own budget, charged to it
+    /// before anything of the entry is allocated, as a read the store shares
+    /// nothing of is; lent to other readers while it lives. `payload` is the
+    /// frame's payload when it was read already. None when the frame does not
+    /// read as its entry.
+    fn decode_lent(
+        &self,
+        engine: &Deployment,
+        frames: &mut FrameCursor,
+        payload: Option<Vec<u8>>,
+        frame: &FrameEntry,
+        reader: &mut Reader<'_, '_>,
+    ) -> StorageResult<Option<Arc<DecodedEntry>>> {
+        let room = reader.room();
+        if frame.envelope as u64 > room {
+            return Err(reader.out_of_memory(frame.envelope));
+        }
+        reader.charge.grow(room).map_err(StorageError::Budget)?;
+        let bytes = match payload {
+            Some(bytes) => Ok(Some(bytes)),
+            None => frames.read_payload(),
+        };
+        // Room for the entry itself is kept out of what its units may take.
+        let units_room = room - frame.envelope as u64;
+        let units_room = units_room - (ENTRY_BYTES as u64).min(units_room);
+        let outcome = match bytes {
+            Ok(Some(bytes)) => self.decode(engine, &bytes, frame.index, units_room),
+            Ok(None) => Err(EntryOutcome::Unreadable),
+            Err(e) => Err(EntryOutcome::Failed(e)),
+        };
+        match outcome {
+            Ok((units, kept)) => {
+                let bytes = (kept + ENTRY_BYTES) as u64;
+                // What the entry does not keep returns to the reader.
+                reader.charge.shrink(room - bytes.min(room));
+                Ok(Some(self.entry(
+                    frame.index,
+                    units,
+                    frames.at(),
+                    frame.segment,
+                    None,
+                )))
+            }
+            Err(failed) => {
+                reader.charge.shrink(room);
+                match failed {
+                    EntryOutcome::NoRoom => Err(reader.out_of_memory(frame.envelope)),
+                    EntryOutcome::Unreadable => Ok(None),
+                    EntryOutcome::Failed(e) => Err(e),
+                }
+            }
+        }
     }
 
     /// A decoded entry, charged to the store's budget for `held` bytes, or
