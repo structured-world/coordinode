@@ -1251,106 +1251,76 @@ impl ServerConfig {
         let mut cfg = StorageConfig::try_with_endpoints(self.storage_endpoints())?;
         cfg.backpressure = self.storage.backpressure;
         let compression = &self.storage.compression;
-        if let Some(codec) = compression.hot {
-            cfg.compression.hot_codec = codec;
-        }
-        if let Some(codec) = compression.cold {
-            cfg.compression.cold_codec = codec;
-        }
-        if let Some(threshold) = compression.cold_level_threshold {
-            cfg.compression.cold_level_threshold = threshold;
-        }
+        set_if_given(&mut cfg.compression.hot_codec, compression.hot);
+        set_if_given(&mut cfg.compression.cold_codec, compression.cold);
+        set_if_given(
+            &mut cfg.compression.cold_level_threshold,
+            compression.cold_level_threshold,
+        );
         if !compression.partitions.is_empty() {
             cfg.partition_compression = Some(compression.partitions.clone());
         }
         let oplog = self.storage.oplog;
-        if let Some(bytes) = oplog.segment_max_bytes {
-            cfg.oplog_segment_max_bytes = bytes.get();
-        }
-        if let Some(entries) = oplog.segment_max_entries {
-            cfg.oplog_segment_max_entries = entries.get();
-        }
-        if let Some(secs) = oplog.retention_secs {
-            cfg.oplog_retention_secs = secs;
-        }
-        if let Some(sync) = oplog.sync_method {
-            cfg.oplog_sync_method = sync;
-        }
-        if let Some(ms) = oplog.volatile_flush_interval_ms {
-            cfg.volatile_flush_interval_ms = ms;
-        }
-        if let Some(bytes) = oplog.volatile_flush_bytes {
-            cfg.volatile_flush_bytes = bytes;
-        }
-        if let Some(entries) = oplog.local_journal_compact_entries {
-            cfg.local_journal_compact_entries = entries.get();
-        }
+        set_if_given(
+            &mut cfg.oplog_segment_max_bytes,
+            oplog.segment_max_bytes.map(NonZeroU64::get),
+        );
+        set_if_given(
+            &mut cfg.oplog_segment_max_entries,
+            oplog.segment_max_entries.map(NonZeroU32::get),
+        );
+        set_if_given(&mut cfg.oplog_retention_secs, oplog.retention_secs);
+        set_if_given(&mut cfg.oplog_sync_method, oplog.sync_method);
+        set_if_given(
+            &mut cfg.volatile_flush_interval_ms,
+            oplog.volatile_flush_interval_ms,
+        );
+        set_if_given(&mut cfg.volatile_flush_bytes, oplog.volatile_flush_bytes);
+        set_if_given(
+            &mut cfg.local_journal_compact_entries,
+            oplog.local_journal_compact_entries.map(NonZeroU64::get),
+        );
         // The MVCC time-travel window is an engine setting: the engine holds
         // its GC watermark back by it on every node, registry or not.
-        if let Some(secs) = self.retention_window_secs {
-            cfg.retention_window_secs = secs;
-        }
+        set_if_given(&mut cfg.retention_window_secs, self.retention_window_secs);
         // The invariant guard lives in the engine, so both of its settings are
         // engine settings: what it may hold, and where it looks for a node.
-        if let Some(limit) = self.max_invariant_claims {
-            cfg.max_invariant_claims = limit;
-        }
-        if let Some(limit) = self.max_commits_in_flight {
-            cfg.max_commits_in_flight = limit;
-        }
-        if let Some(capacity) = self.index_feed_capacity {
-            cfg.index_feed_capacity = capacity;
-        }
-        if let Some(batch) = self.text_index_batch {
-            cfg.text_index_batch = batch.get();
-        }
-        if let Some(ms) = self.text_index_retry_ms {
-            cfg.text_index_retry_ms = ms.get();
-        }
-        if let Some(on) = self.temporal_node_copies {
-            cfg.temporal_node_copies = on;
-        }
-        if let Some(bytes) = self.min_free_bytes {
-            cfg.min_free_bytes = bytes;
-        }
-        if let Some(bytes) = self.resume_free_bytes {
-            cfg.resume_free_bytes = bytes;
-        }
-        if let Some(ms) = self.free_space_check_ms {
-            cfg.free_space_check_ms = ms.get();
-        }
+        set_if_given(&mut cfg.max_invariant_claims, self.max_invariant_claims);
+        set_if_given(&mut cfg.max_commits_in_flight, self.max_commits_in_flight);
+        set_if_given(&mut cfg.index_feed_capacity, self.index_feed_capacity);
+        set_if_given(
+            &mut cfg.text_index_batch,
+            self.text_index_batch.map(NonZeroUsize::get),
+        );
+        set_if_given(
+            &mut cfg.text_index_retry_ms,
+            self.text_index_retry_ms.map(NonZeroU64::get),
+        );
+        set_if_given(&mut cfg.temporal_node_copies, self.temporal_node_copies);
+        set_if_given(&mut cfg.min_free_bytes, self.min_free_bytes);
+        set_if_given(&mut cfg.resume_free_bytes, self.resume_free_bytes);
+        set_if_given(
+            &mut cfg.free_space_check_ms,
+            self.free_space_check_ms.map(NonZeroU64::get),
+        );
         // The maintenance rate is converted to bytes with the other MiB
         // settings (`byte_sizes`); its backoff needs no conversion.
-        if let Some(ms) = self.maintenance_backoff_ms {
-            cfg.maintenance_backoff_ms = ms;
-        }
-        if let Some(strategy) = self.compaction_strategy {
-            cfg.compaction_strategy = strategy;
-        }
-        if let Some(depth) = self.vector_locality_depth {
-            cfg.vector_locality_depth = depth;
-        }
-        if let Some(bytes) = self.scan_read_ahead_bytes {
-            cfg.scan_read_ahead_bytes = bytes;
-        }
-        if let Some(bytes) = self.blob_block_bytes {
-            cfg.blob_block_bytes = bytes;
-        }
-        if let Some(bytes) = self.blob_chunk_bytes {
-            cfg.blob_chunk_bytes = bytes;
-        }
-        if let Some(bytes) = self.blob_file_dictionary_bytes {
-            cfg.blob_file_dictionary_bytes = bytes;
-        }
-        if let Some(level) = self.columnar_encoded_from_level {
-            cfg.columnar_encoded_from_level = level;
-        }
-        if let Some(ms) = self.snapshot_wait_ms {
-            cfg.snapshot_wait_ms = ms;
-        }
-        if let Some(shard) = self.node_shard {
-            cfg.node_shard = shard;
-        }
+        set_if_given(&mut cfg.maintenance_backoff_ms, self.maintenance_backoff_ms);
+        set_if_given(&mut cfg.compaction_strategy, self.compaction_strategy);
+        set_if_given(&mut cfg.vector_locality_depth, self.vector_locality_depth);
+        set_if_given(&mut cfg.scan_read_ahead_bytes, self.scan_read_ahead_bytes);
+        set_if_given(&mut cfg.blob_block_bytes, self.blob_block_bytes);
+        set_if_given(&mut cfg.blob_chunk_bytes, self.blob_chunk_bytes);
+        set_if_given(
+            &mut cfg.blob_file_dictionary_bytes,
+            self.blob_file_dictionary_bytes,
+        );
+        set_if_given(
+            &mut cfg.columnar_encoded_from_level,
+            self.columnar_encoded_from_level,
+        );
+        set_if_given(&mut cfg.snapshot_wait_ms, self.snapshot_wait_ms);
+        set_if_given(&mut cfg.node_shard, self.node_shard);
         Ok(cfg)
     }
 
@@ -1365,6 +1335,14 @@ impl ServerConfig {
         self.storage_endpoints()
             .iter()
             .any(EndpointConfig::is_page_ecc_enabled)
+    }
+}
+
+/// An engine setting the operator overrode takes the configured value; one
+/// left out of the configuration keeps the engine's default.
+fn set_if_given<T>(setting: &mut T, configured: Option<T>) {
+    if let Some(value) = configured {
+        *setting = value;
     }
 }
 
