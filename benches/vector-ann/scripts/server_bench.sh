@@ -56,7 +56,10 @@ cleanup() {
 trap cleanup EXIT
 
 echo "::group::start server (port $PORT, data $DATA_DIR)"
+# The bench client carries no credentials: one trust domain, named
+# explicitly, as a server requires before it starts.
 ./target/release/coordinode serve \
+  --client-access trusted \
   --addr "127.0.0.1:$PORT" \
   --ops-addr "127.0.0.1:$OPS_PORT" \
   --data "$DATA_DIR" > "$SERVER_LOG" 2>&1 &

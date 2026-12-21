@@ -45,6 +45,9 @@ impl Server {
             .args(["--rest-addr", &format!("127.0.0.1:{rest}")])
             .args(["--ops-addr", &format!("127.0.0.1:{ops}")])
             .args(["--pg-addr", &format!("127.0.0.1:{pg}")])
+            // A server names its client access before it starts; this test
+            // is about its log, whichever access is chosen.
+            .args(["--client-access", "trusted"])
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .spawn()

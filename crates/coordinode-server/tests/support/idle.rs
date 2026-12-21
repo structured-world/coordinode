@@ -57,6 +57,10 @@ pub fn measure(binary: &Path, data: &Path, settle: Duration, window: Duration) -
         .arg(format!("127.0.0.1:{ops}"))
         .arg("--pg-addr")
         .arg(format!("127.0.0.1:{pg}"))
+        // A server names its client access before it starts; an idle one
+        // wakes the same whichever is chosen.
+        .arg("--client-access")
+        .arg("trusted")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()

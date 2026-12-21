@@ -92,7 +92,10 @@ for i in 1 2 3; do
   port="${PORTS[$((i - 1))]}"
   data="$WORK_DIR/node$i"
   mkdir -p "$data"
+  # The bench client carries no credentials: one trust domain, named
+  # explicitly, as a server requires before it starts.
   ./target/release/coordinode serve \
+    --client-access trusted \
     --node-id "$i" \
     --addr "127.0.0.1:$port" \
     --advertise-addr "http://127.0.0.1:$port" \

@@ -69,6 +69,9 @@ fn rest_write_is_visible_over_grpc() -> Result<(), Box<dyn std::error::Error>> {
             .args(["--rest-addr", &format!("127.0.0.1:{rest}")])
             .args(["--ops-addr", &format!("127.0.0.1:{ops}")])
             .args(["--pg-addr", &format!("127.0.0.1:{pg}")])
+            // One trust domain, chosen explicitly: these calls carry no
+            // credentials, and a server names its access before it starts.
+            .args(["--client-access", "trusted"])
             .stdout(Stdio::null())
             .stderr(Stdio::inherit())
             .spawn()?,

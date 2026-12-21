@@ -54,6 +54,9 @@ fn command(data: &Path, ports: &Ports, extra: &[&str]) -> Command {
         .args(["--addr", &format!("127.0.0.1:{}", ports.grpc)])
         .args(["--rest-addr", &format!("127.0.0.1:{}", ports.rest)])
         .args(["--ops-addr", &format!("127.0.0.1:{}", ports.ops)])
+        // A server names its client access before it starts; what these
+        // tests check is the TLS of the ports, whichever access is chosen.
+        .args(["--client-access", "trusted"])
         .args(extra);
     command
 }

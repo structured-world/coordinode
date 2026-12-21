@@ -87,7 +87,10 @@ mkdir -p "$COORDINODE_DATA"
 
 echo "===> starting fresh coordinode-server on :$COORDINODE_GRPC_PORT"
 LOG="${COORDINODE_DATA}.startup.log"
+# VDBBench connects without credentials: one trust domain, named explicitly,
+# as a server requires before it starts.
 nohup "$COORDINODE_REPO/target/release/coordinode" serve \
+    --client-access trusted \
     --addr "0.0.0.0:${COORDINODE_GRPC_PORT}" \
     --ops-addr "127.0.0.1:${COORDINODE_OPS_PORT}" \
     --data "$COORDINODE_DATA" \

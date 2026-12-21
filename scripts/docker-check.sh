@@ -2,6 +2,8 @@
 # Build the release image natively for a Docker daemon's own platform and
 # smoke-test it:
 #   - the binary reports its version;
+#   - the image as shipped refuses to start until a run names its client
+#     access;
 #   - a container started from it becomes healthy by the image's own
 #     HEALTHCHECK;
 #   - `coordinode healthcheck --config` inside a container probes the ops
@@ -88,10 +90,20 @@ docker buildx build --builder "$RUN_ID" --platform "$PLATFORM" \
 echo "==> version"
 docker run --rm "$IMAGE" version
 
+echo "==> the image chooses no client access"
+# Started as shipped, the server refuses to run until the operator names the
+# access, and says so.
+REFUSED="$(docker run --rm "$IMAGE" 2>&1 || true)"
+if [[ "$REFUSED" != *"client_access is not set"* ]]; then
+    echo "the image started without a chosen client access: $REFUSED" >&2
+    exit 1
+fi
+
 echo "==> the image's HEALTHCHECK"
 # Run every second here instead of on its production schedule, so the check
-# exercises what a deployment relies on.
-SERVER_ID="$(docker run -d --health-interval 1s --health-start-period 0s "$IMAGE")"
+# exercises what a deployment relies on. The access is named, as a run must.
+SERVER_ID="$(docker run -d --health-interval 1s --health-start-period 0s "$IMAGE" \
+    serve --addr '[::]:7080' --data /data --client-access trusted)"
 CONTAINERS+=("$SERVER_ID")
 healthy=false
 for _ in $(seq 1 60); do
@@ -121,7 +133,7 @@ echo "==> healthcheck --config"
 # The config moves the ops port off the default; it is copied into the
 # container, which works against a remote daemon too.
 CONFIG="$(mktemp)"
-printf 'ops_addr: "127.0.0.1:9184"\n' >"$CONFIG"
+printf 'ops_addr: "127.0.0.1:9184"\nclient_access: trusted\n' >"$CONFIG"
 # mktemp makes the file 0600 and `docker cp` keeps the mode; the server runs
 # as an unprivileged uid, which must be able to read it.
 chmod 0644 "$CONFIG"
