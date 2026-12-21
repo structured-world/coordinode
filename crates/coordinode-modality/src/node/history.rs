@@ -222,6 +222,14 @@ fn read_held(txn: &mut Transaction, shard_id: u16, node_id: NodeId) -> StoreResu
     Ok(held)
 }
 
+/// The blocks of one commit, filled.
+struct FilledBlocks {
+    /// The parts, in order.
+    parts: Vec<BlockBuilder>,
+    /// Where each assertion landed: its valid start, part and entry.
+    directory: Vec<(i64, u16, u16)>,
+}
+
 /// One relayout of a node's history into `target`.
 struct Relayout {
     shard_id: u16,
@@ -266,7 +274,7 @@ impl Relayout {
             }
             return Ok(());
         }
-        let (parts, directory) = self.fill_blocks(assertions)?;
+        let FilledBlocks { parts, directory } = self.fill_blocks(assertions)?;
         for (part, builder) in parts.iter().enumerate() {
             let part = u16::try_from(part).map_err(|_| block_failure(BlockError::Full))?;
             txn.put(
@@ -295,12 +303,8 @@ impl Relayout {
 
     /// Fill blocks with `assertions` of one commit in their order, a new
     /// part when one is full, marking as moved each assertion not placed
-    /// already. The parts, and where each assertion landed: its valid start,
-    /// part and entry.
-    fn fill_blocks(
-        &mut self,
-        assertions: &[&Held],
-    ) -> StoreResult<(Vec<BlockBuilder>, Vec<(i64, u16, u16)>)> {
+    /// already.
+    fn fill_blocks(&mut self, assertions: &[&Held]) -> StoreResult<FilledBlocks> {
         let mut parts: Vec<BlockBuilder> = vec![BlockBuilder::new(BlockLimits::DEFAULT)];
         let mut directory = Vec::with_capacity(assertions.len());
         for h in assertions {
@@ -328,7 +332,7 @@ impl Relayout {
                 self.moved.insert((h.valid_from, h.commit));
             }
         }
-        Ok((parts, directory))
+        Ok(FilledBlocks { parts, directory })
     }
 
     /// Give every assertion of `held` not in a time record one.
