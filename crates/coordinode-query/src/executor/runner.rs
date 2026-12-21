@@ -9655,6 +9655,164 @@ fn named_value<'a>(
     }
 }
 
+/// What a traversal's inline target and edge filters read of the outer row,
+/// found once per traversal and only inside a correlated join, for each
+/// filter in pattern order (target filters first, then edge filters).
+/// Outside a correlated join it holds nothing, so an ordinary traversal
+/// does no more than it did.
+struct TraversalFilters {
+    outer: Vec<OuterReads>,
+}
+
+/// What one inline traversal filter reads of the outer row.
+#[derive(Default)]
+struct OuterReads {
+    /// The names its expression reads that the outer row binds.
+    names: Vec<String>,
+    /// Every name its expression reads is bound by the outer row, so a
+    /// candidate that binds none of them evaluates it over the outer row
+    /// itself.
+    only_outer: bool,
+}
+
+impl TraversalFilters {
+    fn of(params: &TraverseParams<'_>, outer: Option<&Row>) -> Self {
+        let Some(outer) = outer else {
+            return Self { outer: Vec::new() };
+        };
+        let reads = params
+            .target_filters
+            .iter()
+            .chain(params.edge_filters)
+            .map(|(_, expr)| {
+                let mut names = Vec::new();
+                collect_expr_vars(expr, &mut names);
+                names.sort_unstable();
+                names.dedup();
+                let read = names.len();
+                names.retain(|name| binding_columns(outer, name).next().is_some());
+                OuterReads {
+                    only_outer: read > 0 && names.len() == read,
+                    names,
+                }
+            })
+            .collect();
+        Self { outer: reads }
+    }
+
+    /// What filter `i` reads of the outer row; nothing outside a correlated
+    /// join.
+    fn reads(&self, i: usize) -> Option<&OuterReads> {
+        self.outer.get(i)
+    }
+}
+
+/// The binding `name` in `row` and its columns `name.key`.
+fn binding_columns<'r>(
+    row: &'r Row,
+    name: &'r str,
+) -> impl Iterator<Item = (&'r String, &'r Value)> {
+    let from = (
+        core::ops::Bound::Included(name),
+        core::ops::Bound::Unbounded,
+    );
+    row.range::<str, _>(from)
+        .take_while(move |(key, _)| key.starts_with(name))
+        .filter(move |(key, _)| {
+            key.len() == name.len() || key.as_bytes().get(name.len()) == Some(&b'.')
+        })
+}
+
+/// Whether the candidate `row` holds, in its column `variable.prop`, the
+/// value of the inline traversal filter `expr`, resolved in the candidate's
+/// own bindings and then in `outer`, the row a correlated join lends its
+/// right side: a target's or an edge's `{p: k}` reads an outer `k` as a
+/// node's inline filter does.
+///
+/// A name the filter is read by is looked up in place, in either row. Any
+/// other expression is evaluated for this candidate: over the outer row
+/// itself when the candidate binds none of the names it reads and the outer
+/// row binds them all, else over the candidate's own row, to which the outer
+/// bindings in `reads` it lacks are lent for the evaluation alone, charged on
+/// `budget` while they are held. A local binding wins and neither row is
+/// copied. A column name too long for the stack, which a lookup assembles on
+/// the heap, is charged while the filter is judged; a short one charges
+/// nothing.
+fn traversal_filter_matches(
+    (variable, prop): (&str, &str),
+    expr: &crate::plan::expr::Expr,
+    reads: Option<&OuterReads>,
+    row: &mut Row,
+    outer: Option<&Row>,
+    budget: &coordinode_core::budget::QueryBudget,
+) -> Result<bool, ExecutionError> {
+    use coordinode_core::graph::types::map_entry_bytes;
+    const NULL: &Value = &Value::Null;
+    // The lookups of this filter's column and of a column its value names.
+    let lookups = super::row::column_lookup_bytes(variable, prop) + filter_lookup_bytes(expr);
+    let _lookups = if lookups > 0 {
+        let mut charge = budget.empty_charge();
+        charge.grow(lookups)?;
+        Some(charge)
+    } else {
+        None
+    };
+    if let Some(expected) = named_value(expr, row, outer) {
+        let actual = super::row::property(row, variable, prop).unwrap_or(NULL);
+        return Ok(actual == expected);
+    }
+    let (Some(outer), Some(reads)) = (outer, reads) else {
+        let expected = eval_neutral(expr, row)?;
+        let actual = super::row::property(row, variable, prop).unwrap_or(NULL);
+        return Ok(*actual == expected);
+    };
+    // How many of the outer names the candidate lacks, counted in place: the
+    // common cases (none, or all of them) need no list.
+    let lacks = |name: &&String| binding_columns(row, name).next().is_none();
+    let missing = reads.names.iter().filter(lacks).count();
+    let expected = match (missing, reads.only_outer && missing == reads.names.len()) {
+        // Nothing of the outer row is read: the candidate's own row.
+        (0, _) => eval_neutral(expr, row)?,
+        // Everything is read from the outer row: read there in place.
+        (_, true) => eval_neutral(expr, outer)?,
+        (_, false) => {
+            // Charged before anything is allocated and released after: the
+            // list of names to lend, inline for the few a filter names and
+            // on the heap only past that, then the lent entries.
+            const INLINE: usize = 4;
+            let mut charge = budget.empty_charge();
+            if missing > INLINE {
+                charge.grow((missing * core::mem::size_of::<&str>()) as u64)?;
+            }
+            let mut lent: smallvec::SmallVec<[&str; INLINE]> =
+                smallvec::SmallVec::with_capacity(missing);
+            lent.extend(reads.names.iter().filter(lacks).map(String::as_str));
+            charge.grow(
+                lent.iter()
+                    .flat_map(|name| binding_columns(outer, name))
+                    .map(|(key, value)| map_entry_bytes(key) + value.held_bytes())
+                    .sum::<u64>(),
+            )?;
+            for name in &lent {
+                for (key, value) in binding_columns(outer, name) {
+                    row.insert(key.clone(), value.clone());
+                }
+            }
+            let expected = eval_neutral(expr, row);
+            // The row is the candidate's again whatever the evaluation gave:
+            // it had none of these columns before they were lent.
+            for name in &lent {
+                for (key, _) in binding_columns(outer, name) {
+                    row.remove(key.as_str());
+                }
+            }
+            expected?
+        }
+    };
+    let actual = super::row::property(row, variable, prop).unwrap_or(NULL);
+    Ok(*actual == expected)
+}
+
 /// Serve a scan of one row-stored table whose key columns `key_filters` all
 /// pin to values independent of the row: the key index names the one row that
 /// can match, so one read replaces a scan of the shard. `property_filters`
@@ -10955,6 +11113,9 @@ struct TargetRowParams<'a> {
     /// emits one row per `(src, tgt)` edgeprop version; when false it emits at
     /// most one row using the legacy single edgeprop entry.
     edge_is_temporal: bool,
+    /// The outer bindings the traversal's inline filters read, found once
+    /// for it.
+    filters: &'a TraversalFilters,
 }
 
 /// A traversal target's records with their `valid_from`, and the charge
@@ -11197,27 +11358,33 @@ fn build_target_rows(
 
     // Apply target / edge inline filters to each candidate row. Filters drop
     // rows individually, so a temporal pair may keep some versions and shed
-    // others.
+    // others. Inside a correlated join a filter reads the outer row too.
+    let outer = ctx.correlated_row.as_ref();
+    let edge_at = target_filters.len();
     let mut kept: Vec<Row> = Vec::with_capacity(edge_property_rows.len());
-    'each_row: for row in edge_property_rows {
-        for (prop_name, filter_expr) in target_filters {
-            let actual = row
-                .get(&format!("{target_variable}.{prop_name}"))
-                .cloned()
-                .unwrap_or(Value::Null);
-            let expected = eval_neutral(filter_expr, &row)?;
-            if actual != expected {
+    'each_row: for mut row in edge_property_rows {
+        for (i, (prop_name, filter_expr)) in target_filters.iter().enumerate() {
+            if !traversal_filter_matches(
+                (target_variable, prop_name),
+                filter_expr,
+                trp.filters.reads(i),
+                &mut row,
+                outer,
+                &budget,
+            )? {
                 continue 'each_row;
             }
         }
         if let Some(ev) = edge_variable {
-            for (prop_name, filter_expr) in params.edge_filters {
-                let actual = row
-                    .get(&format!("{ev}.{prop_name}"))
-                    .cloned()
-                    .unwrap_or(Value::Null);
-                let expected = eval_neutral(filter_expr, &row)?;
-                if actual != expected {
+            for (i, (prop_name, filter_expr)) in params.edge_filters.iter().enumerate() {
+                if !traversal_filter_matches(
+                    (ev, prop_name),
+                    filter_expr,
+                    trp.filters.reads(edge_at + i),
+                    &mut row,
+                    outer,
+                    &budget,
+                )? {
                     continue 'each_row;
                 }
             }
@@ -11247,6 +11414,11 @@ struct ParallelCtx<'a> {
     chunk_size: usize,
     /// Same bound evaluation instant as the sequential execution path.
     evaluation_time: i64,
+    /// The row a correlated join lends the traversal, read by its inline
+    /// filters as the sequential path reads it; shared, never copied.
+    correlated_row: Option<&'a Row>,
+    /// The statement's budget, which a filter's evaluation scope is charged on.
+    budget: &'a coordinode_core::budget::QueryBudget,
     /// Unique schema dependencies discovered by chunk-local caches. Merged
     /// into the owning transaction once, rather than locking for each row.
     schema_reads: parking_lot::Mutex<HashMap<String, u64>>,
@@ -11278,6 +11450,7 @@ fn process_targets_parallel(
     neighbors: &[(u64, Hop)],
     input_row: &Row,
     params: &TraverseParams<'_>,
+    filters: &TraversalFilters,
     pctx: &ParallelCtx<'_>,
     unresolved: &Mutex<Vec<(u64, Hop)>>,
 ) -> Result<Vec<Row>, ExecutionError> {
@@ -11286,6 +11459,7 @@ fn process_targets_parallel(
     let target_filters = params.target_filters;
     let edge_variable = params.edge_variable;
     let source = params.source;
+    let edge_at = target_filters.len();
 
     neighbors
         .par_chunks(pctx.chunk_size.max(1))
@@ -11447,33 +11621,38 @@ fn process_targets_parallel(
                     // yielded as an item rather than swallowed, so the collect
                     // below turns it into the whole call's error; `None` keeps its
                     // one meaning, "this row does not match".
-                    for (prop_name, filter_expr) in target_filters {
-                        let actual = out_row
-                            .get(&format!("{target_variable}.{prop_name}"))
-                            .cloned()
-                            .unwrap_or(Value::Null);
-                        let expected = match eval_neutral(filter_expr, &out_row) {
-                            Ok(v) => v,
-                            Err(e) => return Some(Err(e.into())),
-                        };
-                        if actual != expected {
-                            return None;
+                    // Inside a correlated join a filter reads the outer row
+                    // too, as the sequential path does.
+                    for (i, (prop_name, filter_expr)) in target_filters.iter().enumerate() {
+                        match traversal_filter_matches(
+                            (target_variable, prop_name),
+                            filter_expr,
+                            filters.reads(i),
+                            &mut out_row,
+                            pctx.correlated_row,
+                            pctx.budget,
+                        ) {
+                            Ok(true) => {}
+                            Ok(false) => return None,
+                            Err(e) => return Some(Err(e)),
                         }
                     }
 
                     // Apply inline edge property filters
                     if let Some(ev) = edge_variable {
-                        for (prop_name, filter_expr) in params.edge_filters {
-                            let actual = out_row
-                                .get(&format!("{ev}.{prop_name}"))
-                                .cloned()
-                                .unwrap_or(Value::Null);
-                            let expected = match eval_neutral(filter_expr, &out_row) {
-                                Ok(v) => v,
-                                Err(e) => return Some(Err(e.into())),
-                            };
-                            if actual != expected {
-                                return None;
+                        for (i, (prop_name, filter_expr)) in params.edge_filters.iter().enumerate()
+                        {
+                            match traversal_filter_matches(
+                                (ev, prop_name),
+                                filter_expr,
+                                filters.reads(edge_at + i),
+                                &mut out_row,
+                                pctx.correlated_row,
+                                pctx.budget,
+                            ) {
+                                Ok(true) => {}
+                                Ok(false) => return None,
+                                Err(e) => return Some(Err(e)),
                             }
                         }
                     }
@@ -11519,6 +11698,9 @@ fn execute_single_hop_traverse(
     let budget = Arc::clone(&ctx.budget);
     // Rows kept stay charged for the rest of the statement.
     let mut kept = budget.empty_charge();
+    // The outer row a correlated join lends stays the same for the whole
+    // traversal: what its filters read of it is found once.
+    let filters = TraversalFilters::of(params, ctx.correlated_row.as_ref());
 
     for row in input_rows {
         let source_id = match row.get(params.source) {
@@ -11577,6 +11759,8 @@ fn execute_single_hop_traverse(
                 mvcc_snapshot: ctx.mvcc_snapshot.or(ctx.txn.adj_snapshot()),
                 chunk_size: ctx.adaptive.parallel_chunk_size,
                 evaluation_time: ctx.valid_now,
+                correlated_row: ctx.correlated_row.as_ref(),
+                budget: &budget,
                 schema_reads: parking_lot::Mutex::new(HashMap::new()),
                 // Read keys are not collected: the default conflict level
                 // validates writes only, so commit never consults a read set.
@@ -11589,7 +11773,7 @@ fn execute_single_hop_traverse(
             let with_src: Vec<(u64, Hop)> = neighbors.iter().map(|&hop| (src_raw, hop)).collect();
             let unresolved = Mutex::new(Vec::new());
             let parallel_rows =
-                process_targets_parallel(&with_src, row, params, &pctx, &unresolved)?;
+                process_targets_parallel(&with_src, row, params, &filters, &pctx, &unresolved)?;
             for (label, revision) in pctx.schema_reads.lock().iter() {
                 ctx.txn.note_label_schema_read(label, *revision);
             }
@@ -11620,6 +11804,7 @@ fn execute_single_hop_traverse(
                         .get(hop.edge_type)
                         .copied()
                         .unwrap_or(false),
+                    filters: &filters,
                 };
                 let target_rows = build_target_rows(&trp, params, ctx)?;
                 keep_rows(&mut kept, target_rows, &mut results)?;
@@ -11640,6 +11825,7 @@ fn execute_single_hop_traverse(
                     incoming: hop.incoming,
                     edge_type,
                     edge_is_temporal,
+                    filters: &filters,
                 };
                 let mut target_rows = build_target_rows(&trp, params, ctx)?;
                 if let Some(pv) = params.path_variable {
@@ -11808,6 +11994,9 @@ fn execute_varlen_traverse(
     // with the hash table's slot and control byte.
     let set_entry = (core::mem::size_of::<(u64, u64, usize)>() + 1) as u64;
     let pred_entry = (core::mem::size_of::<(u64, Option<(u64, usize)>)>() + 1) as u64;
+    // The outer row a correlated join lends stays the same for the whole
+    // traversal: what its filters read of it is found once.
+    let filters = TraversalFilters::of(params, ctx.correlated_row.as_ref());
 
     for row in input_rows {
         let source_id = match row.get(params.source) {
@@ -12003,14 +12192,22 @@ fn execute_varlen_traverse(
                     mvcc_snapshot: ctx.mvcc_snapshot.or(ctx.txn.adj_snapshot()),
                     chunk_size: ctx.adaptive.parallel_chunk_size,
                     evaluation_time: ctx.valid_now,
+                    correlated_row: ctx.correlated_row.as_ref(),
+                    budget: &budget,
                     schema_reads: parking_lot::Mutex::new(HashMap::new()),
                     // See the single-hop site: reads are not conflict-tracked
                     // at the default level, so nothing collects here either.
                     occ_read_keys: None,
                 };
                 let unresolved = Mutex::new(Vec::new());
-                let parallel_rows =
-                    process_targets_parallel(&depth_neighbors, row, params, &pctx, &unresolved)?;
+                let parallel_rows = process_targets_parallel(
+                    &depth_neighbors,
+                    row,
+                    params,
+                    &filters,
+                    &pctx,
+                    &unresolved,
+                )?;
                 for (label, revision) in pctx.schema_reads.lock().iter() {
                     ctx.txn.note_label_schema_read(label, *revision);
                 }
@@ -12043,6 +12240,7 @@ fn execute_varlen_traverse(
                             .get(hop.edge_type)
                             .copied()
                             .unwrap_or(false),
+                        filters: &filters,
                     };
                     let target_rows = build_target_rows(&trp, params, ctx)?;
                     keep_rows(&mut kept, target_rows, &mut results)?;
@@ -12074,6 +12272,7 @@ fn execute_varlen_traverse(
                         incoming: hop.incoming,
                         edge_type,
                         edge_is_temporal,
+                        filters: &filters,
                     };
                     let mut target_rows = build_target_rows(&trp, params, ctx)?;
                     if let Some(pv) = params.path_variable {
@@ -15582,8 +15781,21 @@ fn scan_filter_references_outside(
         // A correlated index point-lookup carries its key in `value_expr`;
         // it must drive per-outer-row execution just like a correlated scan.
         LogicalOp::IndexScan { value_expr, .. } => expr_references_outside(value_expr, bound),
-        LogicalOp::Traverse { input, .. }
-        | LogicalOp::Filter { input, .. }
+        // A traversal's own inline filters on its target or its edge can be
+        // the only place the branch reads an outer variable.
+        LogicalOp::Traverse {
+            input,
+            target_filters,
+            edge_filters,
+            ..
+        } => {
+            scan_filter_references_outside(input, bound)
+                || target_filters
+                    .iter()
+                    .chain(edge_filters)
+                    .any(|(_, expr)| expr_references_outside(expr, bound))
+        }
+        LogicalOp::Filter { input, .. }
         | LogicalOp::VectorFilter { input, .. }
         | LogicalOp::TextFilter { input, .. }
         | LogicalOp::Aggregate { input, .. }
