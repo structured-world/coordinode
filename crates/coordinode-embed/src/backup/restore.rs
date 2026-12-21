@@ -643,7 +643,7 @@ impl<'t, 'a> Load<'t, 'a> {
 /// carries ahead of them: those exact bindings are published through
 /// `fields` before any record is written, and a dump whose bindings
 /// contradict the target's is refused.
-fn restore_binary<R: Read>(
+fn restore_binary<R: BufRead>(
     load: &mut Load<'_, '_>,
     reader: &mut R,
     force: bool,
@@ -652,17 +652,18 @@ fn restore_binary<R: Read>(
     let mut adopted = false;
     let mut entries = 0u64;
 
+    // An empty input has no manifest to lead it, as an unforced restore
+    // requires.
+    if !force && reader.fill_buf()?.is_empty() {
+        return Err(missing_manifest());
+    }
     while let Some(entry) = read_binary_entry(reader)? {
         // The manifest must lead the dump. Any other first entry means a
         // pre-versioned or corrupt file; reject unless forced.
         let first_entry = entries == 0;
         entries += 1;
         if first_entry && !matches!(entry, BackupEntry::Manifest { .. }) && !force {
-            return Err(RestoreError::IncompatibleVersion(
-                "binary dump has no leading manifest (pre-versioned or corrupt); \
-                 re-export, or force to restore anyway"
-                    .to_string(),
-            ));
+            return Err(missing_manifest());
         }
 
         match entry {
@@ -720,17 +721,36 @@ fn restore_binary<R: Read>(
     Ok(())
 }
 
+/// The refusal of a binary dump that does not lead with its manifest.
+fn missing_manifest() -> RestoreError {
+    RestoreError::IncompatibleVersion(
+        "binary dump has no leading manifest (pre-versioned or corrupt); \
+         re-export, or force to restore anyway"
+            .to_string(),
+    )
+}
+
 fn storage_error(e: coordinode_storage::error::StorageError) -> RestoreError {
     RestoreError::Storage(e.to_string())
 }
 
 /// The next length-prefixed MessagePack entry of a binary dump, `None` at
 /// its end.
-fn read_binary_entry<R: Read>(reader: &mut R) -> Result<Option<BackupEntry>, RestoreError> {
+fn read_binary_entry<R: BufRead>(reader: &mut R) -> Result<Option<BackupEntry>, RestoreError> {
+    // A dump ends only between entries: no byte is left before a length.
+    if reader.fill_buf()?.is_empty() {
+        return Ok(None);
+    }
     let mut len_buf = [0u8; 4];
     match reader.read_exact(&mut len_buf) {
         Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+        // Some bytes of a length and then nothing: the dump was cut, which
+        // no option makes readable.
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+            return Err(RestoreError::InvalidFormat(
+                "the dump ends inside the length of an entry".into(),
+            ));
+        }
         Err(e) => return Err(RestoreError::Io(e)),
     }
     let entry_len = u32::from_le_bytes(len_buf) as usize;
