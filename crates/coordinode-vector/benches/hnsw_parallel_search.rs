@@ -59,9 +59,15 @@ fn build_index(vectors: &[Vec<f32>]) -> HnswIndex {
     index
 }
 
-/// Run `total` top-10 searches over `query_set`, wrapping around it, on
-/// `threads` workers that take the next query from one shared counter.
-fn search_on(threads: usize, total: usize, index: &Arc<HnswIndex>, query_set: &Arc<Vec<Vec<f32>>>) {
+/// Run `total` top-10 searches on `threads` workers that take the next search
+/// from one shared counter; search `i` looks for `query_of(query_set, i)`.
+fn search_on(
+    threads: usize,
+    total: usize,
+    index: &Arc<HnswIndex>,
+    query_set: &Arc<Vec<Vec<f32>>>,
+    query_of: impl Fn(&[Vec<f32>], usize) -> &[f32] + Copy + Send,
+) {
     let next_query = Arc::new(AtomicUsize::new(0));
     thread::scope(|scope| {
         for _ in 0..threads {
@@ -74,8 +80,7 @@ fn search_on(threads: usize, total: usize, index: &Arc<HnswIndex>, query_set: &A
                     if idx >= total {
                         break;
                     }
-                    let q = &query_set[idx % query_set.len()];
-                    let results = index.search(q, 10).unwrap();
+                    let results = index.search(query_of(&query_set, idx), 10).unwrap();
                     std::hint::black_box(results);
                 }
             });
@@ -103,7 +108,8 @@ fn bench_parallel_search(c: &mut Criterion) {
             BenchmarkId::new("queries_per_iter_64_top10", threads),
             &threads,
             |b, &threads| {
-                b.iter(|| search_on(threads, queries, &index, &query_set));
+                // One search per query, so the search's number is its query's.
+                b.iter(|| search_on(threads, queries, &index, &query_set, |set, i| &set[i]));
             },
         );
     }
@@ -139,7 +145,9 @@ fn bench_scaling_report(c: &mut Criterion) {
             b.iter_custom(|iters| {
                 let start = Instant::now();
                 for _ in 0..iters {
-                    search_on(threads, total_queries, &index, &query_set);
+                    search_on(threads, total_queries, &index, &query_set, |set, i| {
+                        &set[i % set.len()]
+                    });
                 }
                 let elapsed = start.elapsed();
                 let qps = (iters as f64 * total_queries as f64) / elapsed.as_secs_f64();

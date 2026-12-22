@@ -3608,10 +3608,14 @@ impl HnswIndex {
         }
     }
 
-    /// The exact distance of node `idx`, whose traversal distance is `cheap`:
-    /// the same value when no quantizer makes the traversal cheaper.
+    /// The distance the inline rerank ranks node `idx` by among the kept
+    /// results, given its traversal distance `cheap`: the traversal distance
+    /// itself when no quantizer is active, else what
+    /// [`Self::compute_exact_distance`] has for the node, which without its
+    /// f32 vector is an estimate or infinity. The order of the final results
+    /// is not decided here.
     #[inline(always)]
-    fn verified_distance(
+    fn inline_rerank_distance(
         &self,
         ctx: &QueryCtx<'_>,
         idx: usize,
@@ -3714,7 +3718,7 @@ impl HnswIndex {
         let cheap_is_exact = self.rabitq_params.is_none() && self.sq8_params.is_none();
 
         let cheap_ep = self.compute_distance(ctx, ep);
-        let exact_ep = self.verified_distance(ctx, ep, cheap_ep, cheap_is_exact);
+        let rerank_ep = self.inline_rerank_distance(ctx, ep, cheap_ep, cheap_is_exact);
 
         let heap_cap = ef + 16;
         let mut candidates: BinaryHeap<Candidate> = BinaryHeap::with_capacity(heap_cap);
@@ -3736,10 +3740,10 @@ impl HnswIndex {
         let mut farthest_dist = f32::NAN;
         if admits(ep) {
             results.push(FarCandidate {
-                distance: exact_ep,
+                distance: rerank_ep,
                 idx: ep as u32,
             });
-            farthest_dist = exact_ep;
+            farthest_dist = rerank_ep;
         }
         visited.check_and_mark(ep);
 
@@ -3793,10 +3797,10 @@ impl HnswIndex {
                 let cheap_dist = self.compute_distance(ctx, neighbor_idx);
 
                 if metrics::nearer(cheap_dist, farthest_dist) || results.len() < ef {
-                    // Promising under the cheap metric: verified with the
-                    // exact f32 distance before it may enter the kept top-ef.
-                    let exact_dist =
-                        self.verified_distance(ctx, neighbor_idx, cheap_dist, cheap_is_exact);
+                    // Promising under the cheap metric: reranked before it
+                    // may enter the kept top-ef.
+                    let rerank_dist =
+                        self.inline_rerank_distance(ctx, neighbor_idx, cheap_dist, cheap_is_exact);
 
                     candidates.push(Candidate {
                         distance: cheap_dist,
@@ -3807,7 +3811,7 @@ impl HnswIndex {
                         continue;
                     }
                     let found = FarCandidate {
-                        distance: exact_dist,
+                        distance: rerank_dist,
                         idx: neighbor_idx as u32,
                     };
                     farthest_dist = keep_nearest(&mut results, ef, found, farthest_dist);
