@@ -11841,26 +11841,25 @@ fn rows_in_parallel(
 }
 
 /// The rows of the target `hop` reaches from `src`, built sequentially.
+/// `row` binds the traversal's source to `bound`.
 fn rows_of_hop(
-    src: u64,
-    hop: Hop,
-    row: &Row,
+    (src, hop): (u64, Hop),
+    (bound, row): (u64, &Row),
     params: &TraverseParams<'_>,
     filters: &TraversalFilters,
     ctx: &mut ExecutionContext<'_>,
 ) -> Result<Vec<Row>, ExecutionError> {
     // Past the first hop the source is an intermediate node, so the edge's
-    // properties are looked up from a row bound to it. A row that binds the
-    // source already is read as it is, without a copy.
+    // properties are looked up from a row bound to it. A hop from the node the
+    // row binds already reads the row as it is, without a copy.
     let rebound;
-    let input_row = match row.get(params.source) {
-        Some(Value::Int(bound)) if *bound as u64 == src => row,
-        _ => {
-            let mut copy = row.clone();
-            copy.insert(params.source.to_string(), Value::Int(src as i64));
-            rebound = copy;
-            &rebound
-        }
+    let input_row = if src == bound {
+        row
+    } else {
+        let mut copy = row.clone();
+        copy.insert(params.source.to_string(), Value::Int(src as i64));
+        rebound = copy;
+        &rebound
     };
     let trp = TargetRowParams {
         input_row,
@@ -11929,7 +11928,7 @@ fn execute_single_hop_traverse(
                 ctx.adaptive.parallel_threshold,
             ));
             let with_src: Vec<(u64, Hop)> = neighbors.iter().map(|&hop| (src, hop)).collect();
-            keep_rows_in_parallel(&with_src, row, params, &filters, &mut out, ctx)?;
+            keep_rows_in_parallel(&with_src, (src, row), params, &filters, &mut out, ctx)?;
         } else {
             // One-hop named path: source -> target, over the edge as it is
             // stored.
@@ -11946,7 +11945,7 @@ fn execute_single_hop_traverse(
                 })
             };
             let hops = neighbors.into_iter().map(|hop| (src, hop));
-            keep_rows_in_sequence(hops, row, route, params, &filters, &mut out, ctx)?;
+            keep_rows_in_sequence(hops, (src, row), route, params, &filters, &mut out, ctx)?;
         }
         drop(held);
     }
@@ -11992,10 +11991,10 @@ impl<'b> KeptRows<'b> {
 
 /// Keep the rows of `neighbors`, built in parallel; the targets that path
 /// cannot read follow sequentially. It runs only without a path variable, so
-/// no route is bound.
+/// no route is bound. `row` comes with the node it binds the source to.
 fn keep_rows_in_parallel(
     neighbors: &[(u64, Hop)],
-    row: &Row,
+    (bound, row): (u64, &Row),
     params: &TraverseParams<'_>,
     filters: &TraversalFilters,
     out: &mut KeptRows<'_>,
@@ -12003,17 +12002,18 @@ fn keep_rows_in_parallel(
 ) -> Result<(), ExecutionError> {
     let (rows, unresolved) = rows_in_parallel(neighbors, row, params, filters, out.budget, ctx)?;
     out.keep(rows)?;
-    for (src, hop) in unresolved {
-        out.keep(rows_of_hop(src, hop, row, params, filters, ctx)?)?;
+    for hop in unresolved {
+        out.keep(rows_of_hop(hop, (bound, row), params, filters, ctx)?)?;
     }
     Ok(())
 }
 
 /// Keep the rows of `neighbors`, built one target at a time, each with its
-/// `route` bound when the pattern names its path.
+/// `route` bound when the pattern names its path. `origin` is the input row
+/// after the node it binds the source to.
 fn keep_rows_in_sequence(
     neighbors: impl IntoIterator<Item = (u64, Hop)>,
-    row: &Row,
+    origin: (u64, &Row),
     route: impl Fn(u64, Hop) -> Value,
     params: &TraverseParams<'_>,
     filters: &TraversalFilters,
@@ -12021,7 +12021,7 @@ fn keep_rows_in_sequence(
     ctx: &mut ExecutionContext<'_>,
 ) -> Result<(), ExecutionError> {
     for (src, hop) in neighbors {
-        let mut rows = rows_of_hop(src, hop, row, params, filters, ctx)?;
+        let mut rows = rows_of_hop((src, hop), origin, params, filters, ctx)?;
         if let Some(path_variable) = params.path_variable {
             let path = route(src, hop);
             for row in &mut rows {
@@ -12195,10 +12195,11 @@ fn execute_varlen_traverse(
                     out.keep([bare])?;
                 }
             } else if builds_in_parallel(reached.len(), params, ctx) {
-                keep_rows_in_parallel(&reached, row, params, &filters, &mut out, ctx)?;
+                keep_rows_in_parallel(&reached, (source, row), params, &filters, &mut out, ctx)?;
             } else {
                 let route = |_, hop: Hop| walk.route(source, hop.target, params.edge_types);
-                keep_rows_in_sequence(reached, row, route, params, &filters, &mut out, ctx)?;
+                let origin = (source, row);
+                keep_rows_in_sequence(reached, origin, route, params, &filters, &mut out, ctx)?;
             }
 
             frontier = next_frontier;
