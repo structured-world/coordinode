@@ -553,7 +553,7 @@ impl Admitter {
             fence.apply(
                 checked.read_preference,
                 fence_concern(checked.read_concern.level),
-                coordinode_raft::read_fence::READ_FENCE_TIMEOUT,
+                authority_bound(waited),
                 apply_until,
             ),
         )
@@ -1106,6 +1106,17 @@ impl WaitEnd {
     fn left(self) -> Duration {
         self.at.saturating_duration_since(Instant::now())
     }
+}
+
+/// How long a read may take to prove this leader's authority: as long as it
+/// waits at all, with no shorter bound of the fence's own. A read that waits
+/// for nothing only asks for the lease; the fence's bound then ends a request
+/// the consensus core does not answer.
+fn authority_bound(waited: Option<WaitEnd>) -> Duration {
+    waited
+        .map(WaitEnd::left)
+        .filter(|left| !left.is_zero())
+        .unwrap_or(coordinode_raft::read_fence::READ_FENCE_TIMEOUT)
 }
 
 /// Wait, holding no thread, until this member may run a write: it leads and

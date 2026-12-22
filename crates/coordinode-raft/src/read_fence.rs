@@ -628,9 +628,10 @@ impl ReadFence {
 
     /// Prove this leader's authority for a linearizable read: by the quorum
     /// acknowledgement its lease still covers, else by a heartbeat round sent
-    /// at once, waited for within `timeout` and no later than `until`. A
-    /// leader just elected has no acknowledgement yet, however healthy its
-    /// group. A read that waits for nothing sends no round.
+    /// at once, waited for within `timeout` and no later than `until`, the
+    /// time the request waits for the consensus core included. A leader just
+    /// elected has no acknowledgement yet, however healthy its group. A read
+    /// that waits for nothing sends no round.
     async fn prove_authority(
         &self,
         timeout: Duration,
@@ -642,7 +643,7 @@ impl ReadFence {
             until.saturating_duration_since(std::time::Instant::now())
         });
         let unproved = || {
-            if left < timeout {
+            if left <= timeout {
                 // The read's own wait ended, or it asked for none.
                 ReadFenceError::NotReady {
                     missing: "no quorum has confirmed this leader's authority".to_owned(),
@@ -654,10 +655,14 @@ impl ReadFence {
                 }
             }
         };
-        let proof =
-            openraft::LinearizerOption::new(None, true).with_wait_timeout(left.min(timeout));
-        // The outer bound is for a consensus core that does not answer.
-        match tokio::time::timeout(timeout, self.raft.get_read_linearizer(proof)).await {
+        let wait = left.min(timeout);
+        let proof = openraft::LinearizerOption::new(None, true).with_wait_timeout(wait);
+        // The core counts the wait from when it takes the request up, so the
+        // wait is counted here from now. A read that waits for nothing still
+        // has to hear from the core, and is bounded only against one that
+        // does not answer.
+        let answer_within = if wait.is_zero() { timeout } else { wait };
+        match tokio::time::timeout(answer_within, self.raft.get_read_linearizer(proof)).await {
             Err(_) => Err(unproved()),
             Ok(Ok(linearizer)) => Ok(linearizer),
             Ok(Err(RaftError::APIError(LinearizableReadError::QuorumNotEnough(_)))) => {
