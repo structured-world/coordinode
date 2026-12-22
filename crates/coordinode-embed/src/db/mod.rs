@@ -363,6 +363,43 @@ enum Attempt {
     Stopped(Box<RestState>),
 }
 
+/// What every attempt of one statement runs with.
+struct StatementRun<'r> {
+    /// The plan as it runs, its parameters bound.
+    plan: &'r planner::logical::LogicalPlan,
+    session: &'r QuerySession,
+    /// The bound a `vector_build_wait` hint named, if any.
+    build_wait: Option<Duration>,
+    /// The causal bound the view must hold; `None` when there is none to
+    /// check.
+    causal_after_ts: Option<u64>,
+    /// A refusal at commit for contention runs the statement again.
+    reexecutable: bool,
+    /// The statement runs as a first step, which can stop.
+    first_step: bool,
+}
+
+/// The view one attempt of a statement reads.
+struct StatementView {
+    /// The timestamp identifying the attempt.
+    read_ts: Timestamp,
+    /// The storage snapshot read (exclusive): a transaction's, chosen when it
+    /// began, which its attempt timestamp can be past.
+    snapshot: u64,
+    /// Keeps the view's history from being collected while it is read.
+    retention_pin: Option<coordinode_storage::engine::coordinator::SnapshotPin>,
+    /// The timestamp a snapshot read concern names, which the executor treats
+    /// like `AS OF TIMESTAMP`.
+    named_read_ts: Option<i64>,
+}
+
+/// Where the rest of a stopped statement goes on from: the scan its first
+/// step left, and the valid-time instant that step read at.
+type ResumedStep = (
+    Option<coordinode_query::executor::runner::SuspendedScan>,
+    i64,
+);
+
 /// What the rest of a stopped statement reads on: what its first step took.
 struct RestState {
     state: coordinode_storage::engine::transaction::TransactionState,
@@ -1073,6 +1110,34 @@ fn wait_on_events(
             woke.push(Instant::now());
         }
     }
+}
+
+/// Wait `backoff` before a statement refused at commit for contention runs
+/// again, within its `budget`.
+///
+/// The commits in flight on its keys were already waited out at its commit:
+/// the refusal is a write that landed under its view, and the run again reads
+/// past it. The pause spreads writers racing for one key; the statement's
+/// cancellation and deadline end it too.
+///
+/// # Errors
+///
+/// [`DatabaseError::Budget`] when the statement is cancelled meanwhile.
+fn pause_before_rerun(
+    budget: &coordinode_core::budget::QueryBudget,
+    backoff: Duration,
+) -> Result<(), DatabaseError> {
+    let left = budget.time_left_nanos().map(Duration::from_nanos);
+    let until = wait_end(left.unwrap_or(UNLIMITED_WAIT), left)?;
+    let paused = Instant::now()
+        .checked_add(backoff)
+        .map_or(until, |at| at.min(until));
+    if wait_on_events(std::future::pending(), Some(budget), paused) == WaitEnd::Cancelled {
+        return Err(DatabaseError::Budget(
+            coordinode_core::budget::BudgetStop::Cancelled,
+        ));
+    }
+    Ok(())
 }
 
 /// How long an ordinary read of a statement with no time limit may wait for
@@ -3845,7 +3910,7 @@ impl Database {
         session: &QuerySession,
         mut txn_mode: TxnMode,
         scan_paging: &mut Option<ScanPaging>,
-        mut read_hold: Option<&mut ReadHold>,
+        read_hold: Option<&mut ReadHold>,
         stopped: Option<&mut Option<Box<StatementRest>>>,
     ) -> Result<
         (
@@ -3865,49 +3930,11 @@ impl Database {
             optimized,
             point,
         } = statement;
-        // The statistics are computed only when a push-down decision needs
-        // them: every write invalidates them, so computing them for each
-        // statement would put a storage read behind one shared lock on the
-        // write path.
-        let graph_stats = core::cell::OnceCell::new();
-        let combined_stats = core::cell::OnceCell::new();
-        let stats = || {
-            combined_stats
-                .get_or_init(|| {
-                    graph_stats
-                        .get_or_init(|| self.compute_stats())
-                        .as_ref()
-                        .map(|g| CombinedStats {
-                            graph: g,
-                            vector: &self.vector_index_registry,
-                        })
-                })
-                .as_ref()
-                .map(|c| c as &dyn coordinode_core::graph::stats::StorageStats)
-        };
         let mut plan = if optimized {
             plan
         } else {
-            self.plan_for_execution(plan, &stats)
+            self.choose_access_paths(plan, point)
         };
-        // A point read whose choice consulted no statistics is kept, with
-        // the definition it was chosen for, for the statement's next run.
-        if let Some(slot) = point
-            && graph_stats.get().is_none()
-            && let Some((index, label, property)) = point_lookup_of(&plan.root)
-            && let Some(generation) = self.index_registry.look_at(index, |def| {
-                def.filter(|def| planner::answers_point_lookup(def, label, property))
-                    .map(|def| def.generation)
-            })
-        {
-            *slot.write() = Some(Arc::new(PointTemplate {
-                plan: plan.clone(),
-                index,
-                generation,
-                label: label.to_string(),
-                property: property.to_string(),
-            }));
-        }
 
         // The call site a recorded statement is counted at; `None` when the
         // run is not recorded at all. Off unless the database records every
@@ -3967,466 +3994,15 @@ impl Database {
                 session.read_concern.is_durable(),
             )?
         };
-        let mut txn_mode = Some(txn_mode);
-        let mut attempt_once = |mut txn_mode: TxnMode| -> Result<Attempt, DatabaseError> {
-            // MVCC enabled: all reads use snapshot isolation at start_ts,
-            // all writes are buffered and flushed atomically through the
-            // ProposalPipeline at commit_ts.
-            //
-            // Read concern affects snapshot selection:
-            // - Local: the latest applied state, volatile writes included.
-            // - Majority/Linearizable/Snapshot: the latest state a crash
-            //   cannot take back, below the oldest unsynced journal entry.
-            // - Snapshot with at_timestamp: that timestamp, or refused as not
-            //   ready while a write it covers is in flight or unsynced.
-            use coordinode_core::txn::read_concern::ReadConcernLevel;
-            // GC-watermark pin for an explicit historical snapshot, held for the
-            // statement so compaction cannot collect the history it reads.
-            let mut retention_pin = None;
-            // The timestamp a snapshot read concern names, which the executor
-            // treats like `AS OF TIMESTAMP`.
-            let mut named_read_ts: Option<i64> = None;
-            // The rest of a stopped statement takes the pin and the named
-            // timestamp of its first step, held without a break.
-            if let TxnMode::Rest(rest) = &mut txn_mode {
-                retention_pin = rest.retention_pin.take();
-                named_read_ts = rest.named_read_ts;
-            }
-            let read_ts = match &txn_mode {
-                // Interactive transaction: every statement reuses the pinned
-                // start_ts so all reads resolve against the same snapshot
-                // (repeatable read across the transaction).
-                TxnMode::Interactive(state) => state.read_ts(),
-                TxnMode::Rest(rest) => rest.state.read_ts(),
-                TxnMode::AutoCommit if session.read_concern == ReadConcernLevel::Snapshot => {
-                    // One-shot snapshot read; already captured into the
-                    // session (Database.snapshot_read_ts was taken when
-                    // the session was built).
-                    if let Some(ts) = session.snapshot_read_ts {
-                        // `at_timestamp = T` is inclusive, like `AS OF TIMESTAMP
-                        // T`: it sees every commit with commit_ts <= T, so a
-                        // commit receipt's commit_ts pins its own write. A storage
-                        // snapshot at S sees seqnos strictly below S, hence T + 1.
-                        // Saturating by design: at u64::MAX there is nothing above
-                        // to include, so the top snapshot is the right bound, not
-                        // an overflow.
-                        let seqno = ts.saturating_add(1);
-                        // A named timestamp is preserved, not lowered, and the
-                        // read does not wait: it is answered when every commit
-                        // it covers has landed and is durable, and refused as
-                        // not ready otherwise. Answering earlier would read a
-                        // state missing a write the timestamp covers, or one a
-                        // crash can still take back; answering at another
-                        // timestamp would give a different read than asked for.
-                        // Every commit this namespace's view can see: one in
-                        // flight confined to another namespace changes nothing
-                        // the read covers, as for the view a cursor pins.
-                        let mut ready_below = self
-                            .engine
-                            .pending_commits()
-                            .durable_floor_in(self.engine.view_scope(), seqno);
-                        // A replicated member holds every commit at or below
-                        // the time only under its closed bound.
-                        if self.engine.raft_fence().is_some() {
-                            ready_below = ready_below.min(self.engine.closure_frontier());
-                        }
-                        if ready_below < seqno {
-                            return Err(DatabaseError::ReadNotReady {
-                                requested: ts,
-                                ready_through: ready_below.checked_sub(1),
-                            });
-                        }
-                        // Refused when the seqno is already below the GC
-                        // watermark: that history may be collected, and a read
-                        // there would answer from whatever survived.
-                        let Some(pin) = self.engine.pin_snapshot_at(seqno) else {
-                            return Err(DatabaseError::OutsideRetention {
-                                requested: ts,
-                                // One below the first readable seqno, since a read
-                                // at T is served from snapshot T + 1. Clamped at
-                                // the bottom of the timestamp domain, not against
-                                // overflow: horizon zero means nothing collected.
-                                oldest_readable: self
-                                    .engine
-                                    .oldest_readable_seqno()
-                                    .saturating_sub(1),
-                            });
-                        };
-                        retention_pin = Some(pin);
-                        // A timestamp past i64::MAX is later than every commit, and
-                        // so is i64::MAX itself: both name the read of everything
-                        // committed, so the executor gets the largest value it holds.
-                        named_read_ts = Some(i64::try_from(ts).unwrap_or(i64::MAX));
-                        Timestamp::from_raw(seqno)
-                    } else if plan.read_consistency.requires_aligned_view() {
-                        self.aligned_pinned_read_ts(&mut retention_pin, true)?
-                    } else {
-                        self.fresh_pinned_read_ts(&mut retention_pin, true)
-                    }
-                }
-                TxnMode::AutoCommit => {
-                    let durable = session.read_concern.is_durable();
-                    if plan.read_consistency.requires_aligned_view() {
-                        self.aligned_pinned_read_ts(&mut retention_pin, durable)?
-                    } else {
-                        self.fresh_pinned_read_ts(&mut retention_pin, durable)
-                    }
-                }
-            };
-            // The snapshot the statement reads: a transaction's, chosen when it
-            // began, which its attempt timestamp can be past.
-            let view = match &txn_mode {
-                TxnMode::Interactive(state) => state.snapshot().unwrap_or(read_ts.as_raw()),
-                TxnMode::Rest(rest) => rest.state.snapshot().unwrap_or(read_ts.as_raw()),
-                TxnMode::AutoCommit => read_ts.as_raw(),
-            };
-            // A causal bound above what the view holds is not met here: the
-            // read is refused rather than answered from before the bound.
-            if let Some(bound) = causal_after_ts {
-                // Below every commit still in flight: the bound needs each
-                // commit at or below it in the view, and one in flight under
-                // the view is not. A durable read's view also stops below
-                // every journal entry not yet synced; a `local` read's holds
-                // those, so they do not hold its bound back.
-                // Only the commits this namespace's view can see count, as
-                // where the view was chosen.
-                let pending = self.engine.pending_commits();
-                let scope = self.engine.view_scope();
-                let complete = if session.read_concern.is_durable() {
-                    pending.durable_floor_in(scope, view)
-                } else {
-                    pending.snapshot_floor_in(scope, || view)
-                };
-                let ready_through = complete.checked_sub(1);
-                if ready_through.is_none_or(|through| through < bound) {
-                    return Err(DatabaseError::ReadNotReady {
-                        requested: bound,
-                        ready_through,
-                    });
-                }
-            }
-            // Held to the end of the statement, or by the caller that asked
-            // for it, which keeps it at least that long.
-            let retention_hold = match read_hold.as_deref_mut() {
-                Some(hold) => {
-                    hold.pin = retention_pin.take();
-                    None
-                }
-                None => retention_pin.take(),
-            };
-            // Build the transaction up front: a fresh one for auto-commit, or
-            // the resumed parked state for an interactive statement. `interactive`
-            // drives the no-commit execution + state extraction below.
-            let interactive = matches!(txn_mode, TxnMode::Interactive(_));
-            // The rest of a stopped statement goes on from where it stopped,
-            // at the valid-time instant its first step read at.
-            let mut resumed: Option<(
-                Option<coordinode_query::executor::runner::SuspendedScan>,
-                i64,
-            )> = None;
-            let txn = match txn_mode {
-                TxnMode::Interactive(state) => {
-                    coordinode_storage::engine::transaction::Transaction::resume(
-                        &self.engine,
-                        Some(&self.oracle),
-                        *state,
-                    )
-                }
-                TxnMode::Rest(rest) => {
-                    let RestState {
-                        state,
-                        scan,
-                        valid_now,
-                        ..
-                    } = *rest;
-                    resumed = Some((scan, valid_now));
-                    coordinode_storage::engine::transaction::Transaction::resume(
-                        &self.engine,
-                        Some(&self.oracle),
-                        state,
-                    )
-                }
-                TxnMode::AutoCommit => {
-                    let mut txn = coordinode_storage::engine::transaction::Transaction::new(
-                        &self.engine,
-                        Some(&self.oracle),
-                        read_ts,
-                        None,
-                    );
-                    if let Some((op, intent)) = session.operation {
-                        txn.bind_operation(op, intent);
-                    }
-                    if let Some(actor) = &session.actor {
-                        txn.act_as(actor.clone());
-                    }
-                    // A commit in flight on its keys is waited out, in turn,
-                    // within the statement's time: refused by it, the
-                    // statement would only run again to meet it. What that
-                    // commit wrote is still checked at the commit.
-                    if reexecutable {
-                        txn.wait_in_turn_for_overlapping_commits(UNLIMITED_WAIT);
-                    }
-                    txn
-                }
-            };
-            // Every commit of the statement acts for the transaction's
-            // principal, its catalog changes and DDL entries included.
-            let actor = txn.actor().cloned();
-            // Every statement of a principal reads its namespace: admitted
-            // only while it holds a right there, read from the catalog now, so
-            // a revocation stops the next statement of a session already open.
-            // Its writes are checked again where the log applies them. A
-            // statement on the deployment's catalog reads no data of the
-            // namespace: its own right decides it, so a principal holding only
-            // the right to create namespaces, or only a place in a role's
-            // eligible set, reaches what that right allows.
-            #[cfg(feature = "tenancy")]
-            if let Some(principal) = actor
-                .as_ref()
-                .filter(|_| !plan.root.is_deployment_catalog_statement())
-            {
-                coordinode_storage::engine::access::may_read(
-                    self.engine.deployment(),
-                    principal,
-                    self.engine.namespace(),
-                )?
-                .map_err(DatabaseError::AccessRefused)?;
-            }
-            // A store of one namespace has no catalog of namespaces or grants
-            // to change or list.
-            #[cfg(not(feature = "tenancy"))]
-            if plan.root.is_deployment_catalog_statement() {
-                return Err(DatabaseError::WithoutTenancy(
-                    "a statement on the catalog of namespaces or grants".to_owned(),
-                ));
-            }
-            // The statement's view of the field dictionary: every binding
-            // applied before it started, refreshed here when one has landed
-            // since (a registration, a replica apply, a replay, a snapshot).
-            // Names the statement introduces are registered through the
-            // pipeline and join this view only; no lock is held while it runs.
-            let mut fields_view = self.fields.current()?;
-            let vector_loader = StorageVectorLoader::new(
-                Arc::clone(&self.engine),
-                fields_view.clone(),
-                self.shard_id,
-            );
-            // The statement's valid-time NOW. A cursor page keeps the instant of
-            // the cursor's first page, the time its snapshot was pinned at, so
-            // pages read one timeline projection however long the client takes.
-            let valid_now = match (&resumed, scan_paging.as_ref(), session.snapshot_read_ts) {
-                (Some((_, now)), _, _) => *now,
-                (None, Some(_), Some(pinned)) => i64::try_from(pinned).unwrap_or(i64::MAX),
-                _ => coordinode_query::executor::runner::wall_clock_us(),
-            };
-            let step = match resumed {
-                Some((scan, _)) => coordinode_query::executor::runner::StatementStep::Rest(scan),
-                None if first_step => coordinode_query::executor::runner::StatementStep::First,
-                None => coordinode_query::executor::runner::StatementStep::Whole,
-            };
-            // The names and labels the statement's writes need first are
-            // registered acting for its principal: a registration lives apart
-            // from the commit, so only this keeps a refused principal's names
-            // out of the dictionary.
-            let registrar = fields::ActingFields {
-                fields: self.fields.as_ref(),
-                principal: actor.as_ref(),
-            };
-            let mut ctx = ExecutionContext {
-                engine: &self.engine,
-                interner: &mut fields_view,
-                field_registrar: Some(&registrar),
-                label_registrar: Some(&registrar),
-                id_allocator: &self.allocator,
-                shard_id: self.shard_id,
-                scan_paging: scan_paging.clone(),
-                scan_row_cap: None,
-                operations: self.operations.as_deref(),
-                transactions: Some(&self.interactive),
-                adaptive: self.adaptive_config.clone(),
-                dedup_varlen_targets: false,
-                snapshot_ts: named_read_ts,
-                valid_now,
-                temporal_instants: Vec::new(),
-                snapshot_pin: None,
-                history_at: None,
-                warnings: Vec::new(),
-                write_stats: WriteStats::default(),
-                key_claims: Default::default(),
-                text_index: None,
-                text_index_registry: Some(&self.text_index_registry),
-                vector_indexes: Some(coordinode_query::executor::runner::VectorIndexes {
-                    registry: &self.vector_index_registry,
-                    engine: &self.engine,
-                    // The query's own bound wins over the session's.
-                    build_wait: hinted_build_wait.unwrap_or(session.vector_build_wait),
-                }),
-                btree_index_registry: Some(self.index_registry.as_ref()),
-                index_builds: Some(&self.index_builds),
-                // The deployment's catalog, through the embedded API's path;
-                // a build of one namespace has none.
-                #[cfg(feature = "tenancy")]
-                namespace_catalog: Some(self),
-                #[cfg(not(feature = "tenancy"))]
-                namespace_catalog: None,
-                // Extension-op handlers for this Database (empty by default). An
-                // enterprise layer / integration test populates it via
-                // Database::register_extension so SHARDED-BY-style extension ops
-                // dispatch; an empty registry means none are dispatchable.
-                extensions: Some(&self.extension_registry),
-                vector_loader: Some(&vector_loader),
-                mvcc_oracle: Some(&self.oracle),
-                mvcc_read_ts: read_ts,
-                procedures: Some(&self.procedure_registry),
-                advisor: Some(AdvisorContext {
-                    registry: Arc::clone(&self.query_registry),
-                    nplus1: Arc::clone(&self.nplus1_detector),
-                    dismissed: Arc::clone(&self.dismissed),
-                }),
-                budget: Arc::clone(&session.budget),
-                // Set from the plan when it starts.
-                unaccounted_operator: None,
-                step,
-                txn,
-                vector_consistency: plan.vector_consistency,
-                vector_overfetch_factor: 1.2,
-                vector_mvcc_stats: None,
-                // The injected pipeline (Raft in cluster mode) — NOT a local
-                // engine-applying one. Writing past it breaks replication.
-                proposal_pipeline: Some(self.pipeline.as_ref()),
-                // The one owner is the local above, for the whole statement.
-                actor: actor.as_ref(),
-                proposal_id_gen: Some(&self.proposal_id_gen),
-                read_concern: session.read_concern,
-                write_concern: session.write_concern,
-                mvcc_snapshot: None,
-                // Cascade tracking — cluster defaults for trigger cycle protection.
-                cascade_depth: 0,
-                cascade_depth_limit: 10,
-                cascade_fire_counts: std::collections::HashMap::new(),
-                cascade_fanout_limit: 100,
-                cascade_chain: Vec::new(),
-                after_commit_generation: session.after_commit_generation,
-                correlated_row: None,
-                foreach_scope: None,
-                feedback_cache: Some(self.feedback_cache.clone()),
-                schema_label_cache: std::collections::HashMap::new(),
-                label_schema_cache: std::collections::HashMap::new(),
-                member_cache: Default::default(),
-                final_projection: 0,
-                index_scopes: Default::default(),
-                labels: Default::default(),
-                index_deferred: Default::default(),
-                node_columns: None,
-                read_consistency:
-                    coordinode_core::txn::read_consistency::ReadConsistencyMode::default(),
-                read_timeout: READ_TIMEOUT,
-                params: std::collections::HashMap::new(),
-            };
-
-            let start = Instant::now();
-            // Auto-commit flushes the statement's writes; an interactive statement
-            // leaves them buffered on the transaction for COMMIT to flush later.
-            let ran = if interactive {
-                execute_no_commit(&plan, &mut ctx)
-            } else {
-                execute(&plan, &mut ctx)
-            };
-            let results = match ran {
-                // A first step stopped before work it does not bound: its
-                // transaction, pin and the read it left go on in the rest,
-                // nothing of it read again. A read writes nothing to commit.
-                Err(ExecutionError::Suspended) => {
-                    let scan = match std::mem::take(&mut ctx.step) {
-                        coordinode_query::executor::runner::StatementStep::Stopped(scan) => scan,
-                        _ => None,
-                    };
-                    let state = ctx.txn.take_state();
-                    drop(ctx);
-                    return Ok(Attempt::Stopped(Box::new(RestState {
-                        state,
-                        named_read_ts,
-                        valid_now,
-                        retention_pin: retention_hold,
-                        scan,
-                        advised: None,
-                        ran_us: start.elapsed().as_micros() as u64,
-                    })));
-                }
-                ran => ran?,
-            };
-            // Park the (uncommitted) transaction state so the caller can re-hold it
-            // for the next statement of an interactive transaction. `take_state`
-            // drains the buffers without consuming `ctx`, leaving it droppable.
-            let out_state = if interactive {
-                Some(ctx.txn.take_state())
-            } else {
-                None
-            };
-            let duration_us = start.elapsed().as_micros() as u64;
-
-            let mut write_stats = ctx.write_stats.clone();
-            // The receipt: no commit the view holds is later than this, and
-            // nothing later than a member applying the same log can be
-            // brought to, so it can meet it as a later read's bound. Taken
-            // once the statement ran, from the same view, so commits under it
-            // that were landing meanwhile count.
-            write_stats.read_ts = self.engine.view_receipt(view);
-            // Hand the executor-updated keyset state (last_key + exhausted) back to
-            // the caller through the in/out channel. `None` stays `None` for a
-            // non-paged execution; the cursor path reads this to build the next
-            // page's resume token.
-            *scan_paging = ctx.scan_paging.clone();
-            drop(ctx);
-            // Held to here: the statement's whole read.
-            drop(retention_hold);
-            Ok(Attempt::Ran(results, write_stats, out_state, duration_us))
+        let run = StatementRun {
+            plan: &plan,
+            session,
+            build_wait: hinted_build_wait,
+            causal_after_ts,
+            reexecutable,
+            first_step,
         };
-
-        let mut attempt = 1;
-        let mut backoff = self.autocommit_backoff;
-        let attempted = loop {
-            let mode = txn_mode.take().unwrap_or(TxnMode::AutoCommit);
-            #[cfg(feature = "stage-timing")]
-            let attempting = Instant::now();
-            let outcome = attempt_once(mode);
-            #[cfg(feature = "stage-timing")]
-            coordinode_storage::stage_timing::record("embed.attempt", attempting);
-            match outcome {
-                Err(DatabaseError::TransactionConflict {
-                    transaction: None,
-                    message: reason,
-                }) if reexecutable && attempt < self.autocommit_attempts.get() => {
-                    #[cfg(feature = "stage-timing")]
-                    let retrying = Instant::now();
-                    tracing::debug!(attempt, %reason, "auto-commit statement refused at commit; running it again");
-                    // The commits in flight on its keys were already waited
-                    // out at its commit: this refusal is a write that landed
-                    // under its view, and the run again reads past it.
-                    let budget = session.budget.as_ref();
-                    let left = budget.time_left_nanos().map(Duration::from_nanos);
-                    let until = wait_end(left.unwrap_or(UNLIMITED_WAIT), left)?;
-                    // The pause between runs spreads writers racing for one
-                    // key; the statement's cancellation and deadline end it
-                    // too.
-                    let paused = Instant::now()
-                        .checked_add(backoff)
-                        .map_or(until, |at| at.min(until));
-                    if wait_on_events(std::future::pending(), Some(budget), paused)
-                        == WaitEnd::Cancelled
-                    {
-                        return Err(DatabaseError::Budget(
-                            coordinode_core::budget::BudgetStop::Cancelled,
-                        ));
-                    }
-                    #[cfg(feature = "stage-timing")]
-                    coordinode_storage::stage_timing::record("embed.retry", retrying);
-                    backoff *= 2;
-                    attempt += 1;
-                }
-                outcome => break outcome?,
-            }
-        };
+        let attempted = self.run_attempts(&run, txn_mode, scan_paging, read_hold)?;
         let (results, write_stats, out_state, duration_us) = match attempted {
             Attempt::Ran(results, write_stats, out_state, duration_us) => {
                 // The rest of a stopped statement counts its first step's time.
@@ -4453,25 +4029,13 @@ impl Database {
         let had_mutations = write_stats.has_mutations();
 
         if let Some(source) = recorded {
-            self.query_registry.record_run(
+            self.record_for_advisor(
                 fp,
                 canonical,
                 duration_us,
                 advised.as_ref().unwrap_or(&plan),
                 source,
             );
-            // N+1 detection: this (fingerprint, call site) past its threshold.
-            if let Some(src) = source
-                && let Some(alert) = self.nplus1_detector.record(fp, canonical, src)
-            {
-                tracing::warn!(
-                    fingerprint = fp,
-                    count = alert.call_count,
-                    file = %alert.source_file,
-                    line = alert.source_line,
-                    "N+1 query pattern detected"
-                );
-            }
         }
         // The plan the cursor's first page ran with, moved out once the page
         // has run: no copy beyond the one taken before binding.
@@ -4492,12 +4056,597 @@ impl Database {
         // Drain AFTER COMMIT triggers enqueued by this committed write. Embedded
         // only (cluster drains via the leader-gated worker); a no-op when no
         // events were enqueued and when already inside a trigger body. Skipped
-        // for interactive statements — their writes are not yet committed.
+        // for interactive statements: their writes are not yet committed.
         if had_mutations && !interactive {
             self.drive_after_commit_inline();
         }
 
         Ok((results, write_stats, out_state))
+    }
+
+    /// Choose how `plan` reads, and keep the chosen form in `point`, when it
+    /// is given and the plan is a point read, for the statement's next run.
+    fn choose_access_paths(
+        &self,
+        plan: planner::logical::LogicalPlan,
+        point: Option<&PointSlot>,
+    ) -> planner::logical::LogicalPlan {
+        // The statistics are computed only when a push-down decision needs
+        // them: every write invalidates them, so computing them for each
+        // statement would put a storage read behind one shared lock on the
+        // write path.
+        let graph_stats = core::cell::OnceCell::new();
+        let combined_stats = core::cell::OnceCell::new();
+        let stats = || {
+            combined_stats
+                .get_or_init(|| {
+                    graph_stats
+                        .get_or_init(|| self.compute_stats())
+                        .as_ref()
+                        .map(|g| CombinedStats {
+                            graph: g,
+                            vector: &self.vector_index_registry,
+                        })
+                })
+                .as_ref()
+                .map(|c| c as &dyn coordinode_core::graph::stats::StorageStats)
+        };
+        let plan = self.plan_for_execution(plan, &stats);
+        // A point read whose choice consulted no statistics is kept, with
+        // the definition it was chosen for, for the statement's next run.
+        if let Some(slot) = point
+            && graph_stats.get().is_none()
+            && let Some((index, label, property)) = point_lookup_of(&plan.root)
+            && let Some(generation) = self.index_registry.look_at(index, |def| {
+                def.filter(|def| planner::answers_point_lookup(def, label, property))
+                    .map(|def| def.generation)
+            })
+        {
+            *slot.write() = Some(Arc::new(PointTemplate {
+                plan: plan.clone(),
+                index,
+                generation,
+                label: label.to_string(),
+                property: property.to_string(),
+            }));
+        }
+        plan
+    }
+
+    /// Record one run of a statement for the advisor, and report the call
+    /// site when it repeats the statement past the N+1 threshold.
+    fn record_for_advisor(
+        &self,
+        fingerprint: u64,
+        canonical: &str,
+        duration_us: u64,
+        plan: &planner::logical::LogicalPlan,
+        source: Option<&SourceContext>,
+    ) {
+        self.query_registry
+            .record_run(fingerprint, canonical, duration_us, plan, source);
+        // N+1 detection: this (fingerprint, call site) past its threshold.
+        if let Some(src) = source
+            && let Some(alert) = self.nplus1_detector.record(fingerprint, canonical, src)
+        {
+            tracing::warn!(
+                fingerprint,
+                count = alert.call_count,
+                file = %alert.source_file,
+                line = alert.source_line,
+                "N+1 query pattern detected"
+            );
+        }
+    }
+
+    /// Run the statement, again while it is refused at commit for contention
+    /// and may run again, until it ran, stopped or failed.
+    fn run_attempts(
+        &self,
+        run: &StatementRun<'_>,
+        mut txn_mode: TxnMode,
+        scan_paging: &mut Option<ScanPaging>,
+        mut read_hold: Option<&mut ReadHold>,
+    ) -> Result<Attempt, DatabaseError> {
+        let mut attempt = 1;
+        let mut backoff = self.autocommit_backoff;
+        loop {
+            // Only an auto-commit statement runs again.
+            let mode = std::mem::replace(&mut txn_mode, TxnMode::AutoCommit);
+            #[cfg(feature = "stage-timing")]
+            let attempting = Instant::now();
+            let outcome = self.attempt_statement(run, mode, scan_paging, read_hold.as_deref_mut());
+            #[cfg(feature = "stage-timing")]
+            coordinode_storage::stage_timing::record("embed.attempt", attempting);
+            match outcome {
+                Err(DatabaseError::TransactionConflict {
+                    transaction: None,
+                    message: reason,
+                }) if run.reexecutable && attempt < self.autocommit_attempts.get() => {
+                    #[cfg(feature = "stage-timing")]
+                    let retrying = Instant::now();
+                    tracing::debug!(attempt, %reason, "auto-commit statement refused at commit; running it again");
+                    pause_before_rerun(&run.session.budget, backoff)?;
+                    #[cfg(feature = "stage-timing")]
+                    coordinode_storage::stage_timing::record("embed.retry", retrying);
+                    backoff *= 2;
+                    attempt += 1;
+                }
+                outcome => return outcome,
+            }
+        }
+    }
+
+    /// The view an attempt in `txn_mode` reads; `aligned` when every modality
+    /// must resolve at one timestamp.
+    ///
+    /// All reads use snapshot isolation at the view, and all writes are
+    /// buffered and flushed atomically through the proposal pipeline at the
+    /// commit timestamp. The read concern selects the snapshot:
+    /// - Local: the latest applied state, volatile writes included.
+    /// - Majority/Linearizable/Snapshot: the latest state a crash cannot take
+    ///   back, below the oldest unsynced journal entry.
+    /// - Snapshot with a timestamp: that timestamp, or refused as not ready
+    ///   while a write it covers is in flight or unsynced.
+    fn statement_view(
+        &self,
+        txn_mode: &mut TxnMode,
+        session: &QuerySession,
+        aligned: bool,
+    ) -> Result<StatementView, DatabaseError> {
+        use coordinode_core::txn::read_concern::ReadConcernLevel;
+        match txn_mode {
+            // Interactive transaction: every statement reuses the pinned
+            // start_ts so all reads resolve against the same snapshot
+            // (repeatable read across the transaction).
+            TxnMode::Interactive(state) => {
+                let read_ts = state.read_ts();
+                Ok(StatementView {
+                    read_ts,
+                    snapshot: state.snapshot().unwrap_or(read_ts.as_raw()),
+                    retention_pin: None,
+                    named_read_ts: None,
+                })
+            }
+            // The rest of a stopped statement takes the pin and the named
+            // timestamp of its first step, held without a break.
+            TxnMode::Rest(rest) => {
+                let read_ts = rest.state.read_ts();
+                Ok(StatementView {
+                    read_ts,
+                    snapshot: rest.state.snapshot().unwrap_or(read_ts.as_raw()),
+                    retention_pin: rest.retention_pin.take(),
+                    named_read_ts: rest.named_read_ts,
+                })
+            }
+            TxnMode::AutoCommit => {
+                // One-shot snapshot read; already captured into the session
+                // (Database.snapshot_read_ts was taken when the session was
+                // built).
+                if session.read_concern == ReadConcernLevel::Snapshot
+                    && let Some(ts) = session.snapshot_read_ts
+                {
+                    return self.view_at_named_timestamp(ts);
+                }
+                let durable = session.read_concern.is_durable();
+                let mut retention_pin = None;
+                let read_ts = if aligned {
+                    self.aligned_pinned_read_ts(&mut retention_pin, durable)?
+                } else {
+                    self.fresh_pinned_read_ts(&mut retention_pin, durable)
+                };
+                Ok(StatementView {
+                    read_ts,
+                    snapshot: read_ts.as_raw(),
+                    retention_pin,
+                    named_read_ts: None,
+                })
+            }
+        }
+    }
+
+    /// The view of a read at the timestamp `ts` its read concern names.
+    ///
+    /// # Errors
+    ///
+    /// [`DatabaseError::ReadNotReady`] while a commit `ts` covers has not
+    /// landed durably here; [`DatabaseError::OutsideRetention`] when the
+    /// history at `ts` may be collected already.
+    fn view_at_named_timestamp(&self, ts: u64) -> Result<StatementView, DatabaseError> {
+        // `at_timestamp = T` is inclusive, like `AS OF TIMESTAMP T`: it sees
+        // every commit with commit_ts <= T, so a commit receipt's commit_ts
+        // pins its own write. A storage snapshot at S sees seqnos strictly
+        // below S, hence T + 1. Saturating by design: at u64::MAX there is
+        // nothing above to include, so the top snapshot is the right bound,
+        // not an overflow.
+        let seqno = ts.saturating_add(1);
+        // A named timestamp is preserved, not lowered, and the read does not
+        // wait: it is answered when every commit it covers has landed and is
+        // durable, and refused as not ready otherwise. Answering earlier would
+        // read a state missing a write the timestamp covers, or one a crash
+        // can still take back; answering at another timestamp would give a
+        // different read than asked for.
+        // Every commit this namespace's view can see: one in flight confined
+        // to another namespace changes nothing the read covers, as for the
+        // view a cursor pins.
+        let mut ready_below = self
+            .engine
+            .pending_commits()
+            .durable_floor_in(self.engine.view_scope(), seqno);
+        // A replicated member holds every commit at or below the time only
+        // under its closed bound.
+        if self.engine.raft_fence().is_some() {
+            ready_below = ready_below.min(self.engine.closure_frontier());
+        }
+        if ready_below < seqno {
+            return Err(DatabaseError::ReadNotReady {
+                requested: ts,
+                ready_through: ready_below.checked_sub(1),
+            });
+        }
+        // Refused when the seqno is already below the GC watermark: that
+        // history may be collected, and a read there would answer from
+        // whatever survived.
+        let Some(pin) = self.engine.pin_snapshot_at(seqno) else {
+            return Err(DatabaseError::OutsideRetention {
+                requested: ts,
+                // One below the first readable seqno, since a read at T is
+                // served from snapshot T + 1. Clamped at the bottom of the
+                // timestamp domain, not against overflow: horizon zero means
+                // nothing collected.
+                oldest_readable: self.engine.oldest_readable_seqno().saturating_sub(1),
+            });
+        };
+        Ok(StatementView {
+            read_ts: Timestamp::from_raw(seqno),
+            snapshot: seqno,
+            retention_pin: Some(pin),
+            // A timestamp past i64::MAX is later than every commit, and so is
+            // i64::MAX itself: both name the read of everything committed, so
+            // the executor gets the largest value it holds.
+            named_read_ts: Some(i64::try_from(ts).unwrap_or(i64::MAX)),
+        })
+    }
+
+    /// Refuse a read whose view at `snapshot` does not hold every commit at
+    /// or below its causal `bound`, rather than answer from before the bound.
+    fn check_view_holds_bound(
+        &self,
+        bound: u64,
+        snapshot: u64,
+        durable: bool,
+    ) -> Result<(), DatabaseError> {
+        // Below every commit still in flight: the bound needs each commit at
+        // or below it in the view, and one in flight under the view is not. A
+        // durable read's view also stops below every journal entry not yet
+        // synced; a `local` read's holds those, so they do not hold its bound
+        // back. Only the commits this namespace's view can see count, as
+        // where the view was chosen.
+        let pending = self.engine.pending_commits();
+        let scope = self.engine.view_scope();
+        let complete = if durable {
+            pending.durable_floor_in(scope, snapshot)
+        } else {
+            pending.snapshot_floor_in(scope, || snapshot)
+        };
+        let ready_through = complete.checked_sub(1);
+        if ready_through.is_none_or(|through| through < bound) {
+            return Err(DatabaseError::ReadNotReady {
+                requested: bound,
+                ready_through,
+            });
+        }
+        Ok(())
+    }
+
+    /// The transaction an attempt in `txn_mode` runs in: a fresh one at
+    /// `read_ts` for auto-commit, the parked one otherwise. With it, where the
+    /// rest of a stopped statement goes on from.
+    fn open_transaction(
+        &self,
+        txn_mode: TxnMode,
+        run: &StatementRun<'_>,
+        read_ts: Timestamp,
+    ) -> (
+        coordinode_storage::engine::transaction::Transaction<'_>,
+        Option<ResumedStep>,
+    ) {
+        use coordinode_storage::engine::transaction::Transaction;
+        match txn_mode {
+            TxnMode::Interactive(state) => (
+                Transaction::resume(&self.engine, Some(&self.oracle), *state),
+                None,
+            ),
+            TxnMode::Rest(rest) => {
+                let RestState {
+                    state,
+                    scan,
+                    valid_now,
+                    ..
+                } = *rest;
+                (
+                    Transaction::resume(&self.engine, Some(&self.oracle), state),
+                    Some((scan, valid_now)),
+                )
+            }
+            TxnMode::AutoCommit => {
+                let mut txn = Transaction::new(&self.engine, Some(&self.oracle), read_ts, None);
+                if let Some((op, intent)) = run.session.operation {
+                    txn.bind_operation(op, intent);
+                }
+                if let Some(actor) = &run.session.actor {
+                    txn.act_as(actor.clone());
+                }
+                // A commit in flight on its keys is waited out, in turn,
+                // within the statement's time: refused by it, the statement
+                // would only run again to meet it. What that commit wrote is
+                // still checked at the commit.
+                if run.reexecutable {
+                    txn.wait_in_turn_for_overlapping_commits(UNLIMITED_WAIT);
+                }
+                (txn, None)
+            }
+        }
+    }
+
+    /// Admit a statement of `actor` to its namespace.
+    ///
+    /// Every statement of a principal reads its namespace: admitted only while
+    /// it holds a right there, read from the catalog now, so a revocation
+    /// stops the next statement of a session already open. Its writes are
+    /// checked again where the log applies them. A statement on the
+    /// deployment's catalog reads no data of the namespace: its own right
+    /// decides it, so a principal holding only the right to create namespaces,
+    /// or only a place in a role's eligible set, reaches what that right
+    /// allows.
+    #[cfg(feature = "tenancy")]
+    fn admit_statement(
+        &self,
+        root: &planner::LogicalOp,
+        actor: Option<&coordinode_core::access::PrincipalId>,
+    ) -> Result<(), DatabaseError> {
+        if let Some(principal) = actor.filter(|_| !root.is_deployment_catalog_statement()) {
+            coordinode_storage::engine::access::may_read(
+                self.engine.deployment(),
+                principal,
+                self.engine.namespace(),
+            )?
+            .map_err(DatabaseError::AccessRefused)?;
+        }
+        Ok(())
+    }
+
+    /// Admit a statement: a store of one namespace has no catalog of
+    /// namespaces or grants to change or list.
+    #[cfg(not(feature = "tenancy"))]
+    fn admit_statement(
+        &self,
+        root: &planner::LogicalOp,
+        _actor: Option<&coordinode_core::access::PrincipalId>,
+    ) -> Result<(), DatabaseError> {
+        if root.is_deployment_catalog_statement() {
+            return Err(DatabaseError::WithoutTenancy(
+                "a statement on the catalog of namespaces or grants".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Run the statement's plan once: choose its view, execute, and commit
+    /// unless it belongs to an interactive transaction.
+    fn attempt_statement(
+        &self,
+        run: &StatementRun<'_>,
+        mut txn_mode: TxnMode,
+        scan_paging: &mut Option<ScanPaging>,
+        read_hold: Option<&mut ReadHold>,
+    ) -> Result<Attempt, DatabaseError> {
+        let &StatementRun { plan, session, .. } = run;
+        let aligned = plan.read_consistency.requires_aligned_view();
+        let StatementView {
+            read_ts,
+            snapshot,
+            retention_pin,
+            named_read_ts,
+        } = self.statement_view(&mut txn_mode, session, aligned)?;
+        if let Some(bound) = run.causal_after_ts {
+            self.check_view_holds_bound(bound, snapshot, session.read_concern.is_durable())?;
+        }
+        // Held to the end of the statement, or by the caller that asked
+        // for it, which keeps it at least that long.
+        let retention_hold = match read_hold {
+            Some(hold) => {
+                hold.pin = retention_pin;
+                None
+            }
+            None => retention_pin,
+        };
+        // An interactive statement runs without committing and hands its
+        // transaction back.
+        let interactive = matches!(txn_mode, TxnMode::Interactive(_));
+        let (txn, resumed) = self.open_transaction(txn_mode, run, read_ts);
+        // Every commit of the statement acts for the transaction's
+        // principal, its catalog changes and DDL entries included.
+        let actor = txn.actor().cloned();
+        self.admit_statement(&plan.root, actor.as_ref())?;
+        // The statement's view of the field dictionary: every binding
+        // applied before it started, refreshed here when one has landed
+        // since (a registration, a replica apply, a replay, a snapshot).
+        // Names the statement introduces are registered through the
+        // pipeline and join this view only; no lock is held while it runs.
+        let mut fields_view = self.fields.current()?;
+        let vector_loader =
+            StorageVectorLoader::new(Arc::clone(&self.engine), fields_view.clone(), self.shard_id);
+        // The statement's valid-time NOW. A cursor page keeps the instant of
+        // the cursor's first page, the time its snapshot was pinned at, so
+        // pages read one timeline projection however long the client takes.
+        let valid_now = match (&resumed, scan_paging.as_ref(), session.snapshot_read_ts) {
+            (Some((_, now)), _, _) => *now,
+            (None, Some(_), Some(pinned)) => i64::try_from(pinned).unwrap_or(i64::MAX),
+            _ => coordinode_query::executor::runner::wall_clock_us(),
+        };
+        let step = match resumed {
+            Some((scan, _)) => coordinode_query::executor::runner::StatementStep::Rest(scan),
+            None if run.first_step => coordinode_query::executor::runner::StatementStep::First,
+            None => coordinode_query::executor::runner::StatementStep::Whole,
+        };
+        // The names and labels the statement's writes need first are
+        // registered acting for its principal: a registration lives apart
+        // from the commit, so only this keeps a refused principal's names
+        // out of the dictionary.
+        let registrar = fields::ActingFields {
+            fields: self.fields.as_ref(),
+            principal: actor.as_ref(),
+        };
+        let mut ctx = ExecutionContext {
+            engine: &self.engine,
+            interner: &mut fields_view,
+            field_registrar: Some(&registrar),
+            label_registrar: Some(&registrar),
+            id_allocator: &self.allocator,
+            shard_id: self.shard_id,
+            scan_paging: scan_paging.clone(),
+            scan_row_cap: None,
+            operations: self.operations.as_deref(),
+            transactions: Some(&self.interactive),
+            adaptive: self.adaptive_config.clone(),
+            dedup_varlen_targets: false,
+            snapshot_ts: named_read_ts,
+            valid_now,
+            temporal_instants: Vec::new(),
+            snapshot_pin: None,
+            history_at: None,
+            warnings: Vec::new(),
+            write_stats: WriteStats::default(),
+            key_claims: Default::default(),
+            text_index: None,
+            text_index_registry: Some(&self.text_index_registry),
+            vector_indexes: Some(coordinode_query::executor::runner::VectorIndexes {
+                registry: &self.vector_index_registry,
+                engine: &self.engine,
+                // The query's own bound wins over the session's.
+                build_wait: run.build_wait.unwrap_or(session.vector_build_wait),
+            }),
+            btree_index_registry: Some(self.index_registry.as_ref()),
+            index_builds: Some(&self.index_builds),
+            // The deployment's catalog, through the embedded API's path;
+            // a build of one namespace has none.
+            #[cfg(feature = "tenancy")]
+            namespace_catalog: Some(self),
+            #[cfg(not(feature = "tenancy"))]
+            namespace_catalog: None,
+            // Extension-op handlers for this Database (empty by default). An
+            // enterprise layer / integration test populates it via
+            // Database::register_extension so SHARDED-BY-style extension ops
+            // dispatch; an empty registry means none are dispatchable.
+            extensions: Some(&self.extension_registry),
+            vector_loader: Some(&vector_loader),
+            mvcc_oracle: Some(&self.oracle),
+            mvcc_read_ts: read_ts,
+            procedures: Some(&self.procedure_registry),
+            advisor: Some(AdvisorContext {
+                registry: Arc::clone(&self.query_registry),
+                nplus1: Arc::clone(&self.nplus1_detector),
+                dismissed: Arc::clone(&self.dismissed),
+            }),
+            budget: Arc::clone(&session.budget),
+            // Set from the plan when it starts.
+            unaccounted_operator: None,
+            step,
+            txn,
+            vector_consistency: plan.vector_consistency,
+            vector_overfetch_factor: 1.2,
+            vector_mvcc_stats: None,
+            // The injected pipeline (Raft in cluster mode), NOT a local
+            // engine-applying one. Writing past it breaks replication.
+            proposal_pipeline: Some(self.pipeline.as_ref()),
+            // The one owner is the local above, for the whole statement.
+            actor: actor.as_ref(),
+            proposal_id_gen: Some(&self.proposal_id_gen),
+            read_concern: session.read_concern,
+            write_concern: session.write_concern,
+            mvcc_snapshot: None,
+            // Cascade tracking: cluster defaults for trigger cycle protection.
+            cascade_depth: 0,
+            cascade_depth_limit: 10,
+            cascade_fire_counts: std::collections::HashMap::new(),
+            cascade_fanout_limit: 100,
+            cascade_chain: Vec::new(),
+            after_commit_generation: session.after_commit_generation,
+            correlated_row: None,
+            foreach_scope: None,
+            feedback_cache: Some(self.feedback_cache.clone()),
+            schema_label_cache: std::collections::HashMap::new(),
+            label_schema_cache: std::collections::HashMap::new(),
+            member_cache: Default::default(),
+            final_projection: 0,
+            index_scopes: Default::default(),
+            labels: Default::default(),
+            index_deferred: Default::default(),
+            node_columns: None,
+            read_consistency: coordinode_core::txn::read_consistency::ReadConsistencyMode::default(
+            ),
+            read_timeout: READ_TIMEOUT,
+            params: std::collections::HashMap::new(),
+        };
+
+        let start = Instant::now();
+        // Auto-commit flushes the statement's writes; an interactive statement
+        // leaves them buffered on the transaction for COMMIT to flush later.
+        let ran = if interactive {
+            execute_no_commit(plan, &mut ctx)
+        } else {
+            execute(plan, &mut ctx)
+        };
+        let results = match ran {
+            // A first step stopped before work it does not bound: its
+            // transaction, pin and the read it left go on in the rest,
+            // nothing of it read again. A read writes nothing to commit.
+            Err(ExecutionError::Suspended) => {
+                let scan = match std::mem::take(&mut ctx.step) {
+                    coordinode_query::executor::runner::StatementStep::Stopped(scan) => scan,
+                    _ => None,
+                };
+                let state = ctx.txn.take_state();
+                drop(ctx);
+                return Ok(Attempt::Stopped(Box::new(RestState {
+                    state,
+                    named_read_ts,
+                    valid_now,
+                    retention_pin: retention_hold,
+                    scan,
+                    advised: None,
+                    ran_us: start.elapsed().as_micros() as u64,
+                })));
+            }
+            ran => ran?,
+        };
+        // Park the (uncommitted) transaction state so the caller can re-hold it
+        // for the next statement of an interactive transaction. `take_state`
+        // drains the buffers without consuming `ctx`, leaving it droppable.
+        let out_state = if interactive {
+            Some(ctx.txn.take_state())
+        } else {
+            None
+        };
+        let duration_us = start.elapsed().as_micros() as u64;
+
+        let mut write_stats = ctx.write_stats.clone();
+        // The receipt: no commit the view holds is later than this, and
+        // nothing later than a member applying the same log can be
+        // brought to, so it can meet it as a later read's bound. Taken
+        // once the statement ran, from the same view, so commits under it
+        // that were landing meanwhile count.
+        write_stats.read_ts = self.engine.view_receipt(snapshot);
+        // Hand the executor-updated keyset state (last_key + exhausted) back to
+        // the caller through the in/out channel. `None` stays `None` for a
+        // non-paged execution; the cursor path reads this to build the next
+        // page's resume token.
+        *scan_paging = ctx.scan_paging.clone();
+        drop(ctx);
+        // Held to here: the statement's whole read.
+        drop(retention_hold);
+        Ok(Attempt::Ran(results, write_stats, out_state, duration_us))
     }
 
     /// Publish exactly the bindings `bytes` carries (a dictionary written by
