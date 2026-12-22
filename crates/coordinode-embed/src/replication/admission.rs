@@ -565,7 +565,12 @@ impl Admitter {
             Err(ReadFenceError::NotReady { .. }) if cut => {
                 return Err(DatabaseError::Budget(BudgetStop::Deadline));
             }
-            Err(e) => return fence_refusal(e, node.current_leader(), already_forwarded),
+            // A leader handing its lead over still names itself: the read is
+            // refused for the caller to retry, never sent back here.
+            Err(e) => {
+                let elsewhere = node.current_leader().filter(|l| *l != node.node_id());
+                return fence_refusal(e, elsewhere, already_forwarded);
+            }
         }
         // A member whose log has carried no closed bound yet proves nothing
         // complete: a read of an aligned view, which stands on that bound,

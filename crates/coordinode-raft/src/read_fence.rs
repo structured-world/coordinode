@@ -507,11 +507,10 @@ impl ReadFence {
     ///
     /// A linearizable read proves authority (the leader's lease, or a quorum
     /// round within `timeout`) and then needs the log applied through the
-    /// read point. That is ready or not ready: it is waited for only when the
-    /// read asked for a wait, until `apply_until`, the end of the read's
-    /// wait fixed by its caller, so proving authority spends from the same
-    /// budget; with none it is refused at once as
-    /// [`ReadFenceError::NotReady`].
+    /// read point. Both are ready or not ready: they are waited for only when
+    /// the read asked for a wait, until `apply_until`, the end of the read's
+    /// wait fixed by its caller, one budget for the two; with none a read
+    /// missing either is refused at once as [`ReadFenceError::NotReady`].
     pub async fn apply(
         &mut self,
         preference: ReadPreference,
@@ -591,16 +590,7 @@ impl ReadFence {
                 if !is_leader {
                     return Err(ReadFenceError::LinearizableRequiresLeader);
                 }
-                let linearizer = tokio::time::timeout(
-                    timeout,
-                    self.raft
-                        .get_read_linearizer(openraft::raft::ReadPolicy::LeaseRead),
-                )
-                .await
-                .map_err(|_| ReadFenceError::LeaseTimeout {
-                    timeout_ms: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
-                })?
-                .map_err(|e| ReadFenceError::Raft(e.to_string()))?;
+                let linearizer = self.prove_authority(timeout, apply_until).await?;
                 // What proving authority left of the wait, taken now: a zero
                 // wait, or one already spent, only checks what is applied.
                 let left = apply_until.map_or(Duration::ZERO, |until| {
@@ -634,6 +624,51 @@ impl ReadFence {
         }
 
         Ok(())
+    }
+
+    /// Prove this leader's authority for a linearizable read: by the quorum
+    /// acknowledgement its lease still covers, else by a heartbeat round sent
+    /// at once, waited for within `timeout` and no later than `until`. A
+    /// leader just elected has no acknowledgement yet, however healthy its
+    /// group. A read that waits for nothing sends no round.
+    async fn prove_authority(
+        &self,
+        timeout: Duration,
+        until: Option<std::time::Instant>,
+    ) -> Result<openraft::raft::linearizable_read::Linearizer<TypeConfig>, ReadFenceError> {
+        use openraft::error::{LinearizableReadError, RaftError};
+
+        let left = until.map_or(Duration::ZERO, |until| {
+            until.saturating_duration_since(std::time::Instant::now())
+        });
+        let unproved = || {
+            if left < timeout {
+                // The read's own wait ended, or it asked for none.
+                ReadFenceError::NotReady {
+                    missing: "no quorum has confirmed this leader's authority".to_owned(),
+                    waited: !left.is_zero(),
+                }
+            } else {
+                ReadFenceError::LeaseTimeout {
+                    timeout_ms: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
+                }
+            }
+        };
+        let proof =
+            openraft::LinearizerOption::new(None, true).with_wait_timeout(left.min(timeout));
+        // The outer bound is for a consensus core that does not answer.
+        match tokio::time::timeout(timeout, self.raft.get_read_linearizer(proof)).await {
+            Err(_) => Err(unproved()),
+            Ok(Ok(linearizer)) => Ok(linearizer),
+            Ok(Err(RaftError::APIError(LinearizableReadError::QuorumNotEnough(_)))) => {
+                Err(unproved())
+            }
+            // It lost the lead, or is handing it over, while the read waited.
+            Ok(Err(RaftError::APIError(LinearizableReadError::ForwardToLeader(_)))) => {
+                Err(ReadFenceError::LinearizableRequiresLeader)
+            }
+            Ok(Err(e)) => Err(ReadFenceError::Raft(e.to_string())),
+        }
     }
 
     /// Apply fence with the default CE authority timeout

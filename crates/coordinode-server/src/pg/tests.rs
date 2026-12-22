@@ -128,6 +128,8 @@ async fn a_write_on_a_leader_yet_to_apply_its_term_keeps_no_database() {
         Some(&SqlState::READ_ONLY_SQL_TRANSACTION),
         "{refused:?}"
     );
+    // An empty table would answer no rows as well: the catalog decides.
+    assert!(!group.defines("Late").await, "no refused table is created");
     group.close("Late", 0).await;
 }
 
@@ -179,6 +181,7 @@ async fn a_statement_runs_where_its_plan_may_whatever_comments_it_opens_with() {
         let refused = client.simple_query(statement).await.expect_err(statement);
         assert_eq!(refused.code(), Some(&code), "{statement}: {refused:?}");
     }
+    assert!(group.defines("Kept").await, "the created table is defined");
     group.close("Kept", 1).await;
 }
 

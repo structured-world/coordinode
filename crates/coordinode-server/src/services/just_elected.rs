@@ -161,10 +161,31 @@ impl JustElected {
         .await;
     }
 
+    /// Whether the catalog defines `label`, asked of the first member, which
+    /// leads, once it has applied every entry committed before the call.
+    pub(crate) async fn defines(&self, label: &str) -> bool {
+        self.nodes_labelled(label).await;
+        self.former
+            .database()
+            .read()
+            .label_schemas()
+            .expect("read the catalog")
+            .iter()
+            .any(|schema| schema.name == label)
+    }
+
     /// Let the applies go on and stop both members once the first holds
     /// `label` on `nodes` nodes.
-    pub(crate) async fn close(self, label: &str, nodes: usize) {
-        drop(self.held);
+    pub(crate) async fn close(mut self, label: &str, nodes: usize) {
+        self.let_apply();
+        let found = self.nodes_labelled(label).await;
+        assert_eq!(found, nodes, "nodes labelled {label}");
+        self.elected.shutdown().await.expect("shutdown");
+        self.former.shutdown().await.expect("shutdown");
+    }
+
+    /// How many nodes carry `label` at the first member, which leads.
+    async fn nodes_labelled(&self, label: &str) -> usize {
         // Every write answered so far bounds the read. An ordinary one may
         // answer from a complete but older view: it could miss the node a
         // test wrote, and hide one that must not be there.
@@ -177,9 +198,7 @@ impl JustElected {
             ..Statement::new(format!("MATCH (n:{label}) RETURN n"))
         };
         let found = self.former.execute(read).await.expect("read at the leader");
-        assert_eq!(found.value.rows.len(), nodes, "nodes labelled {label}");
-        self.elected.shutdown().await.expect("shutdown");
-        self.former.shutdown().await.expect("shutdown");
+        found.value.rows.len()
     }
 }
 
