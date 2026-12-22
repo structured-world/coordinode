@@ -620,116 +620,9 @@ pub fn uncovered_holders(
     staged_points: StagedPoints<'_>,
     node_deltas: NodeDeltas<'_>,
 ) -> StorageResult<Verdict> {
-    use coordinode_core::graph::node::{
-        NodeRecord, decode_node_key, decode_temporal_node_key, encode_node_key,
-    };
-    use coordinode_core::index::derive::tuples;
+    use coordinode_core::graph::node::encode_node_key;
 
-    use coordinode_core::graph::node::{ValidSpan, VersionBounds};
-
-    let mut closures = Closures::new(engine, staged_points);
-    // The field ids bounding a version's valid time: the claim's, and one
-    // it could not know read from the dictionary once a temporal record is
-    // met.
-    let mut timeline: Option<(Option<u32>, Option<u32>)> = None;
-    let mut bounds_of = |record: &NodeRecord| -> StorageResult<VersionBounds> {
-        if timeline.is_none() {
-            let known = fields.map_or((None, None), |f| (f.valid_to, f.deleted));
-            timeline = Some(if known.0.is_some() && known.1.is_some() {
-                known
-            } else {
-                let dictionary = crate::engine::metadata::load_field_dictionary(engine)?;
-                (
-                    known.0.or_else(|| dictionary.lookup("valid_to")),
-                    known.1.or_else(|| dictionary.lookup("__deleted__")),
-                )
-            });
-        }
-        let (valid_to, deleted) = timeline.unwrap_or_default();
-        Ok(VersionBounds::of(record, valid_to, deleted))
-    };
-    // What each node the attempt writes holds a tuple over, in its staged
-    // records: a node at every instant, a version over its valid time.
-    // A taker whose staged records show none (written through a document
-    // delta) is held to every instant.
-    let mut taken: rustc_hash::FxHashMap<(NodeId, Vec<u8>), Vec<ValidSpan>> =
-        rustc_hash::FxHashMap::default();
-    for ((part, key), value) in staged_points.iter() {
-        let (Partition::Node | Partition::NodeHistory, Some(bytes)) = (*part, value) else {
-            continue;
-        };
-        let (taker, valid_from) = match decode_node_key(key) {
-            Some((shard, id)) if shard == source.shard_id => (id, None),
-            Some(_) => continue,
-            None => match decode_temporal_node_key(key) {
-                Some((shard, id, vf)) if shard == source.shard_id => (id, Some(vf)),
-                _ => continue,
-            },
-        };
-        let record = NodeRecord::from_msgpack(bytes)
-            .map_err(|e| crate::error::StorageError::Serialization(format!("node record: {e}")))?;
-        let Some(values) = source.interpretation.record_membership(&record) else {
-            continue;
-        };
-        let span = match valid_from {
-            None => Some(ValidSpan::ALWAYS),
-            Some(vf) => ValidSpan::of_version(vf, bounds_of(&record)?),
-        };
-        let Some(span) = span else {
-            continue;
-        };
-        for tuple in tuples(&values).map_err(coordinode_core::index::derive::EntryError::from)? {
-            if wanted.get(tuple.as_slice()) == Some(&taker) {
-                taken.entry((taker, tuple)).or_default().push(span);
-            }
-        }
-    }
-    let mut holder = |key: &[u8], bytes: &[u8]| -> StorageResult<Option<Verdict>> {
-        // A temporal node holds the values of each of its versions, over
-        // that version's valid time.
-        let (shard, holder, valid_from) = match decode_node_key(key) {
-            Some((shard, id)) => (shard, id, None),
-            None => match decode_temporal_node_key(key) {
-                Some((shard, id, vf)) => (shard, id, Some(vf)),
-                None => return Ok(None),
-            },
-        };
-        if shard != source.shard_id {
-            return Ok(None);
-        }
-        let record = NodeRecord::from_msgpack(bytes)
-            .map_err(|e| crate::error::StorageError::Serialization(format!("node record: {e}")))?;
-        // The index covers every node carrying its label, in any role: its
-        // type, implied by its type, or auxiliary.
-        if !closures.carries_named(&record.labels, &source.label)? {
-            return Ok(None);
-        }
-        let Some(values) = source.interpretation.record_membership(&record) else {
-            return Ok(None);
-        };
-        let held_over = match valid_from {
-            None => Some(ValidSpan::ALWAYS),
-            Some(vf) => ValidSpan::of_version(vf, bounds_of(&record)?),
-        };
-        let Some(held_over) = held_over else {
-            return Ok(None);
-        };
-        // A node taking a value it already holds holds it still; another
-        // holds it against the taker only where their times meet.
-        let held = tuples(&values).map_err(coordinode_core::index::derive::EntryError::from)?;
-        let conflicts = held.iter().any(|t| {
-            wanted.get(t.as_slice()).is_some_and(|taker| {
-                *taker != holder
-                    && taken
-                        .get(&(*taker, t.clone()))
-                        .is_none_or(|spans| spans.iter().any(|s| s.overlaps(&held_over)))
-            })
-        });
-        if !conflicts {
-            return Ok(None);
-        }
-        Ok(Some(Verdict::HeldBy { holder, values }))
-    };
+    let mut search = HolderSearch::new(engine, wanted, (source, fields), staged_points)?;
 
     // The rows the attempt writes are judged by their post-state, below, or
     // not at all; looked up per stored row, so collected once.
@@ -773,7 +666,7 @@ pub fn uncovered_holders(
                     limit: source.read_limit,
                 });
             }
-            if let Some(held) = holder(&key, &value)? {
+            if let Some(held) = search.held_by(&key, &value)? {
                 return Ok(held);
             }
         }
@@ -783,12 +676,185 @@ pub fn uncovered_holders(
             continue;
         }
         if let Some(bytes) = value
-            && let Some(held) = holder(key, bytes)?
+            && let Some(held) = search.held_by(key, bytes)?
         {
             return Ok(held);
         }
     }
     Ok(Verdict::Holds)
+}
+
+/// The node a node row's key names, with the start of the version's valid
+/// time when the row is one version of a temporal node: such a node holds
+/// the values of each of its versions, over that version's valid time.
+/// `None` for another key or another shard's.
+fn node_row_of(shard_id: u16, key: &[u8]) -> Option<(NodeId, Option<i64>)> {
+    use coordinode_core::graph::node::{decode_node_key, decode_temporal_node_key};
+    let (shard, node, valid_from) = match decode_node_key(key) {
+        Some((shard, node)) => (shard, node, None),
+        None => {
+            let (shard, node, valid_from) = decode_temporal_node_key(key)?;
+            (shard, node, Some(valid_from))
+        }
+    };
+    (shard == shard_id).then_some((node, valid_from))
+}
+
+/// The node record `bytes` hold.
+fn decoded_node(bytes: &[u8]) -> StorageResult<coordinode_core::graph::node::NodeRecord> {
+    coordinode_core::graph::node::NodeRecord::from_msgpack(bytes)
+        .map_err(|e| crate::error::StorageError::Serialization(format!("node record: {e}")))
+}
+
+/// Reads the valid time node records hold their values over.
+struct RecordSpans<'e> {
+    engine: &'e StorageEngine,
+    /// The fields bounding a version's valid time, as the claim knows them.
+    known: Option<&'e coordinode_core::txn::invariant::OwnerTimeline>,
+    /// Their ids, one the claim could not know read from the dictionary:
+    /// resolved once a version is met.
+    fields: Option<(Option<u32>, Option<u32>)>,
+}
+
+impl RecordSpans<'_> {
+    /// The valid time `record` holds its values over: every instant for a
+    /// node's own record, the version's for one starting at `valid_from`;
+    /// `None` for a version that is a deletion.
+    fn of(
+        &mut self,
+        record: &coordinode_core::graph::node::NodeRecord,
+        valid_from: Option<i64>,
+    ) -> StorageResult<Option<coordinode_core::graph::node::ValidSpan>> {
+        use coordinode_core::graph::node::{ValidSpan, VersionBounds};
+        let Some(valid_from) = valid_from else {
+            return Ok(Some(ValidSpan::ALWAYS));
+        };
+        let (valid_to, deleted) = self.fields()?;
+        let bounds = VersionBounds::of(record, valid_to, deleted);
+        Ok(ValidSpan::of_version(valid_from, bounds))
+    }
+
+    /// The ids of the fields holding a version's valid end and its deletion.
+    fn fields(&mut self) -> StorageResult<(Option<u32>, Option<u32>)> {
+        if let Some(fields) = self.fields {
+            return Ok(fields);
+        }
+        let known = self.known.map_or((None, None), |f| (f.valid_to, f.deleted));
+        let fields = if known.0.is_some() && known.1.is_some() {
+            known
+        } else {
+            let dictionary = crate::engine::metadata::load_field_dictionary(self.engine)?;
+            (
+                known.0.or_else(|| dictionary.lookup("valid_to")),
+                known.1.or_else(|| dictionary.lookup("__deleted__")),
+            )
+        };
+        self.fields = Some(fields);
+        Ok(fields)
+    }
+}
+
+/// Finds the node rows holding one of the values an attempt takes against
+/// the node taking it.
+struct HolderSearch<'e> {
+    wanted: &'e WantedValues<'e>,
+    source: &'e UncoveredSource,
+    closures: Closures<'e>,
+    spans: RecordSpans<'e>,
+    /// What each node the attempt writes holds a wanted value over, in its
+    /// staged records: a node at every instant, a version over its valid
+    /// time. A taker whose staged records show none (written through a
+    /// document delta) is held to every instant.
+    taken: rustc_hash::FxHashMap<(NodeId, Vec<u8>), Vec<coordinode_core::graph::node::ValidSpan>>,
+}
+
+impl<'e> HolderSearch<'e> {
+    fn new(
+        engine: &'e StorageEngine,
+        wanted: &'e WantedValues<'e>,
+        (source, known): (
+            &'e UncoveredSource,
+            Option<&'e coordinode_core::txn::invariant::OwnerTimeline>,
+        ),
+        staged_points: StagedPoints<'e>,
+    ) -> StorageResult<Self> {
+        let mut search = Self {
+            wanted,
+            source,
+            closures: Closures::new(engine, staged_points),
+            spans: RecordSpans {
+                engine,
+                known,
+                fields: None,
+            },
+            taken: rustc_hash::FxHashMap::default(),
+        };
+        for ((part, key), value) in staged_points.iter() {
+            if let (Partition::Node | Partition::NodeHistory, Some(bytes)) = (*part, value) {
+                search.take(key, bytes)?;
+            }
+        }
+        Ok(search)
+    }
+
+    /// Note the wanted values the attempt's own node row `key` takes.
+    fn take(&mut self, key: &[u8], bytes: &[u8]) -> StorageResult<()> {
+        let Some((taker, valid_from)) = node_row_of(self.source.shard_id, key) else {
+            return Ok(());
+        };
+        let record = decoded_node(bytes)?;
+        let Some(values) = self.source.interpretation.record_membership(&record) else {
+            return Ok(());
+        };
+        let Some(span) = self.spans.of(&record, valid_from)? else {
+            return Ok(());
+        };
+        let tuples = coordinode_core::index::derive::tuples(&values)
+            .map_err(coordinode_core::index::derive::EntryError::from)?;
+        for tuple in tuples {
+            if self.wanted.get(tuple.as_slice()) == Some(&taker) {
+                self.taken.entry((taker, tuple)).or_default().push(span);
+            }
+        }
+        Ok(())
+    }
+
+    /// `HeldBy` the node of row `key` when it holds a wanted value against
+    /// the node taking it.
+    fn held_by(&mut self, key: &[u8], bytes: &[u8]) -> StorageResult<Option<Verdict>> {
+        let Some((holder, valid_from)) = node_row_of(self.source.shard_id, key) else {
+            return Ok(None);
+        };
+        let record = decoded_node(bytes)?;
+        // The index covers every node carrying its label, in any role: its
+        // type, implied by its type, or auxiliary.
+        if !self
+            .closures
+            .carries_named(&record.labels, &self.source.label)?
+        {
+            return Ok(None);
+        }
+        let Some(values) = self.source.interpretation.record_membership(&record) else {
+            return Ok(None);
+        };
+        let Some(held_over) = self.spans.of(&record, valid_from)? else {
+            return Ok(None);
+        };
+        // A node taking a value it already holds holds it still; another
+        // holds it against the taker only where their times meet.
+        let held = coordinode_core::index::derive::tuples(&values)
+            .map_err(coordinode_core::index::derive::EntryError::from)?;
+        let conflicts = held.iter().any(|t| {
+            self.wanted.get(t.as_slice()).is_some_and(|taker| {
+                *taker != holder
+                    && self
+                        .taken
+                        .get(&(*taker, t.clone()))
+                        .is_none_or(|spans| spans.iter().any(|s| s.overlaps(&held_over)))
+            })
+        });
+        Ok(conflicts.then_some(Verdict::HeldBy { holder, values }))
+    }
 }
 
 /// Whether the incident set is still the one the attempt enumerated.
