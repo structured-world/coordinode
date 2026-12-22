@@ -10,7 +10,9 @@
 use std::collections::HashSet;
 use std::io::{BufRead, Read};
 
-use coordinode_core::graph::edge::EdgeProperties;
+use coordinode_core::graph::edge::{
+    EdgeProperties, MAX_EDGEPROP_KEY_LEN, edgeprop_instance_key_len,
+};
 use coordinode_core::graph::intern::{FieldInterner, FieldRegistrar};
 use coordinode_core::graph::node::{
     NODE_KEY_PREFIX, NODE_LEASE_TOKEN_LEN, NodeId, decode_node_key, decode_temporal_node_key,
@@ -633,6 +635,19 @@ impl<'t, 'a> Load<'t, 'a> {
     }
 }
 
+/// Refuse an edge instance whose full key would take `len` bytes, more than
+/// the engine admits. The survey meets it, so neither the load's record nor
+/// anything ahead of the edge is written.
+fn check_instance_key(len: usize) -> Result<(), RestoreError> {
+    if len > MAX_EDGEPROP_KEY_LEN {
+        return Err(RestoreError::InvalidFormat(format!(
+            "the dump holds an edge whose key takes {len} bytes, over the \
+             {MAX_EDGEPROP_KEY_LEN} a key may take"
+        )));
+    }
+    Ok(())
+}
+
 /// Restore from a binary (MessagePack) backup dump.
 ///
 /// Reads length-prefixed MessagePack entries and writes their records as
@@ -704,6 +719,7 @@ fn restore_binary<R: Read>(
                 }
             }
             BackupEntry::EdgeProp { key, value } => {
+                check_instance_key(key.len())?;
                 if load.writes() {
                     load.stage(|_, txn| {
                         txn.put(Partition::EdgeProp, &key, &value).map_err(storage)
@@ -1022,6 +1038,9 @@ fn restore_json<R: BufRead>(
                 };
                 if only_labels.is_some() && (!kept.contains(&source) || !kept.contains(&target)) {
                     continue;
+                }
+                if let Some(suffix) = &discriminator {
+                    check_instance_key(edgeprop_instance_key_len(edge_type, suffix.len()))?;
                 }
                 let props = obj.get("properties").and_then(|v| v.as_object());
                 load.edge(|t, txn| {
@@ -1575,6 +1594,9 @@ fn restore_cypher<R: BufRead>(
 
         if body.contains(")-[") {
             let (source, edge_type, target, props) = parse_cypher_edge(body)?;
+            if let Some(suffix) = &discriminator {
+                check_instance_key(edgeprop_instance_key_len(&edge_type, suffix.len()))?;
+            }
             load.edge(|t, txn| {
                 write_edge(
                     t,

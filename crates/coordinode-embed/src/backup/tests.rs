@@ -1260,6 +1260,98 @@ fn a_restore_refuses_an_edge_type_its_properties_do_not_identify() {
     }
 }
 
+/// An edge instance whose full key is one byte past what the engine admits is
+/// refused in every format, forced too, before the sound node ahead of it or
+/// the record of the load is written; one filling the longest key is
+/// restored whole and read back by its exact value.
+#[test]
+fn a_restore_refuses_an_edge_key_past_the_longest_before_writing() {
+    use coordinode_core::graph::edge::{
+        EdgeProperties, MAX_EDGEPROP_KEY_LEN, edgeprop_instance_key_len,
+        encode_edgeprop_instance_key,
+    };
+    use coordinode_core::graph::node::NodeId;
+    use coordinode_core::graph::types::Value;
+    use coordinode_modality::{EdgeStore as _, LocalEdgeStore};
+    use coordinode_storage::engine::transaction::Transaction;
+
+    let (a, b) = (NodeId::from_raw(1), NodeId::from_raw(2));
+    let dump_with = |format: BackupFormat, discriminator: &[u8]| -> Vec<u8> {
+        let hex = export::hex::encode(discriminator);
+        match format {
+            BackupFormat::Json => format!(
+                "{}\n{}\n",
+                r#"{"type":"node","id":1,"labels":["User"],"properties":{}}"#,
+                serde_json::json!({
+                    "type": "edge",
+                    "source": 1,
+                    "target": 2,
+                    "edge_type": "ASSERTS",
+                    "discriminator": hex,
+                    "properties": {},
+                })
+            )
+            .into_bytes(),
+            BackupFormat::Cypher => format!(
+                "CREATE (n1:User);\nCREATE (n1)-[:ASSERTS]->(n2){} {hex}\n",
+                restore::CYPHER_DISCRIMINATOR
+            )
+            .into_bytes(),
+            _ => {
+                let mut dump = one_node_dump();
+                dump.extend(encode_dump(&[export::BackupEntry::EdgeProp {
+                    key: encode_edgeprop_instance_key("ASSERTS", a, b, discriminator),
+                    value: EdgeProperties::new().to_msgpack().unwrap(),
+                }]));
+                dump
+            }
+        }
+    };
+    let room = MAX_EDGEPROP_KEY_LEN - edgeprop_instance_key_len("ASSERTS", 0);
+    let longest = vec![7_u8; room];
+    let longer = vec![7_u8; room + 1];
+
+    for format in [
+        BackupFormat::Json,
+        BackupFormat::Cypher,
+        BackupFormat::Binary,
+    ] {
+        for options in [RestoreOptions::default(), forced()] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut db = Database::open(dir.path()).unwrap();
+            let error = db
+                .restore(format, &dump_with(format, &longer), &options)
+                .unwrap_err();
+            assert!(
+                matches!(&error, restore::RestoreError::InvalidFormat(m)
+                    if m.contains("65536 bytes")),
+                "{format:?}: {error:?}"
+            );
+            assert!(!load_recorded(&db), "{format:?}");
+            assert_eq!(node_count(&mut db), 0, "{format:?}");
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Database::open(dir.path()).unwrap();
+        db.restore(
+            format,
+            &dump_with(format, &longest),
+            &RestoreOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(node_count(&mut db), 1, "{format:?}");
+        let oracle = db.engine().oracle().expect("a clock");
+        let txn = Transaction::begin(db.engine(), Some(&oracle), oracle.next());
+        assert_eq!(
+            LocalEdgeStore
+                .get_props_for(&txn, "ASSERTS", a, b, &Value::Binary(longest.clone()))
+                .unwrap(),
+            Some(EdgeProperties::new()),
+            "{format:?}"
+        );
+    }
+}
+
 /// An empty input is no dump: it has no manifest, so it is refused as one
 /// that lacks it, and nothing is written.
 #[test]
