@@ -824,257 +824,263 @@ async fn writes_resume(observed: &Mutex<Observed>, since: Instant) {
     }
 }
 
-/// Move a group of three from format bump 0 to 1, member 3 first, member 2
-/// completing the majority (killed when `kill_completing`), member 1 last,
-/// under a continuous workload, with `stall` caused after the first update;
-/// check what the move promises. Panics on any incorrect outcome.
-async fn move_under_workload(kill_completing: bool, stall: Stall) -> Attempted {
-    let ([m1, m2, m3], ports) = group_of_three().await;
-    let base = engine_of(&m1);
+/// Write `seq` through the member at `port`, record how it went, and tell
+/// `done` whether it was acknowledged.
+async fn attempt_write(
+    port: u16,
+    seq: i64,
+    observed: Arc<Mutex<Observed>>,
+    done: tokio::sync::mpsc::UnboundedSender<bool>,
+) {
+    let at = Instant::now();
+    let written = write_seq(port, seq).await;
+    let took = at.elapsed();
+    let ok = written.is_ok();
+    {
+        let mut observed = observed.lock().unwrap();
+        // A refusal is kept however fast it came: a pause of quick refusals
+        // says why as well.
+        if took > Duration::from_millis(250) || !ok {
+            observed.slow_writes.push((port, at, took, written));
+        }
+        if ok {
+            observed.acked.push(((seq, port), Instant::now()));
+        }
+    }
+    // The round may have moved on; nobody to tell then.
+    done.send(ok).ok();
+}
 
-    let stop = Arc::new(AtomicBool::new(false));
-    let observed = Arc::new(Mutex::new(Observed::default()));
-    let writer = {
-        let (stop, observed) = (Arc::clone(&stop), Arc::clone(&observed));
-        tokio::spawn(async move {
-            let mut seq = 0i64;
-            let mut stragglers = Vec::new();
-            while !stop.load(Ordering::Acquire) {
-                // Each write goes to every member at once: the group writes
-                // as long as one path does. An attempt held by a member that
-                // can no longer commit (a leader whose followers moved on
-                // waits out its proposal timeout) must not hold the next
-                // write back, or the workload would measure that timeout
-                // instead of the group. Two members can hold at once (that
-                // leader and one just restarted), so the next write starts
-                // once one attempt acknowledged, every attempt finished, or
-                // `HELD` passed, whichever is first; held attempts keep
-                // running and count if they land. Each attempt is its own
-                // node, and every acknowledged one is checked on its own.
-                const HELD: Duration = Duration::from_millis(300);
-                seq += 1;
-                let (done_tx, mut done_rx) = tokio::sync::mpsc::unbounded_channel();
-                for port in ports {
-                    let (observed, done_tx) = (Arc::clone(&observed), done_tx.clone());
-                    stragglers.push(tokio::spawn(async move {
-                        let at = Instant::now();
-                        let written = write_seq(port, seq).await;
-                        let took = at.elapsed();
-                        let ok = written.is_ok();
-                        {
-                            let mut observed = observed.lock().unwrap();
-                            // A refusal is kept however fast it came: a
-                            // pause of quick refusals says why as well.
-                            if took > Duration::from_millis(250) || !ok {
-                                observed.slow_writes.push((port, at, took, written));
-                            }
-                            if ok {
-                                observed.acked.push(((seq, port), Instant::now()));
-                            }
-                        }
-                        // The round may have moved on; nobody to tell then.
-                        done_tx.send(ok).ok();
-                    }));
-                }
-                drop(done_tx);
-                let held_until = tokio::time::Instant::now() + HELD;
-                while let Ok(Some(false)) =
-                    tokio::time::timeout_at(held_until, done_rx.recv()).await
-                {}
-                stragglers.retain(|attempt| !attempt.is_finished());
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-            // Attempts still held when the workload stops finish before the
-            // checks read what was acknowledged.
-            for attempt in stragglers {
-                attempt.await.expect("write attempt");
-            }
-        })
-    };
-    let reader = {
-        let (stop, observed) = (Arc::clone(&stop), Arc::clone(&observed));
-        tokio::spawn(async move {
-            while !stop.load(Ordering::Acquire) {
-                for port in ports {
-                    let began = Instant::now();
-                    if let Err(why) = local_seqs(port).await {
-                        observed.lock().unwrap().refused_reads.push((
-                            port,
-                            began,
-                            Instant::now(),
-                            why,
-                        ));
-                    }
-                }
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-        })
-    };
-    // Each member is watched on its own: one slow to answer does not delay
-    // what the others are seen to report.
-    let watchers: Vec<_> = ports
-        .into_iter()
-        .map(|port| {
-            let (stop, observed) = (Arc::clone(&stop), Arc::clone(&observed));
-            tokio::spawn(async move {
-                let mut last: Option<(String, u64)> = None;
-                // When the previous answered request was sent: the state it
-                // reported may have been read on the server any time after.
-                let mut before = Instant::now();
-                while !stop.load(Ordering::Acquire) {
-                    let asked = Instant::now();
-                    if let Some(now) = leadership_of(port).await {
-                        let at = Instant::now();
-                        if last.as_ref() != Some(&now) {
-                            observed.lock().unwrap().leadership.push(Seen {
-                                port,
-                                before,
-                                at,
-                                leader: now.0.clone(),
-                                term: now.1,
-                            });
-                            last = Some(now);
-                        }
-                        before = asked;
-                    }
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                }
-            })
-        })
-        .collect();
-    // The processes the members run as now: a restart replaces one.
-    let pids = Arc::new(Mutex::new(HashMap::from([
-        (ports[0], m1.pid()),
-        (ports[1], m2.pid()),
-        (ports[2], m3.pid()),
-    ])));
-    let sampler = {
-        let (stop, observed, pids) = (Arc::clone(&stop), Arc::clone(&observed), Arc::clone(&pids));
-        tokio::spawn(async move {
-            while !stop.load(Ordering::Acquire) {
-                let now: Vec<(u16, u32)> = pids
+/// Write one node after another through the members at `ports` until `stop`.
+///
+/// Each write goes to every member at once: the group writes as long as one
+/// path does. An attempt held by a member that can no longer commit (a leader
+/// whose followers moved on waits out its proposal timeout) must not hold the
+/// next write back, or the workload would measure that timeout instead of the
+/// group. Two members can hold at once (that leader and one just restarted),
+/// so the next write starts once one attempt acknowledged, every attempt
+/// finished, or `HELD` passed, whichever is first; held attempts keep running
+/// and count if they land. Each attempt is its own node, and every
+/// acknowledged one is checked on its own.
+async fn keep_writing(ports: [u16; 3], stop: Arc<AtomicBool>, observed: Arc<Mutex<Observed>>) {
+    const HELD: Duration = Duration::from_millis(300);
+    let mut seq = 0i64;
+    let mut stragglers = Vec::new();
+    while !stop.load(Ordering::Acquire) {
+        seq += 1;
+        let (done_tx, mut done_rx) = tokio::sync::mpsc::unbounded_channel();
+        for port in ports {
+            stragglers.push(tokio::spawn(attempt_write(
+                port,
+                seq,
+                Arc::clone(&observed),
+                done_tx.clone(),
+            )));
+        }
+        drop(done_tx);
+        let held_until = tokio::time::Instant::now() + HELD;
+        while let Ok(Some(false)) = tokio::time::timeout_at(held_until, done_rx.recv()).await {}
+        stragglers.retain(|attempt| !attempt.is_finished());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // Attempts still held when the workload stops finish before the checks
+    // read what was acknowledged.
+    for attempt in stragglers {
+        attempt.await.expect("write attempt");
+    }
+}
+
+/// Read locally from each member in turn until `stop`, recording refusals.
+async fn keep_reading(ports: [u16; 3], stop: Arc<AtomicBool>, observed: Arc<Mutex<Observed>>) {
+    while !stop.load(Ordering::Acquire) {
+        for port in ports {
+            let began = Instant::now();
+            if let Err(why) = local_seqs(port).await {
+                observed
                     .lock()
                     .unwrap()
-                    .iter()
-                    .map(|(p, pid)| (*p, *pid))
-                    .collect();
-                if let Some(stalled) = group_io_stalled_us() {
-                    observed
-                        .lock()
-                        .unwrap()
-                        .group_io
-                        .push((Instant::now(), stalled));
-                }
-                if let Some(cpu) = cpu_time() {
-                    observed.lock().unwrap().cpu.push(cpu);
-                }
-                for (port, pid) in now {
-                    if let Some((ran_ns, queued_ns, blocked_ns)) = waited_of(pid) {
-                        observed.lock().unwrap().waits.push(Waited {
-                            port,
-                            pid,
-                            at: Instant::now(),
-                            ran_ns,
-                            queued_ns,
-                            blocked_ns,
-                            written: written_of(pid).unwrap_or(0),
-                        });
-                    }
-                }
-                tokio::time::sleep(Duration::from_millis(100)).await;
+                    .refused_reads
+                    .push((port, began, Instant::now(), why));
             }
-        })
-    };
-    tokio::time::sleep(Duration::from_secs(2)).await;
-
-    // Each member is down from the start of its update until it serves
-    // again; a read it refuses is allowed only then.
-    let mut down: Vec<(u16, Instant, Instant)> = Vec::new();
-
-    let started = Instant::now();
-    let m3 = m3
-        .restart_member(3, &peers_of(ports, 2), &at("1"), false)
-        .await;
-    down.push((ports[2], started, Instant::now()));
-    pids.lock().unwrap().insert(ports[2], m3.pid());
-    assert_eq!(
-        engine_of(&m3),
-        base + 1,
-        "the server honours the format bump"
-    );
-    let injected = !matches!(stall, Stall::None);
-    // A stall is caused in a quiet stretch: once the group writes again after
-    // the first update, so the update's own pause ends before the stall's
-    // span begins and is not judged as the stall's.
-    if injected {
-        writes_resume(&observed, Instant::now()).await;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    // The span the injected stall ran over, from the first update's start.
-    let injected_from = started.elapsed();
+}
+
+/// Record each change of the leadership the member at `port` reports, until
+/// `stop`.
+async fn watch_leadership(port: u16, stop: Arc<AtomicBool>, observed: Arc<Mutex<Observed>>) {
+    let mut last: Option<(String, u64)> = None;
+    // When the previous answered request was sent: the state it reported may
+    // have been read on the server any time after.
+    let mut before = Instant::now();
+    while !stop.load(Ordering::Acquire) {
+        let asked = Instant::now();
+        if let Some(now) = leadership_of(port).await {
+            let at = Instant::now();
+            if last.as_ref() != Some(&now) {
+                observed.lock().unwrap().leadership.push(Seen {
+                    port,
+                    before,
+                    at,
+                    leader: now.0.clone(),
+                    term: now.1,
+                });
+                last = Some(now);
+            }
+            before = asked;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Sample what the group's processes and the host used and waited, until
+/// `stop`.
+async fn sample_waits(
+    pids: Arc<Mutex<HashMap<u16, u32>>>,
+    stop: Arc<AtomicBool>,
+    observed: Arc<Mutex<Observed>>,
+) {
+    while !stop.load(Ordering::Acquire) {
+        let now: Vec<(u16, u32)> = pids
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(p, pid)| (*p, *pid))
+            .collect();
+        if let Some(stalled) = group_io_stalled_us() {
+            observed
+                .lock()
+                .unwrap()
+                .group_io
+                .push((Instant::now(), stalled));
+        }
+        if let Some(cpu) = cpu_time() {
+            observed.lock().unwrap().cpu.push(cpu);
+        }
+        for (port, pid) in now {
+            if let Some((ran_ns, queued_ns, blocked_ns)) = waited_of(pid) {
+                observed.lock().unwrap().waits.push(Waited {
+                    port,
+                    pid,
+                    at: Instant::now(),
+                    ran_ns,
+                    queued_ns,
+                    blocked_ns,
+                    written: written_of(pid).unwrap_or(0),
+                });
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// The read and write load on a group, and the watch over the group under it,
+/// from [`Workload::start`] to [`Workload::finish`].
+struct Workload {
+    stop: Arc<AtomicBool>,
+    observed: Arc<Mutex<Observed>>,
+    /// The processes the members run as now: a restart replaces one.
+    pids: Arc<Mutex<HashMap<u16, u32>>>,
+    /// Each running task, with what it does.
+    tasks: Vec<(&'static str, tokio::task::JoinHandle<()>)>,
+}
+
+impl Workload {
+    /// Load the members at `ports`, running as `pids`.
+    fn start(ports: [u16; 3], pids: HashMap<u16, u32>) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let observed = Arc::new(Mutex::new(Observed::default()));
+        let pids = Arc::new(Mutex::new(pids));
+        let shared = || (Arc::clone(&stop), Arc::clone(&observed));
+        let mut tasks = Vec::new();
+        let (stopped, seen) = shared();
+        tasks.push(("writer", tokio::spawn(keep_writing(ports, stopped, seen))));
+        let (stopped, seen) = shared();
+        tasks.push(("reader", tokio::spawn(keep_reading(ports, stopped, seen))));
+        // Each member is watched on its own: one slow to answer does not
+        // delay what the others are seen to report.
+        for port in ports {
+            let (stopped, seen) = shared();
+            tasks.push((
+                "watcher",
+                tokio::spawn(watch_leadership(port, stopped, seen)),
+            ));
+        }
+        let (stopped, seen) = shared();
+        tasks.push((
+            "sampler",
+            tokio::spawn(sample_waits(Arc::clone(&pids), stopped, seen)),
+        ));
+        Self {
+            stop,
+            observed,
+            pids,
+            tasks,
+        }
+    }
+
+    /// The member at `port` runs as process `pid` from now on.
+    fn runs_as(&self, port: u16, pid: u32) {
+        self.pids.lock().unwrap().insert(port, pid);
+    }
+
+    /// Stop the load, wait for every task to end, and hand over what was
+    /// seen, acknowledgements and leadership changes in the order of time.
+    async fn finish(self) -> Observed {
+        self.stop.store(true, Ordering::Release);
+        for (what, task) in self.tasks {
+            task.await.unwrap_or_else(|e| panic!("{what}: {e}"));
+        }
+        let mut observed = std::mem::take(&mut *self.observed.lock().unwrap());
+        // Held attempts land out of order; the pause check reads acks in time.
+        observed.acked.sort_by_key(|(_, at)| *at);
+        observed.leadership.sort_by_key(|seen| seen.at);
+        observed
+    }
+}
+
+/// Cause `stall` in the group of `members`, the first of them at `port`, and
+/// return once it is over.
+#[cfg_attr(
+    not(target_os = "linux"),
+    expect(unused_variables, reason = "the stalls are injected on Linux only")
+)]
+async fn cause_stall(stall: Stall, members: [&CoordinodeProcess; 3], port: u16) {
     match stall {
         Stall::None => {}
         #[cfg(target_os = "linux")]
         Stall::LeaderOnLoadedHost(pause) => {
-            let leader = leadership_of(ports[0])
+            let leader = leadership_of(port)
                 .await
                 .and_then(|(leader, _)| leader.parse::<u64>().ok())
                 .expect("the group has a leader");
             let member = match leader {
-                1 => &m1,
-                2 => &m2,
-                _ => &m3,
+                1 => members[0],
+                2 => members[1],
+                _ => members[2],
             };
             with_loaded_host(2, member.freeze_for(pause)).await;
         }
         #[cfg(target_os = "linux")]
         Stall::StalledDisk(pause) => {
             tokio::join!(
-                m1.stall_disk_for(pause),
-                m2.stall_disk_for(pause),
-                m3.stall_disk_for(pause)
+                members[0].stall_disk_for(pause),
+                members[1].stall_disk_for(pause),
+                members[2].stall_disk_for(pause)
             );
         }
     }
-    let injected_span = injected.then(|| (injected_from, started.elapsed()));
-    // And the stall's pause ends before the completing update begins, so the
-    // move's own pause does not run over the stall's span either.
-    if injected {
-        writes_resume(&observed, Instant::now()).await;
-    }
-    tokio::time::sleep(Duration::from_secs(2)).await;
+}
 
-    let completing = Instant::now();
-    let m2 = m2
-        .restart_member(2, &peers_of(ports, 1), &at("1"), kill_completing)
-        .await;
-    let update_time = completing.elapsed();
-    down.push((ports[1], completing, Instant::now()));
-    pids.lock().unwrap().insert(ports[1], m2.pid());
-    tokio::time::sleep(Duration::from_secs(5)).await;
-
-    let last = Instant::now();
-    let m1 = m1
-        .restart_member(1, &peers_of(ports, 0), &at("1"), false)
-        .await;
-    down.push((ports[0], last, Instant::now()));
-    pids.lock().unwrap().insert(ports[0], m1.pid());
-    tokio::time::sleep(Duration::from_secs(3)).await;
-
-    let stopped = Instant::now();
-    stop.store(true, Ordering::Release);
-    writer.await.expect("writer");
-    reader.await.expect("reader");
-    for watcher in watchers {
-        watcher.await.expect("watcher");
-    }
-    sampler.await.expect("sampler");
-    let mut observed = std::mem::take(&mut *observed.lock().unwrap());
-    // Held attempts land out of order; the pause check reads acks in time.
-    observed.acked.sort_by_key(|(_, at)| *at);
-    observed.leadership.sort_by_key(|seen| seen.at);
-
-    // No acknowledged attempt is lost, and the member updated last catches
-    // up: each acknowledged attempt is looked for on its own.
+/// No acknowledged attempt is lost, and the member updated last catches up:
+/// each acknowledged attempt is looked for on its own, on every member, which
+/// then runs engine format `engine` and takes writes.
+async fn check_every_member_caught_up(
+    members: [(&CoordinodeProcess, u16); 3],
+    observed: &Observed,
+    engine: u64,
+) {
     let acked: BTreeSet<Attempt> = observed.acked.iter().map(|(attempt, _)| *attempt).collect();
     assert!(
         acked.len() > 50,
@@ -1082,7 +1088,7 @@ async fn move_under_workload(kill_completing: bool, stall: Stall) -> Attempted {
         acked.len()
     );
     let deadline = Instant::now() + Duration::from_secs(40);
-    for (member, port) in [(&m1, ports[0]), (&m2, ports[1]), (&m3, ports[2])] {
+    for (member, port) in members {
         loop {
             let held = local_attempts(port).await.unwrap_or_default();
             let lost = lost_attempts(&acked, &held);
@@ -1098,17 +1104,19 @@ async fn move_under_workload(kill_completing: bool, stall: Stall) -> Attempted {
             tokio::time::sleep(Duration::from_millis(300)).await;
         }
         let report = member.version_report();
-        assert_eq!(engine_of(member), base + 1);
+        assert_eq!(engine_of(member), engine);
         assert!(report["read_only"].is_null(), "{report}");
     }
+}
 
-    // Reads are served throughout. The reads are local (read concern
-    // LOCAL, answered where they land), which a member serves from its own
-    // state with no quorum; it may refuse one only while it is down, so a
-    // refused request must have been under way then.
+/// Reads are served throughout. The reads are local (read concern LOCAL,
+/// answered where they land), which a member serves from its own state with no
+/// quorum; it may refuse one only while it is `down`, so a refused request
+/// must have been under way then.
+fn check_reads_served(observed: &Observed, down: &[(u16, Instant, Instant)], started: Instant) {
     for (port, began, when, why) in &observed.refused_reads {
         assert!(
-            refusal_allowed(&down, *port, *began, *when),
+            refusal_allowed(down, *port, *began, *when),
             "member on {port} refused a local read while it was up: {why}; request {:?}..{:?}, downtime {:?}",
             began.duration_since(started),
             when.duration_since(started),
@@ -1117,6 +1125,183 @@ async fn move_under_workload(kill_completing: bool, stall: Stall) -> Attempted {
                 .collect::<Vec<_>>()
         );
     }
+}
+
+/// How the slow or refused write attempts overlapping a pause went.
+///
+/// Attempts at a member that is down are refused by the hundred; only those
+/// overlapping a pause say anything about it. Each member's distinct outcomes
+/// are given with how many and the first and longest.
+fn slow_writes_during(
+    observed: &Observed,
+    started: Instant,
+    (from, to): (Duration, Duration),
+) -> String {
+    let mut outcomes: std::collections::BTreeMap<(u16, &str), (usize, Duration, Duration)> =
+        std::collections::BTreeMap::new();
+    for (port, at, took, written) in &observed.slow_writes {
+        let begin = at.duration_since(started);
+        if begin < to && begin + *took > from {
+            let outcome = match written {
+                Ok(()) => "acked",
+                Err(why) => why.as_str(),
+            };
+            let entry = outcomes
+                .entry((*port, outcome))
+                .or_insert((0, begin, Duration::ZERO));
+            entry.0 += 1;
+            entry.2 = entry.2.max(*took);
+        }
+    }
+    let outcomes: Vec<String> = outcomes
+        .into_iter()
+        .map(|((port, outcome), (count, first, longest))| {
+            format!("{port} {count}x from {first:?} (longest {longest:?}): {outcome}")
+        })
+        .collect();
+    format!("pause {from:?}..{to:?}: {outcomes:?}")
+}
+
+/// The member port of a node id: a node id is its place in `ports`, counted
+/// from 1.
+fn port_of(ports: [u16; 3], node: &str) -> Option<u16> {
+    node.parse::<usize>()
+        .ok()
+        .and_then(|n| n.checked_sub(1))
+        .and_then(|i| ports.get(i).copied())
+}
+
+/// What was waited in `pause`: the member that led into it, the share of the
+/// pause its process waited for CPU (or block I/O), and the share the test's
+/// own processes waited on I/O.
+fn waits_during(
+    observed: &Observed,
+    ports: [u16; 3],
+    started: Instant,
+    pause: (Duration, Duration),
+) -> PauseWaits {
+    let leader = leader_as_of(&observed.leadership, started, pause.0);
+    let leader_waited = leader
+        .as_ref()
+        .and_then(|(node, _)| port_of(ports, node))
+        .and_then(|port| waited_share(&observed.waits, port, started, pause));
+    PauseWaits {
+        leader,
+        leader_waited,
+        group_io: group_io_share(&observed.group_io, started, pause),
+        host_cpu: cpu_shares(&observed.cpu, started, pause),
+        members_cores: ports
+            .iter()
+            .map(|port| (*port, cores_used(&observed.waits, *port, started, pause)))
+            .collect(),
+        members_written: ports
+            .iter()
+            .map(|port| {
+                (
+                    *port,
+                    written_during(&observed.waits, *port, started, pause),
+                )
+            })
+            .collect(),
+    }
+}
+
+/// Whatever else happened, the group ends with one leader every member sees.
+/// (Members are sampled, so this does not prove there never were two leaders;
+/// under openraft's advanced leader ids two leaders of one term with different
+/// node ids are allowed anyway, and safety of the acknowledged writes is what
+/// [`check_every_member_caught_up`] verifies.) `seen` describes the attempt.
+fn check_one_leader_left(observed: &Observed, seen: &str) {
+    let mut settled = HashMap::new();
+    for view in &observed.leadership {
+        settled.insert(view.port, (view.leader.as_str(), view.term));
+    }
+    let views: BTreeSet<&(&str, u64)> = settled.values().collect();
+    assert!(
+        settled.len() == 3
+            && views.len() == 1
+            && views.iter().all(|(leader, _)| !leader.is_empty()),
+        "every member ends seeing the same leader: {settled:?}; {seen}"
+    );
+}
+
+/// Move a group of three from format bump 0 to 1, member 3 first, member 2
+/// completing the majority (killed when `kill_completing`), member 1 last,
+/// under a continuous workload, with `stall` caused after the first update;
+/// check what the move promises. Panics on any incorrect outcome.
+async fn move_under_workload(kill_completing: bool, stall: Stall) -> Attempted {
+    let ([m1, m2, m3], ports) = group_of_three().await;
+    let base = engine_of(&m1);
+
+    let workload = Workload::start(
+        ports,
+        HashMap::from([
+            (ports[0], m1.pid()),
+            (ports[1], m2.pid()),
+            (ports[2], m3.pid()),
+        ]),
+    );
+    tokio::time::sleep(Duration::from_secs(2)).await;
+
+    // Each member is down from the start of its update until it serves
+    // again; a read it refuses is allowed only then.
+    let mut down: Vec<(u16, Instant, Instant)> = Vec::new();
+
+    let started = Instant::now();
+    let m3 = m3
+        .restart_member(3, &peers_of(ports, 2), &at("1"), false)
+        .await;
+    down.push((ports[2], started, Instant::now()));
+    workload.runs_as(ports[2], m3.pid());
+    assert_eq!(
+        engine_of(&m3),
+        base + 1,
+        "the server honours the format bump"
+    );
+    let injected = !matches!(stall, Stall::None);
+    // A stall is caused in a quiet stretch: once the group writes again after
+    // the first update, so the update's own pause ends before the stall's
+    // span begins and is not judged as the stall's.
+    if injected {
+        writes_resume(&workload.observed, Instant::now()).await;
+    }
+    // The span the injected stall ran over, from the first update's start.
+    let injected_from = started.elapsed();
+    cause_stall(stall, [&m1, &m2, &m3], ports[0]).await;
+    let injected_span = injected.then(|| (injected_from, started.elapsed()));
+    // And the stall's pause ends before the completing update begins, so the
+    // move's own pause does not run over the stall's span either.
+    if injected {
+        writes_resume(&workload.observed, Instant::now()).await;
+    }
+    tokio::time::sleep(Duration::from_secs(2)).await;
+
+    let completing = Instant::now();
+    let m2 = m2
+        .restart_member(2, &peers_of(ports, 1), &at("1"), kill_completing)
+        .await;
+    let update_time = completing.elapsed();
+    down.push((ports[1], completing, Instant::now()));
+    workload.runs_as(ports[1], m2.pid());
+    tokio::time::sleep(Duration::from_secs(5)).await;
+
+    let last = Instant::now();
+    let m1 = m1
+        .restart_member(1, &peers_of(ports, 0), &at("1"), false)
+        .await;
+    down.push((ports[0], last, Instant::now()));
+    workload.runs_as(ports[0], m1.pid());
+    tokio::time::sleep(Duration::from_secs(3)).await;
+
+    let stopped = Instant::now();
+    let observed = workload.finish().await;
+    check_every_member_caught_up(
+        [(&m1, ports[0]), (&m2, ports[1]), (&m3, ports[2])],
+        &observed,
+        base + 1,
+    )
+    .await;
+    check_reads_served(&observed, &down, started);
 
     // Write pauses: the move's own runs while the completing member
     // restarts. Away from it the workload acknowledges within a couple
@@ -1158,37 +1343,9 @@ async fn move_under_workload(kill_completing: bool, stall: Stall) -> Attempted {
             )
         })
         .collect();
-    // Attempts at a member that is down are refused by the hundred; only
-    // those overlapping a pause say anything about it. Per pause, each
-    // member's distinct outcomes, with how many and the first and longest.
     let slow: Vec<String> = pauses
         .iter()
-        .map(|(from, to)| {
-            let mut outcomes: std::collections::BTreeMap<(u16, &str), (usize, Duration, Duration)> =
-                std::collections::BTreeMap::new();
-            for (port, at, took, written) in &observed.slow_writes {
-                let begin = at.duration_since(started);
-                if begin < *to && begin + *took > *from {
-                    let outcome = match written {
-                        Ok(()) => "acked",
-                        Err(why) => why.as_str(),
-                    };
-                    let entry =
-                        outcomes
-                            .entry((*port, outcome))
-                            .or_insert((0, begin, Duration::ZERO));
-                    entry.0 += 1;
-                    entry.2 = entry.2.max(*took);
-                }
-            }
-            let outcomes: Vec<String> = outcomes
-                .into_iter()
-                .map(|((port, outcome), (count, first, longest))| {
-                    format!("{port} {count}x from {first:?} (longest {longest:?}): {outcome}")
-                })
-                .collect();
-            format!("pause {from:?}..{to:?}: {outcomes:?}")
-        })
+        .map(|pause| slow_writes_during(&observed, started, *pause))
         .collect();
     let leadership: Vec<String> = observed
         .leadership
@@ -1204,44 +1361,9 @@ async fn move_under_workload(kill_completing: bool, stall: Stall) -> Attempted {
             )
         })
         .collect();
-    // A member's node id is its place in `ports`, counted from 1.
-    let port_of = |node: &str| {
-        node.parse::<usize>()
-            .ok()
-            .and_then(|n| n.checked_sub(1))
-            .and_then(|i| ports.get(i).copied())
-    };
-    // For each pause, the member that led into it, the share of the pause
-    // its process waited for CPU (or block I/O), and the share the test's
-    // own processes waited on I/O.
     let waits: Vec<PauseWaits> = pauses
         .iter()
-        .map(|pause| {
-            let leader = leader_as_of(&observed.leadership, started, pause.0);
-            let leader_waited = leader
-                .as_ref()
-                .and_then(|(node, _)| port_of(node))
-                .and_then(|port| waited_share(&observed.waits, port, started, *pause));
-            PauseWaits {
-                leader,
-                leader_waited,
-                group_io: group_io_share(&observed.group_io, started, *pause),
-                host_cpu: cpu_shares(&observed.cpu, started, *pause),
-                members_cores: ports
-                    .iter()
-                    .map(|port| (*port, cores_used(&observed.waits, *port, started, *pause)))
-                    .collect(),
-                members_written: ports
-                    .iter()
-                    .map(|port| {
-                        (
-                            *port,
-                            written_during(&observed.waits, *port, started, *pause),
-                        )
-                    })
-                    .collect(),
-            }
-        })
+        .map(|pause| waits_during(&observed, ports, started, *pause))
         .collect();
     let seen = format!(
         "write pauses {pauses:?}, each with its leader and what was waited in it {waits:?}, \
@@ -1250,22 +1372,7 @@ async fn move_under_workload(kill_completing: bool, stall: Stall) -> Attempted {
     );
     eprintln!("{seen}");
 
-    // Whatever else happened, the group ends with one leader every member
-    // sees. (Members are sampled, so this does not prove there never were
-    // two leaders; under openraft's advanced leader ids two leaders of one
-    // term with different node ids are allowed anyway, and safety of the
-    // acknowledged writes is what the checks above verify.)
-    let mut settled = HashMap::new();
-    for seen in &observed.leadership {
-        settled.insert(seen.port, (seen.leader.as_str(), seen.term));
-    }
-    let views: BTreeSet<&(&str, u64)> = settled.values().collect();
-    assert!(
-        settled.len() == 3
-            && views.len() == 1
-            && views.iter().all(|(leader, _)| !leader.is_empty()),
-        "every member ends seeing the same leader: {settled:?}; {seen}"
-    );
+    check_one_leader_left(&observed, &seen);
 
     // The move's own pause is the one the leadership changes hands in: the
     // old-format leader gives way once a majority runs the new format, on
@@ -1277,8 +1384,10 @@ async fn move_under_workload(kill_completing: bool, stall: Stall) -> Attempted {
     let (_, completing_from, completing_to) = down[1];
     let completing_from = completing_from.duration_since(started);
     let (changed_after, changed_by) =
-        hand_over(&observed.leadership, started, completing_from, port_of)
-            .unwrap_or_else(|| panic!("the leadership never changed hands: {seen}"));
+        hand_over(&observed.leadership, started, completing_from, |node| {
+            port_of(ports, node)
+        })
+        .unwrap_or_else(|| panic!("the leadership never changed hands: {seen}"));
     let own: Vec<&(Duration, Duration)> = pauses
         .iter()
         .filter(|(from, to)| *from <= changed_by && changed_after <= *to)

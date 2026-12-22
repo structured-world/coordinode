@@ -253,168 +253,193 @@ async fn main() {
     // ROUTING_BENCH_BARE=N sends only N bare statements through the
     // follower, after a line a profiler can start at: the route alone, long
     // enough to sample.
-    if let Some(n) = std::env::var("ROUTING_BENCH_BARE")
+    let bare_only = std::env::var("ROUTING_BENCH_BARE")
         .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-    {
+        .and_then(|v| v.parse::<usize>().ok());
+    if let Some(n) = bare_only {
         println!("bare route: start");
-        let mut bare = Arm::default();
-        for _ in 0..n {
-            bare.measure(async {
-                follower
-                    .ingress()
-                    .execute(bare_statement())
-                    .await
-                    .expect("bare");
-            })
-            .await;
-        }
-        bare.report("RETURN 1 through a follower");
-        // The transport alone: a unary call on the same channel that does
-        // almost nothing at the leader.
-        let router = follower.ingress().admitter().router(1).expect("router");
-        let unknown = coordinode_embed::operation::OperationDescriptor {
-            op: coordinode_core::txn::operation::OperationId {
-                issuer: coordinode_embed::operation::IssuerId([9; 16]),
-                incarnation: 1,
-                sequence: 1,
-            },
-            deployment: coordinode_core::group::DeploymentId([0xee; 16]),
-        };
-        let mut unary = Arm::default();
-        for _ in 0..n {
-            unary
-                .measure(async {
-                    // Either answer is a full round trip; which one is not
-                    // what is measured.
-                    std::hint::black_box(
-                        router
-                            .operation(
-                                &ActingContext::Trusted,
-                                coordinode_embed::replication::routing::RoutedOperationCall::Resolve(
-                                    unknown,
-                                    coordinode_embed::operation::Resolve::Lookup,
-                                ),
-                            )
-                            .await
-                            .is_ok(),
-                    );
-                })
-                .await;
-        }
-        unary.report("unary operation call on the same channel");
-        // The floor: the version exchange answers on the runtime without the
-        // blocking pool, on the same authenticated connection.
-        let node = follower.member().node();
-        let channel = node
-            .connections()
-            .expect("peers")
-            .channel(&node.member_target(1).expect("the leader's target"))
-            .expect("channel");
-        let mut client =
-            coordinode_raft::proto::internode::version_handshake_client::VersionHandshakeClient::new(
-                channel,
-            );
-        let mut floor = Arm::default();
-        for _ in 0..n {
-            floor
-                .measure(async {
-                    // Refused or answered, it is one call on the channel.
-                    std::hint::black_box(
-                        client
-                            .exchange(coordinode_raft::proto::internode::HandshakeRecord {
-                                record: Vec::new(),
-                            })
-                            .await
-                            .is_ok(),
-                    );
-                })
-                .await;
-        }
-        floor.report("version exchange on the same channel");
-        // The host's own floor: a byte there and back over loopback TCP,
-        // between two tasks of this runtime.
-        {
-            use tokio::io::{AsyncReadExt, AsyncWriteExt};
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-                .await
-                .expect("bind");
-            let addr = listener.local_addr().expect("addr");
-            tokio::spawn(async move {
-                let (mut socket, _) = listener.accept().await.expect("accept");
-                socket.set_nodelay(true).expect("nodelay");
-                let mut byte = [0u8; 1];
-                while socket.read_exact(&mut byte).await.is_ok() {
-                    if socket.write_all(&byte).await.is_err() {
-                        break;
-                    }
-                }
-            });
-            let mut socket = tokio::net::TcpStream::connect(addr).await.expect("connect");
-            socket.set_nodelay(true).expect("nodelay");
-            let mut tcp = Arm::default();
-            let mut byte = [7u8; 1];
-            for _ in 0..n {
-                tcp.measure(async {
-                    socket.write_all(&byte).await.expect("write");
-                    socket.read_exact(&mut byte).await.expect("read");
-                })
-                .await;
-            }
-            tcp.report("TCP ping-pong over loopback");
-        }
-        // The floor a framed protocol on the members' connection could
-        // reach: the same mutual TLS (identities, provider, no resumption)
-        // between members 2 and 1, echoing a message the size of a routed
-        // statement's request, one task on each side.
-        {
-            use tokio::io::{AsyncReadExt, AsyncWriteExt};
-            const MESSAGE: usize = 256;
-            let server_config = PKI.context(1).server_config().expect("server config");
-            let client_config = PKI
-                .context(2)
-                .client_config(PKI.identity(1))
-                .expect("client config");
-            let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(server_config));
-            let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::new(client_config));
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-                .await
-                .expect("bind");
-            let addr = listener.local_addr().expect("addr");
-            tokio::spawn(async move {
-                let (socket, _) = listener.accept().await.expect("accept");
-                socket.set_nodelay(true).expect("nodelay");
-                let mut tls = acceptor.accept(socket).await.expect("tls accept");
-                let mut message = [0u8; MESSAGE];
-                while tls.read_exact(&mut message).await.is_ok() {
-                    if tls.write_all(&message).await.is_err() || tls.flush().await.is_err() {
-                        break;
-                    }
-                }
-            });
-            let socket = tokio::net::TcpStream::connect(addr).await.expect("connect");
-            socket.set_nodelay(true).expect("nodelay");
-            let name = rustls_pki_types::ServerName::try_from("peer.invalid").expect("name");
-            let mut tls = connector.connect(name, socket).await.expect("tls connect");
-            let mut tls_echo = Arm::default();
-            let mut message = [7u8; MESSAGE];
-            for _ in 0..n {
-                tls_echo
-                    .measure(async {
-                        tls.write_all(&message).await.expect("write");
-                        tls.flush().await.expect("flush");
-                        tls.read_exact(&mut message).await.expect("read");
-                    })
-                    .await;
-            }
-            tls_echo.report("mutual TLS echo of 256 bytes over loopback");
-        }
-        for m in members.into_iter().rev() {
-            m.shutdown().await.expect("shutdown");
-        }
-        return;
+        bare_statements(follower, n).await;
+        unary_calls(follower, n).await;
+        version_exchanges(follower, n).await;
+        tcp_echo(n).await;
+        tls_echo(n).await;
+    } else {
+        direct_and_routed(leader, follower).await;
+        slow_consumer(leader, follower).await;
+        concurrent(leader, follower).await;
+        leader_changes(&members).await;
     }
 
+    for m in members.into_iter().rev() {
+        m.shutdown().await.expect("shutdown");
+    }
+}
+
+/// `n` statements that touch no data, through the follower.
+async fn bare_statements(follower: &ReplicatedDatabase, n: usize) {
+    let mut bare = Arm::default();
+    for _ in 0..n {
+        bare.measure(async {
+            follower
+                .ingress()
+                .execute(bare_statement())
+                .await
+                .expect("bare");
+        })
+        .await;
+    }
+    bare.report("RETURN 1 through a follower");
+}
+
+/// The transport alone: a unary call on the same channel that does almost
+/// nothing at the leader.
+async fn unary_calls(follower: &ReplicatedDatabase, n: usize) {
+    let router = follower.ingress().admitter().router(1).expect("router");
+    let unknown = coordinode_embed::operation::OperationDescriptor {
+        op: coordinode_core::txn::operation::OperationId {
+            issuer: coordinode_embed::operation::IssuerId([9; 16]),
+            incarnation: 1,
+            sequence: 1,
+        },
+        deployment: coordinode_core::group::DeploymentId([0xee; 16]),
+    };
+    let mut unary = Arm::default();
+    for _ in 0..n {
+        unary
+            .measure(async {
+                // Either answer is a full round trip; which one is not
+                // what is measured.
+                std::hint::black_box(
+                    router
+                        .operation(
+                            &ActingContext::Trusted,
+                            coordinode_embed::replication::routing::RoutedOperationCall::Resolve(
+                                unknown,
+                                coordinode_embed::operation::Resolve::Lookup,
+                            ),
+                        )
+                        .await
+                        .is_ok(),
+                );
+            })
+            .await;
+    }
+    unary.report("unary operation call on the same channel");
+}
+
+/// The floor: the version exchange answers on the runtime without the
+/// blocking pool, on the same authenticated connection.
+async fn version_exchanges(follower: &ReplicatedDatabase, n: usize) {
+    let node = follower.member().node();
+    let channel = node
+        .connections()
+        .expect("peers")
+        .channel(&node.member_target(1).expect("the leader's target"))
+        .expect("channel");
+    let mut client =
+        coordinode_raft::proto::internode::version_handshake_client::VersionHandshakeClient::new(
+            channel,
+        );
+    let mut floor = Arm::default();
+    for _ in 0..n {
+        floor
+            .measure(async {
+                // Refused or answered, it is one call on the channel.
+                std::hint::black_box(
+                    client
+                        .exchange(coordinode_raft::proto::internode::HandshakeRecord {
+                            record: Vec::new(),
+                        })
+                        .await
+                        .is_ok(),
+                );
+            })
+            .await;
+    }
+    floor.report("version exchange on the same channel");
+}
+
+/// The host's own floor: a byte there and back over loopback TCP, between two
+/// tasks of this runtime.
+async fn tcp_echo(n: usize) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.expect("accept");
+        socket.set_nodelay(true).expect("nodelay");
+        let mut byte = [0u8; 1];
+        while socket.read_exact(&mut byte).await.is_ok() {
+            if socket.write_all(&byte).await.is_err() {
+                break;
+            }
+        }
+    });
+    let mut socket = tokio::net::TcpStream::connect(addr).await.expect("connect");
+    socket.set_nodelay(true).expect("nodelay");
+    let mut tcp = Arm::default();
+    let mut byte = [7u8; 1];
+    for _ in 0..n {
+        tcp.measure(async {
+            socket.write_all(&byte).await.expect("write");
+            socket.read_exact(&mut byte).await.expect("read");
+        })
+        .await;
+    }
+    tcp.report("TCP ping-pong over loopback");
+}
+
+/// The floor a framed protocol on the members' connection could reach: the
+/// same mutual TLS (identities, provider, no resumption) between members 2
+/// and 1, echoing a message the size of a routed statement's request, one
+/// task on each side.
+async fn tls_echo(n: usize) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    const MESSAGE: usize = 256;
+    let server_config = PKI.context(1).server_config().expect("server config");
+    let client_config = PKI
+        .context(2)
+        .client_config(PKI.identity(1))
+        .expect("client config");
+    let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(server_config));
+    let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::new(client_config));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.expect("accept");
+        socket.set_nodelay(true).expect("nodelay");
+        let mut tls = acceptor.accept(socket).await.expect("tls accept");
+        let mut message = [0u8; MESSAGE];
+        while tls.read_exact(&mut message).await.is_ok() {
+            if tls.write_all(&message).await.is_err() || tls.flush().await.is_err() {
+                break;
+            }
+        }
+    });
+    let socket = tokio::net::TcpStream::connect(addr).await.expect("connect");
+    socket.set_nodelay(true).expect("nodelay");
+    let name = rustls_pki_types::ServerName::try_from("peer.invalid").expect("name");
+    let mut tls = connector.connect(name, socket).await.expect("tls connect");
+    let mut echo = Arm::default();
+    let mut message = [7u8; MESSAGE];
+    for _ in 0..n {
+        echo.measure(async {
+            tls.write_all(&message).await.expect("write");
+            tls.flush().await.expect("flush");
+            tls.read_exact(&mut message).await.expect("read");
+        })
+        .await;
+    }
+    echo.report("mutual TLS echo of 256 bytes over loopback");
+}
+
+/// Every kind of command sent through the leader and through the follower in
+/// alternating order.
+async fn direct_and_routed(leader: &ReplicatedDatabase, follower: &ReplicatedDatabase) {
     let (mut bare_direct, mut bare_routed) = (Arm::default(), Arm::default());
     let (mut write_direct, mut write_routed) = (Arm::default(), Arm::default());
     let (mut read_direct, mut read_routed) = (Arm::default(), Arm::default());
@@ -477,14 +502,6 @@ async fn main() {
     read_routed.report("leader read through a follower");
     txn_direct.report("transaction at the leader");
     txn_routed.report("transaction through a follower");
-
-    slow_consumer(leader, follower).await;
-    concurrent(leader, follower).await;
-    leader_changes(&members).await;
-
-    for m in members.into_iter().rev() {
-        m.shutdown().await.expect("shutdown");
-    }
 }
 
 /// Clients writing at once, and the writes each sends.

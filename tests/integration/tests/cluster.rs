@@ -2269,6 +2269,78 @@ async fn a_lost_committed_answer_across_a_leader_stop_resolves_committed() {
     }
 }
 
+/// A session on `channel` with `transactions` open, each `(i, operation)`
+/// holding its write of `(:AtStop {k: i})`, run already: the session's
+/// sender, its answers, and the commit of each transaction, not sent yet, as
+/// request `1000 + i`.
+async fn session_with_open_transactions(
+    channel: Channel,
+    transactions: impl Iterator<Item = (u64, coordinode_integration::proto::operation::OperationRef)>,
+) -> (
+    tokio::sync::mpsc::Sender<coordinode_integration::proto::session::ClientFrame>,
+    tonic::Streaming<coordinode_integration::proto::session::ServerFrame>,
+    Vec<coordinode_integration::proto::session::ClientFrame>,
+) {
+    use coordinode_integration::proto::session::server_frame::Event;
+    use coordinode_integration::proto::session::session_service_client::SessionServiceClient;
+    use coordinode_integration::proto::session::{
+        Begin, ClientFrame, Commit, Execute, client_frame,
+    };
+    use tokio_stream::wrappers::ReceiverStream;
+
+    let (tx, rx) = tokio::sync::mpsc::channel(64);
+    let mut inbound = SessionServiceClient::with_interceptor(
+        channel,
+        coordinode_integration::harness::NameNamespace,
+    )
+    .session(ReceiverStream::new(rx))
+    .await
+    .expect("open session")
+    .into_inner();
+    let mut commits = Vec::new();
+    for (i, operation) in transactions {
+        let txid = draw_transaction_id();
+        tx.send(ClientFrame {
+            request_id: 2 * i + 1,
+            op: Some(client_frame::Op::Begin(Begin {
+                txid: txid.clone(),
+                operation: Some(operation),
+            })),
+        })
+        .await
+        .expect("begin");
+        tx.send(ClientFrame {
+            request_id: 2 * i + 2,
+            op: Some(client_frame::Op::Execute(Execute {
+                query: format!("CREATE (:AtStop {{k: {i}}})"),
+                txid: txid.clone(),
+                ..Default::default()
+            })),
+        })
+        .await
+        .expect("write");
+        commits.push(ClientFrame {
+            request_id: 1000 + i,
+            op: Some(client_frame::Op::Commit(Commit {
+                txid,
+                operation: None,
+                expect: Vec::new(),
+                overlap_wait_ms: 0,
+            })),
+        });
+    }
+    let mut writes_done = 0;
+    while writes_done < commits.len() {
+        let frame = inbound.message().await.expect("frame").expect("not end");
+        match frame.event {
+            Some(Event::CursorEnd(_)) => writes_done += 1,
+            Some(Event::Error(e)) => panic!("a write before the stop failed: {e:?}"),
+            _ => {}
+        }
+    }
+    (tx, inbound, commits)
+}
+
 /// The commits of transactions held by node 1, the leader, sent through
 /// node 2 while node 1 is asked to stop; with `stall_leader_log`, node 1's
 /// own log syncs are held from just before the stop.
@@ -2277,11 +2349,6 @@ async fn commits_across_a_leader_stop(stall_leader_log: bool) {
         self, operation_service_client::OperationServiceClient,
     };
     use coordinode_integration::proto::session::server_frame::Event;
-    use coordinode_integration::proto::session::session_service_client::SessionServiceClient;
-    use coordinode_integration::proto::session::{
-        Begin, ClientFrame, Commit, Execute, client_frame,
-    };
-    use tokio_stream::wrappers::ReceiverStream;
 
     const TRANSACTIONS: u64 = 16;
     const SPACING: Duration = Duration::from_millis(25);
@@ -2324,59 +2391,9 @@ async fn commits_across_a_leader_stop(stall_leader_log: bool) {
         .await
         .expect("connect");
     let mut sessions = Vec::new();
-    for (side, channel) in [channel, direct].into_iter().enumerate() {
-        let (tx, rx) = tokio::sync::mpsc::channel(64);
-        let mut inbound = SessionServiceClient::with_interceptor(
-            channel,
-            coordinode_integration::harness::NameNamespace,
-        )
-        .session(ReceiverStream::new(rx))
-        .await
-        .expect("open session")
-        .into_inner();
-        let first = side as u64 * TRANSACTIONS;
-        let mut commits = Vec::new();
-        for i in first..first + TRANSACTIONS {
-            let txid = draw_transaction_id();
-            tx.send(ClientFrame {
-                request_id: 2 * i + 1,
-                op: Some(client_frame::Op::Begin(Begin {
-                    txid: txid.clone(),
-                    operation: Some(reference(i)),
-                })),
-            })
-            .await
-            .expect("begin");
-            tx.send(ClientFrame {
-                request_id: 2 * i + 2,
-                op: Some(client_frame::Op::Execute(Execute {
-                    query: format!("CREATE (:AtStop {{k: {i}}})"),
-                    txid: txid.clone(),
-                    ..Default::default()
-                })),
-            })
-            .await
-            .expect("write");
-            commits.push(ClientFrame {
-                request_id: 1000 + i,
-                op: Some(client_frame::Op::Commit(Commit {
-                    txid,
-                    operation: None,
-                    expect: Vec::new(),
-                    overlap_wait_ms: 0,
-                })),
-            });
-        }
-        let mut writes_done = 0;
-        while writes_done < TRANSACTIONS {
-            let frame = inbound.message().await.expect("frame").expect("not end");
-            match frame.event {
-                Some(Event::CursorEnd(_)) => writes_done += 1,
-                Some(Event::Error(e)) => panic!("a write before the stop failed: {e:?}"),
-                _ => {}
-            }
-        }
-        sessions.push((tx, inbound, commits));
+    for (channel, first) in [(channel, 0), (direct, TRANSACTIONS)] {
+        let transactions = (first..first + TRANSACTIONS).map(|i| (i, reference(i)));
+        sessions.push(session_with_open_transactions(channel, transactions).await);
     }
 
     // The commits of both sessions, spaced out; the leader is asked to stop
