@@ -53,6 +53,9 @@ struct Gate {
     /// Shared holds ever granted, for tests that count them.
     #[cfg(any(test, feature = "test-faults"))]
     granted: u64,
+    /// Told each time a capture or repair has to wait for the set.
+    #[cfg(any(test, feature = "test-faults"))]
+    on_wait: Option<std::sync::mpsc::Sender<()>>,
 }
 
 /// The engine's gate over its set of trees; see the [module docs](self).
@@ -89,6 +92,16 @@ impl TreeSetGate {
         let mut gate = self.state.lock();
         // Bounded by the captures and repairs waiting at once.
         gate.waiting += 1;
+        #[cfg(any(test, feature = "test-faults"))]
+        if (gate.held > 0 || gate.exclusive)
+            && gate
+                .on_wait
+                .as_ref()
+                .is_some_and(|told| told.send(()).is_err())
+        {
+            // The test that asked is gone.
+            gate.on_wait = None;
+        }
         while gate.held > 0 || gate.exclusive {
             if self.changed.wait_until(&mut gate, deadline).timed_out()
                 && (gate.held > 0 || gate.exclusive)
@@ -109,6 +122,12 @@ impl TreeSetGate {
     #[must_use]
     pub fn holds_granted(&self) -> u64 {
         self.state.lock().granted
+    }
+
+    /// Tell `told` each time a capture or repair has to wait for the set.
+    #[cfg(any(test, feature = "test-faults"))]
+    pub(crate) fn tell_on_wait(&self, told: std::sync::mpsc::Sender<()>) {
+        self.state.lock().on_wait = Some(told);
     }
 }
 

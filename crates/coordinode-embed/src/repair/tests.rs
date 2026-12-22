@@ -1634,22 +1634,26 @@ fn a_checkpoint_never_takes_a_table_half_rebuilt() {
     assert_eq!(rows, 20);
 
     let (cleared, started) = std::sync::mpsc::channel();
-    let (finished, backup_done) = std::sync::mpsc::channel::<()>();
+    // The rebuild stays at its cleared tree until the checkpoint waits for
+    // the set of trees, or is over without having waited.
+    let (met, checkpoint_met) = std::sync::mpsc::channel();
     engine.set_rebuild_cleared_hook(Some(Box::new(move || {
-        let _told = cleared.send(()).is_ok();
-        let _done = backup_done
-            .recv_timeout(std::time::Duration::from_secs(1))
-            .is_ok();
+        cleared.send(()).expect("the backup thread is up");
+        checkpoint_met.recv().expect("the checkpoint ran");
     })));
+    let target = backups.path().join("b");
     let backup = {
         let engine = Arc::clone(&engine);
-        let target = backups.path().join("b");
+        let target = target.clone();
         std::thread::spawn(move || {
-            started
-                .recv_timeout(std::time::Duration::from_secs(10))
-                .expect("the rebuild cleared the tree");
-            let taken = engine.create_checkpoint(&target).map(|_| target);
-            let _told = finished.send(()).is_ok();
+            // However long the rebuild takes to get there: one that never
+            // does fails the test through its own result.
+            started.recv().expect("the rebuild cleared the tree");
+            // Only from here on: a wait of the rebuild's own, before it had
+            // the set, must not release it.
+            engine.tell_on_tree_set_wait(met.clone());
+            let taken = engine.create_checkpoint(&target);
+            let _told = met.send(()).is_ok();
             taken
         })
     };
@@ -1659,10 +1663,23 @@ fn a_checkpoint_never_takes_a_table_half_rebuilt() {
     assert!(matches!(rebuilt, Rebuild::Rebuilt { .. }), "{rebuilt:?}");
     let taken = backup.join().expect("backup");
     engine.set_rebuild_cleared_hook(None);
-    let Ok(target) = taken else {
-        // Refused while the rebuild ran: nothing half rebuilt was taken.
-        return;
-    };
+    if let Err(refused) = taken {
+        // The one refusal allowed is of a rebuild that outlasted the
+        // checkpoint's wait; the checkpoint is taken once it is over.
+        assert!(
+            matches!(
+                refused,
+                coordinode_storage::error::StorageError::TreeSetBusy {
+                    operation: "checkpoint",
+                    ..
+                }
+            ),
+            "{refused:?}"
+        );
+        engine
+            .create_checkpoint(&target)
+            .expect("checkpoint after the rebuild");
+    }
     drop(engine);
     let copy = StorageEngine::open_checkpoint(&target).expect("the copy opens");
     assert_eq!(

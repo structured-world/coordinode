@@ -371,6 +371,39 @@ fn an_unbounded_window_keeps_all_history() {
     assert_eq!(controller.watermark(), 0);
 }
 
+/// With no snapshot pinned, the watermark is the least of a window below the
+/// clock, the group's closed bound and the consumers' floor, each as it
+/// stood when the watermark was published: a clock that moves on alone
+/// leaves it where it was, until the next publication.
+#[test]
+fn the_watermark_is_the_least_of_window_closed_bound_and_consumers() {
+    let seqno: lsm_tree::SharedSequenceNumberGenerator =
+        Arc::new(lsm_tree::SequenceNumberCounter::new(50_000_000));
+    let controller = LocalMultiModalCoordinator::build_gc_controller(
+        Arc::new(AtomicU64::new(0)),
+        seqno.clone(),
+        Arc::new(crate::engine::pending::PendingCommits::new(16)),
+        true,
+        1_000,
+    );
+    controller.hold_closed_bound(50_000_000);
+    assert_eq!(controller.watermark(), 49_999_000, "the window is lower");
+
+    controller.set_external_floor(1);
+    assert_eq!(controller.watermark(), 1, "a consumer holds it");
+    controller.set_external_floor(u64::MAX);
+    assert_eq!(controller.watermark(), 49_999_000, "no consumer is left");
+
+    seqno.set(50_005_000);
+    assert_eq!(controller.watermark(), 49_999_000, "nothing published it");
+    controller.tick();
+    assert_eq!(
+        controller.watermark(),
+        50_000_000,
+        "the closed bound is lower"
+    );
+}
+
 #[test]
 fn coordinator_concurrent_reads_under_arc_share() {
     // The coordinator's read methods take &self only — Arc-share

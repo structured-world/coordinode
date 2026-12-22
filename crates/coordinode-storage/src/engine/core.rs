@@ -6758,6 +6758,13 @@ impl Deployment {
         self.tree_set.holds_granted()
     }
 
+    /// Tell `told` each time a capture or repair finds the set of trees held
+    /// and has to wait for it, for tests that need the two to overlap.
+    #[cfg(any(test, feature = "test-faults"))]
+    pub fn tell_on_tree_set_wait(&self, told: std::sync::mpsc::Sender<()>) {
+        self.tree_set.tell_on_wait(told);
+    }
+
     /// The write concern for a commit no answer depends on (field-dictionary
     /// registration, index-build pages and bookkeeping). On a store with its
     /// own journal it is logged and applied like any commit and left to the
