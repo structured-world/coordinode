@@ -397,6 +397,7 @@ fn a_full_store_killed_reopens_inside_the_cap_with_its_writes() {
         .parse()
         .unwrap();
     assert!(accepted > 0);
+    eprintln!("writes acknowledged before the kill: {accepted}");
     let root = dir.path().join("db");
     assert_within(&root, "after the kill");
 
@@ -711,6 +712,37 @@ fn a_limit_changed_at_runtime_takes_effect_without_a_restart() {
     );
 }
 
+/// The room a lowered limit leaves the store's own work is given once: a
+/// session opened on another namespace of the running database adds none.
+/// Before, every such open counted it again from what the store held by then.
+#[cfg(feature = "tenancy")]
+#[test]
+fn opening_another_namespace_adds_no_room_past_a_lowered_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open_with_config(capped(dir.path())).unwrap();
+    db.set_hard_limit("owned", 4 * LIMIT, None).unwrap();
+    db.create_namespace("other").unwrap();
+    drop(db.session("other").unwrap());
+
+    // A charge taken as for a file about to be written; no file is made.
+    let footprints = db.engine().footprints();
+    let footprint = footprints.get("owned").expect("a limit");
+    let held = footprints
+        .file(&dir.path().join("scratch"))
+        .expect("the endpoint is capped");
+    held.grow_to(LIMIT + (4 << 20)).unwrap();
+    db.set_hard_limit("owned", LIMIT, None).unwrap();
+    let ceiling = footprint.pending_limit().expect("over the lowered limit");
+    // Half of that room is used: counted again now, the ceiling would rise.
+    held.grow_to(held.bytes() + (512 << 10)).unwrap();
+
+    for _ in 0..3 {
+        let _session = db.session("other").unwrap();
+        let now = footprint.pending_limit().expect("still over the limit");
+        assert!(now <= ceiling, "the ceiling rose from {ceiling} to {now}");
+    }
+}
+
 /// The first index of each journal segment under `root`, oldest first.
 fn journal_segments(root: &Path) -> Vec<u64> {
     let mut starts: Vec<u64> = std::fs::read_dir(root.join("oplog").join("0"))
@@ -735,7 +767,7 @@ fn journal_segments(root: &Path) -> Vec<u64> {
 #[test]
 fn covered_journal_goes_as_flushes_land_without_a_refused_write() {
     // About 1.9 MiB of journal: past one 1 MiB segment, and under what client
-    // writes may take (the limit less the open allowance) with the journal,
+    // writes may take (the limit less the 1 MiB they leave) with the journal,
     // memtables and their tables all still held, however late reclamation runs.
     const ROWS: u64 = 30;
     let dir = tempfile::tempdir().unwrap();

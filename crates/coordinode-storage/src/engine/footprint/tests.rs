@@ -12,7 +12,7 @@ fn endpoint(dir: &Path, limit: u64) -> EndpointConfig {
 }
 
 /// A limit under which client writes may take `units` units: client writes
-/// always leave the open allowance, at least.
+/// always leave [`OVER_LIMIT_ALLOWANCE`], at least.
 fn client_limit(units: u64) -> u64 {
     OVER_LIMIT_ALLOWANCE + units * UNIT
 }
@@ -136,7 +136,7 @@ fn concurrent_growth_never_passes_the_limit() {
 #[test]
 fn client_admission_leaves_the_recovery_reserve() {
     let dir = tempfile::tempdir().unwrap();
-    // A reserve past the open allowance, which client writes leave anyway.
+    // A reserve past what client writes leave anyway.
     let reserve = OVER_LIMIT_ALLOWANCE + 20 * UNIT;
     let footprint = Footprint::open(
         &endpoint(dir.path(), client_limit(100)).with_recovery_reserve_bytes(reserve),
@@ -157,8 +157,9 @@ fn client_admission_leaves_the_recovery_reserve() {
 }
 
 /// A store filled by client writes until they are refused, at the smallest
-/// limit and its default reserve, still holds what its open grows (up to
-/// the open allowance) inside the limit: client writes leave that room.
+/// limit and its default reserve, still holds what its own work and an open
+/// grow (up to [`OVER_LIMIT_ALLOWANCE`]) inside the limit, and not a byte
+/// past it: client writes leave that room.
 #[test]
 fn a_store_full_of_client_writes_opens_inside_its_limit() {
     let limit = crate::engine::config::MIN_HARD_LIMIT_BYTES;
@@ -180,12 +181,11 @@ fn a_store_full_of_client_writes_opens_inside_its_limit() {
         data.grow_to(written).unwrap();
         drop(admission);
     }
-    let opening = footprints.open_phase();
-    footprint
-        .file(&dir.path().join("opened"))
+    let opened = footprint.file(&dir.path().join("opened"));
+    opened
         .grow_to(OVER_LIMIT_ALLOWANCE)
-        .expect("the open allowance fits");
-    drop(opening);
+        .expect("what client writes leave is there");
+    assert!(opened.grow_to(OVER_LIMIT_ALLOWANCE + UNIT).is_err());
     assert!(
         footprint.charged() <= limit,
         "the store opened past its limit: {} charged under {limit}",
@@ -193,10 +193,9 @@ fn a_store_full_of_client_writes_opens_inside_its_limit() {
     );
 }
 
-/// The room maintenance sees is the limit less what is charged and what
-/// admitted writes hold, and nothing more: the memtables' future flushes
-/// are not held against it, so a store with unflushed data but free space
-/// still compacts.
+/// The room is the limit less what is charged and what admitted writes hold,
+/// and nothing more: the memtables' future flushes are not held against it,
+/// so a store with unflushed data but free space still compacts.
 #[test]
 fn the_room_is_what_charged_and_admitted_leave() {
     let dir = tempfile::tempdir().unwrap();
@@ -411,34 +410,31 @@ fn a_store_opened_past_its_limit_holds_its_own_growth_to_a_bounded_room() {
     assert!(footprint.admit(UNIT, Admit::Client).is_ok());
 }
 
-/// While a store opens, its own work grows past the limit by a bounded
-/// allowance; when the open phase ends, a store holding more than its limit
-/// is pending, one that fits is held to the limit again.
+/// Opening an endpoint again raises nothing: one that fits its limit, however
+/// full, is held to the limit, open after open.
 #[test]
-fn an_open_phase_bounds_growth_past_the_limit_and_ends_in_the_limit() {
+fn opening_a_full_endpoint_again_raises_no_ceiling() {
+    let limit = crate::engine::config::MIN_HARD_LIMIT_BYTES;
     let dir = tempfile::tempdir().unwrap();
-    let footprints = Footprints::open(&[endpoint(dir.path(), 4 * UNIT)]).unwrap();
-    let footprint = Arc::clone(footprints.get("ep").unwrap());
-    let skeleton = footprint.file(&dir.path().join("skeleton"));
-    {
-        let _opening = footprints.open_phase();
-        skeleton
-            .grow_to(OVER_LIMIT_ALLOWANCE)
-            .expect("an empty store's files fit the open allowance");
+    std::fs::write(
+        dir.path().join("held"),
+        vec![1u8; (limit - 64 * UNIT) as usize],
+    )
+    .unwrap();
+    for _ in 0..3 {
+        let footprint = opened(dir.path(), limit);
+        assert_eq!(footprint.pending_limit(), None);
+        assert_eq!(footprint.enforced_limit(), limit);
+        let past = limit - footprint.charged() + UNIT;
         assert!(
-            skeleton.grow_to(OVER_LIMIT_ALLOWANCE + UNIT).is_err(),
-            "the open allowance is a bound"
+            footprint
+                .file(&dir.path().join("table"))
+                .grow_to(past)
+                .is_err(),
+            "a file grew past the limit"
         );
+        assert!(footprint.charged() <= limit);
     }
-    assert_eq!(
-        footprint.pending_limit(),
-        Some(OVER_LIMIT_ALLOWANCE + footprint.over_limit_room()),
-        "a store that does not fit its limit is pending once opened"
-    );
-    assert!(matches!(
-        footprint.admit(1, Admit::Client),
-        Err(StorageError::CapacityExhausted { .. })
-    ));
 }
 
 /// A limit lowered below what the endpoint holds is pending at once, and the

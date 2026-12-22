@@ -2438,6 +2438,95 @@ fn a_flush_short_of_room_runs_again_once_room_comes_back() {
     await_flushed(node, "the flush never ran again once room came back");
 }
 
+/// The bytes the file system allocated to every file under `dir`, read from
+/// the disk and not from the store's account. An entry gone since it was
+/// listed takes nothing; any other error fails the test.
+pub(super) fn allocated_under(dir: &std::path::Path) -> u64 {
+    fn unless_gone<T>(found: std::io::Result<T>) -> std::io::Result<Option<T>> {
+        match found {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            found => found.map(Some),
+        }
+    }
+    let mut total = 0;
+    let mut listings = vec![std::fs::read_dir(dir).expect("list the store")];
+    while let Some(listing) = listings.pop() {
+        for entry in listing {
+            let Some(entry) = unless_gone(entry).expect("read an entry") else {
+                continue;
+            };
+            let Some(meta) = unless_gone(entry.metadata()).expect("metadata of an entry") else {
+                continue;
+            };
+            if meta.is_dir() {
+                listings.extend(unless_gone(std::fs::read_dir(entry.path())).expect("list below"));
+            } else {
+                total += crate::engine::footprint::allocated_bytes(&meta);
+            }
+        }
+    }
+    total
+}
+
+/// With the store in `dir` closed, fill the directory `scratch` of it until
+/// the files under `dir` leave exactly `free` bytes of `limit`, as the file
+/// system allocated them.
+pub(super) fn leave_free(dir: &std::path::Path, limit: u64, free: u64) -> std::path::PathBuf {
+    const PIECE: u64 = 64 << 10;
+    let scratch = dir.join("scratch");
+    std::fs::create_dir(&scratch).expect("scratch");
+    let target = limit - free;
+    let mut held = allocated_under(dir);
+    let mut piece = 0;
+    while held < target {
+        let bytes = usize::try_from((target - held).min(PIECE)).expect("a piece");
+        std::fs::write(scratch.join(piece.to_string()), vec![1u8; bytes]).expect("fill");
+        piece += 1;
+        let now = allocated_under(dir);
+        assert!(now > held, "a piece of {bytes} bytes took no space: {now}");
+        held = now;
+    }
+    assert_eq!(held, target, "the store leaves {free} bytes free");
+    scratch
+}
+
+/// A store with 256 KiB of the smallest limit free opens again, time after
+/// time, inside the limit and with its data: each tree's open writes its
+/// manifest anew before it removes the one it read, one tree after another.
+#[test]
+fn a_nearly_full_store_reopens_inside_its_limit() {
+    const LIMIT: u64 = crate::engine::config::MIN_HARD_LIMIT_BYTES;
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    let (engine, oracle) = clocked_capped(dir.path(), LIMIT, None);
+    let mut log = Vec::new();
+    for index in 1..=8 {
+        assert!(admitted_write(&engine, &oracle, index, 16 << 10, &mut log));
+    }
+    drop(log);
+    engine.persist().expect("persist");
+    drop(engine);
+    leave_free(dir.path(), LIMIT, 256 << 10);
+
+    for _ in 0..3 {
+        let (engine, _oracle) = clocked_capped(dir.path(), LIMIT, None);
+        let footprint = engine.footprints().get("default").expect("a limit");
+        assert!(
+            footprint.charged() <= LIMIT,
+            "the open passed the limit: {} over {LIMIT}",
+            footprint.charged()
+        );
+        let allocated = allocated_under(dir.path());
+        assert!(allocated <= LIMIT, "{allocated} on disk over {LIMIT}");
+        assert_eq!(footprint.pending_limit(), None, "the limit itself holds");
+        for index in 1..=8 {
+            let row = engine
+                .get(Partition::Node, format!("node:1:w{index}").as_bytes())
+                .expect("read");
+            assert!(row.is_some(), "row {index} after the reopen");
+        }
+    }
+}
+
 /// Room freed in the moment between a flush's failure and its registration
 /// as stalled still wakes it: the change is not lost to the registration
 /// coming after it. Before, the release saw no stalled flush and woke

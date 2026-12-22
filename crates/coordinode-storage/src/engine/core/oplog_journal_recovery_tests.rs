@@ -1505,6 +1505,199 @@ fn a_compaction_shortens_the_member_local_journal_and_keeps_every_record() {
     rig.cut(engine);
 }
 
+/// The rig's store at the smallest hard limit, with nothing flushing in the
+/// background: what a flush does here, the open itself does.
+fn full_cfg(rig: &PowerRig) -> StorageConfig {
+    let mut config = rig.config();
+    config.endpoints[0] = config.endpoints[0]
+        .clone()
+        .with_hard_limit_bytes(crate::engine::config::MIN_HARD_LIMIT_BYTES);
+    config.flush_workers = 0;
+    config
+}
+
+/// 64 KiB no codec shrinks, distinct per `seed`.
+fn incompressible(seed: u64) -> Vec<u8> {
+    let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    (0..64 << 10)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state.to_le_bytes()[0]
+        })
+        .collect()
+}
+
+/// What the tests below leave free of the limit: enough for the manifests an
+/// open writes, less than the table of [`REPLAYED`] records.
+const FREE: u64 = 256 << 10;
+
+/// Records of 64 KiB an open replays: their table takes 384 KiB, twice that
+/// charged while it is written, which an open that raised the limit by 1 MiB
+/// had room for.
+const REPLAYED: u64 = 6;
+
+/// The open's own flush of what it replayed never passes the limit of a store
+/// that fits it: with no room for the tables the store opens all the same,
+/// keeps the journal of those records and serves them, and the next open with
+/// room drains it. Before, an open raised the limit by 1 MiB and the tables
+/// went past it.
+#[test]
+fn an_open_without_room_to_drain_a_member_journal_keeps_it_within_the_limit() {
+    let rig = PowerRig::new();
+    let dir = &rig.dir;
+    let config = full_cfg(&rig);
+    let limit = config.endpoints[0].hard_limit_bytes;
+    let records = REPLAYED;
+    let key = |record: u64| format!("record-{record}").into_bytes();
+    {
+        let engine = rig.open_group(&config).expect("open");
+        for record in 0..records {
+            engine
+                .commit_local(
+                    vec![member_put(&key(record), &incompressible(record))],
+                    LocalSync::BeforeUse,
+                )
+                .expect("commit");
+        }
+        // Killed: a clean close would flush the records itself.
+        rig.kill(engine);
+    }
+    let scratch = super::tests::leave_free(dir.path(), limit, FREE);
+    let journal = super::tests::allocated_under(&local_journal_dir(&config));
+    let assert_whole = |engine: &StorageEngine| {
+        for record in 0..records {
+            let held = engine.get(Partition::Raft, &key(record)).expect("get");
+            assert!(
+                held.as_deref() == Some(incompressible(record).as_slice()),
+                "record {record} is not what was written"
+            );
+        }
+    };
+
+    for _ in 0..2 {
+        let engine = StorageEngine::open_embedded(&config, Arc::new(TimestampOracle::new()))
+            .expect("a store that fits its limit opens");
+        let footprint = engine.footprints().get("default").expect("a limit");
+        assert!(
+            footprint.charged() <= limit,
+            "the open passed the limit: {} over {limit}",
+            footprint.charged()
+        );
+        // A drained journal goes only once the tables covering it landed, so
+        // both were on disk together.
+        let drained = if local_journal_dir(&config).exists() {
+            0
+        } else {
+            journal
+        };
+        let allocated = super::tests::allocated_under(dir.path());
+        assert!(
+            allocated + drained <= limit,
+            "{allocated} on disk beside {drained} of the drained journal, over {limit}"
+        );
+        assert!(local_journal_dir(&config).exists(), "the journal is kept");
+        assert_whole(&engine);
+        rig.kill(engine);
+    }
+
+    std::fs::remove_dir_all(scratch).expect("give the room back");
+    let engine = StorageEngine::open_embedded(&config, Arc::new(TimestampOracle::new()))
+        .expect("open with room");
+    assert!(
+        !local_journal_dir(&config).exists(),
+        "the journal is drained"
+    );
+    // Its files give back what they were charged. Before, the charge stayed
+    // until the next open.
+    let journal = local_journal_dir(&config);
+    let charges = engine
+        .footprints()
+        .get("default")
+        .expect("a limit")
+        .charges();
+    let left: Vec<_> = charges
+        .iter()
+        .filter(|(path, _)| path.starts_with(&journal))
+        .collect();
+    assert!(left.is_empty(), "the removed journal is charged: {left:?}");
+    assert_whole(&engine);
+}
+
+/// Replayed columnar rows whose table has no room stay in memory with their
+/// journal kept: the store opens within its limit and serves them, a crash
+/// before room comes back replays them again, and once room comes back the
+/// flush runs by itself.
+#[cfg(feature = "columnar")]
+#[test]
+fn columnar_rows_replayed_without_room_wait_in_memory_and_land_later() {
+    use lsm_tree::AbstractTree as _;
+    let rig = PowerRig::new();
+    let dir = &rig.dir;
+    let mut config = full_cfg(&rig);
+    let limit = config.endpoints[0].hard_limit_bytes;
+    let rows: Vec<(Vec<u8>, Vec<u8>)> = (0..REPLAYED)
+        .map(|row| (format!("row:{row:04}").into_bytes(), incompressible(row)))
+        .collect();
+    let tables = |engine: &StorageEngine| {
+        let tree = engine.columnar_table_tree("Trade").expect("the table");
+        tree.table_count()
+    };
+    // The table's creation writes one of its own, before any row lands.
+    let created = {
+        let oracle = Arc::new(TimestampOracle::new());
+        let engine = StorageEngine::open_embedded(&config, oracle.clone()).expect("open");
+        for (key, value) in &rows {
+            engine
+                .columnar_insert("Trade", key.clone(), value.clone(), oracle.next().as_raw())
+                .expect("columnar_insert");
+        }
+        let created = tables(&engine);
+        rig.kill(engine);
+        created
+    };
+    let scratch = super::tests::leave_free(dir.path(), limit, FREE);
+    let assert_open = |engine: &StorageEngine| {
+        let allocated = super::tests::allocated_under(dir.path());
+        assert!(allocated <= limit, "{allocated} on disk over {limit}");
+        let footprint = engine.footprints().get("default").expect("a limit");
+        assert!(
+            footprint.charged() <= limit,
+            "the open passed the limit: {} over {limit}",
+            footprint.charged()
+        );
+        assert!(
+            engine.columnar_scan("Trade", u64::MAX).expect("scan") == rows,
+            "a replayed row is missing or changed"
+        );
+    };
+    {
+        let engine = StorageEngine::open_embedded(&config, Arc::new(TimestampOracle::new()))
+            .expect("open without room");
+        assert_open(&engine);
+        assert_eq!(tables(&engine), created, "its rows are in memory");
+        rig.kill(engine);
+    }
+
+    config.flush_workers = 1;
+    let engine = StorageEngine::open_embedded(&config, Arc::new(TimestampOracle::new()))
+        .expect("open without room again");
+    assert_open(&engine);
+    assert_eq!(tables(&engine), created, "its rows are in memory");
+    std::fs::remove_dir_all(&scratch).expect("give the room back");
+    engine.footprints().removed_tree(&scratch);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while tables(&engine) == created {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the flush never ran once room came back"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_open(&engine);
+}
+
 /// A deferred member record is synced by no timer: nothing was promised on
 /// it, and recovery repairs its loss. The consensus log's writer records a
 /// commit point this way with every synced group, and a sync of this journal

@@ -1528,10 +1528,6 @@ impl Database {
         // log its consumers are served from. Unused for a session.
         group_consumers: Option<consumers::GroupConsumers>,
     ) -> Result<Self, DatabaseError> {
-        // What opening the database writes (repair, registries, schema) is
-        // the store's own work: bounded, and allowed past a limit the
-        // database no longer fits, so it opens to be read.
-        let _opening = engine.footprints().open_phase();
         let opens_deployment = shared.is_none();
         // A capture checks the table trees it takes against the catalog.
         engine.set_catalog_inventory(Arc::new(coordinode_modality::schema::CatalogTables));

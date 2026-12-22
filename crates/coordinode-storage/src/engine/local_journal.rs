@@ -336,16 +336,22 @@ impl LocalJournal {
 
     /// Remove the journal's directory once [`Self::compact`] left every
     /// entry covered durably by the trees. The trees keep their coverage, so
-    /// a journal opened here later hands out indices above it.
+    /// a journal opened here later hands out indices above it. What its files
+    /// were charged goes back to `footprints`.
     ///
     /// # Errors
     ///
     /// The directory cannot be removed.
-    pub(crate) fn retire(self) -> StorageResult<()> {
+    pub(crate) fn retire(
+        self,
+        footprints: &crate::engine::footprint::Footprints,
+    ) -> StorageResult<()> {
         let Self { log, dir, .. } = self;
         drop(log);
         std::fs::remove_dir_all(&dir)
-            .map_err(|e| StorageError::Io(format!("remove local journal {dir:?}: {e}")))
+            .map_err(|e| StorageError::Io(format!("remove local journal {dir:?}: {e}")))?;
+        footprints.removed_tree(&dir);
+        Ok(())
     }
 
     /// Make every local record appended so far durable.

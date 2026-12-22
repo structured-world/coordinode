@@ -261,12 +261,14 @@ pub fn default_recovery_reserve(limit: u64) -> u64 {
 /// the engine's own bounded structures do not fit beside any data at their
 /// worst: the journal segment being written (at least 1 MiB, charged twice
 /// that while the file system may allocate ahead of it), the sealed one
-/// awaiting removal until its tables are flushed (1 MiB), the flush of the
-/// memtable it covers (its data, an eighth more and 128 KiB, charged ahead
-/// the same way), the room a store may grow while it opens (1 MiB) and the
-/// recovery reserve ([`default_recovery_reserve`]: 512 KiB here). An empty
-/// store takes about 160 KiB. A limit the operator lowers below what the store already holds
-/// stays valid down to this minimum and is pending, not refused.
+/// awaiting removal until its tables are flushed (1 MiB), and the flush of
+/// the memtable it covers (its data, an eighth more and 128 KiB, charged
+/// ahead the same way). Client writes leave 1 MiB of it, more than
+/// [`default_recovery_reserve`], as common working room for flushes,
+/// compactions and manifests; no one of them is promised its worst case.
+/// An empty store takes about 160 KiB. A limit the operator lowers below what
+/// the store already holds stays valid down to this minimum and is pending,
+/// not refused.
 pub const MIN_HARD_LIMIT_BYTES: u64 = 8 << 20;
 
 /// Per-endpoint strategy when a write would push `used_bytes` past the
@@ -350,7 +352,7 @@ impl EndpointConfig {
 
     /// Set the recovery reserve inside the hard limit. Client writes leave
     /// at least [`OVER_LIMIT_ALLOWANCE`](crate::engine::footprint::OVER_LIMIT_ALLOWANCE)
-    /// whatever the reserve: what a store may grow while it opens.
+    /// whatever the reserve: for flushes and the manifests an open rewrites.
     #[must_use]
     pub fn with_recovery_reserve_bytes(mut self, bytes: u64) -> Self {
         self.recovery_reserve_bytes = Some(bytes);

@@ -420,10 +420,12 @@ type Registries = HashMap<NamespaceId, Arc<crate::columnar::ColumnarTableRegistr
 /// partition trees hold does not say a columnar-only seqno line), then write
 /// the journalled columnar `rows` that did not reach an SST: the mirror of
 /// the replay into the partition trees, routed to the table registries.
-/// `coverage` is the store's, when it keeps a journal.
+/// `coverage` is the store's, when it keeps a journal. A flush a hard limit
+/// of `footprints` has no room for is left to the flush monitor.
 #[cfg(feature = "columnar")]
 pub(super) fn replay_columnar_rows(
     sets: &crate::engine::open_sets::OpenSets,
+    footprints: &crate::engine::footprint::Footprints,
     seqno: &lsm_tree::SharedSequenceNumberGenerator,
     coverage: Option<&Coverage>,
     rows: Vec<ColumnarRow>,
@@ -481,8 +483,27 @@ pub(super) fn replay_columnar_rows(
             .get(namespace)
             .and_then(|registry| registry.get(table_id))
         {
-            tree.flush_active_memtable(0)?;
-            tree.persist_flushes()?;
+            let attempt = footprints.flush_attempt();
+            match tree.flush_active_memtable(0).map_err(StorageError::from) {
+                Ok(()) => {
+                    drop(attempt);
+                    tree.persist_flushes()?;
+                }
+                // The table was refused before it was installed (an install
+                // of unknown outcome is another error). The rows are replayed
+                // and their journal stays: the flush runs again once room
+                // comes back, and an open before that replays them again.
+                Err(e) if e.is_out_of_room() => {
+                    tracing::warn!(
+                        namespace = %namespace,
+                        table = %table_id,
+                        error = %e,
+                        "replayed columnar rows stay in memory: no room for their table yet"
+                    );
+                    attempt.failed();
+                }
+                Err(e) => return Err(e),
+            }
         }
     }
     if replayed > 0 {

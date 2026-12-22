@@ -1085,7 +1085,7 @@ Each endpoint has these keys:
 | `tier` | yes | `memory` `hot_cache` `hot` `warm` `cold` | Placement preference (fastest first). Hot LSM levels prefer hotter tiers. |
 | `capacity_bytes` | no | integer | Physical capacity. `0` or omitted = untracked. |
 | `hard_limit_bytes` | no | integer | Ceiling on the space every file of the database under `path` takes on disk, as the file system allocates it (see [Hard limit](#hard-limit-total-database-footprint)). `0` or omitted = no limit; otherwise at least 8 MiB (8388608). Must be `<= capacity_bytes` when both are set. |
-| `recovery_reserve_bytes` | no | integer | The part of `hard_limit_bytes` client writes leave for flushes, space-reclaiming compactions and the store's own records; inside the limit, not added to it. Omitted = a sixteenth of the limit (512 KiB at the smallest limit). Client writes always leave at least 1 MiB, the room a store may grow while it opens, whatever the reserve. Needs `hard_limit_bytes`, and must not exceed it. |
+| `recovery_reserve_bytes` | no | integer | The part of `hard_limit_bytes` client writes leave for flushes, space-reclaiming compactions and the store's own records; inside the limit, not added to it. Omitted = a sixteenth of the limit (512 KiB at the smallest limit). Client writes always leave at least 1 MiB, whatever the reserve. Needs `hard_limit_bytes`, and must not exceed it. |
 | `page_ecc` | no | `auto` `force_on` `force_off` | Per-block Reed-Solomon ECC policy. `auto` (default) turns ECC **on** for `degraded` endpoints and **off** for `durable` / `volatile`. See the note below. |
 | `hard_limit_strategy` | no | `reject` `cascade_evict` | What to do when client writes reach `hard_limit_bytes`. `reject` (default) refuses them; `cascade_evict` also has the capacity refresh demote data to a cooler endpoint, after which refused writes are admitted again, and a persist refused for room demotes at once (see [Flushes go in portions](#hard-limit-total-database-footprint)). |
 
@@ -1134,16 +1134,18 @@ The smallest limit accepted is 8 MiB; a smaller one fails the start
 store takes about 160 KiB, but the engine's own bounded structures need the
 rest at their worst: the journal segment being written (at least 1 MiB,
 charged twice that while it grows), the sealed segment kept until its tables
-are flushed, the flush of the memtable it covers, the room a store may grow
-while it opens (1 MiB) and the recovery reserve. Size a production limit from
-the data you keep plus that baseline and room for its transactions and
+are flushed, and the flush of the memtable it covers. Client writes leave at
+least 1 MiB as common working room for flushes, compactions and manifests; no
+one of them is promised its worst case. Size a production limit from the data
+you keep plus that baseline and room for its transactions and
 compactions, not from the minimum.
 
 Room is reserved before anything grows, under one account per endpoint:
 
 - **Client writes are admitted before they land.** Each write reserves its
   journal record against the limit less `recovery_reserve_bytes` (and less at
-  least 1 MiB, so a store full of client writes still opens inside its limit),
+  least 1 MiB, the working room of the database's own flushes, compactions and
+  manifests),
   together with what is charged and every write already admitted. A write that
   does not fit is
   refused before it reaches the journal, with
@@ -1215,10 +1217,12 @@ database opens (or keeps running), serves reads and refuses client writes until
 reclamation, compaction or the operator brings it under the limit; meanwhile its
 own work may grow at most the reserve (or 1 MiB, when the reserve of a small
 limit is less) past what it holds and has admitted, so its flushes can land
-and hand back their journal. Opening a database also writes a little (the
-first journal segment of an empty store, replay): that work may grow up to 1 MiB
-past what the endpoint holds, whatever the limit, so a database that does not
-fit its limit still opens to be read.
+and hand back their journal. A database that fits its limit never passes it,
+opening included. A flush of replayed writes that finds no room while the
+database opens leaves the writes in memory and their journal on disk, and runs
+again once room comes back. Opening also writes each tree's manifest anew before
+it removes the old one; an open without room even for that fails and leaves the
+stored data as it was, and a higher limit lets it open.
 
 The limit is read at startup. An embedded host changes it on a live database
 with `Database::set_hard_limit(endpoint_id, limit_bytes, reserve_bytes)`: a

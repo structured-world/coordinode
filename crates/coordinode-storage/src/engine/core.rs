@@ -1279,12 +1279,11 @@ impl Deployment {
             retention_window_to_us(std::time::Duration::from_secs(config.retention_window_secs)),
         );
 
-        // The footprints start with what the endpoints already hold.
+        // The footprints start with what the endpoints already hold. Opening
+        // raises no limit: a store that fits its limit opens within it, and
+        // one that holds more has the bounded room of a pending limit.
         let footprints = crate::engine::footprint::Footprints::open(&config.endpoints)
             .map_err(|e| StorageError::Io(format!("measure the endpoints' footprint: {e}")))?;
-        // A store that does not fit its limit still opens; what it grows
-        // while opening is bounded by the phase, held until this returns.
-        let _opening = footprints.open_phase();
         let config = config
             .clone()
             .with_fs(tree_filesystem(config.fs.as_ref(), &footprints));
@@ -1700,7 +1699,13 @@ impl Deployment {
         // replay the journalled columnar rows that did not reach an SST — the
         // mirror of the partition replay loop, routed to the table registry.
         #[cfg(feature = "columnar")]
-        journal_replay::replay_columnar_rows(&sets, &seqno, coverage.as_ref(), columnar_rows)?;
+        journal_replay::replay_columnar_rows(
+            &sets,
+            &footprints,
+            &seqno,
+            coverage.as_ref(),
+            columnar_rows,
+        )?;
 
         let fs: Arc<dyn lsm_tree::fs::Fs> = config
             .fs
@@ -1957,14 +1962,37 @@ impl Deployment {
         // synced first, so no table takes an entry it could still lose.
         local.sync()?;
         let at = self.next_seqno();
-        local.compact(
+        let attempt = self.footprints.flush_attempt();
+        // Set only by a table the limit refused before it was installed,
+        // which is the one failure known to have changed nothing: any other,
+        // an install of unknown outcome above all, fails the open.
+        let refused = std::cell::Cell::new(false);
+        match local.compact(
             || self.coordinator.sets().list(),
             at,
-            |tree| self.flush_memtables(tree),
-        )?;
-        // Every tree now covers it durably, so a later open has nothing to
-        // replay and no journal to drain again.
-        local.retire()
+            |tree| {
+                self.flush_memtables(tree).inspect_err(|e| {
+                    refused.set(matches!(e, StorageError::CapacityExhausted { .. }));
+                })
+            },
+        ) {
+            // Every tree now covers it durably, so a later open has nothing
+            // to replay and no journal to drain again.
+            Ok(()) => {
+                drop(attempt);
+                local.retire(&self.footprints)
+            }
+            // Its records are replayed and synced: the journal stays as it
+            // is, no longer written, until an open finds room to drain it.
+            // Replayed again beside newer records of the store's journal,
+            // each keeps its own seqno, so the newer one still wins.
+            Err(e) if refused.get() => {
+                tracing::warn!(error = %e, "the member-local journal is kept: no room to drain it");
+                attempt.failed();
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// The free-space guard: new writes are refused while it is paused, and

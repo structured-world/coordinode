@@ -3545,8 +3545,8 @@ async fn capacity_exhausted_surfaces_as_resource_exhausted_through_grpc_handler(
     // charged before its bytes are written (no file is created) and held to
     // the end of the test. It takes the room up to the limit the endpoint's
     // growth is held to, in whole allocation units: past the client ceiling
-    // by the larger of the recovery reserve and the open allowance, so the
-    // other files may give back that much before a client write finds room.
+    // by what client writes leave, so the other files may give back that much
+    // before a client write finds room.
     // Writing rows instead does not fill it: a write admitted lands in a
     // memtable, and the endpoint grows only as flushes run.
     let footprints = db.engine().footprints();

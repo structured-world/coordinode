@@ -10,7 +10,8 @@
 //! Two kinds of growth meet the limit differently:
 //!
 //! - A file growing is checked and charged in one atomic step: it lands only
-//!   if the charged total stays within the limit, whoever writes it.
+//!   if the charged total stays within the limit, whoever writes it, while
+//!   the store opens as after.
 //! - A client write is admitted before it is journaled, against the limit
 //!   less the recovery reserve: what it adds to the journal must fit beside
 //!   what is charged and what other admitted writes hold.
@@ -78,13 +79,12 @@ pub fn journal_segment_bytes(limit: u64, configured: u64) -> u64 {
     }
 }
 
-/// How far past what an endpoint holds the store's own work may grow while
-/// the store opens, or while it holds more than its limit: the files an
-/// empty store creates (a manifest, version and edit files per tree, the
-/// format marker, the first journal segment) and what replay at open
-/// writes, or the flushes and compactions that bring a store over its limit
-/// back under it. An empty store was measured at under 300 KiB. Client
-/// writes never use it.
+/// The least room the store's own work has beside client writes, which
+/// always leave it inside the limit: for flushes, compactions, the journal
+/// and the manifests an open rewrites. A store holding more than its limit
+/// (the operator lowered it) may grow at least this much past what it holds,
+/// for the flushes and compactions that bring it back under the limit. A
+/// store that fits its limit never grows past it, while it opens or later.
 pub const OVER_LIMIT_ALLOWANCE: u64 = 1024 * 1024;
 
 std::thread_local! {
@@ -160,15 +160,12 @@ pub struct Footprint {
     /// The hard limit; `0` for none, which charges without refusing.
     limit: AtomicU64,
     /// The ceiling the store's own work is held to instead of the limit,
-    /// `0` for none. While the store opens: what it held when the open began
-    /// and [`OVER_LIMIT_ALLOWANCE`]. While the endpoint holds or was promised
-    /// more than its limit (the limit was lowered below it, or the store
-    /// opened under a smaller one): what it held and was promised then and
+    /// `0` for none, while the endpoint holds or was promised more than its
+    /// limit (the limit was lowered below it, or the store opened under a
+    /// smaller one): what it held and was promised then and
     /// [`Footprint::over_limit_room`], lowered as the promises land and space
     /// is freed, until it meets the limit.
     pending: AtomicU64,
-    /// Open phases in progress ([`Footprints::open_phase`]).
-    opening: AtomicU32,
     /// The part of the limit client writes leave to recovery work.
     reserve: AtomicU64,
     /// The file system's allocation unit under `root`.
@@ -217,7 +214,6 @@ impl Footprint {
             root: endpoint.path.clone(),
             limit: AtomicU64::new(limit),
             pending: AtomicU64::new(0),
-            opening: AtomicU32::new(0),
             reserve: AtomicU64::new(endpoint.recovery_reserve()),
             unit,
             charged: AtomicU64::new(0),
@@ -234,8 +230,8 @@ impl Footprint {
     }
 
     /// The limit the endpoint's own growth is held to: the hard limit, or
-    /// while the endpoint holds more than it, the pending ceiling. `0` for
-    /// none.
+    /// while the endpoint holds more than it, the pending ceiling. Opening
+    /// the store raises neither. `0` for none.
     pub fn enforced_limit(&self) -> u64 {
         match self.limit() {
             0 => 0,
@@ -244,25 +240,12 @@ impl Footprint {
     }
 
     /// The ceiling the store's own work is held to instead of the limit
-    /// while the store opens or holds more than its limit; `None` otherwise.
+    /// while the endpoint holds more than its limit; `None` otherwise.
     pub fn pending_limit(&self) -> Option<u64> {
         match self.pending.load(Ordering::Acquire) {
             0 => None,
             pending => Some(pending),
         }
-    }
-
-    /// Begin an open phase: the store's own work may grow up to
-    /// [`OVER_LIMIT_ALLOWANCE`] past what the endpoint holds now, whatever
-    /// the limit, so a store that does not fit its limit still opens.
-    fn begin_open(&self) {
-        self.opening.fetch_add(1, Ordering::AcqRel);
-        if self.limit() == 0 {
-            return;
-        }
-        // Bounded by what the endpoint can hold.
-        let ceiling = self.charged() + OVER_LIMIT_ALLOWANCE;
-        self.pending.fetch_max(ceiling, Ordering::AcqRel);
     }
 
     /// How far past what it holds the store's own work may grow while the
@@ -272,24 +255,12 @@ impl Footprint {
         self.reserve().max(OVER_LIMIT_ALLOWANCE)
     }
 
-    /// End an open phase; once none is left, the endpoint is held to its
-    /// limit, or pending when it holds more.
-    fn end_open(&self) {
-        if self.opening.fetch_sub(1, Ordering::AcqRel) == 1 {
-            self.pend_if_over();
-        }
-    }
-
     /// Hold the store's own growth to what the endpoint holds and was
     /// promised now and [`Self::over_limit_room`], when that is more than the
-    /// limit: the limit is then pending. Nothing is removed to meet it; client writes are
-    /// refused until the footprint fits, and the ceiling follows the space
-    /// freed down to it. Within an open phase the open ceiling stands until
-    /// the phase ends.
+    /// limit: the limit is then pending. Nothing is removed to meet it;
+    /// client writes are refused until the footprint fits, and the ceiling
+    /// follows the space freed down to it.
     fn pend_if_over(&self) {
-        if self.opening.load(Ordering::Acquire) > 0 {
-            return;
-        }
         let limit = self.limit();
         // What admitted writes hold is promised already: the ceiling leaves
         // it room to land.
@@ -316,7 +287,7 @@ impl Footprint {
     /// [`Self::over_limit_room`], ending it once the endpoint fits its limit.
     fn follow_pending(&self) {
         let pending = self.pending.load(Ordering::Acquire);
-        if pending == 0 || self.opening.load(Ordering::Acquire) > 0 {
+        if pending == 0 {
             return;
         }
         let limit = self.limit();
@@ -357,10 +328,11 @@ impl Footprint {
     }
 
     /// The part of the limit client writes may take: the limit less the
-    /// recovery reserve, and at least less [`OVER_LIMIT_ALLOWANCE`], so a
-    /// store full of client writes still opens inside its limit. A reserve
-    /// read past a limit lowered at the same moment leaves client writes no
-    /// room until the next read: none, not an error.
+    /// recovery reserve, and at least less [`OVER_LIMIT_ALLOWANCE`], so the
+    /// flushes, compactions and manifests of a store full of client writes
+    /// have room inside its limit. A reserve read past a limit lowered at the
+    /// same moment leaves client writes no room until the next read: none,
+    /// not an error.
     pub fn client_ceiling(&self) -> u64 {
         // Floored at zero on purpose: no room is the answer, see above.
         self.limit()
@@ -1073,21 +1045,6 @@ impl Admitted {
     }
 }
 
-/// A store opening under its footprints; see [`Footprints::open_phase`].
-#[derive(Debug)]
-#[must_use = "the open phase ends when it drops"]
-pub struct OpenPhase {
-    footprints: Footprints,
-}
-
-impl Drop for OpenPhase {
-    fn drop(&mut self) {
-        for footprint in self.footprints.endpoints.iter() {
-            footprint.end_open();
-        }
-    }
-}
-
 /// The footprints of every endpoint with a hard limit, found by path.
 #[derive(Debug, Default, Clone)]
 pub struct Footprints {
@@ -1302,21 +1259,6 @@ impl Footprints {
     /// Whether any endpoint has a hard limit.
     pub fn is_empty(&self) -> bool {
         self.endpoints.is_empty()
-    }
-
-    /// Open the store under its footprints until the returned phase drops:
-    /// meanwhile the store's own work on each endpoint may grow up to
-    /// [`OVER_LIMIT_ALLOWANCE`] past what the endpoint held when the phase began,
-    /// whatever its limit. Client writes stay held to the limit. When the
-    /// last phase ends, an endpoint holding more than its limit is pending
-    /// ([`Footprint::pending_limit`]).
-    pub fn open_phase(&self) -> OpenPhase {
-        for footprint in self.endpoints.iter() {
-            footprint.begin_open();
-        }
-        OpenPhase {
-            footprints: self.clone(),
-        }
     }
 
     /// The footprint of the endpoint holding `path`, if it has a hard limit.
