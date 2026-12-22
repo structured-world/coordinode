@@ -791,7 +791,9 @@ fn detach_delete_node_with_self_loop() {
 }
 
 /// DETACH DELETE on a middle node in a chain removes incoming and
-/// outgoing adjacency from both endpoints.
+/// outgoing adjacency from both endpoints. A plain DELETE is refused for a
+/// node with only an outgoing relationship (Alice) and for one with only an
+/// incoming relationship (Charlie), and leaves the chain as it was.
 #[test]
 fn detach_delete_node_with_both_directions() {
     let mut db = open_db();
@@ -800,6 +802,34 @@ fn detach_delete_node_with_both_directions() {
                   -[:KNOWS]->(c:Person {name: 'Charlie'})",
     )
     .expect("seed chain");
+
+    for connected in ["Alice", "Charlie"] {
+        let refused = db
+            .execute_cypher(&format!(
+                "MATCH (n:Person {{name: '{connected}'}}) DELETE n"
+            ))
+            .expect_err("a connected node needs DETACH")
+            .to_string();
+        assert!(
+            refused.contains("still has 1 connected edge(s)"),
+            "{connected} is refused for its relationship, got: {refused}"
+        );
+
+        let chain = db
+            .execute_cypher(
+                "MATCH (a:Person)-[:KNOWS]->(b:Person)-[:KNOWS]->(c:Person) \
+                 RETURN a.name AS a, b.name AS b, c.name AS c",
+            )
+            .expect("chain after the refusal");
+        assert_eq!(chain.len(), 1, "one chain after refusing {connected}");
+        for (column, name) in [("a", "Alice"), ("b", "Bob"), ("c", "Charlie")] {
+            assert_eq!(
+                chain[0].get(column),
+                Some(&Value::String(name.into())),
+                "the chain is whole after refusing {connected}"
+            );
+        }
+    }
 
     db.execute_cypher("MATCH (b:Person {name: 'Bob'}) DETACH DELETE b")
         .expect("detach delete middle node");
