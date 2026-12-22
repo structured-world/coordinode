@@ -4766,24 +4766,27 @@ async fn a_linearizable_read_waits_for_a_quorum_as_long_as_its_statement() {
         let allowed = READ_FENCE_TIMEOUT + Duration::from_secs(1);
         let asked = Instant::now();
         let cancel = CancelFlag::new();
-        let limited = members[0].execute(read(Some(asked + allowed), None));
-        let mut unlimited = std::pin::pin!(members[0].execute(read(None, Some(cancel.clone()))));
-        tokio::select! {
-            ended = limited => {
-                assert!(
-                    matches!(ended, Err(DatabaseError::Budget(BudgetStop::Deadline))),
-                    "ended by its deadline, got {ended:?}"
-                );
-                assert!(asked.elapsed() >= allowed, "ended after {:?}", asked.elapsed());
+        {
+            let limited = members[0].execute(read(Some(asked + allowed), None));
+            let unlimited = members[0].execute(read(None, Some(cancel.clone())));
+            let mut unlimited = std::pin::pin!(unlimited);
+            tokio::select! {
+                ended = limited => {
+                    assert!(
+                        matches!(ended, Err(DatabaseError::Budget(BudgetStop::Deadline))),
+                        "ended by its deadline, got {ended:?}"
+                    );
+                    assert!(asked.elapsed() >= allowed, "ended after {:?}", asked.elapsed());
+                }
+                ended = &mut unlimited => panic!("a read without a limit ended: {ended:?}"),
             }
-            ended = &mut unlimited => panic!("a read without a limit ended: {ended:?}"),
+            cancel.cancel();
+            let ended = unlimited.await;
+            assert!(
+                matches!(ended, Err(DatabaseError::Budget(BudgetStop::Cancelled))),
+                "ended by its cancellation, got {ended:?}"
+            );
         }
-        cancel.cancel();
-        let ended = unlimited.await;
-        assert!(
-            matches!(ended, Err(DatabaseError::Budget(BudgetStop::Cancelled))),
-            "ended by its cancellation, got {ended:?}"
-        );
 
         nemesis::heal();
         for m in members.into_iter().rev() {
