@@ -54,6 +54,20 @@ pub enum SetItem {
     AddLabel { variable: String, label: String },
 }
 
+impl SetItem {
+    /// The variable whose node or relationship the item changes.
+    pub(crate) fn variable(&self) -> &str {
+        match self {
+            Self::Property { variable, .. }
+            | Self::PropertyPath { variable, .. }
+            | Self::DocFunction { variable, .. }
+            | Self::ReplaceProperties { variable, .. }
+            | Self::MergeProperties { variable, .. }
+            | Self::AddLabel { variable, .. } => variable,
+        }
+    }
+}
+
 /// Property conflict resolution strategy for `MERGE NODES`, in the neutral IR.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub enum MergeNodesConflictStrategy {
@@ -297,4 +311,15 @@ pub enum RemoveItem {
     PropertyPath { variable: String, path: Vec<String> },
     /// `n:Label` — remove a label.
     Label { variable: String, label: String },
+}
+
+impl RemoveItem {
+    /// The variable whose node or relationship the item changes.
+    pub(crate) fn variable(&self) -> &str {
+        match self {
+            Self::Property { variable, .. }
+            | Self::PropertyPath { variable, .. }
+            | Self::Label { variable, .. } => variable,
+        }
+    }
 }

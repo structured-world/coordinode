@@ -17255,52 +17255,48 @@ fn execute_update(
         refuse_key_changes_in_set(row, items, ctx)?;
     }
 
-    let mut results = Vec::new();
+    let versioned = versioned_in_set(input_rows, items, ctx)?;
 
-    // Temporal-node SET routing. For each SET item targeting a node
-    // on a temporal label, classify by property:
-    //
-    //   * `valid_from` → reject (immutable storage-key suffix).
-    //   * `valid_to`   → mutate in place at the matched per-version key
-    //     (the close-version path).
-    //   * Other property / label mutations → write a NEW version row at
-    //     `valid_from = NOW` (the close+open path: close current, open new).
-    //
-    // Mixed `valid_to` + other items on the SAME variable in the SAME
-    // clause is rejected as ambiguous: should `valid_to` close the
-    // current version, or set the new version's valid_to? User must
-    // split into separate statements.
-    //
-    // Edge SET items (Value::String binding) skip this whole block —
-    // they have their own temporal handling in `update_edge_property`.
-    let mut temporal_new_version_vars: std::collections::HashSet<(usize, String)> =
-        std::collections::HashSet::new();
-    let mut temporal_in_place_vars: std::collections::HashSet<(usize, String)> =
-        std::collections::HashSet::new();
+    let mut results = Vec::new();
+    for (row_idx, row) in input_rows.iter().enumerate() {
+        let mut out_row = row.clone();
+        // The items a temporal node's new version took; the rest are applied
+        // to the nodes and relationships in place.
+        let mut taken = std::collections::HashSet::new();
+        let vars = versioned_vars(&versioned, row_idx);
+        let mut refused = set_in_new_versions(&vars, items, &mut out_row, &mut taken, ctx)?;
+        if refused.is_none() {
+            refused = set_in_place(row, items, &taken, &mut out_row, ctx)?;
+        }
+        match refused {
+            None => results.push(out_row),
+            // ON VIOLATION SKIP drops the row and goes on with the next.
+            Some(_) if skip_on_violation => {}
+            Some(violation) => return Err(violation),
+        }
+    }
+    Ok(results)
+}
+
+/// The temporal nodes SET gives a new version, as row number and variable: a
+/// change of a property or a label is a state change, which the timeline
+/// keeps. `valid_to` alone is set on the matched version itself, and with
+/// other items of the same node it is refused as ambiguous; `valid_from`
+/// names the version and does not change. Relationships are not looked at:
+/// `update_edge_property` has their rules.
+fn versioned_in_set(
+    input_rows: &[Row],
+    items: &[crate::plan::SetItem],
+    ctx: &mut ExecutionContext<'_>,
+) -> Result<std::collections::HashSet<(usize, String)>, ExecutionError> {
+    let mut new_version = std::collections::HashSet::new();
+    let mut in_place = std::collections::HashSet::new();
     for (row_idx, row) in input_rows.iter().enumerate() {
         for item in items {
-            let var = match item {
-                crate::plan::SetItem::Property { variable, .. }
-                | crate::plan::SetItem::PropertyPath { variable, .. }
-                | crate::plan::SetItem::DocFunction { variable, .. }
-                | crate::plan::SetItem::ReplaceProperties { variable, .. }
-                | crate::plan::SetItem::MergeProperties { variable, .. }
-                | crate::plan::SetItem::AddLabel { variable, .. } => variable,
-            };
-            if !matches!(row.get(var), Some(Value::Int(_))) {
-                continue;
-            }
-            let Some(Value::String(primary)) = row.get(&format!("{var}.__label__")) else {
+            let var = item.variable();
+            let Some(primary) = bound_temporal_type(row, var, ctx) else {
                 continue;
             };
-            let is_temporal = ctx
-                .load_current_label_schema(primary)
-                .ok()
-                .flatten()
-                .is_some_and(|s| s.temporal);
-            if !is_temporal {
-                continue;
-            }
             match item {
                 crate::plan::SetItem::Property { property, .. } if property == "valid_from" => {
                     return Err(ExecutionError::Unsupported(format!(
@@ -17311,18 +17307,17 @@ fn execute_update(
                     )));
                 }
                 crate::plan::SetItem::Property { property, .. } if property == "valid_to" => {
-                    temporal_in_place_vars.insert((row_idx, var.clone()));
+                    in_place.insert((row_idx, var.to_string()));
                 }
                 _ => {
-                    temporal_new_version_vars.insert((row_idx, var.clone()));
+                    new_version.insert((row_idx, var.to_string()));
                 }
             }
         }
     }
-    // Mixed in-place + new-version on the same (row, var) is ambiguous.
-    for entry in &temporal_in_place_vars {
-        if temporal_new_version_vars.contains(entry) {
-            let (_idx, var) = entry;
+    for entry in &in_place {
+        if new_version.contains(entry) {
+            let (_, var) = entry;
             return Err(ExecutionError::Unsupported(format!(
                 "SET clause mixes `{var}.valid_to = …` (close-version) with other \
                  property mutations on the same temporal node in the same clause. \
@@ -17334,1049 +17329,789 @@ fn execute_update(
         }
     }
 
-    // 'row_loop label: when violation_mode == Skip, `continue 'row_loop` silently
-    // drops the row instead of propagating the schema error.
-    'row_loop: for (row_idx, row) in input_rows.iter().enumerate() {
-        let mut out_row = row.clone();
+    Ok(new_version)
+}
 
-        // Close+open processing for temporal nodes mutated by non-`valid_to`
-        // SET items. This block fires
-        // BEFORE the normal SET loop. For each (var) on this row that the
-        // pre-scan classified as "needs new version", we:
-        //   1. Read the current matched version's record (via the bound
-        //      `n.valid_from`-suffixed key).
-        //   2. Clone it; apply all relevant SET items to the clone.
-        //   3. Close current: rewrite the matched record with
-        //      `valid_to = NOW`.
-        //   4. Open new: write the clone at a fresh per-version key
-        //      `node:<shard>:<node_id>:<NOW>` with `valid_to = NULL` and
-        //      a fresh `__ingestion_ts__`. Same `node_id` — the new row
-        //      is a new VERSION of the same logical node.
-        //
-        // All non-`valid_to` SET items targeting a temporal node are then
-        // marked processed and skipped in the main SET loop below.
-        let mut processed_temporal_items: std::collections::HashSet<usize> =
-            std::collections::HashSet::new();
-        let temporal_new_vars_for_row: Vec<String> = temporal_new_version_vars
-            .iter()
-            .filter(|(idx, _)| *idx == row_idx)
-            .map(|(_, v)| v.clone())
-            .collect();
-        if !temporal_new_vars_for_row.is_empty() {
-            let now_us = current_hlc_us() as i64;
-            for var in &temporal_new_vars_for_row {
-                let node_id = match out_row.get(var) {
-                    Some(Value::Int(id)) => NodeId::from_raw(*id as u64),
-                    _ => continue,
-                };
-                let current_valid_from = match out_row.get(&format!("{var}.valid_from")) {
-                    Some(Value::Int(ms)) => *ms,
-                    Some(Value::Timestamp(ms)) => *ms,
-                    _ => {
-                        return Err(ExecutionError::Unsupported(format!(
-                            "temporal SET on `{var}`: matched row is missing \
-                             `{var}.valid_from` (the planner must surface valid_from \
-                             on every temporal node materialised for mutation)"
-                        )));
-                    }
-                };
-                // The new version opens at the statement's NOW, the instant
-                // its reads saw the matched version valid at, and strictly
-                // after that version's valid_from so its interval is valid.
-                // A version that starts at or after NOW (backfill / replay)
-                // is followed 1 µs later.
-                let new_valid_from = if ctx.valid_now > current_valid_from {
-                    ctx.valid_now
-                } else {
-                    current_valid_from + 1
-                };
-
-                // Step 1: read current matched version record.
-                let mut closing_record = ctx
-                    .mvcc_get_node_temporal(ctx.shard_id, node_id, current_valid_from)?
-                    .ok_or_else(|| {
-                        ExecutionError::Unsupported(format!(
-                            "temporal SET on `{var}`: matched version record not \
-                         found at (node_id={node_id}, valid_from={current_valid_from})"
-                        ))
-                    })?;
-                let mut new_record = closing_record.clone();
-                let (label, label_schema) = ctx.record_type(&closing_record)?;
-                // The same admission as a SET of a non-temporal node, before
-                // anything is written: a refused item leaves the node with
-                // exactly the versions it had.
-                let violation = |property: &str, value: Option<&Value>| {
-                    refuse_engine_temporal_field(property).map(|()| {
-                        set_property_violation(label_schema.as_ref(), &label, property, value)
-                    })
-                };
-
-                // Step 2: apply each relevant SET item to the new record.
-                // Mark each item's index in `processed_temporal_items` so
-                // the main SET loop skips it for this row.
-                for (item_idx, item) in items.iter().enumerate() {
-                    let item_var = match item {
-                        crate::plan::SetItem::Property { variable, .. }
-                        | crate::plan::SetItem::PropertyPath { variable, .. }
-                        | crate::plan::SetItem::DocFunction { variable, .. }
-                        | crate::plan::SetItem::ReplaceProperties { variable, .. }
-                        | crate::plan::SetItem::MergeProperties { variable, .. }
-                        | crate::plan::SetItem::AddLabel { variable, .. } => variable.as_str(),
-                    };
-                    if item_var != var.as_str() {
-                        continue;
-                    }
-                    // Skip valid_to (in-place) and valid_from (rejected at pre-scan).
-                    if let crate::plan::SetItem::Property { property, .. } = item
-                        && (property == "valid_to" || property == "valid_from")
-                    {
-                        continue;
-                    }
-                    match item {
-                        crate::plan::SetItem::Property { property, expr, .. } => {
-                            let val = eval_neutral(expr, &out_row)?.map_to_document();
-                            if let Some(err) = violation(property, Some(&val))? {
-                                if skip_on_violation {
-                                    continue 'row_loop;
-                                }
-                                return Err(err);
-                            }
-                            let by_name = stored_by_name(label_schema.as_ref(), property);
-                            store_node_property(&mut new_record, property, val, by_name, ctx)?;
-                        }
-                        crate::plan::SetItem::AddLabel { label, .. } => {
-                            // The new version keeps exactly one type.
-                            let before = new_record.labels.clone();
-                            let added = ctx.bind_label(label)?;
-                            new_record.add_label(added);
-                            ctx.relabel(&mut new_record, &before, None)?;
-                        }
-                        crate::plan::SetItem::ReplaceProperties { expr, .. } => {
-                            let val = eval_neutral(expr, &out_row)?;
-                            if let Value::Map(map) = val {
-                                for (k, v) in &map {
-                                    if let Some(err) = violation(k, Some(v))? {
-                                        if skip_on_violation {
-                                            continue 'row_loop;
-                                        }
-                                        return Err(err);
-                                    }
-                                }
-                                // Clear existing user props, keep engine-managed
-                                // fields (__ingestion_ts__, valid_from, valid_to
-                                // are reapplied below).
-                                new_record.props.clear();
-                                new_record.extra = None;
-                                register_stored_ids(label_schema.as_ref(), &map, ctx)?;
-                                for (name, v) in map {
-                                    let by_name = stored_by_name(label_schema.as_ref(), &name);
-                                    store_node_property(
-                                        &mut new_record,
-                                        &name,
-                                        v.map_to_document(),
-                                        by_name,
-                                        ctx,
-                                    )?;
-                                }
-                            }
-                        }
-                        crate::plan::SetItem::MergeProperties { expr, .. } => {
-                            let val = eval_neutral(expr, &out_row)?;
-                            if let Value::Map(map) = val {
-                                for (k, v) in &map {
-                                    if let Some(err) = violation(k, Some(v))? {
-                                        if skip_on_violation {
-                                            continue 'row_loop;
-                                        }
-                                        return Err(err);
-                                    }
-                                }
-                                register_stored_ids(label_schema.as_ref(), &map, ctx)?;
-                                for (name, v) in map {
-                                    let by_name = stored_by_name(label_schema.as_ref(), &name);
-                                    store_node_property(
-                                        &mut new_record,
-                                        &name,
-                                        v.map_to_document(),
-                                        by_name,
-                                        ctx,
-                                    )?;
-                                }
-                            }
-                        }
-                        crate::plan::SetItem::PropertyPath { path, expr, .. } => {
-                            // Nested PropertyPath SET on temporal. Build
-                            // the same DocDelta the
-                            // non-temporal path queues as a merge operand,
-                            // but apply it in-memory to `new_record` so the
-                            // close+open writes carry the post-delta state.
-                            let val = eval_neutral(expr, &out_row)?.map_to_document();
-                            if path.is_empty() {
-                                return Err(ExecutionError::Unsupported(format!(
-                                    "SET on temporal node `{var}`: empty property path"
-                                )));
-                            }
-                            if let Some(err) = violation(&path[0], None)? {
-                                if skip_on_violation {
-                                    continue 'row_loop;
-                                }
-                                return Err(err);
-                            }
-                            let (target, sub_path) =
-                                document_target(label_schema.as_ref(), path, ctx)?;
-                            let delta = coordinode_core::graph::doc_delta::DocDelta::SetPath {
-                                target,
-                                path: sub_path,
-                                value: val.to_rmpv(),
-                            };
-                            apply_judged(
-                                label_schema.as_ref(),
-                                path,
-                                &mut new_record,
-                                ctx.interner,
-                                delta,
-                            )?;
-                            ctx.write_stats.properties_set += 1;
-                            // Surface the leaf path in out_row for RETURN.
-                            let path_str = path.join(".");
-                            out_row.insert(format!("{var}.{path_str}"), val);
-                        }
-                        crate::plan::SetItem::DocFunction {
-                            function,
-                            path,
-                            value_expr,
-                            ..
-                        } => {
-                            // doc_push / doc_pull / doc_add_to_set /
-                            // doc_inc on temporal nodes.
-                            // Same construction as the non-temporal path,
-                            // but applied in-memory to `new_record`.
-                            let val = eval_neutral(value_expr, &out_row)?;
-                            // A bare variable names a property of its own name.
-                            let full_path = if path.is_empty() {
-                                std::slice::from_ref(var)
-                            } else {
-                                path.as_slice()
-                            };
-                            if let Some(err) = violation(&full_path[0], None)? {
-                                if skip_on_violation {
-                                    continue 'row_loop;
-                                }
-                                return Err(err);
-                            }
-                            let (target, sub_path) =
-                                document_target(label_schema.as_ref(), full_path, ctx)?;
-                            let delta = match function.as_str() {
-                                "doc_push" => {
-                                    coordinode_core::graph::doc_delta::DocDelta::ArrayPush {
-                                        target,
-                                        path: sub_path,
-                                        value: val.to_rmpv(),
-                                    }
-                                }
-                                "doc_pull" => {
-                                    coordinode_core::graph::doc_delta::DocDelta::ArrayPull {
-                                        target,
-                                        path: sub_path,
-                                        value: val.to_rmpv(),
-                                    }
-                                }
-                                "doc_add_to_set" => {
-                                    coordinode_core::graph::doc_delta::DocDelta::ArrayAddToSet {
-                                        target,
-                                        path: sub_path,
-                                        value: val.to_rmpv(),
-                                    }
-                                }
-                                "doc_inc" => {
-                                    let amount = match &val {
-                                        Value::Int(i) => *i as f64,
-                                        Value::Float(f) => *f,
-                                        _ => 0.0,
-                                    };
-                                    coordinode_core::graph::doc_delta::DocDelta::Increment {
-                                        target,
-                                        path: sub_path,
-                                        amount,
-                                    }
-                                }
-                                other => {
-                                    return Err(ExecutionError::Unsupported(format!(
-                                        "unknown doc function on temporal node `{var}`: {other}"
-                                    )));
-                                }
-                            };
-                            apply_judged(
-                                label_schema.as_ref(),
-                                full_path,
-                                &mut new_record,
-                                ctx.interner,
-                                delta,
-                            )?;
-                            ctx.write_stats.properties_set += 1;
-                        }
-                    }
-                    processed_temporal_items.insert(item_idx);
-                }
-
-                // Apply the new version's bitemporal axes:
-                // - new record: valid_from = NOW, valid_to = NULL (open),
-                //   refreshed __ingestion_ts__.
-                // - closing record: valid_to = NOW.
-                let [vf_fid, vt_fid, its_fid] = temporal_field_ids(ctx)?;
-                new_record.set(vf_fid, Value::Int(new_valid_from));
-                new_record.props.remove(&vt_fid);
-                new_record.set(its_fid, Value::Int(now_us));
-
-                // Step 3: close-current at its per-version key.
-                ctx.close_temporal_version(
-                    node_id,
-                    current_valid_from,
-                    &mut closing_record,
-                    new_valid_from,
-                )?;
-
-                // Step 4: open-new at the fresh per-version key for NOW.
-                ctx.open_temporal_version(node_id, new_valid_from, &new_record)?;
-                ctx.write_stats.nodes_created += 1;
-                // One new version ROW: the statistics counters track stored
-                // rows (what a partition scan would count), so a temporal
-                // version bump increments the label counts like a create.
-                ctx.stat_node_created(&new_record)?;
-
-                // Reflect the new version's prop columns in the output row.
-                out_row.insert(format!("{var}.valid_from"), Value::Int(new_valid_from));
-                out_row.insert(format!("{var}.valid_to"), Value::Null);
-                out_row.insert(format!("{var}.__ingestion_ts__"), Value::Int(now_us));
-                for (&field_id, value) in &new_record.props {
-                    if let Some(name) = ctx.interner.resolve(field_id) {
-                        if name == "valid_from" || name == "valid_to" || name == "__ingestion_ts__"
-                        {
-                            continue;
-                        }
-                        out_row.insert(format!("{var}.{name}"), value.clone());
-                    }
-                }
-            }
-        }
-
-        // Snapshot the pre-mutation state of each node variable referenced
-        // by the SET items in this row, so we can fire UPDATE triggers
-        // with `$before` after all items apply.
-        let mut update_snapshots: std::collections::HashMap<
-            NodeId,
-            (Vec<String>, std::collections::BTreeMap<String, Value>),
-        > = std::collections::HashMap::new();
-        // Edge UPDATE snapshots: pre-mutation property map keyed by the edge
-        // variable name (one logical edge per variable per row). Carries the
-        // resolved key so we can read the post-state through the same key
-        // after the SET items apply. Temporal edges resolve to a per-version
-        // key (keyed on `valid_from`); non-temporal resolve to a single key.
-        struct EdgeUpdateSnapshot {
-            edge_type: String,
-            src: NodeId,
-            tgt: NodeId,
-            /// `Some(vf)` for temporal edges, `None` for non-temporal.
-            /// Lets the post-SET re-read pick the same per-version /
-            /// non-temporal EdgeProp key via `mvcc_get_edge_props_either`.
-            valid_from_ms: Option<i64>,
-            before: std::collections::BTreeMap<String, Value>,
-        }
-        let mut edge_update_snapshots: std::collections::HashMap<String, EdgeUpdateSnapshot> =
-            std::collections::HashMap::new();
-        for (snap_item_idx, item) in items.iter().enumerate() {
-            // Skip items already processed in the close+open
-            // pass above. Their snapshot is implicitly the pre-mutation
-            // record (which still exists at the matched per-version key
-            // until we rewrote its valid_to). For UPDATE-trigger purposes
-            // the closing snapshot is captured by the close+open block.
-            if processed_temporal_items.contains(&snap_item_idx) {
-                continue;
-            }
-            let variable = match item {
-                crate::plan::SetItem::Property { variable, .. }
-                | crate::plan::SetItem::PropertyPath { variable, .. }
-                | crate::plan::SetItem::DocFunction { variable, .. }
-                | crate::plan::SetItem::ReplaceProperties { variable, .. }
-                | crate::plan::SetItem::MergeProperties { variable, .. }
-                | crate::plan::SetItem::AddLabel { variable, .. } => variable,
-            };
-            // Edge mutation flows through `SetItem::Property` and the two
-            // map assignments. The remaining variants (`PropertyPath`,
-            // `DocFunction`, `AddLabel`) require `Value::Int` and no-op on
-            // edge variables; snapshotting those would fire an UPDATE trigger
-            // with `$before == $after`, semantically wrong (no mutation
-            // happened) and a needless round trip through the trigger body.
-            let is_property_mutation = matches!(
-                item,
-                crate::plan::SetItem::Property { .. }
-                    | crate::plan::SetItem::MergeProperties { .. }
-                    | crate::plan::SetItem::ReplaceProperties { .. }
-            );
-            // Edge variable: bound to Value::String(edge_type). Snapshot the
-            // current edge property map so we can fire UPDATE triggers with
-            // `$before` / `$after` after the mutation lands. We probe the
-            // trigger index lazily after applying SET — but the snapshot
-            // must be taken BEFORE, since `update_edge_property` overwrites
-            // the edgeprop value in the same key.
-            if let Some(Value::String(edge_type)) = out_row.get(variable).cloned() {
-                if !is_property_mutation {
-                    // No mutation path exists for this variant on an edge.
-                    continue;
-                }
-                if edge_update_snapshots.contains_key(variable) {
-                    continue;
-                }
-                let src_raw = match out_row.get(&format!("{variable}.__src__")) {
-                    Some(Value::Int(n)) => *n as u64,
-                    _ => continue,
-                };
-                let tgt_raw = match out_row.get(&format!("{variable}.__tgt__")) {
-                    Some(Value::Int(n)) => *n as u64,
-                    _ => continue,
-                };
-                let src = NodeId::from_raw(src_raw);
-                let tgt = NodeId::from_raw(tgt_raw);
-                let is_temporal = lookup_edge_type_temporal(&edge_type, ctx)?;
-                let valid_from_ms: Option<i64> = if is_temporal {
-                    match out_row.get(&format!("{variable}.valid_from")) {
-                        Some(Value::Int(ms)) => Some(*ms),
-                        _ => continue,
-                    }
-                } else {
-                    None
-                };
-                let before =
-                    match ctx.mvcc_get_edge_props_either(&edge_type, src, tgt, valid_from_ms)? {
-                        Some(prop_map) => decode_edgeprop_map_into_named(&prop_map, ctx),
-                        None => std::collections::BTreeMap::new(),
-                    };
-                edge_update_snapshots.insert(
-                    variable.clone(),
-                    EdgeUpdateSnapshot {
-                        edge_type,
-                        src,
-                        tgt,
-                        valid_from_ms,
-                        before,
-                    },
-                );
-                continue;
-            }
-            let node_id = match out_row.get(variable) {
-                Some(Value::Int(id)) => NodeId::from_raw(*id as u64),
-                _ => continue,
-            };
-            if update_snapshots.contains_key(&node_id) {
-                continue;
-            }
-            // Use the delta-non-materialising peek (same read used by
-            // SET's own schema checks) to avoid consuming any pending
-            // merge_node_deltas from a preceding REMOVE clause in the
-            // same query. mvcc_get would materialise those deltas into
-            // the write buffer, and in legacy (no-oracle) mode
-            // mvcc_flush ignores the buffer — the deltas would be lost.
-            if let Some(record) = ctx.schema_peek_node_typed(ctx.shard_id, node_id)? {
-                update_snapshots.insert(node_id, snapshot_node_record(&record, ctx)?);
-            }
-        }
-
+/// Apply to each temporal node `vars` bind in `out_row` the items naming it:
+/// the version the row matched is closed and one with their changes is opened
+/// after it, under the same node id. Their indexes go to `taken`. Returns
+/// what refused an item, if anything did; the node it names then keeps the
+/// versions it had.
+fn set_in_new_versions(
+    vars: &[&str],
+    items: &[crate::plan::SetItem],
+    out_row: &mut Row,
+    taken: &mut std::collections::HashSet<usize>,
+    ctx: &mut ExecutionContext<'_>,
+) -> Result<Option<ExecutionError>, ExecutionError> {
+    if vars.is_empty() {
+        return Ok(None);
+    }
+    let now_us = current_hlc_us() as i64;
+    for &var in vars {
+        let Some(mut matched) = MatchedVersion::read("SET", var, out_row, ctx)? else {
+            continue;
+        };
+        let mut next = matched.record.clone();
+        let (label, schema) = ctx.record_type(&matched.record)?;
+        // An item on `valid_to` never shares a node with one that needs a
+        // new version, and one on `valid_from` is refused: both by
+        // `versioned_in_set`.
         for (item_idx, item) in items.iter().enumerate() {
-            // Skip items already handled by the close+open
-            // path at the top of this row's processing. Their property
-            // values are already in the new version's record and the
-            // output row was updated to reflect that state.
-            if processed_temporal_items.contains(&item_idx) {
+            if item.variable() != var {
                 continue;
             }
-            match item {
-                crate::plan::SetItem::Property {
-                    variable,
-                    property,
-                    expr,
-                } => {
-                    // Reserved-name guard at SET time: the engine's temporal
-                    // fields are engine-owned on temporal labels (user-immutable).
-                    // Reject before any storage mutation so the bitemporal
-                    // contract cannot be subverted via `SET n.__ingestion_ts__
-                    // = ...`. Edge metadata names
-                    // (`__src__`/`__tgt__`/`__type__`) are rejected separately
-                    // in `update_edge_property` for the edge SET path.
-                    refuse_engine_temporal_field(property)?;
+            let node_type = (label.as_str(), schema.as_ref());
+            let refused = set_in_version(item, node_type, &mut next, out_row, ctx)?;
+            if refused.is_some() {
+                return Ok(refused);
+            }
+            taken.insert(item_idx);
+        }
+        matched.succeed(&mut next, now_us, ctx)?;
+        ctx.write_stats.nodes_created += 1;
 
-                    // Map literals → Document for nested property storage.
-                    let val = eval_neutral(expr, &out_row)?.map_to_document();
-
-                    // Edge variable bindings carry Value::String(edge_type),
-                    // not Value::Int. Route to the edge-prop update path,
-                    // which preserves the existing edgeprop key (non-temporal
-                    // single key OR temporal per-version key keyed on the
-                    // matched valid_from).
-                    if let Some(Value::String(edge_type)) = out_row.get(variable).cloned() {
-                        update_edge_property(
-                            variable,
-                            &edge_type,
-                            property,
-                            val,
-                            &mut out_row,
-                            ctx,
-                        )?;
-                        out_row.insert(format!("{variable}.{property}"), eval_neutral(expr, row)?);
-                        continue;
-                    }
-
-                    let node_id = match out_row.get(variable) {
-                        Some(Value::Int(id)) => NodeId::from_raw(*id as u64),
-                        _ => continue,
-                    };
-
-                    // Temporal node close-version path: when the label
-                    // is TEMPORAL and the property being set is `valid_to`,
-                    // mutate the record at the per-version (25-byte) key
-                    // bound by the row's `valid_from`. The valid_from key
-                    // suffix does NOT change — only the in-value `valid_to`
-                    // field flips from NULL (open) to a concrete end-of-
-                    // validity timestamp (closed). Pre-check temporal label
-                    // routing already rejected `valid_from` SETs and any
-                    // non-`valid_to` Property/PropertyPath/etc. on temporal
-                    // labels, so reaching this point implies a legitimate
-                    // close-version write.
-                    let is_temporal_label = out_row
-                        .get(&format!("{variable}.__label__"))
-                        .and_then(|v| match v {
-                            Value::String(s) => Some(s.clone()),
-                            _ => None,
-                        })
-                        .and_then(|lbl| ctx.load_current_label_schema(&lbl).ok().flatten())
-                        .is_some_and(|s| s.temporal);
-                    if is_temporal_label && property == "valid_to" {
-                        // The bound row carries `n.valid_from` from the
-                        // earlier NodeScan; without it we cannot locate
-                        // the per-version key for this match. A missing
-                        // value here means the planner produced a row
-                        // referencing a temporal node without surfacing
-                        // its `valid_from` — that's a planner bug, not a
-                        // user-recoverable state, so fail loudly.
-                        let valid_from = match out_row.get(&format!("{variable}.valid_from")) {
-                            Some(Value::Int(ms)) => *ms,
-                            Some(Value::Timestamp(ms)) => *ms,
-                            _ => {
-                                return Err(ExecutionError::Unsupported(format!(
-                                    "SET {variable}.valid_to on temporal node: matched \
-                                     row is missing `{variable}.valid_from` (planner \
-                                     must surface valid_from for temporal node mutations)"
-                                )));
-                            }
-                        };
-                        // Validate new valid_to per the temporal interval
-                        // contract (must be > valid_from, or NULL to reopen).
-                        let new_valid_to: Option<i64> = match &val {
-                            Value::Int(ms) => Some(*ms),
-                            Value::Timestamp(ms) => Some(*ms),
-                            Value::Null => None,
-                            other => {
-                                return Err(ExecutionError::Unsupported(format!(
-                                    "SET {variable}.valid_to on temporal node: value \
-                                     must be INT, TIMESTAMP, or NULL, got {other:?}"
-                                )));
-                            }
-                        };
-                        if let Some(vt) = new_valid_to
-                            && vt <= valid_from
-                        {
-                            return Err(ExecutionError::Unsupported(format!(
-                                "SET {variable}.valid_to ({vt}) must be strictly \
-                                 greater than valid_from ({valid_from})"
-                            )));
-                        }
-                        let mut record = ctx
-                            .mvcc_get_node_temporal(ctx.shard_id, node_id, valid_from)?
-                            .ok_or_else(|| {
-                                ExecutionError::Unsupported(format!(
-                                    "SET {variable}.valid_to: temporal node record \
-                                     not found at version (node_id={node_id}, \
-                                     valid_from={valid_from})"
-                                ))
-                            })?;
-                        match new_valid_to {
-                            Some(vt) => {
-                                ctx.close_temporal_version(node_id, valid_from, &mut record, vt)?;
-                            }
-                            None => {
-                                // Re-open a closed version: drop the
-                                // `valid_to` field entirely so the version
-                                // becomes open again.
-                                let field_id = ctx.field_id("valid_to")?;
-                                let closed = ctx.indexes_record(&record)?.then(|| record.clone());
-                                record.props.remove(&field_id);
-                                ctx.mvcc_put_node_temporal(
-                                    ctx.shard_id,
-                                    node_id,
-                                    valid_from,
-                                    &record,
-                                )?;
-                                if let Some(closed) = closed {
-                                    ctx.index_version_changed(
-                                        node_id, valid_from, &closed, &record,
-                                    )?;
-                                }
-                            }
-                        }
-                        ctx.write_stats.properties_set += 1;
-                        out_row.insert(
-                            format!("{variable}.valid_to"),
-                            match new_valid_to {
-                                Some(vt) => Value::Int(vt),
-                                None => Value::Null,
-                            },
-                        );
-                        continue;
-                    }
-
-                    // Read the node as this statement leaves it so far, with
-                    // the property deltas of earlier items still pending.
-                    if let Some((record, stored_bytes)) =
-                        ctx.mvcc_node_post_state_sized(ctx.shard_id, node_id)?
-                    {
-                        // Enforce schema mode before writing the property.
-                        // Load the label schema for the node's primary label and
-                        // check STRICT/VALIDATED constraints on the property name.
-                        // Returns None if no schema exists (schemaless node → always allowed).
-                        let (label, label_schema) = ctx.record_type(&record)?;
-
-                        // Collect potential schema violation into Option<ExecutionError> so we can
-                        // choose between skip (ON VIOLATION SKIP) and fail (default) after the check.
-                        let schema_err = set_property_violation(
-                            label_schema.as_ref(),
-                            &label,
-                            property,
-                            Some(&val),
-                        );
-
-                        // ON VIOLATION SKIP: silently drop this row and move to next.
-                        // Default (Fail): propagate the error immediately.
-                        if let Some(err) = schema_err {
-                            if skip_on_violation {
-                                continue 'row_loop;
-                            }
-                            return Err(err);
-                        }
-
-                        // Move the node's index entries from the old value to
-                        // the new one before the record changes; a unique
-                        // value another node holds refuses the write.
-                        ctx.index_property_changed(node_id, &record, property, Some(&val))?;
-
-                        let by_name = stored_by_name(label_schema.as_ref(), property);
-                        write_property_changes(
-                            ctx,
-                            node_id,
-                            &record,
-                            stored_bytes,
-                            &[(property.as_str(), val.clone(), by_name)],
-                        )?;
-                        ctx.write_stats.properties_set += 1;
-
-                        // Reflect the new value in the output row only when the
-                        // write was actually applied. If mvcc_get returned None
-                        // (e.g. node was DELETEd earlier in the same query), the
-                        // `if let Some` block above is skipped and we must not
-                        // expose the unapplied value through RETURN.
-                        out_row.insert(format!("{variable}.{property}"), val);
-                    }
-                }
-                crate::plan::SetItem::PropertyPath {
-                    variable,
-                    path,
-                    expr,
-                } => {
-                    let val = eval_neutral(expr, &out_row)?;
-                    let node_id = match out_row.get(variable) {
-                        Some(Value::Int(id)) => NodeId::from_raw(*id as u64),
-                        _ => continue,
-                    };
-
-                    // Schema check for the root property (path[0]).
-                    // PropertyPath writes nested doc fields (e.g. SET n.config.host = "x").
-                    // In STRICT mode the root property must be declared in the schema.
-                    // In VALIDATED mode unknown root props are accepted (extra fields allowed).
-                    // The merge operand write is O(1); this read is only for schema validation
-                    // and is skipped when no schema exists (schemaless node) or mode = FLEXIBLE.
-                    // schema_label_for_node caches the primary label per node per statement:
-                    // SET n.a.x=1, n.a.y=2, n.a.z=3 on 100 nodes = 100 reads (not 300).
-                    let label = ctx.schema_label_for_node(ctx.shard_id, node_id)?;
-                    let label_schema = match &label {
-                        Some(label) => ctx.load_current_label_schema(label)?,
-                        None => None,
-                    };
-                    let schema_err = set_property_violation(
-                        label_schema.as_ref(),
-                        label.as_deref().unwrap_or_default(),
-                        &path[0],
-                        None,
-                    );
-                    if let Some(err) = schema_err {
-                        if skip_on_violation {
-                            continue 'row_loop;
-                        }
-                        return Err(err);
-                    }
-
-                    // O(1) write via merge operand: an overflow root by its
-                    // full path in the overflow map, any other by its id and
-                    // the path below it.
-                    let (target, sub_path) = document_target(label_schema.as_ref(), path, ctx)?;
-                    let delta = coordinode_core::graph::doc_delta::DocDelta::SetPath {
-                        target,
-                        path: sub_path,
-                        value: val.to_rmpv(),
-                    };
-                    stage_judged(ctx, node_id, label_schema.as_ref(), path, delta)?;
-                    ctx.write_stats.properties_set += 1;
-
-                    let path_str = path.join(".");
-                    out_row.insert(format!("{variable}.{path_str}"), val);
-                }
-                crate::plan::SetItem::DocFunction {
-                    function,
-                    variable,
-                    path,
-                    value_expr,
-                } => {
-                    let val = eval_neutral(value_expr, &out_row)?;
-                    let node_id = match out_row.get(variable) {
-                        Some(Value::Int(id)) => NodeId::from_raw(*id as u64),
-                        _ => continue,
-                    };
-
-                    // Schema validation: root property must be declared in STRICT mode.
-                    // DocFunction path[0] is the root property (e.g. `doc` in `doc_push(n.doc, v)`).
-                    // If path is empty the function targets the node itself (edge case), use variable.
-                    let root_prop = if path.is_empty() {
-                        variable.as_str()
-                    } else {
-                        path[0].as_str()
-                    };
-                    // schema_label_for_node caches the primary label per node per statement —
-                    // same invariant as PropertyPath: must not trigger RYOW materialization.
-                    let label = ctx.schema_label_for_node(ctx.shard_id, node_id)?;
-                    let label_schema = match &label {
-                        Some(label) => ctx.load_current_label_schema(label)?,
-                        None => None,
-                    };
-                    let schema_err = set_property_violation(
-                        label_schema.as_ref(),
-                        label.as_deref().unwrap_or_default(),
-                        root_prop,
-                        None,
-                    );
-                    if let Some(err) = schema_err {
-                        if skip_on_violation {
-                            continue 'row_loop;
-                        }
-                        return Err(err);
-                    }
-
-                    // path[0] is the root property, path[1..] the nested path;
-                    // a bare variable (doc_push(n, "x")) names a property of
-                    // its own name.
-                    let full_path = if path.is_empty() {
-                        std::slice::from_ref(variable)
-                    } else {
-                        path.as_slice()
-                    };
-                    let (target, sub_path) =
-                        document_target(label_schema.as_ref(), full_path, ctx)?;
-
-                    let delta = match function.as_str() {
-                        "doc_push" => coordinode_core::graph::doc_delta::DocDelta::ArrayPush {
-                            target,
-                            path: sub_path,
-                            value: val.to_rmpv(),
-                        },
-                        "doc_pull" => coordinode_core::graph::doc_delta::DocDelta::ArrayPull {
-                            target,
-                            path: sub_path,
-                            value: val.to_rmpv(),
-                        },
-                        "doc_add_to_set" => {
-                            coordinode_core::graph::doc_delta::DocDelta::ArrayAddToSet {
-                                target,
-                                path: sub_path,
-                                value: val.to_rmpv(),
-                            }
-                        }
-                        "doc_inc" => {
-                            let amount = match &val {
-                                Value::Int(i) => *i as f64,
-                                Value::Float(f) => *f,
-                                _ => 0.0,
-                            };
-                            coordinode_core::graph::doc_delta::DocDelta::Increment {
-                                target,
-                                path: sub_path,
-                                amount,
-                            }
-                        }
-                        other => {
-                            return Err(ExecutionError::Unsupported(format!(
-                                "unknown doc function: {other}"
-                            )));
-                        }
-                    };
-
-                    stage_judged(ctx, node_id, label_schema.as_ref(), full_path, delta)?;
-                    ctx.write_stats.properties_set += 1;
-                }
-                crate::plan::SetItem::ReplaceProperties { variable, expr } => {
-                    let map_val = eval_neutral(expr, &out_row)?;
-                    if let Some(Value::String(edge_type)) = out_row.get(variable).cloned() {
-                        update_edge_properties_from_map(
-                            variable,
-                            &edge_type,
-                            &map_val,
-                            EdgeMapAssign::Replace,
-                            &mut out_row,
-                            ctx,
-                        )?;
-                        continue;
-                    }
-                    let node_id = match out_row.get(variable) {
-                        Some(Value::Int(id)) => NodeId::from_raw(*id as u64),
-                        _ => continue,
-                    };
-
-                    if let Some(mut record) = ctx.mvcc_get_node(ctx.shard_id, node_id)? {
-                        // Schema validation: SET n = {map} replaces ALL properties.
-                        // In STRICT mode every key must be declared; VALIDATED checks declared keys only.
-                        let (label, label_schema) = ctx.record_type(&record)?;
-                        if let Value::Map(ref map) = map_val {
-                            let schema_err = map.iter().find_map(|(k, v)| {
-                                set_property_violation(label_schema.as_ref(), &label, k, Some(v))
-                            });
-                            if let Some(err) = schema_err {
-                                if skip_on_violation {
-                                    continue 'row_loop;
-                                }
-                                return Err(err);
-                            }
-                        }
-
-                        // Every property goes, the overflow ones too; the
-                        // map's are stored where the schema keeps each.
-                        let before = ctx.indexes_record(&record)?.then(|| record.clone());
-                        record.props.clear();
-                        record.extra = None;
-                        if let Value::Map(ref map) = map_val {
-                            register_stored_ids(label_schema.as_ref(), map, ctx)?;
-                            for (name, v) in map {
-                                let by_name = stored_by_name(label_schema.as_ref(), name);
-                                store_node_property(&mut record, name, v.clone(), by_name, ctx)?;
-                            }
-                        }
-                        if let Some(before) = before {
-                            // Every property the node had or now has may move
-                            // an index entry.
-                            let mut changed = property_names(&before, ctx.interner);
-                            if let Value::Map(ref map) = map_val {
-                                changed.extend(map.keys().cloned());
-                            }
-                            changed.sort_unstable();
-                            changed.dedup();
-                            let changed: Vec<&str> = changed.iter().map(String::as_str).collect();
-                            ctx.index_record_changed(node_id, &before, &record, &changed)?;
-                        }
-
-                        ctx.mvcc_put_node(ctx.shard_id, node_id, &record)?;
-
-                        // Update out_row so that RETURN clauses in the same statement
-                        // see the post-SET values. Remove all old variable.* entries
-                        // (replaced), then insert the new map contents.
-                        let prefix = format!("{variable}.");
-                        out_row.retain(|k, _| !k.starts_with(&prefix));
-                        if let Value::Map(ref map) = map_val {
-                            for (k, v) in map {
-                                out_row.insert(format!("{variable}.{k}"), v.clone());
-                            }
-                        }
-                    }
-                }
-                crate::plan::SetItem::MergeProperties { variable, expr } => {
-                    let map_val = eval_neutral(expr, &out_row)?;
-                    // Relationship variables bind to Value::String(edge_type),
-                    // never to a node id, so they have to leave here: the node
-                    // path below would drop the write on the floor.
-                    if let Some(Value::String(edge_type)) = out_row.get(variable).cloned() {
-                        update_edge_properties_from_map(
-                            variable,
-                            &edge_type,
-                            &map_val,
-                            EdgeMapAssign::Merge,
-                            &mut out_row,
-                            ctx,
-                        )?;
-                        continue;
-                    }
-                    let node_id = match out_row.get(variable) {
-                        Some(Value::Int(id)) => NodeId::from_raw(*id as u64),
-                        _ => continue,
-                    };
-
-                    // The node as the statement leaves it so far, with earlier
-                    // property deltas still pending.
-                    if let Some((record, stored_bytes)) =
-                        ctx.mvcc_node_post_state_sized(ctx.shard_id, node_id)?
-                    {
-                        // Schema validation: SET n += {map} merges new properties.
-                        // STRICT: every key in map must be declared; VALIDATED: checks declared keys.
-                        let (label, label_schema) = ctx.record_type(&record)?;
-                        if let Value::Map(ref map) = map_val {
-                            let schema_err = map.iter().find_map(|(k, v)| {
-                                set_property_violation(label_schema.as_ref(), &label, k, Some(v))
-                            });
-                            if let Some(err) = schema_err {
-                                if skip_on_violation {
-                                    continue 'row_loop;
-                                }
-                                return Err(err);
-                            }
-                        }
-
-                        // The keys of the map are written; the properties it
-                        // does not name are left as they are.
-                        if let Value::Map(ref map) = map_val {
-                            register_stored_ids(label_schema.as_ref(), map, ctx)?;
-                            if ctx.indexes_record(&record)? {
-                                let mut after = record.clone();
-                                for (name, v) in map {
-                                    let by_name = stored_by_name(label_schema.as_ref(), name);
-                                    store_node_property(&mut after, name, v.clone(), by_name, ctx)?;
-                                }
-                                let changed: Vec<&str> = map.keys().map(String::as_str).collect();
-                                ctx.index_record_changed(node_id, &record, &after, &changed)?;
-                            }
-                            let changes: Vec<(&str, Value, bool)> = map
-                                .iter()
-                                .map(|(name, v)| {
-                                    (
-                                        name.as_str(),
-                                        v.clone(),
-                                        stored_by_name(label_schema.as_ref(), name),
-                                    )
-                                })
-                                .collect();
-                            write_property_changes(ctx, node_id, &record, stored_bytes, &changes)?;
-                        }
-
-                        // Update out_row so RETURN clauses see the merged values.
-                        // MergeProperties adds/overwrites; existing untouched props stay.
-                        if let Value::Map(ref map) = map_val {
-                            for (k, v) in map {
-                                out_row.insert(format!("{variable}.{k}"), v.clone());
-                            }
-                        }
-                    }
-                }
-                crate::plan::SetItem::AddLabel { variable, label } => {
-                    let node_id = match out_row.get(variable) {
-                        Some(Value::Int(id)) => NodeId::from_raw(*id as u64),
-                        _ => continue,
-                    };
-
-                    if let Some(mut record) = ctx.mvcc_get_node(ctx.shard_id, node_id)? {
-                        let labels_before = record.labels.clone();
-                        let added = ctx.bind_label(label)?;
-                        record.add_label(added);
-                        // The labels the node then stores, and the indexes of
-                        // every label it then carries.
-                        ctx.relabel(&mut record, &labels_before, None)?;
-                        ctx.note_labels_before(node_id, &labels_before)?;
-                        ctx.stat_labels_changed(&labels_before, &record.labels)?;
-                        ctx.index_labels_changed(node_id, None, &labels_before, &record)?;
-                        ctx.write_stats.labels_added += 1;
-
-                        ctx.mvcc_put_node(ctx.shard_id, node_id, &record)?;
-
-                        refresh_label_columns(&mut out_row, variable, &record, ctx)?;
-                    }
-                }
+        // What the row returns is the version now current, its start and
+        // ingestion time among its properties; an open version stores no end.
+        for (&field_id, value) in &next.props {
+            if let Some(name) = ctx.interner.resolve(field_id) {
+                out_row.insert(format!("{var}.{name}"), value.clone());
             }
         }
+        out_row.insert(format!("{var}.valid_to"), Value::Null);
+    }
+    Ok(None)
+}
 
-        // After all SET items applied for this row, fire BEFORE COMMIT
-        // UPDATE triggers per touched node — once per node, not once per
-        // item.
-        //
-        // IMPORTANT: probe the trigger index BEFORE materialising the
-        // post-state via `mvcc_get`. The Node-partition mvcc_get has a
-        // side-effect (it materialises pending `merge_node_deltas` into
-        // the write buffer) which is harmless in MVCC mode but in legacy
-        // (no-oracle) mode loses the deltas — they would otherwise be
-        // re-applied by `mvcc_flush` as MERGE operands. Reading post-state
-        // only when at least one trigger matches keeps the happy path
-        // (no triggers registered) free of that side-effect.
-        for (node_id, (pre_labels, before_props)) in &update_snapshots {
-            let mut all_matched: Vec<coordinode_core::schema::triggers::TriggerSchema> = Vec::new();
-            for label in pre_labels {
-                let target_segment =
-                    coordinode_core::schema::triggers::TriggerTargetSchema::label(label.clone())
-                        .index_key_segment();
-                let matched = ctx.lookup_matching_triggers(&target_segment, "u")?;
-                all_matched.extend(matched);
+/// Apply `item` to `record`, the new version of a temporal node whose type is
+/// `label` with `schema`. Returns what refused it, if anything did.
+fn set_in_version(
+    item: &crate::plan::SetItem,
+    (label, schema): (&str, Option<&LabelSchema>),
+    record: &mut NodeRecord,
+    out_row: &mut Row,
+    ctx: &mut ExecutionContext<'_>,
+) -> Result<Option<ExecutionError>, ExecutionError> {
+    use crate::plan::SetItem;
+    // The same admission as a SET of a non-temporal node.
+    let violation = |property: &str, value: Option<&Value>| {
+        refuse_engine_temporal_field(property)
+            .map(|()| set_property_violation(schema, label, property, value))
+    };
+    match item {
+        SetItem::Property { property, expr, .. } => {
+            let val = eval_neutral(expr, out_row)?.map_to_document();
+            let refused = violation(property, Some(&val))?;
+            if refused.is_some() {
+                return Ok(refused);
             }
-            if all_matched.is_empty() {
-                continue;
-            }
-
-            let Some(post_record) = ctx.mvcc_get_node(ctx.shard_id, *node_id)? else {
-                continue;
+            let by_name = stored_by_name(schema, property);
+            store_node_property(record, property, val, by_name, ctx)?;
+        }
+        SetItem::AddLabel { label, .. } => {
+            // The new version keeps exactly one type.
+            let before = record.labels.clone();
+            let added = ctx.bind_label(label)?;
+            record.add_label(added);
+            ctx.relabel(record, &before, None)?;
+        }
+        SetItem::ReplaceProperties { expr, .. } | SetItem::MergeProperties { expr, .. } => {
+            let Value::Map(map) = eval_neutral(expr, out_row)? else {
+                return Ok(None);
             };
-            let (_post_labels, after_props) = snapshot_node_record(&post_record, ctx)?;
-            let trigger_params =
-                trigger_params_for_node_update(*node_id, before_props, &after_props);
-            fire_before_commit_triggers(&all_matched, &trigger_params, ctx)?;
-        }
-
-        // Edge UPDATE triggers: same "probe index first, materialize after"
-        // pattern. The probe-before-read invariant doesn't apply to the
-        // EdgeProp partition (no merge_node_deltas equivalent), but we
-        // keep the index lookup first to avoid the materialise cost on
-        // the happy path (no triggers).
-        // Collect snapshot views first to avoid borrowing ctx mutably
-        // while iterating an immutable borrow of edge_update_snapshots.
-        let snapshots_to_probe: Vec<_> = edge_update_snapshots
-            .values()
-            .map(|s| {
-                (
-                    s.edge_type.clone(),
-                    s.src,
-                    s.tgt,
-                    s.valid_from_ms,
-                    s.before.clone(),
-                )
-            })
-            .collect();
-        for (edge_type, src, tgt, valid_from_ms, before) in snapshots_to_probe {
-            let target_segment =
-                coordinode_core::schema::triggers::TriggerTargetSchema::edge_type(&edge_type)
-                    .index_key_segment();
-            let matched = ctx.lookup_matching_triggers(&target_segment, "u")?;
-            if matched.is_empty() {
-                continue;
+            for (name, value) in &map {
+                let refused = violation(name, Some(value))?;
+                if refused.is_some() {
+                    return Ok(refused);
+                }
             }
-            let after = match ctx.mvcc_get_edge_props_either(&edge_type, src, tgt, valid_from_ms)? {
-                Some(prop_map) => decode_edgeprop_map_into_named(&prop_map, ctx),
-                None => std::collections::BTreeMap::new(),
-            };
-            let trigger_params =
-                trigger_params_for_edge_update(&edge_type, src, tgt, &before, &after);
-            fire_before_commit_triggers(&matched, &trigger_params, ctx)?;
+            // The fields the engine keeps on a version are set when it is
+            // opened.
+            if matches!(item, SetItem::ReplaceProperties { .. }) {
+                record.props.clear();
+                record.extra = None;
+            }
+            register_stored_ids(schema, &map, ctx)?;
+            for (name, value) in map {
+                let by_name = stored_by_name(schema, &name);
+                let value = value.map_to_document();
+                store_node_property(record, &name, value, by_name, ctx)?;
+            }
         }
+        SetItem::PropertyPath {
+            variable,
+            path,
+            expr,
+        } => {
+            let val = eval_neutral(expr, out_row)?.map_to_document();
+            if path.is_empty() {
+                return Err(ExecutionError::Unsupported(format!(
+                    "SET on temporal node `{variable}`: empty property path"
+                )));
+            }
+            let refused = violation(&path[0], None)?;
+            if refused.is_some() {
+                return Ok(refused);
+            }
+            let (target, sub_path) = document_target(schema, path, ctx)?;
+            let delta = coordinode_core::graph::doc_delta::DocDelta::SetPath {
+                target,
+                path: sub_path,
+                value: val.to_rmpv(),
+            };
+            apply_judged(schema, path, record, ctx.interner, delta)?;
+            ctx.write_stats.properties_set += 1;
+            // Surface the leaf path in out_row for RETURN.
+            let path_str = path.join(".");
+            out_row.insert(format!("{variable}.{path_str}"), val);
+        }
+        SetItem::DocFunction {
+            function,
+            variable,
+            path,
+            value_expr,
+        } => {
+            let val = eval_neutral(value_expr, out_row)?;
+            let full_path = document_function_path((variable, path));
+            let refused = violation(&full_path[0], None)?;
+            if refused.is_some() {
+                return Ok(refused);
+            }
+            let (target, sub_path) = document_target(schema, full_path, ctx)?;
+            let delta =
+                document_function_delta(function, target, sub_path, &val).ok_or_else(|| {
+                    ExecutionError::Unsupported(format!(
+                        "unknown doc function on temporal node `{variable}`: {function}"
+                    ))
+                })?;
+            apply_judged(schema, full_path, record, ctx.interner, delta)?;
+            ctx.write_stats.properties_set += 1;
+        }
+    }
+    Ok(None)
+}
 
-        results.push(out_row);
+/// Apply the SET `items` that no new version took (`taken` has the indexes of
+/// those one did) to the nodes and relationships `out_row` binds, and fire
+/// their UPDATE triggers. `row` is the row as the clause received it. Returns
+/// what refused the row, if anything did: nothing after the refused item is
+/// applied, no trigger fired.
+fn set_in_place(
+    row: &Row,
+    items: &[crate::plan::SetItem],
+    taken: &std::collections::HashSet<usize>,
+    out_row: &mut Row,
+    ctx: &mut ExecutionContext<'_>,
+) -> Result<Option<ExecutionError>, ExecutionError> {
+    use crate::plan::SetItem;
+    let left = items
+        .iter()
+        .enumerate()
+        .filter(|(item_idx, _)| !taken.contains(item_idx))
+        .map(|(_, item)| item);
+    let mut nodes = NodesBefore::new();
+    let mut edges: HashMap<&str, EdgeBefore> = HashMap::new();
+    for item in left.clone() {
+        let variable = item.variable();
+        let Some(Value::String(edge_type)) = out_row.get(variable) else {
+            note_node_before(out_row, variable, &mut nodes, ctx)?;
+            continue;
+        };
+        // The other items change no relationship, and one left as it was has
+        // no update to tell a trigger about.
+        let changes_edge = matches!(
+            item,
+            SetItem::Property { .. }
+                | SetItem::MergeProperties { .. }
+                | SetItem::ReplaceProperties { .. }
+        );
+        if changes_edge
+            && !edges.contains_key(variable)
+            && let Some(edge) = EdgeBefore::read(out_row, variable, edge_type, ctx)?
+        {
+            edges.insert(variable, edge);
+        }
     }
 
-    Ok(results)
+    for item in left {
+        let refused = match item {
+            SetItem::Property {
+                variable,
+                property,
+                expr,
+            } => set_property_item((variable, property), expr, row, out_row, ctx)?,
+            SetItem::PropertyPath {
+                variable,
+                path,
+                expr,
+            } => set_property_path_item(variable, path, expr, out_row, ctx)?,
+            SetItem::DocFunction {
+                function,
+                variable,
+                path,
+                value_expr,
+            } => document_function_item(function, (variable, path), value_expr, out_row, ctx)?,
+            SetItem::ReplaceProperties { variable, expr } => {
+                assign_map_item(variable, expr, EdgeMapAssign::Replace, out_row, ctx)?
+            }
+            SetItem::MergeProperties { variable, expr } => {
+                assign_map_item(variable, expr, EdgeMapAssign::Merge, out_row, ctx)?
+            }
+            SetItem::AddLabel { variable, label } => {
+                add_label_item(variable, label, out_row, ctx)?;
+                None
+            }
+        };
+        if refused.is_some() {
+            return Ok(refused);
+        }
+    }
+
+    fire_node_updates(&nodes, ctx)?;
+    for edge in edges.values() {
+        edge.fire_update(ctx)?;
+    }
+    Ok(None)
+}
+
+/// `SET variable.property = expr` on a node or a relationship the row binds;
+/// `row` is the row as the clause received it. Returns what refused the
+/// write, if anything did.
+fn set_property_item(
+    (variable, property): (&str, &str),
+    expr: &crate::plan::expr::Expr,
+    row: &Row,
+    out_row: &mut Row,
+    ctx: &mut ExecutionContext<'_>,
+) -> Result<Option<ExecutionError>, ExecutionError> {
+    // Reserved-name guard at SET time: the engine's temporal
+    // fields are engine-owned on temporal labels (user-immutable).
+    // Reject before any storage mutation so the bitemporal
+    // contract cannot be subverted via `SET n.__ingestion_ts__
+    // = ...`. Edge metadata names
+    // (`__src__`/`__tgt__`/`__type__`) are rejected separately
+    // in `update_edge_property` for the edge SET path.
+    refuse_engine_temporal_field(property)?;
+
+    // Map literals → Document for nested property storage.
+    let val = eval_neutral(expr, out_row)?.map_to_document();
+
+    // Edge variable bindings carry Value::String(edge_type),
+    // not Value::Int. Route to the edge-prop update path,
+    // which preserves the existing edgeprop key (non-temporal
+    // single key OR temporal per-version key keyed on the
+    // matched valid_from).
+    if let Some(Value::String(edge_type)) = out_row.get(variable).cloned() {
+        update_edge_property(variable, &edge_type, property, val, out_row, ctx)?;
+        out_row.insert(format!("{variable}.{property}"), eval_neutral(expr, row)?);
+        return Ok(None);
+    }
+    let Some(node_id) = row_node_id(out_row, variable).map(NodeId::from_raw) else {
+        return Ok(None);
+    };
+    // Any other change of a temporal node made a new version already.
+    if bound_temporal_type(out_row, variable, ctx).is_some() && property == "valid_to" {
+        set_version_end((variable, node_id), &val, out_row, ctx)?;
+        return Ok(None);
+    }
+    set_node_property_item((variable, node_id), property, val, out_row, ctx)
+}
+
+/// `SET variable.valid_to = value` on a temporal node: the version the row
+/// matched ends there, or is open again for NULL. The version keeps its key,
+/// which names its start, so it is rewritten in place.
+fn set_version_end(
+    (variable, node_id): (&str, NodeId),
+    val: &Value,
+    out_row: &mut Row,
+    ctx: &mut ExecutionContext<'_>,
+) -> Result<(), ExecutionError> {
+    // The row names the version by its start. One without it is a planner
+    // bug, not a state the user can recover from, so it fails loudly.
+    let valid_from = match out_row.get(&format!("{variable}.valid_from")) {
+        Some(Value::Int(ms)) => *ms,
+        Some(Value::Timestamp(ms)) => *ms,
+        _ => {
+            return Err(ExecutionError::Unsupported(format!(
+                "SET {variable}.valid_to on temporal node: matched \
+                                     row is missing `{variable}.valid_from` (planner \
+                                     must surface valid_from for temporal node mutations)"
+            )));
+        }
+    };
+    // Validate new valid_to per the temporal interval
+    // contract (must be > valid_from, or NULL to reopen).
+    let new_valid_to: Option<i64> = match val {
+        Value::Int(ms) => Some(*ms),
+        Value::Timestamp(ms) => Some(*ms),
+        Value::Null => None,
+        other => {
+            return Err(ExecutionError::Unsupported(format!(
+                "SET {variable}.valid_to on temporal node: value \
+                                     must be INT, TIMESTAMP, or NULL, got {other:?}"
+            )));
+        }
+    };
+    if let Some(vt) = new_valid_to
+        && vt <= valid_from
+    {
+        return Err(ExecutionError::Unsupported(format!(
+            "SET {variable}.valid_to ({vt}) must be strictly \
+                                 greater than valid_from ({valid_from})"
+        )));
+    }
+    let mut record = ctx
+        .mvcc_get_node_temporal(ctx.shard_id, node_id, valid_from)?
+        .ok_or_else(|| {
+            ExecutionError::Unsupported(format!(
+                "SET {variable}.valid_to: temporal node record \
+                                     not found at version (node_id={node_id}, \
+                                     valid_from={valid_from})"
+            ))
+        })?;
+    match new_valid_to {
+        Some(vt) => {
+            ctx.close_temporal_version(node_id, valid_from, &mut record, vt)?;
+        }
+        None => {
+            // Re-open a closed version: drop the
+            // `valid_to` field entirely so the version
+            // becomes open again.
+            let field_id = ctx.field_id("valid_to")?;
+            let closed = ctx.indexes_record(&record)?.then(|| record.clone());
+            record.props.remove(&field_id);
+            ctx.mvcc_put_node_temporal(ctx.shard_id, node_id, valid_from, &record)?;
+            if let Some(closed) = closed {
+                ctx.index_version_changed(node_id, valid_from, &closed, &record)?;
+            }
+        }
+    }
+    ctx.write_stats.properties_set += 1;
+    out_row.insert(
+        format!("{variable}.valid_to"),
+        match new_valid_to {
+            Some(vt) => Value::Int(vt),
+            None => Value::Null,
+        },
+    );
+    Ok(())
+}
+
+/// `SET variable.property = value` on the current record of node `node_id`.
+/// Returns what refused the write, if anything did.
+fn set_node_property_item(
+    (variable, node_id): (&str, NodeId),
+    property: &str,
+    val: Value,
+    out_row: &mut Row,
+    ctx: &mut ExecutionContext<'_>,
+) -> Result<Option<ExecutionError>, ExecutionError> {
+    // Read the node as this statement leaves it so far, with
+    // the property deltas of earlier items still pending. A
+    // node deleted earlier in the statement takes no value, and
+    // the row shows none.
+    let Some((record, stored_bytes)) = ctx.mvcc_node_post_state_sized(ctx.shard_id, node_id)?
+    else {
+        return Ok(None);
+    };
+    let (label, label_schema) = ctx.record_type(&record)?;
+    let refused = set_property_violation(label_schema.as_ref(), &label, property, Some(&val));
+    if refused.is_some() {
+        return Ok(refused);
+    }
+
+    // Move the node's index entries from the old value to
+    // the new one before the record changes; a unique
+    // value another node holds refuses the write.
+    ctx.index_property_changed(node_id, &record, property, Some(&val))?;
+
+    let by_name = stored_by_name(label_schema.as_ref(), property);
+    write_property_changes(
+        ctx,
+        node_id,
+        &record,
+        stored_bytes,
+        &[(property, val.clone(), by_name)],
+    )?;
+    ctx.write_stats.properties_set += 1;
+    out_row.insert(format!("{variable}.{property}"), val);
+    Ok(None)
+}
+
+/// `SET variable.path = expr` below a property of a node the row binds.
+/// Returns what refused the write, if anything did.
+fn set_property_path_item(
+    variable: &str,
+    path: &[String],
+    expr: &crate::plan::expr::Expr,
+    out_row: &mut Row,
+    ctx: &mut ExecutionContext<'_>,
+) -> Result<Option<ExecutionError>, ExecutionError> {
+    let val = eval_neutral(expr, out_row)?;
+    let Some(node_id) = row_node_id(out_row, variable).map(NodeId::from_raw) else {
+        return Ok(None);
+    };
+
+    // Schema check for the root property (path[0]).
+    // PropertyPath writes nested doc fields (e.g. SET n.config.host = "x").
+    // In STRICT mode the root property must be declared in the schema.
+    // In VALIDATED mode unknown root props are accepted (extra fields allowed).
+    // The merge operand write is O(1); this read is only for schema validation
+    // and is skipped when no schema exists (schemaless node) or mode = FLEXIBLE.
+    // schema_label_for_node caches the primary label per node per statement:
+    // SET n.a.x=1, n.a.y=2, n.a.z=3 on 100 nodes = 100 reads (not 300).
+    let (label, label_schema) = stored_node_type(node_id, ctx)?;
+    let refused = set_property_violation(label_schema.as_ref(), &label, &path[0], None);
+    if refused.is_some() {
+        return Ok(refused);
+    }
+
+    // O(1) write via merge operand: an overflow root by its
+    // full path in the overflow map, any other by its id and
+    // the path below it.
+    let (target, sub_path) = document_target(label_schema.as_ref(), path, ctx)?;
+    let delta = coordinode_core::graph::doc_delta::DocDelta::SetPath {
+        target,
+        path: sub_path,
+        value: val.to_rmpv(),
+    };
+    stage_judged(ctx, node_id, label_schema.as_ref(), path, delta)?;
+    ctx.write_stats.properties_set += 1;
+
+    let path_str = path.join(".");
+    out_row.insert(format!("{variable}.{path_str}"), val);
+    Ok(None)
+}
+
+/// `SET function(variable.path, value)` on a node the row binds. Returns what
+/// refused the write, if anything did.
+fn document_function_item(
+    function: &str,
+    (variable, path): (&String, &[String]),
+    value_expr: &crate::plan::expr::Expr,
+    out_row: &Row,
+    ctx: &mut ExecutionContext<'_>,
+) -> Result<Option<ExecutionError>, ExecutionError> {
+    let val = eval_neutral(value_expr, out_row)?;
+    let Some(node_id) = row_node_id(out_row, variable).map(NodeId::from_raw) else {
+        return Ok(None);
+    };
+    let full_path = document_function_path((variable, path));
+    let (label, label_schema) = stored_node_type(node_id, ctx)?;
+    let refused = set_property_violation(label_schema.as_ref(), &label, &full_path[0], None);
+    if refused.is_some() {
+        return Ok(refused);
+    }
+    let (target, sub_path) = document_target(label_schema.as_ref(), full_path, ctx)?;
+
+    let delta = document_function_delta(function, target, sub_path, &val)
+        .ok_or_else(|| ExecutionError::Unsupported(format!("unknown doc function: {function}")))?;
+
+    stage_judged(ctx, node_id, label_schema.as_ref(), full_path, delta)?;
+    ctx.write_stats.properties_set += 1;
+    Ok(None)
+}
+
+/// The path a document function writes at, from the property down: a bare
+/// variable (`doc_push(n, "x")`) names a property of its own name.
+fn document_function_path<'p>((variable, path): (&'p String, &'p [String])) -> &'p [String] {
+    if path.is_empty() {
+        std::slice::from_ref(variable)
+    } else {
+        path
+    }
+}
+
+/// The array or number mutation `function` names, by `value` at `path` of
+/// `target`; `None` for a name that is no document function.
+fn document_function_delta(
+    function: &str,
+    target: coordinode_core::graph::doc_delta::PathTarget,
+    path: Vec<String>,
+    value: &Value,
+) -> Option<coordinode_core::graph::doc_delta::DocDelta> {
+    use coordinode_core::graph::doc_delta::DocDelta;
+    Some(match function {
+        "doc_push" => DocDelta::ArrayPush {
+            target,
+            path,
+            value: value.to_rmpv(),
+        },
+        "doc_pull" => DocDelta::ArrayPull {
+            target,
+            path,
+            value: value.to_rmpv(),
+        },
+        "doc_add_to_set" => DocDelta::ArrayAddToSet {
+            target,
+            path,
+            value: value.to_rmpv(),
+        },
+        "doc_inc" => DocDelta::Increment {
+            target,
+            path,
+            amount: match value {
+                Value::Int(i) => *i as f64,
+                Value::Float(f) => *f,
+                _ => 0.0,
+            },
+        },
+        _ => return None,
+    })
+}
+
+/// `SET variable = map`, or `SET variable += map` as `mode` says, on a node
+/// or a relationship the row binds. Returns what refused the write, if
+/// anything did.
+fn assign_map_item(
+    variable: &str,
+    expr: &crate::plan::expr::Expr,
+    mode: EdgeMapAssign,
+    out_row: &mut Row,
+    ctx: &mut ExecutionContext<'_>,
+) -> Result<Option<ExecutionError>, ExecutionError> {
+    let map_val = eval_neutral(expr, out_row)?;
+    if let Some(Value::String(edge_type)) = out_row.get(variable).cloned() {
+        update_edge_properties_from_map(variable, &edge_type, &map_val, mode, out_row, ctx)?;
+        return Ok(None);
+    }
+    let Some(node_id) = row_node_id(out_row, variable).map(NodeId::from_raw) else {
+        return Ok(None);
+    };
+    match mode {
+        EdgeMapAssign::Replace => {
+            replace_node_properties_item((variable, node_id), &map_val, out_row, ctx)
+        }
+        EdgeMapAssign::Merge => {
+            merge_node_properties_item((variable, node_id), &map_val, out_row, ctx)
+        }
+    }
+}
+
+/// What refuses writing the entries of `map` to a node of `label` under
+/// `schema`; `None` when all of them are admitted.
+fn map_violation(
+    schema: Option<&LabelSchema>,
+    label: &str,
+    map: &std::collections::BTreeMap<String, Value>,
+) -> Option<ExecutionError> {
+    map.iter()
+        .find_map(|(name, value)| set_property_violation(schema, label, name, Some(value)))
+}
+
+/// `SET variable = map` on a node: every property goes, and the map's take
+/// their place. Returns what refused the write, if anything did.
+fn replace_node_properties_item(
+    (variable, node_id): (&str, NodeId),
+    map_val: &Value,
+    out_row: &mut Row,
+    ctx: &mut ExecutionContext<'_>,
+) -> Result<Option<ExecutionError>, ExecutionError> {
+    let Some(mut record) = ctx.mvcc_get_node(ctx.shard_id, node_id)? else {
+        return Ok(None);
+    };
+    let (label, label_schema) = ctx.record_type(&record)?;
+    if let Value::Map(map) = map_val {
+        let refused = map_violation(label_schema.as_ref(), &label, map);
+        if refused.is_some() {
+            return Ok(refused);
+        }
+    }
+
+    // Every property goes, the overflow ones too; the
+    // map's are stored where the schema keeps each.
+    let before = ctx.indexes_record(&record)?.then(|| record.clone());
+    record.props.clear();
+    record.extra = None;
+    if let Value::Map(map) = map_val {
+        register_stored_ids(label_schema.as_ref(), map, ctx)?;
+        for (name, v) in map {
+            let by_name = stored_by_name(label_schema.as_ref(), name);
+            store_node_property(&mut record, name, v.clone(), by_name, ctx)?;
+        }
+    }
+    if let Some(before) = before {
+        // Every property the node had or now has may move
+        // an index entry.
+        let mut changed = property_names(&before, ctx.interner);
+        if let Value::Map(map) = map_val {
+            changed.extend(map.keys().cloned());
+        }
+        changed.sort_unstable();
+        changed.dedup();
+        let changed: Vec<&str> = changed.iter().map(String::as_str).collect();
+        ctx.index_record_changed(node_id, &before, &record, &changed)?;
+    }
+
+    ctx.mvcc_put_node(ctx.shard_id, node_id, &record)?;
+
+    // Update out_row so that RETURN clauses in the same statement
+    // see the post-SET values. Remove all old variable.* entries
+    // (replaced), then insert the new map contents.
+    let prefix = format!("{variable}.");
+    out_row.retain(|k, _| !k.starts_with(&prefix));
+    if let Value::Map(map) = map_val {
+        for (k, v) in map {
+            out_row.insert(format!("{variable}.{k}"), v.clone());
+        }
+    }
+    Ok(None)
+}
+
+/// `SET variable += map` on a node: the keys of the map are written, the
+/// properties it does not name are left as they are. Returns what refused
+/// the write, if anything did.
+fn merge_node_properties_item(
+    (variable, node_id): (&str, NodeId),
+    map_val: &Value,
+    out_row: &mut Row,
+    ctx: &mut ExecutionContext<'_>,
+) -> Result<Option<ExecutionError>, ExecutionError> {
+    // The node as the statement leaves it so far, with earlier
+    // property deltas still pending.
+    let Some((record, stored_bytes)) = ctx.mvcc_node_post_state_sized(ctx.shard_id, node_id)?
+    else {
+        return Ok(None);
+    };
+    let (label, label_schema) = ctx.record_type(&record)?;
+    let Value::Map(map) = map_val else {
+        return Ok(None);
+    };
+    let refused = map_violation(label_schema.as_ref(), &label, map);
+    if refused.is_some() {
+        return Ok(refused);
+    }
+    register_stored_ids(label_schema.as_ref(), map, ctx)?;
+    if ctx.indexes_record(&record)? {
+        let mut after = record.clone();
+        for (name, v) in map {
+            let by_name = stored_by_name(label_schema.as_ref(), name);
+            store_node_property(&mut after, name, v.clone(), by_name, ctx)?;
+        }
+        let changed: Vec<&str> = map.keys().map(String::as_str).collect();
+        ctx.index_record_changed(node_id, &record, &after, &changed)?;
+    }
+    let changes: Vec<(&str, Value, bool)> = map
+        .iter()
+        .map(|(name, v)| {
+            (
+                name.as_str(),
+                v.clone(),
+                stored_by_name(label_schema.as_ref(), name),
+            )
+        })
+        .collect();
+    write_property_changes(ctx, node_id, &record, stored_bytes, &changes)?;
+
+    // Update out_row so RETURN clauses see the merged values.
+    // MergeProperties adds/overwrites; existing untouched props stay.
+    for (k, v) in map {
+        out_row.insert(format!("{variable}.{k}"), v.clone());
+    }
+    Ok(None)
+}
+
+/// `SET variable:label` on a node the row binds.
+fn add_label_item(
+    variable: &str,
+    label: &str,
+    out_row: &mut Row,
+    ctx: &mut ExecutionContext<'_>,
+) -> Result<(), ExecutionError> {
+    let Some(node_id) = row_node_id(out_row, variable).map(NodeId::from_raw) else {
+        return Ok(());
+    };
+    if let Some(mut record) = ctx.mvcc_get_node(ctx.shard_id, node_id)? {
+        let labels_before = record.labels.clone();
+        let added = ctx.bind_label(label)?;
+        record.add_label(added);
+        // The labels the node then stores, and the indexes of
+        // every label it then carries.
+        ctx.relabel(&mut record, &labels_before, None)?;
+        ctx.note_labels_before(node_id, &labels_before)?;
+        ctx.stat_labels_changed(&labels_before, &record.labels)?;
+        ctx.index_labels_changed(node_id, None, &labels_before, &record)?;
+        ctx.write_stats.labels_added += 1;
+
+        ctx.mvcc_put_node(ctx.shard_id, node_id, &record)?;
+
+        refresh_label_columns(out_row, variable, &record, ctx)?;
+    }
+    Ok(())
+}
+
+/// A relationship a row's items change, as it was before the first of them.
+struct EdgeBefore {
+    edge_type: String,
+    src: NodeId,
+    tgt: NodeId,
+    /// Which version, for a relationship of a temporal type.
+    valid_from: Option<i64>,
+    props: std::collections::BTreeMap<String, Value>,
+}
+
+impl EdgeBefore {
+    /// The relationship of `edge_type` that `variable` binds in `row`; `None`
+    /// when the row does not say which one it is.
+    fn read(
+        row: &Row,
+        variable: &str,
+        edge_type: &str,
+        ctx: &mut ExecutionContext<'_>,
+    ) -> Result<Option<Self>, ExecutionError> {
+        let (Some(src), Some(tgt)) = (
+            row_node_id(row, &format!("{variable}.__src__")).map(NodeId::from_raw),
+            row_node_id(row, &format!("{variable}.__tgt__")).map(NodeId::from_raw),
+        ) else {
+            return Ok(None);
+        };
+        let valid_from = if lookup_edge_type_temporal(edge_type, ctx)? {
+            match row.get(&format!("{variable}.valid_from")) {
+                Some(Value::Int(us)) => Some(*us),
+                _ => return Ok(None),
+            }
+        } else {
+            None
+        };
+        let props = named_edge_props((edge_type, src, tgt, valid_from), ctx)?;
+        Ok(Some(Self {
+            edge_type: edge_type.to_string(),
+            src,
+            tgt,
+            valid_from,
+            props,
+        }))
+    }
+
+    /// Fire the BEFORE COMMIT UPDATE triggers of the relationship's type.
+    fn fire_update(&self, ctx: &mut ExecutionContext<'_>) -> Result<(), ExecutionError> {
+        let target = TriggerTargetSchema::edge_type(&self.edge_type).index_key_segment();
+        let matched = ctx.lookup_matching_triggers(&target, "u")?;
+        if matched.is_empty() {
+            return Ok(());
+        }
+        let edge = (self.edge_type.as_str(), self.src, self.tgt, self.valid_from);
+        let after = named_edge_props(edge, ctx)?;
+        let params = trigger_params_for_edge_update(
+            &self.edge_type,
+            self.src,
+            self.tgt,
+            &self.props,
+            &after,
+        );
+        fire_before_commit_triggers(&matched, &params, ctx)
+    }
+}
+
+/// The properties of a relationship by name, none when it stores none.
+fn named_edge_props(
+    (edge_type, src, tgt, valid_from): (&str, NodeId, NodeId, Option<i64>),
+    ctx: &mut ExecutionContext<'_>,
+) -> Result<std::collections::BTreeMap<String, Value>, ExecutionError> {
+    let stored = ctx.mvcc_get_edge_props_either(edge_type, src, tgt, valid_from)?;
+    Ok(stored
+        .map(|props| decode_edgeprop_map_into_named(&props, ctx))
+        .unwrap_or_default())
 }
 
 /// RETYPE NODE: give each node bound to `variable` the type `label`, keeping
@@ -18486,368 +18221,445 @@ fn execute_remove(
     items: &[crate::plan::RemoveItem],
     ctx: &mut ExecutionContext<'_>,
 ) -> Result<Vec<Row>, ExecutionError> {
-    // REMOVE on a temporal node is a *new version* — the same close+open
-    // path as a temporal SET. Removing a property
-    // / label is a state change that must be visible as a new version in
-    // the bitemporal record, not a silent in-place mutation of the
-    // matched historical row.
-    //
-    // Rules:
-    //   * REMOVE `n.valid_from` / `n.valid_to` → REJECT. These are the
-    //     bitemporal axis fields; close-current is done via
-    //     `SET n.valid_to = …`, not REMOVE.
-    //   * REMOVE `n.__ingestion_ts__` / `n.__deleted__` → REJECT.
-    //     Engine-managed system fields.
-    //   * REMOVE `n.<other_prop>` → close current + open new with the
-    //     property absent in the new record.
-    //   * REMOVE `n:Label` → close current + open new with the label
-    //     dropped.
-    //   * REMOVE `n.<path.to.nested>` (PropertyPath) → close current + open
-    //     new, with the path removed by a DocDelta applied in memory to
-    //     the new record (the merge-operand path is keyed on the
-    //     non-temporal key).
     for row in input_rows {
         refuse_key_changes_in_remove(row, items, ctx)?;
     }
-    let mut temporal_remove_vars: std::collections::HashSet<(usize, String)> =
-        std::collections::HashSet::new();
-    for (row_idx, row) in input_rows.iter().enumerate() {
-        for item in items {
-            let var = match item {
-                crate::plan::RemoveItem::Property { variable, .. }
-                | crate::plan::RemoveItem::PropertyPath { variable, .. }
-                | crate::plan::RemoveItem::Label { variable, .. } => variable,
-            };
-            if !matches!(row.get(var), Some(Value::Int(_))) {
-                continue;
-            }
-            let Some(Value::String(primary)) = row.get(&format!("{var}.__label__")) else {
-                continue;
-            };
-            let is_temporal = ctx
-                .load_current_label_schema(primary)
-                .ok()
-                .flatten()
-                .is_some_and(|s| s.temporal);
-            if !is_temporal {
-                continue;
-            }
-            match item {
-                crate::plan::RemoveItem::Property { property, .. } => {
-                    if property == "valid_from" || property == "valid_to" {
-                        return Err(ExecutionError::Unsupported(format!(
-                            "REMOVE {var}.{property} is rejected on temporal label \
-                             '{primary}': bitemporal axis fields are engine-managed. \
-                             Use `SET {var}.valid_to = …` to close the current version."
-                        )));
-                    }
-                    if property == "__ingestion_ts__" || property == "__deleted__" {
-                        return Err(ExecutionError::Unsupported(format!(
-                            "REMOVE {var}.{property} is rejected on temporal label \
-                             '{primary}': '{property}' is an engine-managed system field."
-                        )));
-                    }
-                    temporal_remove_vars.insert((row_idx, var.clone()));
-                }
-                crate::plan::RemoveItem::PropertyPath { .. } => {
-                    // Classify; the delta is built and
-                    // applied to `new_record` in the close+open block.
-                    temporal_remove_vars.insert((row_idx, var.clone()));
-                }
-                crate::plan::RemoveItem::Label { .. } => {
-                    temporal_remove_vars.insert((row_idx, var.clone()));
-                }
-            }
-        }
-    }
+    let versioned = versioned_in_remove(input_rows, items, ctx)?;
 
     let mut results = Vec::new();
-
     for (row_idx, row) in input_rows.iter().enumerate() {
         let mut out_row = row.clone();
+        // The items a temporal node's new version took; the rest are applied
+        // to the nodes and relationships in place.
+        let mut taken = std::collections::HashSet::new();
+        let vars = versioned_vars(&versioned, row_idx);
+        remove_in_new_versions(&vars, items, &mut out_row, &mut taken, ctx)?;
 
-        // Close+open processing for temporal nodes whose REMOVE pre-scan
-        // classified as new-version. Mirrors the temporal SET block — same
-        // shape, same invariants. Items
-        // applied here are recorded in `processed_temporal_items` so the
-        // standard REMOVE loop below skips them on this row.
-        let mut processed_temporal_items: std::collections::HashSet<usize> =
-            std::collections::HashSet::new();
-        let temporal_remove_vars_for_row: Vec<String> = temporal_remove_vars
-            .iter()
-            .filter(|(idx, _)| *idx == row_idx)
-            .map(|(_, v)| v.clone())
-            .collect();
-        if !temporal_remove_vars_for_row.is_empty() {
-            let now_us = current_hlc_us() as i64;
-            for var in &temporal_remove_vars_for_row {
-                let node_id = match out_row.get(var) {
-                    Some(Value::Int(id)) => NodeId::from_raw(*id as u64),
-                    _ => continue,
-                };
-                let current_valid_from = match out_row.get(&format!("{var}.valid_from")) {
-                    Some(Value::Int(ms)) => *ms,
-                    Some(Value::Timestamp(ms)) => *ms,
-                    _ => {
-                        return Err(ExecutionError::Unsupported(format!(
-                            "temporal REMOVE on `{var}`: matched row is missing \
-                             `{var}.valid_from` (planner must surface valid_from on \
-                             every temporal node materialised for mutation)"
-                        )));
-                    }
-                };
-                // Opens at the statement's NOW, as the temporal SET does.
-                let new_valid_from = if ctx.valid_now > current_valid_from {
-                    ctx.valid_now
-                } else {
-                    current_valid_from + 1
-                };
-                let mut closing_record = ctx
-                    .mvcc_get_node_temporal(ctx.shard_id, node_id, current_valid_from)?
-                    .ok_or_else(|| {
-                        ExecutionError::Unsupported(format!(
-                            "temporal REMOVE on `{var}`: matched version record not \
-                             found at (node_id={node_id}, valid_from={current_valid_from})"
-                        ))
-                    })?;
-                let mut new_record = closing_record.clone();
-                let (_, remove_label_schema) = ctx.record_type(&closing_record)?;
-
-                for (item_idx, item) in items.iter().enumerate() {
-                    let item_var = match item {
-                        crate::plan::RemoveItem::Property { variable, .. }
-                        | crate::plan::RemoveItem::PropertyPath { variable, .. }
-                        | crate::plan::RemoveItem::Label { variable, .. } => variable.as_str(),
-                    };
-                    if item_var != var.as_str() {
-                        continue;
-                    }
-                    match item {
-                        crate::plan::RemoveItem::Property { property, .. } => {
-                            remove_node_property(&mut new_record, property, ctx.interner);
-                            ctx.write_stats.properties_removed += 1;
-                        }
-                        crate::plan::RemoveItem::Label { label, .. } => {
-                            // A label without an identity is on no node.
-                            if let Some(removed) = ctx.label_id(label)? {
-                                let before = new_record.labels.clone();
-                                new_record.remove_label(removed);
-                                ctx.relabel(&mut new_record, &before, Some(removed))?;
-                            }
-                            ctx.write_stats.labels_removed += 1;
-                        }
-                        crate::plan::RemoveItem::PropertyPath { path, .. } => {
-                            // Nested REMOVE on temporal —
-                            // build DeletePath DocDelta, apply in-memory.
-                            if path.is_empty() {
-                                return Err(ExecutionError::Unsupported(format!(
-                                    "REMOVE on temporal node `{var}`: empty property path"
-                                )));
-                            }
-                            if path.len() == 1 {
-                                remove_node_property(&mut new_record, &path[0], ctx.interner);
-                            } else if let Some((target, sub_path)) =
-                                removal_target(remove_label_schema.as_ref(), path, ctx.interner)
-                            {
-                                // A name with no binding is on no record:
-                                // nothing to remove, and nothing registered.
-                                let delta =
-                                    coordinode_core::graph::doc_delta::DocDelta::DeletePath {
-                                        target,
-                                        path: sub_path,
-                                    };
-                                apply_judged(
-                                    remove_label_schema.as_ref(),
-                                    path,
-                                    &mut new_record,
-                                    ctx.interner,
-                                    delta,
-                                )?;
-                            }
-                            ctx.write_stats.properties_removed += 1;
-                        }
-                    }
-                    processed_temporal_items.insert(item_idx);
-                }
-
-                let [vf_fid, vt_fid, its_fid] = temporal_field_ids(ctx)?;
-                new_record.set(vf_fid, Value::Int(new_valid_from));
-                new_record.props.remove(&vt_fid);
-                new_record.set(its_fid, Value::Int(now_us));
-
-                ctx.close_temporal_version(
-                    node_id,
-                    current_valid_from,
-                    &mut closing_record,
-                    new_valid_from,
-                )?;
-                ctx.open_temporal_version(node_id, new_valid_from, &new_record)?;
-                // One new version ROW (row-count semantics, same as the SET
-                // close-current + open-new path).
-                ctx.stat_node_created(&new_record)?;
-
-                // Surface the new version's valid_from on out_row so any
-                // downstream RETURN sees the latest version, symmetric with
-                // the temporal SET path.
-                out_row.insert(format!("{var}.valid_from"), Value::Int(new_valid_from));
-                if new_record.labels != closing_record.labels {
-                    refresh_label_columns(&mut out_row, var, &new_record, ctx)?;
-                }
-            }
-        }
-
-        // Snapshot pre-mutation node state for UPDATE trigger firing —
-        // REMOVE is symmetric with SET: it mutates the node, so a registered
-        // UPDATE trigger must observe the change. Use schema_peek_node to
-        // avoid consuming pending merge_node_deltas (same rule as SET).
-        let mut update_snapshots: std::collections::HashMap<
-            NodeId,
-            (Vec<String>, std::collections::BTreeMap<String, Value>),
-        > = std::collections::HashMap::new();
+        let mut before = NodesBefore::new();
         for item in items {
-            let variable = match item {
-                crate::plan::RemoveItem::Property { variable, .. }
-                | crate::plan::RemoveItem::PropertyPath { variable, .. }
-                | crate::plan::RemoveItem::Label { variable, .. } => variable,
-            };
-            let node_id = match out_row.get(variable) {
-                Some(Value::Int(id)) => NodeId::from_raw(*id as u64),
-                _ => continue,
-            };
-            if update_snapshots.contains_key(&node_id) {
-                continue;
-            }
-            if let Some(record) = ctx.schema_peek_node_typed(ctx.shard_id, node_id)? {
-                update_snapshots.insert(node_id, snapshot_node_record(&record, ctx)?);
-            }
+            note_node_before(&out_row, item.variable(), &mut before, ctx)?;
         }
-
         for (item_idx, item) in items.iter().enumerate() {
-            if processed_temporal_items.contains(&item_idx) {
+            if taken.contains(&item_idx) {
                 continue;
             }
             match item {
                 crate::plan::RemoveItem::Property { variable, property } => {
-                    // A relationship binding carries its type, as for SET.
-                    if let Some(Value::String(edge_type)) = out_row.get(variable).cloned() {
-                        remove_edge_property(variable, &edge_type, property, &mut out_row, ctx)?;
-                        out_row.remove(&format!("{variable}.{property}"));
-                        continue;
-                    }
-                    let node_id = match out_row.get(variable) {
-                        Some(Value::Int(id)) => NodeId::from_raw(*id as u64),
-                        _ => continue,
-                    };
-
-                    if let Some(mut record) = ctx.mvcc_get_node(ctx.shard_id, node_id)? {
-                        let stored = ctx
-                            .interner
-                            .lookup(property)
-                            .is_some_and(|field_id| record.props.contains_key(&field_id))
-                            || record.get_extra(property).is_some();
-                        if stored {
-                            // The node's index entries move to the property's
-                            // absence: the old value's entry goes, and an
-                            // index that keeps missing values gets one.
-                            ctx.index_property_changed(node_id, &record, property, None)?;
-                            remove_node_property(&mut record, property, ctx.interner);
-                            ctx.write_stats.properties_removed += 1;
-                        }
-
-                        ctx.mvcc_put_node(ctx.shard_id, node_id, &record)?;
-                    }
-
-                    out_row.remove(&format!("{variable}.{property}"));
+                    remove_property_item(variable, property, &mut out_row, ctx)?;
                 }
                 crate::plan::RemoveItem::PropertyPath { variable, path } => {
-                    let node_id = match out_row.get(variable) {
-                        Some(Value::Int(id)) => NodeId::from_raw(*id as u64),
-                        _ => continue,
-                    };
-
-                    // O(1) delete via merge operand; the schema says where the
-                    // root is stored. A name with no binding is on no record,
-                    // so there is nothing to delete and nothing is registered.
-                    let label_schema = match ctx.schema_label_for_node(ctx.shard_id, node_id)? {
-                        Some(label) => ctx.load_current_label_schema(&label)?,
-                        None => None,
-                    };
-                    if let Some((target, sub_path)) =
-                        removal_target(label_schema.as_ref(), path, ctx.interner)
-                    {
-                        let delta = coordinode_core::graph::doc_delta::DocDelta::DeletePath {
-                            target,
-                            path: sub_path,
-                        };
-                        stage_judged(ctx, node_id, label_schema.as_ref(), path, delta)?;
-                    }
-                    ctx.write_stats.properties_removed += 1;
-
-                    let path_str = path.join(".");
-                    out_row.remove(&format!("{variable}.{path_str}"));
+                    remove_property_path_item(variable, path, &mut out_row, ctx)?;
                 }
                 crate::plan::RemoveItem::Label { variable, label } => {
-                    let node_id = match out_row.get(variable) {
-                        Some(Value::Int(id)) => NodeId::from_raw(*id as u64),
-                        _ => continue,
-                    };
-
-                    if let Some(mut record) = ctx.mvcc_get_node(ctx.shard_id, node_id)? {
-                        // A label without an identity is on no node.
-                        let Some(removed) = ctx.label_id(label)? else {
-                            ctx.write_stats.labels_removed += 1;
-                            continue;
-                        };
-                        let labels_before = record.labels.clone();
-                        record.remove_label(removed);
-                        // A type label cannot be removed from under its node,
-                        // nor a label the type implies; the node leaves the
-                        // removed label's indexes.
-                        ctx.relabel(&mut record, &labels_before, Some(removed))?;
-                        ctx.note_labels_before(node_id, &labels_before)?;
-                        ctx.stat_labels_changed(&labels_before, &record.labels)?;
-                        ctx.index_labels_changed(node_id, None, &labels_before, &record)?;
-                        ctx.write_stats.labels_removed += 1;
-
-                        ctx.mvcc_put_node(ctx.shard_id, node_id, &record)?;
-
-                        refresh_label_columns(&mut out_row, variable, &record, ctx)?;
-                    }
+                    remove_label_item(variable, label, &mut out_row, ctx)?;
                 }
             }
         }
-
-        // After all REMOVE items applied, fire UPDATE triggers once per
-        // touched node. The trigger registration uses the PRE-mutation
-        // labels: REMOVE n:Label can shrink the label set, but a trigger
-        // registered on the removed label should still observe the change
-        // (it's the last firing window before the label is gone).
-        // Same probe-before-materialise rule as `execute_update`.
-        for (node_id, (pre_labels, before_props)) in &update_snapshots {
-            let mut all_matched: Vec<coordinode_core::schema::triggers::TriggerSchema> = Vec::new();
-            for label in pre_labels {
-                let target_segment =
-                    coordinode_core::schema::triggers::TriggerTargetSchema::label(label.clone())
-                        .index_key_segment();
-                let matched = ctx.lookup_matching_triggers(&target_segment, "u")?;
-                all_matched.extend(matched);
-            }
-            if all_matched.is_empty() {
-                continue;
-            }
-            let Some(post_record) = ctx.mvcc_get_node(ctx.shard_id, *node_id)? else {
-                continue;
-            };
-            let (_post_labels, after_props) = snapshot_node_record(&post_record, ctx)?;
-            let trigger_params =
-                trigger_params_for_node_update(*node_id, before_props, &after_props);
-            fire_before_commit_triggers(&all_matched, &trigger_params, ctx)?;
-        }
+        fire_node_updates(&before, ctx)?;
 
         results.push(out_row);
     }
-
     Ok(results)
+}
+
+/// The temporal nodes REMOVE changes, as row number and variable. Removing a
+/// property, a nested path or a label from one is a state change, which the
+/// timeline keeps: the matched version is closed and a new one opened, never
+/// rewritten in place. The fields the engine keeps on every version cannot be
+/// removed: a version is closed by `SET n.valid_to`.
+fn versioned_in_remove(
+    input_rows: &[Row],
+    items: &[crate::plan::RemoveItem],
+    ctx: &mut ExecutionContext<'_>,
+) -> Result<std::collections::HashSet<(usize, String)>, ExecutionError> {
+    let mut versioned = std::collections::HashSet::new();
+    for (row_idx, row) in input_rows.iter().enumerate() {
+        for item in items {
+            let var = item.variable();
+            let Some(primary) = bound_temporal_type(row, var, ctx) else {
+                continue;
+            };
+            if let crate::plan::RemoveItem::Property { property, .. } = item {
+                if property == "valid_from" || property == "valid_to" {
+                    return Err(ExecutionError::Unsupported(format!(
+                        "REMOVE {var}.{property} is rejected on temporal label \
+                             '{primary}': bitemporal axis fields are engine-managed. \
+                             Use `SET {var}.valid_to = …` to close the current version."
+                    )));
+                }
+                if property == "__ingestion_ts__" || property == "__deleted__" {
+                    return Err(ExecutionError::Unsupported(format!(
+                        "REMOVE {var}.{property} is rejected on temporal label \
+                             '{primary}': '{property}' is an engine-managed system field."
+                    )));
+                }
+            }
+            versioned.insert((row_idx, var.to_string()));
+        }
+    }
+
+    Ok(versioned)
+}
+
+/// Apply to each temporal node `vars` bind in `out_row` the items naming it:
+/// the version the row matched is closed and one without what they remove is
+/// opened after it. Their indexes go to `taken`.
+fn remove_in_new_versions(
+    vars: &[&str],
+    items: &[crate::plan::RemoveItem],
+    out_row: &mut Row,
+    taken: &mut std::collections::HashSet<usize>,
+    ctx: &mut ExecutionContext<'_>,
+) -> Result<(), ExecutionError> {
+    if vars.is_empty() {
+        return Ok(());
+    }
+    let now_us = current_hlc_us() as i64;
+    for &var in vars {
+        let Some(mut matched) = MatchedVersion::read("REMOVE", var, out_row, ctx)? else {
+            continue;
+        };
+        let mut next = matched.record.clone();
+        let (_, schema) = ctx.record_type(&matched.record)?;
+        for (item_idx, item) in items.iter().enumerate() {
+            if item.variable() == var {
+                remove_from_version(item, schema.as_ref(), &mut next, ctx)?;
+                taken.insert(item_idx);
+            }
+        }
+        matched.succeed(&mut next, now_us, ctx)?;
+
+        // What the row returns is the version now current.
+        out_row.insert(format!("{var}.valid_from"), Value::Int(matched.next_from));
+        if next.labels != matched.record.labels {
+            refresh_label_columns(out_row, var, &next, ctx)?;
+        }
+    }
+    Ok(())
+}
+
+/// Take what `item` names from `record`, the new version of a temporal node
+/// whose type has `schema`.
+fn remove_from_version(
+    item: &crate::plan::RemoveItem,
+    schema: Option<&LabelSchema>,
+    record: &mut NodeRecord,
+    ctx: &mut ExecutionContext<'_>,
+) -> Result<(), ExecutionError> {
+    match item {
+        crate::plan::RemoveItem::Property { property, .. } => {
+            remove_node_property(record, property, ctx.interner);
+            ctx.write_stats.properties_removed += 1;
+        }
+        crate::plan::RemoveItem::Label { label, .. } => {
+            // A label without an identity is on no node.
+            if let Some(removed) = ctx.label_id(label)? {
+                let before = record.labels.clone();
+                record.remove_label(removed);
+                ctx.relabel(record, &before, Some(removed))?;
+            }
+            ctx.write_stats.labels_removed += 1;
+        }
+        crate::plan::RemoveItem::PropertyPath { variable, path } => {
+            if path.is_empty() {
+                return Err(ExecutionError::Unsupported(format!(
+                    "REMOVE on temporal node `{variable}`: empty property path"
+                )));
+            }
+            if path.len() == 1 {
+                remove_node_property(record, &path[0], ctx.interner);
+            } else if let Some((target, sub_path)) = removal_target(schema, path, ctx.interner) {
+                // A name with no binding is on no record:
+                // nothing to remove, and nothing registered.
+                let delta = coordinode_core::graph::doc_delta::DocDelta::DeletePath {
+                    target,
+                    path: sub_path,
+                };
+                apply_judged(schema, path, record, ctx.interner, delta)?;
+            }
+            ctx.write_stats.properties_removed += 1;
+        }
+    }
+    Ok(())
+}
+
+/// `REMOVE variable.property` on a node or a relationship the row binds.
+fn remove_property_item(
+    variable: &str,
+    property: &str,
+    out_row: &mut Row,
+    ctx: &mut ExecutionContext<'_>,
+) -> Result<(), ExecutionError> {
+    // A relationship binding carries its type, as for SET.
+    if let Some(Value::String(edge_type)) = out_row.get(variable).cloned() {
+        remove_edge_property(variable, &edge_type, property, out_row, ctx)?;
+        out_row.remove(&format!("{variable}.{property}"));
+        return Ok(());
+    }
+    let Some(node_id) = row_node_id(out_row, variable).map(NodeId::from_raw) else {
+        return Ok(());
+    };
+
+    if let Some(mut record) = ctx.mvcc_get_node(ctx.shard_id, node_id)? {
+        let stored = ctx
+            .interner
+            .lookup(property)
+            .is_some_and(|field_id| record.props.contains_key(&field_id))
+            || record.get_extra(property).is_some();
+        if stored {
+            // The node's index entries move to the property's
+            // absence: the old value's entry goes, and an
+            // index that keeps missing values gets one.
+            ctx.index_property_changed(node_id, &record, property, None)?;
+            remove_node_property(&mut record, property, ctx.interner);
+            ctx.write_stats.properties_removed += 1;
+        }
+
+        ctx.mvcc_put_node(ctx.shard_id, node_id, &record)?;
+    }
+
+    out_row.remove(&format!("{variable}.{property}"));
+    Ok(())
+}
+
+/// `REMOVE variable.path` below a property of a node the row binds.
+fn remove_property_path_item(
+    variable: &str,
+    path: &[String],
+    out_row: &mut Row,
+    ctx: &mut ExecutionContext<'_>,
+) -> Result<(), ExecutionError> {
+    let Some(node_id) = row_node_id(out_row, variable).map(NodeId::from_raw) else {
+        return Ok(());
+    };
+    // O(1) delete via merge operand; the schema says where the
+    // root is stored. A name with no binding is on no record,
+    // so there is nothing to delete and nothing is registered.
+    let (_, label_schema) = stored_node_type(node_id, ctx)?;
+    if let Some((target, sub_path)) = removal_target(label_schema.as_ref(), path, ctx.interner) {
+        let delta = coordinode_core::graph::doc_delta::DocDelta::DeletePath {
+            target,
+            path: sub_path,
+        };
+        stage_judged(ctx, node_id, label_schema.as_ref(), path, delta)?;
+    }
+    ctx.write_stats.properties_removed += 1;
+
+    let path_str = path.join(".");
+    out_row.remove(&format!("{variable}.{path_str}"));
+    Ok(())
+}
+
+/// `REMOVE variable:label` on a node the row binds.
+fn remove_label_item(
+    variable: &str,
+    label: &str,
+    out_row: &mut Row,
+    ctx: &mut ExecutionContext<'_>,
+) -> Result<(), ExecutionError> {
+    let Some(node_id) = row_node_id(out_row, variable).map(NodeId::from_raw) else {
+        return Ok(());
+    };
+    if let Some(mut record) = ctx.mvcc_get_node(ctx.shard_id, node_id)? {
+        // A label without an identity is on no node.
+        let Some(removed) = ctx.label_id(label)? else {
+            ctx.write_stats.labels_removed += 1;
+            return Ok(());
+        };
+        let labels_before = record.labels.clone();
+        record.remove_label(removed);
+        // A type label cannot be removed from under its node,
+        // nor a label the type implies; the node leaves the
+        // removed label's indexes.
+        ctx.relabel(&mut record, &labels_before, Some(removed))?;
+        ctx.note_labels_before(node_id, &labels_before)?;
+        ctx.stat_labels_changed(&labels_before, &record.labels)?;
+        ctx.index_labels_changed(node_id, None, &labels_before, &record)?;
+        ctx.write_stats.labels_removed += 1;
+
+        ctx.mvcc_put_node(ctx.shard_id, node_id, &record)?;
+
+        refresh_label_columns(out_row, variable, &record, ctx)?;
+    }
+    Ok(())
+}
+
+/// The type of the temporal node `variable` binds in `row`; `None` for a node
+/// of another type and for anything that is not a node.
+fn bound_temporal_type<'r>(
+    row: &'r Row,
+    variable: &str,
+    ctx: &mut ExecutionContext<'_>,
+) -> Option<&'r str> {
+    row_node_id(row, variable)?;
+    let Some(Value::String(primary)) = row.get(&format!("{variable}.__label__")) else {
+        return None;
+    };
+    ctx.load_current_label_schema(primary)
+        .ok()
+        .flatten()
+        .is_some_and(|s| s.temporal)
+        .then_some(primary.as_str())
+}
+
+/// The variables `versioned` names for the row `row_idx`.
+fn versioned_vars(
+    versioned: &std::collections::HashSet<(usize, String)>,
+    row_idx: usize,
+) -> Vec<&str> {
+    versioned
+        .iter()
+        .filter(|(idx, _)| *idx == row_idx)
+        .map(|(_, variable)| variable.as_str())
+        .collect()
+}
+
+/// The primary label of the stored node `node_id`, empty when it has none,
+/// with its schema. Leaves the node's pending property deltas as they are.
+fn stored_node_type(
+    node_id: NodeId,
+    ctx: &mut ExecutionContext<'_>,
+) -> Result<(String, Option<LabelSchema>), ExecutionError> {
+    match ctx.schema_label_for_node(ctx.shard_id, node_id)? {
+        Some(label) => {
+            let schema = ctx.load_current_label_schema(&label)?;
+            Ok((label, schema))
+        }
+        None => Ok((String::new(), None)),
+    }
+}
+
+/// The version of a temporal node a row matched, which a SET or a REMOVE
+/// closes to open the next one.
+struct MatchedVersion {
+    node_id: NodeId,
+    valid_from: i64,
+    /// Where the next version starts: the statement's NOW, the instant its
+    /// reads saw this version valid at, or 1 µs after this version's start
+    /// when that is at or past NOW, so this version's interval stays valid.
+    next_from: i64,
+    record: NodeRecord,
+}
+
+impl MatchedVersion {
+    /// The version of the node `var` binds in `row`, for `clause` to change;
+    /// `None` when it binds no node.
+    fn read(
+        clause: &str,
+        var: &str,
+        row: &Row,
+        ctx: &mut ExecutionContext<'_>,
+    ) -> Result<Option<Self>, ExecutionError> {
+        let Some(node_id) = row_node_id(row, var).map(NodeId::from_raw) else {
+            return Ok(None);
+        };
+        let valid_from = match row.get(&format!("{var}.valid_from")) {
+            Some(Value::Int(us) | Value::Timestamp(us)) => *us,
+            _ => {
+                return Err(ExecutionError::Unsupported(format!(
+                    "temporal {clause} on `{var}`: matched row is missing \
+                     `{var}.valid_from` (the planner must surface valid_from \
+                     on every temporal node materialised for mutation)"
+                )));
+            }
+        };
+        let record = ctx
+            .mvcc_get_node_temporal(ctx.shard_id, node_id, valid_from)?
+            .ok_or_else(|| {
+                ExecutionError::Unsupported(format!(
+                    "temporal {clause} on `{var}`: matched version record not \
+                     found at (node_id={node_id}, valid_from={valid_from})"
+                ))
+            })?;
+        let next_from = if ctx.valid_now > valid_from {
+            ctx.valid_now
+        } else {
+            valid_from + 1
+        };
+        Ok(Some(Self {
+            node_id,
+            valid_from,
+            next_from,
+            record,
+        }))
+    }
+
+    /// Close this version where `next` starts and open `next`, valid until
+    /// further notice and recorded at `now_us`.
+    fn succeed(
+        &mut self,
+        next: &mut NodeRecord,
+        now_us: i64,
+        ctx: &mut ExecutionContext<'_>,
+    ) -> Result<(), ExecutionError> {
+        let [valid_from, valid_to, ingested] = temporal_field_ids(ctx)?;
+        next.set(valid_from, Value::Int(self.next_from));
+        next.props.remove(&valid_to);
+        next.set(ingested, Value::Int(now_us));
+        ctx.close_temporal_version(
+            self.node_id,
+            self.valid_from,
+            &mut self.record,
+            self.next_from,
+        )?;
+        ctx.open_temporal_version(self.node_id, self.next_from, next)?;
+        // The statistics count stored rows, and a version is one.
+        ctx.stat_node_created(next)
+    }
+}
+
+/// The nodes a row's items change, as each was before the first of them.
+type NodesBefore = std::collections::HashMap<NodeId, NodeSnapshot>;
+
+/// Keep in `before` the node `variable` binds in `row` as it is now, unless
+/// it is kept already.
+fn note_node_before(
+    row: &Row,
+    variable: &str,
+    before: &mut NodesBefore,
+    ctx: &mut ExecutionContext<'_>,
+) -> Result<(), ExecutionError> {
+    let Some(node_id) = row_node_id(row, variable).map(NodeId::from_raw) else {
+        return Ok(());
+    };
+    if before.contains_key(&node_id) {
+        return Ok(());
+    }
+    // A read that leaves pending property deltas as they are: `mvcc_get`
+    // would turn the ones an earlier clause staged into a buffered record,
+    // which a flush without an oracle ignores, and they would be lost.
+    if let Some(record) = ctx.schema_peek_node_typed(ctx.shard_id, node_id)? {
+        before.insert(node_id, snapshot_node_record(&record, ctx)?);
+    }
+    Ok(())
+}
+
+/// Fire the BEFORE COMMIT UPDATE triggers of each node in `before`, once per
+/// node whatever number of items changed it. The labels it had before decide
+/// which: a trigger on a label the statement removed still sees the change.
+fn fire_node_updates(
+    before: &NodesBefore,
+    ctx: &mut ExecutionContext<'_>,
+) -> Result<(), ExecutionError> {
+    for (node_id, (labels, before_props)) in before {
+        let mut matched = Vec::new();
+        for label in labels {
+            let target = TriggerTargetSchema::label(label.clone()).index_key_segment();
+            matched.extend(ctx.lookup_matching_triggers(&target, "u")?);
+        }
+        // Only a node with a trigger is read again: the read turns its
+        // pending property deltas into a buffered record.
+        if matched.is_empty() {
+            continue;
+        }
+        let Some(record) = ctx.mvcc_get_node(ctx.shard_id, *node_id)? else {
+            continue;
+        };
+        let (_, after_props) = snapshot_node_record(&record, ctx)?;
+        let params = trigger_params_for_node_update(*node_id, before_props, &after_props);
+        fire_before_commit_triggers(&matched, &params, ctx)?;
+    }
+    Ok(())
 }
 
 /// DELETE: remove nodes (and optionally connected edges with DETACH).
