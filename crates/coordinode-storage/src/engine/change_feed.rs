@@ -1730,8 +1730,10 @@ fn forward_adj_key(key: &[u8]) -> Option<(&[u8], u64)> {
 }
 
 /// An edge property key `edgeprop:<type>:<source BE>:<target BE>` with its
-/// optional `:<suffix>`: the pair, and the suffix when there is one. Type
-/// names carry no ':', so the type ends at the first one.
+/// optional `:<suffix>`: the pair, and the suffix when there is one. An empty
+/// suffix is an instance too, the one its discriminator's empty value
+/// identifies: the ':' tells it from the pair's own record. Type names carry
+/// no ':', so the type ends at the first one.
 fn edgeprop_key(key: &[u8]) -> Option<(Pair<'_>, Option<&[u8]>)> {
     let rest = key.strip_prefix(b"edgeprop:")?;
     let colon = rest.iter().position(|&b| b == b':')?;
@@ -1743,7 +1745,7 @@ fn edgeprop_key(key: &[u8]) -> Option<(Pair<'_>, Option<&[u8]>)> {
     let target = u64::from_be_bytes(rest[9..17].try_into().ok()?);
     let suffix = match &rest[17..] {
         [] => None,
-        [b':', suffix @ ..] if !suffix.is_empty() => Some(suffix),
+        [b':', suffix @ ..] => Some(suffix),
         _ => return None,
     };
     Some(((edge_type, source, target), suffix))

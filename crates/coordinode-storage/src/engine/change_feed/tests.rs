@@ -498,6 +498,51 @@ fn presence_and_properties_are_told_apart() {
     );
 }
 
+/// The instance an empty discriminator value identifies is an instance: its
+/// key ends with the separator, its put and removal name it, and neither is
+/// taken for the pair's property record. A key continuing past the pair with
+/// anything else is of no known shape.
+#[test]
+fn an_instance_of_an_empty_discriminator_is_an_instance() {
+    let mut instance = pair("ASSERTS", 1, 2);
+    instance.push(b':');
+    assert_eq!(
+        edgeprop_parts(&instance),
+        Some(EdgePropParts {
+            edge_type: b"ASSERTS",
+            source: 1,
+            target: 2,
+            instance: Some(&[]),
+        })
+    );
+    for (mutation, action) in [
+        (
+            put(PartitionId::EdgeProp, instance.clone(), vec![0x90]),
+            Action::Put,
+        ),
+        (
+            delete(PartitionId::EdgeProp, instance.clone()),
+            Action::Remove,
+        ),
+    ] {
+        let unit = vec![mutation, context(Vec::new(), Vec::new(), Vec::new())];
+        assert_eq!(
+            shape(&project_unit(&unit).expect("project")),
+            vec![(
+                0,
+                action,
+                Target::RelationshipInstance(Cow::Borrowed(instance.as_slice()))
+            )]
+        );
+    }
+
+    let record = pair("ASSERTS", 1, 2);
+    assert_eq!(edgeprop_parts(&record).map(|p| p.instance), Some(None));
+    let mut unknown = record;
+    unknown.push(b'x');
+    assert_eq!(edgeprop_parts(&unknown), None);
+}
+
 /// A relationship removed and written again in one unit stands: its
 /// property tombstone is a clearing, not part of a removal.
 #[test]

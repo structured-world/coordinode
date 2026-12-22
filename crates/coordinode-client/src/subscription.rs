@@ -260,7 +260,8 @@ pub enum ChangeTarget {
     Instance {
         /// The relationship.
         relationship: Relationship,
-        /// The version or discriminator, in its key encoding.
+        /// The version or discriminator, in its key encoding; empty for the
+        /// instance an empty `STRING` or `BINARY` discriminator identifies.
         instance: Vec<u8>,
     },
     /// What a blob owner holds, by its owner key; a put's payload is the

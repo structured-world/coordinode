@@ -746,6 +746,70 @@ fn discriminated_instances_are_distinct_targets() {
     );
 }
 
+/// Instances identified by bytes are told apart by those bytes alone, the
+/// empty value included: the feed names each under its whole key, and reads
+/// on past the one whose discriminator is empty.
+#[test]
+fn an_instance_identified_by_empty_bytes_is_fed_like_any_other() {
+    use coordinode_core::graph::edge::{EdgeProperties, encode_discriminated_edgeprop_key};
+    use coordinode_core::graph::types::Value;
+    use coordinode_core::txn::write_concern::WriteConcern;
+    use coordinode_modality::{EdgeStore as _, LocalEdgeStore};
+    use coordinode_storage::engine::transaction::{CommitContext, Transaction};
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut db = open(dir.path());
+    run(
+        &mut db,
+        "CREATE EDGE TYPE CITES WITH (fact_id: BINARY NOT NULL) DISCRIMINATED BY (fact_id)",
+    );
+    run(
+        &mut db,
+        "CREATE (:Person {name: 'a'}), (:Person {name: 'b'})",
+    );
+    let (a, b) = (
+        node_id(&mut db, "Person", "a"),
+        node_id(&mut db, "Person", "b"),
+    );
+    let mut cursor = db
+        .change_cursor(&interest(Some(&[]), Some(&["CITES"])))
+        .expect("cursor");
+    let fact_ids = [Vec::new(), vec![0], vec![b':', 0xff]].map(Value::Binary);
+    let oracle = db.engine().oracle().expect("a clock");
+    // One unit each, so a unit the feed cannot read would hide the next.
+    for fact_id in &fact_ids {
+        let mut txn = Transaction::begin(db.engine(), Some(&oracle), oracle.next());
+        LocalEdgeStore
+            .put_edge_discriminated(&mut txn, "CITES", a, b, fact_id, &EdgeProperties::new())
+            .expect("put");
+        txn.commit(&CommitContext {
+            write_concern: &WriteConcern::majority(),
+            pipeline: None,
+            id_gen: None,
+        })
+        .expect("commit");
+    }
+
+    let instances: Vec<Vec<u8>> = read_all(&db, &mut cursor)
+        .iter()
+        .flat_map(|u| &u.events)
+        .filter_map(|e| match &e.target {
+            OwnedTarget::RelationshipInstance(key) => {
+                assert_eq!(e.action, Action::Put);
+                Some(key.clone())
+            }
+            OwnedTarget::RelationshipProperties(key) => {
+                panic!("an instance is not the pair's property record: {key:?}")
+            }
+            _ => None,
+        })
+        .collect();
+    let expected: Vec<Vec<u8>> = fact_ids
+        .iter()
+        .map(|fact_id| encode_discriminated_edgeprop_key("CITES", a, b, fact_id).expect("key"))
+        .collect();
+    assert_eq!(instances, expected);
+}
+
 /// A temporal node's writes are events of its versions, each named by its
 /// version key and routed by its labels; the history rows recording them
 /// add no events of their own.
