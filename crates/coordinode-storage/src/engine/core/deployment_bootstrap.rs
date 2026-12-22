@@ -52,8 +52,8 @@ const MEMBER_RANGES: [(&[u8], &[u8]); 2] = [(b"meta:", b"meta;"), (b"raft:", b"r
 /// read at the open as well, on a store whose log is a group's.
 pub(super) const CLOSURE_RANGE: (&[u8], &[u8]) = (b"\x00cl", b"\x00cm");
 
-/// A rebuild of the deployment tree at the open stops right after its
-/// clear, as a crash there would.
+/// A rebuild of the deployment tree at the open fails right after its
+/// clear.
 #[cfg(any(test, feature = "test-faults"))]
 pub static CUT_AFTER_CLEAR: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
@@ -229,6 +229,17 @@ pub(super) struct RebuildInputs<'a> {
     pub(super) next: u64,
 }
 
+/// What a rebuild still needs of the checkpoint's copy once its history is
+/// in the tree and the copy is gone.
+struct Reinstalled {
+    /// The journal entries the copy held.
+    held: TreeCoverage,
+    /// The copy's retention floor.
+    source_floor: lsm_tree::SeqNo,
+    /// How many of its versions were written.
+    versions: usize,
+}
+
 impl DeploymentRebuild {
     /// Rebuild the tree: the checkpoint copy's history at its own seqnos,
     /// the kept records, every journal entry the copy lacks at its own
@@ -241,68 +252,38 @@ impl DeploymentRebuild {
     /// tree is not cleared then. Otherwise a read or write failure, which
     /// leaves the rebuild owed.
     pub(super) fn run(self, inputs: RebuildInputs<'_>) -> StorageResult<()> {
+        let data_dir = inputs.config.data_dir();
+        let staging = data_dir.join(SOURCE_DIR);
+        // A copy a crash left behind is of no use.
+        remove_staging(&staging, inputs.footprints)?;
+        let reinstalled = self.reinstall_checkpoint(&inputs, &staging);
+        // Read to its end or not, the copy is closed and of no more use:
+        // the replay and the flush below have its room.
+        remove_staging(&staging, inputs.footprints)?;
+        let Reinstalled {
+            held,
+            source_floor,
+            versions,
+        } = reinstalled?;
+
         let RebuildInputs {
             config,
             records,
             repair,
             seqno,
             footprints,
-            repair_policy,
             entries,
             next,
+            ..
         } = inputs;
-        let data_dir = config.data_dir();
-
-        // 1. Prove the tree's state before anything changes.
-        let staging = data_dir.join(SOURCE_DIR);
-        let source = open_source(
-            config,
-            footprints,
-            repair_policy,
-            &self.checkpoint,
-            &staging,
-        )?;
-        let held = TreeCoverage::read(&source, Domain::Journal)?;
-        if let Some(refusal) = self
-            .other_deployment(&source)?
-            .or_else(|| uncovered_entry(&held, entries, (next, &[])))
-        {
-            drop(source);
-            remove_staging(&staging, footprints)?;
-            return Err(StorageError::DeploymentRecoveryRefused(refusal));
-        }
-        let source_floor = source.retention_floor();
-
-        // 2. Clear, the intent owed already.
-        for tree in [records, &source] {
-            if let Some(max) = tree.get_highest_seqno() {
-                seqno.fetch_max(max + 1);
-            }
-            if let Some(first_servable) = tree.retention_floor().checked_add(1) {
-                seqno.fetch_max(first_servable);
-            }
-        }
-        records.clear()?;
-        #[cfg(any(test, feature = "test-faults"))]
-        if CUT_AFTER_CLEAR.swap(false, std::sync::atomic::Ordering::AcqRel) {
-            return Err(StorageError::Io("cut short after the clear".into()));
-        }
-
-        // 3. The copy's history at its own seqnos, but for its coverage
-        //    record and the records of the member it was taken on, then this
-        //    member's own.
-        let mut versions = 0usize;
-        for event in tree_history(&source)? {
-            versions += usize::from(reinstall(records, event)?);
-        }
-        drop(source);
+        // This member's own records, over the checkpoint's history.
         let at = seqno.next();
         for (key, value) in &self.kept {
             records.insert(key.as_slice(), value.as_slice(), at);
         }
 
-        // 4. The entries the copy lacks, each at its own timestamp with its
-        //    marker, then the record of every entry applied.
+        // The entries the copy lacks, each at its own timestamp with its
+        // marker, then the record of every entry applied.
         let mut replayed = 0usize;
         for entry in entries {
             if held.contains(entry.index, 0) {
@@ -333,7 +314,7 @@ impl DeploymentRebuild {
             seqno.next(),
         );
 
-        // 5. On disk, then served from the copy's floor, then no longer owed.
+        // On disk, then served from the copy's floor, then no longer owed.
         flush(config, records)?;
         if source_floor < records.retention_floor() {
             records.lower_retention_floor(source_floor)?;
@@ -342,7 +323,6 @@ impl DeploymentRebuild {
         if let Some(repair) = repair {
             records.acknowledge_repair_report(repair.report.id)?;
         }
-        remove_staging(&staging, footprints)?;
         tracing::warn!(
             versions,
             replayed,
@@ -350,6 +330,65 @@ impl DeploymentRebuild {
             "the deployment's records were rebuilt from the latest checkpoint and the journal"
         );
         Ok(())
+    }
+
+    /// Copy the checkpoint's tree to `staging`, prove from the copy that the
+    /// tree can be rebuilt, then clear the tree and write the copy's history
+    /// into it. The copy is closed when this returns, and the caller removes
+    /// it, whatever this returns.
+    fn reinstall_checkpoint(
+        &self,
+        inputs: &RebuildInputs<'_>,
+        staging: &Path,
+    ) -> StorageResult<Reinstalled> {
+        let &RebuildInputs {
+            config,
+            records,
+            seqno,
+            footprints,
+            repair_policy,
+            entries,
+            next,
+            ..
+        } = inputs;
+
+        // 1. Prove the tree's state before anything changes.
+        let source = open_source(config, footprints, repair_policy, &self.checkpoint, staging)?;
+        let held = TreeCoverage::read(&source, Domain::Journal)?;
+        if let Some(refusal) = self
+            .other_deployment(&source)?
+            .or_else(|| uncovered_entry(&held, entries, (next, &[])))
+        {
+            return Err(StorageError::DeploymentRecoveryRefused(refusal));
+        }
+        let source_floor = source.retention_floor();
+
+        // 2. Clear, the intent owed already.
+        for tree in [records, &source] {
+            if let Some(max) = tree.get_highest_seqno() {
+                seqno.fetch_max(max + 1);
+            }
+            if let Some(first_servable) = tree.retention_floor().checked_add(1) {
+                seqno.fetch_max(first_servable);
+            }
+        }
+        records.clear()?;
+        #[cfg(any(test, feature = "test-faults"))]
+        if CUT_AFTER_CLEAR.swap(false, std::sync::atomic::Ordering::AcqRel) {
+            return Err(StorageError::Io("cut short after the clear".into()));
+        }
+
+        // 3. The copy's history at its own seqnos, but for its coverage
+        //    record and the records of the member it was taken on.
+        let mut versions = 0usize;
+        for event in tree_history(&source)? {
+            versions += usize::from(reinstall(records, event)?);
+        }
+        Ok(Reinstalled {
+            held,
+            source_floor,
+            versions,
+        })
     }
 
     /// Refused when the checkpoint's copy names a deployment the kept
@@ -377,7 +416,8 @@ impl DeploymentRebuild {
     }
 }
 
-/// The checkpoint's deployment tree, from a copy staged at `staging`.
+/// The checkpoint's deployment tree, from a copy staged at `staging`. The
+/// caller removes the copy, whole or cut short, whatever this returns.
 fn open_source(
     config: &StorageConfig,
     footprints: &Footprints,
@@ -385,20 +425,14 @@ fn open_source(
     checkpoint: &Path,
     staging: &Path,
 ) -> StorageResult<AnyTree> {
-    // A copy an earlier open left behind is of no use.
-    remove_staging(staging, footprints)?;
     let tree = TreeId::system(Partition::Deployment);
     let tree_dir = tree.dir();
-    // Charged file by file before it is written; a copy cut short by the
-    // limit or a failure is removed with what it charged.
-    if let Err(e) = copy_dir(
+    // Charged file by file before it is written.
+    copy_dir(
         &checkpoint.join(&tree_dir),
         &staging.join(&tree_dir),
         footprints,
-    ) {
-        remove_staging(staging, footprints)?;
-        return Err(e);
-    }
+    )?;
     let mut config = config.clone();
     config.endpoints = vec![EndpointConfig::new(
         "source",
@@ -418,8 +452,6 @@ fn open_source(
             lsm_tree::WalReplayScope::TailOnly
         )
     }) {
-        drop(source);
-        remove_staging(staging, footprints)?;
         return Err(StorageError::DeploymentRecoveryRefused(
             RebuildRefusal::CheckpointDamaged,
         ));

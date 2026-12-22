@@ -465,8 +465,10 @@ fn a_cut_short_records_rebuild_is_finished_from_the_checkpoint() {
     store.assert_whole(&engine);
 }
 
-/// A rebuild at the open cut short after its clear leaves the rebuild owed
-/// with the records it keeps; the next open finishes it.
+/// A rebuild at the open that fails after its clear leaves the rebuild owed
+/// with the records it keeps, and no copy of the checkpoint's tree; the next
+/// open finishes it. A crash at the same point removes nothing: what it
+/// leaves of the copy does not stop the next open either.
 #[test]
 fn a_rebuild_at_the_open_cut_short_is_finished_by_the_next_open() {
     let store = Checkpointed::new(true);
@@ -484,6 +486,26 @@ fn a_rebuild_at_the_open_cut_short_is_finished_by_the_next_open() {
         [TreeId::system(Partition::Deployment)],
         "the rebuild is no longer owed"
     );
+    let staging = store.primary().join("deployment-source");
+    assert!(
+        !staging.exists(),
+        "the copy of the failed rebuild was left behind"
+    );
+
+    // What a crash leaves: a file of the copy, cut short, under the name the
+    // next copy gives it.
+    let copied = tree_files(&store.checkpoint.join(records_dir()))
+        .into_keys()
+        .next()
+        .expect("a file of the checkpoint's deployment tree");
+    let left = staging.join(
+        copied
+            .strip_prefix(&store.checkpoint)
+            .expect("under the checkpoint"),
+    );
+    std::fs::create_dir_all(left.parent().expect("the file's dir")).expect("dir of the copy");
+    std::fs::write(&left, b"cut").expect("write what a crash left");
+
     let engine = open_journaled(&store.config).expect("open after the cut");
     store.assert_whole(&engine);
 }
@@ -737,6 +759,62 @@ fn a_records_copy_that_does_not_fit_the_endpoint_is_refused() {
     );
 
     let engine = open_journaled(&store.config).expect("open with room");
+    store.assert_whole(&engine);
+}
+
+/// A copy of the checkpoint's deployment tree that is made whole but does not
+/// open, the file system refusing the manifest its open writes, is removed
+/// before the open is refused: it is of no use to the next open, which makes
+/// its own, and until then would take room on the endpoint. The checkpoint
+/// and the rebuild owed stay as they were, and the next open finishes the
+/// rebuild.
+#[test]
+fn a_records_copy_that_does_not_open_is_removed() {
+    use lsm_tree::fs::{Fault, FaultFs, FaultInjector, FaultOp, FaultRule, StdFs};
+
+    let store = Checkpointed::new(true);
+    store.cut_a_records_rebuild_short();
+    let checkpoint = tree_files(&store.checkpoint);
+
+    // The copy is not made through the trees' file system, so the rule meets
+    // only the tree opened from it, once the copy is whole.
+    let faults = Arc::new(FaultInjector::new());
+    faults.arm(
+        FaultRule::new(
+            FaultOp::Write,
+            Fault::Error(lsm_tree::io::ErrorKind::StorageFull),
+        )
+        .on_path("deployment-source"),
+    );
+    let failing = store
+        .config
+        .clone()
+        .with_fs(Arc::new(FaultFs::with_injector(StdFs, faults)));
+    match open_journaled(&failing) {
+        // No endpoint has a limit here: only the rule refuses for room.
+        Err(StorageError::Engine(lsm_tree::Error::Io(e)))
+            if e.kind() == lsm_tree::io::ErrorKind::StorageFull => {}
+        Err(e) => panic!("refused for another reason: {e}"),
+        Ok(_) => panic!("opened though the copy's manifest could not be written"),
+    }
+    assert!(
+        !store.primary().join("deployment-source").exists(),
+        "the copy that did not open was left behind"
+    );
+    assert_eq!(
+        tree_files(&store.checkpoint),
+        checkpoint,
+        "the checkpoint changed"
+    );
+    assert_eq!(
+        read_rebuild_intents(&store.primary())
+            .expect("intents")
+            .trees,
+        [TreeId::system(Partition::Deployment)],
+        "the rebuild is no longer owed"
+    );
+
+    let engine = open_journaled(&store.config).expect("open once writes succeed");
     store.assert_whole(&engine);
 }
 
