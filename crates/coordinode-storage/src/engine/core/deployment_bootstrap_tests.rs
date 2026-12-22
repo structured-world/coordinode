@@ -678,20 +678,43 @@ fn a_records_copy_that_does_not_fit_the_endpoint_is_refused() {
     .expect("list")
     .expect("a checkpoint");
     let records_copy = dir_len(&latest.join(records_dir()));
-    assert!(
-        records_copy > 4 * crate::engine::footprint::OVER_LIMIT_ALLOWANCE,
-        "the copy of the deployment tree ({records_copy} bytes) must not fit the room left"
-    );
     let checkpoint = tree_files(&latest);
+    // A copy an earlier open left behind: removed right before the new copy
+    // is made and by nothing earlier in the open, so it is gone only if the
+    // refused open got as far as the copy.
+    let stale = primary.join("deployment-source").join("stale");
+    std::fs::create_dir_all(primary.join("deployment-source")).expect("dir of a stale copy");
+    std::fs::write(&stale, b"stale").expect("write a stale copy");
 
-    // Room for what the endpoint holds and a little more, not the copy.
-    let held = dir_len(&primary);
-    let mut tight = store.config.clone();
-    tight.endpoints[0] = tight.endpoints[0].clone().with_hard_limit_bytes(
-        crate::engine::config::MIN_HARD_LIMIT_BYTES
-            .max(held + crate::engine::footprint::OVER_LIMIT_ALLOWANCE),
+    // Room for the manifests the open writes before the copy, not for the
+    // copy: past what the open charges the endpoint with, the space its files
+    // are allocated, which may be well over their lengths.
+    let charged = |endpoint: &EndpointConfig| {
+        crate::engine::footprint::Footprint::open(endpoint)
+            .expect("measure the endpoint")
+            .charged()
+    };
+    let held = charged(&store.config.endpoints[0]);
+    let limit = crate::engine::config::MIN_HARD_LIMIT_BYTES
+        .max(held + crate::engine::footprint::OVER_LIMIT_ALLOWANCE);
+    assert!(
+        records_copy > 2 * (limit - held),
+        "the copy of the deployment tree ({records_copy} bytes) must not fit the room left \
+         ({held} held, limit {limit})"
     );
+    let mut tight = store.config.clone();
+    tight.endpoints[0] = tight.endpoints[0].clone().with_hard_limit_bytes(limit);
     let opened = open_journaled(&tight);
+    assert!(
+        !stale.exists(),
+        "the open was refused before the copy: {:?}",
+        opened.err()
+    );
+    let after = charged(&store.config.endpoints[0]);
+    assert!(
+        after <= limit,
+        "the refused open left {after} bytes, past the limit {limit}"
+    );
     let staged = dir_len(&primary.join("deployment-source"));
     assert!(
         staged <= crate::engine::footprint::OVER_LIMIT_ALLOWANCE,
