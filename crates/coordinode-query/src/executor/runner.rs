@@ -11129,6 +11129,9 @@ pub(crate) struct Hop {
     pub(crate) incoming: bool,
 }
 
+/// A hop after the node it was walked from.
+type SourcedHop = (u64, Hop);
+
 impl Hop {
     /// The edge's stored `(source, target)` for a hop from `from`.
     pub(crate) fn endpoints(self, from: u64) -> (u64, u64) {
@@ -11779,7 +11782,7 @@ fn rows_in_parallel(
     filters: &TraversalFilters,
     budget: &coordinode_core::budget::QueryBudget,
     ctx: &mut ExecutionContext<'_>,
-) -> Result<(Vec<Row>, Vec<(u64, Hop)>), ExecutionError> {
+) -> Result<(Vec<Row>, Vec<SourcedHop>), ExecutionError> {
     let pctx = ParallelCtx {
         engine: ctx.engine,
         interner: ctx.interner,
@@ -12082,7 +12085,7 @@ fn expand_frontier(
     params: &TraverseParams<'_>,
     ctx: &mut ExecutionContext<'_>,
     held: &mut coordinode_core::budget::MemoryCharge<'_>,
-) -> Result<Vec<(u64, Hop)>, ExecutionError> {
+) -> Result<Vec<SourcedHop>, ExecutionError> {
     let mut out = Vec::new();
     for &src_uid in to_expand {
         let src_nid = NodeId::from_raw(src_uid);
@@ -12269,7 +12272,7 @@ impl<'b> VarlenWalk<'b> {
         params: &TraverseParams<'_>,
         level: &mut coordinode_core::budget::MemoryCharge<'b>,
         ctx: &mut ExecutionContext<'_>,
-    ) -> Result<(Vec<u64>, Vec<(u64, Hop)>), ExecutionError> {
+    ) -> Result<(Vec<u64>, Vec<SourcedHop>), ExecutionError> {
         // Expand the whole depth frontier in one step. Each node expands at
         // most once across the traversal, so filter to the not-yet-expanded
         // members (in frontier order) and hand them to the frontier-level
