@@ -275,10 +275,13 @@ impl query::vector_service_server::VectorService for VectorServiceImpl {
         // directly — same mechanism used in get_node and traverse.
         // `WITH *` preserves all n.* columns through the Project so that labels
         // and properties are available in result rows (same as vector_search).
+        // DISTINCT stands before anything is computed: each neighbour is
+        // ranked, and counts towards top_k, once however many paths lead to it.
         let (dist_fn, order_dir) = metric_cypher(req.metric);
         let cypher = format!(
             "MATCH (start)-[:{edge_type}*1..{max_depth}]->(n) \
-             WHERE start = $start_id AND {dist_fn}(n.{property}, $qv) IS NOT NULL \
+             WHERE start = $start_id \
+             WITH DISTINCT * WHERE {dist_fn}(n.{property}, $qv) IS NOT NULL \
              WITH *, {dist_fn}(n.{property}, $qv) AS _dist \
              ORDER BY _dist {order_dir} \
              LIMIT {top_k} \

@@ -498,12 +498,13 @@ impl graph::graph_service_server::GraphService for GraphServiceImpl {
 
         // RETURN * copies all row columns produced by the Traverse operator, which already
         // includes `n.__label__` and all `n.<prop>` columns. An explicit `RETURN n, n.__label__`
-        // would strip all `n.*` properties via the Project operator.
+        // would strip all `n.*` properties via the Project operator. DISTINCT:
+        // the answer is nodes, each once however many paths lead to it.
         let cypher = if req.edge_type.is_empty() {
             format!(
                 "MATCH (start){arrow_left}*1..{depth}{arrow_right}(n) \
                  WHERE start = $start_id \
-                 RETURN * \
+                 RETURN DISTINCT * \
                  LIMIT {limit}"
             )
         } else {
@@ -511,7 +512,7 @@ impl graph::graph_service_server::GraphService for GraphServiceImpl {
             format!(
                 "MATCH (start){arrow_left}:{rel_type}*1..{depth}{arrow_right}(n) \
                  WHERE start = $start_id \
-                 RETURN * \
+                 RETURN DISTINCT * \
                  LIMIT {limit}"
             )
         };

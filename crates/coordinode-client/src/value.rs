@@ -53,7 +53,7 @@ pub enum Value {
 ///
 /// `rels` has one fewer entry than `nodes` on a non-empty path, and the n-th
 /// hop connects `nodes[n]` to `nodes[n + 1]`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Path {
     /// Node ids along the path, start to end.
     pub nodes: Vec<u64>,
@@ -61,9 +61,11 @@ pub struct Path {
     pub rels: Vec<PathRel>,
 }
 
-/// One relationship hop of a [`Path`]. Relationship properties are not carried;
-/// fetch them by endpoint pair when they are needed.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// One relationship hop of a [`Path`]: which stored relationship it crossed.
+/// Its properties are not carried. A type declared `DISCRIMINATED BY` keeps
+/// several relationships between one pair, so naming one takes the
+/// discriminator beside the type and the endpoints.
+#[derive(Debug, Clone, PartialEq)]
 pub struct PathRel {
     /// Relationship type.
     pub edge_type: String,
@@ -71,6 +73,10 @@ pub struct PathRel {
     pub source: u64,
     /// Target node id.
     pub target: u64,
+    /// The value of the relationship's discriminating property, in that
+    /// property's type. `None` when its type declares no discriminator of its
+    /// own; an empty value is `Some`.
+    pub discriminator: Option<Value>,
 }
 
 impl std::fmt::Display for Value {
@@ -186,12 +192,15 @@ pub(crate) fn from_proto(pv: PropertyValue) -> Result<Value, ClientError> {
             rels: p
                 .rels
                 .into_iter()
-                .map(|r| PathRel {
-                    edge_type: r.edge_type,
-                    source: r.source,
-                    target: r.target,
+                .map(|r| {
+                    Ok(PathRel {
+                        edge_type: r.edge_type,
+                        source: r.source,
+                        target: r.target,
+                        discriminator: r.discriminator.map(from_proto).transpose()?,
+                    })
                 })
-                .collect(),
+                .collect::<Result<_, ClientError>>()?,
         }),
     })
 }
@@ -261,6 +270,7 @@ pub(crate) fn to_proto(value: Value) -> PropertyValue {
                         edge_type: r.edge_type,
                         source: r.source,
                         target: r.target,
+                        discriminator: r.discriminator.map(to_proto),
                     })
                     .collect(),
             },

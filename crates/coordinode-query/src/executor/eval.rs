@@ -734,7 +734,8 @@ fn path_nodes(v: Option<&Value>) -> Value {
 }
 
 /// `relationships(p)`: the relationships along the path, in order, each a map
-/// of `{type, source, target}`.
+/// of `{type, source, target}`, with `discriminator` beside them for a
+/// relationship that has one.
 fn path_relationships(v: Option<&Value>) -> Value {
     let Some(Value::Path(p)) = v else {
         return Value::Null;
@@ -743,11 +744,15 @@ fn path_relationships(v: Option<&Value>) -> Value {
         p.rels
             .iter()
             .map(|r| {
-                Value::Map(std::collections::BTreeMap::from([
+                let mut rel = std::collections::BTreeMap::from([
                     ("type".to_string(), Value::String(r.edge_type.clone())),
                     ("source".to_string(), Value::Int(r.source as i64)),
                     ("target".to_string(), Value::Int(r.target as i64)),
-                ]))
+                ]);
+                if let Some(discriminator) = &r.discriminator {
+                    rel.insert("discriminator".to_string(), discriminator.clone());
+                }
+                Value::Map(rel)
             })
             .collect(),
     )

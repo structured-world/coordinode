@@ -569,11 +569,13 @@ fn eval_path_functions() {
                 edge_type: "KNOWS".into(),
                 source: 10,
                 target: 20,
+                discriminator: None,
             },
             PathRel {
                 edge_type: "KNOWS".into(),
                 source: 20,
                 target: 30,
+                discriminator: Some(Value::Binary(vec![])),
             },
         ],
     });
@@ -602,6 +604,8 @@ fn eval_path_functions() {
     rel1.insert("type".to_string(), Value::String("KNOWS".into()));
     rel1.insert("source".to_string(), Value::Int(20));
     rel1.insert("target".to_string(), Value::Int(30));
+    // An empty identifier is one, and a relationship without any has no key.
+    rel1.insert("discriminator".to_string(), Value::Binary(vec![]));
     assert_eq!(
         call("relationships"),
         Value::Array(vec![Value::Map(rel0), Value::Map(rel1)])

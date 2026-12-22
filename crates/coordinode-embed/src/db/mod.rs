@@ -4510,7 +4510,7 @@ impl Database {
             operations: self.operations.as_deref(),
             transactions: Some(&self.interactive),
             adaptive: self.adaptive_config.clone(),
-            dedup_varlen_targets: false,
+            dedup_varlen_targets: None,
             snapshot_ts: named_read_ts,
             valid_now,
             temporal_instants: Vec::new(),

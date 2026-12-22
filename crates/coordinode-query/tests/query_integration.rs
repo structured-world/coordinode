@@ -41,7 +41,7 @@ fn make_test_ctx<'a>(
         operations: None,
         transactions: None,
         adaptive: AdaptiveConfig::default(),
-        dedup_varlen_targets: false,
+        dedup_varlen_targets: None,
         snapshot_ts: None,
         valid_now: coordinode_query::executor::runner::wall_clock_us(),
         temporal_instants: Vec::new(),

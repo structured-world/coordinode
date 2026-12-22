@@ -484,7 +484,7 @@ fn make_ctx<'a>(
         operations: None,
         transactions: None,
         adaptive: AdaptiveConfig::default(),
-        dedup_varlen_targets: false,
+        dedup_varlen_targets: None,
         snapshot_ts: None,
         valid_now: super::wall_clock_us(),
         temporal_instants: Vec::new(),
@@ -2864,7 +2864,7 @@ fn varlen_count_distinct_dedups_multipath_targets() {
 
     // The planner detector must enable dedup for exactly this shape.
     assert!(
-        plan_allows_varlen_target_dedup(&plan.root),
+        varlen_target_dedup(&plan.root).is_some(),
         "count(DISTINCT b) over a lone var-length traverse must allow dedup"
     );
 
@@ -2921,7 +2921,7 @@ fn varlen_plain_return_keeps_path_multiplicity() {
 
     // A bare traverse (no count(DISTINCT) parent) must not allow dedup.
     assert!(
-        !plan_allows_varlen_target_dedup(&plan.root),
+        varlen_target_dedup(&plan.root).is_none(),
         "a bare traverse must not enable target dedup"
     );
 
@@ -3291,6 +3291,7 @@ fn shortest_path_direct() {
                 edge_type: "KNOWS".into(),
                 source: 1,
                 target: 2,
+                discriminator: None,
             }],
         }))
     );
@@ -3327,6 +3328,7 @@ fn shortest_path_two_hops() {
                 edge_type: "KNOWS".into(),
                 source: 1,
                 target: 3,
+                discriminator: None,
             }],
         }))
     );
@@ -5197,7 +5199,7 @@ fn mvcc_get_edge_props_leaves_no_occ_scope() {
 }
 
 #[test]
-fn mvcc_get_edge_props_temporal_tracks_25byte_key_not_short() {
+fn reading_an_edge_version_materialises_no_occ_scope() {
     // Temporal read must populate OCC with the per-version key,
     // NOT the non-temporal `(src, tgt)` key — otherwise concurrent
     // writers on a different version would falsely conflict (and
@@ -5249,7 +5251,7 @@ fn mvcc_get_edge_props_temporal_tracks_25byte_key_not_short() {
     ctx.mvcc_read_ts = oracle.next();
 
     let _ = ctx
-        .mvcc_get_edge_props_temporal("REL", src, tgt, 5000)
+        .mvcc_get_edge_instance("REL", src, tgt, &EdgeInstance::StartingAt(5000))
         .expect("get")
         .expect("Some");
 
@@ -5348,10 +5350,10 @@ fn mvcc_get_edge_props_decode_error_surfaces() {
 }
 
 #[test]
-fn mvcc_delete_edge_props_either_dispatches_on_temporal_flag() {
-    // delete_edge_props_either must tombstone exactly the keyed
-    // version. The non-temporal-key write at (src, tgt) survives
-    // when we delete temporally at (src, tgt, vf), and vice versa.
+fn mvcc_delete_edge_instance_deletes_the_one_it_names() {
+    // Deleting one instance must tombstone exactly its key: the record at
+    // the pair's own key, and the version of another start or the edge of
+    // another discriminator, survive.
     let dir = tempfile::tempdir().expect("tempdir");
     let oracle = std::sync::Arc::new(TimestampOracle::resume_from(Timestamp::from_raw(100)));
     let engine = StorageEngine::open_with_oracle(
@@ -5373,42 +5375,43 @@ fn mvcc_delete_edge_props_either_dispatches_on_temporal_flag() {
     let tgt = NodeId::from_raw(2);
     let payload: Vec<(u32, Value)> = vec![(0, Value::Int(42))];
 
-    // Seed BOTH the non-temporal AND a temporal version at vf=5000.
+    let deleted = EdgeInstance::StartingAt(5000);
+    let kept = [
+        EdgeInstance::Sole,
+        EdgeInstance::StartingAt(5001),
+        EdgeInstance::IdentifiedBy(Value::Binary(vec![])),
+    ];
     {
         let mut ctx = make_ctx(&engine, &mut interner, &allocator);
         ctx.mvcc_oracle = Some(&oracle);
         ctx.mvcc_read_ts = oracle.next();
         ctx.write_concern = coordinode_core::txn::write_concern::WriteConcern::w0();
-        ctx.mvcc_put_edge_props_either("REL", src, tgt, None, &payload)
-            .expect("put non-temporal");
-        ctx.mvcc_put_edge_props_either("REL", src, tgt, Some(5000), &payload)
-            .expect("put temporal");
+        for instance in kept.iter().chain([&deleted]) {
+            ctx.mvcc_put_edge_instance("REL", src, tgt, instance, &payload)
+                .expect("put");
+        }
         ctx.mvcc_flush().expect("flush seed");
     }
-    // Delete only the temporal version.
     {
         let mut ctx = make_ctx(&engine, &mut interner, &allocator);
         ctx.mvcc_oracle = Some(&oracle);
         ctx.mvcc_read_ts = oracle.next();
         ctx.write_concern = coordinode_core::txn::write_concern::WriteConcern::w0();
-        ctx.mvcc_delete_edge_props_either("REL", src, tgt, Some(5000))
-            .expect("delete temporal");
+        ctx.mvcc_delete_edge_instance("REL", src, tgt, &deleted)
+            .expect("delete");
         ctx.mvcc_flush().expect("flush delete");
     }
-    // Verify: temporal v gone; non-temporal still readable.
     let mut ctx = make_ctx(&engine, &mut interner, &allocator);
-    assert!(
-        ctx.mvcc_get_edge_props_either("REL", src, tgt, Some(5000))
-            .expect("read temporal")
-            .is_none(),
-        "temporal version must be tombstoned",
-    );
-    assert!(
-        ctx.mvcc_get_edge_props_either("REL", src, tgt, None)
-            .expect("read non-temporal")
-            .is_some(),
-        "non-temporal key must remain — delete_either dispatched on Some(vf)",
-    );
+    let gone = ctx
+        .mvcc_get_edge_instance("REL", src, tgt, &deleted)
+        .expect("read");
+    assert_eq!(gone, None, "the named one is deleted");
+    for instance in &kept {
+        let stored = ctx
+            .mvcc_get_edge_instance("REL", src, tgt, instance)
+            .expect("read");
+        assert_eq!(stored.as_ref(), Some(&payload), "{instance:?} stays");
+    }
 }
 
 #[test]

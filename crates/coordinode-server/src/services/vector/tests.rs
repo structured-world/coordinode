@@ -1120,6 +1120,64 @@ async fn hybrid_search_traversal_plus_vector_rank() {
     assert!(body.results[0].distance <= body.results[1].distance);
 }
 
+/// A neighbour several paths lead to is ranked once, so `top_k` counts
+/// neighbours: with every path a result of its own, the nearest one would take
+/// both places.
+#[tokio::test]
+async fn hybrid_search_ranks_a_neighbour_of_several_paths_once() {
+    let (svc, _dir) = test_service();
+    let start = {
+        let mut db = svc.database().write();
+        db.execute_cypher(
+            "CREATE (s:Hub {name: 's'}), (l:Hub {name: 'l'}), (r:Hub {name: 'r'}), \
+             (near:Item {name: 'near', embedding: [1.0, 0.0]}), \
+             (far:Item {name: 'far', embedding: [0.0, 1.0]}), \
+             (s)-[:LEADS]->(l), (s)-[:LEADS]->(r), (l)-[:LEADS]->(near), \
+             (r)-[:LEADS]->(near), (l)-[:LEADS]->(far)",
+        )
+        .expect("seed");
+        let rows = db
+            .execute_cypher("MATCH (s:Hub {name: 's'}) RETURN id(s) AS id")
+            .expect("the start");
+        match rows[0].get("id") {
+            Some(coordinode_core::graph::types::Value::Int(id)) => *id as u64,
+            other => panic!("an id: {other:?}"),
+        }
+    };
+
+    let found = svc
+        .hybrid_search(Request::new(query::HybridSearchRequest {
+            start_node_id: start,
+            edge_type: "LEADS".to_string(),
+            max_depth: 2,
+            vector_property: "embedding".to_string(),
+            query_vector: Some(crate::proto::common::Vector {
+                values: vec![1.0, 0.0],
+            }),
+            top_k: 2,
+            metric: 0,
+        }))
+        .await
+        .expect("hybrid search")
+        .into_inner();
+    let names: Vec<_> = found
+        .results
+        .iter()
+        .map(|result| {
+            let node = result.node.as_ref().expect("a node");
+            node.properties["name"].value.clone()
+        })
+        .collect();
+    assert_eq!(
+        names,
+        ["near", "far"].map(|name| {
+            Some(crate::proto::common::property_value::Value::StringValue(
+                name.to_string(),
+            ))
+        })
+    );
+}
+
 /// k=0 (or no results) returns empty list without error, even with HNSW index.
 #[tokio::test]
 async fn vector_search_empty_result_on_no_label_match() {

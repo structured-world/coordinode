@@ -32,8 +32,11 @@
 //! Adjacency versioning itself (tombstone markers vs. per-version
 //! posting lists) is a separate design and intentionally NOT decided here.
 
+use core::ops::ControlFlow;
+
+use coordinode_core::budget::{BudgetStop, QueryBudget};
 use coordinode_core::graph::edge::{
-    EdgeProperties, MAX_EDGEPROP_KEY_LEN, PostingList, decode_discriminated_edgeprop_key,
+    EdgeProperties, MAX_EDGEPROP_KEY_LEN, PostingList, decode_discriminator_value,
     decode_temporal_edgeprop_key, discriminated_edgeprop_key_len, edgeprop_instance_key_len,
     encode_adj_key_forward, encode_adj_key_reverse, encode_discriminated_edgeprop_key,
     encode_edge_props, encode_edgeprop_instance_key, encode_edgeprop_key,
@@ -48,8 +51,21 @@ use coordinode_storage::engine::StorageSnapshot;
 use coordinode_storage::engine::core::StorageEngine;
 use coordinode_storage::engine::partition::Partition;
 use coordinode_storage::engine::transaction::Transaction;
+use coordinode_storage::error::StorageError;
 
 use crate::error::{StoreError, StoreResult};
+
+/// Which edge of one `(type, source, target)` a property read or write
+/// addresses. The type's schema says which form its edges take.
+#[derive(Debug, Clone, PartialEq)]
+pub enum EdgeInstance {
+    /// The pair's only edge: the type declares no discriminator.
+    Sole,
+    /// The version of a temporal edge starting at this millisecond.
+    StartingAt(i64),
+    /// The edge this value of the type's discriminator identifies.
+    IdentifiedBy(Value),
+}
 
 /// Layer 4 edge store. Reads/writes the adjacency + edgeprop pair
 /// behind a typed API over a [`Transaction`]; hides merge-operator
@@ -239,9 +255,8 @@ pub trait EdgeStore {
 
     /// Enumerate every discriminated instance of `(edge_type, src, tgt)`,
     /// returning `(discriminator_value, props)` pairs sorted ascending by the
-    /// order-preserving key encoding. `discriminator_kind` is the column's
-    /// declared [`PropertyType`] (read from the edge type schema by the caller),
-    /// needed to decode the discriminator suffix.
+    /// order-preserving key encoding: [`Self::for_each_discriminated`],
+    /// collected. For a pair whose instances are known to be few.
     fn scan_discriminators(
         &self,
         txn: &Transaction,
@@ -251,47 +266,98 @@ pub trait EdgeStore {
         discriminator_kind: &PropertyType,
     ) -> StoreResult<Vec<(Value, EdgeProperties)>>;
 
+    /// Hand every discriminated instance of `(edge_type, src, tgt)` this
+    /// transaction sees, its own writes included, to `visit`: the
+    /// discriminator's value and the encoded property body, ascending by the
+    /// order-preserving key encoding, until `visit` breaks. An instance
+    /// without properties has an empty body, never none.
+    ///
+    /// `discriminator_kind` is the column's declared [`PropertyType`], read
+    /// from the edge type's schema by the caller. Each instance counts one
+    /// unit of `budget`'s work and holds its bytes while `visit` sees it.
+    ///
+    /// # Errors
+    ///
+    /// A storage failure, the budget's refusal, the first error of `visit`,
+    /// or [`StoreError::Decode`] for a stored key that holds no value of the
+    /// declared type: an instance is never passed over.
+    #[allow(clippy::too_many_arguments)]
+    fn for_each_discriminated<E>(
+        &self,
+        txn: &Transaction,
+        edge_type: &str,
+        src: NodeId,
+        tgt: NodeId,
+        discriminator_kind: &PropertyType,
+        budget: &QueryBudget,
+        visit: impl FnMut(Value, &[u8]) -> Result<ControlFlow<()>, E>,
+    ) -> Result<(), E>
+    where
+        E: From<StorageError> + From<BudgetStop> + From<StoreError>;
+
+    /// Delete the one instance `discriminator` identifies, and say whether it
+    /// was there; nothing is staged when it was not. The pair's other
+    /// instances stay. The two ends stop being neighbours only when none is
+    /// left: a concurrent writer of another instance, or a concurrent delete
+    /// of the instance this one leaves the pair adjacent by, conflicts with
+    /// this transaction instead of leaving a neighbour with no edge or an
+    /// edge with no neighbour.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::get_props_for`], or the budget's refusal.
+    fn delete_edge_discriminated(
+        &self,
+        txn: &mut Transaction,
+        edge_type: &str,
+        src: NodeId,
+        tgt: NodeId,
+        discriminator: &Value,
+        budget: &QueryBudget,
+    ) -> StoreResult<bool>;
+
     // ── Query-execution edge-property API (executor `Vec<(field_id, Value)>`
     // shape) ──────────────────────────────────────────────────────────────
     // The query layer reads/writes edge properties as a flat
     // `Vec<(interned_field_id, Value)>` (no HashMap), matching the on-disk
-    // codec. `valid_from_ms: Some(vf)` selects the per-version
-    // temporal key; `None` the non-temporal key. These own both key encoding
+    // codec. The `EdgeInstance` selects the key. These own both key encoding
     // and the value codec (Layer-4 responsibility).
 
-    /// OCC-tracked raw edge-property read: encode the key (temporal or not),
-    /// read the raw bytes joining the read-set in MVCC mode (a property a
-    /// transaction reads must be conflict-checked). Returns the raw bytes —
-    /// the query layer decodes them (it owns the diagnostic error contract),
-    /// while the store owns key encoding.
+    /// Raw edge-property read of one instance as this transaction sees it.
+    /// Returns the raw bytes: the query layer decodes them (it owns the
+    /// diagnostic error contract), while the store owns key encoding.
     fn get_props_raw_tracked(
         &self,
         txn: &mut Transaction,
         edge_type: &str,
         src: NodeId,
         tgt: NodeId,
-        valid_from_ms: Option<i64>,
+        instance: &EdgeInstance,
     ) -> StoreResult<Option<Vec<u8>>>;
 
     /// Buffer an edge-property write in executor shape (encodes value + key).
+    /// The adjacency is not touched: the edge is there already, or its writer
+    /// attaches it.
     fn put_props(
         &self,
         txn: &mut Transaction,
         edge_type: &str,
         src: NodeId,
         tgt: NodeId,
-        valid_from_ms: Option<i64>,
+        instance: &EdgeInstance,
         props: &[(u32, Value)],
     ) -> StoreResult<()>;
 
-    /// Tombstone an edge-property body (non-temporal or per-version).
+    /// Tombstone the property body of one edge of the pair. The adjacency is
+    /// not touched; an instance a discriminator identifies is its body, and
+    /// is deleted with [`Self::delete_edge_discriminated`].
     fn delete_props(
         &self,
         txn: &mut Transaction,
         edge_type: &str,
         src: NodeId,
         tgt: NodeId,
-        valid_from_ms: Option<i64>,
+        instance: &EdgeInstance,
     ) -> StoreResult<()>;
 
     /// Physically move a non-temporal edge-property body from one endpoint pair
@@ -581,18 +647,77 @@ impl LocalEdgeStore {
             .collect())
     }
 
-    /// Encode the edge-property key for `(edge_type, src, tgt)`, selecting the
-    /// per-version temporal key when `valid_from_ms` is set.
+    /// The edge-property key of `instance` of `(edge_type, src, tgt)`.
     fn edgeprop_key(
         edge_type: &str,
         src: NodeId,
         tgt: NodeId,
-        valid_from_ms: Option<i64>,
-    ) -> Vec<u8> {
-        match valid_from_ms {
-            Some(vf) => encode_temporal_edgeprop_key(edge_type, src, tgt, vf),
-            None => encode_edgeprop_key(edge_type, src, tgt),
+        instance: &EdgeInstance,
+    ) -> StoreResult<Vec<u8>> {
+        match instance {
+            EdgeInstance::Sole => Ok(encode_edgeprop_key(edge_type, src, tgt)),
+            EdgeInstance::StartingAt(valid_from) => Ok(encode_temporal_edgeprop_key(
+                edge_type,
+                src,
+                tgt,
+                *valid_from,
+            )),
+            EdgeInstance::IdentifiedBy(discriminator) => {
+                Self::discriminated_key(edge_type, src, tgt, discriminator)
+            }
         }
+    }
+
+    /// The key of the instance `discriminator` identifies, refused when no
+    /// instance can be identified by it: a value of no supported type, or one
+    /// whose complete key is longer than a key may be.
+    fn discriminated_key(
+        edge_type: &str,
+        src: NodeId,
+        tgt: NodeId,
+        discriminator: &Value,
+    ) -> StoreResult<Vec<u8>> {
+        let unsupported = || Self::unsupported_discriminator(edge_type, discriminator);
+        let len =
+            discriminated_edgeprop_key_len(edge_type, discriminator).ok_or_else(unsupported)?;
+        Self::check_key_len(edge_type, len)?;
+        encode_discriminated_edgeprop_key(edge_type, src, tgt, discriminator)
+            .ok_or_else(unsupported)
+    }
+
+    /// The first key past every instance of the pair whose keys start with
+    /// `pair_prefix`: the prefix ends in ':' and every instance key extends
+    /// it, so the next byte value bounds them.
+    fn pair_instances_end(pair_prefix: &[u8]) -> Vec<u8> {
+        let mut end = pair_prefix.to_vec();
+        if let Some(separator) = end.last_mut() {
+            *separator = b':' + 1;
+        }
+        end
+    }
+
+    /// The key of an instance of the pair other than the one at `deleted`,
+    /// whose deletion is staged, or `None` when none is left. The instances
+    /// after it are looked at first: deleting a pair's instances in key order
+    /// then reads one row each, not every tombstone staged before it.
+    fn surviving_instance(
+        txn: &Transaction,
+        pair_prefix: &[u8],
+        deleted: &[u8],
+        budget: &QueryBudget,
+    ) -> StoreResult<Option<Vec<u8>>> {
+        let end = Self::pair_instances_end(pair_prefix);
+        for (from, to) in [(deleted, end.as_slice()), (pair_prefix, deleted)] {
+            let mut found = None;
+            txn.range_for_each(Partition::EdgeProp, from, to, budget, |key, _| {
+                found = Some(key.to_vec());
+                Ok::<_, StoreError>(ControlFlow::Break(()))
+            })?;
+            if found.is_some() {
+                return Ok(found);
+            }
+        }
+        Ok(None)
     }
 
     /// Refuse an instance of `edge_type` whose key would take `len` bytes,
@@ -860,12 +985,7 @@ impl EdgeStore for LocalEdgeStore {
         discriminator: &Value,
         props: &EdgeProperties,
     ) -> StoreResult<()> {
-        let unsupported = || Self::unsupported_discriminator(edge_type, discriminator);
-        let len =
-            discriminated_edgeprop_key_len(edge_type, discriminator).ok_or_else(unsupported)?;
-        Self::check_key_len(edge_type, len)?;
-        let ep_key = encode_discriminated_edgeprop_key(edge_type, src, tgt, discriminator)
-            .ok_or_else(unsupported)?;
+        let ep_key = Self::discriminated_key(edge_type, src, tgt, discriminator)?;
         let body = Self::encode_props(props)?;
         Self::claim_endpoints_alive(txn, src, tgt);
         Self::claim_pair(
@@ -912,19 +1032,87 @@ impl EdgeStore for LocalEdgeStore {
         tgt: NodeId,
         discriminator_kind: &PropertyType,
     ) -> StoreResult<Vec<(Value, EdgeProperties)>> {
+        let budget = QueryBudget::new(u64::MAX);
+        let mut instances = Vec::new();
+        self.for_each_discriminated(
+            txn,
+            edge_type,
+            src,
+            tgt,
+            discriminator_kind,
+            &budget,
+            |discriminator, body| {
+                instances.push((discriminator, Self::decode_props(body)?));
+                Ok::<_, StoreError>(ControlFlow::Continue(()))
+            },
+        )?;
+        Ok(instances)
+    }
+
+    fn for_each_discriminated<E>(
+        &self,
+        txn: &Transaction,
+        edge_type: &str,
+        src: NodeId,
+        tgt: NodeId,
+        discriminator_kind: &PropertyType,
+        budget: &QueryBudget,
+        mut visit: impl FnMut(Value, &[u8]) -> Result<ControlFlow<()>, E>,
+    ) -> Result<(), E>
+    where
+        E: From<StorageError> + From<BudgetStop> + From<StoreError>,
+    {
         let prefix = temporal_edgeprop_pair_prefix(edge_type, src, tgt);
-        let mut rows: Vec<(Vec<u8>, Value, EdgeProperties)> = Vec::new();
-        for (key, value) in txn.base_prefix_scan(Partition::EdgeProp, &prefix)? {
-            if let Some((_, _, _, disc)) =
-                decode_discriminated_edgeprop_key(&key, discriminator_kind)
-            {
-                rows.push((key, disc, Self::decode_props(&value)?));
+        let end = Self::pair_instances_end(&prefix);
+        txn.range_for_each(Partition::EdgeProp, &prefix, &end, budget, |key, body| {
+            let discriminator =
+                decode_discriminator_value(&key[prefix.len()..], discriminator_kind).ok_or_else(
+                    || StoreError::Decode {
+                        kind: "edge discriminator",
+                        message: format!(
+                            "an instance of edge type {edge_type} is keyed by no \
+                             {discriminator_kind} value"
+                        ),
+                    },
+                )?;
+            visit(discriminator, body)
+        })
+    }
+
+    fn delete_edge_discriminated(
+        &self,
+        txn: &mut Transaction,
+        edge_type: &str,
+        src: NodeId,
+        tgt: NodeId,
+        discriminator: &Value,
+        budget: &QueryBudget,
+    ) -> StoreResult<bool> {
+        let key = Self::discriminated_key(edge_type, src, tgt, discriminator)?;
+        if !txn.read_with(Partition::EdgeProp, &key, |body| body.is_some())? {
+            return Ok(false);
+        }
+        txn.delete(Partition::EdgeProp, &key)?;
+        let prefix = temporal_edgeprop_pair_prefix(edge_type, src, tgt);
+        match Self::surviving_instance(txn, &prefix, &key, budget)? {
+            // The pair stays adjacent by this instance alone, for all this
+            // transaction knows. Two transactions deleting different
+            // instances write no common key; whichever commits last would
+            // otherwise leave the neighbour with no edge.
+            Some(survivor) => txn.protect_read(Partition::EdgeProp, &survivor),
+            None => {
+                Self::claim_pair(
+                    txn,
+                    edge_type,
+                    src,
+                    tgt,
+                    ClaimPredicate::PairInstancesComplete,
+                );
+                txn.merge_adj_remove(&encode_adj_key_forward(edge_type, src), tgt.as_raw());
+                txn.merge_adj_remove(&encode_adj_key_reverse(edge_type, tgt), src.as_raw());
             }
         }
-        // Sort by the order-preserving key so callers see discriminators in
-        // ascending value order regardless of the scan iterator's ordering.
-        rows.sort_by(|a, b| a.0.cmp(&b.0));
-        Ok(rows.into_iter().map(|(_, d, p)| (d, p)).collect())
+        Ok(true)
     }
 
     fn get_props_raw_tracked(
@@ -933,9 +1121,9 @@ impl EdgeStore for LocalEdgeStore {
         edge_type: &str,
         src: NodeId,
         tgt: NodeId,
-        valid_from_ms: Option<i64>,
+        instance: &EdgeInstance,
     ) -> StoreResult<Option<Vec<u8>>> {
-        let key = Self::edgeprop_key(edge_type, src, tgt, valid_from_ms);
+        let key = Self::edgeprop_key(edge_type, src, tgt, instance)?;
         Ok(txn.get(Partition::EdgeProp, &key)?)
     }
 
@@ -945,15 +1133,15 @@ impl EdgeStore for LocalEdgeStore {
         edge_type: &str,
         src: NodeId,
         tgt: NodeId,
-        valid_from_ms: Option<i64>,
+        instance: &EdgeInstance,
         props: &[(u32, Value)],
     ) -> StoreResult<()> {
-        let key = Self::edgeprop_key(edge_type, src, tgt, valid_from_ms);
+        let key = Self::edgeprop_key(edge_type, src, tgt, instance)?;
         let bytes = encode_edge_props(props).map_err(|e| StoreError::Decode {
             kind: "edge properties",
             message: format!("encode: {e}"),
         })?;
-        if valid_from_ms.is_some() {
+        if *instance != EdgeInstance::Sole {
             Self::claim_pair(
                 txn,
                 edge_type,
@@ -972,9 +1160,9 @@ impl EdgeStore for LocalEdgeStore {
         edge_type: &str,
         src: NodeId,
         tgt: NodeId,
-        valid_from_ms: Option<i64>,
+        instance: &EdgeInstance,
     ) -> StoreResult<()> {
-        let key = Self::edgeprop_key(edge_type, src, tgt, valid_from_ms);
+        let key = Self::edgeprop_key(edge_type, src, tgt, instance)?;
         txn.delete(Partition::EdgeProp, &key)?;
         Ok(())
     }
@@ -1059,7 +1247,19 @@ impl EdgeStore for LocalEdgeStore {
         // discriminator is appended after a separator, and the endpoint ids
         // are fixed-width, so the prefix reaches no other pair.
         let pair = encode_edgeprop_key(edge_type, src, tgt);
-        for (key, _) in txn.prefix_scan(Partition::EdgeProp, &pair)? {
+        let stored = txn.prefix_scan(Partition::EdgeProp, &pair)?;
+        // Only a pair of several instances can gain another one meanwhile,
+        // which this deletion would then not have covered.
+        if stored.iter().any(|(key, _)| key.len() > pair.len()) {
+            Self::claim_pair(
+                txn,
+                edge_type,
+                src,
+                tgt,
+                ClaimPredicate::PairInstancesComplete,
+            );
+        }
+        for (key, _) in stored {
             txn.delete(Partition::EdgeProp, &key)?;
         }
         Ok(())

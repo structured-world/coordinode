@@ -492,6 +492,67 @@ async fn session_core_streams_keyset_cursor_open_rows_end() {
     );
 }
 
+/// Two relationships of one pair, told apart by their identifiers alone, come
+/// whole where a portion of the answer ends between them: neither is lost,
+/// repeated or given the other's identifier.
+#[tokio::test]
+async fn relationships_of_one_pair_come_whole_across_a_portion_boundary() {
+    // The session's portion, after which the next one starts.
+    const PORTION: usize = 1024;
+    let ids: [&[u8]; 2] = [&[0, 0xff, 1], &[0, 0xff, 2]];
+    let database = seeded_db(0);
+    {
+        let mut db = database.write();
+        for statement in [
+            "CREATE EDGE TYPE CITES WITH (fact_id: BINARY NOT NULL, weight: INT) \
+             DISCRIMINATED BY (fact_id)",
+            "CREATE (:S), (:T)",
+        ] {
+            db.execute_cypher(statement).expect("seed");
+        }
+        for (weight, id) in ids.iter().enumerate() {
+            let params = HashMap::from([
+                ("id".to_string(), Value::Binary(id.to_vec())),
+                ("weight".to_string(), Value::Int(weight as i64)),
+            ]);
+            db.execute_cypher_with_params(
+                "MATCH (s:S), (t:T) CREATE (s)-[:CITES {fact_id: $id, weight: $weight}]->(t)",
+                params,
+            )
+            .expect("cite");
+        }
+    }
+    // Both relationships for every `i`, but for the very first row: an odd
+    // place in the answer is the second one's, and the portion ends before it.
+    let repeats = PORTION / 2 + 1;
+    let expected: Vec<Vec<Value>> = (1..=repeats)
+        .flat_map(|i| ids.map(|id| vec![Value::Int(i as i64), Value::Binary(id.to_vec())]))
+        .skip(1)
+        .collect();
+    let events = run_execute(
+        DatabaseCursorEngine::new(database),
+        &format!(
+            "UNWIND range(1, {repeats}) AS i MATCH (:S)-[r:CITES]->(:T) \
+             WITH i, r.fact_id AS id, r.weight AS weight ORDER BY i, weight SKIP 1 \
+             RETURN i, id"
+        ),
+    )
+    .await;
+
+    let mut portions = Vec::new();
+    for event in events {
+        match event {
+            SessionEvent::Rows { rows } => portions.push(rows),
+            SessionEvent::CursorOpen { columns } => assert_eq!(columns, ["i", "id"]),
+            SessionEvent::CursorEnd { .. } => {}
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+    let sizes: Vec<usize> = portions.iter().map(Vec::len).collect();
+    assert_eq!(sizes, [PORTION, 1], "the last pair is parted");
+    assert_eq!(portions.concat(), expected);
+}
+
 #[tokio::test]
 async fn session_core_streams_empty_keyset_result_without_rows() {
     let events = run_execute(

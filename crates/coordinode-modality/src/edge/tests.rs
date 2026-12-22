@@ -1000,6 +1000,292 @@ fn a_discriminator_past_the_longest_key_is_refused_unstaged() {
     );
 }
 
+/// The ends every test of one pair's instances uses.
+fn pair() -> (NodeId, NodeId) {
+    (NodeId::from_raw(10), NodeId::from_raw(20))
+}
+
+/// Commit an `ASSERTS` edge of [`pair`] for each of `ids`, its property 1
+/// numbering them.
+fn assert_edges(db: &TestDb, ids: &[&[u8]]) {
+    let (a, b) = pair();
+    db.write(|s, t| {
+        for (i, id) in ids.iter().enumerate() {
+            let id = Value::Binary(id.to_vec());
+            s.put_edge_discriminated(t, "ASSERTS", a, b, &id, &props_with(1, i as i64))
+                .expect("put");
+        }
+    });
+}
+
+/// The identifiers of the `ASSERTS` edges of [`pair`] that `t` sees.
+fn asserted(t: &Transaction) -> Vec<Vec<u8>> {
+    let (a, b) = pair();
+    LocalEdgeStore
+        .scan_discriminators(t, "ASSERTS", a, b, &PropertyType::Binary)
+        .expect("scan")
+        .into_iter()
+        .map(|(id, _)| match id {
+            Value::Binary(bytes) => bytes,
+            other => panic!("not a binary identifier: {other:?}"),
+        })
+        .collect()
+}
+
+/// Whether [`pair`] is adjacent, seen from its source and from its target.
+fn adjacent(t: &Transaction) -> (bool, bool) {
+    let (a, b) = pair();
+    let out = LocalEdgeStore.scan_neighbors_out(t, "ASSERTS", a);
+    let back = LocalEdgeStore.scan_neighbors_in(t, "ASSERTS", b);
+    (
+        out.expect("scan") == vec![b],
+        back.expect("scan") == vec![a],
+    )
+}
+
+fn delete_asserted(t: &mut Transaction, id: &[u8]) -> StoreResult<bool> {
+    let (a, b) = pair();
+    let id = Value::Binary(id.to_vec());
+    LocalEdgeStore.delete_edge_discriminated(t, "ASSERTS", a, b, &id, &QueryBudget::new(u64::MAX))
+}
+
+fn try_commit(
+    t: &mut Transaction,
+) -> Result<(), coordinode_storage::engine::transaction::CommitError> {
+    let wc = WriteConcern::majority();
+    let ctx = CommitContext {
+        write_concern: &wc,
+        pipeline: None,
+        id_gen: None,
+    };
+    t.commit(&ctx).map(|_| ())
+}
+
+/// The visit sees the transaction's own writes and deletions in the order of
+/// the identifiers, and stops where it is told to.
+#[test]
+fn instances_are_visited_in_order_with_own_writes_until_told_to_stop() {
+    let db = open();
+    let (a, b) = pair();
+    assert_edges(&db, &[&[1], &[3], &[5]]);
+
+    let mut t = db.read();
+    let staged = Value::Binary(vec![2]);
+    LocalEdgeStore
+        .put_edge_discriminated(&mut t, "ASSERTS", a, b, &staged, &props_with(1, 9))
+        .expect("stage");
+    assert!(delete_asserted(&mut t, &[3]).expect("delete"));
+    assert_eq!(asserted(&t), vec![vec![1], vec![2], vec![5]]);
+
+    let mut seen = Vec::new();
+    LocalEdgeStore
+        .for_each_discriminated(
+            &t,
+            "ASSERTS",
+            a,
+            b,
+            &PropertyType::Binary,
+            &QueryBudget::new(u64::MAX),
+            |id, _| {
+                let last = id == Value::Binary(vec![2]);
+                seen.push(id);
+                Ok::<_, StoreError>(if last {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                })
+            },
+        )
+        .expect("visit");
+    assert_eq!(seen, vec![Value::Binary(vec![1]), Value::Binary(vec![2])]);
+}
+
+/// A visit that cannot give an instance says so: over its memory, or with a
+/// key that holds no value of the declared type. It never passes one over.
+#[test]
+fn a_visit_that_cannot_give_an_instance_is_refused() {
+    let db = open();
+    let (a, b) = pair();
+    assert_edges(&db, &[&[1, 2, 3]]);
+    let t = db.read();
+    let visit = |kind: &PropertyType, budget: &QueryBudget| {
+        LocalEdgeStore.for_each_discriminated(&t, "ASSERTS", a, b, kind, budget, |_, _| {
+            Ok::<_, StoreError>(ControlFlow::Continue(()))
+        })
+    };
+    let over = visit(&PropertyType::Binary, &QueryBudget::new(1));
+    assert!(matches!(over, Err(StoreError::Budget(_))), "{over:?}");
+    let other_type = visit(&PropertyType::Int, &QueryBudget::new(u64::MAX));
+    assert!(
+        matches!(
+            other_type,
+            Err(StoreError::Decode {
+                kind: "edge discriminator",
+                ..
+            })
+        ),
+        "{other_type:?}"
+    );
+}
+
+/// Deleting one of a pair's edges leaves the others and the neighbour;
+/// deleting the last one removes the neighbour from both ends. The empty
+/// identifier is one of them like any other.
+#[test]
+fn the_neighbour_goes_with_the_last_instance_and_not_before() {
+    let db = open();
+    let mut first = [0x5a_u8; 16];
+    first[3] = 0;
+    first[4] = 0xff;
+    let mut second = first;
+    second[15] = 1;
+    assert_edges(&db, &[&first, &[], &second]);
+
+    let mut left = vec![vec![], first.to_vec(), second.to_vec()];
+    for id in [&second[..], &[]] {
+        db.write(|_, t| assert!(delete_asserted(t, id).expect("delete")));
+        left.retain(|kept| kept != id);
+        let r = db.read();
+        assert_eq!(asserted(&r), left);
+        assert_eq!(adjacent(&r), (true, true), "{left:?} remain");
+    }
+    db.write(|_, t| assert!(delete_asserted(t, &first).expect("delete")));
+    let r = db.read();
+    assert_eq!(asserted(&r), Vec::<Vec<u8>>::new());
+    assert_eq!(adjacent(&r), (false, false));
+}
+
+/// Deleting an edge that is not there, never written or deleted already,
+/// says so and changes nothing, the neighbour included.
+#[test]
+fn deleting_an_absent_instance_changes_nothing() {
+    let db = open();
+    assert_edges(&db, &[&[1, 2]]);
+    db.write(|_, t| {
+        // A prefix and an extension of the stored identifier.
+        let absent: [&[u8]; 3] = [&[], &[1], &[1, 2, 0]];
+        for absent in absent {
+            assert!(!delete_asserted(t, absent).expect("delete"), "{absent:?}");
+        }
+        assert_eq!(asserted(t), vec![vec![1, 2]]);
+        assert!(delete_asserted(t, &[1, 2]).expect("delete"));
+        assert!(!delete_asserted(t, &[1, 2]).expect("again"));
+        assert_eq!(adjacent(t), (false, false));
+    });
+    db.write(|_, t| assert!(!delete_asserted(t, &[1, 2]).expect("after the commit")));
+}
+
+/// Two transactions each delete one of a pair's last two edges, every one
+/// seeing the other's edge remain. They write no common key; were both to
+/// commit, the ends would stay neighbours with no edge between them.
+#[test]
+fn concurrent_deletes_of_the_last_two_instances_do_not_both_commit() {
+    use coordinode_storage::engine::transaction::CommitError;
+
+    let last_two: [[&[u8]; 2]; 3] = [[&[1], &[2]], [&[], &[2]], [&[2], &[]]];
+    for ids in last_two {
+        let db = open();
+        assert_edges(&db, &ids);
+        let mut one = mvcc_txn(&db.engine, &db.oracle);
+        let mut other = mvcc_txn(&db.engine, &db.oracle);
+        assert!(delete_asserted(&mut one, ids[0]).expect("delete"));
+        assert!(delete_asserted(&mut other, ids[1]).expect("delete"));
+        try_commit(&mut one).expect("the first commits");
+        let refused = try_commit(&mut other);
+        assert!(
+            matches!(refused, Err(CommitError::Conflict(_))),
+            "{refused:?}"
+        );
+        let r = db.read();
+        assert_eq!(asserted(&r), vec![ids[1].to_vec()]);
+        assert_eq!(adjacent(&r), (true, true));
+        drop(r);
+
+        // Retried, it sees that its edge is the last.
+        db.write(|_, t| assert!(delete_asserted(t, ids[1]).expect("retry")));
+        assert_eq!(adjacent(&db.read()), (false, false));
+    }
+}
+
+/// An edge written while another transaction deletes what it saw as all of
+/// the pair's edges would be left without its neighbour: one of them is
+/// refused, whether the last edge is deleted or all of them are.
+#[test]
+fn an_instance_written_under_a_deletion_of_the_last_ones_is_not_orphaned() {
+    use coordinode_storage::engine::transaction::CommitError;
+
+    let (a, b) = pair();
+    let delete_last = |t: &mut Transaction| {
+        assert!(delete_asserted(t, &[1]).expect("delete"));
+    };
+    let delete_all = |t: &mut Transaction| {
+        LocalEdgeStore
+            .delete_pair_instances(t, "ASSERTS", a, b)
+            .expect("delete all");
+        t.merge_adj_remove(&encode_adj_key_forward("ASSERTS", a), b.as_raw());
+        t.merge_adj_remove(&encode_adj_key_reverse("ASSERTS", b), a.as_raw());
+    };
+    let deletions: [&dyn Fn(&mut Transaction); 2] = [&delete_last, &delete_all];
+    for delete in deletions {
+        let db = open();
+        assert_edges(&db, &[&[1]]);
+        let mut deletes = mvcc_txn(&db.engine, &db.oracle);
+        let mut writes = mvcc_txn(&db.engine, &db.oracle);
+        delete(&mut deletes);
+        let id = Value::Binary(vec![2]);
+        LocalEdgeStore
+            .put_edge_discriminated(&mut writes, "ASSERTS", a, b, &id, &props_with(1, 2))
+            .expect("stage");
+        try_commit(&mut writes).expect("the first commits");
+        let refused = try_commit(&mut deletes);
+        assert!(
+            matches!(refused, Err(CommitError::InvariantRefused { .. })),
+            "{refused:?}"
+        );
+        let r = db.read();
+        assert_eq!(asserted(&r), vec![vec![1], vec![2]]);
+        assert_eq!(adjacent(&r), (true, true));
+    }
+}
+
+/// Changing one instance's properties leaves its siblings, and the ends'
+/// adjacency, as they were.
+#[test]
+fn properties_are_written_and_read_of_the_one_instance_named() {
+    let db = open();
+    let (a, b) = pair();
+    assert_edges(&db, &[&[], &[0]]);
+    let (empty, zero) = (
+        EdgeInstance::IdentifiedBy(Value::Binary(vec![])),
+        EdgeInstance::IdentifiedBy(Value::Binary(vec![0])),
+    );
+    db.write(|s, t| {
+        s.put_props(t, "ASSERTS", a, b, &empty, &[(1, Value::Int(7))])
+            .expect("put");
+    });
+    let mut r = db.read();
+    let mut stored = |instance: &EdgeInstance| {
+        let bytes = LocalEdgeStore
+            .get_props_raw_tracked(&mut r, "ASSERTS", a, b, instance)
+            .expect("get")?;
+        Some(coordinode_core::graph::edge::decode_edge_props(&bytes).expect("decode"))
+    };
+    assert_eq!(stored(&empty), Some(vec![(1, Value::Int(7))]));
+    assert_eq!(stored(&zero), Some(vec![(1, Value::Int(1))]));
+    assert_eq!(stored(&EdgeInstance::Sole), None, "not the pair's own key");
+    assert_eq!(adjacent(&r), (true, true));
+
+    let null = LocalEdgeStore.put_props(
+        &mut r,
+        "ASSERTS",
+        a,
+        b,
+        &EdgeInstance::IdentifiedBy(Value::Null),
+        &[],
+    );
+    assert!(matches!(null, Err(StoreError::Invariant(_))), "{null:?}");
+}
+
 /// Attaching an edge to a node that is being deleted must not commit.
 ///
 /// The two write disjoint keys: the deletion writes the node row, the

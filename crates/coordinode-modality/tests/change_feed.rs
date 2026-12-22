@@ -16,7 +16,9 @@ use coordinode_core::txn::proposal::{
 };
 use coordinode_core::txn::timestamp::{Timestamp, TimestampOracle};
 use coordinode_core::txn::write_concern::WriteConcern;
-use coordinode_modality::{EdgeStore as _, LocalEdgeStore, LocalNodeStore, NodeStore as _};
+use coordinode_modality::{
+    EdgeInstance, EdgeStore as _, LocalEdgeStore, LocalNodeStore, NodeStore as _,
+};
 use coordinode_storage::engine::change_feed::{Action, Delivery, Target, project_unit};
 use coordinode_storage::engine::core::StorageEngine;
 use coordinode_storage::engine::local_pipeline::LocalProposalPipeline;
@@ -293,7 +295,7 @@ fn relationship_writers_project_presence_and_properties_apart() {
 
     let cleared = db.unit(|t| {
         LocalEdgeStore
-            .delete_props(t, "KNOWS", id(1), id(2), None)
+            .delete_props(t, "KNOWS", id(1), id(2), &EdgeInstance::Sole)
             .expect("clear");
     });
     let actions: Vec<(Action, Target<'_>)> = project_unit(&cleared)

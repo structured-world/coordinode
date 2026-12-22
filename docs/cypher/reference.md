@@ -19,8 +19,10 @@ MATCH (a)-[:LIKES*1..3]->(b)              -- variable-length: 1 to 3 hops
 MATCH (a)-[:LIKES*]->(b)                  -- variable-length: 1 to max (capped at 10)
 MATCH (a)-[r:LIKES|RATED]->(b)            -- multiple rel types (any of)
 MATCH (a:User {email: $email})            -- inline property filter
-MATCH p = (a)-[:KNOWS]->(b)              -- path variable (currently no path functions)
+MATCH p = (a)-[:KNOWS]->(b)              -- path variable: nodes(p), relationships(p), length(p)
 ```
+
+A variable-length pattern gives one row per path, so a node several paths lead to is returned once for each of them; `DISTINCT` keeps one. A path crosses no relationship twice, though it may pass a node again, and one that returns to its start is a path like any other. See [Relationship Pattern](#relationship-pattern).
 
 #### OPTIONAL MATCH ✅
 
@@ -469,7 +471,23 @@ CREATE EDGE TYPE CITES WITH (
 - `valid_from` and `valid_to` of a `TEMPORAL` type, when declared, are each a `TIMESTAMP` or an `INT` of Unix microseconds, whichever property identifies its edges. In a type that is not `TEMPORAL` they are ordinary properties.
 - A `TEMPORAL` type that names no discriminator is identified by `valid_from`. The resolved discriminator is returned by the statement as `discriminator` and by the schema API.
 - What identifies an edge is fixed when the type is created; migration is "create new type, copy data, drop old".
-- Reading and writing edges of a type that names its own discriminator is not supported yet: a statement naming such a type is refused by name, and a statement ranging over every type (`MATCH (a)-[r]->(b)`) passes it over.
+- Edges of a type that is not `TEMPORAL` and names a discriminator are created, matched, changed and deleted one by one, whether the pattern names the type or ranges over every type:
+
+  ```cypher
+  MATCH (a:Doc {id: 1}), (b:Doc {id: 2})
+  CREATE (a)-[:CITES {fact_id: $first, page: 3}]->(b), (a)-[:CITES {fact_id: $second}]->(b)
+
+  MATCH (a:Doc {id: 1})-[r:CITES]->(b) RETURN r.fact_id, r.page       -- two rows
+  MATCH (:Doc)-[r:CITES]->(:Doc) WHERE r.fact_id = $first SET r.page = 4
+  MATCH (:Doc)-[r:CITES]->(:Doc) WHERE r.fact_id = $first DELETE r    -- the other edge stays
+  ```
+
+  - `CREATE` requires the discriminator, not null and of the declared type; without it the whole statement is refused. Creating an edge whose endpoints and discriminator are those of an existing one writes that edge anew, with the properties given, and adds no second one.
+  - `SET` and `REMOVE` never change the discriminator: an assignment to it is refused, as a map containing it is, and `SET r = {...}` keeps it. To give an edge another value, delete it and create one.
+  - The two nodes stay neighbors until the last edge between them is deleted. `DETACH DELETE` of a node deletes every edge it has.
+  - A path tells such edges apart: two of them between one pair make two paths. Each element of `relationships(p)` has the value under `discriminator`; an edge of any other type has no such key.
+  - `MERGE` and `UPSERT` of such an edge, and `CLONE NODE ... WITH EDGES`, `MERGE NODES`, `REDIRECT EDGES`, `DETACH DOCUMENT` and `ATTACH DOCUMENT` that would create or move one, are refused before they change anything.
+- A `TEMPORAL` type that names its own discriminator can be declared, but its edges cannot be written or read yet: a statement naming the type is refused, and one ranging over every type has none of them to return.
 - Non-temporal and temporal labels coexist in the same database out of the box — non-temporal pays zero per-node storage overhead.
 - The `TEMPORAL` flag is immutable: re-`CREATE` of an existing label/type is rejected. Migration path is "create new type, copy data, drop old".
 - Reserved engine-managed property names rejected at DDL time: `__ingestion_ts__`, `__src__`, `__tgt__`, `__type__`. `valid_from` and `valid_to` are user-supplied bitemporal axis fields (declarable, not reserved).
@@ -1372,6 +1390,7 @@ Case-sensitive. For case-insensitive search, use `text_match` with a text index.
 - Direction: `->` outgoing, `<-` incoming, `-` undirected
 - Multiple rel types: `-[:A|B|C]->` — matches any of A, B, C
 - Variable-length: `*1..5` — 1 to 5 hops. `*` — 1 to 10 (default max)
+- A variable-length relationship matches every path within its bounds, each giving a row of its own; within one path no relationship is crossed twice. In a densely connected graph the number of paths grows with every hop: bound the length, and use `RETURN DISTINCT b`, `count(DISTINCT b)` or `shortestPath` where only the nodes reached matter. A query that exceeds its memory or time limit fails with an error rather than returning some of the paths.
 
 ### Pattern Predicates
 

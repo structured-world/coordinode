@@ -474,7 +474,7 @@ pub struct Transaction<'a> {
     /// exact version condition stated for them in `expected_versions`, not
     /// the snapshot.
     accepted_writes: Vec<Accepted>,
-    /// Records read for update ([`Self::protect_read`]), each with the
+    /// Records read and depended on ([`Self::protect_read`]), each with the
     /// first sequence number whose writes its read could not have seen: the
     /// commit is refused when any was written from there on, before the read
     /// or after it.
@@ -1432,14 +1432,16 @@ impl<'a> Transaction<'a> {
         self.reading_for_update
     }
 
-    /// Protect the node record at `key`, which a statement reading for update
-    /// yielded: the commit is refused when it was written after the view the
-    /// read came from, whether before the read or after it. A record yielded
-    /// again keeps the earliest such point. Only node records are protected,
-    /// and a transaction writing straight to the engine has no view to
-    /// protect from.
+    /// Protect the record at `key`, which this transaction's writes depend on
+    /// without writing it: a node a statement reading for update yielded, or
+    /// the edge instance that keeps a neighbour after another is deleted. The
+    /// commit is refused when it was written after the view the read came
+    /// from, whether before the read or after it. A record protected again
+    /// keeps the earliest such point. Records of the other partitions are not
+    /// protected, and a transaction writing straight to the engine has no
+    /// view to protect from.
     pub fn protect_read(&mut self, part: Partition, key: &[u8]) {
-        if part != Partition::Node || self.oracle.is_none() {
+        if !matches!(part, Partition::Node | Partition::EdgeProp) || self.oracle.is_none() {
             return;
         }
         let from = self
@@ -2402,15 +2404,15 @@ impl<'a> Transaction<'a> {
         Ok(())
     }
 
-    /// Refuse the commit when a record read for update
+    /// Refuse the commit when a record it depends on
     /// ([`Self::protect_read`]) was written since the view it was read from.
     fn check_protected_reads(&self) -> Result<(), CommitError> {
         for ((part, key), from) in &self.protected_reads {
             if self.engine.written_since_snapshot(*part, key, *from)? {
                 return Err(CommitError::Conflict(format!(
                     "read conflict: a record in the {part:?} partition this transaction read \
-                     for update was written by a transaction that committed after it was read \
-                     from start_ts={from}. Nothing was applied; retry the whole transaction.",
+                     and depends on was written by a transaction that committed after it was \
+                     read from start_ts={from}. Nothing was applied; retry the whole transaction.",
                 )));
             }
         }

@@ -670,11 +670,6 @@ fn node_id(db: &mut Database, label: &str, name: &str) -> coordinode_core::graph
 /// never one standing for the other.
 #[test]
 fn discriminated_instances_are_distinct_targets() {
-    use coordinode_core::graph::edge::EdgeProperties;
-    use coordinode_core::graph::types::Value;
-    use coordinode_core::txn::write_concern::WriteConcern;
-    use coordinode_modality::{EdgeStore as _, LocalEdgeStore};
-    use coordinode_storage::engine::transaction::{CommitContext, Transaction};
     let dir = tempfile::tempdir().expect("tempdir");
     let mut db = open(dir.path());
     run(
@@ -685,33 +680,14 @@ fn discriminated_instances_are_distinct_targets() {
         &mut db,
         "CREATE (:Person {name: 'a'}), (:Person {name: 'b'})",
     );
-    let (a, b) = (
-        node_id(&mut db, "Person", "a"),
-        node_id(&mut db, "Person", "b"),
-    );
     let mut cursor = db
         .change_cursor(&interest(Some(&[]), Some(&["KNOWS"])))
         .expect("cursor");
-    let oracle = db.engine().oracle().expect("a clock").clone();
-    let mut txn = Transaction::begin(db.engine(), Some(&oracle), oracle.next());
-    for context in ["work", "home"] {
-        LocalEdgeStore
-            .put_edge_discriminated(
-                &mut txn,
-                "KNOWS",
-                a,
-                b,
-                &Value::String(context.into()),
-                &EdgeProperties::new(),
-            )
-            .expect("put");
-    }
-    txn.commit(&CommitContext {
-        write_concern: &WriteConcern::majority(),
-        pipeline: None,
-        id_gen: None,
-    })
-    .expect("commit");
+    run(
+        &mut db,
+        "MATCH (a:Person {name: 'a'}), (b:Person {name: 'b'}) \
+         CREATE (a)-[:KNOWS {context: 'work'}]->(b), (a)-[:KNOWS {context: 'home'}]->(b)",
+    );
 
     let units = read_all(&db, &mut cursor);
     let written: Vec<_> = units
@@ -751,11 +727,8 @@ fn discriminated_instances_are_distinct_targets() {
 /// on past the one whose discriminator is empty.
 #[test]
 fn an_instance_identified_by_empty_bytes_is_fed_like_any_other() {
-    use coordinode_core::graph::edge::{EdgeProperties, encode_discriminated_edgeprop_key};
+    use coordinode_core::graph::edge::encode_discriminated_edgeprop_key;
     use coordinode_core::graph::types::Value;
-    use coordinode_core::txn::write_concern::WriteConcern;
-    use coordinode_modality::{EdgeStore as _, LocalEdgeStore};
-    use coordinode_storage::engine::transaction::{CommitContext, Transaction};
     let dir = tempfile::tempdir().expect("tempdir");
     let mut db = open(dir.path());
     run(
@@ -774,19 +747,14 @@ fn an_instance_identified_by_empty_bytes_is_fed_like_any_other() {
         .change_cursor(&interest(Some(&[]), Some(&["CITES"])))
         .expect("cursor");
     let fact_ids = [Vec::new(), vec![0], vec![b':', 0xff]].map(Value::Binary);
-    let oracle = db.engine().oracle().expect("a clock");
     // One unit each, so a unit the feed cannot read would hide the next.
     for fact_id in &fact_ids {
-        let mut txn = Transaction::begin(db.engine(), Some(&oracle), oracle.next());
-        LocalEdgeStore
-            .put_edge_discriminated(&mut txn, "CITES", a, b, fact_id, &EdgeProperties::new())
-            .expect("put");
-        txn.commit(&CommitContext {
-            write_concern: &WriteConcern::majority(),
-            pipeline: None,
-            id_gen: None,
-        })
-        .expect("commit");
+        db.execute_cypher_with_params(
+            "MATCH (a:Person {name: 'a'}), (b:Person {name: 'b'}) \
+             CREATE (a)-[:CITES {fact_id: $id}]->(b)",
+            [("id".to_string(), fact_id.clone())].into(),
+        )
+        .expect("create");
     }
 
     let instances: Vec<Vec<u8>> = read_all(&db, &mut cursor)
@@ -808,6 +776,67 @@ fn an_instance_identified_by_empty_bytes_is_fed_like_any_other() {
         .map(|fact_id| encode_discriminated_edgeprop_key("CITES", a, b, fact_id).expect("key"))
         .collect();
     assert_eq!(instances, expected);
+}
+
+/// A change or a deletion of one instance of a pair names that instance
+/// alone; the pair's presence goes with the last of them.
+#[test]
+fn a_change_of_one_instance_is_an_event_of_it_alone() {
+    use coordinode_core::graph::edge::encode_discriminated_edgeprop_key;
+    use coordinode_core::graph::types::Value;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut db = open(dir.path());
+    for statement in [
+        "CREATE EDGE TYPE KNOWS WITH (context: STRING NOT NULL) DISCRIMINATED BY (context)",
+        "CREATE (:Person {name: 'a'}), (:Person {name: 'b'})",
+        "MATCH (a:Person {name: 'a'}), (b:Person {name: 'b'}) \
+         CREATE (a)-[:KNOWS {context: 'work'}]->(b), (a)-[:KNOWS {context: 'home'}]->(b)",
+    ] {
+        run(&mut db, statement);
+    }
+    let (a, b) = (
+        node_id(&mut db, "Person", "a"),
+        node_id(&mut db, "Person", "b"),
+    );
+    let mut cursor = db
+        .change_cursor(&interest(Some(&[]), Some(&["KNOWS"])))
+        .expect("cursor");
+    for change in [
+        "WHERE r.context = 'work' SET r.since = 1",
+        "WHERE r.context = 'work' REMOVE r.since",
+        "WHERE r.context = 'work' DELETE r",
+        "WHERE r.context = 'home' DELETE r",
+    ] {
+        run(&mut db, &format!("MATCH ()-[r:KNOWS]->() {change}"));
+    }
+
+    let units = read_all(&db, &mut cursor);
+    let mut actions = relationship_actions(&units);
+    for unit in &mut actions {
+        unit.sort_by_key(|(_, kind)| *kind);
+    }
+    assert_eq!(
+        actions,
+        vec![
+            vec![(Action::Put, "instance")],
+            vec![(Action::Put, "instance")],
+            vec![(Action::Remove, "instance")],
+            vec![(Action::Remove, "instance"), (Action::Remove, "presence")],
+        ],
+        "{units:?}"
+    );
+    let named: Vec<Vec<u8>> = events(&units)
+        .into_iter()
+        .filter_map(|e| match e.target {
+            OwnedTarget::RelationshipInstance(key) => Some(key),
+            _ => None,
+        })
+        .collect();
+    let expected = ["work", "work", "work", "home"].map(|context| {
+        encode_discriminated_edgeprop_key("KNOWS", a, b, &Value::String(context.into()))
+            .expect("key")
+    });
+    assert_eq!(named, expected);
 }
 
 /// A temporal node's writes are events of its versions, each named by its

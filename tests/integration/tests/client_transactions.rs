@@ -325,6 +325,286 @@ async fn edge_types_identified_by_bytes_are_published_whole_or_not_at_all() {
     server.stop().await;
 }
 
+/// Two identifiers of 16 bytes that differ in the last one, with a zero byte
+/// and bytes no text has.
+const FIRST_FACT: [u8; 16] = [0x3a, 0, 0xff, 0xfe, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 1];
+const SECOND_FACT: [u8; 16] = [0x3a, 0, 0xff, 0xfe, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 2];
+
+const CITE: &str = "MATCH (a:Fact {n: $from}), (b:Fact {n: $to}) \
+                    CREATE (a)-[:CITES {fact_id: $id}]->(b)";
+
+/// The parameters of [`CITE`], `id` as given.
+fn cite(from: &str, to: &str, id: Value) -> HashMap<String, Value> {
+    HashMap::from([
+        ("from".to_owned(), Value::String(from.into())),
+        ("to".to_owned(), Value::String(to.into())),
+        ("id".to_owned(), id),
+    ])
+}
+
+fn fact(id: &[u8]) -> Value {
+    Value::Bytes(id.to_vec())
+}
+
+fn by_id(id: &[u8]) -> HashMap<String, Value> {
+    HashMap::from([("id".to_owned(), fact(id))])
+}
+
+/// The end nodes, identifier and weight of every `CITES` relationship, by a
+/// match that names the type and one that ranges over every type alike.
+async fn cited(client: &mut CoordinodeClient) -> Vec<(Value, Value, Value, Value)> {
+    let mut found = Vec::new();
+    for relationship in ["r:CITES", "r"] {
+        let rows = client
+            .execute_cypher(format!(
+                "MATCH (a:Fact)-[{relationship}]->(b:Fact) \
+                 RETURN a.n AS a, b.n AS b, r.fact_id AS id, r.weight AS weight"
+            ))
+            .await
+            .expect("read the relationships");
+        let mut rows: Vec<_> = rows
+            .into_iter()
+            .map(|mut row| {
+                let mut column = |name: &str| row.remove(name).unwrap_or(Value::Null);
+                (column("a"), column("b"), column("id"), column("weight"))
+            })
+            .collect();
+        rows.sort_by_key(|row| format!("{row:?}"));
+        found.push(rows);
+    }
+    let every_type = found.pop().unwrap();
+    let named = found.pop().unwrap();
+    assert_eq!(every_type, named, "a match of every type misses none");
+    named
+}
+
+/// The identifiers along each path `query` returns as `p`, in a fixed order.
+async fn facts_along(client: &mut CoordinodeClient, query: &str) -> Vec<Vec<Value>> {
+    let rows = client.execute_cypher(query).await.expect("paths");
+    let mut paths: Vec<Vec<Value>> = rows
+        .iter()
+        .map(|row| {
+            let Some(Value::Path(path)) = row.get("p") else {
+                panic!("a path: {row:?}");
+            };
+            assert_eq!(path.nodes.len(), path.rels.len() + 1, "{path:?}");
+            path.rels
+                .iter()
+                .map(|rel| {
+                    assert_eq!(rel.edge_type, "CITES");
+                    rel.discriminator.clone().expect("an identified one")
+                })
+                .collect()
+        })
+        .collect();
+    paths.sort_by_key(|path| format!("{path:?}"));
+    paths
+}
+
+/// Relationships an application identifies by its own bytes, over the
+/// network: two of one pair are created, one of them by an operation sent
+/// again after it settled, and are read back whole. Paths over them are
+/// told apart on every hop, also where one leads back to its start. What
+/// does not identify one is refused and changes nothing. After a restart
+/// each is changed and deleted alone, the pair staying adjacent until the
+/// last, and a subscriber is told which one every change was.
+#[tokio::test(flavor = "multi_thread")]
+async fn relationships_identified_by_bytes_live_and_end_one_by_one() {
+    use coordinode_client::{ChangeAction, ChangeTarget, SubscribeOptions};
+
+    const THIRD_FACT: [u8; 16] = [9; 16];
+    const BACK: [u8; 1] = [0];
+    let server = CoordinodeProcess::start().await;
+    let node = |n: &str| Value::String(n.into());
+    // The scenario's clients end with it, before the server is stopped.
+    let (stored, written) = {
+        let mut app = client(&server).await;
+        let mut cites = identified_by_fact("CITES", false, true);
+        cites
+            .properties
+            .push(schema::property("weight", ScalarType::Int64, false));
+        let package = SchemaPackage {
+            edge_types: vec![cites],
+            ready_wait: Some(Duration::from_secs(30)),
+            ..SchemaPackage::default()
+        };
+        let publication = publish(&mut app, package).await;
+        assert!(publication.is_ready(), "{publication:?}");
+        app.execute_cypher("CREATE (:Fact {n: 'a'}), (:Fact {n: 'b'}), (:Fact {n: 'c'})")
+            .await
+            .expect("nodes");
+
+        let issuer = app.enroll_issuer(issuer_id(5), None).await.expect("enroll");
+        let op = issuer.allocate().unwrap();
+        let first = cite("a", "b", fact(&FIRST_FACT));
+        app.execute_operation(CITE, first.clone(), op)
+            .await
+            .expect("the first relationship");
+        app.execute_cypher_with_params(CITE, cite("a", "b", fact(&SECOND_FACT)))
+            .await
+            .expect("the second of the pair");
+        // Sent again, the operation is answered as settled and written once.
+        let again = app
+            .execute_operation(CITE, first.clone(), op)
+            .await
+            .expect_err("a settled operation");
+        assert!(
+            matches!(again, ClientError::OperationSettled { .. }),
+            "{again}"
+        );
+        // The same creation as a new operation names the same relationship.
+        app.execute_cypher_with_params(CITE, first)
+            .await
+            .expect("the first relationship again");
+        app.execute_cypher_with_params(CITE, cite("b", "c", fact(&THIRD_FACT)))
+            .await
+            .expect("a relationship onward");
+        let stored = vec![
+            (node("a"), node("b"), fact(&FIRST_FACT), Value::Null),
+            (node("a"), node("b"), fact(&SECOND_FACT), Value::Null),
+            (node("b"), node("c"), fact(&THIRD_FACT), Value::Null),
+        ];
+        assert_eq!(cited(&mut app).await, stored);
+
+        let to_c = "(a:Fact {n: 'a'})-[:CITES*2..3]->(c:Fact {n: 'c'})";
+        assert_eq!(
+            facts_along(&mut app, &format!("MATCH p = {to_c} RETURN DISTINCT p")).await,
+            [
+                [fact(&FIRST_FACT), fact(&THIRD_FACT)],
+                [fact(&SECOND_FACT), fact(&THIRD_FACT)],
+            ]
+        );
+        for (counted, expected) in [("*", 2), ("DISTINCT c", 1)] {
+            let query = format!("MATCH {to_c} RETURN count({counted}) AS c");
+            let written = app.causal_bookmark();
+            let found = count(&mut app, &query, written).await;
+            assert_eq!(found, expected, "{query}");
+        }
+        let one_hop = "MATCH p = (a:Fact {n: 'a'})-[:CITES*1..1]->(b:Fact) RETURN DISTINCT p";
+        assert_eq!(
+            facts_along(&mut app, one_hop).await,
+            [[fact(&FIRST_FACT)], [fact(&SECOND_FACT)]]
+        );
+
+        // A way back makes paths that end where they start, never empty.
+        app.execute_cypher_with_params(CITE, cite("c", "a", fact(&BACK)))
+            .await
+            .expect("a relationship back");
+        let around = "MATCH p = (a:Fact {n: 'a'})-[:CITES*1..]->(z:Fact {n: 'a'}) RETURN p";
+        assert_eq!(
+            facts_along(&mut app, around).await,
+            [
+                [fact(&FIRST_FACT), fact(&THIRD_FACT), fact(&BACK)],
+                [fact(&SECOND_FACT), fact(&THIRD_FACT), fact(&BACK)],
+            ]
+        );
+        app.execute_cypher_with_params(
+            "MATCH (:Fact)-[r:CITES]->(:Fact) WHERE r.fact_id = $id DELETE r",
+            by_id(&BACK),
+        )
+        .await
+        .expect("delete the way back");
+
+        // What identifies no relationship creates none.
+        for wrong in [
+            Value::Null,
+            Value::String("0123456789abcdef".into()),
+            Value::Int(1),
+        ] {
+            let refused = app
+                .execute_cypher_with_params(CITE, cite("a", "c", wrong.clone()))
+                .await
+                .expect_err("not an identifier");
+            assert!(
+                refused.to_string().contains("fact_id"),
+                "{wrong:?}: {refused}"
+            );
+        }
+        let refused = app
+            .execute_cypher("CREATE (:Fact {n: 'x'})-[:CITES {weight: 1}]->(:Fact {n: 'y'})")
+            .await
+            .expect_err("no identifier");
+        assert!(refused.to_string().contains("fact_id"), "{refused}");
+        // Nor does what identifies one change.
+        let refused = app
+            .execute_cypher_with_params(
+                "MATCH (:Fact {n: 'a'})-[r:CITES]->(:Fact) SET r.fact_id = $id",
+                by_id(&THIRD_FACT),
+            )
+            .await
+            .expect_err("the identifier is fixed");
+        assert!(refused.to_string().contains("never changes"), "{refused}");
+        assert_eq!(cited(&mut app).await, stored);
+        let written = app.causal_bookmark();
+        let nodes = "MATCH (f:Fact) RETURN count(f) AS c";
+        assert_eq!(count(&mut app, nodes, written).await, 3);
+        (stored, written)
+    };
+
+    let server = server.restart().await;
+    {
+        let mut app = client(&server).await;
+        app.advance_causal_bookmark(written);
+        assert_eq!(cited(&mut app).await, stored, "read after a restart");
+        let mut feed = app
+            .subscribe(SubscribeOptions::watch().edge_types(["CITES"]))
+            .await
+            .expect("subscribe");
+        let from_a = "MATCH (:Fact {n: 'a'})-[r:CITES]->(:Fact) WHERE r.fact_id = $id";
+        let neighbours = "MATCH (:Fact {n: 'b'})<-[:CITES]-(a:Fact) RETURN count(DISTINCT a) AS c";
+
+        app.execute_cypher_with_params(format!("{from_a} SET r.weight = 7"), by_id(&FIRST_FACT))
+            .await
+            .expect("change one");
+        let mut changed = stored.clone();
+        changed[0].3 = Value::Int(7);
+        assert_eq!(cited(&mut app).await, changed);
+
+        for (deleted, left) in [(FIRST_FACT, 1), (SECOND_FACT, 0)] {
+            app.execute_cypher_with_params(format!("{from_a} DELETE r"), by_id(&deleted))
+                .await
+                .expect("delete one");
+            changed.remove(0);
+            assert_eq!(cited(&mut app).await, changed);
+            let written = app.causal_bookmark();
+            assert_eq!(count(&mut app, neighbours, written).await, left);
+        }
+
+        // Each change names its relationship by the identifier, and the pair
+        // ends once, with the last.
+        let (mut instances, mut ended) = (Vec::new(), 0);
+        while instances.len() < 3 || ended == 0 {
+            let batch = tokio::time::timeout(Duration::from_secs(10), feed.next())
+                .await
+                .expect("the changes arrive")
+                .expect("a batch")
+                .expect("session open");
+            for event in batch.units.into_iter().flat_map(|unit| unit.events) {
+                match event.target {
+                    Some(ChangeTarget::Instance { instance, .. }) => {
+                        instances.push((event.action, instance));
+                    }
+                    Some(ChangeTarget::Relationship(_)) => {
+                        assert_eq!(event.action, ChangeAction::Remove);
+                        ended += 1;
+                    }
+                    other => panic!("a change of a relationship: {other:?}"),
+                }
+            }
+        }
+        assert_eq!(
+            instances,
+            [
+                (ChangeAction::Put, FIRST_FACT.to_vec()),
+                (ChangeAction::Remove, FIRST_FACT.to_vec()),
+                (ChangeAction::Remove, SECOND_FACT.to_vec()),
+            ]
+        );
+        assert_eq!(ended, 1);
+    }
+    server.stop().await;
+}
+
 /// Applications working at once, each in a namespace an administrator has
 /// just created for it under a fresh name, as a storage contract suite runs
 /// its scenarios: each enrolls an issuer, publishes a uniqueness constraint

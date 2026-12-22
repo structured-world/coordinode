@@ -683,11 +683,17 @@ pub(crate) fn value_to_json(value: &Value) -> serde_json::Value {
         Value::MultiVector(rows) => serde_json::json!({"_multi_vector": rows}),
         Value::Path(p) => serde_json::json!({"_path": {
             "nodes": p.nodes,
-            "rels": p.rels.iter().map(|r| serde_json::json!({
-                "type": r.edge_type,
-                "source": r.source,
-                "target": r.target,
-            })).collect::<Vec<_>>(),
+            "rels": p.rels.iter().map(|r| {
+                let mut rel = serde_json::json!({
+                    "type": r.edge_type,
+                    "source": r.source,
+                    "target": r.target,
+                });
+                if let Some(discriminator) = &r.discriminator {
+                    rel["discriminator"] = value_to_json(discriminator);
+                }
+                rel
+            }).collect::<Vec<_>>(),
         }}),
     }
 }

@@ -155,9 +155,11 @@ pub enum Value {
     Path(PathValue),
 }
 
-/// One relationship hop inside a [`PathValue`]: its type and endpoint node ids
-/// (raw [`NodeId`](crate::graph::node::NodeId) values). Properties are not
-/// carried in v1 of the path model.
+/// One relationship hop inside a [`PathValue`]: which stored relationship it
+/// crossed, by type, endpoint node ids (raw
+/// [`NodeId`](crate::graph::node::NodeId) values) and, for a type that keeps
+/// several of them between one pair, the discriminator. Its properties are
+/// not carried.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct PathRel {
     /// Relationship type (edge label).
@@ -166,6 +168,10 @@ pub struct PathRel {
     pub source: u64,
     /// Target node id (raw).
     pub target: u64,
+    /// The value that tells this relationship from the others of its type
+    /// between the same pair. `None` when the type is not identified by one;
+    /// an empty value is a value, not its absence.
+    pub discriminator: Option<Value>,
 }
 
 /// A graph path as an alternating node/relationship sequence.
@@ -301,6 +307,10 @@ impl Value {
                     rel.edge_type.hash(state);
                     state.write_u64(rel.source);
                     state.write_u64(rel.target);
+                    state.write_u8(u8::from(rel.discriminator.is_some()));
+                    if let Some(discriminator) = &rel.discriminator {
+                        discriminator.hash_equal(state);
+                    }
                 }
             }
             Self::Bool(b) => state.write_u8(u8::from(*b)),
@@ -387,7 +397,14 @@ impl Value {
                         + path
                             .rels
                             .iter()
-                            .map(|r| r.edge_type.capacity() as u64)
+                            .map(|r| {
+                                // The discriminator's own size is already in
+                                // the slot; what it allocated is not.
+                                let discriminator = r.discriminator.as_ref().map_or(0, |d| {
+                                    d.held_bytes() - core::mem::size_of::<Self>() as u64
+                                });
+                                r.edge_type.capacity() as u64 + discriminator
+                            })
                             .sum::<u64>()
                 }
             }
@@ -467,7 +484,7 @@ impl Value {
                     p.rels
                         .iter()
                         .map(|r| {
-                            rmpv::Value::Map(vec![
+                            let mut rel = vec![
                                 (
                                     rmpv::Value::String("type".into()),
                                     rmpv::Value::String(r.edge_type.clone().into()),
@@ -480,7 +497,14 @@ impl Value {
                                     rmpv::Value::String("target".into()),
                                     rmpv::Value::Integer(r.target.into()),
                                 ),
-                            ])
+                            ];
+                            if let Some(discriminator) = &r.discriminator {
+                                rel.push((
+                                    rmpv::Value::String("discriminator".into()),
+                                    discriminator.to_rmpv(),
+                                ));
+                            }
+                            rmpv::Value::Map(rel)
                         })
                         .collect(),
                 );

@@ -84,7 +84,7 @@ pub mod vector;
 
 pub use blob::{BlobStore, LocalBlobStore};
 pub use document::{DocumentStore, LocalDocumentStore};
-pub use edge::{EdgeStore, LocalEdgeStore};
+pub use edge::{EdgeInstance, EdgeStore, LocalEdgeStore};
 pub use encrypted_index::{
     EncryptedIndexDefinition, EncryptedIndexStore, LocalEncryptedIndexStore,
 };

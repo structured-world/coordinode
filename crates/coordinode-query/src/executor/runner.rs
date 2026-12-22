@@ -15,7 +15,7 @@ use coordinode_core::graph::node::NodeIdAllocator;
 use coordinode_core::graph::node::{NodeId, NodeRecord, decode_temporal_node_key};
 use coordinode_core::graph::types::{Value, VectorConsistencyMode, VectorMvccStats};
 use coordinode_core::schema::definition::{
-    EdgeTypeSchema, LabelSchema, PropertyDef, PropertyType, SchemaMode,
+    EdgeDiscriminator, EdgeTypeSchema, LabelSchema, PropertyDef, PropertyType, SchemaMode,
 };
 use coordinode_core::schema::label_id::LabelId;
 use coordinode_core::schema::labels::{
@@ -25,6 +25,7 @@ use coordinode_core::schema::triggers::TriggerTargetSchema;
 use coordinode_core::schema::validation::{validate_members, validate_one};
 use coordinode_core::txn::proposal::{ProposalIdGenerator, ProposalPipeline};
 use coordinode_core::txn::timestamp::{Timestamp, TimestampOracle};
+use coordinode_modality::EdgeInstance;
 use coordinode_storage::engine::core::StorageEngine;
 // Storage-partition guard: the only legitimate Partition users in this
 // crate are the partition-parameterised transaction primitives below (which
@@ -1406,13 +1407,12 @@ pub struct ExecutionContext<'a> {
     pub transactions: Option<&'a dyn coordinode_core::operations::TransactionsView>,
     /// Adaptive query plan configuration.
     pub adaptive: AdaptiveConfig,
-    /// When true, variable-length traversal emits each reached target node at
-    /// most once instead of one row per reaching edge. Set by the planner only
-    /// when the whole query provably cannot observe target multiplicity (a lone
-    /// var-length traverse feeding `count(DISTINCT target)` with no path or edge
-    /// variable), so it never changes a result. Collapses the emitted row count
-    /// from O(edges) to O(reached nodes) on dense / near-global traversals.
-    pub dedup_varlen_targets: bool,
+    /// The variable-length traversal whose targets the statement cannot tell
+    /// apart by the path to them, if it has one: that traversal gives each
+    /// target its rows once instead of once for every path, which changes no
+    /// result. Collapses the emitted rows from O(paths) to O(reached nodes) on
+    /// dense / near-global traversals.
+    pub dedup_varlen_targets: Option<TargetDedup>,
     /// Feedback cache for known super-node fan-out degrees.
     /// Shared across queries within the same session/connection.
     pub feedback_cache: Option<FeedbackCache>,
@@ -4987,21 +4987,7 @@ impl<'a> ExecutionContext<'a> {
         src: NodeId,
         tgt: NodeId,
     ) -> Result<Option<Vec<(u32, Value)>>, ExecutionError> {
-        use coordinode_modality::{EdgeStore as _, LocalEdgeStore};
-        self.sync_txn_state();
-        let Some(bytes) =
-            LocalEdgeStore.get_props_raw_tracked(&mut self.txn, edge_type, src, tgt, None)?
-        else {
-            return Ok(None);
-        };
-        let decoded = decode_edge_props(&bytes).map_err(|e| {
-            ExecutionError::Serialization(format!(
-                "edge prop {edge_type}/{}/{} decode: {e}",
-                src.as_raw(),
-                tgt.as_raw(),
-            ))
-        })?;
-        Ok(Some(decoded))
+        self.mvcc_get_edge_instance(edge_type, src, tgt, &EdgeInstance::Sole)
     }
 
     /// MVCC-aware typed edge-property write. Counterpart to
@@ -5015,37 +5001,31 @@ impl<'a> ExecutionContext<'a> {
         tgt: NodeId,
         prop_map: &[(u32, Value)],
     ) -> Result<(), ExecutionError> {
-        use coordinode_modality::{EdgeStore as _, LocalEdgeStore};
-        self.sync_txn_state();
-        Ok(LocalEdgeStore.put_props(&mut self.txn, edge_type, src, tgt, None, prop_map)?)
+        self.mvcc_put_edge_instance(edge_type, src, tgt, &EdgeInstance::Sole, prop_map)
     }
 
-    /// MVCC-aware typed edge-property read at a specific temporal
-    /// version. Reads the row at the temporal EdgeProp key
-    /// `(edge_type, src, tgt, valid_from_ms)`. Same MVCC semantics
-    /// as [`Self::mvcc_get_edge_props`].
-    pub fn mvcc_get_edge_props_temporal(
+    /// The properties of one instance of the pair, as
+    /// [`Self::mvcc_get_edge_props`] gives those of a single edge.
+    pub fn mvcc_get_edge_instance(
         &mut self,
         edge_type: &str,
         src: NodeId,
         tgt: NodeId,
-        valid_from_ms: i64,
+        instance: &EdgeInstance,
     ) -> Result<Option<Vec<(u32, Value)>>, ExecutionError> {
-        use coordinode_modality::{EdgeStore as _, LocalEdgeStore};
-        self.sync_txn_state();
-        let Some(bytes) = LocalEdgeStore.get_props_raw_tracked(
-            &mut self.txn,
-            edge_type,
-            src,
-            tgt,
-            Some(valid_from_ms),
-        )?
-        else {
+        let Some(bytes) = self.mvcc_get_edge_prop_bytes(edge_type, src, tgt, instance)? else {
             return Ok(None);
         };
         let decoded = decode_edge_props(&bytes).map_err(|e| {
+            let which = match instance {
+                EdgeInstance::Sole => String::new(),
+                EdgeInstance::StartingAt(start) => format!(" starting at {start}"),
+                EdgeInstance::IdentifiedBy(discriminator) => {
+                    format!(" identified by a {} value", discriminator.type_name())
+                }
+            };
             ExecutionError::Serialization(format!(
-                "edge prop {edge_type}/{}/{} temporal@{valid_from_ms} decode: {e}",
+                "edge prop {edge_type}/{}/{}{which} decode: {e}",
                 src.as_raw(),
                 tgt.as_raw(),
             ))
@@ -5053,59 +5033,19 @@ impl<'a> ExecutionContext<'a> {
         Ok(Some(decoded))
     }
 
-    /// MVCC-aware typed edge-property read that branches on a
-    /// runtime temporal flag. `Some(vf)` reads the per-version key,
-    /// `None` reads the non-temporal key.
-    pub fn mvcc_get_edge_props_either(
+    /// Write the properties of one instance of the pair, and nothing of its
+    /// adjacency.
+    pub fn mvcc_put_edge_instance(
         &mut self,
         edge_type: &str,
         src: NodeId,
         tgt: NodeId,
-        valid_from_ms: Option<i64>,
-    ) -> Result<Option<Vec<(u32, Value)>>, ExecutionError> {
-        match valid_from_ms {
-            Some(vf) => self.mvcc_get_edge_props_temporal(edge_type, src, tgt, vf),
-            None => self.mvcc_get_edge_props(edge_type, src, tgt),
-        }
-    }
-
-    /// MVCC-aware typed edge-property write at a specific temporal
-    /// version. Counterpart to [`Self::mvcc_get_edge_props_temporal`].
-    pub fn mvcc_put_edge_props_temporal(
-        &mut self,
-        edge_type: &str,
-        src: NodeId,
-        tgt: NodeId,
-        valid_from_ms: i64,
+        instance: &EdgeInstance,
         prop_map: &[(u32, Value)],
     ) -> Result<(), ExecutionError> {
         use coordinode_modality::{EdgeStore as _, LocalEdgeStore};
         self.sync_txn_state();
-        Ok(LocalEdgeStore.put_props(
-            &mut self.txn,
-            edge_type,
-            src,
-            tgt,
-            Some(valid_from_ms),
-            prop_map,
-        )?)
-    }
-
-    /// MVCC-aware typed edge-property write that branches on a
-    /// runtime temporal flag. `Some(vf)` writes at the per-version
-    /// key, `None` writes at the non-temporal key.
-    pub fn mvcc_put_edge_props_either(
-        &mut self,
-        edge_type: &str,
-        src: NodeId,
-        tgt: NodeId,
-        valid_from_ms: Option<i64>,
-        prop_map: &[(u32, Value)],
-    ) -> Result<(), ExecutionError> {
-        match valid_from_ms {
-            Some(vf) => self.mvcc_put_edge_props_temporal(edge_type, src, tgt, vf, prop_map),
-            None => self.mvcc_put_edge_props(edge_type, src, tgt, prop_map),
-        }
+        Ok(LocalEdgeStore.put_props(&mut self.txn, edge_type, src, tgt, instance, prop_map)?)
     }
 
     /// MVCC-aware typed edge-property delete. Tombstones the
@@ -5118,9 +5058,7 @@ impl<'a> ExecutionContext<'a> {
         src: NodeId,
         tgt: NodeId,
     ) -> Result<(), ExecutionError> {
-        use coordinode_modality::{EdgeStore as _, LocalEdgeStore};
-        self.sync_txn_state();
-        Ok(LocalEdgeStore.delete_props(&mut self.txn, edge_type, src, tgt, None)?)
+        self.mvcc_delete_edge_instance(edge_type, src, tgt, &EdgeInstance::Sole)
     }
 
     /// Raw bytes of every temporal edge-property version for
@@ -5144,24 +5082,18 @@ impl<'a> ExecutionContext<'a> {
         )?)
     }
 
-    /// Raw bytes of a single edge-property body (non-temporal or per-version).
-    /// Delegates the key shape to the Layer-4 store; the caller decodes.
+    /// Raw bytes of the property body of one instance of the pair. Delegates
+    /// the key shape to the Layer-4 store; the caller decodes.
     pub fn mvcc_get_edge_prop_bytes(
         &mut self,
         edge_type: &str,
         src: NodeId,
         tgt: NodeId,
-        valid_from_ms: Option<i64>,
+        instance: &EdgeInstance,
     ) -> Result<Option<Vec<u8>>, ExecutionError> {
         use coordinode_modality::{EdgeStore as _, LocalEdgeStore};
         self.sync_txn_state();
-        Ok(LocalEdgeStore.get_props_raw_tracked(
-            &mut self.txn,
-            edge_type,
-            src,
-            tgt,
-            valid_from_ms,
-        )?)
+        Ok(LocalEdgeStore.get_props_raw_tracked(&mut self.txn, edge_type, src, tgt, instance)?)
     }
 
     /// Move a non-temporal edge-property body from `(old_src, old_tgt)` to
@@ -5239,34 +5171,76 @@ impl<'a> ExecutionContext<'a> {
         )?)
     }
 
-    /// MVCC-aware typed edge-property delete at a specific temporal
-    /// version. Tombstones the 25-byte per-version EdgeProp key.
-    pub fn mvcc_delete_edge_props_temporal(
+    /// Delete the properties of one instance of the pair, and nothing of its
+    /// other instances or of its adjacency.
+    pub fn mvcc_delete_edge_instance(
         &mut self,
         edge_type: &str,
         src: NodeId,
         tgt: NodeId,
-        valid_from_ms: i64,
+        instance: &EdgeInstance,
     ) -> Result<(), ExecutionError> {
         use coordinode_modality::{EdgeStore as _, LocalEdgeStore};
         self.sync_txn_state();
-        Ok(LocalEdgeStore.delete_props(&mut self.txn, edge_type, src, tgt, Some(valid_from_ms))?)
+        Ok(LocalEdgeStore.delete_props(&mut self.txn, edge_type, src, tgt, instance)?)
     }
 
-    /// MVCC-aware typed edge-property delete that branches on a
-    /// runtime temporal flag. `Some(vf)` tombstones the per-version
-    /// key, `None` tombstones the non-temporal key.
-    pub fn mvcc_delete_edge_props_either(
+    /// Delete the relationship of the pair that `discriminator` identifies,
+    /// and the pair's adjacency with the last of them. Whether there was
+    /// such a relationship.
+    pub fn mvcc_delete_edge_discriminated(
         &mut self,
         edge_type: &str,
         src: NodeId,
         tgt: NodeId,
-        valid_from_ms: Option<i64>,
+        discriminator: &Value,
+    ) -> Result<bool, ExecutionError> {
+        use coordinode_modality::{EdgeStore as _, LocalEdgeStore};
+        self.sync_txn_state();
+        let budget = Arc::clone(&self.budget);
+        Ok(LocalEdgeStore.delete_edge_discriminated(
+            &mut self.txn,
+            edge_type,
+            src,
+            tgt,
+            discriminator,
+            &budget,
+        )?)
+    }
+
+    /// Call `visit` with the discriminator, of type `kind`, and the stored
+    /// property bytes of each relationship of the pair, in ascending order of
+    /// the discriminator, until it breaks.
+    pub fn visit_edge_instances(
+        &mut self,
+        (edge_type, src, tgt): (&str, NodeId, NodeId),
+        kind: &PropertyType,
+        visit: impl FnMut(Value, &[u8]) -> Result<core::ops::ControlFlow<()>, ExecutionError>,
     ) -> Result<(), ExecutionError> {
-        match valid_from_ms {
-            Some(vf) => self.mvcc_delete_edge_props_temporal(edge_type, src, tgt, vf),
-            None => self.mvcc_delete_edge_props(edge_type, src, tgt),
-        }
+        use coordinode_modality::{EdgeStore as _, LocalEdgeStore};
+        self.sync_txn_state();
+        LocalEdgeStore.for_each_discriminated(
+            &self.txn,
+            edge_type,
+            src,
+            tgt,
+            kind,
+            &self.budget,
+            visit,
+        )
+    }
+
+    /// Delete the properties of every instance of the pair, whatever tells
+    /// them apart. Its adjacency is for the caller to remove.
+    pub fn mvcc_delete_pair_instances(
+        &mut self,
+        edge_type: &str,
+        src: NodeId,
+        tgt: NodeId,
+    ) -> Result<(), ExecutionError> {
+        use coordinode_modality::{EdgeStore as _, LocalEdgeStore};
+        self.sync_txn_state();
+        Ok(LocalEdgeStore.delete_pair_instances(&mut self.txn, edge_type, src, tgt)?)
     }
 
     /// MVCC-aware typed node write that branches on a runtime
@@ -5834,98 +5808,165 @@ impl<'a> ExecutionContext<'a> {
     }
 }
 
-/// Decide whether variable-length traversal may dedup target-node emission for
-/// this plan without changing any result (sets `dedup_varlen_targets`).
+/// The variable-length traversal of a statement that gives each target its
+/// rows once, found by [`varlen_target_dedup`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TargetDedup {
+    /// Where in the plan the traversal stands. Another traversal of the
+    /// statement, one of a subquery included, keeps a row for every path.
+    traverse: usize,
+    /// Nothing reads the target but its identity.
+    ids_only: bool,
+}
+
+/// The variable-length traversal of the plan whose targets need their rows
+/// once, whatever paths lead to them.
 ///
-/// Safe ONLY when the whole plan is a read-only linear spine of the exact shape
-/// `Aggregate[count(DISTINCT v), no GROUP BY] -> (Filter|Project|Sort|Limit|Skip
-/// |single-hop Traverse)* -> Traverse(var-length, target = v, no path/edge var)
-/// -> (Filter|Project|...)* -> Scan`. The aggregate collapses multiplicity, so
-/// emitting each reached `v` once instead of once-per-edge yields the identical
-/// `count(DISTINCT v)`. Any branch (CartesianProduct), mutation, second
-/// aggregate, second var-length traverse, or unrecognised op makes the function
-/// return `false` (the conservative default leaves emission unchanged), so it
-/// can never enable dedup for a plan whose multiplicity is observable.
-pub(crate) fn plan_allows_varlen_target_dedup(root: &LogicalOp) -> bool {
-    // Skip read-only passthrough wrappers above the aggregate: a `RETURN ... AS
-    // alias` becomes a Project, and ORDER BY / LIMIT / SKIP act on the single
-    // already-aggregated row. None can re-expose the traverse's per-edge
-    // multiplicity, so the count(DISTINCT v) below is the only consumer.
+/// It is one below something that collapses equal rows, a lone
+/// `count(DISTINCT target)` or a `DISTINCT` projection of whole variables and
+/// their properties, with nothing between them that counts rows or may tell
+/// equal ones apart, as `rand()` does, and it binds neither its path nor its
+/// relationships: then two paths to a target give equal rows. Any other shape
+/// gives `None`, which leaves every path its row.
+pub(crate) fn varlen_target_dedup(root: &LogicalOp) -> Option<TargetDedup> {
+    use crate::plan::expr::Expr;
+    // What stands above sees the collapsed rows alone.
     let mut top = root;
-    let aggregate = loop {
+    loop {
         match top {
-            LogicalOp::Project { input, .. }
+            LogicalOp::Project {
+                input,
+                items,
+                distinct,
+            } => {
+                let whole = |expr: &Expr| match expr {
+                    Expr::Star | Expr::Variable(_) => true,
+                    Expr::Property { base, .. } => matches!(**base, Expr::Variable(_)),
+                    _ => false,
+                };
+                if *distinct
+                    && items.iter().all(|item| whole(&item.expr))
+                    && let Some(found) = varlen_below(input, None)
+                {
+                    return Some(found);
+                }
+                top = input;
+            }
+            LogicalOp::Filter { input, .. }
             | LogicalOp::Sort { input, .. }
             | LogicalOp::Limit { input, .. }
-            | LogicalOp::Skip { input, .. } => top = input.as_ref(),
-            LogicalOp::Aggregate { .. } => break top,
-            _ => return false,
+            | LogicalOp::Skip { input, .. }
+            | LogicalOp::VectorTopK { input, .. } => top = input,
+            LogicalOp::Aggregate {
+                input,
+                group_by,
+                aggregates,
+            } => {
+                let ([], [item]) = (group_by.as_slice(), aggregates.as_slice()) else {
+                    return None;
+                };
+                let Expr::Variable(counted) = &item.arg else {
+                    return None;
+                };
+                let counts_distinct = item.distinct && item.function.eq_ignore_ascii_case("count");
+                return counts_distinct
+                    .then(|| varlen_below(input, Some(counted)))
+                    .flatten();
+            }
+            _ => return None,
         }
-    };
-    let LogicalOp::Aggregate {
-        input,
-        group_by,
-        aggregates,
-    } = aggregate
-    else {
-        return false;
-    };
-    if !group_by.is_empty() || aggregates.len() != 1 {
-        return false;
     }
-    let item = &aggregates[0];
-    if !item.distinct || !item.function.eq_ignore_ascii_case("count") {
-        return false;
-    }
-    let crate::plan::expr::Expr::Variable(target_var) = &item.arg else {
-        return false;
-    };
+}
 
-    // Walk the single-input spine below the aggregate. Exactly one var-length
-    // traverse must appear, binding `target_var`, with no path or edge variable.
-    let mut cur = input.as_ref();
-    let mut found_qualifying = false;
+/// The first variable-length traversal below an operator that collapses the
+/// equal rows of `op`, if two paths to one target give equal rows there.
+/// `counted` is the one variable that operator reads, when it reads one.
+fn varlen_below(op: &LogicalOp, counted: Option<&str>) -> Option<TargetDedup> {
+    let mut ids_only = counted.is_some();
+    let mut cur = op;
     loop {
         match cur {
             LogicalOp::Traverse {
-                input,
                 target_variable,
-                length,
+                length: Some(_),
                 path_variable,
                 edge_variable,
+                target_filters,
+                edge_filters,
                 ..
             } => {
-                if length.is_some() {
-                    // A second var-length traverse would also be deduped by the
-                    // global flag — bail rather than reason about it.
-                    if found_qualifying {
-                        return false;
-                    }
-                    if path_variable.is_some()
-                        || edge_variable.is_some()
-                        || target_variable != target_var
-                    {
-                        return false;
-                    }
-                    found_qualifying = true;
-                }
-                cur = input.as_ref();
+                // A filter on the relationships binds them, though the plan
+                // names no variable for them.
+                let apart = path_variable.is_some()
+                    || edge_variable.is_some()
+                    || !edge_filters.is_empty()
+                    || !target_filters.iter().all(|(_, e)| repeats(e, None))
+                    || counted.is_some_and(|counted| counted != target_variable);
+                return (!apart).then(|| TargetDedup {
+                    traverse: core::ptr::from_ref(cur) as usize,
+                    ids_only,
+                });
             }
-            LogicalOp::Filter { input, .. }
-            | LogicalOp::Project { input, .. }
-            | LogicalOp::Sort { input, .. }
-            | LogicalOp::Limit { input, .. }
-            | LogicalOp::Skip { input, .. } => {
-                cur = input.as_ref();
+            LogicalOp::Filter { input, predicate } if repeats(predicate, None) => {
+                ids_only = ids_only && repeats(predicate, counted);
+                cur = input;
             }
-            LogicalOp::NodeScan { .. }
-            | LogicalOp::IndexScan { .. }
-            | LogicalOp::HnswScan { .. }
-            | LogicalOp::TextIndexScan { .. }
-            | LogicalOp::Empty => return found_qualifying,
-            // Any branch / mutation / unrecognised op: stay safe, do not dedup.
-            _ => return false,
+            LogicalOp::Traverse {
+                input,
+                target_filters,
+                edge_filters,
+                ..
+            } if target_filters
+                .iter()
+                .chain(edge_filters)
+                .all(|(_, e)| repeats(e, None)) =>
+            {
+                ids_only = false;
+                cur = input;
+            }
+            LogicalOp::Project { input, items, .. }
+                if items.iter().all(|item| repeats(&item.expr, None)) =>
+            {
+                ids_only = false;
+                cur = input;
+            }
+            // Its keys decide the order alone.
+            LogicalOp::Sort { input, .. } => {
+                ids_only = false;
+                cur = input;
+            }
+            // A LIMIT or SKIP counts the rows the dedup removes; a branch, a
+            // mutation or anything else may.
+            _ => return None,
         }
+    }
+}
+
+/// Whether `expr` certainly gives equal rows equal values and, with `unread`,
+/// reads nothing of that variable. A function may be volatile and a subquery
+/// may hold one, so neither is known to.
+fn repeats(expr: &crate::plan::expr::Expr, unread: Option<&str>) -> bool {
+    use crate::plan::expr::Expr;
+    match expr {
+        Expr::Literal(_) | Expr::Parameter(_) => true,
+        Expr::Star => unread.is_none(),
+        // A name may carry its property: `n.age`.
+        Expr::Variable(name) => unread.is_none_or(|v| name.split('.').next() != Some(v)),
+        Expr::Property { base: operand, .. }
+        | Expr::Unary { operand, .. }
+        | Expr::IsNull { operand, .. }
+        | Expr::IsTyped { operand, .. } => repeats(operand, unread),
+        Expr::Binary { left, right, .. }
+        | Expr::In {
+            item: left,
+            list: right,
+        }
+        | Expr::StringMatch {
+            value: left,
+            pattern: right,
+            ..
+        } => repeats(left, unread) && repeats(right, unread),
+        _ => false,
     }
 }
 
@@ -6176,10 +6217,7 @@ fn run_plan(
     // Scans build only the node properties the statement reads.
     ctx.node_columns = crate::executor::columns::NodeColumns::for_plan(&plan.root);
 
-    // Enable per-node dedup of variable-length traversal emission when the plan
-    // provably cannot observe target multiplicity (count(DISTINCT v) over a lone
-    // var-length traverse). Collapses O(edges) emitted rows to O(reached nodes).
-    ctx.dedup_varlen_targets = plan_allows_varlen_target_dedup(&plan.root);
+    ctx.dedup_varlen_targets = varlen_target_dedup(&plan.root);
     ctx.unaccounted_operator = first_unaccounted_operator(&plan.root);
     // A statement cancelled or out of time before it starts does not start:
     // the periodic checks come only once it has worked a while.
@@ -6641,7 +6679,7 @@ fn execute_op(op: &LogicalOp, ctx: &mut ExecutionContext<'_>) -> Result<Vec<Row>
         } => {
             let input_rows = execute_op(input, ctx)?;
 
-            let (effective_types, edge_temporal) = traversed_types(edge_types, ctx)?;
+            let (effective_types, edge_shapes) = traversed_types(edge_types, ctx)?;
 
             // Edge properties are only materialised under an edge binding, so
             // an anonymous relationship with an inline property map
@@ -6662,9 +6700,12 @@ fn execute_op(op: &LogicalOp, ctx: &mut ExecutionContext<'_>) -> Result<Vec<Row>
                 },
                 target_filters,
                 edge_filters,
-                edge_temporal: &edge_temporal,
+                edge_shapes: &edge_shapes,
                 temporal_filter: temporal_filter.as_ref(),
                 path_variable: path_variable.as_deref(),
+                target_dedup: ctx
+                    .dedup_varlen_targets
+                    .filter(|dedup| dedup.traverse == core::ptr::from_ref(op) as usize),
             };
             let mut rows = execute_traverse(&input_rows, &params, ctx)?;
             if anonymous_edge_filtered {
@@ -7586,8 +7627,8 @@ fn join_product(
     join_per_left_row(left_rows, right, ctx)
 }
 
-/// The edge types a relationship pattern walks, each with whether it was
-/// declared TEMPORAL, read once per traversal.
+/// The edge types a relationship pattern walks, each with the shape of its
+/// edges, read once per traversal.
 ///
 /// A pattern naming no type (`MATCH (n)-[r]->(m)`) walks every registered
 /// one, the transaction's own uncommitted registrations included. A wildcard
@@ -7596,24 +7637,24 @@ fn join_product(
 fn traversed_types<'t>(
     named: &'t [String],
     ctx: &mut ExecutionContext<'_>,
-) -> Result<(std::borrow::Cow<'t, [String]>, Vec<bool>), ExecutionError> {
+) -> Result<(std::borrow::Cow<'t, [String]>, Vec<EdgeShape>), ExecutionError> {
     if !named.is_empty() {
-        let temporal = named
+        let shapes = named
             .iter()
-            .map(|edge_type| lookup_edge_type_temporal(edge_type, ctx))
+            .map(|edge_type| served_edge_shape(edge_type, ctx))
             .collect::<Result<_, _>>()?;
-        return Ok((named.into(), temporal));
+        return Ok((named.into(), shapes));
     }
     let all = ctx.list_edge_types()?;
     let mut walked = Vec::with_capacity(all.len());
-    let mut temporal = Vec::with_capacity(all.len());
+    let mut shapes = Vec::with_capacity(all.len());
     for edge_type in all {
-        if let Ok(is_temporal) = edge_type_shape(&edge_type, ctx)? {
-            temporal.push(is_temporal);
+        if let Ok(shape) = edge_type_shape(&edge_type, ctx)? {
+            shapes.push(shape);
             walked.push(edge_type);
         }
     }
-    Ok((walked.into(), temporal))
+    Ok((walked.into(), shapes))
 }
 
 /// Remove the columns of the edge bound only to filter it.
@@ -11067,20 +11108,23 @@ struct TraverseParams<'a> {
     target_filters: &'a [(String, crate::plan::expr::Expr)],
     /// Inline edge property filters from pattern (e.g., `[r:TYPE {prop: val}]`).
     edge_filters: &'a [(String, crate::plan::expr::Expr)],
-    /// Parallel to `edge_types`: `true` if the type was declared TEMPORAL.
-    /// Hoisted once per traversal so the inner loop never re-queries the
-    /// schema partition.
-    edge_temporal: &'a [bool],
+    /// Parallel to `edge_types`: how each type tells the edges of a pair
+    /// apart. Hoisted once per traversal so the inner loop never re-queries
+    /// the schema partition.
+    edge_shapes: &'a [EdgeShape],
     /// Optional pushed-down time-slice filter for temporal edges.
     temporal_filter: Option<&'a crate::planner::logical::TemporalFilter>,
     /// Named-path variable to bind the source-to-target route. When set, the
-    /// traversal runs sequentially and records the predecessor chain.
+    /// rows are built sequentially, each with the route it was reached over.
     path_variable: Option<&'a str>,
+    /// Set when each target needs its rows once, not once for every path.
+    target_dedup: Option<TargetDedup>,
 }
 
 /// Traverse edges from source nodes to target nodes.
 ///
-/// Dispatches to single-hop or variable-length BFS based on `params.length`.
+/// Dispatches to single-hop or variable-length traversal based on
+/// `params.length`.
 fn execute_traverse(
     input_rows: &[Row],
     params: &TraverseParams<'_>,
@@ -11109,10 +11153,127 @@ pub(crate) struct Hop {
     pub(crate) target: u64,
     pub(crate) edge_type: usize,
     pub(crate) incoming: bool,
+    /// Which of the pair's edges it crossed, as the index of that edge in the
+    /// traversal's [`CrossedEdges`]. `None` when the pair has one edge of the
+    /// type, or when the traversal does not tell them apart.
+    instance: Option<u32>,
 }
 
 /// A hop after the node it was walked from.
 type SourcedHop = (u64, Hop);
+
+/// One of several edges of a pair, as a traversal crossed it.
+struct CrossedEdge {
+    discriminator: Value,
+    /// Its encoded properties, empty when no edge variable is bound to it.
+    props: Vec<u8>,
+}
+
+/// The edges of discriminated types a traversal has crossed, for the hops
+/// that name them by index.
+struct CrossedEdges<'b> {
+    edges: Vec<CrossedEdge>,
+    /// Pays for the edges.
+    held: coordinode_core::budget::MemoryCharge<'b>,
+    /// What `held` has for them.
+    bytes: u64,
+}
+
+impl<'b> CrossedEdges<'b> {
+    fn on(budget: &'b coordinode_core::budget::QueryBudget) -> Self {
+        Self {
+            edges: Vec::new(),
+            held: budget.empty_charge(),
+            bytes: 0,
+        }
+    }
+
+    /// Call `push` with a hop for each edge that `hop`, a neighbour found
+    /// from `src`, stands for: itself, unless its type keeps several edges
+    /// between one pair. Those come in the order of their discriminators, and
+    /// are kept here, for the hop to name, when they are `told_apart`. `hops`
+    /// pays for what is pushed.
+    fn resolve(
+        &mut self,
+        (src, hop): SourcedHop,
+        told_apart: bool,
+        params: &TraverseParams<'_>,
+        hops: &mut coordinode_core::budget::MemoryCharge<'_>,
+        ctx: &mut ExecutionContext<'_>,
+        mut push: impl FnMut(Hop),
+    ) -> Result<(), ExecutionError> {
+        let (Some(EdgeShape::Discriminated(d)), Some(edge_type)) = (
+            params.edge_shapes.get(hop.edge_type),
+            params.edge_types.get(hop.edge_type),
+        ) else {
+            push(hop);
+            return Ok(());
+        };
+        let (from, to) = hop.endpoints(src);
+        let pair = (
+            edge_type.as_str(),
+            NodeId::from_raw(from),
+            NodeId::from_raw(to),
+        );
+        let binds_edge = params.edge_variable.is_some();
+        ctx.visit_edge_instances(pair, &d.value_type, |discriminator, body| {
+            hops.grow(core::mem::size_of::<SourcedHop>() as u64)?;
+            let instance = if told_apart {
+                Some(self.keep(discriminator, if binds_edge { body } else { &[] })?)
+            } else {
+                None
+            };
+            push(Hop { instance, ..hop });
+            Ok(core::ops::ControlFlow::Continue(()))
+        })
+    }
+
+    /// Keep an edge, charged first, and give its index.
+    fn keep(&mut self, discriminator: Value, props: &[u8]) -> Result<u32, ExecutionError> {
+        let index = u32::try_from(self.edges.len()).map_err(|_| {
+            ExecutionError::Unsupported(
+                "a traversal keeps at most 4294967296 discriminated edges at once".into(),
+            )
+        })?;
+        let bytes = (core::mem::size_of::<Vec<u8>>() + props.len()) as u64;
+        let bytes = bytes + discriminator.held_bytes();
+        self.held.grow(bytes)?;
+        self.bytes += bytes;
+        self.edges.push(CrossedEdge {
+            discriminator,
+            props: props.to_vec(),
+        });
+        Ok(index)
+    }
+
+    /// Forget them all, once no hop that names one is left.
+    fn clear(&mut self) {
+        self.edges.clear();
+        self.held.shrink(self.bytes);
+        self.bytes = 0;
+    }
+}
+
+/// What every row a traversal builds is built from.
+#[derive(Clone, Copy)]
+struct RowSource<'a> {
+    params: &'a TraverseParams<'a>,
+    /// The outer bindings the traversal's inline filters read, found once
+    /// for it.
+    filters: &'a TraversalFilters,
+    /// The edges the hops name.
+    crossed: &'a [CrossedEdge],
+}
+
+impl<'a> RowSource<'a> {
+    /// The edge `hop` names and the property that identifies it.
+    fn crossed_edge(self, hop: Hop) -> Option<(&'a str, &'a CrossedEdge)> {
+        let Some(EdgeShape::Discriminated(d)) = self.params.edge_shapes.get(hop.edge_type) else {
+            return None;
+        };
+        Some((d.column.as_str(), self.crossed.get(hop.instance? as usize)?))
+    }
+}
 
 impl Hop {
     /// The edge's stored `(source, target)` for a hop from `from`.
@@ -11125,7 +11286,8 @@ impl Hop {
     }
 }
 
-/// Expand one hop from `src_id` in the given direction and edge types.
+/// Expand one hop from `src_id` in the given direction and edge types. A
+/// neighbour is found once for a type, however many edges of it the pair has.
 ///
 /// Returns ALL hops, no truncation. The caller decides whether to process
 /// them sequentially or in parallel based on
@@ -11188,6 +11350,7 @@ fn expand_one_hop(
                     target: tgt_uid,
                     edge_type: et_idx,
                     incoming: incoming_first,
+                    instance: None,
                 });
             }
         }
@@ -11198,11 +11361,14 @@ fn expand_one_hop(
                 ctx.budget.work(posting_list.len() as u64)?;
                 held.grow(posting_list.len() as u64 * per_neighbor)?;
                 neighbors.reserve(posting_list.len());
-                for tgt_uid in posting_list.iter() {
+                // An edge from the node to itself is in both of its lists, and
+                // was found in the first.
+                for tgt_uid in posting_list.iter().filter(|&uid| uid != src_id.as_raw()) {
                     neighbors.push(Hop {
                         target: tgt_uid,
                         edge_type: et_idx,
                         incoming: true,
+                        instance: None,
                     });
                 }
             }
@@ -11214,18 +11380,12 @@ fn expand_one_hop(
 
 /// Parameters for building a target node row.
 struct TargetRowParams<'a> {
+    /// The input row, which binds the traversal's source.
     input_row: &'a Row,
-    target_uid: u64,
-    /// Whether the edge points from the target into the source.
-    incoming: bool,
-    edge_type: Option<&'a str>,
-    /// Whether the edge type is declared TEMPORAL. When true, the row builder
-    /// emits one row per `(src, tgt)` edgeprop version; when false it emits at
-    /// most one row using the legacy single edgeprop entry.
-    edge_is_temporal: bool,
-    /// The outer bindings the traversal's inline filters read, found once
-    /// for it.
-    filters: &'a TraversalFilters,
+    /// The node the hop was walked from: past the first hop, not the source.
+    from: u64,
+    hop: Hop,
+    source: RowSource<'a>,
 }
 
 /// A traversal target's records with their `valid_from`, and the charge
@@ -11257,14 +11417,14 @@ fn temporal_target_state<'b>(
 
 /// Fetch a target node and build output rows. Returns `Vec` because temporal
 /// edges fan out across versions: a single neighbor pair contributes one row
-/// per stored `valid_from`. Non-temporal edges still emit 0 or 1 rows.
+/// per stored `valid_from`. A hop over any other edge gives 0 or 1 rows.
 fn build_target_rows(
     trp: &TargetRowParams<'_>,
-    params: &TraverseParams<'_>,
     ctx: &mut ExecutionContext<'_>,
 ) -> Result<Vec<Row>, ExecutionError> {
+    let params = trp.source.params;
     let target_variable = params.target_variable;
-    let target_id = NodeId::from_raw(trp.target_uid);
+    let target_id = NodeId::from_raw(trp.hop.target);
 
     // At most one (record, valid_from) pair: the target's state, if any. A
     // temporal target's stays charged while its rows are built.
@@ -11290,7 +11450,7 @@ fn build_target_rows(
         let mut out_row = trp.input_row.clone();
         out_row.insert(
             target_variable.to_string(),
-            Value::Int(trp.target_uid as i64),
+            Value::Int(trp.hop.target as i64),
         );
         insert_stored_properties(&mut out_row, target_variable, &target_record, ctx.interner);
 
@@ -11314,8 +11474,9 @@ fn build_target_rows(
         return Ok(Vec::new());
     }
 
-    let edge_property_rows = match (params.edge_variable, trp.edge_type) {
-        (Some(ev), Some(et)) => bind_edge(materialised_rows, ev, et, trp, params, ctx)?,
+    let edge_type = params.edge_types.get(trp.hop.edge_type);
+    let edge_property_rows = match (params.edge_variable, edge_type) {
+        (Some(ev), Some(et)) => bind_edge(materialised_rows, ev, et, trp, ctx)?,
         _ => materialised_rows,
     };
 
@@ -11325,7 +11486,7 @@ fn build_target_rows(
     let outer = ctx.correlated_row.as_ref();
     let mut kept: Vec<Row> = Vec::with_capacity(edge_property_rows.len());
     for mut row in edge_property_rows {
-        if passes_inline_filters(&mut row, params, trp.filters, outer, &budget)? {
+        if passes_inline_filters(&mut row, params, trp.source.filters, outer, &budget)? {
             kept.push(row);
         }
     }
@@ -11365,34 +11526,30 @@ fn target_state<'b>(
 
 /// Bind the edge variable `ev` of type `et` in each of `rows`: the type
 /// marker, the edge's stored endpoints and its properties. A temporal edge
-/// pairs every row with every stored version of it.
+/// pairs every row with every stored version of it; one of several edges of
+/// a pair is the one the hop crossed, read already.
 fn bind_edge(
     mut rows: Vec<Row>,
     ev: &str,
     et: &str,
     trp: &TargetRowParams<'_>,
-    params: &TraverseParams<'_>,
     ctx: &mut ExecutionContext<'_>,
 ) -> Result<Vec<Row>, ExecutionError> {
-    let Some(Value::Int(source)) = trp.input_row.get(params.source) else {
-        // No source id binding: each row carries only the bare type marker.
-        for row in &mut rows {
-            insert_edge_type(row, ev, et);
-        }
-        return Ok(rows);
-    };
+    let params = trp.source.params;
     // The edge under its own orientation, which an undirected hop finds
     // either way round.
-    let (from, target) = (
-        NodeId::from_raw(*source as u64),
-        NodeId::from_raw(trp.target_uid),
-    );
-    let ends = if trp.incoming {
-        (target, from)
-    } else {
-        (from, target)
-    };
-    if trp.edge_is_temporal {
+    let (from, to) = trp.hop.endpoints(trp.from);
+    let ends = (NodeId::from_raw(from), NodeId::from_raw(to));
+    if let Some(crossed) = trp.source.crossed_edge(trp.hop) {
+        for row in &mut rows {
+            insert_edge_type(row, ev, et);
+            insert_edge_endpoints(row, ev, ends);
+            insert_crossed_edge(row, ev, crossed, ctx.interner);
+        }
+        return Ok(rows);
+    }
+    let shape = params.edge_shapes.get(trp.hop.edge_type);
+    if shape == Some(&EdgeShape::StartIdentified) {
         return bind_edge_versions(&rows, (ev, et), ends, params, ctx);
     }
     let props = ctx
@@ -11473,6 +11630,18 @@ fn insert_encoded_edge_props(row: &mut Row, ev: &str, bytes: &[u8], interner: &F
             row.insert(format!("{ev}.{field_name}"), value);
         }
     }
+}
+
+/// Bind the properties of one of several edges of a pair, the one that
+/// identifies it, which only its key holds, among them.
+fn insert_crossed_edge(
+    row: &mut Row,
+    ev: &str,
+    (column, edge): (&str, &CrossedEdge),
+    interner: &FieldInterner,
+) {
+    insert_encoded_edge_props(row, ev, &edge.props, interner);
+    row.insert(format!("{ev}.{column}"), edge.discriminator.clone());
 }
 
 /// Whether `row` passes the pattern's inline filters on the target and on
@@ -11586,8 +11755,7 @@ fn process_targets_parallel(
 /// One parallel section's work: the targets of one input row.
 struct ParallelTargets<'a> {
     input_row: &'a Row,
-    params: &'a TraverseParams<'a>,
-    filters: &'a TraversalFilters,
+    source: RowSource<'a>,
     pctx: &'a ParallelCtx<'a>,
     unresolved: Mutex<Vec<(u64, Hop)>>,
 }
@@ -11640,7 +11808,7 @@ impl ParallelTargets<'_> {
             guard.push(target_key);
         }
 
-        let Some(mut row) = self.target_columns(target_record, src, hop, labels)? else {
+        let Some(mut row) = self.target_columns(target_record, hop.target, labels)? else {
             return Ok(None);
         };
         self.bind_edge(&mut row, src, hop);
@@ -11648,29 +11816,28 @@ impl ParallelTargets<'_> {
         // sequential path does.
         let passes = passes_inline_filters(
             &mut row,
-            self.params,
-            self.filters,
+            self.source.params,
+            self.source.filters,
             pctx.correlated_row,
             pctx.budget,
         )?;
         Ok(passes.then_some(row))
     }
 
-    /// The input row with the target's columns, or `None` when `record` lacks
-    /// one of the pattern's labels.
+    /// The input row with the columns of `target`, whose record is `record`,
+    /// or `None` when it lacks one of the pattern's labels.
     fn target_columns(
         &self,
         mut record: NodeRecord,
-        src: u64,
-        hop: Hop,
+        target: u64,
         labels: &mut ChunkLabels,
     ) -> Result<Option<Row>, ExecutionError> {
         let ChunkLabels { catalog, wanted } = labels;
-        let pctx = self.pctx;
+        let (pctx, params) = (self.pctx, self.source.params);
         let mut reads = snapshot_reads(pctx)?;
         let wanted = match wanted {
             Some(ids) => ids,
-            unresolved => unresolved.insert(catalog.ids(&mut reads, self.params.target_labels)?),
+            unresolved => unresolved.insert(catalog.ids(&mut reads, params.target_labels)?),
         };
         // A target label without an identity is carried by no node.
         let Some(wanted) = wanted else {
@@ -11681,12 +11848,9 @@ impl ParallelTargets<'_> {
             return Ok(None);
         }
 
-        let variable = self.params.target_variable;
+        let variable = params.target_variable;
         let mut row = self.input_row.clone();
-        // Update source in row so a deeper hop looks its edge properties up
-        // from the actual source, not the start node.
-        row.insert(self.params.source.to_string(), Value::Int(src as i64));
-        row.insert(variable.to_string(), Value::Int(hop.target as i64));
+        row.insert(variable.to_string(), Value::Int(target as i64));
         // Move the decoded payloads; draining retains the record's labels so
         // metadata keeps its original precedence below.
         for (field_id, value) in record.props.drain() {
@@ -11709,10 +11873,9 @@ impl ParallelTargets<'_> {
     /// Bind the edge variable, when the pattern has one, to the edge `hop`
     /// crossed from `src`.
     fn bind_edge(&self, row: &mut Row, src: u64, hop: Hop) {
-        let (Some(ev), Some(et)) = (
-            self.params.edge_variable,
-            self.params.edge_types.get(hop.edge_type),
-        ) else {
+        let params = self.source.params;
+        let (Some(ev), Some(et)) = (params.edge_variable, params.edge_types.get(hop.edge_type))
+        else {
             return;
         };
         let pctx = self.pctx;
@@ -11720,6 +11883,10 @@ impl ParallelTargets<'_> {
         let ends = (NodeId::from_raw(from), NodeId::from_raw(to));
         insert_edge_type(row, ev, et);
         insert_edge_endpoints(row, ev, ends);
+        if let Some(crossed) = self.source.crossed_edge(hop) {
+            insert_crossed_edge(row, ev, crossed, pctx.interner);
+            return;
+        }
         // The same stateless snapshot read as the target's.
         use coordinode_modality::{EdgeStore as _, LocalEdgeStore};
         let (key, bytes) = LocalEdgeStore
@@ -11746,7 +11913,8 @@ fn builds_in_parallel(
     params: &TraverseParams<'_>,
     ctx: &mut ExecutionContext<'_>,
 ) -> bool {
-    let temporal = targets_temporal_label(params, ctx) || params.edge_temporal.iter().any(|t| *t);
+    let temporal = targets_temporal_label(params, ctx)
+        || params.edge_shapes.contains(&EdgeShape::StartIdentified);
     ctx.adaptive.enabled
         && !ctx.txn.has_schema_changes()
         && !temporal
@@ -11760,8 +11928,7 @@ fn builds_in_parallel(
 fn rows_in_parallel(
     neighbors: &[(u64, Hop)],
     row: &Row,
-    params: &TraverseParams<'_>,
-    filters: &TraversalFilters,
+    source: RowSource<'_>,
     budget: &coordinode_core::budget::QueryBudget,
     ctx: &mut ExecutionContext<'_>,
 ) -> Result<(Vec<Row>, Vec<SourcedHop>), ExecutionError> {
@@ -11785,8 +11952,7 @@ fn rows_in_parallel(
     };
     let targets = ParallelTargets {
         input_row: row,
-        params,
-        filters,
+        source,
         pctx: &pctx,
         unresolved: Mutex::new(Vec::new()),
     };
@@ -11815,40 +11981,21 @@ fn rows_in_parallel(
     Ok((rows, unresolved))
 }
 
-/// The rows of the target `hop` reaches from `src`, built sequentially.
-/// `row` binds the traversal's source to `bound`.
+/// The rows of the target `hop` reaches from the node `from`, built
+/// sequentially for the input row `input_row`.
 fn rows_of_hop(
-    (src, hop): (u64, Hop),
-    (bound, row): (u64, &Row),
-    params: &TraverseParams<'_>,
-    filters: &TraversalFilters,
+    (from, hop): SourcedHop,
+    input_row: &Row,
+    source: RowSource<'_>,
     ctx: &mut ExecutionContext<'_>,
 ) -> Result<Vec<Row>, ExecutionError> {
-    // Past the first hop the source is an intermediate node, so the edge's
-    // properties are looked up from a row bound to it. A hop from the node the
-    // row binds already reads the row as it is, without a copy.
-    let rebound;
-    let input_row = if src == bound {
-        row
-    } else {
-        let mut copy = row.clone();
-        copy.insert(params.source.to_string(), Value::Int(src as i64));
-        rebound = copy;
-        &rebound
-    };
     let trp = TargetRowParams {
         input_row,
-        target_uid: hop.target,
-        incoming: hop.incoming,
-        edge_type: params.edge_types.get(hop.edge_type).map(String::as_str),
-        edge_is_temporal: params
-            .edge_temporal
-            .get(hop.edge_type)
-            .copied()
-            .unwrap_or(false),
-        filters,
+        from,
+        hop,
+        source,
     };
-    build_target_rows(&trp, params, ctx)
+    build_target_rows(&trp, ctx)
 }
 
 /// The catalog at the parallel section's snapshot, which every worker reads
@@ -11877,6 +12024,12 @@ fn execute_single_hop_traverse(
     // The outer row a correlated join lends stays the same for the whole
     // traversal: what its filters read of it is found once.
     let filters = TraversalFilters::of(params, ctx.correlated_row.as_ref());
+    let mut crossed = CrossedEdges::on(&budget);
+    let several_per_pair = params
+        .edge_shapes
+        .iter()
+        .any(|shape| matches!(shape, EdgeShape::Discriminated(_)));
+    let told_apart = params.edge_variable.is_some() || params.path_variable.is_some();
 
     for row in input_rows {
         let source_id = match row.get(params.source) {
@@ -11886,7 +12039,7 @@ fn execute_single_hop_traverse(
 
         // The neighbours of this source, held while its rows are built.
         let mut held = budget.empty_charge();
-        let neighbors = expand_one_hop(
+        let mut neighbors = expand_one_hop(
             source_id,
             params.edge_types,
             params.direction,
@@ -11895,6 +12048,22 @@ fn execute_single_hop_traverse(
         )?;
 
         let src = source_id.as_raw();
+        if several_per_pair {
+            // A pattern matches edges, not neighbours: one row for each,
+            // whether or not it names the edge.
+            crossed.clear();
+            let mut edges = Vec::with_capacity(neighbors.len());
+            for hop in neighbors {
+                let push = |edge| edges.push(edge);
+                crossed.resolve((src, hop), told_apart, params, &mut held, ctx, push)?;
+            }
+            neighbors = edges;
+        }
+        let rows = RowSource {
+            params,
+            filters: &filters,
+            crossed: &crossed.edges,
+        };
         if builds_in_parallel(neighbors.len(), params, ctx) && ctx.adaptive.parallel_threshold > 0 {
             ctx.warnings.push(format!(
                 "adaptive: parallel processing activated for node {} ({} edges, threshold {})",
@@ -11903,24 +12072,19 @@ fn execute_single_hop_traverse(
                 ctx.adaptive.parallel_threshold,
             ));
             let with_src: Vec<(u64, Hop)> = neighbors.iter().map(|&hop| (src, hop)).collect();
-            keep_rows_in_parallel(&with_src, (src, row), params, &filters, &mut out, ctx)?;
+            keep_rows_in_parallel(&with_src, row, rows, &mut out, ctx)?;
         } else {
             // One-hop named path: source -> target, over the edge as it is
             // stored.
-            let route = |src: u64, hop: Hop| {
-                let (rel_source, rel_target) = hop.endpoints(src);
-                let edge_type = params.edge_types.get(hop.edge_type);
+            let route = |at: usize| {
+                let hop = neighbors[at];
                 Value::Path(coordinode_core::graph::types::PathValue {
                     nodes: vec![src, hop.target],
-                    rels: vec![coordinode_core::graph::types::PathRel {
-                        edge_type: edge_type.cloned().unwrap_or_default(),
-                        source: rel_source,
-                        target: rel_target,
-                    }],
+                    rels: vec![path_rel((src, hop), params.edge_types, rows.crossed)],
                 })
             };
-            let hops = neighbors.into_iter().map(|hop| (src, hop));
-            keep_rows_in_sequence(hops, (src, row), route, params, &filters, &mut out, ctx)?;
+            let hops = neighbors.iter().map(|&hop| (src, hop));
+            keep_rows_in_sequence(hops, row, route, rows, &mut out, ctx)?;
         }
         drop(held);
     }
@@ -11966,39 +12130,36 @@ impl<'b> KeptRows<'b> {
 
 /// Keep the rows of `neighbors`, built in parallel; the targets that path
 /// cannot read follow sequentially. It runs only without a path variable, so
-/// no route is bound. `row` comes with the node it binds the source to.
+/// no route is bound.
 fn keep_rows_in_parallel(
     neighbors: &[(u64, Hop)],
-    (bound, row): (u64, &Row),
-    params: &TraverseParams<'_>,
-    filters: &TraversalFilters,
+    row: &Row,
+    source: RowSource<'_>,
     out: &mut KeptRows<'_>,
     ctx: &mut ExecutionContext<'_>,
 ) -> Result<(), ExecutionError> {
-    let (rows, unresolved) = rows_in_parallel(neighbors, row, params, filters, out.budget, ctx)?;
+    let (rows, unresolved) = rows_in_parallel(neighbors, row, source, out.budget, ctx)?;
     out.keep(rows)?;
     for hop in unresolved {
-        out.keep(rows_of_hop(hop, (bound, row), params, filters, ctx)?)?;
+        out.keep(rows_of_hop(hop, row, source, ctx)?)?;
     }
     Ok(())
 }
 
-/// Keep the rows of `neighbors`, built one target at a time, each with its
-/// `route` bound when the pattern names its path. `origin` is the input row
-/// after the node it binds the source to.
+/// Keep the rows of `neighbors`, built one target at a time, each with the
+/// `route` of its place in `neighbors` bound when the pattern names its path.
 fn keep_rows_in_sequence(
     neighbors: impl IntoIterator<Item = (u64, Hop)>,
-    origin: (u64, &Row),
-    route: impl Fn(u64, Hop) -> Value,
-    params: &TraverseParams<'_>,
-    filters: &TraversalFilters,
+    input_row: &Row,
+    route: impl Fn(usize) -> Value,
+    source: RowSource<'_>,
     out: &mut KeptRows<'_>,
     ctx: &mut ExecutionContext<'_>,
 ) -> Result<(), ExecutionError> {
-    for (src, hop) in neighbors {
-        let mut rows = rows_of_hop((src, hop), origin, params, filters, ctx)?;
-        if let Some(path_variable) = params.path_variable {
-            let path = route(src, hop);
+    for (at, hop) in neighbors.into_iter().enumerate() {
+        let mut rows = rows_of_hop(hop, input_row, source, ctx)?;
+        if let (Some(path_variable), false) = (source.params.path_variable, rows.is_empty()) {
+            let path = route(at);
             for row in &mut rows {
                 row.insert(path_variable.to_string(), path.clone());
             }
@@ -12011,15 +12172,15 @@ fn keep_rows_in_sequence(
 /// Reconstruct the route from `source` to `target` as a path value, using the
 /// BFS predecessor map (`pred[n] = Some((prev, hop))`, the hop that reached
 /// `n` from `prev`; the source's entry is `None`). The route is the shortest
-/// one the level-synchronous BFS discovered to `target`, each relationship
-/// with its stored source and target. Returns a zero-length path when
-/// `source == target`.
+/// one the level-synchronous BFS discovered to `target`, each relationship as
+/// [`path_rel`] names it, without a discriminator: the search looks for
+/// neighbours. Returns a zero-length path when `source == target`.
 fn reconstruct_bfs_path(
     source: u64,
     target: u64,
     pred: &rustc_hash::FxHashMap<u64, Option<(u64, Hop)>>,
     edge_types: &[String],
-) -> Value {
+) -> coordinode_core::graph::types::PathValue {
     let mut back: Vec<Hop> = Vec::new();
     let mut cur = target;
     while cur != source {
@@ -12040,17 +12201,31 @@ fn reconstruct_bfs_path(
     nodes.push(source);
     let mut prev = source;
     for hop in back {
-        let edge_type = edge_types.get(hop.edge_type).cloned().unwrap_or_default();
-        let (rel_source, rel_target) = hop.endpoints(prev);
-        rels.push(coordinode_core::graph::types::PathRel {
-            edge_type,
-            source: rel_source,
-            target: rel_target,
-        });
+        rels.push(path_rel((prev, hop), edge_types, &[]));
         nodes.push(hop.target);
         prev = hop.target;
     }
-    Value::Path(coordinode_core::graph::types::PathValue { nodes, rels })
+    coordinode_core::graph::types::PathValue { nodes, rels }
+}
+
+/// The relationship `hop` crossed from `from`, with its stored source and
+/// target, and its discriminator when the hop says which of the pair's edges
+/// it was.
+fn path_rel(
+    (from, hop): SourcedHop,
+    edge_types: &[String],
+    crossed: &[CrossedEdge],
+) -> coordinode_core::graph::types::PathRel {
+    let (source, target) = hop.endpoints(from);
+    coordinode_core::graph::types::PathRel {
+        edge_type: edge_types.get(hop.edge_type).cloned().unwrap_or_default(),
+        source,
+        target,
+        discriminator: hop
+            .instance
+            .and_then(|i| crossed.get(i as usize))
+            .map(|edge| edge.discriminator.clone()),
+    }
 }
 
 /// Expand a whole BFS frontier by one hop, returning the `(src, tgt,
@@ -12084,12 +12259,12 @@ fn expand_frontier(
     Ok(out)
 }
 
-/// Variable-length path traversal: level-synchronous BFS with edge-based
-/// cycle detection.
+/// Variable-length path traversal, one depth at a time.
 ///
-/// Semantics: finds all nodes reachable from source within [min_hops..max_hops]
-/// via the specified edge types. Uses relationship-uniqueness (same edge cannot
-/// be traversed twice in a single BFS from one source).
+/// Semantics: a row for every path of min_hops to max_hops relationships of
+/// the specified types from the source. A path runs over no relationship
+/// twice; two paths may share any of theirs. When nothing the query returns
+/// tells the paths to one target apart, each target gives its rows once.
 fn execute_varlen_traverse(
     input_rows: &[Row],
     params: &TraverseParams<'_>,
@@ -12106,155 +12281,491 @@ fn execute_varlen_traverse(
         return Ok(Vec::new());
     }
 
-    // Per-node emission: when the planner proved the result cannot observe target
-    // multiplicity (count(DISTINCT target), no path/edge variable), emit each
-    // reached target once instead of once per reaching edge. Traversal itself is
-    // unchanged; only row emission is deduped. Cuts O(edges) rows to O(nodes).
-    let dedup_targets = ctx.dedup_varlen_targets
-        && params.path_variable.is_none()
-        && params.edge_variable.is_none();
+    let dedup_targets = params.target_dedup.is_some();
+    // Then a target any path reaches is reached by its shortest one, and a
+    // walk that expands each node once finds it: O(edges) instead of
+    // O(paths). A lower bound above one breaks that: the shortest path may be
+    // too short where a longer one is not.
+    let shortest_suffices = dedup_targets && min_hops <= 1;
 
-    // Minimal emission: when dedup is active AND the target carries no label or
-    // inline property filter to check, the sole consumer (count(DISTINCT target))
-    // reads only the target id. Emit a bare target binding and skip the whole
-    // per-row materialisation (target node read + decode + property formatting +
-    // computed-property injection) that dominates a dense traversal. When labels
-    // or filters are present we keep deduping but still materialise so the filter
-    // can be applied.
-    let minimal_emit =
-        dedup_targets && params.target_labels.is_empty() && params.target_filters.is_empty();
+    // Minimal emission: when nothing above reads more of the target than its id
+    // AND it carries no label or inline property filter to check, emit a bare
+    // target binding and skip the whole per-row materialisation (target node
+    // read + decode + property formatting + computed-property injection) that
+    // dominates a dense traversal.
+    let minimal_emit = params.target_dedup.is_some_and(|dedup| dedup.ids_only)
+        && params.target_labels.is_empty()
+        && params.target_filters.is_empty();
 
     // Its own handle: charges taken here outlive the borrows of `ctx` below.
     let budget = Arc::clone(&ctx.budget);
     let mut out = KeptRows::on(&budget);
     // The outer row a correlated join lends stays the same for the whole
     // traversal: what its filters read of it is found once.
-    let filters = TraversalFilters::of(params, ctx.correlated_row.as_ref());
+    let traversal = VarlenTraversal {
+        params,
+        filters: TraversalFilters::of(params, ctx.correlated_row.as_ref()),
+        min_hops,
+        max_hops,
+        dedup_targets,
+        minimal_emit,
+    };
 
     for row in input_rows {
         let Some(Value::Int(source)) = row.get(params.source) else {
             continue;
         };
-        let source = *source as u64;
-        let mut walk = VarlenWalk::from_source(source, params, dedup_targets, &budget);
-        let mut frontier_bytes = 0u64;
-        let mut divergence_detected = false;
-        // Frontier: UIDs at the current BFS depth.
-        let mut frontier: Vec<u64> = vec![source];
-
-        for depth in 1..=max_hops {
-            if frontier.is_empty() {
-                break;
-            }
-            // This depth's expansions, next frontier and emitted neighbours.
-            let mut level = walk.held.empty_like();
-            let edges_before = walk.edges;
-            let (next_frontier, reached) =
-                walk.step(&frontier, depth >= min_hops, params, &mut level, ctx)?;
-            if !divergence_detected {
-                let depth_edges = walk.edges - edges_before;
-                divergence_detected =
-                    warn_on_divergence(depth, walk.edges, depth_edges, frontier.len(), ctx);
-            }
-
-            // Build result rows: parallel if enough neighbors, sequential otherwise.
-            if minimal_emit {
-                // Bare target binding only: count(DISTINCT target) reads nothing
-                // else. `reached` is already deduped to distinct targets.
-                for (_, hop) in reached {
-                    let mut bare = row.clone();
-                    bare.insert(
-                        params.target_variable.to_string(),
-                        Value::Int(hop.target as i64),
-                    );
-                    out.keep([bare])?;
-                }
-            } else if builds_in_parallel(reached.len(), params, ctx) {
-                keep_rows_in_parallel(&reached, (source, row), params, &filters, &mut out, ctx)?;
-            } else {
-                let route = |_, hop: Hop| walk.route(source, hop.target, params.edge_types);
-                let origin = (source, row);
-                keep_rows_in_sequence(reached, origin, route, params, &filters, &mut out, ctx)?;
-            }
-
-            frontier = next_frontier;
-            // The next frontier lives on as the frontier, in place of the
-            // last; the rest of this depth's memory is gone with its charge.
-            walk.held.shrink(frontier_bytes);
-            frontier_bytes = (frontier.len() * core::mem::size_of::<u64>()) as u64;
-            walk.held.grow(frontier_bytes)?;
-            drop(level);
+        let origin = (*source as u64, row);
+        if shortest_suffices {
+            traversal.keep_targets(origin, &mut out, ctx)?;
+        } else {
+            traversal.keep_paths(origin, &mut out, ctx)?;
         }
     }
 
     Ok(out.into_rows())
 }
 
+/// A variable-length traversal, the same for every input row.
+struct VarlenTraversal<'a> {
+    params: &'a TraverseParams<'a>,
+    filters: TraversalFilters,
+    min_hops: usize,
+    max_hops: usize,
+    /// Give each target its rows once.
+    dedup_targets: bool,
+    /// Bind the target alone, without reading it.
+    minimal_emit: bool,
+}
+
+impl VarlenTraversal<'_> {
+    /// Keep the rows of each target some path from `origin` reaches: the
+    /// input row after the node it binds the source to. Only for a traversal
+    /// whose shortest path to a target is long enough.
+    fn keep_targets(
+        &self,
+        origin: (u64, &Row),
+        out: &mut KeptRows<'_>,
+        ctx: &mut ExecutionContext<'_>,
+    ) -> Result<(), ExecutionError> {
+        let direction = self.params.direction;
+        let mut walk = TargetWalk::from_source(origin.0, direction, self.max_hops, out.budget);
+        let mut diverged = false;
+        for depth in 1..=self.max_hops {
+            let frontier = walk.frontier.len();
+            if frontier == 0 {
+                break;
+            }
+            // This depth's expansions and emitted neighbours.
+            let mut level = walk.held.empty_like();
+            let edges_before = walk.edges;
+            let reached = walk.step(self.params, &mut level, ctx)?;
+            let depth_edges = walk.edges - edges_before;
+            diverged =
+                diverged || warn_on_divergence(depth, walk.edges, depth_edges, frontier, ctx);
+            self.keep_rows(&reached, origin.1, &[], |_| Value::Null, out, ctx)?;
+        }
+        Ok(())
+    }
+
+    /// Keep the rows of each path from `origin`, or of each target the paths
+    /// reach when targets are emitted once.
+    fn keep_paths(
+        &self,
+        origin: (u64, &Row),
+        out: &mut KeptRows<'_>,
+        ctx: &mut ExecutionContext<'_>,
+    ) -> Result<(), ExecutionError> {
+        let params = self.params;
+        let mut walk = PathWalk::from_source(origin.0, out.budget);
+        let mut emitted = self
+            .dedup_targets
+            .then(rustc_hash::FxHashSet::<u64>::default);
+        let mut emitted_held = out.budget.empty_charge();
+        let mut diverged = false;
+        for depth in 1..=self.max_hops {
+            let frontier = walk.frontier.len();
+            if frontier == 0 {
+                break;
+            }
+            walk.step(params, ctx)?;
+            let steps = walk.frontier.len();
+            diverged =
+                diverged || warn_on_divergence(depth, walk.steps.len(), steps, frontier, ctx);
+            if depth < self.min_hops {
+                continue;
+            }
+
+            let mut level = out.budget.empty_charge();
+            level.grow((steps * core::mem::size_of::<SourcedHop>()) as u64)?;
+            let mut reached = walk.last_hops();
+            if let Some(emitted) = &mut emitted {
+                emitted_held.grow(reached.len() as u64 * SET_ENTRY)?;
+                let candidates = reached.len();
+                reached.retain(|(_, hop)| emitted.insert(hop.target));
+                emitted_held.shrink((candidates - reached.len()) as u64 * SET_ENTRY);
+            }
+            // A route is bound only when every path is emitted: a hop's place
+            // in `reached` is its path's place in the frontier.
+            let first = walk.frontier.start;
+            let route = |at: usize| Value::Path(walk.route(first + at, params.edge_types));
+            self.keep_rows(&reached, origin.1, &walk.crossed.edges, route, out, ctx)?;
+        }
+        Ok(())
+    }
+
+    /// Keep the rows of the hops in `reached`, in parallel if there are
+    /// enough of them. `crossed` are the edges they name, and `route` is the
+    /// path that ends with the hop at a place in `reached`.
+    fn keep_rows(
+        &self,
+        reached: &[SourcedHop],
+        row: &Row,
+        crossed: &[CrossedEdge],
+        route: impl Fn(usize) -> Value,
+        out: &mut KeptRows<'_>,
+        ctx: &mut ExecutionContext<'_>,
+    ) -> Result<(), ExecutionError> {
+        let params = self.params;
+        if self.minimal_emit {
+            // Bare target binding only: count(DISTINCT target) reads nothing
+            // else. `reached` is already deduped to distinct targets.
+            for (_, hop) in reached {
+                let mut bare = row.clone();
+                bare.insert(
+                    params.target_variable.to_string(),
+                    Value::Int(hop.target as i64),
+                );
+                out.keep([bare])?;
+            }
+            return Ok(());
+        }
+        let source = RowSource {
+            params,
+            filters: &self.filters,
+            crossed,
+        };
+        if builds_in_parallel(reached.len(), params, ctx) {
+            keep_rows_in_parallel(reached, row, source, out, ctx)
+        } else {
+            keep_rows_in_sequence(reached.iter().copied(), row, route, source, out, ctx)
+        }
+    }
+}
+
 /// What an entry of a visited set takes: its key and value with the hash
 /// table's slot and control byte.
 const SET_ENTRY: u64 = (core::mem::size_of::<(u64, u64, usize)>() + 1) as u64;
-/// What an entry of the predecessor map takes, counted as [`SET_ENTRY`] is.
-const PRED_ENTRY: u64 = (core::mem::size_of::<(u64, Option<(u64, usize)>)>() + 1) as u64;
 
-/// The state of one source's variable-length traversal. The keys are internal
-/// ids (not attacker-controlled), so a fast non-DoS hasher is the right choice
-/// on this hot loop.
-struct VarlenWalk<'b> {
-    /// Pays for the sets, the predecessor map and the current frontier for
-    /// this source's whole traversal.
-    held: coordinode_core::budget::MemoryCharge<'b>,
-    /// The part of `held` the sets and the map take.
-    sets_bytes: u64,
-    /// Edge-level cycle detection: the edge's stored (source, target,
-    /// edge_type_idx), whichever end it was walked from. Prevents traversing
-    /// the same relationship twice.
-    visited_edges: rustc_hash::FxHashSet<(u64, u64, usize)>,
-    /// Nodes already expanded. A node is expanded at most once: re-expanding
-    /// it (reached again via a different edge at the same or a later depth)
-    /// would only re-encounter its already-visited out-edges, so the emitted
-    /// rows are identical and the adjacency read is pure waste.
-    expanded: rustc_hash::FxHashSet<u64>,
-    /// Target nodes already emitted, kept only when each is emitted once.
-    emitted: Option<rustc_hash::FxHashSet<u64>>,
-    /// The first (shortest) route to each reached node, kept only when the
-    /// pattern names its path: the node before it and the hop between them,
-    /// `None` for the source.
-    pred: Option<rustc_hash::FxHashMap<u64, Option<(u64, Hop)>>>,
-    /// Edges walked so far.
-    edges: usize,
+/// One path from the source of a traversal, as the path it extends and the
+/// hop it adds.
+struct PathStep {
+    /// The place of the path it extends (see [`PathWalk`]).
+    prev: usize,
+    hop: Hop,
 }
 
-impl<'b> VarlenWalk<'b> {
+/// Every path from one source, extended one hop at a time. A path runs over
+/// no relationship twice, by its whole address: type, source, target and
+/// discriminator. Paths that meet in a node go on from it separately, over
+/// one reading of its adjacency.
+///
+/// A path is named by its place: 0 is the empty path at the source, and `n`
+/// is the one that ends with `steps[n - 1]`.
+struct PathWalk<'b> {
+    /// Pays for the steps and the hops for this source's whole traversal.
+    held: coordinode_core::budget::MemoryCharge<'b>,
+    source: u64,
+    steps: Vec<PathStep>,
+    /// The places of the paths of the current depth.
+    frontier: core::ops::Range<usize>,
+    /// The hops out of each node expanded so far, as a range of `hops`. The
+    /// keys are internal ids (not attacker-controlled), so a fast non-DoS
+    /// hasher is the right choice on this hot loop.
+    expanded: rustc_hash::FxHashMap<u64, core::ops::Range<usize>>,
+    hops: Vec<Hop>,
+    /// The edges the hops name.
+    crossed: CrossedEdges<'b>,
+}
+
+impl<'b> PathWalk<'b> {
+    fn from_source(source: u64, budget: &'b coordinode_core::budget::QueryBudget) -> Self {
+        Self {
+            held: budget.empty_charge(),
+            source,
+            steps: Vec::new(),
+            frontier: 0..1,
+            expanded: rustc_hash::FxHashMap::default(),
+            hops: Vec::new(),
+            crossed: CrossedEdges::on(budget),
+        }
+    }
+
+    /// The node the path at `place` ends at.
+    fn end(&self, place: usize) -> u64 {
+        place
+            .checked_sub(1)
+            .map_or(self.source, |step| self.steps[step].hop.target)
+    }
+
+    /// Extend every path of the frontier by one hop; the extended ones are
+    /// the next frontier.
+    fn step(
+        &mut self,
+        params: &TraverseParams<'_>,
+        ctx: &mut ExecutionContext<'_>,
+    ) -> Result<(), ExecutionError> {
+        let frontier = self.frontier.clone();
+        self.expand_ends(frontier.clone(), params, ctx)?;
+
+        let first = self.steps.len() + 1;
+        let step_bytes = core::mem::size_of::<PathStep>() as u64;
+        for place in frontier {
+            let from = self.end(place);
+            let Some(hops) = self.expanded.get(&from).cloned() else {
+                continue;
+            };
+            // Paths multiply where the edges they run over do not: each
+            // extension is work of its own, and charged before it is kept.
+            let extensions = hops.len() as u64;
+            ctx.budget.work(extensions)?;
+            self.held.grow(extensions * step_bytes)?;
+            let before = self.steps.len();
+            for hop in hops {
+                let hop = self.hops[hop];
+                if !self.runs_over(place, (from, hop)) {
+                    self.steps.push(PathStep { prev: place, hop });
+                }
+            }
+            let kept = (self.steps.len() - before) as u64;
+            self.held.shrink((extensions - kept) * step_bytes);
+        }
+        self.frontier = first..self.steps.len() + 1;
+        Ok(())
+    }
+
+    /// Read the hops out of the nodes the paths at `places` end at, those not
+    /// read before.
+    fn expand_ends(
+        &mut self,
+        places: core::ops::Range<usize>,
+        params: &TraverseParams<'_>,
+        ctx: &mut ExecutionContext<'_>,
+    ) -> Result<(), ExecutionError> {
+        // The nodes to expand are at most the paths: charged before the list
+        // and the map grow.
+        let mut level = self.held.empty_like();
+        let id = core::mem::size_of::<u64>() as u64;
+        level.grow(places.len() as u64 * (SET_ENTRY + id))?;
+        let mut to_expand = Vec::new();
+        for place in places {
+            let node = self.end(place);
+            if let std::collections::hash_map::Entry::Vacant(unread) = self.expanded.entry(node) {
+                unread.insert(0..0);
+                to_expand.push(node);
+            }
+        }
+        self.held.grow(to_expand.len() as u64 * SET_ENTRY)?;
+
+        let expansions = expand_frontier(&to_expand, params, ctx, &mut level)?;
+        self.held
+            .grow((expansions.len() * core::mem::size_of::<Hop>()) as u64)?;
+        // They come in the order of the nodes.
+        let mut expansions = expansions.into_iter().peekable();
+        for node in to_expand {
+            let first = self.hops.len();
+            while let Some(found) = expansions.next_if(|(src, _)| *src == node) {
+                let hops = &mut self.hops;
+                let push = |hop| hops.push(hop);
+                self.crossed
+                    .resolve(found, true, params, &mut self.held, ctx, push)?;
+            }
+            self.expanded.insert(node, first..self.hops.len());
+        }
+        Ok(())
+    }
+
+    /// Whether the path at `place` already runs over the edge `hop` crosses
+    /// from `from`, whichever end it was walked from.
+    fn runs_over(&self, mut place: usize, (from, hop): SourcedHop) -> bool {
+        let ends = hop.endpoints(from);
+        while let Some(step) = place.checked_sub(1).map(|step| &self.steps[step]) {
+            place = step.prev;
+            if step.hop.edge_type == hop.edge_type
+                && step.hop.endpoints(self.end(place)) == ends
+                && self.discriminator(step.hop) == self.discriminator(hop)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn discriminator(&self, hop: Hop) -> Option<&Value> {
+        let edge = self.crossed.edges.get(hop.instance? as usize)?;
+        Some(&edge.discriminator)
+    }
+
+    /// The last hop of each path of the frontier, after the node it was
+    /// walked from.
+    fn last_hops(&self) -> Vec<SourcedHop> {
+        // The frontier starts past the empty path once a step was taken.
+        let steps = &self.steps[self.frontier.start - 1..];
+        steps
+            .iter()
+            .map(|step| (self.end(step.prev), step.hop))
+            .collect()
+    }
+
+    /// The path at `place`.
+    fn route(
+        &self,
+        mut place: usize,
+        edge_types: &[String],
+    ) -> coordinode_core::graph::types::PathValue {
+        let (mut nodes, mut rels) = (vec![self.end(place)], Vec::new());
+        while let Some(step) = place.checked_sub(1).map(|step| &self.steps[step]) {
+            place = step.prev;
+            let from = self.end(place);
+            rels.push(path_rel((from, step.hop), edge_types, &self.crossed.edges));
+            nodes.push(from);
+        }
+        nodes.reverse();
+        rels.reverse();
+        coordinode_core::graph::types::PathValue { nodes, rels }
+    }
+}
+
+/// The nodes one source reaches, each found by its shortest path. The keys
+/// are internal ids (not attacker-controlled), so a fast non-DoS hasher is the
+/// right choice on this hot loop.
+struct TargetWalk<'b> {
+    /// Pays for the sets and the frontier for this source's whole traversal.
+    held: coordinode_core::budget::MemoryCharge<'b>,
+    /// What `held` has for them.
+    bytes: u64,
+    /// The nodes the last depth reached.
+    frontier: Vec<u64>,
+    /// Edge-level cycle detection: the edge's stored (source, target,
+    /// edge_type_idx), whichever end it was walked from. Prevents traversing
+    /// the same relationship twice. Several edges of one type between a pair
+    /// are crossed together, the first time the pair is.
+    visited_edges: rustc_hash::FxHashSet<(u64, u64, usize)>,
+    /// Nodes already expanded. A node is expanded at most once: what it leads
+    /// to was reached then, by a path no longer than any later one.
+    expanded: rustc_hash::FxHashSet<u64>,
+    /// Target nodes already emitted.
+    emitted: rustc_hash::FxHashSet<u64>,
+    /// Edges walked so far.
+    edges: usize,
+    /// Steps taken so far.
+    depth: usize,
+    /// Of an undirected walk only, the way back to the source: no edge is
+    /// left to arrive there by, every one of its own being walked first.
+    way_back: Option<WayBack>,
+}
+
+/// The shortest way from the source of an undirected walk back to it: its
+/// shortest cycle, which an edge closes between two nodes reached over
+/// different first edges.
+struct WayBack {
+    source: u64,
+    max_hops: usize,
+    /// Of each node reached, how far it is and the first edge towards it.
+    reached: rustc_hash::FxHashMap<u64, (usize, usize)>,
+    /// Whether one of at most `max_hops` edges was found.
+    found: bool,
+}
+
+impl WayBack {
+    /// Note that the `edge`-th edge walked leads from `src` to `hop.target`
+    /// at `depth`.
+    fn note(&mut self, (src, hop): SourcedHop, depth: usize, edge: usize) {
+        if hop.target == self.source {
+            return;
+        }
+        // A node is expanded after it was reached.
+        let first = match self.reached.get(&src) {
+            Some(&(_, first)) if src != self.source => first,
+            _ => edge,
+        };
+        match self.reached.entry(hop.target) {
+            std::collections::hash_map::Entry::Vacant(new) => {
+                new.insert((depth, first));
+            }
+            std::collections::hash_map::Entry::Occupied(other) => {
+                let &(back, other_first) = other.get();
+                self.found |= other_first != first && depth + back <= self.max_hops;
+            }
+        }
+    }
+}
+
+impl<'b> TargetWalk<'b> {
     fn from_source(
         source: u64,
-        params: &TraverseParams<'_>,
-        dedup_targets: bool,
+        direction: Direction,
+        max_hops: usize,
         budget: &'b coordinode_core::budget::QueryBudget,
     ) -> Self {
         Self {
             held: budget.empty_charge(),
-            sets_bytes: 0,
+            bytes: 0,
+            frontier: vec![source],
             visited_edges: rustc_hash::FxHashSet::default(),
             expanded: rustc_hash::FxHashSet::default(),
-            emitted: dedup_targets.then(rustc_hash::FxHashSet::default),
-            pred: params
-                .path_variable
-                .map(|_| core::iter::once((source, None)).collect()),
+            emitted: rustc_hash::FxHashSet::default(),
             edges: 0,
+            depth: 0,
+            way_back: (direction == Direction::Both).then(|| WayBack {
+                source,
+                max_hops,
+                reached: rustc_hash::FxHashMap::default(),
+                found: false,
+            }),
         }
     }
 
-    /// Walk one hop from the whole `frontier`: the next frontier, and the hops
-    /// that `emits` rows, each with its source. `level` pays for what lives
-    /// only as long as this depth.
+    /// Whether the source, one end of the pair `hop` was walked over from
+    /// `src`, has another edge of the type back from the other end.
+    fn returns_at_once(
+        (src, hop): SourcedHop,
+        params: &TraverseParams<'_>,
+        ctx: &mut ExecutionContext<'_>,
+    ) -> Result<bool, ExecutionError> {
+        let (Some(EdgeShape::Discriminated(d)), Some(edge_type)) = (
+            params.edge_shapes.get(hop.edge_type),
+            params.edge_types.get(hop.edge_type),
+        ) else {
+            return Ok(false);
+        };
+        let (from, to) = hop.endpoints(src);
+        let pair = (
+            edge_type.as_str(),
+            NodeId::from_raw(from),
+            NodeId::from_raw(to),
+        );
+        let mut edges = 0;
+        ctx.visit_edge_instances(pair, &d.value_type, |_, _| {
+            edges += 1;
+            Ok(if edges < 2 {
+                core::ops::ControlFlow::Continue(())
+            } else {
+                core::ops::ControlFlow::Break(())
+            })
+        })?;
+        Ok(edges == 2)
+    }
+
+    /// Walk one hop from the whole frontier: the hops that reach a target for
+    /// the first time, each with its source. `level` pays for what lives only
+    /// as long as this depth.
     fn step(
         &mut self,
-        frontier: &[u64],
-        emits: bool,
         params: &TraverseParams<'_>,
         level: &mut coordinode_core::budget::MemoryCharge<'b>,
         ctx: &mut ExecutionContext<'_>,
-    ) -> Result<(Vec<u64>, Vec<SourcedHop>), ExecutionError> {
+    ) -> Result<Vec<SourcedHop>, ExecutionError> {
         // Expand the whole depth frontier in one step. Each node expands at
         // most once across the traversal, so filter to the not-yet-expanded
         // members (in frontier order) and hand them to the frontier-level
@@ -12264,24 +12775,18 @@ impl<'b> VarlenWalk<'b> {
         // The set of expanded nodes and the list to expand grow by at most the
         // frontier: charged before they do.
         let id = core::mem::size_of::<u64>() as u64;
-        level.grow(frontier.len() as u64 * (SET_ENTRY + id))?;
-        let to_expand: Vec<u64> = frontier
-            .iter()
-            .copied()
-            .filter(|&node| self.expanded.insert(node))
-            .collect();
+        level.grow(self.frontier.len() as u64 * (SET_ENTRY + id))?;
+        let mut to_expand = core::mem::take(&mut self.frontier);
+        to_expand.retain(|&node| self.expanded.insert(node));
         let expansions = expand_frontier(&to_expand, params, ctx, level)?;
 
         // Each expansion may enter the visited set, the next frontier, the
-        // predecessor map, the emitted set and this depth's neighbours:
+        // emitted set, the way back's map and this depth's neighbours:
         // charged for all of them before any grows.
-        let per_expansion = SET_ENTRY
-            + id
-            + self.pred.as_ref().map_or(0, |_| PRED_ENTRY)
-            + self.emitted.as_ref().map_or(0, |_| SET_ENTRY)
-            + core::mem::size_of::<(u64, Hop)>() as u64;
+        let sets = if self.way_back.is_some() { 3 } else { 2 };
+        let per_expansion = sets * SET_ENTRY + id + core::mem::size_of::<SourcedHop>() as u64;
         level.grow(expansions.len() as u64 * per_expansion)?;
-        let mut next_frontier = Vec::new();
+        self.depth += 1;
         let mut reached = Vec::new();
         for (src, hop) in expansions {
             let (stored_src, stored_tgt) = hop.endpoints(src);
@@ -12292,35 +12797,44 @@ impl<'b> VarlenWalk<'b> {
                 continue;
             }
             self.edges += 1;
-            next_frontier.push(hop.target);
-            if let Some(pred) = &mut self.pred {
-                pred.entry(hop.target).or_insert(Some((src, hop)));
-            }
-            if emits && self.emitted.as_mut().is_none_or(|e| e.insert(hop.target)) {
+            self.frontier.push(hop.target);
+            // Whichever edge reached it: which of them the pair has is not
+            // read.
+            if self.emitted.insert(hop.target) {
                 reached.push((src, hop));
             }
+            let Some(way_back) = &mut self.way_back else {
+                continue;
+            };
+            if !way_back.found {
+                way_back.note((src, hop), self.depth, self.edges);
+                // Longer cycles run over a pair once: only the source's own
+                // pairs matter by how many edges they have.
+                way_back.found |= self.depth == 1
+                    && way_back.max_hops >= 2
+                    && hop.target != way_back.source
+                    && Self::returns_at_once((src, hop), params, ctx)?;
+            }
+            if way_back.found && self.emitted.insert(way_back.source) {
+                let target = way_back.source;
+                reached.push((src, Hop { target, ..hop }));
+            }
         }
-        // The sets and the map outlive this depth: their part of the charge
-        // moves to the traversal's.
-        let entries = self.visited_edges.len()
-            + self.expanded.len()
-            + self.emitted.as_ref().map_or(0, |e| e.len());
-        let lasting = entries as u64 * SET_ENTRY
-            + self.pred.as_ref().map_or(0, |p| p.len()) as u64 * PRED_ENTRY;
-        if lasting > self.sets_bytes {
-            let more = lasting - self.sets_bytes;
+        // The sets and the frontier outlive this depth: their part of the
+        // charge moves to the traversal's.
+        let returning = self.way_back.as_ref().map_or(0, |back| back.reached.len());
+        let entries =
+            self.visited_edges.len() + self.expanded.len() + self.emitted.len() + returning;
+        let lasting = entries as u64 * SET_ENTRY + self.frontier.len() as u64 * id;
+        if lasting > self.bytes {
+            let more = lasting - self.bytes;
             self.held.grow(more)?;
             level.shrink(more);
-            self.sets_bytes = lasting;
+        } else {
+            self.held.shrink(self.bytes - lasting);
         }
-        Ok((next_frontier, reached))
-    }
-
-    /// The route walked from `source` to `target`; NULL when none is kept.
-    fn route(&self, source: u64, target: u64, edge_types: &[String]) -> Value {
-        self.pred.as_ref().map_or(Value::Null, |pred| {
-            reconstruct_bfs_path(source, target, pred, edge_types)
-        })
+        self.bytes = lasting;
+        Ok(reached)
     }
 }
 
@@ -14945,13 +15459,7 @@ fn execute_shortest_path(
     // An untyped pattern names no type, and the frontier expands per named
     // type, so without this the BFS explores nothing and calls the target
     // unreachable. Resolved once for the whole call, not per row.
-    let resolved_types: Vec<String>;
-    let edge_types: &[String] = if sp.edge_types.is_empty() {
-        resolved_types = ctx.list_edge_types()?;
-        &resolved_types
-    } else {
-        sp.edge_types
-    };
+    let (edge_types, edge_shapes) = traversed_types(sp.edge_types, ctx)?;
 
     for row in rows {
         let src_uid = match row.get(sp.source) {
@@ -14963,7 +15471,11 @@ fn execute_shortest_path(
             _ => continue,
         };
 
-        let path = shortest_path((src_uid, tgt_uid), edge_types, sp.direction, max_d, ctx)?;
+        let ends = (src_uid, tgt_uid);
+        let mut path = shortest_path(ends, &edge_types, sp.direction, max_d, ctx)?;
+        if let Value::Path(path) = &mut path {
+            identify_path_edges(path, &edge_types, &edge_shapes, ctx)?;
+        }
         let mut out = row.clone();
         out.insert(sp.path_variable.to_string(), path);
         results.push(out);
@@ -14972,8 +15484,41 @@ fn execute_shortest_path(
     Ok(results)
 }
 
+/// Give each relationship of `path` whose type keeps several of them between
+/// one pair the discriminator of the first, in the discriminator's order:
+/// the search looks for neighbours, and any of the pair's edges is as short.
+fn identify_path_edges(
+    path: &mut coordinode_core::graph::types::PathValue,
+    edge_types: &[String],
+    edge_shapes: &[EdgeShape],
+    ctx: &mut ExecutionContext<'_>,
+) -> Result<(), ExecutionError> {
+    for rel in &mut path.rels {
+        let shape = edge_types
+            .iter()
+            .position(|edge_type| *edge_type == rel.edge_type)
+            .and_then(|i| edge_shapes.get(i));
+        let Some(EdgeShape::Discriminated(d)) = shape else {
+            continue;
+        };
+        let pair = (
+            rel.edge_type.as_str(),
+            NodeId::from_raw(rel.source),
+            NodeId::from_raw(rel.target),
+        );
+        let mut first = None;
+        ctx.visit_edge_instances(pair, &d.value_type, |discriminator, _| {
+            first = Some(discriminator);
+            Ok(core::ops::ControlFlow::Break(()))
+        })?;
+        rel.discriminator = first;
+    }
+    Ok(())
+}
+
 /// The shortest route from `source` to `target` within `max_depth` hops, or
-/// NULL when there is none.
+/// NULL when there is none. It does not say which of several edges of a pair
+/// it runs over ([`identify_path_edges`]).
 fn shortest_path(
     (source, target): (u64, u64),
     edge_types: &[String],
@@ -15001,7 +15546,8 @@ fn shortest_path(
 
     while let Some((node, depth)) = queue.pop_front() {
         if node == target {
-            return Ok(reconstruct_bfs_path(source, target, &pred, edge_types));
+            let path = reconstruct_bfs_path(source, target, &pred, edge_types);
+            return Ok(Value::Path(path));
         }
         if depth >= max_depth {
             continue;
@@ -15947,9 +16493,17 @@ fn bind_path_element(
                 NodeId::from_raw(*src as u64),
                 NodeId::from_raw(*tgt as u64),
             );
-            // Non-temporal key only: a path hop does not carry the valid_from
-            // that selects one version of a temporal edge.
-            if let Some(props) = ctx.mvcc_get_edge_props_either(&edge_type, src, tgt, None)? {
+            // The map names one of several edges of a pair by its
+            // discriminator; a path hop does not carry the valid_from that
+            // selects one version of a temporal edge.
+            let mut instance = EdgeInstance::Sole;
+            if let Some(value) = map.get("discriminator")
+                && let Ok(EdgeShape::Discriminated(d)) = edge_type_shape(&edge_type, ctx)?
+            {
+                scratch.insert(format!("{var}.{}", d.column), value.clone());
+                instance = EdgeInstance::IdentifiedBy(value.clone());
+            }
+            if let Some(props) = ctx.mvcc_get_edge_instance(&edge_type, src, tgt, &instance)? {
                 for (field_id, value) in &props {
                     if let Some(name) = ctx.interner.resolve(*field_id) {
                         scratch.insert(format!("{var}.{name}"), value.clone());
@@ -16417,7 +16971,7 @@ fn execute_upsert(
 
     // Step 3: ON CREATE: create the patterns, each one's nodes before its
     // edges, all in one row.
-    refuse_temporal_upsert(on_create_patterns, ctx)?;
+    refuse_unkeyed_upsert(on_create_patterns, ctx)?;
     let mut row = Row::new();
     for create_pattern in on_create_patterns {
         for element in &create_pattern.elements {
@@ -16442,12 +16996,20 @@ fn execute_upsert(
     Ok(vec![row])
 }
 
-/// Refuse an UPSERT that would create a node of a temporal label: its create
-/// branch does not take the version a temporal node is keyed by.
-fn refuse_temporal_upsert(
+/// Refuse an UPSERT that would create a node of a temporal label or an edge
+/// of a type identified by a property of its own: its create branch does not
+/// take the version or the property they are keyed by.
+fn refuse_unkeyed_upsert(
     patterns: &[Pattern],
     ctx: &mut ExecutionContext<'_>,
 ) -> Result<(), ExecutionError> {
+    for element in patterns.iter().flat_map(|pattern| &pattern.elements) {
+        if let PatternElement::Relationship(rp) = element
+            && let Some(edge_type) = rp.rel_types.first()
+        {
+            lookup_edge_type_temporal(edge_type, ctx)?;
+        }
+    }
     let labels = patterns
         .iter()
         .flat_map(|pattern| &pattern.elements)
@@ -17100,12 +17662,10 @@ fn execute_create_edge(
 ) -> Result<Vec<Row>, ExecutionError> {
     let mut results = Vec::new();
 
-    // Check if the edge type is registered as temporal. Temporal edges require
-    // a `valid_from` property at write time so every version can be keyed by
-    // its validity start. Per-version storage layout lands in a follow-up step;
-    // here we only enforce the API contract.
-    let is_temporal = lookup_edge_type_temporal(edge_type, ctx)?;
-    if is_temporal {
+    // Temporal edges require a `valid_from` property at write time so every
+    // version can be keyed by its validity start.
+    let shape = served_edge_shape(edge_type, ctx)?;
+    if shape == EdgeShape::StartIdentified {
         let has_valid_from = properties.iter().any(|(name, _)| name == "valid_from");
         if !has_valid_from {
             return Err(ExecutionError::Unsupported(format!(
@@ -17114,6 +17674,19 @@ fn execute_create_edge(
             )));
         }
     }
+    // The property the type's edges are identified by, checked against its
+    // declaration whatever the row gives.
+    let identified_by = match &shape {
+        EdgeShape::Discriminated(d) => {
+            Some(PropertyDef::new(d.column.as_str(), d.value_type.clone()).not_null())
+        }
+        EdgeShape::Sole | EdgeShape::StartIdentified => None,
+    };
+    // Names that would collide with engine-internal row columns are refused
+    // before any name of the edge is registered.
+    let reserved = properties
+        .iter()
+        .find(|(n, _)| matches!(n.as_str(), "__src__" | "__tgt__" | "__type__"));
 
     // An end that names no column was never bound by this statement: nothing
     // upstream matched or created it. Skipping the row would report success
@@ -17139,6 +17712,31 @@ fn execute_create_edge(
             None => return Err(unbound(target)),
         };
 
+        if let Some((prop_name, _)) = reserved {
+            return Err(ExecutionError::Unsupported(format!(
+                "edge property name '{prop_name}' is reserved for engine-internal \
+                 metadata; choose a different name"
+            )));
+        }
+        // Evaluated once: what is stored, what a trigger sees and what the
+        // statement returns are the same values, a generated one included.
+        let mut values: Vec<Value> = Vec::with_capacity(properties.len());
+        for (_, expr) in properties {
+            values.push(eval_neutral(expr, row)?);
+        }
+        let mut instance = match &identified_by {
+            Some(def) => {
+                let given = properties
+                    .iter()
+                    .zip(&values)
+                    .rfind(|((name, _), _)| *name == def.name)
+                    .map_or(Value::Null, |(_, value)| value.clone());
+                validate_one(&def.name, &given, def).map_err(schema_refusal)?;
+                EdgeInstance::IdentifiedBy(given)
+            }
+            None => EdgeInstance::Sole,
+        };
+
         // Forward + reverse posting lists (commutative merge) via the store.
         ctx.adj_merge_add_fwd(edge_type, source_id, target_id.as_raw());
         ctx.adj_merge_add_rev(edge_type, target_id, source_id.as_raw());
@@ -17155,39 +17753,31 @@ fn execute_create_edge(
         // Store edge properties (facets) in EdgeProp partition.
         // Non-temporal: key = edgeprop:<TYPE>:<src BE>:<tgt BE>
         // Temporal:     key = edgeprop:<TYPE>:<src BE>:<tgt BE>:<valid_from BE>
-        // Value: MessagePack map of field_id → Value (same as node properties)
+        // Discriminated: key = edgeprop:<TYPE>:<src BE>:<tgt BE>:<discriminator>
+        // Value: MessagePack map of field_id → Value (same as node properties).
+        // A discriminated edge is its record, so it has one without
+        // properties too; the discriminator is in the key alone.
         if !properties.is_empty() {
-            // Reject writes to reserved metadata field names that would
-            // otherwise collide with engine-internal row columns, before any
-            // name of the edge is registered.
-            if let Some((prop_name, _)) = properties
+            let stored: Vec<(&str, &Value)> = properties
                 .iter()
-                .find(|(n, _)| matches!(n.as_str(), "__src__" | "__tgt__" | "__type__"))
-            {
-                return Err(ExecutionError::Unsupported(format!(
-                    "edge property name '{prop_name}' is reserved for engine-internal \
-                     metadata; choose a different name"
-                )));
-            }
-            let names: Vec<&str> = properties.iter().map(|(n, _)| n.as_str()).collect();
+                .zip(&values)
+                .map(|((name, _), value)| (name.as_str(), value))
+                .filter(|(name, _)| identified_by.as_ref().is_none_or(|def| def.name != *name))
+                .collect();
+            let names: Vec<&str> = stored.iter().map(|(name, _)| *name).collect();
             let field_ids = ctx.field_ids(&names)?;
-            let mut prop_map: Vec<(u32, Value)> = Vec::with_capacity(properties.len());
+            let mut prop_map: Vec<(u32, Value)> = Vec::with_capacity(stored.len());
             let mut interval = EdgeInterval::default();
-            for ((prop_name, expr), field_id) in properties.iter().zip(field_ids) {
-                let value = eval_neutral(expr, row)?.map_to_document();
-                if is_temporal {
-                    interval.take(edge_type, prop_name, &value)?;
+            for ((prop_name, value), field_id) in stored.into_iter().zip(field_ids) {
+                if shape == EdgeShape::StartIdentified {
+                    interval.take(edge_type, prop_name, value)?;
                 }
-                prop_map.push((field_id, value));
+                prop_map.push((field_id, value.clone().map_to_document()));
             }
-            let valid_from_for_key = interval.start(edge_type)?;
-            ctx.mvcc_put_edge_props_either(
-                edge_type,
-                source_id,
-                target_id,
-                valid_from_for_key,
-                &prop_map,
-            )?;
+            if let Some(start) = interval.start(edge_type)? {
+                instance = EdgeInstance::StartingAt(start);
+            }
+            ctx.mvcc_put_edge_instance(edge_type, source_id, target_id, &instance, &prop_map)?;
             ctx.write_stats.properties_set += properties.len() as u64;
         }
 
@@ -17195,24 +17785,25 @@ fn execute_create_edge(
         // The trigger sees `$event = "CREATE"`, `$src` / `$tgt` as endpoint
         // NodeIds, `$edge_type` as the type name, and `$after` as the edge
         // property map.
-        let mut resolved_props: Vec<(String, Value)> = Vec::with_capacity(properties.len());
-        for (name, expr) in properties.iter() {
-            resolved_props.push((name.clone(), eval_neutral(expr, row)?.map_to_document()));
+        let target = TriggerTargetSchema::edge_type(edge_type).index_key_segment();
+        let triggers = ctx.lookup_matching_triggers(&target, "c")?;
+        if !triggers.is_empty() {
+            let after: Vec<(String, Value)> = properties
+                .iter()
+                .zip(&values)
+                .map(|((name, _), value)| (name.clone(), value.clone().map_to_document()))
+                .collect();
+            let params = trigger_params_for_edge_create(edge_type, source_id, target_id, &after);
+            fire_before_commit_triggers(&triggers, &params, ctx)?;
         }
-        let trigger_params =
-            trigger_params_for_edge_create(edge_type, source_id, target_id, &resolved_props);
-        let target = TriggerTargetSchema::edge_type(edge_type);
-        fire_triggers_on(&target, "c", &trigger_params, ctx)?;
 
         let mut out_row = row.clone();
         if let Some(ev) = edge_variable {
-            out_row.insert(
-                format!("{ev}.__type__"),
-                Value::String(edge_type.to_string()),
-            );
-            // Also add edge properties to the output row
-            for (prop_name, expr) in properties {
-                let value = eval_neutral(expr, row)?;
+            // Bound as a MATCH binds it: a later clause of the statement
+            // changes or deletes this very edge.
+            insert_edge_type(&mut out_row, ev, edge_type);
+            insert_edge_endpoints(&mut out_row, ev, (source_id, target_id));
+            for ((prop_name, _), value) in properties.iter().zip(values) {
                 out_row.insert(format!("{ev}.{prop_name}"), value);
             }
         }
@@ -18027,12 +18618,8 @@ fn add_label_item(
 
 /// A relationship a row's items change, as it was before the first of them.
 struct EdgeBefore {
-    edge_type: String,
-    src: NodeId,
-    tgt: NodeId,
-    /// Which version, for a relationship of a temporal type.
-    valid_from: Option<i64>,
-    props: std::collections::BTreeMap<String, Value>,
+    edge: BoundEdge,
+    props: EdgePropsByName,
 }
 
 impl EdgeBefore {
@@ -18044,43 +18631,27 @@ impl EdgeBefore {
         edge_type: &str,
         ctx: &mut ExecutionContext<'_>,
     ) -> Result<Option<Self>, ExecutionError> {
-        let (Some(src), Some(tgt)) = (
-            row_node_id(row, &format!("{variable}.__src__")).map(NodeId::from_raw),
-            row_node_id(row, &format!("{variable}.__tgt__")).map(NodeId::from_raw),
-        ) else {
+        let Some(edge) = BoundEdge::read(row, variable, edge_type, "SET", ctx)? else {
             return Ok(None);
         };
-        let valid_from = if lookup_edge_type_temporal(edge_type, ctx)? {
-            match row.get(&format!("{variable}.valid_from")) {
-                Some(Value::Int(us)) => Some(*us),
-                _ => return Ok(None),
-            }
-        } else {
-            None
-        };
-        let props = named_edge_props((edge_type, src, tgt, valid_from), ctx)?;
-        Ok(Some(Self {
-            edge_type: edge_type.to_string(),
-            src,
-            tgt,
-            valid_from,
-            props,
-        }))
+        Ok(edge.named_props(ctx)?.map(|props| Self { edge, props }))
     }
 
     /// Fire the BEFORE COMMIT UPDATE triggers of the relationship's type.
     fn fire_update(&self, ctx: &mut ExecutionContext<'_>) -> Result<(), ExecutionError> {
-        let target = TriggerTargetSchema::edge_type(&self.edge_type).index_key_segment();
+        let edge = &self.edge;
+        let target = TriggerTargetSchema::edge_type(edge.edge_type.as_str()).index_key_segment();
         let matched = ctx.lookup_matching_triggers(&target, "u")?;
         if matched.is_empty() {
             return Ok(());
         }
-        let edge = (self.edge_type.as_str(), self.src, self.tgt, self.valid_from);
-        let after = named_edge_props(edge, ctx)?;
+        let Some(after) = edge.named_props(ctx)? else {
+            return Ok(());
+        };
         let params = trigger_params_for_edge_update(
-            &self.edge_type,
-            self.src,
-            self.tgt,
+            &edge.edge_type,
+            edge.src,
+            edge.tgt,
             &self.props,
             &after,
         );
@@ -18088,12 +18659,13 @@ impl EdgeBefore {
     }
 }
 
-/// The properties of a relationship by name, none when it stores none.
+/// The properties of a relationship that is the only one of its pair, by
+/// name, none when it stores none.
 fn named_edge_props(
-    (edge_type, src, tgt, valid_from): (&str, NodeId, NodeId, Option<i64>),
+    (edge_type, src, tgt): (&str, NodeId, NodeId),
     ctx: &mut ExecutionContext<'_>,
-) -> Result<std::collections::BTreeMap<String, Value>, ExecutionError> {
-    let stored = ctx.mvcc_get_edge_props_either(edge_type, src, tgt, valid_from)?;
+) -> Result<EdgePropsByName, ExecutionError> {
+    let stored = ctx.mvcc_get_edge_props(edge_type, src, tgt)?;
     Ok(stored
         .map(|props| decode_edgeprop_map_into_named(&props, ctx))
         .unwrap_or_default())
@@ -18819,10 +19391,26 @@ fn delete_bound_edge<'r>(
     ) else {
         return Ok(());
     };
+    // DELETE takes every version of a temporal relationship at once, so
+    // which of them the row matched is not asked for.
+    let is_temporal = match served_edge_shape(edge_type, ctx)? {
+        EdgeShape::Sole => false,
+        EdgeShape::StartIdentified => true,
+        EdgeShape::Discriminated(_) => {
+            let Some(edge) = BoundEdge::read(row, variable, edge_type, "DELETE", ctx)? else {
+                return Ok(());
+            };
+            let EdgeInstance::IdentifiedBy(discriminator) = &edge.instance else {
+                return Ok(());
+            };
+            return delete_discriminated_edge(&edge, discriminator, ctx);
+        }
+    };
     if !deleted.insert((edge_type, src, tgt)) {
         return Ok(());
     }
-    delete_single_edge(NodeId::from_raw(src), NodeId::from_raw(tgt), edge_type, ctx)
+    let (src, tgt) = (NodeId::from_raw(src), NodeId::from_raw(tgt));
+    delete_single_edge(src, tgt, edge_type, is_temporal, ctx)
 }
 
 /// `DELETE` of a node: refused while it has relationships, unless `detach`
@@ -19366,10 +19954,10 @@ fn clone_incident_edges(
         // mechanism is pending, so for now reject WITH EDGES when the source
         // has incident edges of a temporal type rather than writing an
         // adjacency with no per-version edgeprop (and a stale index).
-        // A type identified by its own discriminator holds no edge a
-        // statement wrote; one there would be refused, not copied as single.
+        // The edges of a type that keeps several of them between one pair are
+        // refused as well: copied as single, all but one would be lost.
         let shape = edge_type_shape(et, ctx)?;
-        if shape != Ok(false) {
+        if shape != Ok(EdgeShape::Sole) {
             let has_incident =
                 ctx.adj_get_fwd(et, a_id)?.is_some() || ctx.adj_get_rev(et, a_id)?.is_some();
             if has_incident {
@@ -19403,9 +19991,11 @@ fn clone_incident_edges(
 
 /// The refusal to clone the relationships of a type whose [`edge_type_shape`]
 /// is not that of single ones.
-fn uncloned_edge_type(edge_type: &str, shape: Result<bool, String>) -> ExecutionError {
+fn uncloned_edge_type(edge_type: &str, shape: Result<EdgeShape, String>) -> ExecutionError {
     match shape {
-        Err(column) => independently_identified(edge_type, &column),
+        Err(column) | Ok(EdgeShape::Discriminated(EdgeDiscriminator { column, .. })) => {
+            independently_identified(edge_type, &column)
+        }
         Ok(_) => ExecutionError::Unsupported(format!(
             "CLONE NODE WITH EDGES does not yet clone temporal edge type '{edge_type}' \
              (pending bitemporal index-maintenance); the node and its non-temporal \
@@ -19753,17 +20343,21 @@ fn transfer_node_edges(
     let _ = transfer_edge_properties;
 
     for edge_type in &ctx.list_edge_types()? {
-        // A type identified by its own discriminator holds no edge a
-        // statement wrote, so it is refused only when the node has one.
+        // A type that keeps several edges between one pair is refused only
+        // when the node has one: nothing here decides which of them the
+        // target keeps where it has edges with the same peer.
         let shape = edge_type_shape(edge_type, ctx)?;
         for direction in [AdjDirection::Out, AdjDirection::In] {
             let Some(peers) = adjacent(edge_type, source_id, direction, ctx)? else {
                 continue;
             };
-            let temporal = shape
-                .as_ref()
-                .map(|t| *t)
-                .map_err(|column| independently_identified(edge_type, column))?;
+            let temporal = match &shape {
+                Ok(EdgeShape::Sole) => false,
+                Ok(EdgeShape::StartIdentified) => true,
+                Err(column) | Ok(EdgeShape::Discriminated(EdgeDiscriminator { column, .. })) => {
+                    return Err(independently_identified(edge_type, column));
+                }
+            };
             let budget = Arc::clone(&ctx.budget);
             let _walked = walked_adjacency(&budget, peers.len())?;
             let transfer = EdgeTransfer {
@@ -20000,18 +20594,19 @@ fn adjacent(
     }
 }
 
-/// How the properties of one stored relationship version are read, given its
-/// type, source, target and, for a temporal type, start.
+/// How the properties of a relationship that is the only one of its pair are
+/// read, given its type, source and target.
 type ReadEdgeProps = fn(
-    (&str, NodeId, NodeId, Option<i64>),
+    (&str, NodeId, NodeId),
     &mut ExecutionContext<'_>,
-) -> Result<std::collections::BTreeMap<String, Value>, ExecutionError>;
+) -> Result<EdgePropsByName, ExecutionError>;
 
 /// Delete the relationships to `peers`, the list `parts` names, from the
 /// peers' side, with their properties, and fire their BEFORE COMMIT DELETE
-/// triggers: one firing per stored version, with the properties `read_props`
-/// found before the deletion. The list itself is for the caller to purge, so
-/// no removal names the node's own side.
+/// triggers: one firing per stored version or instance, with the properties
+/// it had before the deletion, which `read_props` finds for a pair's only
+/// relationship. The list itself is for the caller to purge, so no removal
+/// names the node's own side.
 fn detach_peers(
     parts: &AdjKeyParts,
     peers: &PostingList,
@@ -20022,7 +20617,7 @@ fn detach_peers(
     let node_id = parts.node_id;
     let target = TriggerTargetSchema::edge_type(edge_type).index_key_segment();
     let triggers = ctx.lookup_matching_triggers(&target, "d")?;
-    let temporal = lookup_edge_type_temporal(edge_type, ctx)?;
+    let shape = served_edge_shape(edge_type, ctx)?;
     for peer in peers.iter().map(NodeId::from_raw) {
         let (src, tgt) = match parts.direction {
             AdjDirection::Out => {
@@ -20034,15 +20629,20 @@ fn detach_peers(
                 (peer, node_id)
             }
         };
-        let versions = if triggers.is_empty() {
-            Vec::new()
-        } else if temporal {
-            edge_versions_props(edge_type, src, tgt, ctx)?
-        } else {
-            vec![read_props((edge_type, src, tgt, None), ctx)?]
+        let deleted = match &shape {
+            _ if triggers.is_empty() => Vec::new(),
+            EdgeShape::Sole => vec![read_props((edge_type, src, tgt), ctx)?],
+            EdgeShape::StartIdentified => edge_versions_props(edge_type, src, tgt, ctx)?,
+            EdgeShape::Discriminated(d) => edge_instances_props((edge_type, src, tgt), d, ctx)?,
         };
-        delete_edgeprop_for_pair(edge_type, src, tgt, temporal, ctx)?;
-        for before in &versions {
+        match &shape {
+            EdgeShape::Sole => ctx.mvcc_delete_edge_props(edge_type, src, tgt)?,
+            EdgeShape::StartIdentified => {
+                ctx.mvcc_delete_all_edge_prop_versions(edge_type, src, tgt)?;
+            }
+            EdgeShape::Discriminated(_) => ctx.mvcc_delete_pair_instances(edge_type, src, tgt)?,
+        }
+        for before in &deleted {
             let params = trigger_params_for_edge_delete(edge_type, src, tgt, before);
             fire_before_commit_triggers(&triggers, &params, ctx)?;
         }
@@ -20065,12 +20665,39 @@ fn edge_versions_props(
         .collect())
 }
 
+/// The properties of every edge of a pair whose edges `discriminator` tells
+/// apart, each with its own value of it.
+fn edge_instances_props(
+    pair: (&str, NodeId, NodeId),
+    discriminator: &EdgeDiscriminator,
+    ctx: &mut ExecutionContext<'_>,
+) -> Result<Vec<EdgePropsByName>, ExecutionError> {
+    let budget = Arc::clone(&ctx.budget);
+    let mut held = budget.empty_charge();
+    let mut stored = Vec::new();
+    ctx.visit_edge_instances(pair, &discriminator.value_type, |value, body| {
+        let entry = core::mem::size_of::<(Value, Vec<u8>)>() + body.len();
+        held.grow(entry as u64 + value.held_bytes())?;
+        stored.push((value, body.to_vec()));
+        Ok(core::ops::ControlFlow::Continue(()))
+    })?;
+    // By value: the stored bytes of each go as soon as they are decoded.
+    Ok(stored
+        .into_iter()
+        .map(|(value, body)| {
+            let mut props = decode_edgeprop_into_map(&body, ctx);
+            props.insert(discriminator.column.clone(), value);
+            props
+        })
+        .collect())
+}
+
 /// [`named_edge_props`], with none for stored bytes that cannot be decoded.
 fn readable_edge_props(
-    (edge_type, src, tgt, valid_from): (&str, NodeId, NodeId, Option<i64>),
+    (edge_type, src, tgt): (&str, NodeId, NodeId),
     ctx: &mut ExecutionContext<'_>,
-) -> Result<std::collections::BTreeMap<String, Value>, ExecutionError> {
-    let stored = ctx.mvcc_get_edge_prop_bytes(edge_type, src, tgt, valid_from)?;
+) -> Result<EdgePropsByName, ExecutionError> {
+    let stored = ctx.mvcc_get_edge_prop_bytes(edge_type, src, tgt, &EdgeInstance::Sole)?;
     Ok(stored
         .map(|stored| decode_edgeprop_into_map(&stored, ctx))
         .unwrap_or_default())
@@ -20227,6 +20854,7 @@ fn execute_detach_document(
         Some(t) => Some(extract_transfer_edge_types(&t.predicate)?),
         None => None,
     };
+    refuse_document_edge_types(edge_type, transfer_types.as_deref(), ctx)?;
 
     let detach = DocumentDetach {
         source_variable,
@@ -20242,6 +20870,22 @@ fn execute_detach_document(
         results.push(detach.detach_from_row(input_row, ctx)?);
     }
     Ok(results)
+}
+
+/// Refuse a document move over an edge type identified by a property of its
+/// own: `connecting`, whose edge the clause creates or deletes without
+/// naming that property, or one of `transferred`, whose edges it re-points
+/// pair by pair.
+fn refuse_document_edge_types(
+    connecting: &str,
+    transferred: Option<&[String]>,
+    ctx: &mut ExecutionContext<'_>,
+) -> Result<(), ExecutionError> {
+    lookup_edge_type_temporal(connecting, ctx)?;
+    for edge_type in transferred.unwrap_or_default() {
+        lookup_edge_type_temporal(edge_type, ctx)?;
+    }
+    Ok(())
 }
 
 /// The node a row binds whose document property DETACH DOCUMENT takes or
@@ -20827,6 +21471,7 @@ fn execute_attach_document(
         Some(t) => Some(extract_transfer_edge_types(&t.predicate)?),
         None => None,
     };
+    refuse_document_edge_types(edge_type, transfer_types.as_deref(), ctx)?;
 
     // The statement deletes the source, and deleting a temporal node keeps
     // its history: nothing here writes the tombstone that takes.
@@ -20931,7 +21576,8 @@ impl DocumentAttach<'_> {
         ctx.write_stats.properties_set += 1;
 
         let (edge_src, edge_tgt) = document_edge(&self.edge_direction, source_id, target_id);
-        delete_single_edge(edge_src, edge_tgt, self.edge_type, ctx)?;
+        let is_temporal = lookup_edge_type_temporal(self.edge_type, ctx)?;
+        delete_single_edge(edge_src, edge_tgt, self.edge_type, is_temporal, ctx)?;
 
         // Before the source goes with the relationships it still has.
         if let Some(types) = &self.transfer_types {
@@ -21527,7 +22173,36 @@ fn source_record_to_document(record: &NodeRecord, interner: &FieldInterner) -> r
     rmpv::Value::Map(entries)
 }
 
-/// Delete one edge `(src → tgt)` of `edge_type`.
+/// Delete the one edge `edge` is, identified by `discriminator`, and fire its
+/// BEFORE COMMIT DELETE triggers. The pair's other edges stay, and so does
+/// their adjacency. One that is gone already is not deleted again.
+fn delete_discriminated_edge(
+    edge: &BoundEdge,
+    discriminator: &Value,
+    ctx: &mut ExecutionContext<'_>,
+) -> Result<(), ExecutionError> {
+    let target = TriggerTargetSchema::edge_type(edge.edge_type.as_str()).index_key_segment();
+    let triggers = ctx.lookup_matching_triggers(&target, "d")?;
+    let before = if triggers.is_empty() {
+        None
+    } else {
+        edge.named_props(ctx)?
+    };
+    if !ctx.mvcc_delete_edge_discriminated(&edge.edge_type, edge.src, edge.tgt, discriminator)? {
+        return Ok(());
+    }
+    ctx.write_stats.edges_deleted += 1;
+    // After the deletion, as for the other shapes: a read in the trigger's
+    // body does not find the edge.
+    if let Some(before) = before {
+        let params = trigger_params_for_edge_delete(&edge.edge_type, edge.src, edge.tgt, &before);
+        fire_before_commit_triggers(&triggers, &params, ctx)?;
+    }
+    Ok(())
+}
+
+/// Delete one edge `(src → tgt)` of `edge_type`, a single or, when
+/// `is_temporal`, a start-identified one.
 ///
 /// Non-temporal: issue merge_remove on both adjacency halves and delete the
 /// single edgeprop entry.
@@ -21540,10 +22215,9 @@ fn delete_single_edge(
     src: NodeId,
     tgt: NodeId,
     edge_type: &str,
+    is_temporal: bool,
     ctx: &mut ExecutionContext<'_>,
 ) -> Result<(), ExecutionError> {
-    let is_temporal = lookup_edge_type_temporal(edge_type, ctx)?;
-
     // Probe BEFORE COMMIT DELETE triggers for this edge type up front. If at
     // least one trigger is registered, snapshot every version's property map
     // before deletion so the trigger body can read `$before`. For temporal
@@ -21643,57 +22317,199 @@ fn edge_type_schema_key(edge_type: &str) -> Vec<u8> {
     coordinode_core::schema::definition::encode_edge_type_schema_key(edge_type, 1)
 }
 
+/// How the edges of one type between one pair of nodes are told apart.
+#[derive(Debug, Clone, PartialEq)]
+enum EdgeShape {
+    /// They are not: the pair has at most one.
+    Sole,
+    /// By the start of their validity, `valid_from`: each is a version.
+    StartIdentified,
+    /// By the value of this property.
+    Discriminated(EdgeDiscriminator),
+}
+
 /// Whether instances of an edge type are identified by their `valid_from`
 /// (the start-identified temporal shorthand) rather than by the endpoints
-/// alone, read from the type's resolved discriminator.
+/// alone, for a statement that handles these two shapes only.
 ///
-/// An edge type without a definition, or with only the existence marker an
-/// edge create leaves, is single-edge. A type identified by any other
-/// property is refused: reading or writing it as single-edge or by
-/// `valid_from` would merge or split its instances.
+/// A type identified by any other property is refused: reading or writing it
+/// as single-edge or by `valid_from` would merge or split its instances.
 fn lookup_edge_type_temporal(
     edge_type: &str,
     ctx: &mut ExecutionContext<'_>,
 ) -> Result<bool, ExecutionError> {
-    edge_type_shape(edge_type, ctx)?.map_err(|column| independently_identified(edge_type, &column))
+    match served_edge_shape(edge_type, ctx)? {
+        EdgeShape::Sole => Ok(false),
+        EdgeShape::StartIdentified => Ok(true),
+        EdgeShape::Discriminated(d) => Err(independently_identified(edge_type, &d.column)),
+    }
 }
 
-/// The refusal of a statement that reaches edges of a type identified by
-/// its own discriminator.
+/// The refusal of a statement that cannot handle edges of a type identified
+/// by its own discriminator, before it changes anything.
 fn independently_identified(edge_type: &str, column: &str) -> ExecutionError {
     ExecutionError::Unsupported(format!(
-        "edge type '{edge_type}' identifies its instances by '{column}'; queries over it are \
-         not supported yet"
+        "edge type '{edge_type}' identifies its instances by '{column}'; this operation on it \
+         is not supported yet"
     ))
 }
 
-/// Whether instances of an edge type are start-identified (`Ok(true)`) or
-/// single (`Ok(false)`), or the property they are identified by otherwise
-/// (`Err`). No statement writes an edge of the last kind, so a statement
-/// ranging over every type, rather than naming this one, passes it over
-/// without missing anything.
+/// The refusal of an assignment to, or removal of, the property the edges of
+/// a type are identified by. `statement` is the part that does it.
+fn discriminator_assigned(statement: &str, edge_type: &str, column: &str) -> ExecutionError {
+    ExecutionError::Unsupported(format!(
+        "{statement} is not allowed: '{column}' identifies the edges of type '{edge_type}' and \
+         never changes. DELETE the edge and CREATE one with the other value."
+    ))
+}
+
+/// The shape of the edges of a type, for a statement that names the type and
+/// handles every shape there are edges of. A temporal type with a
+/// discriminator of its own is refused: no statement writes its edges.
+fn served_edge_shape(
+    edge_type: &str,
+    ctx: &mut ExecutionContext<'_>,
+) -> Result<EdgeShape, ExecutionError> {
+    edge_type_shape(edge_type, ctx)?.map_err(|column| independently_identified(edge_type, &column))
+}
+
+/// The shape of the edges of a type, read from its resolved discriminator,
+/// or `Err` with the property that identifies the edges of a temporal type
+/// other than their start. No statement writes an edge of the last kind, so
+/// a statement ranging over every type, rather than naming this one, passes
+/// it over without missing anything.
+///
+/// An edge type without a definition, or with only the existence marker an
+/// edge create leaves, is single-edge.
 fn edge_type_shape(
     edge_type: &str,
     ctx: &mut ExecutionContext<'_>,
-) -> Result<Result<bool, String>, ExecutionError> {
+) -> Result<Result<EdgeShape, String>, ExecutionError> {
     let Some(schema) = ctx.load_current_edge_type_schema(edge_type)? else {
-        return Ok(Ok(false));
+        return Ok(Ok(EdgeShape::Sole));
     };
     Ok(match schema.discriminator() {
-        None => Ok(false),
-        Some(_) if schema.is_start_identified() => Ok(true),
-        Some(d) => Err(d.column.clone()),
+        None => Ok(EdgeShape::Sole),
+        Some(_) if schema.is_start_identified() => Ok(EdgeShape::StartIdentified),
+        Some(d) if schema.temporal => Err(d.column.clone()),
+        Some(d) => Ok(EdgeShape::Discriminated(d.clone())),
     })
 }
 
+/// The one edge a row binds to a relationship variable.
+struct BoundEdge {
+    edge_type: String,
+    src: NodeId,
+    tgt: NodeId,
+    shape: EdgeShape,
+    /// Which of the pair's edges of this type.
+    instance: EdgeInstance,
+}
+
+impl BoundEdge {
+    /// The edge of `edge_type` that `variable` binds in `row`; `None` when
+    /// the row does not have its ends. `operation` names the statement.
+    ///
+    /// # Errors
+    ///
+    /// The type's shape is not served, or the row has the ends and not what
+    /// tells the pair's edges apart.
+    fn read(
+        row: &Row,
+        variable: &str,
+        edge_type: &str,
+        operation: &str,
+        ctx: &mut ExecutionContext<'_>,
+    ) -> Result<Option<Self>, ExecutionError> {
+        let (Some(src), Some(tgt)) = (
+            row_node_id(row, &format!("{variable}.__src__")).map(NodeId::from_raw),
+            row_node_id(row, &format!("{variable}.__tgt__")).map(NodeId::from_raw),
+        ) else {
+            return Ok(None);
+        };
+        let shape = served_edge_shape(edge_type, ctx)?;
+        let instance = match &shape {
+            EdgeShape::Sole => EdgeInstance::Sole,
+            EdgeShape::StartIdentified => match row.get(&format!("{variable}.valid_from")) {
+                Some(Value::Int(start)) => EdgeInstance::StartingAt(*start),
+                _ => {
+                    return Err(ExecutionError::Unsupported(format!(
+                        "{operation} on temporal edge '{variable}': matched row is missing \
+                         valid_from"
+                    )));
+                }
+            },
+            EdgeShape::Discriminated(d) => match row.get(&format!("{variable}.{}", d.column)) {
+                Some(value) if !value.is_null() => EdgeInstance::IdentifiedBy(value.clone()),
+                _ => {
+                    return Err(ExecutionError::Unsupported(format!(
+                        "{operation} on edge '{variable}' of type '{edge_type}': matched row is \
+                         missing {}, which identifies the edge",
+                        d.column
+                    )));
+                }
+            },
+        };
+        Ok(Some(Self {
+            edge_type: edge_type.to_string(),
+            src,
+            tgt,
+            shape,
+            instance,
+        }))
+    }
+
+    /// The edge's stored properties, `None` when it has no record.
+    fn stored_props(
+        &self,
+        ctx: &mut ExecutionContext<'_>,
+    ) -> Result<Option<Vec<(u32, Value)>>, ExecutionError> {
+        ctx.mvcc_get_edge_instance(&self.edge_type, self.src, self.tgt, &self.instance)
+    }
+
+    /// The stored properties an assignment starts from, `None` when there is
+    /// no such edge to assign to. A discriminated edge is its record: one
+    /// deleted earlier in the statement is not brought back by a SET. Another
+    /// edge without a record has no properties yet.
+    fn props_to_change(
+        &self,
+        ctx: &mut ExecutionContext<'_>,
+    ) -> Result<Option<Vec<(u32, Value)>>, ExecutionError> {
+        let stored = self.stored_props(ctx)?;
+        Ok(match self.shape {
+            EdgeShape::Discriminated(_) => stored,
+            EdgeShape::Sole | EdgeShape::StartIdentified => Some(stored.unwrap_or_default()),
+        })
+    }
+
+    /// The edge's properties by name, its discriminator among them, `None`
+    /// where [`Self::props_to_change`] has none.
+    fn named_props(
+        &self,
+        ctx: &mut ExecutionContext<'_>,
+    ) -> Result<Option<EdgePropsByName>, ExecutionError> {
+        let Some(stored) = self.props_to_change(ctx)? else {
+            return Ok(None);
+        };
+        let mut props = decode_edgeprop_map_into_named(&stored, ctx);
+        if let (EdgeShape::Discriminated(d), EdgeInstance::IdentifiedBy(value)) =
+            (&self.shape, &self.instance)
+        {
+            props.insert(d.column.clone(), value.clone());
+        }
+        Ok(Some(props))
+    }
+}
+
+/// The properties of an edge by name.
+type EdgePropsByName = std::collections::BTreeMap<String, Value>;
+
 /// Apply `SET r.<property> = <value>` to the matched edge.
 ///
-/// Locates the edgeprop entry via the hidden `__src__` / `__tgt__` row columns
-/// written by `build_target_rows`. For temporal edges, also reads
-/// `<ev>.valid_from` from the row so the per-version key resolves to the
-/// SAME row that was matched (no new version is created). Reads the current
-/// MessagePack-encoded property map, replaces or inserts the named field,
-/// writes it back.
+/// Locates the edgeprop entry of the edge the row binds ([`BoundEdge`]), so
+/// the version or instance that was matched is the one written. Reads the
+/// current MessagePack-encoded property map, replaces or inserts the named
+/// field, writes it back.
 fn update_edge_property(
     edge_variable: &str,
     edge_type: &str,
@@ -21702,29 +22518,31 @@ fn update_edge_property(
     row: &mut Row,
     ctx: &mut ExecutionContext<'_>,
 ) -> Result<(), ExecutionError> {
-    let src_raw = match row.get(&format!("{edge_variable}.__src__")) {
-        Some(Value::Int(n)) => *n as u64,
-        _ => return Ok(()),
+    let Some(edge) = BoundEdge::read(row, edge_variable, edge_type, "SET", ctx)? else {
+        return Ok(());
     };
-    let tgt_raw = match row.get(&format!("{edge_variable}.__tgt__")) {
-        Some(Value::Int(n)) => *n as u64,
-        _ => return Ok(()),
-    };
-    let src = NodeId::from_raw(src_raw);
-    let tgt = NodeId::from_raw(tgt_raw);
-
-    let is_temporal = lookup_edge_type_temporal(edge_type, ctx)?;
 
     // Reject mutation of key-immutable fields and reserved metadata columns.
-    // valid_from is part of the storage key — rewriting it would either
-    // create a phantom version (insert at new key without removing the old)
-    // or corrupt the value/key invariant. Workflow: DELETE + CREATE.
-    if is_temporal && property == "valid_from" {
-        return Err(ExecutionError::Unsupported(format!(
-            "SET {edge_variable}.valid_from is not allowed on temporal edges: \
-             valid_from is part of the storage key. DELETE the version and \
-             CREATE a new one with the updated timestamp."
-        )));
+    // The property an edge is identified by is part of its storage key:
+    // rewriting it would either create a phantom edge (insert at the new key
+    // without removing the old) or corrupt the value/key invariant.
+    // Workflow: DELETE + CREATE.
+    match &edge.shape {
+        EdgeShape::StartIdentified if property == "valid_from" => {
+            return Err(ExecutionError::Unsupported(format!(
+                "SET {edge_variable}.valid_from is not allowed on temporal edges: \
+                 valid_from is part of the storage key. DELETE the version and \
+                 CREATE a new one with the updated timestamp."
+            )));
+        }
+        EdgeShape::Discriminated(d) if property == d.column => {
+            return Err(discriminator_assigned(
+                &format!("SET {edge_variable}.{property}"),
+                edge_type,
+                property,
+            ));
+        }
+        _ => {}
     }
     if matches!(property, "__src__" | "__tgt__" | "__type__") {
         return Err(ExecutionError::Unsupported(format!(
@@ -21733,22 +22551,9 @@ fn update_edge_property(
         )));
     }
 
-    let valid_from_for_key: Option<i64> = if is_temporal {
-        match row.get(&format!("{edge_variable}.valid_from")) {
-            Some(Value::Int(ms)) => Some(*ms),
-            _ => {
-                return Err(ExecutionError::Unsupported(format!(
-                    "SET on temporal edge '{edge_variable}': matched row is missing valid_from"
-                )));
-            }
-        }
-    } else {
-        None
+    let Some(mut prop_map) = edge.props_to_change(ctx)? else {
+        return Ok(());
     };
-
-    let mut prop_map = ctx
-        .mvcc_get_edge_props_either(edge_type, src, tgt, valid_from_for_key)?
-        .unwrap_or_default();
     let field_id = ctx.field_id(property)?;
     let mut replaced = false;
     for entry in &mut prop_map {
@@ -21761,7 +22566,7 @@ fn update_edge_property(
     if !replaced {
         prop_map.push((field_id, value));
     }
-    ctx.mvcc_put_edge_props_either(edge_type, src, tgt, valid_from_for_key, &prop_map)?;
+    ctx.mvcc_put_edge_instance(edge_type, edge.src, edge.tgt, &edge.instance, &prop_map)?;
     ctx.write_stats.properties_set += 1;
     Ok(())
 }
@@ -21779,48 +22584,36 @@ fn remove_edge_property(
     row: &mut Row,
     ctx: &mut ExecutionContext<'_>,
 ) -> Result<(), ExecutionError> {
-    let src_raw = match row.get(&format!("{edge_variable}.__src__")) {
-        Some(Value::Int(n)) => *n as u64,
-        _ => return Ok(()),
+    let Some(edge) = BoundEdge::read(row, edge_variable, edge_type, "REMOVE", ctx)? else {
+        return Ok(());
     };
-    let tgt_raw = match row.get(&format!("{edge_variable}.__tgt__")) {
-        Some(Value::Int(n)) => *n as u64,
-        _ => return Ok(()),
-    };
-    let src = NodeId::from_raw(src_raw);
-    let tgt = NodeId::from_raw(tgt_raw);
     if matches!(property, "__src__" | "__tgt__" | "__type__") {
         return Err(ExecutionError::Unsupported(format!(
             "REMOVE {edge_variable}.{property} is reserved: '{property}' is \
              engine-internal row metadata"
         )));
     }
-    let is_temporal = lookup_edge_type_temporal(edge_type, ctx)?;
-    if is_temporal && property == "valid_from" {
-        return Err(ExecutionError::Unsupported(format!(
-            "REMOVE {edge_variable}.valid_from is not allowed on temporal edges: \
-             valid_from is part of the storage key"
-        )));
-    }
-    let valid_from_for_key: Option<i64> = if is_temporal {
-        match row.get(&format!("{edge_variable}.valid_from")) {
-            Some(Value::Int(ms)) => Some(*ms),
-            _ => {
-                return Err(ExecutionError::Unsupported(format!(
-                    "REMOVE on temporal edge '{edge_variable}': matched row is missing valid_from"
-                )));
-            }
+    match &edge.shape {
+        EdgeShape::StartIdentified if property == "valid_from" => {
+            return Err(ExecutionError::Unsupported(format!(
+                "REMOVE {edge_variable}.valid_from is not allowed on temporal edges: \
+                 valid_from is part of the storage key"
+            )));
         }
-    } else {
-        None
-    };
+        EdgeShape::Discriminated(d) if property == d.column => {
+            return Err(discriminator_assigned(
+                &format!("REMOVE {edge_variable}.{property}"),
+                edge_type,
+                property,
+            ));
+        }
+        _ => {}
+    }
     // A name without a binding is on no record.
     let Some(field_id) = ctx.interner.lookup(property) else {
         return Ok(());
     };
-    let Some(mut prop_map) =
-        ctx.mvcc_get_edge_props_either(edge_type, src, tgt, valid_from_for_key)?
-    else {
+    let Some(mut prop_map) = edge.stored_props(ctx)? else {
         return Ok(());
     };
     let before = prop_map.len();
@@ -21828,10 +22621,10 @@ fn remove_edge_property(
     if prop_map.len() == before {
         return Ok(());
     }
-    if prop_map.is_empty() && valid_from_for_key.is_none() {
-        ctx.mvcc_delete_edge_props(edge_type, src, tgt)?;
+    if prop_map.is_empty() && edge.instance == EdgeInstance::Sole {
+        ctx.mvcc_delete_edge_props(edge_type, edge.src, edge.tgt)?;
     } else {
-        ctx.mvcc_put_edge_props_either(edge_type, src, tgt, valid_from_for_key, &prop_map)?;
+        ctx.mvcc_put_edge_instance(edge_type, edge.src, edge.tgt, &edge.instance, &prop_map)?;
     }
     ctx.write_stats.properties_removed += 1;
     Ok(())
@@ -21850,8 +22643,10 @@ pub(crate) enum EdgeMapAssign {
 ///
 /// Reads the edgeprop map once, applies every key, writes once, rather than
 /// paying a read-modify-write per key through [`update_edge_property`]. The
-/// guards are the same ones that path enforces: `valid_from` is part of the
-/// storage key on a temporal edge, and the metadata names are engine-owned.
+/// guards are the same ones that path enforces: the property an edge is
+/// identified by is part of its storage key, and the metadata names are
+/// engine-owned. A replace keeps the discriminator of a discriminated edge:
+/// it is which edge this is, not one of its assignable properties.
 ///
 /// A non-map right-hand side is a no-op: the parser only produces these items
 /// for map expressions, and a parameter that resolves to something else is
@@ -21868,26 +22663,27 @@ fn update_edge_properties_from_map(
         return Ok(());
     };
 
-    let src_raw = match row.get(&format!("{edge_variable}.__src__")) {
-        Some(Value::Int(n)) => *n as u64,
-        _ => return Ok(()),
+    let Some(edge) = BoundEdge::read(row, edge_variable, edge_type, "SET", ctx)? else {
+        return Ok(());
     };
-    let tgt_raw = match row.get(&format!("{edge_variable}.__tgt__")) {
-        Some(Value::Int(n)) => *n as u64,
-        _ => return Ok(()),
-    };
-    let src = NodeId::from_raw(src_raw);
-    let tgt = NodeId::from_raw(tgt_raw);
-
-    let is_temporal = lookup_edge_type_temporal(edge_type, ctx)?;
     for key in map.keys() {
-        if is_temporal && key == "valid_from" {
-            return Err(ExecutionError::Unsupported(format!(
-                "SET {edge_variable} with a map containing 'valid_from' is not \
-                 allowed on temporal edges: valid_from is part of the storage \
-                 key. DELETE the version and CREATE a new one with the updated \
-                 timestamp."
-            )));
+        match &edge.shape {
+            EdgeShape::StartIdentified if key == "valid_from" => {
+                return Err(ExecutionError::Unsupported(format!(
+                    "SET {edge_variable} with a map containing 'valid_from' is not \
+                     allowed on temporal edges: valid_from is part of the storage \
+                     key. DELETE the version and CREATE a new one with the updated \
+                     timestamp."
+                )));
+            }
+            EdgeShape::Discriminated(d) if *key == d.column => {
+                return Err(discriminator_assigned(
+                    &format!("SET {edge_variable} with a map containing '{key}'"),
+                    edge_type,
+                    key,
+                ));
+            }
+            _ => {}
         }
         if matches!(key.as_str(), "__src__" | "__tgt__" | "__type__") {
             return Err(ExecutionError::Unsupported(format!(
@@ -21897,22 +22693,9 @@ fn update_edge_properties_from_map(
         }
     }
 
-    let valid_from_for_key: Option<i64> = if is_temporal {
-        match row.get(&format!("{edge_variable}.valid_from")) {
-            Some(Value::Int(ms)) => Some(*ms),
-            _ => {
-                return Err(ExecutionError::Unsupported(format!(
-                    "SET on temporal edge '{edge_variable}': matched row is missing valid_from"
-                )));
-            }
-        }
-    } else {
-        None
+    let Some(previous) = edge.props_to_change(ctx)? else {
+        return Ok(());
     };
-
-    let previous = ctx
-        .mvcc_get_edge_props_either(edge_type, src, tgt, valid_from_for_key)?
-        .unwrap_or_default();
 
     let mut prop_map = match mode {
         EdgeMapAssign::Merge => previous.clone(),
@@ -21927,7 +22710,7 @@ fn update_edge_properties_from_map(
         }
         ctx.write_stats.properties_set += 1;
     }
-    ctx.mvcc_put_edge_props_either(edge_type, src, tgt, valid_from_for_key, &prop_map)?;
+    ctx.mvcc_put_edge_instance(edge_type, edge.src, edge.tgt, &edge.instance, &prop_map)?;
 
     // Keep the row in step so a RETURN in the same statement reads what was
     // written. A replace drops the keys the map omits, so they have to read
@@ -21972,8 +22755,8 @@ pub(crate) fn temporal_pair_remaining_versions(
 
 /// Test-only helper preserved for legacy tests that build edgeprop
 /// keys directly. Production code uses
-/// [`ExecutionContext::mvcc_put_edge_props_either`] /
-/// [`ExecutionContext::mvcc_get_edge_props_either`] instead.
+/// [`ExecutionContext::mvcc_put_edge_instance`] /
+/// [`ExecutionContext::mvcc_get_edge_instance`] instead.
 #[cfg(test)]
 pub(crate) fn edgeprop_write_key(
     edge_type: &str,

@@ -5,7 +5,7 @@
 //! `encode_edgeprop_key` / `encode_temporal_edgeprop_key` usages
 //! outside the sanctioned Layer-5 helper module. New executor code
 //! must go through the typed helpers on `ExecutionContext`
-//! (`mvcc_get_node`, `mvcc_put_edge_props_either`, etc.) instead of
+//! (`mvcc_get_node`, `mvcc_put_edge_instance`, etc.) instead of
 //! the raw encoders.
 //!
 //! The lockdown is a structural test, not a clippy lint, because

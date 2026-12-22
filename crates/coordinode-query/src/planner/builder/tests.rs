@@ -16,6 +16,12 @@ fn plan_root(input: &str) -> LogicalOp {
     plan(input).root
 }
 
+/// Whether the executor gives each target of the plan's variable-length
+/// traversal its rows once, however many paths lead to it.
+fn gives_targets_once(plan: &LogicalPlan) -> bool {
+    crate::executor::runner::varlen_target_dedup(&plan.root).is_some()
+}
+
 #[test]
 fn create_vector_index_extension_tail_routes_to_extension_op() {
     // Plain create (no trailing clause) stays a CreateVectorIndex op.
@@ -330,7 +336,7 @@ fn varlen_count_distinct_plan_enables_target_dedup() {
              MATCH (p)-[:KNOWS*1..6]->(f) RETURN count(DISTINCT f) AS reach",
     );
     assert!(
-        crate::executor::runner::plan_allows_varlen_target_dedup(&p.root),
+        gives_targets_once(&p),
         "count(DISTINCT f) over a lone var-length traverse must enable target \
              dedup; planned tree was:\n{}",
         p.explain()
@@ -347,7 +353,7 @@ fn varlen_count_distinct_param_plan_enables_target_dedup() {
              MATCH (p)-[:KNOWS*1..6]->(f) RETURN count(DISTINCT f) AS reach",
     );
     assert!(
-        crate::executor::runner::plan_allows_varlen_target_dedup(&p.root),
+        gives_targets_once(&p),
         "parameterised count(DISTINCT f) must enable target dedup; tree was:\n{}",
         p.explain()
     );
@@ -360,17 +366,97 @@ fn varlen_count_distinct_param_plan_enables_target_dedup() {
 fn varlen_observable_multiplicity_disables_target_dedup() {
     let bare = plan("MATCH (p:Person)-[:KNOWS*1..6]->(f) RETURN f");
     assert!(
-        !crate::executor::runner::plan_allows_varlen_target_dedup(&bare.root),
+        !gives_targets_once(&bare),
         "bare RETURN f exposes path multiplicity; dedup must stay off:\n{}",
         bare.explain()
     );
 
     let count_no_distinct = plan("MATCH (p:Person)-[:KNOWS*1..6]->(f) RETURN count(f) AS reach");
     assert!(
-        !crate::executor::runner::plan_allows_varlen_target_dedup(&count_no_distinct.root),
+        !gives_targets_once(&count_no_distinct),
         "count(f) without DISTINCT counts paths; dedup must stay off:\n{}",
         count_no_distinct.explain()
     );
+
+    // Rows are counted below the aggregate, so rows the dedup drops would
+    // change which nodes are left to count.
+    for below in ["LIMIT 3", "SKIP 3", "SKIP 1 LIMIT 3"] {
+        let cut = plan(&format!(
+            "MATCH (p:Person)-[:KNOWS*1..6]->(f) WITH f {below} RETURN count(DISTINCT f) AS reach"
+        ));
+        assert!(
+            !gives_targets_once(&cut),
+            "{below} counts paths; dedup must stay off:\n{}",
+            cut.explain()
+        );
+    }
+
+    let named = plan("MATCH q = (p:Person)-[:KNOWS*1..6]->(f) RETURN count(DISTINCT f) AS reach");
+    assert!(
+        !gives_targets_once(&named),
+        "a named path is one per row; dedup must stay off:\n{}",
+        named.explain()
+    );
+}
+
+/// A `DISTINCT` projection of whole variables and their properties gives equal
+/// rows for every path to a target, so the target is needed once; what stands
+/// above the projection, a function included, sees the collapsed rows alone.
+#[test]
+fn a_distinct_projection_of_a_varlen_target_needs_it_once() {
+    let walk = "MATCH (p:Person)-[:KNOWS*1..6]->(f:Person)";
+    for rest in [
+        "RETURN DISTINCT f",
+        "RETURN DISTINCT f.name AS name",
+        "RETURN DISTINCT p, f",
+        "RETURN DISTINCT * LIMIT 3",
+        "WHERE f.age > 30 RETURN DISTINCT f",
+        "WHERE f.age > 30 RETURN count(DISTINCT f) AS reach",
+        "WITH DISTINCT * WHERE rand() < 0.5 RETURN *",
+        "WITH DISTINCT f RETURN f, randomUUID() AS u",
+        "WITH f, f.age AS age RETURN DISTINCT age",
+    ] {
+        let p = plan(&format!("{walk} {rest}"));
+        assert!(gives_targets_once(&p), "{rest}:\n{}", p.explain());
+    }
+}
+
+/// A function may answer each row differently, so where one is computed for
+/// the rows of a traversal, by a projection or by a filter, every path keeps
+/// its row. So it does where the rows tell the paths apart, or are counted.
+#[test]
+fn a_varlen_target_keeps_its_rows_where_equal_ones_may_part() {
+    let walk = "MATCH (p:Person)-[:KNOWS*1..6]->(f)";
+    let named = "MATCH q = (p:Person)-[:KNOWS*1..6]->(f)";
+    let bound = "MATCH (p:Person)-[r:KNOWS*1..6]->(f)";
+    for (pattern, rest) in [
+        (walk, "WITH randomUUID() AS u RETURN DISTINCT u"),
+        (
+            walk,
+            "WITH f, randomUUID() AS u RETURN count(DISTINCT f) AS c",
+        ),
+        (walk, "RETURN DISTINCT randomUUID() AS u"),
+        (walk, "WHERE rand() < 0.5 RETURN DISTINCT f"),
+        (walk, "WHERE rand() < 0.5 RETURN count(DISTINCT f) AS c"),
+        (walk, "WITH f LIMIT 3 RETURN DISTINCT f"),
+        (named, "RETURN DISTINCT f"),
+        (bound, "RETURN DISTINCT f"),
+        (
+            "MATCH (p:Person)-[:KNOWS*1..6]->(f {score: rand()})",
+            "RETURN DISTINCT f",
+        ),
+        (
+            "MATCH (p:Person)-[:KNOWS*1..6 {since: 1}]->(f)",
+            "RETURN DISTINCT f",
+        ),
+    ] {
+        let p = plan(&format!("{pattern} {rest}"));
+        assert!(
+            !gives_targets_once(&p),
+            "{pattern} {rest}:\n{}",
+            p.explain()
+        );
+    }
 }
 
 // -- UNWIND --

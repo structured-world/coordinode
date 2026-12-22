@@ -95,6 +95,44 @@ fn a_malformed_document_is_refused() {
     }
 }
 
+/// The value that identifies a path's relationship travels in its own type,
+/// and an empty one stays apart from none.
+#[test]
+fn a_path_keeps_the_identifier_of_each_relationship() {
+    let ids = [
+        None,
+        Some(Value::Bytes(Vec::new())),
+        Some(Value::Bytes(vec![
+            0, 0xff, 0xfe, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+        ])),
+        Some(Value::String("work".into())),
+    ];
+    let path = Value::Path(Path {
+        nodes: vec![1, 2, 1, 2, 1],
+        rels: ids
+            .into_iter()
+            .map(|discriminator| PathRel {
+                edge_type: "KNOWS".into(),
+                source: 1,
+                target: 2,
+                discriminator,
+            })
+            .collect(),
+    });
+    let sent = to_proto(path.clone());
+    let Some(property_value::Value::PathValue(wire)) = &sent.value else {
+        panic!("not a path on the wire: {sent:?}");
+    };
+    assert_eq!(wire.rels[0].discriminator, None);
+    assert_eq!(
+        wire.rels[1].discriminator,
+        Some(PropertyValue {
+            value: Some(property_value::Value::BytesValue(Vec::new())),
+        })
+    );
+    assert_eq!(from_proto(sent).expect("a path"), path);
+}
+
 /// Display impl produces readable output.
 #[test]
 fn display_values() {

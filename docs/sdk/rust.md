@@ -380,6 +380,37 @@ let kept = asserts.disposition == PublicationDisposition::Retained;
   `Binary`.
 - The discriminator and `temporal` are fixed when the type is created.
 
+The identifier is a parameter like any other, and a path names by it which of
+the relationships between two nodes each hop crossed. Here `CITES` is declared
+as above, but not temporal:
+
+```rust
+use std::collections::HashMap;
+use coordinode_client::Value;
+
+let fact_id: [u8; 16] = application_fact_id();
+client
+    .execute_cypher_with_params(
+        "MATCH (a:Doc {id: 1}), (b:Doc {id: 2}) CREATE (a)-[:CITES {fact_id: $id}]->(b)",
+        HashMap::from([("id".into(), Value::Bytes(fact_id.to_vec()))]),
+    )
+    .await?;
+
+let rows = client
+    .execute_cypher("MATCH p = (:Doc {id: 1})-[:CITES*1..3]->(:Doc) RETURN p")
+    .await?;
+for row in &rows {
+    if let Some(Value::Path(path)) = row.get("p") {
+        for hop in &path.rels {
+            println!("{} {:?}", hop.edge_type, hop.discriminator);
+        }
+    }
+}
+```
+
+`PathRel::discriminator` is `None` for a relationship whose type declares no
+discriminator of its own; an empty identifier is `Some` of an empty value.
+
 The declaration messages are the protocol's own, re-exported from
 `coordinode_client::schema`.
 

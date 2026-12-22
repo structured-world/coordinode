@@ -196,7 +196,7 @@ fn attempt(
         operations: None,
         transactions: None,
         adaptive: AdaptiveConfig::default(),
-        dedup_varlen_targets: false,
+        dedup_varlen_targets: None,
         snapshot_ts: None,
         valid_now: wall_clock_us(),
         temporal_instants: Vec::new(),

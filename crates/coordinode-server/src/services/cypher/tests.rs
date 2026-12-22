@@ -3667,11 +3667,13 @@ fn path_round_trips_with_its_type() {
                 edge_type: "LINK".to_string(),
                 source: 7,
                 target: 8,
+                discriminator: None,
             },
             PathRel {
                 edge_type: "LINK".to_string(),
                 source: 8,
                 target: 9,
+                discriminator: Some(Value::Binary(vec![])),
             },
         ],
     });
@@ -3683,6 +3685,12 @@ fn path_round_trips_with_its_type() {
             assert_eq!(p.rels.len(), 2, "one hop fewer than nodes");
             assert_eq!(p.rels[0].edge_type, "LINK");
             assert_eq!((p.rels[1].source, p.rels[1].target), (8, 9));
+            assert_eq!(p.rels[0].discriminator, None);
+            assert_eq!(
+                p.rels[1].discriminator,
+                Some(value_to_proto(&Value::Binary(vec![]))),
+                "an empty identifier is one"
+            );
         }
         other => panic!("expected a path on the wire, got {other:?}"),
     }
@@ -3692,6 +3700,37 @@ fn path_round_trips_with_its_type() {
         Ok(original),
         "round trip must preserve it"
     );
+}
+
+/// A path that names a relationship by a value no relationship is identified
+/// by is refused. Read as a relationship without an identifier, it would name
+/// another one.
+#[test]
+fn a_path_relationship_identified_by_no_identifier_is_refused() {
+    let path_over = |discriminator: common::PropertyValue| common::PropertyValue {
+        value: Some(common::property_value::Value::PathValue(common::Path {
+            nodes: vec![7, 8],
+            rels: vec![common::PathRel {
+                edge_type: "LINK".to_string(),
+                source: 7,
+                target: 8,
+                discriminator: Some(discriminator),
+            }],
+        })),
+    };
+    for (value, name) in [
+        (Value::Null, "NULL"),
+        (Value::Array(vec![Value::Int(1)]), "ARRAY"),
+        (Value::Map(std::collections::BTreeMap::new()), "MAP"),
+        (Value::Float(f64::NAN), "FLOAT"),
+    ] {
+        assert_eq!(
+            proto_to_value(&path_over(value_to_proto(&value))),
+            Err(format!(
+                "a path's relationship of type 'LINK' cannot be identified by a {name} value"
+            ))
+        );
+    }
 }
 
 /// A write that reached a follower must come back as a redirect, not as an

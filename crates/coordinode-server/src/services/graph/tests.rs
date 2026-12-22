@@ -838,6 +838,66 @@ async fn traverse_outbound_does_not_traverse_reverse() {
     );
 }
 
+/// Traverse gives nodes, each once: two ways round a diamond and two
+/// relationships of one pair lead to one node, and the page size counts nodes.
+#[tokio::test]
+async fn traverse_gives_a_node_of_several_paths_once() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let database = Arc::new(RwLock::new(
+        Database::open(dir.path()).expect("open database"),
+    ));
+    let ids: Vec<u64> = {
+        let mut db = database.write();
+        for statement in [
+            "CREATE EDGE TYPE CITES WITH (context: STRING NOT NULL) DISCRIMINATED BY (context)",
+            "CREATE (s:D {n: 0}), (l:D {n: 1}), (r:D {n: 2}), (m:D {n: 3}), \
+             (s)-[:LINK]->(l), (s)-[:LINK]->(r), (l)-[:LINK]->(m), (r)-[:LINK]->(m), \
+             (s)-[:CITES {context: 'x'}]->(l), (s)-[:CITES {context: 'y'}]->(l)",
+        ] {
+            db.execute_cypher(statement).expect("seed");
+        }
+        db.execute_cypher("MATCH (d:D) RETURN id(d) AS id ORDER BY d.n")
+            .expect("the ids")
+            .iter()
+            .map(|row| match row.get("id") {
+                Some(coordinode_core::graph::types::Value::Int(id)) => *id as u64,
+                other => panic!("an id: {other:?}"),
+            })
+            .collect()
+    };
+    let svc = GraphServiceImpl::new(database);
+
+    // An empty type walks every type, so the pair of `s` and `l` has three
+    // relationships there.
+    for (edge_type, page_size, expected) in [
+        ("LINK", 0, vec![ids[1], ids[2], ids[3]]),
+        ("LINK", 3, vec![ids[1], ids[2], ids[3]]),
+        ("CITES", 0, vec![ids[1]]),
+        ("CITES", 2, vec![ids[1]]),
+        ("", 3, vec![ids[1], ids[2], ids[3]]),
+    ] {
+        let resp = svc
+            .traverse(Request::new(graph::TraverseRequest {
+                start_node_id: ids[0],
+                max_depth: 2,
+                edge_type: edge_type.to_string(),
+                direction: graph::TraversalDirection::Outbound as i32,
+                pagination: (page_size > 0).then(|| crate::proto::common::PaginationRequest {
+                    page_size,
+                    page_token: String::new(),
+                }),
+            }))
+            .await
+            .expect("traverse")
+            .into_inner();
+        let mut reached: Vec<u64> = resp.nodes.iter().map(|n| n.node_id).collect();
+        reached.sort_unstable();
+        let mut expected = expected;
+        expected.sort_unstable();
+        assert_eq!(reached, expected, "'{edge_type}', page of {page_size}");
+    }
+}
+
 /// Regression: traverse must populate labels and properties in returned nodes.
 ///
 /// Before fix: `labels: vec![]`, `properties: HashMap::new()` always.

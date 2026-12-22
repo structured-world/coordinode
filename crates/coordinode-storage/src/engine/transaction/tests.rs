@@ -1257,6 +1257,68 @@ fn a_condition_without_a_write_is_still_checked() {
         .expect("the record is at that version");
 }
 
+/// A commit whose writes depend on a record it read is refused when another
+/// transaction wrote or deleted that record since, for a node and for a
+/// relationship's stored instance alike. A record of a partition no read
+/// protection covers, and one left as it was, refuse nothing.
+#[test]
+fn a_commit_depending_on_a_record_changed_since_its_view_is_refused() {
+    let wc = WriteConcern::default();
+    let ctx = || CommitContext {
+        write_concern: &wc,
+        pipeline: None,
+        id_gen: None,
+    };
+    const READ: &[u8] = b"node:read";
+    const WRITTEN: &[u8] = b"node:written";
+
+    // (partition, the other transaction's write of the record, refused)
+    let cases: [(Partition, Option<Option<&[u8]>>, bool); 6] = [
+        (Partition::Node, Some(Some(b"changed")), true),
+        (Partition::Node, None, false),
+        (Partition::EdgeProp, Some(Some(b"changed")), true),
+        (Partition::EdgeProp, Some(None), true),
+        (Partition::EdgeProp, None, false),
+        (Partition::Idx, Some(Some(b"changed")), false),
+    ];
+    for (part, change, refused) in cases {
+        let case = format!("{part:?} {change:?}");
+        let (engine, oracle, _d) = test_engine();
+        let mut seed = mvcc_txn(&engine, &oracle);
+        seed.put(part, READ, b"as read").expect("stage");
+        seed.commit(&ctx()).expect("seed");
+
+        let mut depends = mvcc_txn(&engine, &oracle);
+        depends.protect_read(part, READ);
+        depends.put(Partition::Node, WRITTEN, b"w").expect("stage");
+
+        if let Some(value) = change {
+            let mut other = mvcc_txn(&engine, &oracle);
+            match value {
+                Some(bytes) => other.put(part, READ, bytes).expect("stage"),
+                None => other.delete(part, READ).expect("stage"),
+            }
+            other.commit(&ctx()).expect("the other commits");
+        }
+
+        let outcome = depends.commit(&ctx());
+        let written = engine.get(Partition::Node, WRITTEN).unwrap();
+        if refused {
+            let Err(CommitError::Conflict(message)) = outcome else {
+                panic!("{case}: expected a conflict, got {outcome:?}");
+            };
+            assert!(
+                message.contains(&format!("the {part:?} partition")),
+                "{case}: {message}"
+            );
+            assert_eq!(written, None, "{case}: nothing of it is written");
+        } else {
+            outcome.expect(&case);
+            assert_eq!(written.as_deref(), Some(&b"w"[..]), "{case}");
+        }
+    }
+}
+
 /// A record a transaction conditions on but does not write is protected
 /// from a commit in flight that writes it. Without that, the condition is
 /// checked against committed state, the other commit lands after, and this

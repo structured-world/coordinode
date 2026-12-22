@@ -23,6 +23,7 @@ mod integration {
     mod cross_match;
     mod crud;
     mod cypher;
+    mod discriminated_edges;
     mod document;
     mod duplicate_repair;
     mod encrypted_search;

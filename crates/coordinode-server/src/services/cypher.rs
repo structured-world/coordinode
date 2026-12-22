@@ -7,6 +7,7 @@ use parking_lot::RwLock;
 
 use tonic::{Request, Response, Status};
 
+use coordinode_core::graph::edge::discriminated_edgeprop_key_len;
 use coordinode_core::graph::types::{PathRel, PathValue, Value, VectorConsistencyMode};
 use coordinode_core::txn::read_concern::ReadConcernLevel as ExecutorReadConcernLevel;
 use coordinode_core::txn::write_concern::{Journal, WriteAck, WriteConcern};
@@ -110,6 +111,7 @@ fn value_to_proto(value: &Value) -> common::PropertyValue {
                     edge_type: r.edge_type.clone(),
                     source: r.source,
                     target: r.target,
+                    discriminator: r.discriminator.as_ref().map(value_to_proto),
                 })
                 .collect(),
         })),
@@ -122,7 +124,8 @@ fn value_to_proto(value: &Value) -> common::PropertyValue {
 /// # Errors
 ///
 /// What is wrong with a document whose bytes are not exactly one MessagePack
-/// value. The caller names the field it came from in the `INVALID_FIELD` it
+/// value, or with a path naming a relationship by a value that identifies
+/// none. The caller names the field it came from in the `INVALID_FIELD` it
 /// answers, building that name only then.
 pub(crate) fn proto_to_value(pv: &common::PropertyValue) -> Result<Value, String> {
     Ok(match &pv.value {
@@ -158,14 +161,36 @@ pub(crate) fn proto_to_value(pv: &common::PropertyValue) -> Result<Value, String
                 rels: p
                     .rels
                     .iter()
-                    .map(|r| PathRel {
-                        edge_type: r.edge_type.clone(),
-                        source: r.source,
-                        target: r.target,
-                    })
-                    .collect(),
+                    .map(proto_to_path_rel)
+                    .collect::<Result<_, _>>()?,
             }),
         },
+    })
+}
+
+/// One relationship of a path a request carries.
+///
+/// # Errors
+///
+/// A discriminator that is present and is no value a relationship can be
+/// identified by (null, a list, a map, NaN): dropping it would name another
+/// relationship.
+fn proto_to_path_rel(rel: &common::PathRel) -> Result<PathRel, String> {
+    let discriminator = rel.discriminator.as_ref().map(proto_to_value).transpose()?;
+    if let Some(value) = &discriminator
+        && discriminated_edgeprop_key_len(&rel.edge_type, value).is_none()
+    {
+        return Err(format!(
+            "a path's relationship of type '{}' cannot be identified by a {} value",
+            rel.edge_type,
+            value.type_name()
+        ));
+    }
+    Ok(PathRel {
+        edge_type: rel.edge_type.clone(),
+        source: rel.source,
+        target: rel.target,
+        discriminator,
     })
 }
 

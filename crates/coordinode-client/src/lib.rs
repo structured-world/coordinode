@@ -132,7 +132,7 @@ pub use subscription::{
     Relationship, Retention, SubscribeOptions, Subscription,
 };
 pub use transaction::{BeginOptions, CommitOptions, Committed, Expect, Transaction};
-pub use value::Value;
+pub use value::{Path, PathRel, Value};
 
 /// Causal consistency token: the latest operation time a causal session has
 /// observed.

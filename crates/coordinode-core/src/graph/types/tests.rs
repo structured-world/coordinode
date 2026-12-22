@@ -7,6 +7,56 @@ fn equal_hash(value: &Value) -> u64 {
     state.finish()
 }
 
+/// The path of one relationship `R` from node 1 to node 2, identified by
+/// `discriminator`.
+fn path_over(discriminator: Option<Value>) -> Value {
+    Value::Path(PathValue {
+        nodes: vec![1, 2],
+        rels: vec![PathRel {
+            edge_type: "R".into(),
+            source: 1,
+            target: 2,
+            discriminator,
+        }],
+    })
+}
+
+/// Paths over different relationships of one pair are different paths, one
+/// identified by an empty value and one not identified by any among them:
+/// they compare and hash apart, and each keeps its identifier as a document.
+#[test]
+fn a_path_is_told_from_another_by_the_identifiers_of_its_relationships() {
+    let ids = [
+        None,
+        Some(Value::Binary(vec![])),
+        Some(Value::Binary(vec![0; 16])),
+        Some(Value::String(String::new())),
+    ];
+    for (i, one) in ids.iter().enumerate() {
+        for (j, other) in ids.iter().enumerate() {
+            let (a, b) = (path_over(one.clone()), path_over(other.clone()));
+            assert_eq!(a == b, i == j, "{one:?} and {other:?}");
+            assert_eq!(
+                equal_hash(&a) == equal_hash(&b),
+                i == j,
+                "{one:?} and {other:?}"
+            );
+        }
+        let document = path_over(one.clone()).to_rmpv();
+        let stored = document["rels"][0]
+            .as_map()
+            .expect("a relationship is a map")
+            .iter()
+            .find(|(key, _)| key.as_str() == Some("discriminator"))
+            .map(|(_, value)| value.clone());
+        assert_eq!(stored, one.as_ref().map(Value::to_rmpv));
+    }
+    // What the identifier allocated is held by the path.
+    let without = path_over(None).held_bytes();
+    let with = path_over(Some(Value::Binary(vec![0; 10_000]))).held_bytes();
+    assert!(with >= without + 10_000, "{with} over {without}");
+}
+
 /// Exact deduplication buckets by `hash_equal` and then compares: equal
 /// values hashing apart would keep both copies of one value. Signed zeros
 /// are equal, so they must hash alike, inside lists, maps and vectors too.
@@ -47,23 +97,10 @@ fn equal_values_hash_equal() {
                 rmpv::Value::Array(vec![rmpv::Value::F64(0.0), rmpv::Value::from(7)]),
             )])),
         ),
+        (path_over(None), path_over(None)),
         (
-            Value::Path(PathValue {
-                nodes: vec![1, 2],
-                rels: vec![PathRel {
-                    edge_type: "R".into(),
-                    source: 1,
-                    target: 2,
-                }],
-            }),
-            Value::Path(PathValue {
-                nodes: vec![1, 2],
-                rels: vec![PathRel {
-                    edge_type: "R".into(),
-                    source: 1,
-                    target: 2,
-                }],
-            }),
+            path_over(Some(Value::Float(0.0))),
+            path_over(Some(Value::Float(-0.0))),
         ),
     ];
     for (a, b) in &pairs {
