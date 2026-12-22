@@ -100,7 +100,13 @@ fn nearest(db: &mut Database, k: usize) -> Vec<(String, f64)> {
          ORDER BY d LIMIT {k} RETURN n.name AS name, d"
     );
     let plan = db.explain_cypher(&query).expect("explain");
-    assert!(plan.contains("HnswScan("), "not the index path:\n{plan}");
+    // The operator itself: a `VectorTopK` names the same strategy inside its
+    // own line.
+    assert!(
+        plan.lines()
+            .any(|line| line.trim_start().starts_with("HnswScan(")),
+        "not the index path:\n{plan}"
+    );
     db.execute_cypher(&query)
         .expect("search")
         .into_iter()
