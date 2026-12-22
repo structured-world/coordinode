@@ -15,10 +15,10 @@ use crate::engine::scope::NamespaceId;
 /// namespace and name: two namespaces may each hold a table of one name.
 ///
 /// A namespace's series live as long as the namespace, whether its trees are
-/// open or closed for being idle: whatever opens its tables takes the one
-/// [`NamespaceTableSeries`] it has here, and its drop takes that out. A
-/// compaction monitor's pass still holding it then sets series nothing
-/// renders, so none comes back after the drop.
+/// open or closed for being idle: whatever opens its tables takes the one set
+/// of series it has here, and its drop takes that out. A compaction monitor's
+/// pass still holding it then sets series nothing renders, so none comes back
+/// after the drop.
 #[derive(Debug, Default)]
 pub struct TableMetrics {
     namespaces: parking_lot::Mutex<BTreeMap<NamespaceId, Arc<NamespaceTableSeries>>>,
