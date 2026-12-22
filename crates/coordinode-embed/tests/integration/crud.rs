@@ -3808,17 +3808,23 @@ fn deleting_undirected_matches_removes_edges_of_both_directions() {
             .execute_cypher("MATCH (a:A)-[e:From]->(r:R) RETURN e.w AS w")
             .unwrap();
         assert_eq!(directed[0].get("w"), Some(&Value::Int(8)));
-        let count_edges = |db: &mut Database| match db
-            .execute_cypher("MATCH (r:R {k: 1})-[e]-() RETURN count(e) AS n")
-            .unwrap()
-            .first()
-            .and_then(|row| row.get("n").cloned())
-        {
-            Some(Value::Int(n)) => n,
-            other => panic!("count {other:?}"),
+        // The type of the relationship in every row, sorted here: a repeated
+        // one cannot stand in for a missing one, as it could in a count.
+        let edge_types = |db: &mut Database| {
+            let mut types: Vec<String> = db
+                .execute_cypher("MATCH (r:R {k: 1})-[e]-() RETURN type(e) AS t")
+                .unwrap()
+                .iter()
+                .map(|row| match row.get("t") {
+                    Some(Value::String(t)) => t.clone(),
+                    other => panic!("type {other:?}"),
+                })
+                .collect();
+            types.sort();
+            types
         };
-        // The self loop is matched once per direction, so twice.
-        assert_eq!(count_edges(&mut db), 4);
+        // The self-loop is one relationship, so it is matched once.
+        assert_eq!(edge_types(&mut db), ["From", "Self", "To"]);
         if in_transaction {
             db.execute_cypher(
                 "MATCH (r:R {k: 1})-[e]-() DELETE e WITH DISTINCT r MATCH (x:R {k: 1}) DELETE x",
@@ -3827,7 +3833,7 @@ fn deleting_undirected_matches_removes_edges_of_both_directions() {
         } else {
             db.execute_cypher("MATCH (r:R {k: 1})-[e]-() DELETE e")
                 .unwrap();
-            assert_eq!(count_edges(&mut db), 0);
+            assert!(edge_types(&mut db).is_empty());
             db.execute_cypher("MATCH (r:R {k: 1}) DELETE r").unwrap();
         }
         let left = db
