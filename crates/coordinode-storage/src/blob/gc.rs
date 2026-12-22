@@ -874,16 +874,49 @@ impl BlobCollector {
         found: &mut Reconciliation,
         fixes: &mut Fixes,
     ) -> BlobResult<()> {
-        let engine = self.store.engine();
-        let damaged = |found: &mut Reconciliation, key: &[u8], what: &str| {
-            if slice.reports_records {
-                found
-                    .damaged
-                    .push(format!("{}: {what}", printable_key(key)));
-            }
-        };
+        let refs = self.references_owners_hold(snapshot, slice, found)?;
+        let HeldByUploads {
+            pins,
+            generations: staged,
+        } = self.pins_uploads_hold(snapshot, slice, found)?;
+        self.correct_counts(snapshot, slice, (Count::Refs, &refs), found, fixes)?;
+        self.correct_counts(snapshot, slice, (Count::Pins, &pins), found, fixes)?;
 
-        // Owners: one reference per owner and distinct content.
+        // What the catalog publishes, what is retired, and what has a
+        // candidate already.
+        let eligible = self.eligible_generations(snapshot, slice, found)?;
+        let retired = self.retired_generations(snapshot, slice, found)?;
+        let with_candidate = self.contents_with_candidate(snapshot, slice, found)?;
+
+        // Eligible content nothing references or holds, with no candidate
+        // to bring it to a collector.
+        for content in eligible.keys() {
+            if refs.get(content).copied().unwrap_or(0) == 0
+                && pins.get(content).copied().unwrap_or(0) == 0
+                && !with_candidate.contains(content)
+            {
+                found.recorded_candidates += 1;
+                fixes.candidates.push(*content);
+            }
+        }
+
+        let named = |copy: &(ScopedContent, u64)| {
+            eligible.get(&copy.0) == Some(&copy.1)
+                || staged.contains(copy)
+                || retired.contains(copy)
+        };
+        self.collect_strays(snapshot, slice, named, found, fixes)
+    }
+
+    /// The references the owners hold on the contents of `slice`: one per
+    /// owner and distinct content.
+    fn references_owners_hold(
+        &self,
+        snapshot: &lsm_tree::SeqNo,
+        slice: &Slice,
+        found: &mut Reconciliation,
+    ) -> BlobResult<FxHashMap<ScopedContent, i64>> {
+        let engine = self.store.engine();
         let mut refs: FxHashMap<ScopedContent, i64> = FxHashMap::default();
         for prefix in [DIRECT_OWNER_PREFIX, S3_OWNER_PREFIX, PROPERTY_OWNER_PREFIX] {
             for guard in engine.snapshot_prefix_iter(snapshot, Partition::BlobRef, prefix)? {
@@ -899,15 +932,23 @@ impl BlobCollector {
                             }
                         }
                     }
-                    Err(e) => damaged(found, &key, &e.to_string()),
+                    Err(e) => slice.damaged(found, &key, &e.to_string()),
                 }
             }
         }
+        Ok(refs)
+    }
 
-        // Uploads: one pin per upload and distinct content, and the exact
-        // generations they hold.
-        let mut pins: FxHashMap<ScopedContent, i64> = FxHashMap::default();
-        let mut staged: FxHashSet<(ScopedContent, u64)> = FxHashSet::default();
+    /// The pins the uploads hold on the contents of `slice`, one per upload
+    /// and distinct content, and the exact generations they hold.
+    fn pins_uploads_hold(
+        &self,
+        snapshot: &lsm_tree::SeqNo,
+        slice: &Slice,
+        found: &mut Reconciliation,
+    ) -> BlobResult<HeldByUploads> {
+        let engine = self.store.engine();
+        let mut held = HeldByUploads::default();
         for guard in engine.snapshot_prefix_iter(snapshot, Partition::BlobRef, STAGING_PREFIX)? {
             let (key, value) = guard.into_inner().map_err(StorageError::from)?;
             if slice.reports_records {
@@ -917,52 +958,64 @@ impl BlobCollector {
                 Ok(record) => {
                     for item in record.contents {
                         if slice.holds(&item.content) {
-                            *pins.entry(item.content).or_default() += 1;
-                            staged.insert((item.content, item.generation));
+                            *held.pins.entry(item.content).or_default() += 1;
+                            held.generations.insert((item.content, item.generation));
                         }
                     }
                 }
-                Err(e) => damaged(found, &key, &e.to_string()),
+                Err(e) => slice.damaged(found, &key, &e.to_string()),
             }
         }
+        Ok(held)
+    }
 
-        // Counts as committed at the same snapshot.
-        for (prefix, expected, kind) in [
-            (REFS_COUNTER_PREFIX, &refs, Count::Refs),
-            (PINS_COUNTER_PREFIX, &pins, Count::Pins),
-        ] {
-            let mut seen: FxHashSet<ScopedContent> = FxHashSet::default();
-            for guard in engine.snapshot_prefix_iter(snapshot, Partition::Counter, prefix)? {
-                let (key, value) = guard.into_inner().map_err(StorageError::from)?;
-                let (Some(content), Ok(actual)) = (
-                    decode_counter_key(prefix, &key),
-                    crate::engine::merge::decode_counter(&value),
-                ) else {
-                    damaged(found, &key, "not a blob count");
-                    continue;
-                };
-                if !slice.holds(&content) {
-                    continue;
-                }
-                seen.insert(content);
-                let want = expected.get(&content).copied().unwrap_or(0);
-                if want != actual {
-                    fixes.count(kind, found, key.to_vec(), want - actual);
-                }
+    /// Correct the counts of `kind` for the contents of `slice`, as committed
+    /// at `snapshot`, to the `expected` ones.
+    fn correct_counts(
+        &self,
+        snapshot: &lsm_tree::SeqNo,
+        slice: &Slice,
+        (kind, expected): (Count, &FxHashMap<ScopedContent, i64>),
+        found: &mut Reconciliation,
+        fixes: &mut Fixes,
+    ) -> BlobResult<()> {
+        let engine = self.store.engine();
+        let prefix = kind.prefix();
+        let mut seen: FxHashSet<ScopedContent> = FxHashSet::default();
+        for guard in engine.snapshot_prefix_iter(snapshot, Partition::Counter, prefix)? {
+            let (key, value) = guard.into_inner().map_err(StorageError::from)?;
+            let (Some(content), Ok(actual)) = (
+                decode_counter_key(prefix, &key),
+                crate::engine::merge::decode_counter(&value),
+            ) else {
+                slice.damaged(found, &key, "not a blob count");
+                continue;
+            };
+            if !slice.holds(&content) {
+                continue;
             }
-            for (content, want) in expected {
-                if !seen.contains(content) && *want != 0 {
-                    let key = match kind {
-                        Count::Refs => refs_counter_key(content),
-                        Count::Pins => pins_counter_key(content),
-                    };
-                    fixes.count(kind, found, key, *want);
-                }
+            seen.insert(content);
+            let want = expected.get(&content).copied().unwrap_or(0);
+            if want != actual {
+                fixes.count(kind, found, key.to_vec(), want - actual);
             }
         }
+        for (content, want) in expected {
+            if !seen.contains(content) && *want != 0 {
+                fixes.count(kind, found, kind.key(content), *want);
+            }
+        }
+        Ok(())
+    }
 
-        // What the catalog publishes, what is retired, and what has a
-        // candidate already.
+    /// The generation the catalog publishes for each content of `slice`.
+    fn eligible_generations(
+        &self,
+        snapshot: &lsm_tree::SeqNo,
+        slice: &Slice,
+        found: &mut Reconciliation,
+    ) -> BlobResult<FxHashMap<ScopedContent, u64>> {
+        let engine = self.store.engine();
         let mut eligible: FxHashMap<ScopedContent, u64> = FxHashMap::default();
         for guard in engine.snapshot_prefix_iter(snapshot, Partition::BlobRef, CATALOG_PREFIX)? {
             let (key, value) = guard.into_inner().map_err(StorageError::from)?;
@@ -975,9 +1028,20 @@ impl BlobCollector {
                         eligible.insert(content, entry.eligible.generation);
                     }
                 }
-                _ => damaged(found, &key, "not a catalog entry"),
+                _ => slice.damaged(found, &key, "not a catalog entry"),
             }
         }
+        Ok(eligible)
+    }
+
+    /// The retired generations of the contents of `slice`.
+    fn retired_generations(
+        &self,
+        snapshot: &lsm_tree::SeqNo,
+        slice: &Slice,
+        found: &mut Reconciliation,
+    ) -> BlobResult<FxHashSet<(ScopedContent, u64)>> {
+        let engine = self.store.engine();
         let mut retired: FxHashSet<(ScopedContent, u64)> = FxHashSet::default();
         for guard in engine.snapshot_prefix_iter(snapshot, Partition::BlobRef, RETIRED_PREFIX)? {
             let key = guard.key().map_err(StorageError::from)?;
@@ -986,9 +1050,20 @@ impl BlobCollector {
                     retired.insert(item);
                 }
                 Some(_) => {}
-                None => damaged(found, &key, "not a retirement"),
+                None => slice.damaged(found, &key, "not a retirement"),
             }
         }
+        Ok(retired)
+    }
+
+    /// The contents of `slice` that have a candidate.
+    fn contents_with_candidate(
+        &self,
+        snapshot: &lsm_tree::SeqNo,
+        slice: &Slice,
+        found: &mut Reconciliation,
+    ) -> BlobResult<FxHashSet<ScopedContent>> {
+        let engine = self.store.engine();
         let mut with_candidate: FxHashSet<ScopedContent> = FxHashSet::default();
         for guard in engine.snapshot_prefix_iter(snapshot, Partition::BlobRef, CANDIDATE_PREFIX)? {
             let key = guard.key().map_err(StorageError::from)?;
@@ -997,40 +1072,36 @@ impl BlobCollector {
                     with_candidate.insert(candidate.content);
                 }
                 Some(_) => {}
-                None => damaged(found, &key, "not a candidate"),
+                None => slice.damaged(found, &key, "not a candidate"),
             }
         }
+        Ok(with_candidate)
+    }
 
-        // Eligible content nothing references or holds, with no candidate
-        // to bring it to a collector.
-        for content in eligible.keys() {
-            if refs.get(content).copied().unwrap_or(0) == 0
-                && pins.get(content).copied().unwrap_or(0) == 0
-                && !with_candidate.contains(content)
-            {
-                found.recorded_candidates += 1;
-                fixes.candidates.push(*content);
-            }
-        }
-
-        // Payload no eligible entry, upload or retirement names. Its
-        // generation is unique and every way to name it again needs a record
-        // that would exist at this snapshot already, so nothing ever will.
+    /// Collect the payload of `slice` that no eligible entry, upload or
+    /// retirement has `named`. Its generation is unique and every way to name
+    /// it again needs a record that would exist at `snapshot` already, so
+    /// nothing ever will.
+    fn collect_strays(
+        &self,
+        snapshot: &lsm_tree::SeqNo,
+        slice: &Slice,
+        named: impl Fn(&(ScopedContent, u64)) -> bool,
+        found: &mut Reconciliation,
+        fixes: &mut Fixes,
+    ) -> BlobResult<()> {
+        let engine = self.store.engine();
         for guard in engine.snapshot_prefix_iter(snapshot, Partition::Blob, PAYLOAD_PREFIX)? {
             let key = guard.key().map_err(StorageError::from)?;
-            let Some((content, generation)) = decode_payload_key(&key) else {
-                damaged(found, &key, "not a payload key");
+            let Some(copy) = decode_payload_key(&key) else {
+                slice.damaged(found, &key, "not a payload key");
                 continue;
             };
-            if !slice.holds(&content)
-                || eligible.get(&content) == Some(&generation)
-                || staged.contains(&(content, generation))
-                || retired.contains(&(content, generation))
-            {
+            if !slice.holds(&copy.0) || named(&copy) {
                 continue;
             }
             found.retired_strays += 1;
-            fixes.strays.push((content, generation));
+            fixes.strays.push(copy);
         }
         Ok(())
     }
@@ -1194,6 +1265,24 @@ enum Count {
     Pins,
 }
 
+impl Count {
+    /// The prefix every count of this kind is stored under.
+    fn prefix(self) -> &'static [u8] {
+        match self {
+            Self::Refs => REFS_COUNTER_PREFIX,
+            Self::Pins => PINS_COUNTER_PREFIX,
+        }
+    }
+
+    /// The key of `content`'s count of this kind.
+    fn key(self, content: &ScopedContent) -> Vec<u8> {
+        match self {
+            Self::Refs => refs_counter_key(content),
+            Self::Pins => pins_counter_key(content),
+        }
+    }
+}
+
 /// The contents whose digest starts with a byte in `first..end`.
 struct Slice {
     first: usize,
@@ -1208,6 +1297,25 @@ impl Slice {
         let byte = usize::from(content.content.digest()[0]);
         self.first <= byte && byte < self.end
     }
+
+    /// Name the record at `key` as damaged, in the slice that reports the
+    /// records.
+    fn damaged(&self, found: &mut Reconciliation, key: &[u8], what: &str) {
+        if self.reports_records {
+            found
+                .damaged
+                .push(format!("{}: {what}", printable_key(key)));
+        }
+    }
+}
+
+/// What the uploads in flight hold of a slice's contents.
+#[derive(Default)]
+struct HeldByUploads {
+    /// One pin per upload and distinct content.
+    pins: FxHashMap<ScopedContent, i64>,
+    /// The exact generations the uploads wrote.
+    generations: FxHashSet<(ScopedContent, u64)>,
 }
 
 /// The corrections a reconciliation found.
