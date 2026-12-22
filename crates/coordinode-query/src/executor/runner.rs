@@ -6017,135 +6017,152 @@ pub fn execute_no_commit(
         return ctx.stop_first_step(None);
     }
 
-    // Handle AS OF TIMESTAMP: evaluate the timestamp expression, override snapshots.
-    // Since commit_ts = seqno (OracleSeqnoGenerator), the timestamp value
-    // is directly usable as a snapshot seqno for both node and adj partitions.
-    if let Some(ref ts_expr) = plan.snapshot_ts {
-        let ts_val = eval_neutral(ts_expr, &Row::new())?;
-        let resolved_ts: Option<i64> = match ts_val {
-            Value::Timestamp(ts) => Some(ts),
-            // The HLC value is wall-clock microseconds since the Unix epoch,
-            // so an RFC 3339 instant (RFC 3339 §5.6, zone offset required)
-            // names the same point on it.
-            Value::String(ref s) => Some(super::instant::parse_instant_us(s).map_err(|e| {
-                ExecutionError::Unsupported(format!(
-                    "AS OF TIMESTAMP '{s}' is not an RFC 3339 timestamp \
+    if let Some(at) = &plan.snapshot_ts {
+        read_as_of(at, &plan.root, ctx)?;
+    }
+    run_plan(plan, ctx)
+}
+
+/// Move the statement's reads to the time `AS OF TIMESTAMP` names.
+///
+/// Since commit_ts = seqno (OracleSeqnoGenerator), the timestamp value
+/// is directly usable as a snapshot seqno for both node and adj partitions.
+///
+/// # Errors
+///
+/// The expression names no time, or a time this store cannot answer at: one
+/// not reached yet, or one below the retained history.
+fn read_as_of(
+    at: &crate::plan::expr::Expr,
+    root: &LogicalOp,
+    ctx: &mut ExecutionContext<'_>,
+) -> Result<(), ExecutionError> {
+    let ts = match eval_neutral(at, &Row::new())? {
+        Value::Timestamp(ts) | Value::Int(ts) => ts,
+        // The HLC value is wall-clock microseconds since the Unix epoch,
+        // so an RFC 3339 instant (RFC 3339 §5.6, zone offset required)
+        // names the same point on it.
+        Value::String(ref s) => super::instant::parse_instant_us(s).map_err(|e| {
+            ExecutionError::Unsupported(format!(
+                "AS OF TIMESTAMP '{s}' is not an RFC 3339 timestamp \
                      (for example 2026-03-15T10:00:00Z): {e}"
-                ))
-            })?),
-            Value::Int(ts) => Some(ts),
-            _ => {
-                return Err(ExecutionError::Unsupported(
-                    "AS OF TIMESTAMP requires a timestamp or integer value".into(),
-                ));
-            }
-        };
+            ))
+        })?,
+        _ => {
+            return Err(ExecutionError::Unsupported(
+                "AS OF TIMESTAMP requires a timestamp or integer value".into(),
+            ));
+        }
+    };
+    // A system time before the epoch names no commit of any store.
+    // Refused before any conversion: read as unsigned it would name a
+    // time past every commit.
+    let Ok(unsigned) = u64::try_from(ts) else {
+        return Err(ExecutionError::Unsupported(format!(
+            "AS OF TIMESTAMP {ts} is before the Unix epoch: no commit is that old"
+        )));
+    };
+    ctx.snapshot_ts = Some(ts);
 
-        if let Some(ts) = resolved_ts {
-            // A system time before the epoch names no commit of any store.
-            // Refused before any conversion: read as unsigned it would name a
-            // time past every commit.
-            let Ok(unsigned) = u64::try_from(ts) else {
-                return Err(ExecutionError::Unsupported(format!(
-                    "AS OF TIMESTAMP {ts} is before the Unix epoch: no commit is that old"
-                )));
-            };
-            ctx.snapshot_ts = Some(ts);
-
-            // Override MVCC and adj snapshots to the requested timestamp.
-            // This enables time-travel for BOTH node reads and edge traversal.
-            //
-            // `AS OF TIMESTAMP T` is inclusive: it sees every commit with
-            // `commit_ts <= T`, so a commit receipt's `commit_ts` is a valid
-            // anchor for its own write. A storage snapshot at seqno S sees
-            // versions with seqno STRICTLY below S, and a commit lands at
-            // exactly its commit_ts (one seqno per proposal), hence T + 1.
-            let seqno = unsigned.checked_add(1).ok_or_else(|| {
-                ExecutionError::Unsupported("AS OF TIMESTAMP value out of range".into())
-            })?;
-            // A time this store's clock has not reached can still be given
-            // to a commit: a read there is not ready, and is not answered
-            // with what is committed now. The next stamp is past both the
-            // last one handed out and the wall clock, so a time below either
-            // is closed to new commits; the ones in flight are waited on
-            // below. A store whose seqnos are not its clock has no time to
-            // compare with.
-            if let Some(oracle) = ctx.engine.oracle() {
-                let handed_out = oracle.current().as_raw();
-                let wall = u64::try_from(wall_clock_us()).unwrap_or(0);
-                if unsigned > handed_out && unsigned >= wall {
-                    return Err(ExecutionError::ReadNotReady {
-                        requested: unsigned,
-                        ready_through: Some(
-                            wall.checked_sub(1)
-                                .map_or(handed_out, |w| handed_out.max(w)),
-                        ),
-                    });
-                }
-            }
-            // The named time is kept, never lowered, and answered only once
-            // every commit at or below it is applied here: below every
-            // commit in flight and, on a replicated member, under its closed
-            // bound, past which a lower-stamped commit can still be on its way.
-            // A read of canonical history keeps this logical time too, though
-            // it may read a newer physical view.
-            let mut ready_below = ctx.engine.pending_commits().durable_floor(seqno);
-            if ctx.engine.raft_fence().is_some() {
-                ready_below = ready_below.min(ctx.engine.closure_frontier());
-            }
-            if ready_below < seqno {
-                return Err(ExecutionError::ReadNotReady {
-                    requested: seqno - 1,
-                    ready_through: ready_below.checked_sub(1),
-                });
-            }
-            // Pin the snapshot for the statement. The pin is refused when the
-            // seqno is already below the GC watermark: that history may be
-            // collected, and a read there would answer from whatever survived
-            // (a newer version, or nothing). Refusing under the watermark's
-            // own lock means a granted pin always protects live history.
-            match ctx.engine.pin_snapshot_at(seqno) {
-                Some(pin) => {
-                    ctx.snapshot_pin = Some(pin);
-                    if let Some(snap) = ctx.engine.snapshot_at(seqno) {
-                        ctx.mvcc_snapshot = Some(snap);
-                        ctx.txn.set_adj_snapshot(Some(snap));
-                        ctx.txn.set_snapshot(Some(snap));
-                    }
-                }
-                // Temporal nodes keep their history apart from the row
-                // versions collected under the horizon: a statement reading
-                // nothing else answers from it, at the statement's own newest
-                // view. Which labels are temporal is the catalog's at `ts`,
-                // checked as each scan resolves them.
-                None if reads_only_history(&plan.root) => {
-                    // A system time before the epoch knows no commit.
-                    let known_at = u64::try_from(ts).unwrap_or(0);
-                    ctx.history_at = Some(coordinode_core::txn::timestamp::Timestamp::from_raw(
-                        known_at,
-                    ));
-                    // What the statement learned of the catalog so far is
-                    // the current one's; from here it reads the one of `ts`.
-                    ctx.labels = Default::default();
-                    ctx.label_schema_cache.clear();
-                }
-                None => {
-                    return Err(ExecutionError::OutsideRetention {
-                        // `seqno` is the timestamp plus one, so at least 1.
-                        requested: seqno - 1,
-                        // A read at T is served from snapshot T + 1, so the
-                        // oldest readable timestamp is one below the first
-                        // readable seqno. The clamp is the bottom of the
-                        // timestamp domain, not an overflow guard: a horizon
-                        // of zero means nothing has been collected and there
-                        // is no timestamp below zero to name.
-                        oldest_readable: ctx.engine.oldest_readable_seqno().saturating_sub(1),
-                    });
-                }
-            }
+    // Override MVCC and adj snapshots to the requested timestamp.
+    // This enables time-travel for BOTH node reads and edge traversal.
+    //
+    // `AS OF TIMESTAMP T` is inclusive: it sees every commit with
+    // `commit_ts <= T`, so a commit receipt's `commit_ts` is a valid
+    // anchor for its own write. A storage snapshot at seqno S sees
+    // versions with seqno STRICTLY below S, and a commit lands at
+    // exactly its commit_ts (one seqno per proposal), hence T + 1.
+    let seqno = unsigned
+        .checked_add(1)
+        .ok_or_else(|| ExecutionError::Unsupported("AS OF TIMESTAMP value out of range".into()))?;
+    // A time this store's clock has not reached can still be given
+    // to a commit: a read there is not ready, and is not answered
+    // with what is committed now. The next stamp is past both the
+    // last one handed out and the wall clock, so a time below either
+    // is closed to new commits; the ones in flight are waited on
+    // below. A store whose seqnos are not its clock has no time to
+    // compare with.
+    if let Some(oracle) = ctx.engine.oracle() {
+        let handed_out = oracle.current().as_raw();
+        let wall = u64::try_from(wall_clock_us()).unwrap_or(0);
+        if unsigned > handed_out && unsigned >= wall {
+            return Err(ExecutionError::ReadNotReady {
+                requested: unsigned,
+                ready_through: Some(
+                    wall.checked_sub(1)
+                        .map_or(handed_out, |w| handed_out.max(w)),
+                ),
+            });
         }
     }
+    // The named time is kept, never lowered, and answered only once
+    // every commit at or below it is applied here: below every
+    // commit in flight and, on a replicated member, under its closed
+    // bound, past which a lower-stamped commit can still be on its way.
+    // A read of canonical history keeps this logical time too, though
+    // it may read a newer physical view.
+    let mut ready_below = ctx.engine.pending_commits().durable_floor(seqno);
+    if ctx.engine.raft_fence().is_some() {
+        ready_below = ready_below.min(ctx.engine.closure_frontier());
+    }
+    if ready_below < seqno {
+        return Err(ExecutionError::ReadNotReady {
+            requested: seqno - 1,
+            ready_through: ready_below.checked_sub(1),
+        });
+    }
+    // Pin the snapshot for the statement. The pin is refused when the
+    // seqno is already below the GC watermark: that history may be
+    // collected, and a read there would answer from whatever survived
+    // (a newer version, or nothing). Refusing under the watermark's
+    // own lock means a granted pin always protects live history.
+    match ctx.engine.pin_snapshot_at(seqno) {
+        Some(pin) => {
+            ctx.snapshot_pin = Some(pin);
+            if let Some(snap) = ctx.engine.snapshot_at(seqno) {
+                ctx.mvcc_snapshot = Some(snap);
+                ctx.txn.set_adj_snapshot(Some(snap));
+                ctx.txn.set_snapshot(Some(snap));
+            }
+        }
+        // Temporal nodes keep their history apart from the row
+        // versions collected under the horizon: a statement reading
+        // nothing else answers from it, at the statement's own newest
+        // view. Which labels are temporal is the catalog's at `ts`,
+        // checked as each scan resolves them.
+        None if reads_only_history(root) => {
+            // A system time before the epoch knows no commit.
+            let known_at = u64::try_from(ts).unwrap_or(0);
+            ctx.history_at = Some(coordinode_core::txn::timestamp::Timestamp::from_raw(
+                known_at,
+            ));
+            // What the statement learned of the catalog so far is
+            // the current one's; from here it reads the one of `ts`.
+            ctx.labels = Default::default();
+            ctx.label_schema_cache.clear();
+        }
+        None => {
+            return Err(ExecutionError::OutsideRetention {
+                // `seqno` is the timestamp plus one, so at least 1.
+                requested: seqno - 1,
+                // A read at T is served from snapshot T + 1, so the
+                // oldest readable timestamp is one below the first
+                // readable seqno. The clamp is the bottom of the
+                // timestamp domain, not an overflow guard: a horizon
+                // of zero means nothing has been collected and there
+                // is no timestamp below zero to name.
+                oldest_readable: ctx.engine.oldest_readable_seqno().saturating_sub(1),
+            });
+        }
+    }
+    Ok(())
+}
 
+/// Run the plan at the view the statement was given.
+fn run_plan(
+    plan: &LogicalPlan,
+    ctx: &mut ExecutionContext<'_>,
+) -> Result<Vec<Row>, ExecutionError> {
     // Substitute query parameters ($name → literal value) before execution.
     // Cloned only when params are present to avoid heap allocation in the common case.
     let plan_owned;
@@ -6582,29 +6599,15 @@ fn execute_op(op: &LogicalOp, ctx: &mut ExecutionContext<'_>) -> Result<Vec<Row>
                         base: Box::new(PExpr::Variable(binding.clone())),
                         key: property.clone(),
                     };
-                    let scan = LogicalOp::NodeScan {
-                        variable: binding.clone(),
-                        labels: vec![label.clone()],
-                        property_filters: Vec::new(),
-                    };
-                    let input = if *vectors_only {
-                        LogicalOp::Filter {
-                            input: Box::new(scan),
-                            predicate: PExpr::IsNull {
-                                operand: Box::new(PExpr::Call {
-                                    name: function.clone(),
-                                    args: vec![vector_expr.clone(), query_vector.clone()],
-                                    distinct: false,
-                                }),
-                                negated: true,
-                            },
-                        }
-                    } else {
-                        scan
-                    };
+                    // The score itself, which is NULL without a vector.
+                    let scored = vectors_only.then(|| PExpr::Call {
+                        name: function.clone(),
+                        args: vec![vector_expr.clone(), query_vector.clone()],
+                        distinct: false,
+                    });
                     execute_op(
                         &LogicalOp::VectorTopK {
-                            input: Box::new(input),
+                            input: Box::new(scan_where_present(label, binding, scored)),
                             vector_expr,
                             query_vector: query_vector.clone(),
                             function: function.clone(),
@@ -6655,34 +6658,7 @@ fn execute_op(op: &LogicalOp, ctx: &mut ExecutionContext<'_>) -> Result<Vec<Row>
         } => {
             let input_rows = execute_op(input, ctx)?;
 
-            // Wildcard relationship pattern `MATCH (n)-[r]->(m)` — no type filter.
-            // When edge_types is empty, expand over all schema-registered edge types.
-            // This scans `schema:edge_type:<name>` keys (written on every CREATE edge)
-            // plus any uncommitted registrations in the current transaction's write buffer.
-            // Hoist temporal flag per edge type once per traversal. A wildcard
-            // passes over the types no statement writes edges of; a named
-            // one is refused.
-            let resolved_types: Vec<String>;
-            let mut edge_temporal: Vec<bool>;
-            let effective_types: &[String] = if edge_types.is_empty() {
-                let all = ctx.list_edge_types()?;
-                let mut kept = Vec::with_capacity(all.len());
-                edge_temporal = Vec::with_capacity(all.len());
-                for et in all {
-                    if let Ok(temporal) = edge_type_shape(&et, ctx)? {
-                        edge_temporal.push(temporal);
-                        kept.push(et);
-                    }
-                }
-                resolved_types = kept;
-                &resolved_types
-            } else {
-                edge_temporal = Vec::with_capacity(edge_types.len());
-                for et in edge_types {
-                    edge_temporal.push(lookup_edge_type_temporal(et, ctx)?);
-                }
-                edge_types
-            };
+            let (effective_types, edge_temporal) = traversed_types(edge_types, ctx)?;
 
             // Edge properties are only materialised under an edge binding, so
             // an anonymous relationship with an inline property map
@@ -6691,7 +6667,7 @@ fn execute_op(op: &LogicalOp, ctx: &mut ExecutionContext<'_>) -> Result<Vec<Row>
             let anonymous_edge_filtered = edge_variable.is_none() && !edge_filters.is_empty();
             let params = TraverseParams {
                 source,
-                edge_types: effective_types,
+                edge_types: &effective_types,
                 direction: *direction,
                 target_variable,
                 target_labels,
@@ -6709,12 +6685,7 @@ fn execute_op(op: &LogicalOp, ctx: &mut ExecutionContext<'_>) -> Result<Vec<Row>
             };
             let mut rows = execute_traverse(&input_rows, &params, ctx)?;
             if anonymous_edge_filtered {
-                for row in &mut rows {
-                    row.retain(|k, _| {
-                        k.strip_prefix(ANONYMOUS_EDGE_BINDING)
-                            .is_none_or(|rest| !rest.is_empty() && !rest.starts_with('.'))
-                    });
-                }
+                rows.iter_mut().for_each(drop_anonymous_edge);
             }
             Ok(rows)
         }
@@ -6728,54 +6699,7 @@ fn execute_op(op: &LogicalOp, ctx: &mut ExecutionContext<'_>) -> Result<Vec<Row>
             named_instants(predicate, &mut ctx.temporal_instants);
             let rows = execute_filter_input(input, predicate, ctx);
             ctx.temporal_instants.truncate(scope);
-            let rows = rows?;
-            let corr = ctx.correlated_row.clone();
-            // The kept rows move over; only the list holding them is new.
-            ctx.hold((rows.len() * core::mem::size_of::<Row>()) as u64)?;
-            let compared = super::members::compared_variables(predicate);
-            if neutral_contains_subplan(predicate) {
-                // Storage-aware path: correlated subplans need edge lookups.
-                let mut result = Vec::new();
-                for row in rows {
-                    ctx.budget.work(1)?;
-                    ctx.load_compared_definitions(&compared, &row)?;
-                    let effective_row = if let Some(ref outer) = corr {
-                        let mut merged = outer.clone();
-                        merged.extend(row.iter().map(|(k, v)| (k.clone(), v.clone())));
-                        merged
-                    } else {
-                        row.clone()
-                    };
-                    let val = eval_neutral_with_storage(predicate, &effective_row, ctx)?;
-                    if is_truthy(&val) {
-                        result.push(row);
-                    }
-                }
-                Ok(result)
-            } else {
-                // A loop rather than `filter`, because evaluating a predicate
-                // can fail and a filter closure has nowhere to put the failure.
-                let mut kept = Vec::with_capacity(rows.len());
-                for row in rows {
-                    ctx.budget.work(1)?;
-                    ctx.load_compared_definitions(&compared, &row)?;
-                    let declared = ctx.declared();
-                    let keep = if let Some(ref outer) = corr {
-                        // Correlated OPTIONAL MATCH: merge outer-scope variables
-                        // so predicates like `c.age > a.age` can resolve `a`.
-                        // Current row takes precedence over outer scope.
-                        let mut merged = outer.clone();
-                        merged.extend(row.iter().map(|(k, v)| (k.clone(), v.clone())));
-                        is_truthy(&eval_neutral_in(predicate, &merged, &declared)?)
-                    } else {
-                        is_truthy(&eval_neutral_in(predicate, &row, &declared)?)
-                    };
-                    if keep {
-                        kept.push(row);
-                    }
-                }
-                Ok(kept)
-            }
+            keep_matching(rows?, predicate, ctx)
         }
 
         LogicalOp::Project {
@@ -6788,184 +6712,14 @@ fn execute_op(op: &LogicalOp, ctx: &mut ExecutionContext<'_>) -> Result<Vec<Row>
                 protect_yielded_nodes(input, &rows, ctx);
             }
 
-            // text_score guard: `text_score()` relies on `__text_score__`
-            // populated by an upstream `TextFilter`. If a projection references
-            // `text_score` but TextFilter never ran (missing FT index, or no
-            // paired `text_match(...)` in WHERE), we must fail with a clear
-            // error rather than silently returning 0.0. See regression test
-            // `text_score_without_text_match_errors`.
-            let score_reqs: crate::executor::eval::ScoreRequirements = items
-                .iter()
-                .map(|it| crate::executor::eval::expr_score_requirements_neutral(&it.expr))
-                .fold(Default::default(), |mut acc, r| {
-                    acc.needs_text_score |= r.needs_text_score;
-                    acc.needs_hybrid_score |= r.needs_hybrid_score;
-                    acc.needs_rrf_score |= r.needs_rrf_score;
-                    acc.needs_doc_score |= r.needs_doc_score;
-                    acc
-                });
-            if let Some(first) = rows.first() {
-                let has_text = first.contains_key("__text_score__");
-                let has_vec = first.contains_key("__vector_score__");
-                let has_rrf = first.contains_key("__rrf_score__");
-                if score_reqs.needs_text_score && !has_text {
-                    return Err(ExecutionError::Unsupported(
-                        "text_score() requires a paired text_match(...) predicate in WHERE \
-                         against a full-text-indexed field; none found in the plan"
-                            .to_string(),
-                    ));
-                }
-                if score_reqs.needs_hybrid_score && !has_text && !has_vec {
-                    return Err(ExecutionError::Unsupported(
-                        "hybrid_score() requires at least one of text_match(...) or \
-                         vector_distance(...)/vector_similarity(...) in WHERE against \
-                         the same node; none found in the plan"
-                            .to_string(),
-                    ));
-                }
-                if score_reqs.needs_rrf_score && !has_rrf {
-                    return Err(ExecutionError::Unsupported(
-                        "rrf_score() requires a RankFuse upstream operator to populate \
-                         ranks — this typically means the planner failed to detect the \
-                         rrf_score call-site; please file a bug with the query"
-                            .to_string(),
-                    ));
-                }
-                let has_doc = first.contains_key("__doc_score__");
-                if score_reqs.needs_doc_score && !has_doc {
-                    return Err(ExecutionError::Unsupported(
-                        "doc_score() requires a DocScore upstream operator — this typically \
-                         means the planner failed to detect the doc_score call-site; please \
-                         file a bug with the query"
-                            .to_string(),
-                    ));
-                }
-            }
-
-            // For-loop (not `.map`) so projection items containing pattern
-            // comprehensions / EXISTS can evaluate through the storage-aware,
-            // `&mut ctx`-borrowing path and propagate errors with `?`.
-            ctx.hold((rows.len() * core::mem::size_of::<Row>()) as u64)?;
-            let mut result: Vec<Row> = Vec::with_capacity(rows.len());
-            let compared: Vec<String> = items
-                .iter()
-                .flat_map(|item| super::members::compared_variables(&item.expr))
-                .collect();
+            require_scores(items.iter().map(|item| &item.expr), &rows)?;
             // The projection a statement answers with keeps values only: an
             // origin is for a comparison further on.
             let keeps_origins = ctx.final_projection != core::ptr::from_ref(op) as usize;
-            // Each item's rendered name (the column an upstream stage may
-            // have materialised it under) and the column it is projected
-            // as, derived once for the statement rather than per row.
-            let names: Vec<(Option<String>, String)> = items
-                .iter()
-                .map(|item| {
-                    let rendered = match &item.expr {
-                        crate::plan::expr::Expr::Variable(_) | crate::plan::expr::Expr::Star => {
-                            None
-                        }
-                        expr => Some(expr_display_name_neutral(expr)),
-                    };
-                    let key = match (&item.alias, &rendered) {
-                        (Some(alias), _) => alias.clone(),
-                        (None, Some(rendered)) => rendered.clone(),
-                        (None, None) => expr_display_name_neutral(&item.expr),
-                    };
-                    (rendered, key)
-                })
-                .collect();
-            for row in rows {
-                ctx.budget.work(1)?;
-                ctx.load_compared_definitions(&compared, &row)?;
-                let mut out = Row::new();
-                for (item, (rendered, key)) in items.iter().zip(&names) {
-                    if item.expr == crate::plan::expr::Expr::Star {
-                        // Star: copy all columns
-                        out.extend(row.clone());
-                    } else {
-                        // A column already carrying this expression's own
-                        // rendered name was computed upstream from bindings
-                        // this row no longer has: an aggregate emits each
-                        // grouping key that way, and by the time projection
-                        // runs, `n` and `r` are gone. Re-deriving it there
-                        // yields NULL, so `type(r) AS rel, count(*)` grouped
-                        // correctly and then could not name the group. Take
-                        // the materialised value; a bare property resolves to
-                        // the same column either way.
-                        let materialised = rendered
-                            .as_ref()
-                            .and_then(|rendered| row.get(rendered).cloned());
-                        let val = match materialised {
-                            Some(v) => v,
-                            None if neutral_contains_subplan(&item.expr) => {
-                                eval_neutral_with_storage(&item.expr, &row, ctx)?
-                            }
-                            None => eval_neutral_in(&item.expr, &row, &ctx.declared())?,
-                        };
-                        // A document taken out of a property that declares
-                        // unordered members keeps where it came from, so a
-                        // later comparison of it means what comparing the
-                        // property meant.
-                        if keeps_origins
-                            && matches!(val, Value::Document(_) | Value::Array(_))
-                            && let Some(origin) = ctx.declared().origin_of(&item.expr, &row)
-                        {
-                            out.insert(super::members::origin_column(key), origin);
-                        }
-                        out.insert(key.clone(), val);
-
-                        // Variable passthrough: when a projection item is
-                        // bare `Variable(x)` (and is left unrenamed, OR is
-                        // aliased — in which case we re-bind the alias's
-                        // property columns), also propagate every `x.prop`
-                        // and `x.__*__` auxiliary column from the input
-                        // row. Without this, `MATCH (a) WITH a RETURN
-                        // a.prop` would lose all property bindings at the
-                        // WITH barrier and `a.prop` would resolve to NULL.
-                        if let crate::plan::expr::Expr::Variable(var_name) = &item.expr {
-                            let prefix = format!("{var_name}.");
-                            for (col, value) in &row {
-                                if let Some(suffix) = col.strip_prefix(&prefix) {
-                                    out.insert(format!("{key}.{suffix}"), value.clone());
-                                }
-                            }
-                        }
-                    }
-                }
-                // A projected row is new memory, held for the later stages.
-                ctx.hold(crate::executor::row::row_held_bytes(&out))?;
-                result.push(out);
-            }
-
+            let mut result = project_rows(rows, items, keeps_origins, ctx)?;
             if *distinct {
-                // Rows equal in their values are one row, wherever each
-                // value came from.
-                if ctx.member_cache.made_origins() {
-                    result.iter_mut().for_each(super::members::drop_origins);
-                }
-                // Full dedup, not just consecutive, in first-seen order: a row
-                // is compared only with the kept rows sharing its hash. Kept
-                // rows are compacted to the front of the projected list itself,
-                // so no second list or row copy exists; the index is charged
-                // before it is allocated.
-                use crate::executor::row::{DistinctIndex, row_hash};
-                let mut index = DistinctIndex::default();
-                let mut index_charge = ctx.budget.empty_charge();
-                index.reserve(result.len(), &mut index_charge)?;
-                let mut kept = 0;
-                for at in 0..result.len() {
-                    let hash = row_hash(&result[at]);
-                    let (found, asked) = index.find(hash, |k| result[k] == result[at]);
-                    ctx.budget.work(1 + asked)?;
-                    if found.is_none() {
-                        index.keep(hash);
-                        result.swap(kept, at);
-                        kept += 1;
-                    }
-                }
-                result.truncate(kept);
+                drop_repeated(&mut result, ctx)?;
             }
-
             Ok(result)
         }
 
@@ -6984,289 +6738,27 @@ fn execute_op(op: &LogicalOp, ctx: &mut ExecutionContext<'_>) -> Result<Vec<Row>
         LogicalOp::Sort { input, items } => {
             let rows = execute_op(input, ctx)?;
 
-            // Same text_score guard as Project: an `ORDER BY text_score(...)` (bare
-            // or inside arithmetic) without an upstream TextFilter would sort
-            // by silent zeros. Error instead.
-            let score_reqs: crate::executor::eval::ScoreRequirements = items
-                .iter()
-                .map(|it| crate::executor::eval::expr_score_requirements_neutral(&it.expr))
-                .fold(Default::default(), |mut acc, r| {
-                    acc.needs_text_score |= r.needs_text_score;
-                    acc.needs_hybrid_score |= r.needs_hybrid_score;
-                    acc.needs_rrf_score |= r.needs_rrf_score;
-                    acc.needs_doc_score |= r.needs_doc_score;
-                    acc
-                });
-            if let Some(first) = rows.first() {
-                let has_text = first.contains_key("__text_score__");
-                let has_vec = first.contains_key("__vector_score__");
-                let has_rrf = first.contains_key("__rrf_score__");
-                if score_reqs.needs_text_score && !has_text {
-                    return Err(ExecutionError::Unsupported(
-                        "text_score() requires a paired text_match(...) predicate in WHERE \
-                         against a full-text-indexed field; none found in the plan"
-                            .to_string(),
-                    ));
-                }
-                if score_reqs.needs_hybrid_score && !has_text && !has_vec {
-                    return Err(ExecutionError::Unsupported(
-                        "hybrid_score() requires at least one of text_match(...) or \
-                         vector_distance(...)/vector_similarity(...) in WHERE against \
-                         the same node; none found in the plan"
-                            .to_string(),
-                    ));
-                }
-                if score_reqs.needs_rrf_score && !has_rrf {
-                    return Err(ExecutionError::Unsupported(
-                        "rrf_score() requires a RankFuse upstream operator to populate \
-                         ranks — this typically means the planner failed to detect the \
-                         rrf_score call-site; please file a bug with the query"
-                            .to_string(),
-                    ));
-                }
-                let has_doc = first.contains_key("__doc_score__");
-                if score_reqs.needs_doc_score && !has_doc {
-                    return Err(ExecutionError::Unsupported(
-                        "doc_score() requires a DocScore upstream operator — this typically \
-                         means the planner failed to detect the doc_score call-site; please \
-                         file a bug with the query"
-                            .to_string(),
-                    ));
-                }
-            }
-
-            // Evaluate each sort key once per row, then sort on the results. A
-            // comparator has nowhere to report a failed evaluation, and it is
-            // called O(n log n) times, so evaluating inside it also re-computed
-            // every key on every comparison.
-            //
-            // The keys live in one flat buffer, row-major, rather than a vector
-            // per row: this is a hot path and a per-row allocation is exactly
-            // the cost worth not paying. Rows travel with their index instead
-            // of with their keys, so the whole sort allocates a fixed three
-            // times regardless of how many rows arrive.
-            let width = items.len();
-            // The key buffer and the indexed list are the sort's own memory;
-            // each key's allocations are charged as it is evaluated.
-            let mut scratch = ctx.budget.reserve(
-                (rows.len() * width * core::mem::size_of::<Value>()
-                    + rows.len() * core::mem::size_of::<(usize, Row)>()) as u64,
-            )?;
-            let mut keys: Vec<Value> = Vec::with_capacity(rows.len() * width);
-            for row in &rows {
-                ctx.budget.work(1)?;
-                for item in items {
-                    let key = eval_neutral(&item.expr, row)?;
-                    scratch.grow(key.held_bytes() - core::mem::size_of::<Value>() as u64)?;
-                    keys.push(key);
-                }
-            }
-            // Comparisons: about n log n of them.
-            let n = rows.len() as u64;
-            ctx.budget.work(n * u64::from(n.max(1).ilog2() + 1))?;
-            let mut indexed: Vec<(usize, Row)> = rows.into_iter().enumerate().collect();
-            indexed.sort_by(|(a, _), (b, _)| {
-                for (idx, item) in items.iter().enumerate() {
-                    let cmp = compare_values(&keys[a * width + idx], &keys[b * width + idx]);
-                    let cmp = if item.ascending { cmp } else { cmp.reverse() };
-                    if cmp != std::cmp::Ordering::Equal {
-                        return cmp;
-                    }
-                }
-                std::cmp::Ordering::Equal
-            });
-            // The sorted list reuses the indexed one's rows; it is held on.
-            ctx.hold((indexed.len() * core::mem::size_of::<Row>()) as u64)?;
-            drop(scratch);
-            Ok(indexed.into_iter().map(|(_, row)| row).collect())
+            require_scores(items.iter().map(|item| &item.expr), &rows)?;
+            sort_rows(rows, items, ctx)
         }
 
-        LogicalOp::Limit { input, count } => {
-            let n = eval_neutral(count, &Row::new())?;
-            // The scan below needs no more rows than this LIMIT keeps.
-            ctx.scan_row_cap = match &n {
-                Value::Int(limit) if ctx.correlated_row.is_none() => {
-                    let mut residual = Vec::new();
-                    usize::try_from(*limit)
-                        .ok()
-                        .zip(scan_rows_reach(input, &mut residual))
-                        .and_then(|(limit, skipped)| limit.checked_add(skipped))
-                        .map(|rows| ScanRowCap { rows, residual })
-                }
-                _ => None,
-            };
-            let rows = execute_op(input, ctx);
-            ctx.scan_row_cap = None;
-            let rows = rows?;
-            ctx.budget.work(1)?;
-            if let Value::Int(limit) = n {
-                // Truncated in place: the rows kept were charged upstream.
-                let mut rows = rows;
-                rows.truncate(limit.max(0) as usize);
-                Ok(rows)
-            } else {
-                Ok(rows)
-            }
-        }
+        LogicalOp::Limit { input, count } => execute_limit(input, count, ctx),
 
         LogicalOp::Skip { input, count } => {
-            let rows = execute_op(input, ctx)?;
+            let mut rows = execute_op(input, ctx)?;
             ctx.budget.work(1)?;
-            let n = eval_neutral(count, &Row::new())?;
-            if let Value::Int(skip) = n {
-                let mut rows = rows;
+            if let Value::Int(skip) = eval_neutral(count, &Row::new())? {
                 rows.drain(..(skip.max(0) as usize).min(rows.len()));
-                Ok(rows)
-            } else {
-                Ok(rows)
             }
+            Ok(rows)
         }
 
         LogicalOp::CartesianProduct { left, right } => {
             let left_rows = execute_op(left, ctx)?;
-
-            // MERGE (src)-[r:TYPE]->(tgt) in a CartesianProduct context requires
-            // correlated execution so the Merge can access the bound src/tgt variables.
-            // Without this, execute_merge gets no source/target IDs and fails when it
-            // tries to create the edge from a non-NodeScan pattern.
-            //
-            // The same correlated path is needed when the right side is a
-            // NodeScan whose inline property filter references a variable
-            // bound by the LEFT (e.g. `UNWIND ... AS e MATCH (a {p: e.x})`).
-            // Evaluating that scan once globally cannot resolve `e.x`; it
-            // must run per-left-row with `e` in scope. The detector keys on
-            // a filter variable not bound within the right subtree, so a
-            // genuinely uncorrelated cross product keeps the fast global path.
-            if is_relationship_merge(right) || right_has_correlated_filter(right) {
-                if let LogicalOp::IndexScan {
-                    variable,
-                    label,
-                    index,
-                    property,
-                    value_expr,
-                    ..
-                } = right.as_ref()
-                    && !is_relationship_merge(right)
-                {
-                    let scan = IndexKeyScan {
-                        variable,
-                        label,
-                        index: *index,
-                        property,
-                        value_expr,
-                    };
-                    return join_by_index_key(left_rows, right, scan, ctx);
-                }
-                let prev_corr = ctx.correlated_row.take();
-                let mut result = Vec::new();
-                // Each left row's right side holds its rows only until they
-                // are joined; the joined rows are the statement's.
-                let mut joined = Ok(());
-                for lr in left_rows {
-                    // The left row is lent to the right side and taken back:
-                    // only a right side yielding several rows copies it. Under
-                    // an enclosing correlation the right side sees that row
-                    // too, and the left row alone is what joins.
-                    let mut base = None;
-                    ctx.correlated_row = Some(match &prev_corr {
-                        None => lr,
-                        Some(outer) => {
-                            let scope = correlation_scope(outer, &lr);
-                            base = Some(lr);
-                            scope
-                        }
-                    });
-                    joined = ctx.in_budget_part(
-                        |ctx| execute_op(right, ctx),
-                        |ctx, rr| {
-                            // Every operator that replaces the correlated row
-                            // restores it, so the right side hands back this one.
-                            let restored = ctx.correlated_row.take();
-                            debug_assert!(
-                                restored.is_some(),
-                                "the correlated row was not restored"
-                            );
-                            let mut lr = base.take().or(restored);
-                            let last = rr.len().checked_sub(1);
-                            for (i, r) in rr.into_iter().enumerate() {
-                                let mut merged = if Some(i) == last {
-                                    lr.take().unwrap_or_default()
-                                } else {
-                                    lr.clone().unwrap_or_default()
-                                };
-                                merged.extend(r);
-                                keep_joined(ctx, merged, &mut result)?;
-                            }
-                            Ok(())
-                        },
-                    );
-                    if joined.is_err() {
-                        break;
-                    }
-                }
-                ctx.correlated_row = prev_corr;
-                return joined.map(|()| result);
-            }
-
-            let right_rows = execute_op(right, ctx)?;
-            // The product's slots, reserved before the list is made; a count
-            // past the address space asks for more than any limit.
-            ctx.hold(
-                left_rows
-                    .len()
-                    .checked_mul(right_rows.len())
-                    .and_then(|n| n.checked_mul(core::mem::size_of::<Row>()))
-                    .map_or(u64::MAX, |bytes| bytes as u64),
-            )?;
-            let mut result = Vec::with_capacity(left_rows.len() * right_rows.len());
-            let slot = core::mem::size_of::<Row>() as u64;
-            for lr in &left_rows {
-                for rr in &right_rows {
-                    let mut merged = lr.clone();
-                    merged.extend(rr.clone());
-                    keep_joined_in(ctx, merged, &mut result, slot)?;
-                }
-            }
-            Ok(result)
+            join_product(left_rows, right, ctx)
         }
 
-        // UNION / UNION ALL: run each branch, concatenate the rows in branch
-        // order. Plain UNION (`all == false`) de-duplicates the combined set,
-        // preserving first-seen order; UNION ALL keeps every row.
-        LogicalOp::Union { inputs, all } => {
-            // The branches' rows were charged as they were made; they move
-            // here, and the de-duplication counts its comparisons.
-            let mut branches = Vec::with_capacity(inputs.len());
-            for branch in inputs {
-                branches.push(execute_op(branch, ctx)?);
-            }
-            // One list of exactly the combined rows; each row's slot is
-            // charged before it is made.
-            let total = branches.iter().map(Vec::len).sum::<usize>();
-            ctx.hold((total * core::mem::size_of::<Row>()) as u64)?;
-            let mut result: Vec<Row> = Vec::with_capacity(total);
-            if *all {
-                for rows in branches {
-                    result.extend(rows);
-                }
-                return Ok(result);
-            }
-            use crate::executor::row::{DistinctIndex, row_hash};
-            let budget = Arc::clone(&ctx.budget);
-            let mut index_charge = budget.empty_charge();
-            let mut index = DistinctIndex::default();
-            index.reserve(total, &mut index_charge)?;
-            for row in branches.into_iter().flatten() {
-                let hash = row_hash(&row);
-                let (found, asked) = index.find(hash, |at| result[at] == row);
-                budget.work(1 + asked)?;
-                if found.is_none() {
-                    index.keep(hash);
-                    result.push(row);
-                }
-            }
-            Ok(result)
-        }
+        LogicalOp::Union { inputs, all } => execute_union(inputs, *all, ctx),
 
         LogicalOp::VectorFilter {
             input,
@@ -7326,69 +6818,11 @@ fn execute_op(op: &LogicalOp, ctx: &mut ExecutionContext<'_>) -> Result<Vec<Row>
             // upstream operators (NodeScan reads via mvcc_get). This check
             // is a safety net and prepares for HNSW index integration where
             // candidates may not be MVCC-filtered.
-            let needs_mvcc_filter =
-                mode != VectorConsistencyMode::Current && ctx.mvcc_snapshot.is_some();
-            if needs_mvcc_filter {
-                // SAFETY: checked is_some() in condition above
-                #[allow(clippy::expect_used)]
-                let snap = ctx.mvcc_snapshot.as_ref().expect("mvcc_snapshot is_some");
-                let mut stats = VectorMvccStats {
-                    candidates_fetched: result.len(),
-                    overfetch_factor: ctx.vector_overfetch_factor,
-                    ..Default::default()
-                };
-                let mut visible = Vec::with_capacity(result.len());
-                // One visibility read per row; the rows kept were charged.
-                ctx.budget.work(result.len() as u64)?;
-                for row in &result {
-                    // Extract node ID from the row to verify MVCC visibility.
-                    // Check if the node key is visible at the snapshot timestamp.
-                    if let Some(id_val) = row.get("_node_id") {
-                        if let Some(id) = id_val.as_int() {
-                            use coordinode_modality::NodeStore as _;
-                            let nodes = coordinode_modality::LocalNodeStore;
-                            match nodes.get_at_seqno(
-                                &ctx.txn,
-                                ctx.shard_id,
-                                coordinode_core::graph::node::NodeId::from_raw(id as u64),
-                                *snap,
-                            ) {
-                                Ok(Some(_)) => {
-                                    visible.push(row.clone());
-                                    stats.candidates_visible += 1;
-                                }
-                                _ => {
-                                    stats.candidates_filtered += 1;
-                                }
-                            }
-                        } else {
-                            // Non-integer ID — keep the row (edge case)
-                            visible.push(row.clone());
-                            stats.candidates_visible += 1;
-                        }
-                    } else {
-                        // No _node_id in row — keep as-is (brute-force path
-                        // already MVCC-filtered by upstream operators)
-                        visible.push(row.clone());
-                        stats.candidates_visible += 1;
-                    }
+            match ctx.mvcc_snapshot {
+                Some(snap) if mode != VectorConsistencyMode::Current => {
+                    keep_visible_at(snap, result, ctx)
                 }
-                // Emit stats as structured warning for client visibility.
-                // Full PROFILE output will include these in plan tree.
-                ctx.warnings.push(format!(
-                    "vector_mvcc(mode={}, fetched={}, visible={}, filtered={}, \
-                     expansion_rounds={}, overfetch={:.1})",
-                    mode.as_str(),
-                    stats.candidates_fetched,
-                    stats.candidates_visible,
-                    stats.candidates_filtered,
-                    stats.expansion_rounds,
-                    stats.overfetch_factor,
-                ));
-                ctx.vector_mvcc_stats = Some(stats);
-                Ok(visible)
-            } else {
-                Ok(result)
+                _ => Ok(result),
             }
         }
 
@@ -7410,95 +6844,21 @@ fn execute_op(op: &LogicalOp, ctx: &mut ExecutionContext<'_>) -> Result<Vec<Row>
             let _ranking =
                 budget.reserve((rows.len() * core::mem::size_of::<(f64, Row)>()) as u64)?;
 
-            // Extract the index name from the planner annotation ("name, metric" → "name").
-            // The annotation is set by `annotate_vector_top_k` during planning when an HNSW
-            // index exists for (label, property). Using it allows the executor to skip
-            // row-based label detection and resolve the index directly by name.
-            let hnsw_index_name: Option<&str> = hnsw_index.as_deref().map(|s| {
-                // Format is "name, metric" (e.g. "item_emb, cosine") — take name part.
-                s.split(", ").next().unwrap_or(s)
-            });
-
-            // The ordering key of a row is NULL when the row or the query
-            // holds no vector, as the scalar function gives it, and a NULL
-            // key orders after every score ascending and before every score
-            // descending, rows among themselves in input order: the order a
-            // Sort over the same rows gives.
-            let k = *k;
-            let query_is_vector = match rows.first() {
-                Some(first) => coerce_value_to_vec(&eval_neutral(query_vector, first)?).is_some(),
-                None => true,
-            };
-            if !query_is_vector {
-                let mut kept = rows;
-                kept.truncate(k);
-                if let Some(alias) = distance_alias {
-                    for row in &mut kept {
-                        row.insert(alias.clone(), Value::Null);
-                    }
-                }
-                return charge_returned(ctx, 0, kept);
-            }
-            let ascending = vector_function_ascending(function);
-            // Descending, the rows without a vector come first: only as many
-            // scored rows as they leave room for are ranked.
-            let leading_nulls = if ascending {
-                Vec::new()
-            } else {
-                rows_without_vector(&rows, vector_expr, k)?
-            };
-            let ranked_k = k - leading_nulls.len();
-
-            // Try HNSW-accelerated top-K path.
-            let ranked = if ranked_k == 0 {
-                Vec::new()
-            } else if let Some(hnsw_result) = try_hnsw_vector_top_k(
-                &rows,
+            // The planner's annotation is "name, metric" (e.g. "item_emb, cosine").
+            let index_name = hnsw_index
+                .as_deref()
+                .map(|s| s.split(", ").next().unwrap_or(s));
+            let ranking = VectorRanking {
                 vector_expr,
                 query_vector,
                 function,
-                ranked_k,
-                distance_alias.as_deref(),
-                hnsw_index_name,
-                predicate.as_ref(),
-                ctx,
-            )? {
-                hnsw_result
-            } else {
-                // Fallback: brute-force distance computation per row, sort, take top-K.
-                execute_vector_top_k_brute_force(
-                    &rows,
-                    vector_expr,
-                    query_vector,
-                    function,
-                    ranked_k,
-                    distance_alias.as_deref(),
-                )?
+                k: *k,
+                distance_alias: distance_alias.as_deref(),
+                index_name,
+                predicate: predicate.as_ref(),
             };
-            let null_row = |at: usize| {
-                let mut row = rows[at].clone();
-                if let Some(alias) = distance_alias {
-                    row.insert(alias.clone(), Value::Null);
-                }
-                row
-            };
-            let result = if ascending {
-                // Ascending, the rows without a vector follow every score.
-                let short = k - ranked.len();
-                let trailing = if short == 0 {
-                    Vec::new()
-                } else {
-                    rows_without_vector(&rows, vector_expr, short)?
-                };
-                let mut result = ranked;
-                result.extend(trailing.into_iter().map(null_row));
-                result
-            } else {
-                let mut result: Vec<Row> = leading_nulls.into_iter().map(null_row).collect();
-                result.extend(ranked);
-                result
-            };
-            charge_returned(ctx, 0, result)
+            let ranked = ranking.top_rows(rows, ctx)?;
+            charge_returned(ctx, 0, ranked)
         }
 
         LogicalOp::TextFilter {
@@ -7835,49 +7195,11 @@ fn execute_op(op: &LogicalOp, ctx: &mut ExecutionContext<'_>) -> Result<Vec<Row>
             // Save any enclosing FOREACH scope; the input rows already carry it
             // (the body's Empty leaf consumed it above), so each iteration only
             // adds the loop variable on top of the current row.
-            let prev_scope = ctx.foreach_scope.take();
-            for row in &input_rows {
-                let elems = match eval_neutral(list, row) {
-                    Ok(Value::Array(items)) => items,
-                    // FOREACH over NULL is a no-op (matches Cypher).
-                    Ok(Value::Null) => continue,
-                    Ok(other) => {
-                        ctx.foreach_scope = prev_scope;
-                        return Err(ExecutionError::Unsupported(format!(
-                            "FOREACH expects a list, got {other:?}"
-                        )));
-                    }
-                    // Restore the enclosing scope on the way out, as the
-                    // wrong-type arm above does: a bare `?` here would leave
-                    // the loop variable's scope installed.
-                    Err(e) => {
-                        ctx.foreach_scope = prev_scope;
-                        return Err(e.into());
-                    }
-                };
-                for elem in elems {
-                    let mut scoped = row.clone();
-                    scoped.insert(variable.clone(), elem);
-                    ctx.foreach_scope = Some(scoped);
-                    // Body is run for its side effects; FOREACH is
-                    // pass-through, so the rows the body returns are held
-                    // for this iteration only. Its writes are staged on the
-                    // transaction, which charges them to the statement.
-                    let ran = ctx
-                        .budget
-                        .work(1)
-                        .map_err(ExecutionError::from)
-                        .and_then(|()| {
-                            ctx.in_budget_part(|ctx| execute_op(body, ctx), |_, _| Ok(()))
-                        });
-                    if let Err(e) = ran {
-                        ctx.foreach_scope = prev_scope;
-                        return Err(e);
-                    }
-                }
-            }
-            ctx.foreach_scope = prev_scope;
-            Ok(input_rows)
+            // The enclosing scope comes back however the loop ended.
+            let enclosing = ctx.foreach_scope.take();
+            let ran = run_foreach(&input_rows, variable, list, body, ctx);
+            ctx.foreach_scope = enclosing;
+            ran.map(|()| input_rows)
         }
 
         LogicalOp::CallSubquery {
@@ -7886,38 +7208,10 @@ fn execute_op(op: &LogicalOp, ctx: &mut ExecutionContext<'_>) -> Result<Vec<Row>
             optional,
         } => {
             let input_rows = execute_op(input, ctx)?;
-            let prev_scope = ctx.foreach_scope.take();
-            let mut result = Vec::new();
-            let mut called = Ok(());
-            for row in &input_rows {
-                // Inject the outer row at the body's Empty leaf so a leading
-                // importing WITH can project the correlated variables. An
-                // uncorrelated body (its own scan leaf) ignores this.
-                ctx.foreach_scope = Some(row.clone());
-                // The body's rows are held only until they are joined to
-                // the outer row; the joined rows are the statement's.
-                called = ctx.in_budget_part(
-                    |ctx| execute_op(body, ctx),
-                    |ctx, sub_rows| {
-                        if sub_rows.is_empty() && *optional {
-                            // OPTIONAL CALL: keep the outer row; subquery
-                            // columns read as NULL since they are absent.
-                            return keep_joined(ctx, row.clone(), &mut result);
-                        }
-                        for sr in sub_rows {
-                            let mut merged = row.clone();
-                            merged.extend(sr);
-                            keep_joined(ctx, merged, &mut result)?;
-                        }
-                        Ok(())
-                    },
-                );
-                if called.is_err() {
-                    break;
-                }
-            }
-            ctx.foreach_scope = prev_scope;
-            called.map(|()| result)
+            let enclosing = ctx.foreach_scope.take();
+            let called = call_per_row(&input_rows, body, *optional, ctx);
+            ctx.foreach_scope = enclosing;
+            called
         }
 
         LogicalOp::CreateNode {
@@ -8179,6 +7473,776 @@ fn execute_op(op: &LogicalOp, ctx: &mut ExecutionContext<'_>) -> Result<Vec<Row>
             execute_doc_score(rows, doc_variable, query_vector, alpha, beta, gamma, ctx)
         }
     }
+}
+
+/// A scan of `label` keeping the nodes `present` has a value for, or every
+/// node without one.
+fn scan_where_present(
+    label: &str,
+    variable: &str,
+    present: Option<crate::plan::expr::Expr>,
+) -> LogicalOp {
+    let scan = LogicalOp::NodeScan {
+        variable: variable.to_owned(),
+        labels: vec![label.to_owned()],
+        property_filters: Vec::new(),
+    };
+    match present {
+        None => scan,
+        Some(expr) => LogicalOp::Filter {
+            input: Box::new(scan),
+            predicate: crate::plan::expr::Expr::IsNull {
+                operand: Box::new(expr),
+                negated: true,
+            },
+        },
+    }
+}
+
+/// The first `count` rows of `input`.
+fn execute_limit(
+    input: &LogicalOp,
+    count: &crate::plan::expr::Expr,
+    ctx: &mut ExecutionContext<'_>,
+) -> Result<Vec<Row>, ExecutionError> {
+    let n = eval_neutral(count, &Row::new())?;
+    // The scan below needs no more rows than this LIMIT keeps.
+    ctx.scan_row_cap = match &n {
+        Value::Int(limit) if ctx.correlated_row.is_none() => {
+            let mut residual = Vec::new();
+            usize::try_from(*limit)
+                .ok()
+                .zip(scan_rows_reach(input, &mut residual))
+                .and_then(|(limit, skipped)| limit.checked_add(skipped))
+                .map(|rows| ScanRowCap { rows, residual })
+        }
+        _ => None,
+    };
+    let rows = execute_op(input, ctx);
+    ctx.scan_row_cap = None;
+    let mut rows = rows?;
+    ctx.budget.work(1)?;
+    if let Value::Int(limit) = n {
+        // Truncated in place: the rows kept were charged upstream.
+        rows.truncate(limit.max(0) as usize);
+    }
+    Ok(rows)
+}
+
+/// UNION / UNION ALL: the rows of every branch in branch order. A plain UNION
+/// (`all == false`) keeps the first of the equal ones; UNION ALL every row.
+fn execute_union(
+    inputs: &[LogicalOp],
+    all: bool,
+    ctx: &mut ExecutionContext<'_>,
+) -> Result<Vec<Row>, ExecutionError> {
+    // The branches' rows were charged as they were made; they move here, and
+    // the de-duplication counts its comparisons.
+    let mut branches = Vec::with_capacity(inputs.len());
+    for branch in inputs {
+        branches.push(execute_op(branch, ctx)?);
+    }
+    // One list of exactly the combined rows; each row's slot is charged
+    // before it is made.
+    let total = branches.iter().map(Vec::len).sum::<usize>();
+    ctx.hold((total * core::mem::size_of::<Row>()) as u64)?;
+    let mut result: Vec<Row> = Vec::with_capacity(total);
+    if all {
+        for rows in branches {
+            result.extend(rows);
+        }
+    } else {
+        extend_distinct(&mut result, branches, total, ctx)?;
+    }
+    Ok(result)
+}
+
+/// Join `left_rows` to the rows of `right`.
+///
+/// MERGE (src)-[r:TYPE]->(tgt) on the right requires correlated execution so
+/// the Merge can access the bound src/tgt variables. Without this,
+/// execute_merge gets no source/target IDs and fails when it tries to create
+/// the edge from a non-NodeScan pattern.
+///
+/// The same correlated path is needed when the right side is a NodeScan whose
+/// inline property filter references a variable bound by the LEFT (e.g.
+/// `UNWIND ... AS e MATCH (a {p: e.x})`). Evaluating that scan once globally
+/// cannot resolve `e.x`; it must run per-left-row with `e` in scope. The
+/// detector keys on a filter variable not bound within the right subtree, so
+/// a genuinely uncorrelated cross product keeps the fast global path.
+fn join_product(
+    left_rows: Vec<Row>,
+    right: &LogicalOp,
+    ctx: &mut ExecutionContext<'_>,
+) -> Result<Vec<Row>, ExecutionError> {
+    if is_relationship_merge(right) {
+        return join_per_left_row(left_rows, right, ctx);
+    }
+    if !right_has_correlated_filter(right) {
+        let right_rows = execute_op(right, ctx)?;
+        return cross_product(&left_rows, &right_rows, ctx);
+    }
+    if let LogicalOp::IndexScan {
+        variable,
+        label,
+        index,
+        property,
+        value_expr,
+        ..
+    } = right
+    {
+        let scan = IndexKeyScan {
+            variable,
+            label,
+            index: *index,
+            property,
+            value_expr,
+        };
+        return join_by_index_key(left_rows, right, scan, ctx);
+    }
+    join_per_left_row(left_rows, right, ctx)
+}
+
+/// The edge types a relationship pattern walks, each with whether it was
+/// declared TEMPORAL, read once per traversal.
+///
+/// A pattern naming no type (`MATCH (n)-[r]->(m)`) walks every registered
+/// one, the transaction's own uncommitted registrations included. A wildcard
+/// passes over the types no statement writes edges of; a named one is
+/// refused.
+fn traversed_types<'t>(
+    named: &'t [String],
+    ctx: &mut ExecutionContext<'_>,
+) -> Result<(std::borrow::Cow<'t, [String]>, Vec<bool>), ExecutionError> {
+    if !named.is_empty() {
+        let temporal = named
+            .iter()
+            .map(|edge_type| lookup_edge_type_temporal(edge_type, ctx))
+            .collect::<Result<_, _>>()?;
+        return Ok((named.into(), temporal));
+    }
+    let all = ctx.list_edge_types()?;
+    let mut walked = Vec::with_capacity(all.len());
+    let mut temporal = Vec::with_capacity(all.len());
+    for edge_type in all {
+        if let Ok(is_temporal) = edge_type_shape(&edge_type, ctx)? {
+            temporal.push(is_temporal);
+            walked.push(edge_type);
+        }
+    }
+    Ok((walked.into(), temporal))
+}
+
+/// Remove the columns of the edge bound only to filter it.
+fn drop_anonymous_edge(row: &mut Row) {
+    row.retain(|k, _| {
+        k.strip_prefix(ANONYMOUS_EDGE_BINDING)
+            .is_none_or(|rest| !rest.is_empty() && !rest.starts_with('.'))
+    });
+}
+
+/// Run `right` once per left row, with that row in scope, and join what it
+/// yields to the row.
+fn join_per_left_row(
+    left_rows: Vec<Row>,
+    right: &LogicalOp,
+    ctx: &mut ExecutionContext<'_>,
+) -> Result<Vec<Row>, ExecutionError> {
+    let enclosing = ctx.correlated_row.take();
+    let mut result = Vec::new();
+    // Each left row's right side holds its rows only until they are joined;
+    // the joined rows are the statement's.
+    let mut joined = Ok(());
+    for lr in left_rows {
+        // The left row is lent to the right side and taken back: only a right
+        // side yielding several rows copies it. Under an enclosing
+        // correlation the right side sees that row too, and the left row
+        // alone is what joins.
+        let mut base = None;
+        ctx.correlated_row = Some(match &enclosing {
+            None => lr,
+            Some(outer) => {
+                let scope = correlation_scope(outer, &lr);
+                base = Some(lr);
+                scope
+            }
+        });
+        joined = ctx.in_budget_part(
+            |ctx| execute_op(right, ctx),
+            |ctx, right_rows| {
+                // Every operator that replaces the correlated row restores
+                // it, so the right side hands back this one.
+                let restored = ctx.correlated_row.take();
+                debug_assert!(restored.is_some(), "the correlated row was not restored");
+                let left = base.take().or(restored).unwrap_or_default();
+                join_to_row(left, right_rows, &mut result, ctx)
+            },
+        );
+        if joined.is_err() {
+            break;
+        }
+    }
+    ctx.correlated_row = enclosing;
+    joined.map(|()| result)
+}
+
+/// Join each of `right_rows` to `left`, which the last of them takes without
+/// a copy.
+fn join_to_row(
+    left: Row,
+    mut right_rows: Vec<Row>,
+    result: &mut Vec<Row>,
+    ctx: &ExecutionContext<'_>,
+) -> Result<(), ExecutionError> {
+    let Some(last) = right_rows.pop() else {
+        return Ok(());
+    };
+    for right in right_rows {
+        let mut merged = left.clone();
+        merged.extend(right);
+        keep_joined(ctx, merged, result)?;
+    }
+    let mut merged = left;
+    merged.extend(last);
+    keep_joined(ctx, merged, result)
+}
+
+/// Every left row joined to every right row.
+fn cross_product(
+    left_rows: &[Row],
+    right_rows: &[Row],
+    ctx: &ExecutionContext<'_>,
+) -> Result<Vec<Row>, ExecutionError> {
+    // The product's slots, reserved before the list is made; a count past the
+    // address space asks for more than any limit.
+    ctx.hold(
+        left_rows
+            .len()
+            .checked_mul(right_rows.len())
+            .and_then(|n| n.checked_mul(core::mem::size_of::<Row>()))
+            .map_or(u64::MAX, |bytes| bytes as u64),
+    )?;
+    let mut result = Vec::with_capacity(left_rows.len() * right_rows.len());
+    let slot = core::mem::size_of::<Row>() as u64;
+    for lr in left_rows {
+        for rr in right_rows {
+            let mut merged = lr.clone();
+            merged.extend(rr.clone());
+            keep_joined_in(ctx, merged, &mut result, slot)?;
+        }
+    }
+    Ok(result)
+}
+
+/// Move the rows of `branches`, `total` of them, into `result`, the first of
+/// the equal ones only, in first-seen order.
+fn extend_distinct(
+    result: &mut Vec<Row>,
+    branches: Vec<Vec<Row>>,
+    total: usize,
+    ctx: &ExecutionContext<'_>,
+) -> Result<(), ExecutionError> {
+    use crate::executor::row::{DistinctIndex, row_hash};
+    let mut index_charge = ctx.budget.empty_charge();
+    let mut index = DistinctIndex::default();
+    index.reserve(total, &mut index_charge)?;
+    for row in branches.into_iter().flatten() {
+        let hash = row_hash(&row);
+        let (found, asked) = index.find(hash, |at| result[at] == row);
+        ctx.budget.work(1 + asked)?;
+        if found.is_none() {
+            index.keep(hash);
+            result.push(row);
+        }
+    }
+    Ok(())
+}
+
+/// The rows whose node is visible at `snap`, with what the check saw left in
+/// the statement's statistics and warnings. A row naming no node is kept: the
+/// operator that made it already read at the snapshot.
+fn keep_visible_at(
+    snap: StorageSnapshot,
+    rows: Vec<Row>,
+    ctx: &mut ExecutionContext<'_>,
+) -> Result<Vec<Row>, ExecutionError> {
+    use coordinode_modality::NodeStore as _;
+    let mut stats = VectorMvccStats {
+        candidates_fetched: rows.len(),
+        overfetch_factor: ctx.vector_overfetch_factor,
+        ..Default::default()
+    };
+    // One visibility read per row; the rows kept were charged.
+    ctx.budget.work(rows.len() as u64)?;
+    let mut visible = rows;
+    visible.retain(|row| {
+        let Some(id) = row.get("_node_id").and_then(Value::as_int) else {
+            return true;
+        };
+        let stored = coordinode_modality::LocalNodeStore.get_at_seqno(
+            &ctx.txn,
+            ctx.shard_id,
+            NodeId::from_raw(id as u64),
+            snap,
+        );
+        matches!(stored, Ok(Some(_)))
+    });
+    stats.candidates_visible = visible.len();
+    stats.candidates_filtered = stats.candidates_fetched - visible.len();
+    // Emit stats as structured warning for client visibility.
+    ctx.warnings.push(format!(
+        "vector_mvcc(mode={}, fetched={}, visible={}, filtered={}, \
+         expansion_rounds={}, overfetch={:.1})",
+        ctx.vector_consistency.as_str(),
+        stats.candidates_fetched,
+        stats.candidates_visible,
+        stats.candidates_filtered,
+        stats.expansion_rounds,
+        stats.overfetch_factor,
+    ));
+    ctx.vector_mvcc_stats = Some(stats);
+    Ok(visible)
+}
+
+/// A top-k over rows by the score of a vector each may hold.
+struct VectorRanking<'a> {
+    vector_expr: &'a crate::plan::expr::Expr,
+    query_vector: &'a crate::plan::expr::Expr,
+    function: &'a str,
+    k: usize,
+    distance_alias: Option<&'a str>,
+    /// The index the planner found for the label and property. With it the
+    /// index is resolved by name rather than by the label of the rows.
+    index_name: Option<&'a str>,
+    predicate: Option<&'a crate::planner::logical::VectorPredicate>,
+}
+
+impl VectorRanking<'_> {
+    /// The first `k` of `rows` in score order.
+    ///
+    /// The ordering key of a row is NULL when the row or the query holds no
+    /// vector, as the scalar function gives it, and a NULL key orders after
+    /// every score ascending and before every score descending, rows among
+    /// themselves in input order: the order a Sort over the same rows gives.
+    fn top_rows(
+        &self,
+        rows: Vec<Row>,
+        ctx: &mut ExecutionContext<'_>,
+    ) -> Result<Vec<Row>, ExecutionError> {
+        let query_is_vector = match rows.first() {
+            Some(first) => coerce_value_to_vec(&eval_neutral(self.query_vector, first)?).is_some(),
+            None => true,
+        };
+        if !query_is_vector {
+            let mut kept = rows;
+            kept.truncate(self.k);
+            kept.iter_mut().for_each(|row| self.set_null_score(row));
+            return Ok(kept);
+        }
+        let unscored = |at: usize| {
+            let mut row = rows[at].clone();
+            self.set_null_score(&mut row);
+            row
+        };
+        if vector_function_ascending(self.function) {
+            // Ascending, the rows without a vector follow every score.
+            let mut result = self.scored(&rows, self.k, ctx)?;
+            let short = self.k - result.len();
+            if short > 0 {
+                let trailing = rows_without_vector(&rows, self.vector_expr, short)?;
+                result.extend(trailing.into_iter().map(unscored));
+            }
+            Ok(result)
+        } else {
+            // Descending, they come first: only as many scored rows as they
+            // leave room for are ranked.
+            let leading = rows_without_vector(&rows, self.vector_expr, self.k)?;
+            let ranked = self.scored(&rows, self.k - leading.len(), ctx)?;
+            let mut result: Vec<Row> = leading.into_iter().map(unscored).collect();
+            result.extend(ranked);
+            Ok(result)
+        }
+    }
+
+    /// The best `k` of the rows holding a vector, through the index where it
+    /// applies and by the distance of every row otherwise.
+    fn scored(
+        &self,
+        rows: &[Row],
+        k: usize,
+        ctx: &mut ExecutionContext<'_>,
+    ) -> Result<Vec<Row>, ExecutionError> {
+        if k == 0 {
+            return Ok(Vec::new());
+        }
+        let from_index = try_hnsw_vector_top_k(
+            rows,
+            self.vector_expr,
+            self.query_vector,
+            self.function,
+            k,
+            self.distance_alias,
+            self.index_name,
+            self.predicate,
+            ctx,
+        )?;
+        match from_index {
+            Some(ranked) => Ok(ranked),
+            None => execute_vector_top_k_brute_force(
+                rows,
+                self.vector_expr,
+                self.query_vector,
+                self.function,
+                k,
+                self.distance_alias,
+            ),
+        }
+    }
+
+    fn set_null_score(&self, row: &mut Row) {
+        if let Some(alias) = self.distance_alias {
+            row.insert(alias.to_owned(), Value::Null);
+        }
+    }
+}
+
+/// Run `body` for each element of `list`, evaluated per input row, with that
+/// row and the element bound to `variable` as its scope.
+fn run_foreach(
+    input_rows: &[Row],
+    variable: &str,
+    list: &crate::plan::expr::Expr,
+    body: &LogicalOp,
+    ctx: &mut ExecutionContext<'_>,
+) -> Result<(), ExecutionError> {
+    for row in input_rows {
+        let elems = match eval_neutral(list, row)? {
+            Value::Array(items) => items,
+            // FOREACH over NULL is a no-op (matches Cypher).
+            Value::Null => continue,
+            other => {
+                return Err(ExecutionError::Unsupported(format!(
+                    "FOREACH expects a list, got {other:?}"
+                )));
+            }
+        };
+        for elem in elems {
+            let mut scoped = row.clone();
+            scoped.insert(variable.to_owned(), elem);
+            ctx.foreach_scope = Some(scoped);
+            ctx.budget.work(1)?;
+            // Body is run for its side effects; FOREACH is pass-through, so
+            // the rows the body returns are held for this iteration only. Its
+            // writes are staged on the transaction, which charges them to the
+            // statement.
+            ctx.in_budget_part(|ctx| execute_op(body, ctx), |_, _| Ok(()))?;
+        }
+    }
+    Ok(())
+}
+
+/// Run a subquery's `body` once per input row and join what it yields to the
+/// row. An `optional` call yielding nothing keeps the row: the subquery's
+/// columns read as NULL, being absent.
+fn call_per_row(
+    input_rows: &[Row],
+    body: &LogicalOp,
+    optional: bool,
+    ctx: &mut ExecutionContext<'_>,
+) -> Result<Vec<Row>, ExecutionError> {
+    let mut result = Vec::new();
+    for row in input_rows {
+        // Inject the outer row at the body's Empty leaf so a leading importing
+        // WITH can project the correlated variables. An uncorrelated body (its
+        // own scan leaf) ignores this.
+        ctx.foreach_scope = Some(row.clone());
+        // The body's rows are held only until they are joined to the outer
+        // row; the joined rows are the statement's.
+        ctx.in_budget_part(
+            |ctx| execute_op(body, ctx),
+            |ctx, sub_rows| {
+                if sub_rows.is_empty() && optional {
+                    return keep_joined(ctx, row.clone(), &mut result);
+                }
+                for sub_row in sub_rows {
+                    let mut merged = row.clone();
+                    merged.extend(sub_row);
+                    keep_joined(ctx, merged, &mut result)?;
+                }
+                Ok(())
+            },
+        )?;
+    }
+    Ok(result)
+}
+
+/// Refuse expressions reading a score none of the plan's operators made: read
+/// as zero, it would answer, or sort, by a score nothing computed.
+fn require_scores<'e>(
+    exprs: impl Iterator<Item = &'e crate::plan::expr::Expr>,
+    rows: &[Row],
+) -> Result<(), ExecutionError> {
+    let mut needs = crate::executor::eval::ScoreRequirements::default();
+    for expr in exprs {
+        let read = crate::executor::eval::expr_score_requirements_neutral(expr);
+        needs.needs_text_score |= read.needs_text_score;
+        needs.needs_hybrid_score |= read.needs_hybrid_score;
+        needs.needs_rrf_score |= read.needs_rrf_score;
+        needs.needs_doc_score |= read.needs_doc_score;
+    }
+    let Some(first) = rows.first() else {
+        return Ok(());
+    };
+    let has_text = first.contains_key("__text_score__");
+    let missing = if needs.needs_text_score && !has_text {
+        "text_score() requires a paired text_match(...) predicate in WHERE \
+         against a full-text-indexed field; none found in the plan"
+    } else if needs.needs_hybrid_score && !has_text && !first.contains_key("__vector_score__") {
+        "hybrid_score() requires at least one of text_match(...) or \
+         vector_distance(...)/vector_similarity(...) in WHERE against \
+         the same node; none found in the plan"
+    } else if needs.needs_rrf_score && !first.contains_key("__rrf_score__") {
+        "rrf_score() requires a RankFuse upstream operator to populate \
+         ranks; this typically means the planner failed to detect the \
+         rrf_score call-site; please file a bug with the query"
+    } else if needs.needs_doc_score && !first.contains_key("__doc_score__") {
+        "doc_score() requires a DocScore upstream operator; this typically \
+         means the planner failed to detect the doc_score call-site; please \
+         file a bug with the query"
+    } else {
+        return Ok(());
+    };
+    Err(ExecutionError::Unsupported(missing.to_owned()))
+}
+
+/// The rows `predicate` holds for, in input order. Under a correlation the
+/// enclosing row's variables resolve too, the row's own taking precedence.
+fn keep_matching(
+    rows: Vec<Row>,
+    predicate: &crate::plan::expr::Expr,
+    ctx: &mut ExecutionContext<'_>,
+) -> Result<Vec<Row>, ExecutionError> {
+    let outer = ctx.correlated_row.clone();
+    // The kept rows move over; only the list holding them is new.
+    ctx.hold((rows.len() * core::mem::size_of::<Row>()) as u64)?;
+    let compared = super::members::compared_variables(predicate);
+    // A correlated subplan reads storage; anything else is the row's alone.
+    let reads_storage = neutral_contains_subplan(predicate);
+    // A loop rather than `filter`, because evaluating a predicate can fail
+    // and a filter closure has nowhere to put the failure.
+    let mut kept = Vec::with_capacity(rows.len());
+    for row in rows {
+        ctx.budget.work(1)?;
+        ctx.load_compared_definitions(&compared, &row)?;
+        let merged = outer.as_ref().map(|outer| correlation_scope(outer, &row));
+        let scope = merged.as_ref().unwrap_or(&row);
+        let verdict = if reads_storage {
+            eval_neutral_with_storage(predicate, scope, ctx)?
+        } else {
+            eval_neutral_in(predicate, scope, &ctx.declared())?
+        };
+        if is_truthy(&verdict) {
+            kept.push(row);
+        }
+    }
+    Ok(kept)
+}
+
+/// The names of a projection item, derived once for the statement rather
+/// than per row.
+struct ProjectedName {
+    /// The expression as rendered: the column an upstream stage may have
+    /// materialised it under. `None` for a variable or a star.
+    rendered: Option<String>,
+    /// The column it is projected as.
+    column: String,
+}
+
+impl ProjectedName {
+    fn of(item: &crate::planner::logical::ProjectItem) -> Self {
+        use crate::plan::expr::Expr;
+        let rendered = match &item.expr {
+            Expr::Variable(_) | Expr::Star => None,
+            expr => Some(expr_display_name_neutral(expr)),
+        };
+        let column = match (&item.alias, &rendered) {
+            (Some(alias), _) => alias.clone(),
+            (None, Some(rendered)) => rendered.clone(),
+            (None, None) => expr_display_name_neutral(&item.expr),
+        };
+        Self { rendered, column }
+    }
+}
+
+/// Project every row onto `items`. `keeps_origins` when a later stage may
+/// still compare what it is given.
+fn project_rows(
+    rows: Vec<Row>,
+    items: &[crate::planner::logical::ProjectItem],
+    keeps_origins: bool,
+    ctx: &mut ExecutionContext<'_>,
+) -> Result<Vec<Row>, ExecutionError> {
+    ctx.hold((rows.len() * core::mem::size_of::<Row>()) as u64)?;
+    let mut result: Vec<Row> = Vec::with_capacity(rows.len());
+    let compared: Vec<String> = items
+        .iter()
+        .flat_map(|item| super::members::compared_variables(&item.expr))
+        .collect();
+    let names: Vec<ProjectedName> = items.iter().map(ProjectedName::of).collect();
+    for row in rows {
+        ctx.budget.work(1)?;
+        ctx.load_compared_definitions(&compared, &row)?;
+        let mut out = Row::new();
+        for (item, name) in items.iter().zip(&names) {
+            if item.expr == crate::plan::expr::Expr::Star {
+                // Star: copy all columns
+                out.extend(row.clone());
+            } else {
+                project_item(&item.expr, name, &row, keeps_origins, &mut out, ctx)?;
+            }
+        }
+        // A projected row is new memory, held for the later stages.
+        ctx.hold(crate::executor::row::row_held_bytes(&out))?;
+        result.push(out);
+    }
+    Ok(result)
+}
+
+/// Add the columns of one projected expression of `row` to `out`.
+fn project_item(
+    expr: &crate::plan::expr::Expr,
+    name: &ProjectedName,
+    row: &Row,
+    keeps_origins: bool,
+    out: &mut Row,
+    ctx: &mut ExecutionContext<'_>,
+) -> Result<(), ExecutionError> {
+    let column = &name.column;
+    // A column already carrying this expression's own rendered name was
+    // computed upstream from bindings this row no longer has: an aggregate
+    // emits each grouping key that way, and by the time projection runs, `n`
+    // and `r` are gone. Re-deriving it there yields NULL, so `type(r) AS rel,
+    // count(*)` grouped correctly and then could not name the group. Take the
+    // materialised value; a bare property resolves to the same column either
+    // way.
+    let materialised = name
+        .rendered
+        .as_ref()
+        .and_then(|rendered| row.get(rendered).cloned());
+    let val = match materialised {
+        Some(v) => v,
+        // Pattern comprehensions and EXISTS read storage.
+        None if neutral_contains_subplan(expr) => eval_neutral_with_storage(expr, row, ctx)?,
+        None => eval_neutral_in(expr, row, &ctx.declared())?,
+    };
+    // A document taken out of a property that declares unordered members
+    // keeps where it came from, so a later comparison of it means what
+    // comparing the property meant.
+    if keeps_origins
+        && matches!(val, Value::Document(_) | Value::Array(_))
+        && let Some(origin) = ctx.declared().origin_of(expr, row)
+    {
+        out.insert(super::members::origin_column(column), origin);
+    }
+    out.insert(column.clone(), val);
+
+    // Variable passthrough: a bare `Variable(x)`, renamed or not, also
+    // carries every `x.prop` and `x.__*__` auxiliary column of the input row
+    // under its new name. Without this, `MATCH (a) WITH a RETURN a.prop`
+    // would lose all property bindings at the WITH barrier and `a.prop` would
+    // resolve to NULL.
+    if let crate::plan::expr::Expr::Variable(variable) = expr {
+        let prefix = format!("{variable}.");
+        for (col, value) in row {
+            if let Some(suffix) = col.strip_prefix(&prefix) {
+                out.insert(format!("{column}.{suffix}"), value.clone());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Keep the first of the rows equal in their values, wherever each value came
+/// from, in first-seen order.
+///
+/// Full dedup, not just consecutive: a row is compared only with the kept
+/// rows sharing its hash. Kept rows are compacted to the front of the list
+/// itself, so no second list or row copy exists; the index is charged before
+/// it is allocated.
+fn drop_repeated(rows: &mut Vec<Row>, ctx: &ExecutionContext<'_>) -> Result<(), ExecutionError> {
+    use crate::executor::row::{DistinctIndex, row_hash};
+    if ctx.member_cache.made_origins() {
+        rows.iter_mut().for_each(super::members::drop_origins);
+    }
+    let mut index = DistinctIndex::default();
+    let mut index_charge = ctx.budget.empty_charge();
+    index.reserve(rows.len(), &mut index_charge)?;
+    let mut kept = 0;
+    for at in 0..rows.len() {
+        let hash = row_hash(&rows[at]);
+        let (found, asked) = index.find(hash, |k| rows[k] == rows[at]);
+        ctx.budget.work(1 + asked)?;
+        if found.is_none() {
+            index.keep(hash);
+            rows.swap(kept, at);
+            kept += 1;
+        }
+    }
+    rows.truncate(kept);
+    Ok(())
+}
+
+/// The rows ordered by `items`, rows with equal keys in input order.
+///
+/// Each sort key is evaluated once per row, then the rows are sorted on the
+/// results. A comparator has nowhere to report a failed evaluation, and it is
+/// called O(n log n) times, so evaluating inside it also re-computed every
+/// key on every comparison.
+///
+/// The keys live in one flat buffer, row-major, rather than a vector per row:
+/// this is a hot path and a per-row allocation is exactly the cost worth not
+/// paying. Rows travel with their index instead of with their keys, so the
+/// whole sort allocates a fixed three times regardless of how many rows
+/// arrive.
+fn sort_rows(
+    rows: Vec<Row>,
+    items: &[crate::plan::SortItem],
+    ctx: &ExecutionContext<'_>,
+) -> Result<Vec<Row>, ExecutionError> {
+    let width = items.len();
+    // The key buffer and the indexed list are the sort's own memory; each
+    // key's allocations are charged as it is evaluated.
+    let mut scratch = ctx.budget.reserve(
+        (rows.len() * width * core::mem::size_of::<Value>()
+            + rows.len() * core::mem::size_of::<(usize, Row)>()) as u64,
+    )?;
+    let mut keys: Vec<Value> = Vec::with_capacity(rows.len() * width);
+    for row in &rows {
+        ctx.budget.work(1)?;
+        for item in items {
+            let key = eval_neutral(&item.expr, row)?;
+            scratch.grow(key.held_bytes() - core::mem::size_of::<Value>() as u64)?;
+            keys.push(key);
+        }
+    }
+    // Comparisons: about n log n of them.
+    let n = rows.len() as u64;
+    ctx.budget.work(n * u64::from(n.max(1).ilog2() + 1))?;
+    let mut indexed: Vec<(usize, Row)> = rows.into_iter().enumerate().collect();
+    indexed.sort_by(|(a, _), (b, _)| {
+        for (idx, item) in items.iter().enumerate() {
+            let cmp = compare_values(&keys[a * width + idx], &keys[b * width + idx]);
+            let cmp = if item.ascending { cmp } else { cmp.reverse() };
+            if cmp != std::cmp::Ordering::Equal {
+                return cmp;
+            }
+        }
+        std::cmp::Ordering::Equal
+    });
+    // The sorted list reuses the indexed one's rows; it is held on.
+    ctx.hold((indexed.len() * core::mem::size_of::<Row>()) as u64)?;
+    drop(scratch);
+    Ok(indexed.into_iter().map(|(_, row)| row).collect())
 }
 
 /// Count the `edges` of an adjacency list a statement walks, a unit each,
