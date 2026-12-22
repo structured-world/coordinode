@@ -2430,6 +2430,36 @@ impl RaftNode {
         self.raft.metrics().borrow_watched().current_leader
     }
 
+    /// The member a write goes to: this node only once it leads and has
+    /// applied an entry of its own leadership, so what the leaders before it
+    /// committed is in its views.
+    ///
+    /// Answers at once unless this node leads and has not applied such an
+    /// entry yet. It then waits, holding no thread, until it has, another
+    /// member leads, or none does (`None`, also when it stops meanwhile).
+    /// The wait has no end of its own: bound it by dropping the future.
+    pub async fn ready_leader(&self) -> Option<u64> {
+        use openraft::async_runtime::watch::WatchReceiver;
+        let mut rx = self.raft.metrics();
+        loop {
+            {
+                let m = rx.borrow_watched();
+                if m.current_leader != Some(m.id) || crate::closure::ready_leadership(&m).is_some()
+                {
+                    return m.current_leader;
+                }
+                // Named by its own vote, but leading no more or stopped:
+                // nothing it could wait for is coming.
+                if !m.state.is_leader() || m.running_state.is_err() {
+                    return None;
+                }
+            }
+            if rx.changed().await.is_err() {
+                return None;
+            }
+        }
+    }
+
     /// The advertised address of a cluster member, as recorded in membership.
     ///
     /// This is where another node reaches it: the address the member published
@@ -2997,8 +3027,9 @@ impl RaftNode {
         );
     }
 
-    /// Test builds only: stop the apply of entry `index` once its proposals
-    /// landed in the trees, before it counts as applied. The receiver fires
+    /// Test builds only: stop the apply of the first entry at or after
+    /// `index` that carries proposals, once they landed in the trees and
+    /// before the entry counts as applied. The receiver fires
     /// when the apply stopped there; sending on or dropping the sender lets
     /// it go on.
     #[cfg(feature = "test-faults")]

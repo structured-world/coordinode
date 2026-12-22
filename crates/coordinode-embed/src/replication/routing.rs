@@ -44,7 +44,7 @@ use tonic::metadata::{MetadataMap, MetadataValue};
 use tonic::transport::Channel;
 use tonic::{Code, Request, Response, Status};
 
-use crate::db::{DatabaseError, PeerFailure};
+use crate::db::{AdmittedRun, DatabaseError, PeerFailure};
 use crate::operation::{IssuerId, OperationOutcome, Resolve};
 use coordinode_core::group::DeploymentId;
 use wire::command_routing_service_client::CommandRoutingServiceClient;
@@ -582,8 +582,10 @@ pub trait CommandExecutor: Send + Sync + 'static {
     /// Publish the schema package a client's request carries, as the
     /// member's own client publication runs, and return its answer in the
     /// same encoding. Its wait for readiness ends by `deadline`, fixed when
-    /// the command arrived. A member whose clients publish through no such
-    /// API (an embedded member, whose host publishes locally) runs none.
+    /// the command arrived. One whose `cancel` is thrown before it starts to
+    /// publish, its wait for the database included, changes nothing; thrown
+    /// later, it undoes nothing. A member whose clients publish through no
+    /// such API (an embedded member, whose host publishes locally) runs none.
     ///
     /// # Errors
     ///
@@ -592,9 +594,10 @@ pub trait CommandExecutor: Send + Sync + 'static {
     fn publish_schema(
         &self,
         publication: RoutedPublication,
+        cancel: &CancelFlag,
         deadline: Option<std::time::Instant>,
     ) -> Result<Vec<u8>, DatabaseError> {
-        let _not_served = (publication, deadline);
+        let _not_served = (publication, cancel, deadline);
         Err(DatabaseError::Unsupported(
             "this member serves no routed schema publication".to_owned(),
         ))
@@ -626,6 +629,19 @@ pub trait CommandExecutor: Send + Sync + 'static {
     fn prepare_begin(&self, _begin: &RoutedBegin, _cancel: &CancelFlag) -> Option<RoutedWait> {
         None
     }
+
+    /// Wait on the runtime, holding no thread, until this member may decide
+    /// a schema publication, before [`Self::publish_schema`] runs: until
+    /// `deadline` passes or `cancel` is thrown. `None` when nothing is
+    /// waited for. The returned future fails with the refusal, and nothing
+    /// is published then.
+    fn prepare_publication(
+        &self,
+        _cancel: &CancelFlag,
+        _deadline: Option<std::time::Instant>,
+    ) -> Option<RoutedWait> {
+        None
+    }
 }
 
 /// A routed statement [`CommandExecutor::prepare`] admitted: what is left of
@@ -637,12 +653,18 @@ pub trait CommandExecutor: Send + Sync + 'static {
 )]
 pub trait PreparedRouted: Send {
     /// Run the statement, writing its rows to `answer`, and return its
-    /// statistics, as [`CommandExecutor::execute`] does. Blocking.
+    /// statistics, as [`CommandExecutor::execute`] does. A statement that
+    /// must be admitted again is handed back whole, with nothing written to
+    /// `answer`: the service gives it to [`CommandExecutor::prepare`] once
+    /// more, on the runtime. Blocking.
     ///
     /// # Errors
     ///
     /// What the statement failed with.
-    fn run(self: Box<Self>, answer: &mut AnswerWriter) -> Result<RoutedStats, DatabaseError>;
+    fn run(
+        self: Box<Self>,
+        answer: &mut AnswerWriter,
+    ) -> Result<AdmittedRun<RoutedStats, RoutedStatement>, DatabaseError>;
 }
 
 /// What [`CommandExecutor::prepare`] returns when it admits a statement.
@@ -1417,11 +1439,12 @@ impl<E: CommandExecutor> SessionCommands<E> {
     ) {
         // A statement, a begin and a commit stay registered while they run,
         // so a Cancel stops a commit still waiting its turn before it is
-        // submitted and a begin before its transaction opens; the other
-        // short commands are not stopped once they run.
+        // submitted, a begin before its transaction opens and a publication
+        // before it starts to publish. The other short commands are not
+        // stopped once they run.
         if !matches!(
             command,
-            Command::Execute(_) | Command::Begin(_) | Command::Commit(_)
+            Command::Execute(_) | Command::Begin(_) | Command::Commit(_) | Command::Publish(_)
         ) && registered.is_some()
         {
             self.running.lock().remove(&call);
@@ -1505,18 +1528,34 @@ impl<E: CommandExecutor> SessionCommands<E> {
                     },
                 })
             }),
-            Command::Publish(publication) => self.answer(call, slot, move |e| {
-                wire::routed_reply::Reply::Published(match e.publish_schema(*publication, until) {
-                    Ok(response) => wire::RoutedPublished {
-                        response,
-                        error: Vec::new(),
-                    },
-                    Err(err) => wire::RoutedPublished {
-                        response: Vec::new(),
-                        error: errors::encode(err),
-                    },
-                })
-            }),
+            Command::Publish(publication) => {
+                let Some((cancel, _)) = registered.or_else(|| self.register(call)) else {
+                    return;
+                };
+                let waiting = self.executor.prepare_publication(&cancel, until);
+                let commands = self.clone();
+                tokio::spawn(async move {
+                    if let Some(wait) = waiting
+                        && let Err(refused) = wait.await
+                    {
+                        // Nothing is left to run: the refusal takes no thread
+                        // of the blocking pool, busy or not.
+                        commands.running.lock().remove(&call);
+                        drop(slot);
+                        queue(&commands.replies, call, published_to_wire(Err(refused)));
+                        return;
+                    }
+                    // Registered until the publication is over: a Cancel or
+                    // the session's end finds it while it is queued for a
+                    // thread or waits for the database, and it starts nothing.
+                    let running = Arc::clone(&commands.running);
+                    commands.answer(call, slot, move |e| {
+                        let published = e.publish_schema(*publication, &cancel, until);
+                        running.lock().remove(&call);
+                        published_to_wire(published)
+                    });
+                });
+            }
         }
     }
 
@@ -1555,48 +1594,71 @@ impl<E: CommandExecutor> SessionCommands<E> {
         let running = Arc::clone(&self.running);
         let row_batch_bytes = self.limits.row_batch_bytes;
         // Admitted on the runtime first, where waiting for a fence or a
-        // causal bound holds no thread; then run on the blocking pool.
+        // causal bound holds no thread; then run on the blocking pool. One
+        // handed back there is admitted again, in the slot it holds.
         tokio::spawn(async move {
+            let mut answer = AnswerWriter::new(Some(AnswerOut {
+                call,
+                replies,
+                credit,
+                row_batch_bytes,
+            }));
+            let mut slot = slot;
             let mut pending = Some(statement);
-            let preparing = executor.prepare(&mut pending, &cancel, until);
-            let prepared = match preparing {
-                Some(preparing) => Some(preparing.await),
-                None => None,
-            };
-            let ran = tokio::task::spawn_blocking(move || {
-                let mut answer = AnswerWriter::new(Some(AnswerOut {
-                    call,
-                    replies,
-                    credit,
-                    row_batch_bytes,
-                }));
-                let result = match (prepared, pending) {
-                    (Some(Ok(prepared)), _) => prepared.run(&mut answer),
-                    (Some(Err(refused)), _) => Err(refused),
-                    (None, Some(statement)) => {
-                        executor.execute(statement, &cancel, &mut answer, until)
-                    }
-                    (None, None) => Err(DatabaseError::Other(
-                        "the executor took the statement and admitted nothing".to_owned(),
-                    )),
+            loop {
+                let preparing = executor.prepare(&mut pending, &cancel, until);
+                let prepared = match preparing {
+                    Some(preparing) => Some(preparing.await),
+                    None => None,
                 };
-                // Free before the answer ends, as for a short command: the
-                // last frame waits for no credit.
-                drop(slot);
-                // A statement that ran to its end stays in its transaction
-                // whether or not its answer reaches the ingress: that client
-                // does not continue after an incomplete answer, and a later
-                // command reaching the transaction another way is not undone
-                // by this one's lost delivery. One stopped before its end
-                // failed, which ended its transaction.
-                if !answer.finish(result) {
-                    tracing::debug!("a routed statement's ingress left before its answer");
+                let statement = pending.take();
+                let (executor, cancel) = (Arc::clone(&executor), cancel.clone());
+                let running = Arc::clone(&running);
+                let ran = tokio::task::spawn_blocking(move || {
+                    let result = match (prepared, statement) {
+                        (Some(Ok(prepared)), _) => match prepared.run(&mut answer) {
+                            Ok(AdmittedRun::Done(stats)) => Ok(stats),
+                            Ok(AdmittedRun::AdmitAgain(statement)) => {
+                                return Some((statement, answer, slot));
+                            }
+                            Err(failed) => Err(failed),
+                        },
+                        (Some(Err(refused)), _) => Err(refused),
+                        (None, Some(statement)) => {
+                            executor.execute(statement, &cancel, &mut answer, until)
+                        }
+                        (None, None) => Err(DatabaseError::Other(
+                            "the executor took the statement and admitted nothing".to_owned(),
+                        )),
+                    };
+                    // Free before the answer ends, as for a short command: the
+                    // last frame waits for no credit.
+                    drop(slot);
+                    // A statement that ran to its end stays in its transaction
+                    // whether or not its answer reaches the ingress: that client
+                    // does not continue after an incomplete answer, and a later
+                    // command reaching the transaction another way is not undone
+                    // by this one's lost delivery. One stopped before its end
+                    // failed, which ended its transaction.
+                    if !answer.finish(result) {
+                        tracing::debug!("a routed statement's ingress left before its answer");
+                    }
+                    running.lock().remove(&call);
+                    None
+                })
+                .await;
+                match ran {
+                    Ok(Some((statement, unwritten, held))) => {
+                        pending = Some(statement);
+                        answer = unwritten;
+                        slot = held;
+                    }
+                    Ok(None) => return,
+                    Err(lost) => {
+                        tracing::error!(%lost, "a routed statement's run was lost");
+                        return;
+                    }
                 }
-                running.lock().remove(&call);
-            })
-            .await;
-            if let Err(lost) = ran {
-                tracing::error!(%lost, "a routed statement's run was lost");
             }
         });
     }
@@ -1962,12 +2024,14 @@ impl CommandRouter {
         // waiting its turn at the member stops before submission; one past it
         // is not stopped by the Cancel, and its outcome stays resolvable. A
         // begin dropped while it waits for its causal bound stops too and
-        // opens nothing.
+        // opens nothing, and a publication dropped before it starts there
+        // publishes nothing.
         let statement = matches!(
             request,
             wire::routed_request::Request::Execute(_)
                 | wire::routed_request::Request::Commit(_)
                 | wire::routed_request::Request::Begin(_)
+                | wire::routed_request::Request::Publish(_)
         );
         let session = {
             let mut slot = self.link.session.lock();
@@ -2230,6 +2294,20 @@ impl CommandRouter {
         self.failure(&published.error)?;
         Ok(published.response)
     }
+}
+
+/// The reply a publication that ended with `published` is answered with.
+fn published_to_wire(published: Result<Vec<u8>, DatabaseError>) -> wire::routed_reply::Reply {
+    wire::routed_reply::Reply::Published(match published {
+        Ok(response) => wire::RoutedPublished {
+            response,
+            error: Vec::new(),
+        },
+        Err(err) => wire::RoutedPublished {
+            response: Vec::new(),
+            error: errors::encode(err),
+        },
+    })
 }
 
 /// A publication as its ingress sent it, in `namespace`.
@@ -2504,8 +2582,8 @@ struct Call {
     member: u64,
     replies: tokio::sync::mpsc::UnboundedReceiver<Arrival>,
     deadline: Option<tokio::time::Instant>,
-    /// A statement whose answer has not ended: leaving it cancels it at the
-    /// member.
+    /// A command its member stops on a Cancel, whose answer has not ended:
+    /// leaving it cancels it there.
     open: bool,
 }
 

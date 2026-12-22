@@ -51,6 +51,9 @@ pub struct Databases {
     /// Who the client requests of these databases act as, chosen by the
     /// deployment.
     access: std::sync::Arc<crate::client_access::ClientAccess>,
+    /// The consensus node whose log decides the writes; `None` outside a
+    /// group.
+    node: Option<std::sync::Arc<coordinode_raft::cluster::RaftNode>>,
 }
 
 impl Databases {
@@ -59,7 +62,46 @@ impl Databases {
         served: coordinode_embed::replication::ServedDatabase,
         access: std::sync::Arc<crate::client_access::ClientAccess>,
     ) -> Self {
-        Self { served, access }
+        Self {
+            served,
+            access,
+            node: None,
+        }
+    }
+
+    /// The same databases, their writes decided by the log of `node`.
+    #[must_use]
+    pub(crate) fn with_node(
+        mut self,
+        node: std::sync::Arc<coordinode_raft::cluster::RaftNode>,
+    ) -> Self {
+        self.node = Some(node);
+        self
+    }
+
+    /// Wait, holding no thread and no database, until this member may run a
+    /// write; at once outside a group. A typed call that writes awaits this
+    /// before it locks its database.
+    ///
+    /// # Errors
+    ///
+    /// `NotLeader` when this member does not lead, `Budget` once `deadline`
+    /// passes: nothing ran.
+    pub(crate) async fn await_write_authority(
+        &self,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<(), coordinode_embed::DatabaseError> {
+        match &self.node {
+            Some(node) => {
+                // The call's future is dropped with its client, which ends
+                // the wait: no switch to watch.
+                coordinode_embed::replication::admission::await_write_authority(
+                    node, deadline, None,
+                )
+                .await
+            }
+            None => Ok(()),
+        }
     }
 
     /// `database` alone, for one trust domain: a call naming its namespace
@@ -72,6 +114,7 @@ impl Databases {
         Self {
             served,
             access: std::sync::Arc::new(crate::client_access::ClientAccess::Trusted),
+            node: None,
         }
     }
 

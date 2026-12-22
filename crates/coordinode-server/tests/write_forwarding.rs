@@ -211,6 +211,7 @@ async fn a_publication_reaching_a_member_that_does_not_lead_is_refused_there() {
                         request,
                         deadline: None,
                     },
+                    &coordinode_core::budget::CancelFlag::new(),
                     None,
                 )
                 .map(|answer| {

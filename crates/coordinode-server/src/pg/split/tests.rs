@@ -38,3 +38,25 @@ fn a_simple_query_splits_at_its_separating_semicolons() {
         Vec::<&str>::new()
     );
 }
+
+/// The leading words of a statement are read past every comment before and
+/// between them, and end at the first character no word holds; a comment left
+/// open runs to the end, and text without words has none.
+#[test]
+fn the_leading_words_are_read_past_comments() {
+    let words = |statement| leading_words(statement).collect::<Vec<_>>();
+    assert_eq!(
+        words("CREATE NAMESPACE tenant_c"),
+        ["CREATE", "NAMESPACE", "tenant_c"]
+    );
+    assert_eq!(
+        words("/* app; /* é */ */ -- by\n DROP/**/NAMESPACE\n-- это\nt;"),
+        ["DROP", "NAMESPACE", "t"]
+    );
+    assert_eq!(words("INSERT INTO t(id)"), ["INSERT", "INTO", "t"]);
+    assert_eq!(words("DELETE /* left open é"), ["DELETE"]);
+    assert_eq!(words("DELETE -- to the end é"), ["DELETE"]);
+    for none in ["", "  ", "/* only */", "(SELECT 1)", "/"] {
+        assert_eq!(words(none), Vec::<&str>::new(), "{none:?}");
+    }
+}

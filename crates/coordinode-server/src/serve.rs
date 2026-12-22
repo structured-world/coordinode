@@ -491,8 +491,8 @@ pub(crate) async fn serve(
     let databases = services::namespace::Databases::serving(
         Arc::clone(member.served_database()),
         Arc::clone(&client_access),
-    );
-    let graph_service = services::graph::GraphServiceImpl::serving(databases.clone());
+    )
+    .with_node(Arc::clone(&raft_node));
     // One path for every Cypher statement, whichever transport carries it:
     // the unary service and the session share the settings, fence and
     // forwarding; the database records each statement for the advisor.
@@ -513,6 +513,8 @@ pub(crate) async fn serve(
     .with_raft_node(Arc::clone(&raft_node));
     let cypher_service =
         services::cypher::CypherServiceImpl::from_executor(statement_executor.clone());
+    let graph_service = services::graph::GraphServiceImpl::serving(databases.clone())
+        .timed_by(statement_executor.clone());
     // A publication this member does not decide goes to the leader the
     // statement path finds, carried whole.
     let schema_service = services::schema::SchemaServiceImpl::serving(databases.clone())
@@ -573,7 +575,8 @@ pub(crate) async fn serve(
         let databases = services::namespace::Databases::serving(
             Arc::clone(member.served_database()),
             Arc::clone(&client_access),
-        );
+        )
+        .with_node(Arc::clone(&raft_node));
         spawn_pg(
             pg_addr,
             databases,

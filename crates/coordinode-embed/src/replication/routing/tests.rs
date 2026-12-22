@@ -268,6 +268,7 @@ impl CommandExecutor for Scripted {
     fn publish_schema(
         &self,
         publication: RoutedPublication,
+        _cancel: &CancelFlag,
         deadline: Option<std::time::Instant>,
     ) -> Result<Vec<u8>, DatabaseError> {
         assert_eq!(publication.actor, principal());

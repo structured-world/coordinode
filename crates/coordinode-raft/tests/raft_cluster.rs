@@ -10425,18 +10425,27 @@ async fn a_commit_answered_before_it_applies_keeps_its_keys_until_it_does() {
 async fn a_lost_leader_lets_go_of_the_keys_of_an_entry_its_log_gave_up() {
     use coordinode_core::txn::write_concern::WriteConcern;
 
+    let started = std::time::Instant::now();
+    let stage = std::cell::Cell::new("");
+    let enter = |name| {
+        eprintln!("{:?}: {name}", started.elapsed());
+        stage.set(name);
+    };
+    enter("the group forms");
     let result = tokio::time::timeout(Duration::from_secs(120), async {
         let dirs: Vec<_> = (0..3)
             .map(|_| tempfile::tempdir().expect("tempdir"))
             .collect();
         let mut members = clocked_group(&dirs).await;
         let key = b"node:0:given-up".to_vec();
+        enter("the seed reaches every member");
         let (at, seeded) = propose_through_leader(&members, &key).await;
         await_closed_past(&members, seeded, "every member holds the seed").await;
         let old = members.remove(at);
         let snapshot = old.engine.snapshot();
         assert!(snapshot > seeded, "the attempt reads the seed");
 
+        enter("the leader cut off answers a write");
         let others: Vec<u64> = members.iter().map(|m| m.id).collect();
         coordinode_raft::cluster::nemesis::isolate(old.id, &others);
         commit_from(
@@ -10454,16 +10463,20 @@ async fn a_lost_leader_lets_go_of_the_keys_of_an_entry_its_log_gave_up() {
             "the entry could still commit, so its key stays held"
         );
 
+        enter("the others elect a leader");
         let leader = await_ready_leader(&members).await;
+        enter("the new leader writes");
         let after = propose_held(
             &members[leader].node,
             &members[leader].engine,
             &members[leader].oracle,
             b"node:0:after",
         );
+        enter("the old leader follows the new one");
         coordinode_raft::cluster::nemesis::heal();
         members.push(old);
         await_closed_past(&members, after, "every member follows the new leader").await;
+        enter("the old leader lets the key go");
         let old = members.last().expect("the old leader");
         await_condition(
             Duration::from_secs(10),
@@ -10482,14 +10495,20 @@ async fn a_lost_leader_lets_go_of_the_keys_of_an_entry_its_log_gave_up() {
                 m.id
             );
         }
-        for m in members {
+        for (m, name) in members.into_iter().zip([
+            "the first member stops",
+            "the second member stops",
+            "the old leader stops",
+        ]) {
+            enter(name);
             m.node.shutdown().await.expect("shutdown");
         }
     })
     .await;
     assert!(
         result.is_ok(),
-        "TIMED OUT: a_lost_leader_lets_go_of_the_keys_of_an_entry_its_log_gave_up"
+        "TIMED OUT: a_lost_leader_lets_go_of_the_keys_of_an_entry_its_log_gave_up, while {}",
+        stage.get()
     );
 }
 
@@ -10503,6 +10522,26 @@ async fn await_leading_state(member: &Clocked) {
         || member.engine.pending_commits().applied_term() == member.node.current_term(),
     )
     .await;
+}
+
+/// Hand the lead to `target` until it leads. A transfer that outlives an
+/// election timeout may end with another member elected, and that one hands
+/// the lead on; any other failure of a transfer fails the test.
+async fn hand_the_lead_to(members: &[Clocked], target: &Clocked) {
+    while target.node.current_leader() != Some(target.id) {
+        for m in members {
+            if m.node.current_leader() != Some(m.id) {
+                continue;
+            }
+            match m.node.transfer_leadership_to(target.id).await {
+                Err(RaftNodeError::TransferSuperseded { leader, .. }) => {
+                    eprintln!("member {leader} was elected instead of {}", target.id);
+                }
+                handed => handed.expect("hand the lead over"),
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }
 
 /// A member takes the lead while its applies are stopped, so it leads and is
@@ -10600,6 +10639,69 @@ async fn an_attempt_from_before_the_election_does_not_wait_for_the_new_leader() 
     );
 }
 
+/// Where a write goes is answered at once by a member that is ready to lead
+/// and by one that follows. A member that leads with its applies stopped
+/// answers itself once an entry of its leadership applied, and nobody when it
+/// stops before that.
+/// Bug prevented: a write waited for an apply that never came on a member
+/// that had stopped.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_leader_is_named_once_ready_and_not_once_stopped() {
+    let result = tokio::time::timeout(Duration::from_secs(120), async {
+        for stops in [false, true] {
+            let dirs: Vec<_> = (0..3)
+                .map(|_| tempfile::tempdir().expect("tempdir"))
+                .collect();
+            let members = clocked_group(&dirs).await;
+            let (at, seeded) = propose_through_leader(&members, b"node:0:seed").await;
+            await_closed_past(&members, seeded, "every member holds the seed").await;
+            let first = &members[at];
+            let next = &members[(at + 1) % members.len()];
+            assert_eq!(first.node.ready_leader().await, Some(first.id));
+            assert_eq!(next.node.ready_leader().await, Some(first.id));
+
+            let (reached, release) = next.node.pause_apply_at(next.node.applied_index() + 1);
+            propose_through_leader(&members, b"node:0:stops-the-applies").await;
+            reached.await.expect("the applies stopped");
+            first
+                .node
+                .transfer_leadership_to(next.id)
+                .await
+                .expect("hand the lead over");
+            await_condition(
+                Duration::from_secs(10),
+                "the member leads with its applies stopped",
+                || next.node.current_leader() == Some(next.id),
+            )
+            .await;
+            assert_eq!(first.node.ready_leader().await, Some(next.id));
+
+            let mut ready = std::pin::pin!(next.node.ready_leader());
+            let early = tokio::time::timeout(Duration::from_millis(500), ready.as_mut()).await;
+            assert!(early.is_err(), "not ready yet: {early:?}");
+            if stops {
+                let (stopped, leader) = tokio::join!(next.node.raft().shutdown(), ready);
+                stopped.expect("stop the consensus");
+                assert_eq!(leader, None, "a stopped member waits for nothing");
+                drop(release);
+            } else {
+                drop(release);
+                assert_eq!(ready.await, Some(next.id));
+            }
+            for m in &members {
+                if !stops || m.id != next.id {
+                    m.node.shutdown().await.expect("shutdown");
+                }
+            }
+        }
+    })
+    .await;
+    assert!(
+        result.is_ok(),
+        "TIMED OUT: a_new_leader_is_named_once_ready_and_not_once_stopped"
+    );
+}
+
 /// An attempt reads a key on one member; another member leads, writes that
 /// key and hands the lead over to the first one, where the attempt commits.
 /// The first member's clock runs ahead, so the write in between carries a
@@ -10674,11 +10776,7 @@ async fn a_view_older_than_the_leadership_does_not_replace_what_was_written_betw
             },
         )
         .await;
-        between
-            .node
-            .transfer_leadership_to(first.id)
-            .await
-            .expect("hand the lead back");
+        hand_the_lead_to(&members, first).await;
         await_leading_state(first).await;
 
         let pipeline = first.node.pipeline();

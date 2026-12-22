@@ -11,6 +11,73 @@ fn test_service() -> (GraphServiceImpl, tempfile::TempDir) {
     (GraphServiceImpl::new(database), dir)
 }
 
+/// Typed writes sent to a member just elected wait for what the leader before
+/// it committed without keeping its database. One with a deadline ends with
+/// it, one without with the server's statement timeout; once the member leads
+/// no more, the others are refused naming the leader. None of them wrote
+/// anything.
+/// Bug prevented: the write waited with the database locked for an apply that
+/// a member without the lead never reaches, and without a deadline of its own
+/// for as long as the member led.
+#[tokio::test(flavor = "multi_thread")]
+async fn typed_writes_on_a_leader_yet_to_apply_its_term_keep_no_database() {
+    use crate::proto::v2::graph as catalog;
+    use crate::proto::v2::graph::schema_service_server::SchemaService as _;
+    use std::time::Duration;
+
+    let group = crate::services::just_elected::JustElected::open().await;
+    let graph = GraphServiceImpl::serving(group.databases());
+    let schema = crate::services::schema::SchemaServiceImpl::serving(group.databases());
+    let node = || {
+        Request::new(graph::CreateNodeRequest {
+            labels: vec!["Late".to_string()],
+            properties: Default::default(),
+            operation: None,
+        })
+    };
+
+    let mut timed = node();
+    timed.set_timeout(Duration::from_millis(500));
+    let ended = graph.create_node(timed).await.expect_err("no apply comes");
+    assert_eq!(ended.code(), tonic::Code::DeadlineExceeded, "{ended:?}");
+
+    // One whose client named no deadline ends by the server's.
+    let executor = group.executor();
+    executor
+        .set_statement_timeout(coordinode_core::txn::command::StatementTimeout::from_millis(500));
+    let ended = GraphServiceImpl::serving(group.databases())
+        .timed_by(executor)
+        .create_node(node())
+        .await
+        .expect_err("no apply comes");
+    assert_eq!(ended.code(), tonic::Code::DeadlineExceeded, "{ended:?}");
+
+    let writes = async {
+        tokio::join!(
+            graph.create_node(node()),
+            schema.drop_constraint(Request::new(catalog::DropConstraintRequest {
+                name: "none".to_string(),
+                if_exists: true,
+            })),
+        )
+    };
+    let mut writes = std::pin::pin!(writes);
+    let early = tokio::time::timeout(Duration::from_millis(500), writes.as_mut()).await;
+    assert!(early.is_err(), "nothing they wait for has come: {early:?}");
+    group.database_is_free().await;
+
+    let ((), (created, dropped)) = tokio::join!(group.lose_the_lead(), writes);
+    for refused in [
+        created.expect_err("the node is not written here"),
+        dropped.expect_err("the constraint is not dropped here"),
+    ] {
+        assert_eq!(refused.code(), tonic::Code::FailedPrecondition);
+        let info = tonic_types::StatusExt::get_details_error_info(&refused).expect("error info");
+        assert_eq!(info.reason, "NOT_LEADER");
+    }
+    group.close("Late", 0).await;
+}
+
 /// create_nodes_batch ingests N nodes in one request, returns them in
 /// input order with well-formed identifiers. Verifies the single-RPC
 /// batch path (UNWIND $rows AS r CREATE …) round-trips end-to-end.

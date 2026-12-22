@@ -21,8 +21,8 @@ use coordinode_core::schema::definition::{
     PropertyDef, PropertyType, SchemaMode,
 };
 use coordinode_embed::{
-    CatalogObject, ConstraintDeclaration, Database, Disposition, EdgeTypeDeclaration, Intent,
-    LabelConstraint, LabelDeclaration, MAX_SCHEMA_PACKAGE_DECLARATIONS, PackageConstraint,
+    AdmittedRun, CatalogObject, ConstraintDeclaration, Database, Disposition, EdgeTypeDeclaration,
+    Intent, LabelConstraint, LabelDeclaration, MAX_SCHEMA_PACKAGE_DECLARATIONS, PackageConstraint,
     PublishedObject, Readiness, SchemaPackage, SchemaPublication,
 };
 use coordinode_query::index::definition::PartialFilter;
@@ -960,7 +960,9 @@ impl ParsedPublication {
 
 /// Publish `publication` in `database`, the namespace's, acting for `actor`,
 /// then wait for readiness as it asks within `deadline`: the answer a client
-/// gets from the member that decides the publication. Blocking.
+/// gets from the member that decides the publication. One whose `cancel` is
+/// thrown before the publication starts publishes nothing; thrown later, it
+/// undoes nothing. Blocking.
 ///
 /// # Errors
 ///
@@ -969,6 +971,7 @@ pub(crate) fn publish_here(
     database: &RwLock<Database>,
     actor: coordinode_core::txn::command::ActingContext,
     publication: ParsedPublication,
+    cancel: Option<&coordinode_core::budget::CancelFlag>,
     deadline: Option<std::time::Instant>,
 ) -> Result<schema::PublishSchemaResponse, coordinode_embed::DatabaseError> {
     let ParsedPublication {
@@ -983,7 +986,17 @@ pub(crate) fn publish_here(
     // Shared: publication commits through the catalog's own guards, and the
     // database serves everyone else meanwhile. Released before the wait, so
     // the wait holds back no one who needs the database exclusively.
-    let published: SchemaPublication = database.read().publish_schema_with(package, &options)?;
+    // Not started once the time is out or the call is cancelled, the wait for
+    // the database included.
+    let published: SchemaPublication = {
+        let db = super::read_by(database, deadline)?;
+        if cancel.is_some_and(coordinode_core::budget::CancelFlag::is_cancelled) {
+            return Err(coordinode_embed::DatabaseError::Budget(
+                coordinode_core::budget::BudgetStop::Cancelled,
+            ));
+        }
+        db.publish_schema_with(package, &options)?
+    };
     // Outside the publication, which has committed: a wait that runs out
     // leaves it standing and cancels nothing. Zero reports where each object
     // stands now.
@@ -1015,6 +1028,13 @@ pub(crate) fn publish_here(
             position: None,
         }),
     })
+}
+
+/// How a catalog change of `actor` runs.
+fn change_of(
+    actor: coordinode_core::txn::command::ActingContext,
+) -> coordinode_embed::CatalogOptions {
+    coordinode_embed::CatalogOptions { actor: Some(actor) }
 }
 
 pub struct SchemaServiceImpl {
@@ -1073,6 +1093,20 @@ impl SchemaServiceImpl {
         }
     }
 
+    /// Wait, before the database is locked, until this member may decide a
+    /// catalog change ([`Databases::await_write_authority`]).
+    ///
+    /// [`Databases::await_write_authority`]: super::namespace::Databases::await_write_authority
+    async fn await_write_authority(
+        &self,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<(), Status> {
+        self.databases
+            .await_write_authority(deadline)
+            .await
+            .map_err(db_error_to_status)
+    }
+
     /// The database a test's calls reach, for the test to read and write
     /// beside the service.
     #[cfg(test)]
@@ -1090,6 +1124,7 @@ impl schema::schema_service_server::SchemaService for SchemaServiceImpl {
         let (database, actor) = self
             .databases
             .admitted_acting(&request, coordinode_embed::CallPurpose::ChangeSchema)?;
+        let deadline = super::cypher::grpc_deadline(request.metadata());
         let req = request.into_inner();
         let definition = label_from_proto(
             "",
@@ -1104,16 +1139,14 @@ impl schema::schema_service_server::SchemaService for SchemaServiceImpl {
             },
         )?;
 
+        self.await_write_authority(deadline).await?;
         let name = req.name;
         let label = super::blocking(|| -> Result<schema::Label, Status> {
-            let db = database.write();
+            let db = super::write_by(&database, deadline).map_err(db_error_to_status)?;
             // The definition commits as the caller's, checked where the log
             // applies it.
-            db.define_label_with(
-                definition,
-                &coordinode_embed::CatalogOptions { actor: Some(actor) },
-            )
-            .map_err(db_error_to_status)?;
+            db.define_label_with(definition, &change_of(actor))
+                .map_err(db_error_to_status)?;
             db.label_schemas()
                 .map_err(db_error_to_status)?
                 .iter()
@@ -1166,8 +1199,9 @@ impl schema::schema_service_server::SchemaService for SchemaServiceImpl {
                 .map_err(|e| Status::internal(format!("the leader's publication answer: {e}")));
         }
         // This member decides it: the namespace is opened where it runs.
+        self.await_write_authority(deadline).await?;
         let database = self.databases.database_of(&namespace)?;
-        super::blocking(|| publish_here(&database, actor, parsed, deadline))
+        super::blocking(|| publish_here(&database, actor, parsed, None, deadline))
             .map(Response::new)
             .map_err(db_error_to_status)
     }
@@ -1247,6 +1281,7 @@ impl schema::schema_service_server::SchemaService for SchemaServiceImpl {
         let (database, actor) = self
             .databases
             .admitted_acting(&request, coordinode_embed::CallPurpose::ChangeSchema)?;
+        let deadline = super::cypher::grpc_deadline(request.metadata());
         let req = request.into_inner();
         let definition = edge_type_from_proto(
             "",
@@ -1256,14 +1291,12 @@ impl schema::schema_service_server::SchemaService for SchemaServiceImpl {
             &req.discriminator,
         )?;
 
+        self.await_write_authority(deadline).await?;
         let name = req.name;
         let edge_type = super::blocking(|| -> Result<schema::EdgeType, Status> {
-            let db = database.write();
-            db.define_edge_type_with(
-                definition,
-                &coordinode_embed::CatalogOptions { actor: Some(actor) },
-            )
-            .map_err(db_error_to_status)?;
+            let db = super::write_by(&database, deadline).map_err(db_error_to_status)?;
+            db.define_edge_type_with(definition, &change_of(actor))
+                .map_err(db_error_to_status)?;
             db.edge_type_schemas()
                 .map_err(db_error_to_status)?
                 .iter()
@@ -1312,26 +1345,33 @@ impl schema::schema_service_server::SchemaService for SchemaServiceImpl {
         let (database, actor) = self
             .databases
             .admitted_acting(&request, coordinode_embed::CallPurpose::ChangeSchema)?;
+        let deadline = super::cypher::grpc_deadline(request.metadata());
         let declaration = declaration_from_proto(request.into_inner())?;
-        let created = super::blocking(|| -> Result<schema::Constraint, Status> {
-            // Shared: the call may wait for the build, and the database
-            // serves everyone else meanwhile.
-            let db = database.read();
-            let created = db
-                .create_constraint_with(
-                    declaration,
-                    &coordinode_embed::CatalogOptions { actor: Some(actor) },
-                )
-                .map_err(db_error_to_status)?;
-            let build = match created.operation {
-                Some(operation) => db
-                    .index_build(operation, Duration::ZERO)
-                    .map_err(db_error_to_status)?,
-                None => None,
-            };
-            Ok(constraint_to_proto(&created, build.as_ref()))
-        })?;
-        Ok(Response::new(created))
+        let options = change_of(actor);
+        loop {
+            self.await_write_authority(deadline).await?;
+            let ran = super::blocking(|| {
+                // Shared: the call may wait for the build, and the database
+                // serves everyone else meanwhile.
+                let db = super::read_by(&database, deadline)?;
+                let created = match db.create_admitted_constraint(declaration.clone(), &options)? {
+                    AdmittedRun::Done(created) => created,
+                    AdmittedRun::AdmitAgain(()) => return Ok(AdmittedRun::AdmitAgain(())),
+                };
+                let build = match created.operation {
+                    Some(operation) => db.index_build(operation, Duration::ZERO)?,
+                    None => None,
+                };
+                Ok(AdmittedRun::Done(constraint_to_proto(
+                    &created,
+                    build.as_ref(),
+                )))
+            })
+            .map_err(db_error_to_status)?;
+            if let AdmittedRun::Done(created) = ran {
+                return Ok(Response::new(created));
+            }
+        }
     }
 
     async fn drop_constraint(
@@ -1341,21 +1381,26 @@ impl schema::schema_service_server::SchemaService for SchemaServiceImpl {
         let (database, actor) = self
             .databases
             .admitted_acting(&request, coordinode_embed::CallPurpose::ChangeSchema)?;
+        let deadline = super::cypher::grpc_deadline(request.metadata());
         let req = request.into_inner();
         if req.name.is_empty() {
             return Err(invalid_field("name", "a constraint name is required"));
         }
-        super::blocking(|| {
-            database
-                .write()
-                .drop_constraint_with(
+        let options = change_of(actor);
+        loop {
+            self.await_write_authority(deadline).await?;
+            let ran = super::blocking(|| {
+                super::write_by(&database, deadline)?.drop_admitted_constraint(
                     &req.name,
                     req.if_exists,
-                    &coordinode_embed::CatalogOptions { actor: Some(actor) },
+                    &options,
                 )
-                .map_err(db_error_to_status)
-        })?;
-        Ok(Response::new(()))
+            })
+            .map_err(db_error_to_status)?;
+            if let AdmittedRun::Done(_) = ran {
+                return Ok(Response::new(()));
+            }
+        }
     }
 
     async fn list_constraints(

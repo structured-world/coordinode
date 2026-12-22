@@ -14,7 +14,7 @@ use std::time::Instant;
 
 use coordinode_core::budget::{BudgetStop, CancelFlag};
 use coordinode_core::graph::types::Value;
-use coordinode_core::txn::command::ActingContext;
+use coordinode_core::txn::command::{ActingContext, StatementTimeout};
 use coordinode_core::txn::transaction::CommitReceipt;
 use coordinode_query::advisor::source::SourceContext;
 // no-std: spin::RwLock (drop-in).
@@ -26,6 +26,7 @@ use super::routing::{
     CommandRouter, RoutedAnswer, RoutedBegin, RoutedCommit, RoutedOperationAnswer,
     RoutedOperationCall, RoutedRollback, RoutedStatement,
 };
+use crate::db::AdmittedRun;
 use crate::{Database, DatabaseError};
 
 /// Where a command may run.
@@ -152,7 +153,7 @@ impl Ingress {
         {
             return Err(DatabaseError::Budget(BudgetStop::Deadline));
         }
-        let checked = self
+        let mut checked = self
             .admitter
             .check(&statement.query, &statement.requested)?;
         if statement.placement == Placement::LeaderLocal {
@@ -163,54 +164,65 @@ impl Ingress {
         let mut statement = statement;
         let namespace = self.namespace_of(statement.namespace.as_deref())?;
         statement.namespace = Some(namespace.clone());
-        let admitted = match self.admitter.fence(checked, false).await? {
-            Admission::Run(admitted) => admitted,
-            Admission::Forward(leader) => return self.route(leader, statement).await,
-            Admission::ForwardRead(forward) => {
-                match self.forward_read(forward, statement.clone()).await {
-                    // Proven not run there (unreachable, or no room for it):
-                    // the read is served here after all, waiting what is left
-                    // of its budget, never routed on.
-                    Err(DatabaseError::PeerUnreachable { .. } | DatabaseError::MemberBusy) => {
-                        self.admitter
-                            .admit_unsent(&statement.query, &statement.requested, &forward)
-                            .await?
+        loop {
+            let admitted = match self.admitter.fence(checked, false).await? {
+                Admission::Run(admitted) => admitted,
+                Admission::Forward(leader) => return self.route(leader, statement).await,
+                Admission::ForwardRead(forward) => {
+                    match self.forward_read(forward, statement.clone()).await {
+                        // Proven not run there (unreachable, or no room for
+                        // it): the read is served here after all, waiting what
+                        // is left of its budget, never routed on.
+                        Err(DatabaseError::PeerUnreachable { .. } | DatabaseError::MemberBusy) => {
+                            self.admitter
+                                .admit_unsent(&statement.query, &statement.requested, &forward)
+                                .await?
+                        }
+                        other => return other,
                     }
-                    other => return other,
                 }
+            };
+            // A write that reaches a follower is refused by consensus before
+            // anything is applied, and goes to the leader as if it had been
+            // routed in the first place. Only then are its parameters needed
+            // again, so only a follower keeps a copy.
+            let retry = (!admitted.served_by_leader && statement.placement == Placement::Anywhere)
+                .then(|| statement.params.clone());
+            // The end of its time, fixed at its first admission.
+            let deadline = admitted.deadline;
+            let db = self.database(&namespace)?;
+            let (ran, mut back) = blocking(move || {
+                let mut statement = statement;
+                let params = std::mem::take(&mut statement.params);
+                let ran = executor::run_admitted(
+                    &db.read(),
+                    &statement.actor,
+                    &statement.query,
+                    params,
+                    statement.source.as_ref(),
+                    &admitted,
+                );
+                Ok((ran, statement))
+            })
+            .await?;
+            match (ran, retry) {
+                (Ok(AdmittedRun::Done(answer)), _) => return Ok(self.answered(answer, None)),
+                (Ok(AdmittedRun::AdmitAgain(params)), _) => {
+                    back.params = params;
+                    back.requested.deadline = deadline;
+                    back.requested.statement_timeout = Some(StatementTimeout::Unlimited);
+                    checked = self.admitter.check(&back.query, &back.requested)?;
+                    statement = back;
+                }
+                (Err(e), Some(params)) => {
+                    back.params = params;
+                    return match leader_hint(&e) {
+                        Some(leader) => self.route(leader, back).await,
+                        None => Err(e),
+                    };
+                }
+                (Err(e), None) => return Err(e),
             }
-        };
-        // A write that reaches a follower is refused by consensus before
-        // anything is applied, and goes to the leader as if it had been
-        // routed in the first place. Only then is the statement needed again,
-        // so only a follower keeps a copy.
-        let retry = (!admitted.served_by_leader && statement.placement == Placement::Anywhere)
-            .then(|| statement.clone());
-        let db = self.database(&namespace)?;
-        let Statement {
-            actor,
-            query,
-            params,
-            source,
-            ..
-        } = statement;
-        let ran = blocking(move || {
-            executor::run_admitted(
-                &db.read(),
-                &actor,
-                &query,
-                params,
-                source.as_ref(),
-                &admitted,
-            )
-        })
-        .await;
-        match (ran, retry) {
-            (Err(e), Some(statement)) => match leader_hint(&e) {
-                Some(leader) => self.route(leader, statement).await,
-                None => Err(e),
-            },
-            (ran, _) => ran.map(|answer| self.answered(answer, None)),
         }
     }
 

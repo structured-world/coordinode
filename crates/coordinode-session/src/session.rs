@@ -1266,48 +1266,78 @@ fn with_columns(cursor: Box<dyn QueryCursor>) -> OpenedCursor {
     (cursor, columns)
 }
 
+/// What opening a statement came to, a cursor's columns read where it was
+/// opened.
+enum Step {
+    Opened(OpenedCursor),
+    Rest(Box<dyn PreparedStatement>),
+    AdmitAgain(Box<StatementCall>),
+}
+
+impl From<Opening> for Step {
+    fn from(opening: Opening) -> Self {
+        match opening {
+            Opening::Opened(cursor) => Self::Opened(with_columns(cursor)),
+            Opening::Rest(rest) => Self::Rest(rest),
+            Opening::AdmitAgain(call) => Self::AdmitAgain(call),
+        }
+    }
+}
+
 /// Open the cursor of a statement the engine is `preparing`, or of `call`
-/// when it left the statement to be opened as it is.
+/// when it left the statement to be opened as it is. One the engine hands
+/// back is prepared again.
 async fn open_statement(
     engine: &Arc<dyn CursorEngine>,
-    preparing: Option<Preparing>,
-    call: Option<StatementCall>,
+    mut preparing: Option<Preparing>,
+    mut call: Option<StatementCall>,
     cancel: &CancelFlag,
 ) -> Result<OpenedCursor, Failure> {
-    let Some(preparing) = preparing else {
-        let Some(call) = call else {
-            return Err(Failure::internal(
-                "the engine took the statement and admitted nothing",
-            ));
+    loop {
+        let Some(admitting) = preparing else {
+            let Some(call) = call else {
+                return Err(Failure::internal(
+                    "the engine took the statement and admitted nothing",
+                ));
+            };
+            let engine = Arc::clone(engine);
+            return blocking(move || {
+                engine
+                    .open_cursor(
+                        &call.query,
+                        call.params,
+                        call.transaction.as_ref(),
+                        &call.settings,
+                        call.source.as_deref(),
+                        call.operation.as_ref(),
+                        &call.cancel,
+                        call.until,
+                    )
+                    .map(with_columns)
+            })
+            .await;
         };
-        let engine = Arc::clone(engine);
-        return blocking(move || {
-            engine
-                .open_cursor(
-                    &call.query,
-                    call.params,
-                    call.transaction.as_ref(),
-                    &call.settings,
-                    call.source.as_deref(),
-                    call.operation.as_ref(),
-                    &call.cancel,
-                    call.until,
-                )
-                .map(with_columns)
-        })
-        .await;
-    };
-    let prepared = preparing.await.map_err(|e| e.0)?;
-    if !prepared.opens_in_place() {
-        return blocking(move || prepared.open().map(with_columns)).await;
-    }
-    // Opened in place on a task of its own; what it leaves of itself opens on
-    // the blocking pool, once, and the runtime goes on while it waits there.
-    match tokio::spawn(async move { prepared.open_in_place() }).await {
-        Ok(Ok(Opening::Opened(cursor))) => Ok(with_columns(cursor)),
-        Ok(Ok(Opening::Rest(rest))) => open_rest(rest, cancel).await,
-        Ok(Err(e)) => Err(e.0),
-        Err(join) => Err(lost_call(join)),
+        let prepared = admitting.await.map_err(|e| e.0)?;
+        let mut step = if prepared.opens_in_place() {
+            // Opened in place on a task of its own; what it leaves of itself
+            // opens on the blocking pool, and the runtime goes on while it
+            // waits there.
+            match tokio::spawn(async move { prepared.open_in_place() }).await {
+                Ok(opening) => opening.map(Step::from).map_err(|e| e.0)?,
+                Err(join) => return Err(lost_call(join)),
+            }
+        } else {
+            blocking(move || prepared.open().map(Step::from)).await?
+        };
+        let again = loop {
+            match step {
+                Step::Opened(opened) => return Ok(opened),
+                Step::Rest(rest) => step = open_rest(rest, cancel).await?,
+                Step::AdmitAgain(again) => break again,
+            }
+        };
+        call = Some(*again);
+        preparing = engine.prepare(&mut call);
     }
 }
 
@@ -1316,10 +1346,7 @@ async fn open_statement(
 /// The rest waits for a thread in its place, not in the queued task:
 /// cancelled before a thread takes it, it is let go at once with all it
 /// holds, and the task finds nothing.
-async fn open_rest(
-    rest: Box<dyn PreparedStatement>,
-    cancel: &CancelFlag,
-) -> Result<OpenedCursor, Failure> {
+async fn open_rest(rest: Box<dyn PreparedStatement>, cancel: &CancelFlag) -> Result<Step, Failure> {
     let place = Arc::new(Mutex::new(Some(rest)));
     let taken = Arc::clone(&place);
     let mut task = tokio::task::spawn_blocking(move || {
@@ -1327,7 +1354,7 @@ async fn open_rest(
         // does, so a cancel looking into the place never waits for the rest
         // to end.
         let rest = taken.lock().take();
-        rest.map(|rest| rest.open().map(with_columns))
+        rest.map(|rest| rest.open().map(Step::from))
     });
     let joined = tokio::select! {
         biased;

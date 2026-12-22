@@ -114,6 +114,66 @@ fn cypher_request(q: &str) -> Request<query::ExecuteCypherRequest> {
     })
 }
 
+/// A write admitted by a leader that then loses the lead and wins it back,
+/// before the write runs, is admitted again there: it waits for what was
+/// committed between its two leaderships with the database free, and lands
+/// once, with its own arguments.
+/// Bug prevented: the write was refused at its commit for the unapplied term
+/// and ran again on a timer with the database locked, until its runs were
+/// spent and it was answered as a conflict nobody caused.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_whose_leader_changed_terms_after_its_admission_waits_with_no_database() {
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    let mut group = crate::services::just_elected::JustElected::open().await;
+    let stop = Arc::new(crate::services::statement::tests::Stop::default());
+    let svc = CypherServiceImpl::from_executor(group.executor().stopping_at(Arc::clone(&stop)));
+    let mut write = cypher_request("CREATE (n:Late {v: $v}) RETURN n.v AS v");
+    write.get_mut().parameters.insert(
+        "v".to_string(),
+        common::PropertyValue {
+            value: Some(common::property_value::Value::IntValue(7)),
+        },
+    );
+    let mut written = tokio::spawn(async move { svc.execute_cypher(write).await });
+
+    // Admitted once the member applied its term, and stopped before it runs.
+    group.let_apply();
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while stop.reached.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the write is admitted");
+    group.elect_again(&["CREATE (:Before {k: 2})"]).await;
+    stop.open();
+
+    let early = tokio::time::timeout(Duration::from_millis(500), &mut written).await;
+    assert!(early.is_err(), "nothing it waits for has come: {early:?}");
+    group.database_is_free().await;
+
+    group.let_apply();
+    let answer = tokio::time::timeout(Duration::from_secs(60), written)
+        .await
+        .expect("the write is answered")
+        .expect("the write's task")
+        .expect("the write lands")
+        .into_inner();
+    assert_eq!(
+        answer.rows[0].values[0].value,
+        Some(common::property_value::Value::IntValue(7)),
+        "with its own argument"
+    );
+    assert_eq!(
+        stop.reached.load(Ordering::SeqCst),
+        2,
+        "it ran once in each term it was admitted in"
+    );
+    group.close("Late", 1).await;
+}
+
 // --- interactive transactions, as a session runs them over this service ---
 //
 // Transactions run on a session, whose engine takes the same statement path

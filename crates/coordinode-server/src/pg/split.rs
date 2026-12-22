@@ -56,6 +56,26 @@ fn push<'q>(statements: &mut Vec<&'q str>, text: &'q str) {
 
 /// Whether `text` holds nothing but blanks and comments.
 fn only_comments(text: &str) -> bool {
+    past_comments(text).is_empty()
+}
+
+/// The words of `statement` a comment does not hold, as far as the first
+/// character that is no word's: its verb, and what the verb is about.
+pub(crate) fn leading_words(statement: &str) -> impl Iterator<Item = &str> {
+    let mut rest = statement;
+    std::iter::from_fn(move || {
+        let text = past_comments(rest);
+        let end = text
+            .find(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .unwrap_or(text.len());
+        let (word, after) = text.split_at(end);
+        rest = after;
+        (!word.is_empty()).then_some(word)
+    })
+}
+
+/// `text` from the first byte that is neither blank nor a comment's.
+fn past_comments(text: &str) -> &str {
     let bytes = text.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
@@ -68,10 +88,12 @@ fn only_comments(text: &str) -> bool {
                     .map_or(bytes.len(), |end| i + end + 1);
             }
             b'/' if bytes.get(i + 1) == Some(&b'*') => i = past_block_comment(bytes, i + 2),
-            _ => return false,
+            _ => break,
         }
     }
-    true
+    // Stopped at the end, or before a byte that starts a character: every
+    // byte passed was ASCII or inside a comment closed by an ASCII one.
+    &text[i..]
 }
 
 /// The index past the quote closing a string or identifier opened before

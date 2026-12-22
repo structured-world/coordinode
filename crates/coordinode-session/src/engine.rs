@@ -99,13 +99,14 @@ pub struct StatementCall {
     note = "a `CursorEngine` returns one from `prepare`"
 )]
 pub trait PreparedStatement: Send {
-    /// Run the statement, or start paging it, and return its cursor.
+    /// Run the statement, or start paging it, and return its cursor; one
+    /// that must be admitted again is handed back with nothing of it done.
     /// Blocking: a write commits here.
     ///
     /// # Errors
     ///
     /// What the statement failed with.
-    fn open(self: Box<Self>) -> Result<Box<dyn QueryCursor>, EngineError>;
+    fn open(self: Box<Self>) -> Result<Opening, EngineError>;
 
     /// Whether [`open`](Self::open) is called on the task that admitted the
     /// statement rather than on the blocking pool: it has its cursor already,
@@ -123,17 +124,22 @@ pub trait PreparedStatement: Send {
     ///
     /// What the statement failed with.
     fn open_in_place(self: Box<Self>) -> Result<Opening, EngineError> {
-        self.open().map(Opening::Opened)
+        self.open()
     }
 }
 
-/// What opening a statement in place came to.
+/// What opening a statement came to.
 pub enum Opening {
     /// Its cursor.
     Opened(Box<dyn QueryCursor>),
     /// The rest of it, which work the place does not bound left to open on
     /// the blocking pool.
     Rest(Box<dyn PreparedStatement>),
+    /// The statement itself, nothing of it done, because what it was
+    /// admitted under ended before it ran. The session gives it to
+    /// [`CursorEngine::prepare`] once more, in the slot it holds and with
+    /// the end of its time it had.
+    AdmitAgain(Box<StatementCall>),
 }
 
 /// What [`CursorEngine::prepare`] returns when it admits a statement itself.

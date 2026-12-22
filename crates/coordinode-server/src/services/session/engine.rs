@@ -24,7 +24,8 @@ use coordinode_core::txn::operation::OperationDescriptor;
 use coordinode_core::txn::read_concern::Readiness;
 use coordinode_core::txn::transaction::CommitReceipt;
 use coordinode_embed::db::{
-    CommitOptions, RollbackOptions, SessionSetting, StatementOptions, TransactionOptions,
+    AdmittedRun, CommitOptions, RollbackOptions, SessionSetting, StatementOptions,
+    TransactionOptions,
 };
 use coordinode_embed::{Database, DatabaseError};
 use coordinode_query::advisor::source::{self, SourceContext, grpc_keys};
@@ -397,12 +398,28 @@ impl CursorEngine for DatabaseCursorEngine {
 
         let start = Instant::now();
         let requested = requested(settings, cancel, operation, deadline);
-        let (admission, writes) = self.admit(query, &requested)?;
-        match self.run_admission(
-            query, params, source, &requested, admission, writes, cancel, start, false,
-        )? {
-            Opening::Opened(cursor) => Ok(cursor),
-            Opening::Rest(rest) => rest.open(),
+        let mut params = params;
+        loop {
+            let (admission, writes) = self.admit(query, &requested)?;
+            match self.run_admission(
+                query,
+                params,
+                source.clone(),
+                &requested,
+                admission,
+                writes,
+                cancel,
+                start,
+                false,
+            )? {
+                AdmittedRun::Done(Opening::Opened(cursor)) => return Ok(cursor),
+                AdmittedRun::Done(Opening::Rest(_) | Opening::AdmitAgain(_)) => {
+                    return Err(EngineError::internal(
+                        "a statement run whole was left with a rest",
+                    ));
+                }
+                AdmittedRun::AdmitAgain(back) => params = back,
+            }
         }
     }
 
@@ -736,7 +753,8 @@ impl CursorEngine for DatabaseCursorEngine {
 impl DatabaseCursorEngine {
     /// Run an autonomous statement as `admission` says: here, as admitted, or
     /// at the leader it names. `writes` is whether it writes, as its plan
-    /// said when it was checked.
+    /// said when it was checked. One that must be admitted again comes back
+    /// with its parameters. Only a first `step` may leave a rest.
     #[allow(clippy::too_many_arguments)]
     fn run_admission(
         &self,
@@ -749,14 +767,15 @@ impl DatabaseCursorEngine {
         cancel: &coordinode_core::budget::CancelFlag,
         start: Instant,
         step: bool,
-    ) -> Result<Opening, EngineError> {
+    ) -> Result<AdmittedRun<Opening, Option<HashMap<String, Value>>>, EngineError> {
+        let opened = |cursor| AdmittedRun::Done(Opening::Opened(cursor));
         let admitted = match admission {
             Admission::Run(admitted) => admitted,
             Admission::Forward(leader_id) => {
                 let statement = self.autonomous(query, params, requested, source);
                 return self
                     .routed(leader_id, statement, cancel, !writes)
-                    .map(Opening::Opened);
+                    .map(opened);
             }
             // A read this member is behind for goes once to where its
             // preference permits; proven not sent, it is served here with
@@ -778,7 +797,7 @@ impl DatabaseCursorEngine {
                 });
                 match routed {
                     Ok(rows) => {
-                        return Ok(Opening::Opened(Box::new(RoutedCursor {
+                        return Ok(opened(Box::new(RoutedCursor {
                             rows,
                             cancel: cancel.clone(),
                             led: true,
@@ -832,7 +851,7 @@ impl DatabaseCursorEngine {
             // client asks for them.
             self.executor
                 .observe_query(crate::services::statement::QueryKind::Read, start);
-            return Ok(Opening::Opened(Box::new(cursor)));
+            return Ok(opened(Box::new(cursor)));
         }
 
         // A write that reaches a follower is refused by consensus and goes to
@@ -850,17 +869,19 @@ impl DatabaseCursorEngine {
                 .executor
                 .first_step(query, params, source.as_ref(), &admitted)
             {
-                Ok(coordinode_embed::db::FirstStep::Done(result)) => Ok(result),
+                Ok(coordinode_embed::db::FirstStep::Done(result)) => Ok(AdmittedRun::Done(result)),
                 Ok(coordinode_embed::db::FirstStep::Rest(rest)) => {
-                    return Ok(Opening::Rest(Box::new(RestOfStatement {
-                        executor: self.executor.clone(),
-                        query: query.to_owned(),
-                        rest,
-                        admitted,
-                        fenced,
-                        writes,
-                        start,
-                    })));
+                    return Ok(AdmittedRun::Done(Opening::Rest(Box::new(
+                        RestOfStatement {
+                            executor: self.executor.clone(),
+                            query: query.to_owned(),
+                            rest,
+                            admitted,
+                            fenced,
+                            writes,
+                            start,
+                        },
+                    ))));
                 }
                 Err(e) => Err(e),
             }
@@ -869,18 +890,19 @@ impl DatabaseCursorEngine {
                 .execute(query, params, source.as_ref(), &admitted)
         };
         let result = match ran {
-            Ok(result) => result,
+            Ok(AdmittedRun::Done(result)) => result,
+            Ok(AdmittedRun::AdmitAgain(params)) => return Ok(AdmittedRun::AdmitAgain(params)),
             Err(e) => match (leader_hint(&e), retry) {
                 (Some(leader_id), Some(params)) => {
                     let statement = self.autonomous(query, params, requested, source);
                     return self
                         .routed(leader_id, statement, cancel, !writes)
-                        .map(Opening::Opened);
+                        .map(opened);
                 }
                 _ => return Err(engine_error(e)),
             },
         };
-        Ok(Opening::Opened(materialized(
+        Ok(opened(materialized(
             &result, &admitted, fenced, writes, start,
         )))
     }
@@ -1000,7 +1022,7 @@ struct RestOfStatement {
 }
 
 impl PreparedStatement for RestOfStatement {
-    fn open(self: Box<Self>) -> Result<Box<dyn QueryCursor>, EngineError> {
+    fn open(self: Box<Self>) -> Result<Opening, EngineError> {
         let Self {
             executor,
             query,
@@ -1013,7 +1035,9 @@ impl PreparedStatement for RestOfStatement {
         let result = executor
             .run_rest(&query, *rest, &admitted)
             .map_err(engine_error)?;
-        Ok(materialized(&result, &admitted, fenced, writes, start))
+        Ok(Opening::Opened(materialized(
+            &result, &admitted, fenced, writes, start,
+        )))
     }
 }
 
@@ -1021,8 +1045,8 @@ impl PreparedStatement for RestOfStatement {
 struct Opened(Box<dyn QueryCursor>);
 
 impl PreparedStatement for Opened {
-    fn open(self: Box<Self>) -> Result<Box<dyn QueryCursor>, EngineError> {
-        Ok(self.0)
+    fn open(self: Box<Self>) -> Result<Opening, EngineError> {
+        Ok(Opening::Opened(self.0))
     }
 
     /// Nothing is left to run: the cursor is handed over where it is.
@@ -1044,11 +1068,8 @@ struct Fenced {
 }
 
 impl PreparedStatement for Fenced {
-    fn open(self: Box<Self>) -> Result<Box<dyn QueryCursor>, EngineError> {
-        match self.run(false)? {
-            Opening::Opened(cursor) => Ok(cursor),
-            Opening::Rest(rest) => rest.open(),
-        }
+    fn open(self: Box<Self>) -> Result<Opening, EngineError> {
+        self.run(false)
     }
 
     /// A read shaped as an exact index read, admitted to run here, as the
@@ -1072,28 +1093,38 @@ impl PreparedStatement for Fenced {
 
 impl Fenced {
     /// Run what the fence decided: here as a first step when `step`, here
-    /// whole, or where the fence sent it.
+    /// whole, or where the fence sent it. One that must be admitted again
+    /// is handed back to the session whole.
     fn run(self: Box<Self>, step: bool) -> Result<Opening, EngineError> {
         let Self {
             engine,
-            call,
+            mut call,
             requested,
             admission,
             writes,
             start,
         } = *self;
-        let params = (!call.params.is_empty()).then_some(call.params);
+        let params = std::mem::take(&mut call.params);
+        let params = (!params.is_empty()).then_some(params);
         let source = call.source.as_deref().and_then(source_context);
-        engine.run_admission(
-            &call.query,
-            params,
-            source,
-            &requested,
-            admission,
-            writes,
-            &call.cancel,
-            start,
-            step,
+        Ok(
+            match engine.run_admission(
+                &call.query,
+                params,
+                source,
+                &requested,
+                admission,
+                writes,
+                &call.cancel,
+                start,
+                step,
+            )? {
+                AdmittedRun::Done(opening) => opening,
+                AdmittedRun::AdmitAgain(params) => {
+                    call.params = params.unwrap_or_default();
+                    Opening::AdmitAgain(Box::new(call))
+                }
+            },
         )
     }
 
@@ -1114,18 +1145,20 @@ struct Waited {
 }
 
 impl PreparedStatement for Waited {
-    fn open(self: Box<Self>) -> Result<Box<dyn QueryCursor>, EngineError> {
+    fn open(self: Box<Self>) -> Result<Opening, EngineError> {
         let Self { engine, call } = *self;
-        engine.open_cursor(
-            &call.query,
-            call.params,
-            call.transaction.as_ref(),
-            &call.settings,
-            call.source.as_deref(),
-            call.operation.as_ref(),
-            &call.cancel,
-            call.until,
-        )
+        engine
+            .open_cursor(
+                &call.query,
+                call.params,
+                call.transaction.as_ref(),
+                &call.settings,
+                call.source.as_deref(),
+                call.operation.as_ref(),
+                &call.cancel,
+                call.until,
+            )
+            .map(Opening::Opened)
     }
 }
 

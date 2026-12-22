@@ -64,13 +64,14 @@ pub mod vector_worker;
 pub use coordinode_core::txn::transaction::CommitReceipt;
 pub use coordinode_query::executor::runner::CatalogObject;
 pub use db::{
-    AccessChange, AccessRefusal, ActingContext, AfterCommitDispatchReport, CallPurpose,
-    CatalogOptions, ConstraintDeclaration, DEFAULT_VECTOR_BUILD_WAIT, Database, DatabaseError,
-    Disposition, EdgeTypeDeclaration, GranteeName, Intent, LabelConstraint, LabelDeclaration,
-    MAX_SCHEMA_PACKAGE_DECLARATIONS, MissingRight, NamespaceRole, PackageConstraint, PeerFailure,
-    Principal, PrincipalId, PublishOptions, PublishedObject, ReadFenceFailure, Readiness,
-    ResumedIndexBuilds, SchemaPackage, SchemaPublication, SchemaReadiness, StatementTraits,
-    StorageFailure, TransactionEnd, TransactionId, TransactionOptions, TriggerDispatchConfig,
+    AccessChange, AccessRefusal, ActingContext, AdmittedRun, AfterCommitDispatchReport,
+    CallPurpose, CatalogOptions, ConstraintDeclaration, DEFAULT_VECTOR_BUILD_WAIT, Database,
+    DatabaseError, Disposition, EdgeTypeDeclaration, GranteeName, Intent, LabelConstraint,
+    LabelDeclaration, MAX_SCHEMA_PACKAGE_DECLARATIONS, MissingRight, NamespaceRole,
+    PackageConstraint, PeerFailure, Principal, PrincipalId, PublishOptions, PublishedObject,
+    ReadFenceFailure, Readiness, ResumedIndexBuilds, SchemaPackage, SchemaPublication,
+    SchemaReadiness, StatementTraits, StorageFailure, TransactionEnd, TransactionId,
+    TransactionOptions, TriggerDispatchConfig,
 };
 #[cfg(feature = "tenancy")]
 pub use db::{DeploymentAdmin, GrantView, RoleView};

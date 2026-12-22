@@ -3327,7 +3327,8 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for WaitsForTerm {
         if event.metadata().target() == "coordinode_embed::db"
             && event.metadata().fields().field("term").is_some()
         {
-            // A test that has ended listens no more.
+            // Each statement that waits is given a test's receiver that
+            // outlives it.
             self.0.send(()).expect("the test listens");
         }
     }
@@ -3449,6 +3450,165 @@ async fn a_write_on_a_leader_yet_to_apply_its_term_waits_for_it() {
             .await
             .expect("join")
             .expect("the statement runs once the term applies");
+        for member in &members {
+            wait_until("one increment over the last write, everywhere", || {
+                value(member) == Some(Value::Int(6))
+            })
+            .await;
+        }
+        for m in members.into_iter().rev() {
+            m.shutdown().await.unwrap();
+        }
+    })
+    .await;
+    assert!(result.is_ok(), "TIMED OUT");
+}
+
+/// A command entering through a member just elected, whose applies are held
+/// at the leader before it, waits without keeping the database. It ends with
+/// its own deadline or cancellation. Once the member leads no more, with its
+/// applies still held, a command free to run anywhere runs at the new leader,
+/// once, or is refused having run nowhere when no leader is known yet, and
+/// one kept to this member is refused.
+/// Bug prevented: the command waited with the database locked for an apply
+/// that a member without the lead never reaches.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_command_waiting_on_a_new_leader_is_routed_once_it_leads_no_more() {
+    use coordinode_core::budget::BudgetStop;
+
+    const INCREMENT: &str = "MATCH (n:Item {k: 1}) SET n.v = n.v + 1";
+    let value = |member: &ReplicatedDatabase| {
+        member
+            .database()
+            .read()
+            .execute_cypher_shared(
+                "MATCH (n:Item {k: 1}) RETURN n.v AS v",
+                None,
+                None,
+                None,
+                None,
+            )
+            .ok()
+            .and_then(|read| read.rows.first().and_then(|row| row.get("v").cloned()))
+    };
+    let result = tokio::time::timeout(TEST_TIMEOUT, async {
+        let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+        let (members, _ports) = group(&dirs, None).await;
+        followers_reach_the_leader(&members).await;
+        members[0]
+            .execute(Statement::new("CREATE (:Item {k: 1, v: 1})"))
+            .await
+            .expect("the node");
+        for member in &members {
+            wait_until("every member holds the node", || {
+                value(member) == Some(Value::Int(1))
+            })
+            .await;
+        }
+        let next = &members[1];
+        let node = next.member().node();
+        let (reached, release) = node.pause_apply_at(node.applied_index() + 1);
+        for write in [
+            "MATCH (n:Item {k: 1}) SET n.v = 4",
+            "MATCH (n:Item {k: 1}) SET n.v = 5",
+        ] {
+            members[0]
+                .execute(Statement::new(write))
+                .await
+                .expect("a write of the first leader");
+        }
+        reached.await.expect("the applies stopped");
+        members[0]
+            .transfer_leadership(2)
+            .await
+            .expect("hand the lead over");
+        wait_until("the next member leads", || next.leader() == Some(2)).await;
+
+        let timed = next
+            .execute(Statement {
+                requested: Requested {
+                    deadline: Some(Instant::now() + Duration::from_millis(500)),
+                    ..Requested::default()
+                },
+                ..Statement::new(INCREMENT)
+            })
+            .await;
+        assert!(
+            matches!(timed, Err(DatabaseError::Budget(BudgetStop::Deadline))),
+            "the command ends with its own deadline: {timed:?}"
+        );
+
+        let cancel = CancelFlag::new();
+        let cancelled = next.execute(Statement {
+            requested: Requested {
+                cancel: Some(cancel.clone()),
+                ..Requested::default()
+            },
+            ..Statement::new(INCREMENT)
+        });
+        let anywhere = next.execute(Statement::new(INCREMENT));
+        let kept_here = next.execute(Statement {
+            placement: Placement::LeaderLocal,
+            ..Statement::new(INCREMENT)
+        });
+        // Boxed, so awaiting each to its end gives the members back.
+        let mut cancelled = Box::pin(cancelled);
+        let mut commands = Box::pin(async { tokio::join!(anywhere, kept_here) });
+        let early = tokio::time::timeout(Duration::from_millis(500), async {
+            tokio::select! {
+                _ = cancelled.as_mut() => "the one to be cancelled",
+                _ = commands.as_mut() => "the others",
+            }
+        })
+        .await;
+        assert!(early.is_err(), "nothing they wait for has come: {early:?}");
+        wait_until("the database is free while they wait", || {
+            next.database().try_write().is_some()
+        })
+        .await;
+
+        cancel.cancel();
+        let cancelled = cancelled.await;
+        assert!(
+            matches!(cancelled, Err(DatabaseError::Budget(BudgetStop::Cancelled))),
+            "the command ends with its cancellation: {cancelled:?}"
+        );
+
+        let handed_back = async {
+            node.raft()
+                .trigger()
+                .transfer_leader(1)
+                .await
+                .expect("hand the lead back");
+        };
+        let ((), (anywhere, kept_here)) = tokio::join!(handed_back, commands);
+        assert!(
+            matches!(kept_here, Err(DatabaseError::NotLeader { leader_id } ) if leader_id != Some(2)),
+            "refused before it ran: {kept_here:?}"
+        );
+        match anywhere {
+            // The member knew the new leader: this command ran there, and is
+            // the one increment counted below.
+            Ok(routed) => assert_eq!(routed.forwarded_to, Some(1)),
+            // Between two leaderships the member knew no leader, and no
+            // command waits for an election: this one ran nowhere. A command
+            // of its own, given once a leader is known, is the one increment.
+            Err(DatabaseError::NotLeader { leader_id: None }) => {
+                wait_until("the first member leads again", || next.leader() == Some(1)).await;
+                assert_eq!(
+                    value(&members[0]),
+                    Some(Value::Int(5)),
+                    "the refused command ran nowhere"
+                );
+                let later = next
+                    .execute(Statement::new(INCREMENT))
+                    .await
+                    .expect("a later command runs at the new leader");
+                assert_eq!(later.forwarded_to, Some(1));
+            }
+            other => panic!("neither run at the new leader nor refused: {other:?}"),
+        }
+        drop(release);
         for member in &members {
             wait_until("one increment over the last write, everywhere", || {
                 value(member) == Some(Value::Int(6))

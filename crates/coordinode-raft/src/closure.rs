@@ -47,7 +47,9 @@ pub const LEADER_READY_WAIT: Duration = Duration::from_secs(5);
 /// very leadership (term and node), so every entry of an earlier leadership
 /// that will ever commit is applied here. Read from a single report, so the
 /// identity is the one that was ready, never a later election's.
-fn ready_leadership(metrics: &openraft::RaftMetrics<TypeConfig>) -> Option<CommittedLeaderId> {
+pub(crate) fn ready_leadership(
+    metrics: &openraft::RaftMetrics<TypeConfig>,
+) -> Option<CommittedLeaderId> {
     let leader = metrics.vote.leader_id;
     let ready = metrics.vote.is_committed()
         && leader.node_id == metrics.id

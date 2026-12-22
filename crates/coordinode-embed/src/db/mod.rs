@@ -4,6 +4,7 @@
 //! `replication` module lets an embedding host run a member of a replicated
 //! group and transition an existing local store into that mode.
 
+use std::collections::HashMap;
 use std::ops::ControlFlow;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -362,6 +363,40 @@ enum Attempt {
     ),
     /// A first step stopped; the rest goes on from this.
     Stopped(Box<RestState>),
+    /// It proposed nothing and may run again once this member, leading, has
+    /// applied what the leaders before it committed. Only for a run that
+    /// [hands such a statement back](HandBack::UnappliedTerm).
+    UnappliedTerm,
+}
+
+/// A statement's bound parameters by name; `None` when it has none.
+type Parameters = Option<HashMap<String, coordinode_core::graph::types::Value>>;
+
+/// What a run may hand back in place of an answer, for its caller to carry
+/// on without the database locked.
+enum HandBack<'h> {
+    /// Nothing: the statement runs to its end here, its waits included.
+    Nothing,
+    /// The rest of a statement run as a
+    /// [first step](coordinode_query::executor::runner::StatementStep::First),
+    /// when it stops before work the step does not bound.
+    FirstStep(&'h mut Option<Box<StatementRest>>),
+    /// The parameters of a statement that must wait until this member has
+    /// applied what the leaders before it committed: it proposed nothing.
+    UnappliedTerm(&'h mut Option<Parameters>),
+}
+
+/// What running a statement its caller admitted came to.
+#[derive(Debug)]
+pub enum AdmittedRun<T, I = ()> {
+    /// It ran.
+    Done(T),
+    /// The lead changed between its admission and its commit, and this
+    /// member leads without having applied what the leaders before it
+    /// committed. Nothing of the statement was proposed. Its caller unlocks
+    /// the database, admits the statement again (which waits for that apply)
+    /// and runs it with the input handed back.
+    AdmitAgain(I),
 }
 
 /// What every attempt of one statement runs with.
@@ -378,6 +413,9 @@ struct StatementRun<'r> {
     reexecutable: bool,
     /// The statement runs as a first step, which can stop.
     first_step: bool,
+    /// One that must wait for this member to apply the terms before its own
+    /// goes back to its caller instead of waiting here.
+    waits_at_caller: bool,
 }
 
 /// The view one attempt of a statement reads.
@@ -816,6 +854,22 @@ impl From<coordinode_query::frontend::ParsedQuery> for CachedPlan {
             writes: parsed.writes,
             point,
         }
+    }
+}
+
+/// A SQL statement parsed and lowered once, from [`Database::prepare_sql`],
+/// to be asked about and then run on that same plan.
+#[derive(Debug, Clone)]
+pub struct PreparedSql {
+    cached: Arc<CachedPlan>,
+    writes: bool,
+}
+
+impl PreparedSql {
+    /// Whether the statement writes, as its plan says before it runs. One
+    /// that does not answers with rows.
+    pub fn writes(&self) -> bool {
+        self.writes
     }
 }
 
@@ -2538,42 +2592,74 @@ impl Database {
     ///
     /// SQL is parsed and lowered natively into the same neutral `LogicalPlan`
     /// as Cypher via the [`SqlFrontend`](coordinode_query::sql::SqlFrontend),
-    /// then run through the identical dialect-agnostic execute path. The lowered
-    /// plan is seeded into the plan cache so that shared path picks it up
-    /// instead of cypher-parsing the text.
+    /// then run through the identical dialect-agnostic execute path.
     pub fn execute_sql(&mut self, query: &str) -> Result<Vec<Row>, DatabaseError> {
         let deadline = self.statement_deadline(Instant::now(), None, None);
-        self.execute_sql_within(query, deadline)
+        let prepared = self.prepare_sql(query)?;
+        self.run_sql(&prepared, deadline, HandBack::Nothing)
     }
 
-    /// [`Self::execute_sql`] ending at `deadline`, whatever the database's
-    /// own statement timeout: the caller resolved the statement's time.
+    /// Parse and lower `query`, or find it already lowered: what a server
+    /// needs to know of a statement before it runs it with
+    /// [`Self::execute_admitted_sql`].
+    ///
+    /// # Errors
+    ///
+    /// The text is not a statement the SQL frontend reads.
+    pub fn prepare_sql(&self, query: &str) -> Result<PreparedSql, DatabaseError> {
+        use coordinode_query::frontend::QueryFrontend;
+        let cached = match self.plan_cache.get(query) {
+            Some(cached) => cached,
+            None => {
+                let parsed = coordinode_query::sql::SqlFrontend::new().parse(query)?;
+                let cached = Arc::new(CachedPlan::from(parsed));
+                self.plan_cache.put(query.to_string(), Arc::clone(&cached));
+                cached
+            }
+        };
+        let writes = cached
+            .writes
+            .resolve(&|name| self.procedures().writes(name));
+        Ok(PreparedSql { cached, writes })
+    }
+
+    /// Run `statement` for a server that admitted it: it ends at `deadline`,
+    /// whatever the database's own statement timeout.
     ///
     /// # Errors
     ///
     /// As [`Self::execute_sql`]; [`DatabaseError::Budget`] once the deadline
     /// passes.
-    pub fn execute_sql_within(
+    pub fn execute_admitted_sql(
         &mut self,
-        query: &str,
+        statement: &PreparedSql,
         deadline: Option<Instant>,
+    ) -> Result<AdmittedRun<Vec<Row>>, DatabaseError> {
+        let mut unapplied = None;
+        let rows = self.run_sql(statement, deadline, HandBack::UnappliedTerm(&mut unapplied))?;
+        Ok(match unapplied {
+            Some(_) => AdmittedRun::AdmitAgain(()),
+            None => AdmittedRun::Done(rows),
+        })
+    }
+
+    fn run_sql(
+        &mut self,
+        statement: &PreparedSql,
+        deadline: Option<Instant>,
+        hand_back: HandBack<'_>,
     ) -> Result<Vec<Row>, DatabaseError> {
-        use coordinode_query::frontend::QueryFrontend;
-        // Parsed once per text: a repeat finds the lowered plan cached.
-        if self.plan_cache.get(query).is_none() {
-            let parsed = coordinode_query::sql::SqlFrontend::new().parse(query)?;
-            self.plan_cache
-                .put(query.to_string(), Arc::new(CachedPlan::from(parsed)));
-        }
         let mut session = self.capture_session();
         session.budget = statement_budget(self.query_memory_limit, deadline, None);
-        self.execute_cypher_impl(
-            query,
+        self.run_cached(
+            &statement.cached,
             Advice::Record(None),
             None,
             &session,
             TxnMode::AutoCommit,
             &mut None,
+            None,
+            hand_back,
         )
         .map(|(rows, _, _)| rows)
     }
@@ -3332,7 +3418,40 @@ impl Database {
         source: Option<&SourceContext>,
         options: &StatementOptions,
     ) -> Result<CypherResult, DatabaseError> {
-        self.shared_statement(query, params, source, options, None, None)
+        self.shared_statement(query, params, source, options, None, HandBack::Nothing)
+    }
+
+    /// [`Self::execute_cypher_shared_with`] for a caller that admitted the
+    /// statement and can admit it again: where the statement would wait for
+    /// this member to apply what the leaders before it committed, it goes
+    /// back with its parameters, so that wait keeps no database locked.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::execute_cypher_shared_with`].
+    pub fn execute_admitted_cypher(
+        &self,
+        query: &str,
+        params: Option<HashMap<String, coordinode_core::graph::types::Value>>,
+        source: Option<&SourceContext>,
+        options: &StatementOptions,
+    ) -> Result<
+        AdmittedRun<CypherResult, Option<HashMap<String, coordinode_core::graph::types::Value>>>,
+        DatabaseError,
+    > {
+        let mut unapplied = None;
+        let result = self.shared_statement(
+            query,
+            params,
+            source,
+            options,
+            None,
+            HandBack::UnappliedTerm(&mut unapplied),
+        )?;
+        Ok(match unapplied {
+            Some(params) => AdmittedRun::AdmitAgain(params),
+            None => AdmittedRun::Done(result),
+        })
     }
 
     /// [`Self::execute_cypher_shared_with`] run as a first step, for a caller
@@ -3355,8 +3474,14 @@ impl Database {
         options: &StatementOptions,
     ) -> Result<FirstStep, DatabaseError> {
         let mut stopped = None;
-        let result =
-            self.shared_statement(query, params, source, options, None, Some(&mut stopped))?;
+        let result = self.shared_statement(
+            query,
+            params,
+            source,
+            options,
+            None,
+            HandBack::FirstStep(&mut stopped),
+        )?;
         Ok(match stopped {
             Some(rest) => FirstStep::Rest(rest),
             None => FirstStep::Done(result),
@@ -3398,7 +3523,7 @@ impl Database {
             TxnMode::Rest(Box::new(rest)),
             &mut None,
             None,
-            None,
+            HandBack::Nothing,
         )
         .map(|(rows, write_stats, _)| CypherResult { rows, write_stats })
     }
@@ -3420,8 +3545,14 @@ impl Database {
         options: &StatementOptions,
     ) -> Result<(CypherResult, ReadHold), DatabaseError> {
         let mut hold = ReadHold::default();
-        let result =
-            self.shared_statement(query, params, source, options, Some(&mut hold), None)?;
+        let result = self.shared_statement(
+            query,
+            params,
+            source,
+            options,
+            Some(&mut hold),
+            HandBack::Nothing,
+        )?;
         Ok((result, hold))
     }
 
@@ -3432,7 +3563,7 @@ impl Database {
         source: Option<&SourceContext>,
         options: &StatementOptions,
         read_hold: Option<&mut ReadHold>,
-        stopped: Option<&mut Option<Box<StatementRest>>>,
+        hand_back: HandBack<'_>,
     ) -> Result<CypherResult, DatabaseError> {
         // A read protected until a commit needs a transaction to commit; an
         // autonomous statement commits itself and protects nothing beyond.
@@ -3484,7 +3615,7 @@ impl Database {
             TxnMode::AutoCommit,
             &mut None,
             read_hold,
-            stopped,
+            hand_back,
         )
         .map(|(rows, write_stats, _)| CypherResult { rows, write_stats })
     }
@@ -3817,12 +3948,13 @@ impl Database {
             txn_mode,
             scan_paging,
             None,
-            None,
+            HandBack::Nothing,
         )
     }
 
     /// [`Self::execute_cypher_impl`], handing the pin on the snapshot the
-    /// statement read to `read_hold` when one is given.
+    /// statement read to `read_hold` when one is given, and to its caller
+    /// what `hand_back` names.
     #[allow(clippy::too_many_arguments)]
     fn execute_cypher_held(
         &self,
@@ -3833,7 +3965,7 @@ impl Database {
         txn_mode: TxnMode,
         scan_paging: &mut Option<ScanPaging>,
         read_hold: Option<&mut ReadHold>,
-        stopped: Option<&mut Option<Box<StatementRest>>>,
+        hand_back: HandBack<'_>,
     ) -> Result<
         (
             Vec<Row>,
@@ -3848,9 +3980,41 @@ impl Database {
 
         // Plan cache fast path: same query string → reuse parsed AST,
         // canonical form, fingerprint, and unoptimized logical plan.
-        // Optimizer passes below still run on the cloned plan so they
-        // observe the current index registry / stats.
         let cached = self.cached_plan(query)?;
+        self.run_cached(
+            &cached,
+            advice,
+            params,
+            session,
+            txn_mode,
+            scan_paging,
+            read_hold,
+            hand_back,
+        )
+    }
+
+    /// Run a statement lowered earlier. The optimizer passes run on a copy
+    /// of its plan, so they observe the current index registry and
+    /// statistics.
+    #[allow(clippy::too_many_arguments)]
+    fn run_cached(
+        &self,
+        cached: &CachedPlan,
+        advice: Advice<'_>,
+        params: Parameters,
+        session: &QuerySession,
+        txn_mode: TxnMode,
+        scan_paging: &mut Option<ScanPaging>,
+        read_hold: Option<&mut ReadHold>,
+        hand_back: HandBack<'_>,
+    ) -> Result<
+        (
+            Vec<Row>,
+            WriteStats,
+            Option<coordinode_storage::engine::transaction::TransactionState>,
+        ),
+        DatabaseError,
+    > {
         // A point read reuses its optimized form while the index it was
         // chosen for still answers it; the parameters are bound on a copy.
         let kept = cached.point.as_ref().and_then(|slot| slot.read().clone());
@@ -3882,7 +4046,7 @@ impl Database {
             txn_mode,
             scan_paging,
             read_hold,
-            stopped,
+            hand_back,
         )
     }
 
@@ -3894,10 +4058,8 @@ impl Database {
     /// statement read, so its history stays readable after the statement
     /// returns, for as long as the caller keeps it.
     ///
-    /// `stopped`, when given, runs an auto-commit statement as a
-    /// [first step](coordinode_query::executor::runner::StatementStep::First):
-    /// one that stops before work the step does not bound returns no rows
-    /// and leaves its rest there.
+    /// An auto-commit statement that leaves something in the slot `hand_back`
+    /// names returns no rows: its caller carries it on.
     #[allow(clippy::too_many_arguments)]
     fn run_plan(
         &self,
@@ -3908,7 +4070,7 @@ impl Database {
         mut txn_mode: TxnMode,
         scan_paging: &mut Option<ScanPaging>,
         read_hold: Option<&mut ReadHold>,
-        stopped: Option<&mut Option<Box<StatementRest>>>,
+        hand_back: HandBack<'_>,
     ) -> Result<
         (
             Vec<Row>,
@@ -3977,7 +4139,7 @@ impl Database {
         // Only an auto-commit statement whose rows go back whole runs as a
         // first step: a cursor page or a held snapshot carries on with its
         // caller.
-        let first_step = stopped.is_some()
+        let first_step = matches!(hand_back, HandBack::FirstStep(_))
             && matches!(txn_mode, TxnMode::AutoCommit)
             && scan_paging.is_none()
             && read_hold.is_none();
@@ -3998,6 +4160,7 @@ impl Database {
             causal_after_ts,
             reexecutable,
             first_step,
+            waits_at_caller: matches!(hand_back, HandBack::UnappliedTerm(_)),
         };
         let attempted = self.run_attempts(&run, txn_mode, scan_paging, read_hold)?;
         let (results, write_stats, out_state, duration_us) = match attempted {
@@ -4009,7 +4172,7 @@ impl Database {
                 // The rest runs the plan bound here and is recorded once, when
                 // it has run.
                 rest.advised = advised;
-                if let Some(slot) = stopped {
+                if let HandBack::FirstStep(slot) = hand_back {
                     *slot = Some(Box::new(StatementRest {
                         plan,
                         canonical: canonical.to_owned(),
@@ -4019,6 +4182,12 @@ impl Database {
                         session: session.clone(),
                         rest: *rest,
                     }));
+                }
+                return Ok((Vec::new(), WriteStats::default(), None));
+            }
+            Attempt::UnappliedTerm => {
+                if let HandBack::UnappliedTerm(slot) = hand_back {
+                    *slot = Some(params);
                 }
                 return Ok((Vec::new(), WriteStats::default(), None));
             }
@@ -4161,7 +4330,8 @@ impl Database {
     /// A statement refused only because this member, leading, has not applied
     /// what the leaders before it committed meets no contention: it waits for
     /// that and runs again, and the run counts against no limit. Each such
-    /// wait is for a term later than the last, so none repeats.
+    /// wait is for a term later than the last, so none repeats. A caller that
+    /// waits for it with the database unlocked gets the statement back.
     fn run_attempts(
         &self,
         run: &StatementRun<'_>,
@@ -4192,6 +4362,9 @@ impl Database {
                     coordinode_storage::stage_timing::record("embed.retry", retrying);
                     backoff *= 2;
                     attempt += 1;
+                }
+                Ok(ControlFlow::Continue(_)) if run.waits_at_caller => {
+                    return Ok(Attempt::UnappliedTerm);
                 }
                 Ok(ControlFlow::Continue(term)) => {
                     tracing::debug!(

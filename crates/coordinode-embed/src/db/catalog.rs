@@ -19,7 +19,7 @@ use coordinode_query::index::GenerationId;
 use coordinode_query::planner::logical::{LogicalOp, LogicalPlan};
 
 use super::package::Existing;
-use super::{Database, DatabaseError, QuerySession, Statement, TxnMode};
+use super::{AdmittedRun, Database, DatabaseError, HandBack, QuerySession, Statement, TxnMode};
 
 /// A constraint to create, as `CREATE CONSTRAINT` declares one.
 #[derive(Debug, Clone, PartialEq)]
@@ -332,29 +332,40 @@ impl Database {
         declaration: ConstraintDeclaration,
         options: &CatalogOptions,
     ) -> Result<LabelConstraint, DatabaseError> {
-        let ConstraintDeclaration {
-            name,
-            label,
-            properties,
-            kind,
-            if_not_exists,
-            wait,
-            on_duplicate_rename,
-            scope,
-        } = declaration;
+        let rows =
+            self.run_catalog_statement(options, create_operation(declaration), HandBack::Nothing)?;
+        self.created_constraint(&rows)
+    }
+
+    /// [`Self::create_constraint_with`] for a caller that admitted the change
+    /// and can admit it again, as [`Self::execute_admitted_cypher`] runs a
+    /// statement.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::create_constraint_with`].
+    pub fn create_admitted_constraint(
+        &self,
+        declaration: ConstraintDeclaration,
+        options: &CatalogOptions,
+    ) -> Result<AdmittedRun<LabelConstraint>, DatabaseError> {
+        let mut unapplied = None;
         let rows = self.run_catalog_statement(
             options,
-            LogicalOp::CreateConstraint {
-                name,
-                if_not_exists,
-                label,
-                properties,
-                kind,
-                wait,
-                on_duplicate_rename,
-                scope,
-            },
+            create_operation(declaration),
+            HandBack::UnappliedTerm(&mut unapplied),
         )?;
+        Ok(match unapplied {
+            Some(_) => AdmittedRun::AdmitAgain(()),
+            None => AdmittedRun::Done(self.created_constraint(&rows)?),
+        })
+    }
+
+    /// The constraint a creation that answered `rows` names.
+    fn created_constraint(
+        &self,
+        rows: &[coordinode_query::executor::row::Row],
+    ) -> Result<LabelConstraint, DatabaseError> {
         let created = rows
             .first()
             .and_then(|row| match row.get("constraint") {
@@ -397,19 +408,32 @@ impl Database {
         if_exists: bool,
         options: &CatalogOptions,
     ) -> Result<bool, DatabaseError> {
+        self.run_catalog_statement(options, drop_operation(name, if_exists), HandBack::Nothing)
+            .map(|rows| dropped(&rows))
+    }
+
+    /// [`Self::drop_constraint_with`] for a caller that admitted the change
+    /// and can admit it again, as [`Self::create_admitted_constraint`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::drop_constraint_with`].
+    pub fn drop_admitted_constraint(
+        &self,
+        name: &str,
+        if_exists: bool,
+        options: &CatalogOptions,
+    ) -> Result<AdmittedRun<bool>, DatabaseError> {
+        let mut unapplied = None;
         let rows = self.run_catalog_statement(
             options,
-            LogicalOp::DropConstraint {
-                name: name.to_string(),
-                if_exists,
-            },
+            drop_operation(name, if_exists),
+            HandBack::UnappliedTerm(&mut unapplied),
         )?;
-        Ok(rows.first().is_some_and(|row| {
-            matches!(
-                row.get("dropped"),
-                Some(coordinode_core::graph::types::Value::Bool(true))
-            )
-        }))
+        Ok(match unapplied {
+            Some(_) => AdmittedRun::AdmitAgain(()),
+            None => AdmittedRun::Done(dropped(&rows)),
+        })
     }
 
     /// Every constraint, ordered by name.
@@ -452,6 +476,7 @@ impl Database {
         &self,
         options: &CatalogOptions,
         root: LogicalOp,
+        hand_back: HandBack<'_>,
     ) -> Result<Vec<coordinode_query::executor::row::Row>, DatabaseError> {
         let actor = self.statement_principal(options.actor.as_ref())?;
         let plan = LogicalPlan {
@@ -491,10 +516,52 @@ impl Database {
             TxnMode::AutoCommit,
             &mut None,
             None,
-            None,
+            hand_back,
         )
         .map(|(rows, _, _)| rows)
     }
+}
+
+/// The operation `CREATE CONSTRAINT` runs for `declaration`.
+fn create_operation(declaration: ConstraintDeclaration) -> LogicalOp {
+    let ConstraintDeclaration {
+        name,
+        label,
+        properties,
+        kind,
+        if_not_exists,
+        wait,
+        on_duplicate_rename,
+        scope,
+    } = declaration;
+    LogicalOp::CreateConstraint {
+        name,
+        if_not_exists,
+        label,
+        properties,
+        kind,
+        wait,
+        on_duplicate_rename,
+        scope,
+    }
+}
+
+/// The operation `DROP CONSTRAINT` runs.
+fn drop_operation(name: &str, if_exists: bool) -> LogicalOp {
+    LogicalOp::DropConstraint {
+        name: name.to_string(),
+        if_exists,
+    }
+}
+
+/// Whether a `DROP CONSTRAINT` that answered `rows` dropped one.
+fn dropped(rows: &[coordinode_query::executor::row::Row]) -> bool {
+    rows.first().is_some_and(|row| {
+        matches!(
+            row.get("dropped"),
+            Some(coordinode_core::graph::types::Value::Bool(true))
+        )
+    })
 }
 
 /// The revision of the one object a single-object call published.

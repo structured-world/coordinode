@@ -528,9 +528,11 @@ impl Admitter {
         }
         // A write only the leader can take goes there before anything of it
         // runs here, whatever the read preference says: run here, it would be
-        // refused by consensus after doing all its work.
+        // refused by consensus after doing all its work. A member just
+        // elected waits here for what the leaders before it committed: a
+        // write that ran before that would be refused for its stale view.
         if checked.writes {
-            match node.current_leader() {
+            match ready_leader(node, checked.deadline, checked.cancel.as_ref()).await? {
                 Some(leader) if leader == node.node_id() => {}
                 Some(leader) if !already_forwarded => return Ok(Admission::Forward(leader)),
                 leader_id => return Err(DatabaseError::NotLeader { leader_id }),
@@ -1099,6 +1101,45 @@ impl WaitEnd {
     fn left(self) -> Duration {
         self.at.saturating_duration_since(Instant::now())
     }
+}
+
+/// Wait, holding no thread, until this member may run a write: it leads and
+/// has applied what the leaders before it committed. For a write that does
+/// not go through an [`Admitter`]; called before the database is locked.
+///
+/// # Errors
+///
+/// [`DatabaseError::NotLeader`], naming the leader this member knows, when it
+/// does not lead or stops leading meanwhile; [`DatabaseError::Budget`] once
+/// `deadline` passes or `cancel` is thrown.
+pub async fn await_write_authority(
+    node: &RaftNode,
+    deadline: Option<Instant>,
+    cancel: Option<&CancelFlag>,
+) -> Result<(), DatabaseError> {
+    match ready_leader(node, deadline, cancel).await? {
+        Some(leader) if leader == node.node_id() => Ok(()),
+        leader_id => Err(DatabaseError::NotLeader { leader_id }),
+    }
+}
+
+/// [`RaftNode::ready_leader`] within the operation's `deadline` and `cancel`.
+/// One that answers at once, as it does unless this member was just elected,
+/// sets no timer.
+async fn ready_leader(
+    node: &RaftNode,
+    deadline: Option<Instant>,
+    cancel: Option<&CancelFlag>,
+) -> Result<Option<u64>, DatabaseError> {
+    use core::future::{Future as _, poll_fn};
+    use core::task::Poll;
+
+    let mut leader = core::pin::pin!(node.ready_leader());
+    let at_once = poll_fn(|cx| Poll::Ready(leader.as_mut().poll(cx))).await;
+    if let Poll::Ready(leader) = at_once {
+        return Ok(leader);
+    }
+    within_deadline_and_cancel(deadline, cancel, leader).await
 }
 
 /// Run `step` until it ends, the operation's `deadline` passes or its `cancel`

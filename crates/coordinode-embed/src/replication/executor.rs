@@ -27,7 +27,7 @@ use super::routing::{
     RoutedStatement, RoutedStats, RoutedWait,
 };
 use crate::db::{
-    CommitOptions, CypherResult, RollbackOptions, StatementOptions, TransactionOptions,
+    AdmittedRun, CommitOptions, CypherResult, RollbackOptions, StatementOptions, TransactionOptions,
 };
 use crate::{Database, DatabaseError};
 
@@ -466,7 +466,8 @@ pub fn run_operation(
 }
 
 /// Run an admitted autonomous statement on `db`, acting for `actor`, and
-/// answer with its result.
+/// answer with its result, or hand back its parameters when it must be
+/// admitted again.
 ///
 /// # Errors
 ///
@@ -478,10 +479,14 @@ pub fn run_admitted(
     params: HashMap<String, Value>,
     source: Option<&coordinode_query::advisor::source::SourceContext>,
     admitted: &Admitted,
-) -> Result<RoutedAnswer, DatabaseError> {
+) -> Result<AdmittedRun<RoutedAnswer, HashMap<String, Value>>, DatabaseError> {
     let params = (!params.is_empty()).then_some(params);
-    let result = db.execute_cypher_shared_with(query, params, source, &acting(admitted, actor))?;
-    Ok(answer(&result, admitted))
+    Ok(
+        match db.execute_admitted_cypher(query, params, source, &acting(admitted, actor))? {
+            AdmittedRun::Done(result) => AdmittedRun::Done(answer(&result, admitted)),
+            AdmittedRun::AdmitAgain(params) => AdmittedRun::AdmitAgain(params.unwrap_or_default()),
+        },
+    )
 }
 
 /// The settings `admitted` runs under, acting for `actor`: every commit of
@@ -494,39 +499,65 @@ fn acting(admitted: &Admitted, actor: &ActingContext) -> StatementOptions {
     }
 }
 
-/// [`run_admitted`] writing its rows to `answer`: a read that pages is
-/// answered page by page ([`write_paged`]), any other statement runs to its
-/// end and its rows are written with the database unlocked.
+/// Run the routed autonomous `statement` this member admitted, writing its
+/// rows to `answer`: a read that pages is answered page by page
+/// ([`write_paged`]), any other statement runs to its end and its rows are
+/// written with the database unlocked. A statement that must be admitted
+/// again is handed back whole, with nothing written.
 ///
 /// # Errors
 ///
 /// What the statement failed with.
-pub fn write_admitted(
+fn write_admitted(
     database: &RwLock<Database>,
-    actor: &ActingContext,
-    query: &str,
-    params: HashMap<String, Value>,
-    source: Option<&coordinode_query::advisor::source::SourceContext>,
+    mut statement: RoutedStatement,
     admitted: &Admitted,
     answer: &mut AnswerWriter,
-) -> Result<RoutedStats, DatabaseError> {
+) -> Result<AdmittedRun<RoutedStats, RoutedStatement>, DatabaseError> {
+    let params = std::mem::take(&mut statement.params);
     let params = (!params.is_empty()).then_some(params);
+    let (actor, query) = (&statement.actor, statement.query.as_str());
+    let source = statement.source.as_ref();
     if database.read().keyset_pageable(query) {
-        return write_paged(database, actor, query, params, source, admitted, answer);
+        return write_paged(database, actor, query, params, source, admitted, answer)
+            .map(AdmittedRun::Done);
     }
-    let result = database.read().execute_cypher_shared_with(
-        query,
-        params,
-        source,
-        &acting(admitted, actor),
-    )?;
+    let ran =
+        database
+            .read()
+            .execute_admitted_cypher(query, params, source, &acting(admitted, actor))?;
+    let result = match ran {
+        AdmittedRun::Done(result) => result,
+        AdmittedRun::AdmitAgain(params) => {
+            statement.params = params.unwrap_or_default();
+            return Ok(AdmittedRun::AdmitAgain(statement));
+        }
+    };
     // A read's rows wait for the ingress no longer than its end. A write's
     // outcome reaches it whole.
     if !admitted.writes {
         answer.read_until(admitted.deadline);
     }
     write_rows(&result.rows, answer);
-    Ok(stats(&result.write_stats, admitted))
+    Ok(AdmittedRun::Done(stats(&result.write_stats, admitted)))
+}
+
+/// The admission of a statement routed here, which needs this member to lead
+/// and is never routed on: run here.
+///
+/// # Errors
+///
+/// [`DatabaseError::NotLeader`] naming the member it would go to.
+pub fn admitted_here(admission: Admission) -> Result<Box<Admitted>, DatabaseError> {
+    match admission {
+        Admission::Run(admitted) => Ok(admitted),
+        // An admission that may not route on never asks to.
+        Admission::Forward(leader) | Admission::ForwardRead(ReadForward { to: leader, .. }) => {
+            Err(DatabaseError::NotLeader {
+                leader_id: Some(leader),
+            })
+        }
+    }
 }
 
 /// Runs the commands other members route to an embedded member, on the path
@@ -569,32 +600,19 @@ impl CommandExecutor for MemberCommandExecutor {
                 deadline,
             );
         }
-        // A statement routed here needs this member to lead: it is fenced as
-        // such and never routed on.
         let requested = routed_requested(&statement, cancel, deadline);
-        let fenced =
-            match self
-                .runtime
-                .block_on(self.admitter.admit(&statement.query, &requested, true))?
-            {
-                Admission::Run(fenced) => fenced,
-                // An admission that may not route on never asks to.
-                Admission::Forward(leader)
-                | Admission::ForwardRead(ReadForward { to: leader, .. }) => {
-                    return Err(DatabaseError::NotLeader {
-                        leader_id: Some(leader),
-                    });
-                }
-            };
-        write_admitted(
-            self.admitter.database()?,
-            &statement.actor,
-            &statement.query,
-            statement.params,
-            statement.source.as_ref(),
-            &fenced,
-            answer,
-        )
+        let mut statement = statement;
+        loop {
+            let fenced = admitted_here(self.runtime.block_on(self.admitter.admit(
+                &statement.query,
+                &requested,
+                true,
+            ))?)?;
+            match write_admitted(self.admitter.database()?, statement, &fenced, answer)? {
+                AdmittedRun::Done(stats) => return Ok(stats),
+                AdmittedRun::AdmitAgain(back) => statement = back,
+            }
+        }
     }
 
     fn begin(&self, call: RoutedBegin, cancel: &CancelFlag) -> Result<(), DatabaseError> {
@@ -680,18 +698,8 @@ impl CommandExecutor for MemberCommandExecutor {
         }
         let statement = slot.take()?;
         Some(Box::pin(async move {
-            // A statement routed here needs this member to lead: it is
-            // fenced as such and never routed on.
             let requested = routed_requested(&statement, &cancel, deadline);
-            let fenced = match admitter.admit(&statement.query, &requested, true).await? {
-                Admission::Run(fenced) => fenced,
-                Admission::Forward(leader)
-                | Admission::ForwardRead(ReadForward { to: leader, .. }) => {
-                    return Err(DatabaseError::NotLeader {
-                        leader_id: Some(leader),
-                    });
-                }
-            };
+            let fenced = admitted_here(admitter.admit(&statement.query, &requested, true).await?)?;
             Ok(Box::new(MemberFenced {
                 admitter,
                 statement,
@@ -723,21 +731,16 @@ struct MemberFenced {
 }
 
 impl PreparedRouted for MemberFenced {
-    fn run(self: Box<Self>, answer: &mut AnswerWriter) -> Result<RoutedStats, DatabaseError> {
+    fn run(
+        self: Box<Self>,
+        answer: &mut AnswerWriter,
+    ) -> Result<AdmittedRun<RoutedStats, RoutedStatement>, DatabaseError> {
         let Self {
             admitter,
             statement,
             fenced,
         } = *self;
-        write_admitted(
-            admitter.database()?,
-            &statement.actor,
-            &statement.query,
-            statement.params,
-            statement.source.as_ref(),
-            &fenced,
-            answer,
-        )
+        write_admitted(admitter.database()?, statement, &fenced, answer)
     }
 }
 
@@ -753,7 +756,10 @@ struct MemberStarted {
 }
 
 impl PreparedRouted for MemberStarted {
-    fn run(self: Box<Self>, answer: &mut AnswerWriter) -> Result<RoutedStats, DatabaseError> {
+    fn run(
+        self: Box<Self>,
+        answer: &mut AnswerWriter,
+    ) -> Result<AdmittedRun<RoutedStats, RoutedStatement>, DatabaseError> {
         let Self {
             admitter,
             statement,
@@ -761,6 +767,7 @@ impl PreparedRouted for MemberStarted {
             deadline,
         } = *self;
         write_in_transaction(admitter.database()?, statement, &cancel, answer, deadline)
+            .map(AdmittedRun::Done)
     }
 }
 

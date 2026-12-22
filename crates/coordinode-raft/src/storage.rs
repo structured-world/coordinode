@@ -2367,9 +2367,10 @@ struct PausedEntry {
 
 #[cfg(feature = "test-faults")]
 impl ApplyPause {
-    /// Stop the apply of entry `index`. The first receiver fires once the
-    /// apply stopped there; dropping or sending on the returned sender lets
-    /// it go on.
+    /// Stop the apply of the first entry at or after `index` that carries
+    /// proposals: a change of the members or the start of a leadership may
+    /// take `index` itself. The first receiver fires once the apply stopped
+    /// there; dropping or sending on the returned sender lets it go on.
     pub fn at(
         &self,
         index: u64,
@@ -2394,7 +2395,7 @@ impl ApplyPause {
             .0
             .lock()
             .ok()
-            .and_then(|mut slot| slot.take_if(|paused| paused.index == index));
+            .and_then(|mut slot| slot.take_if(|paused| paused.index <= index));
         if let Some(paused) = paused {
             // A test that stopped waiting still releases on drop.
             let _ = paused.reached.send(());

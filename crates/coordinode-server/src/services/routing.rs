@@ -9,6 +9,8 @@ use coordinode_core::txn::command::ActingContext;
 use coordinode_core::txn::read_concern::Readiness;
 use coordinode_core::txn::transaction::CommitReceipt;
 use coordinode_embed::DatabaseError;
+use coordinode_embed::db::AdmittedRun;
+use coordinode_embed::replication::admission::await_write_authority;
 use coordinode_embed::replication::executor;
 use coordinode_embed::replication::routing::{
     AnswerWriter, CommandExecutor, PreparedRouted, RoutedBegin, RoutedCommit,
@@ -16,7 +18,7 @@ use coordinode_embed::replication::routing::{
     RoutedStatement, RoutedStats, RoutedWait,
 };
 
-use crate::services::statement::{Admission, Admitted, StatementExecutor};
+use crate::services::statement::{Admitted, StatementExecutor};
 
 /// Runs routed commands through this member's [`StatementExecutor`]. A
 /// member serves it to its peers with
@@ -92,13 +94,21 @@ impl CommandExecutor for ServerCommandExecutor {
             );
         }
 
-        // A statement routed here needs this member to lead: it is fenced as
-        // such and never routed on.
         let requested = executor::routed_requested(&statement, cancel, deadline);
         let runtime = tokio::runtime::Handle::try_current()
             .map_err(|e| DatabaseError::Other(format!("no runtime to fence the read on: {e}")))?;
-        let fenced = leading(runtime.block_on(bound.admit(&statement.query, &requested, true))?)?;
-        run_fenced(&bound, statement, &fenced, answer)
+        let mut statement = statement;
+        loop {
+            let fenced = executor::admitted_here(runtime.block_on(bound.admit(
+                &statement.query,
+                &requested,
+                true,
+            ))?)?;
+            match run_fenced(&bound, statement, &fenced, answer)? {
+                AdmittedRun::Done(stats) => return Ok(stats),
+                AdmittedRun::AdmitAgain(back) => statement = back,
+            }
+        }
     }
 
     fn begin(&self, begin: RoutedBegin, cancel: &CancelFlag) -> Result<(), DatabaseError> {
@@ -150,6 +160,7 @@ impl CommandExecutor for ServerCommandExecutor {
     fn publish_schema(
         &self,
         publication: RoutedPublication,
+        cancel: &CancelFlag,
         deadline: Option<Instant>,
     ) -> Result<Vec<u8>, DatabaseError> {
         // The client's own request, as this member's clients publish: the
@@ -181,8 +192,13 @@ impl CommandExecutor for ServerCommandExecutor {
             });
         }
         let bound = self.bound(&namespace)?;
-        let response =
-            crate::services::schema::publish_here(bound.database(), actor, parsed, deadline)?;
+        let response = crate::services::schema::publish_here(
+            bound.database(),
+            actor,
+            parsed,
+            Some(cancel),
+            deadline,
+        )?;
         Ok(prost::Message::encode_to_vec(&response))
     }
 
@@ -235,7 +251,8 @@ impl CommandExecutor for ServerCommandExecutor {
         let statement = slot.take()?;
         Some(Box::pin(async move {
             let requested = executor::routed_requested(&statement, &cancel, deadline);
-            let fenced = leading(executor.admit(&statement.query, &requested, true).await?)?;
+            let fenced =
+                executor::admitted_here(executor.admit(&statement.query, &requested, true).await?)?;
             Ok(Box::new(Fenced {
                 executor,
                 statement,
@@ -262,20 +279,21 @@ impl CommandExecutor for ServerCommandExecutor {
                 .await
         }))
     }
-}
 
-/// The admission of a statement that may not be routed on: run here.
-fn leading(admission: Admission) -> Result<Box<Admitted>, DatabaseError> {
-    match admission {
-        Admission::Run(fenced) => Ok(fenced),
-        // An admission that may not route on never asks to.
-        Admission::Forward(leader)
-        | Admission::ForwardRead(coordinode_embed::replication::admission::ReadForward {
-            to: leader,
-            ..
-        }) => Err(DatabaseError::NotLeader {
-            leader_id: Some(leader),
-        }),
+    /// A publication is decided where the log is led, on a catalog that holds
+    /// what the leaders before this one published: a member just elected
+    /// could otherwise find a package in place, or missing, by its old
+    /// catalog, and answer so without proposing anything a commit refuses.
+    fn prepare_publication(
+        &self,
+        cancel: &CancelFlag,
+        deadline: Option<Instant>,
+    ) -> Option<RoutedWait> {
+        let node = std::sync::Arc::clone(self.executor.node()?);
+        let cancel = cancel.clone();
+        Some(Box::pin(async move {
+            await_write_authority(&node, deadline, Some(&cancel)).await
+        }))
     }
 }
 
@@ -287,7 +305,10 @@ struct Fenced {
 }
 
 impl PreparedRouted for Fenced {
-    fn run(self: Box<Self>, answer: &mut AnswerWriter) -> Result<RoutedStats, DatabaseError> {
+    fn run(
+        self: Box<Self>,
+        answer: &mut AnswerWriter,
+    ) -> Result<AdmittedRun<RoutedStats, RoutedStatement>, DatabaseError> {
         let Self {
             executor,
             statement,
@@ -309,7 +330,10 @@ struct Started {
 }
 
 impl PreparedRouted for Started {
-    fn run(self: Box<Self>, answer: &mut AnswerWriter) -> Result<RoutedStats, DatabaseError> {
+    fn run(
+        self: Box<Self>,
+        answer: &mut AnswerWriter,
+    ) -> Result<AdmittedRun<RoutedStats, RoutedStatement>, DatabaseError> {
         let Self {
             executor,
             statement,
@@ -317,36 +341,34 @@ impl PreparedRouted for Started {
             deadline,
         } = *self;
         executor::write_in_transaction(executor.database(), statement, &cancel, answer, deadline)
+            .map(AdmittedRun::Done)
     }
 }
 
 /// Run an autonomous statement this member fenced, on the path its own
 /// clients' statements take: counted in the query metrics, and recorded for
-/// the advisor by the database that runs it, at the client's call site.
+/// the advisor by the database that runs it, at the client's call site. One
+/// that must be admitted again is handed back whole, with nothing written.
 fn run_fenced(
     executor: &StatementExecutor,
-    statement: RoutedStatement,
+    mut statement: RoutedStatement,
     fenced: &Admitted,
     answer: &mut AnswerWriter,
-) -> Result<RoutedStats, DatabaseError> {
-    let RoutedStatement {
-        actor,
-        query,
-        params,
-        source,
-        ..
-    } = statement;
+) -> Result<AdmittedRun<RoutedStats, RoutedStatement>, DatabaseError> {
+    let params = std::mem::take(&mut statement.params);
     let params = (!params.is_empty()).then_some(params);
+    let (actor, query) = (&statement.actor, statement.query.as_str());
+    let source = statement.source.as_ref();
     let start = Instant::now();
     // A read that pages is answered page by page, as a session here pages
     // it: one page of memory whatever the result size.
-    if executor.database().read().keyset_pageable(&query) {
+    if executor.database().read().keyset_pageable(query) {
         let stats = executor::write_paged(
             executor.database(),
-            &actor,
-            &query,
+            actor,
+            query,
             params,
-            source.as_ref(),
+            source,
             fenced,
             answer,
         );
@@ -358,11 +380,20 @@ fn run_fenced(
             },
             start,
         );
-        return stats;
+        return stats.map(AdmittedRun::Done);
     }
-    let result = executor.execute_routed(&actor, &query, params, source.as_ref(), fenced)?;
+    let result = match executor.execute_routed(actor, query, params, source, fenced)? {
+        AdmittedRun::Done(result) => result,
+        AdmittedRun::AdmitAgain(params) => {
+            statement.params = params.unwrap_or_default();
+            return Ok(AdmittedRun::AdmitAgain(statement));
+        }
+    };
     executor::write_rows(&result.rows, answer);
-    Ok(executor::stats(&result.write_stats, fenced))
+    Ok(AdmittedRun::Done(executor::stats(
+        &result.write_stats,
+        fenced,
+    )))
 }
 
 #[cfg(test)]

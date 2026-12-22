@@ -11,6 +11,7 @@ use coordinode_core::graph::edge::discriminated_edgeprop_key_len;
 use coordinode_core::graph::types::{PathRel, PathValue, Value, VectorConsistencyMode};
 use coordinode_core::txn::read_concern::ReadConcernLevel as ExecutorReadConcernLevel;
 use coordinode_core::txn::write_concern::{Journal, WriteAck, WriteConcern};
+use coordinode_embed::db::AdmittedRun;
 use coordinode_embed::{Database, DatabaseError};
 use coordinode_query::advisor::source::{self, SourceContext, grpc_keys};
 use coordinode_raft::cluster::RaftNode;
@@ -1524,9 +1525,10 @@ enum Work {
 }
 
 /// What a pool task answers: the statement it ran, its result beside it in
-/// the box it came in; `None` when it found its place empty.
+/// the box it came in, with its parameters back there when it must be
+/// admitted again; `None` when it found its place empty.
 type Ran = Option<(
-    Result<coordinode_embed::db::CypherResult, DatabaseError>,
+    Result<AdmittedRun<coordinode_embed::db::CypherResult>, DatabaseError>,
     Box<Carried>,
 )>;
 
@@ -1629,11 +1631,20 @@ fn run_pool_place(claim: &parking_lot::Mutex<PoolStart>) -> Ran {
         Work::Statement(params) => {
             executor.execute(&req.query, params, source_ctx.as_ref(), admitted)
         }
-        Work::Rest(rest) => executor.run_rest(&req.query, *rest, admitted),
+        Work::Rest(rest) => executor
+            .run_rest(&req.query, *rest, admitted)
+            .map(AdmittedRun::Done),
         Work::Spent => Err(DatabaseError::Other(
             "a statement already run was handed to the pool".to_owned(),
         )),
     };
+    let result = result.map(|ran| match ran {
+        AdmittedRun::Done(result) => AdmittedRun::Done(result),
+        AdmittedRun::AdmitAgain(params) => {
+            carried.3 = Work::Statement(params);
+            AdmittedRun::AdmitAgain(())
+        }
+    });
     Some((result, carried))
 }
 
@@ -1779,7 +1790,7 @@ impl query::cypher_service_server::CypherService for CypherServiceImpl {
         // the leader included. With none free the call waits for one within
         // its time, holding no thread, and gives its place up if the client
         // goes away; one past the waiting places too did not run.
-        let _slot = self
+        let mut slot = self
             .executor
             .command_slots()
             .claim()
@@ -1815,192 +1826,199 @@ impl query::cypher_service_server::CypherService for CypherServiceImpl {
 
         // Resolve and check the settings, fence the read and wait for the
         // causal position. A statement that needs the leader runs there.
-        let requested = requested_from_proto(&req, deadline, &cancel)?;
-        let admitted = executor
-            .admit(&req.query, &requested, false)
-            .await
-            .map_err(db_error_to_status)?;
-        #[cfg(feature = "stage-timing")]
-        {
-            coordinode_storage::stage_timing::record("grpc.admit", start);
-            marks.mark("admitted");
-        }
-        let (mut admitted, requested) = match admitted {
-            Admission::Run(admitted) => (admitted, requested),
-            Admission::Forward(leader_id) => {
-                return run_at(&executor, leader_id, req, &requested, source_ctx, start).await;
+        // One handed back by its run is admitted again, in its slot and time.
+        let mut requested = requested_from_proto(&req, deadline, &cancel)?;
+        let mut handed_back = None;
+        let (exec_result, admitted) = loop {
+            #[cfg(feature = "stage-timing")]
+            let admitting = std::time::Instant::now();
+            let admission = executor
+                .admit(&req.query, &requested, false)
+                .await
+                .map_err(db_error_to_status)?;
+            #[cfg(feature = "stage-timing")]
+            {
+                coordinode_storage::stage_timing::record("grpc.admit", admitting);
+                marks.mark("admitted");
             }
-            Admission::ForwardRead(forward) => {
-                let statement =
-                    forwarded_read(&executor, &req, &requested, &forward, source_ctx.clone())?;
-                match executor.route(forward.to, statement).await {
-                    Ok(answer) => return Ok(routed_response(answer, start, executor.history())),
-                    // Proven not run there (unreachable, or no room for it):
-                    // served here after all, with what is left of its wait,
-                    // and never routed on.
-                    Err(DatabaseError::PeerUnreachable { .. } | DatabaseError::MemberBusy) => {
-                        let admitted = executor
-                            .admit_unsent(&req.query, &requested, &forward)
-                            .await
-                            .map_err(db_error_to_status)?;
-                        let mut requested = requested;
-                        requested.readiness = forward.readiness;
-                        (admitted, requested)
-                    }
-                    // The target's refusal, as far as one hop took it.
-                    Err(e) => {
-                        let mut status = db_error_to_status(e);
-                        status.metadata_mut().insert(
-                            HOPS_HEADER,
-                            tonic::metadata::MetadataValue::from_static("1"),
-                        );
-                        return Err(status);
-                    }
+            let admitted = match admission {
+                Admission::Run(admitted) => admitted,
+                Admission::Forward(leader_id) => {
+                    return run_at(&executor, leader_id, req, &requested, source_ctx, start).await;
                 }
-            }
-        };
-
-        #[cfg(feature = "stage-timing")]
-        let executing = std::time::Instant::now();
-        // The command slot goes with the statement and comes back with its
-        // result, held to the end of the call.
-        let params = if req.parameters.is_empty() {
-            None
-        } else {
-            Some(convert_params(&req.parameters)?)
-        };
-        #[cfg(feature = "stage-timing")]
-        let timing = (marks, std::time::Instant::now());
-        #[cfg(not(feature = "stage-timing"))]
-        let timing = ();
-        let in_place = executor.runs_in_place(&admitted);
-        let carried = Box::new((
-            _slot,
-            executor,
-            req,
-            Work::Statement(params),
-            source_ctx,
-            admitted,
-            timing,
-        ));
-        let to_pool = if in_place {
-            // A read shaped as an exact index read takes its first step in
-            // place on a task of its own: no thread is handed over, and
-            // where it would block it steps aside, keeping its snapshot,
-            // cancel switch and deadline. The call waits on it, so the client
-            // leaving drops the call and throws the switch while the read
-            // runs; the read keeps its slot until it has stopped, and one
-            // cancelled before it starts does not start. A step that stops
-            // before work it does not bound hands its rest, once, to the pool
-            // below: the worker is free while the rest waits there.
-            let (stepped, mut carried) =
-                tokio::spawn(async move { run_in_place(carried) })
-                    .await
-                    .map_err(|e| Status::internal(format!("the statement's call was lost: {e}")))?;
-            match stepped {
-                Ok(coordinode_embed::db::FirstStep::Rest(rest)) => {
-                    carried.3 = Work::Rest(rest);
-                    Err(carried)
-                }
-                Ok(coordinode_embed::db::FirstStep::Done(result)) => Ok((Ok(result), carried)),
-                Err(e) => Ok((Err(e), carried)),
-            }
-        } else {
-            Err(carried)
-        };
-        let (result, carried) = match to_pool {
-            Ok(done) => done,
-            Err(carried) => {
-                // The admitted statement, or the rest of a read that stopped in
-                // place, runs on the blocking pool, as a Session's does; once
-                // started it keeps its slot until it has run there, even when the
-                // client leaves first, and the call takes back what the rest of
-                // it uses. Whichever comes first decides: the pool starting the
-                // statement, or, while it still waits for a thread, its deadline
-                // passing or its client leaving. What the statement carries waits
-                // in its place, not in the queued task, so a statement given up
-                // lets go of it and its slot at once, and its place, still
-                // queued, serves the next statement.
-                #[cfg(test)]
-                let queued = carried.1.pool_queued();
-                let place = self.vacant.hand(carried);
-                #[cfg(test)]
-                if let Some(queued) = &queued
-                    && queued.send(()).is_err()
-                {
-                    tracing::trace!("nobody listens for queued statements");
-                }
-                // Gives the statement up while it still waits, at its deadline or
-                // when the client leaving drops it with the call's future.
-                let mut waiting = GiveUpOnDrop {
-                    vacant: &self.vacant,
-                    place: Some(place),
-                };
-                let joined = match deadline {
-                    Some(at) => {
-                        match tokio::time::timeout_at(
-                            tokio::time::Instant::from_std(at),
-                            waiting.join(),
-                        )
-                        .await
-                        {
-                            Ok(joined) => joined,
-                            // Not started: it never runs, and what it carried and
-                            // its slot are free now. Started: it ends at its own
-                            // deadline, and how it ended is the answer.
-                            Err(_elapsed) => {
-                                if waiting.give_up() {
-                                    return Err(db_error_to_status(DatabaseError::Budget(
-                                        coordinode_core::budget::BudgetStop::Deadline,
-                                    )));
-                                }
-                                waiting.join().await
-                            }
+                Admission::ForwardRead(forward) => {
+                    let statement =
+                        forwarded_read(&executor, &req, &requested, &forward, source_ctx.clone())?;
+                    match executor.route(forward.to, statement).await {
+                        Ok(answer) => {
+                            return Ok(routed_response(answer, start, executor.history()));
+                        }
+                        // Proven not run there (unreachable, or no room for it):
+                        // served here after all, with what is left of its wait,
+                        // and never routed on.
+                        Err(DatabaseError::PeerUnreachable { .. } | DatabaseError::MemberBusy) => {
+                            let admitted = executor
+                                .admit_unsent(&req.query, &requested, &forward)
+                                .await
+                                .map_err(db_error_to_status)?;
+                            requested.readiness = forward.readiness;
+                            admitted
+                        }
+                        // The target's refusal, as far as one hop took it.
+                        Err(e) => {
+                            let mut status = db_error_to_status(e);
+                            status.metadata_mut().insert(
+                                HOPS_HEADER,
+                                tonic::metadata::MetadataValue::from_static("1"),
+                            );
+                            return Err(status);
                         }
                     }
-                    None => waiting.join().await,
-                };
-                waiting.disarm();
-                joined
-                    .map_err(|e| Status::internal(format!("the statement's call was lost: {e}")))?
-                    .ok_or_else(|| Status::internal("a statement given up before it started ran"))?
+                }
+            };
+
+            #[cfg(feature = "stage-timing")]
+            let executing = std::time::Instant::now();
+            // The command slot goes with the statement and comes back with its
+            // result, held to the end of the call.
+            let work = match handed_back.take() {
+                Some(work) => work,
+                None if req.parameters.is_empty() => Work::Statement(None),
+                None => Work::Statement(Some(convert_params(&req.parameters)?)),
+            };
+            #[cfg(feature = "stage-timing")]
+            let timing = (marks, std::time::Instant::now());
+            #[cfg(not(feature = "stage-timing"))]
+            let timing = ();
+            let in_place = executor.runs_in_place(&admitted);
+            let carried = Box::new((slot, executor, req, work, source_ctx, admitted, timing));
+            let to_pool = if in_place {
+                // A read shaped as an exact index read takes its first step in
+                // place on a task of its own: no thread is handed over, and
+                // where it would block it steps aside, keeping its snapshot,
+                // cancel switch and deadline. The call waits on it, so the client
+                // leaving drops the call and throws the switch while the read
+                // runs; the read keeps its slot until it has stopped, and one
+                // cancelled before it starts does not start. A step that stops
+                // before work it does not bound hands its rest, once, to the pool
+                // below: the worker is free while the rest waits there.
+                let (stepped, mut carried) = tokio::spawn(async move { run_in_place(carried) })
+                    .await
+                    .map_err(|e| Status::internal(format!("the statement's call was lost: {e}")))?;
+                match stepped {
+                    Ok(coordinode_embed::db::FirstStep::Rest(rest)) => {
+                        carried.3 = Work::Rest(rest);
+                        Err(carried)
+                    }
+                    Ok(coordinode_embed::db::FirstStep::Done(result)) => {
+                        Ok((Ok(AdmittedRun::Done(result)), carried))
+                    }
+                    Err(e) => Ok((Err(e), carried)),
+                }
+            } else {
+                Err(carried)
+            };
+            let (result, carried) = match to_pool {
+                Ok(done) => done,
+                Err(carried) => {
+                    // The admitted statement, or the rest of a read that stopped in
+                    // place, runs on the blocking pool, as a Session's does; once
+                    // started it keeps its slot until it has run there, even when the
+                    // client leaves first, and the call takes back what the rest of
+                    // it uses. Whichever comes first decides: the pool starting the
+                    // statement, or, while it still waits for a thread, its deadline
+                    // passing or its client leaving. What the statement carries waits
+                    // in its place, not in the queued task, so a statement given up
+                    // lets go of it and its slot at once, and its place, still
+                    // queued, serves the next statement.
+                    #[cfg(test)]
+                    let queued = carried.1.pool_queued();
+                    let place = self.vacant.hand(carried);
+                    #[cfg(test)]
+                    if let Some(queued) = &queued
+                        && queued.send(()).is_err()
+                    {
+                        tracing::trace!("nobody listens for queued statements");
+                    }
+                    // Gives the statement up while it still waits, at its deadline or
+                    // when the client leaving drops it with the call's future.
+                    let mut waiting = GiveUpOnDrop {
+                        vacant: &self.vacant,
+                        place: Some(place),
+                    };
+                    let joined = match deadline {
+                        Some(at) => {
+                            match tokio::time::timeout_at(
+                                tokio::time::Instant::from_std(at),
+                                waiting.join(),
+                            )
+                            .await
+                            {
+                                Ok(joined) => joined,
+                                // Not started: it never runs, and what it carried and
+                                // its slot are free now. Started: it ends at its own
+                                // deadline, and how it ended is the answer.
+                                Err(_elapsed) => {
+                                    if waiting.give_up() {
+                                        return Err(db_error_to_status(DatabaseError::Budget(
+                                            coordinode_core::budget::BudgetStop::Deadline,
+                                        )));
+                                    }
+                                    waiting.join().await
+                                }
+                            }
+                        }
+                        None => waiting.join().await,
+                    };
+                    waiting.disarm();
+                    joined
+                        .map_err(|e| {
+                            Status::internal(format!("the statement's call was lost: {e}"))
+                        })?
+                        .ok_or_else(|| {
+                            Status::internal("a statement given up before it started ran")
+                        })?
+                }
+            };
+            // The slot is back with the rest and held to the end of the call,
+            // through a run at the leader too.
+            let work_back;
+            let admitted;
+            let timing_back;
+            (
+                slot,
+                executor,
+                req,
+                work_back,
+                source_ctx,
+                admitted,
+                timing_back,
+            ) = *carried;
+            #[cfg(feature = "stage-timing")]
+            {
+                marks = timing_back.0;
+                coordinode_storage::stage_timing::record("grpc.execute", executing);
+                marks.mark("executed");
             }
-        };
-        let (slot, executor_back, req_back, _work, source_back, admitted_back, timing_back) =
-            *carried;
-        executor = executor_back;
-        req = req_back;
-        source_ctx = source_back;
-        admitted = admitted_back;
-        #[cfg(feature = "stage-timing")]
-        {
-            marks = timing_back.0;
-        }
-        #[cfg(not(feature = "stage-timing"))]
-        let () = timing_back;
-        let (exec_result, _slot) = match result {
-            Ok(result) => (result, slot),
-            Err(e) => {
-                // The write came to a node that cannot replicate it. If we
-                // know who leads, it runs there and its answer is ours: the
-                // client never learns that leadership moved. Nothing was
-                // applied here, so running it there is its first run, not a
-                // repeat. The slot is held while it runs there.
-                let _slot = slot;
-                match leader_hint(&e) {
+            #[cfg(not(feature = "stage-timing"))]
+            let () = timing_back;
+            match result {
+                Ok(AdmittedRun::Done(result)) => break (result, admitted),
+                Ok(AdmittedRun::AdmitAgain(())) => handed_back = Some(work_back),
+                // The write came to a node that cannot replicate it. If we know
+                // who leads, it runs there and its answer is ours: the client
+                // never learns that leadership moved. Nothing was applied here,
+                // so running it there is its first run, not a repeat.
+                Err(e) => match leader_hint(&e) {
                     Some(leader_id) => {
                         return run_at(&executor, leader_id, req, &requested, source_ctx, start)
                             .await;
                     }
                     None => return Err(db_error_to_status(e)),
-                }
+                },
             }
         };
-        #[cfg(feature = "stage-timing")]
-        {
-            coordinode_storage::stage_timing::record("grpc.execute", executing);
-            marks.mark("executed");
-        }
+        let _slot = slot;
         #[cfg(feature = "stage-timing")]
         let responding = std::time::Instant::now();
         let result_rows = exec_result.rows;

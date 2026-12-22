@@ -7,6 +7,8 @@ pub mod error_details;
 pub mod graph;
 pub mod health;
 pub(crate) mod in_place;
+#[cfg(test)]
+pub(crate) mod just_elected;
 pub mod namespace;
 pub mod operation;
 pub mod routing;
@@ -16,8 +18,12 @@ pub mod statement;
 pub mod text;
 pub mod vector;
 
-use coordinode_embed::DatabaseError;
+use std::time::Instant;
+
+use coordinode_core::budget::BudgetStop;
+use coordinode_embed::{Database, DatabaseError};
 use coordinode_storage::error::StorageError;
+use parking_lot::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 use tonic::Status;
 
 /// Run a synchronous database call from a request handler without holding a
@@ -32,6 +38,47 @@ pub(crate) fn blocking<R>(f: impl FnOnce() -> R) -> R {
         Ok(tokio::runtime::RuntimeFlavor::MultiThread) => tokio::task::block_in_place(f),
         _ => f(),
     }
+}
+
+/// `database` locked for a call that must start by `deadline`, shared with
+/// the others. Blocking.
+///
+/// # Errors
+///
+/// [`BudgetStop::Deadline`] when the time ran out before the call could
+/// start: nothing of it ran.
+pub(crate) fn read_by(
+    database: &RwLock<Database>,
+    deadline: Option<Instant>,
+) -> Result<RwLockReadGuard<'_, Database>, DatabaseError> {
+    let locked = match deadline {
+        Some(at) => database.try_read_until(at),
+        None => Some(database.read()),
+    };
+    started_by(locked, deadline)
+}
+
+/// [`read_by`], for a call that needs the database to itself.
+///
+/// # Errors
+///
+/// As [`read_by`].
+pub(crate) fn write_by(
+    database: &RwLock<Database>,
+    deadline: Option<Instant>,
+) -> Result<RwLockWriteGuard<'_, Database>, DatabaseError> {
+    let locked = match deadline {
+        Some(at) => database.try_write_until(at),
+        None => Some(database.write()),
+    };
+    started_by(locked, deadline)
+}
+
+/// `locked`, unless `deadline` has passed: a free lock is taken even past it.
+fn started_by<G>(locked: Option<G>, deadline: Option<Instant>) -> Result<G, DatabaseError> {
+    locked
+        .filter(|_| deadline.is_none_or(|at| Instant::now() < at))
+        .ok_or(DatabaseError::Budget(BudgetStop::Deadline))
 }
 
 /// Convert a [`DatabaseError`] from a call that is not a statement into a

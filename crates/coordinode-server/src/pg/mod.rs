@@ -4,9 +4,9 @@
 //! (psql, JDBC, BI tools, language drivers) can run SQL against CoordiNode
 //! relational tables. This is the network binding for the SQL frontend: the
 //! [`pgwire`] crate handles framing, SSL negotiation, and the startup handshake;
-//! a query arrives here as text, runs through [`Database::execute_sql`] (the same
-//! dialect-agnostic execution path the embedded API uses), and the result set is
-//! encoded back as Postgres rows.
+//! a query arrives here as text, is lowered once by `Database::prepare_sql`, runs
+//! on the dialect-agnostic execution path the embedded API uses, and the result
+//! set is encoded back as Postgres rows.
 //!
 //! Scope: the Simple Query sub-protocol with trust authentication (no password),
 //! served only where the deployment chose `client_access: trusted`; a
@@ -41,7 +41,7 @@ use std::time::Instant;
 use coordinode_core::budget::BudgetStop;
 use coordinode_core::graph::types::Value;
 use coordinode_core::txn::command::StatementTimeout;
-use coordinode_embed::db::DatabaseError;
+use coordinode_embed::db::{AdmittedRun, DatabaseError};
 use coordinode_session::{CommandSlots, SessionSlots, SlotWaitEnd};
 
 use timeout::TimeoutCommand;
@@ -166,27 +166,11 @@ fn query_response(rows: &[BTreeMap<String, Value>]) -> PgWireResult<Response> {
     )))
 }
 
-/// Does this statement return a row set (vs. an affected-row count)? Decided from
-/// the leading keyword, because the execution path returns the same row vector
-/// for every statement (empty for writes).
-fn returns_rows(query: &str) -> bool {
-    let verb = query
-        .trim_start()
-        .split(|c: char| c.is_whitespace() || c == '(')
-        .next()
-        .unwrap_or("")
-        .to_ascii_uppercase();
-    matches!(
-        verb.as_str(),
-        "SELECT" | "WITH" | "VALUES" | "TABLE" | "SHOW"
-    )
-}
-
-/// The Postgres command tag for a non-row statement, derived from its verb. The
-/// affected-row count is not surfaced by the execution path yet, so it is
+/// The Postgres command tag of a statement that writes, derived from its verb.
+/// The affected-row count is not surfaced by the execution path yet, so it is
 /// reported as 0.
 fn command_tag(query: &str) -> Tag {
-    let mut words = query.split_whitespace();
+    let mut words = split::leading_words(query);
     let verb = words.next().unwrap_or("").to_ascii_uppercase();
     // The object a CREATE or DROP names: a namespace is the one other than
     // a table this frontend creates and drops.
@@ -224,12 +208,14 @@ fn command_tag(query: &str) -> Tag {
 /// missing object `42704 undefined_object`; a catalog change the catalog's
 /// state refuses is `55000 object_not_in_prerequisite_state`. Vectors their
 /// metric cannot evaluate, and a vector an index refuses, are `22000
-/// data_exception`. Everything else stays `XX000 internal_error`.
+/// data_exception`. Text that does not parse is `42601 syntax_error`.
+/// Everything else stays `XX000 internal_error`.
 fn sqlstate(error: &coordinode_embed::db::DatabaseError) -> &'static str {
     use coordinode_core::schema::definition::ConstraintKind;
     use coordinode_embed::db::DatabaseError;
     use coordinode_query::executor::runner::CatalogObject;
     match error {
+        DatabaseError::Parse(_) => "42601",
         DatabaseError::CatalogObjectExists {
             object: CatalogObject::Label,
             ..
@@ -392,6 +378,21 @@ impl PgBackend {
             .effective_timeout()
             .limit()
             .and_then(|limit| Instant::now().checked_add(limit));
+        // Lowered once: whether it writes, where it may run and how it is
+        // answered are its plan's to say, not its text's, and one that does
+        // not parse is refused as that wherever it was sent.
+        let prepared = crate::services::blocking(|| {
+            crate::services::read_by(database, deadline)?.prepare_sql(statement)
+        })
+        .map_err(refused)?;
+        // A write waits for a member just elected to be ready before it takes
+        // a slot, so it keeps none from the commands that are.
+        if prepared.writes() {
+            self.databases
+                .await_write_authority(deadline)
+                .await
+                .map_err(refused)?;
+        }
         // Held until the statement ends. With none free it waits for one
         // within its time; one past the waiting places too did not run.
         let _slot = self
@@ -407,10 +408,23 @@ impl PgBackend {
                     SlotWaitEnd::Closed => DatabaseError::MemberBusy,
                 })
             })?;
-        let rows =
-            crate::services::blocking(|| database.write().execute_sql_within(statement, deadline))
-                .map_err(refused)?;
-        if !returns_rows(statement) {
+        let rows = loop {
+            let ran = crate::services::blocking(|| {
+                crate::services::write_by(database, deadline)?
+                    .execute_admitted_sql(&prepared, deadline)
+            })
+            .map_err(refused)?;
+            match ran {
+                AdmittedRun::Done(rows) => break rows,
+                // The lead moved under it before it proposed anything.
+                AdmittedRun::AdmitAgain(()) => self
+                    .databases
+                    .await_write_authority(deadline)
+                    .await
+                    .map_err(refused)?,
+            }
+        };
+        if prepared.writes() {
             return Ok(Response::Execution(command_tag(statement)));
         }
         query_response(&rows).map_err(wire_error)

@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use crate::writer::ReplicatedWriter;
 use coordinode_core::graph::types::Value;
 use coordinode_core::txn::command::StatementTimeout;
-use coordinode_embed::db::CypherResult;
+use coordinode_embed::db::{AdmittedRun, CypherResult};
 pub(crate) use coordinode_embed::replication::admission::{
     Admission, Admitted, Checked, ReadForward, Requested, leader_hint,
 };
@@ -405,6 +405,12 @@ impl StatementExecutor {
         self.admitter.needs_fence()
     }
 
+    /// The consensus node statements are fenced through; `None` outside a
+    /// group.
+    pub(crate) fn node(&self) -> Option<&Arc<RaftNode>> {
+        self.admitter.node()
+    }
+
     /// Whether a transaction start with a causal bound `after_ts` has to
     /// wait on the runtime before it opens: for its bound, or for the
     /// closed bound its view stands on.
@@ -461,15 +467,16 @@ impl StatementExecutor {
         self.admitter.admit_unsent(query, requested, forward).await
     }
 
-    /// Run an admitted statement to completion. Blocking: a write commits
-    /// through consensus here.
+    /// Run an admitted statement to completion, or hand back its parameters
+    /// when it must be admitted again. Blocking: a write commits through
+    /// consensus here.
     pub(crate) fn execute(
         &self,
         query: &str,
         params: Option<HashMap<String, Value>>,
         source: Option<&SourceContext>,
         admitted: &Admitted,
-    ) -> Result<CypherResult, DatabaseError> {
+    ) -> Result<StatementRun, DatabaseError> {
         self.execute_with(query, params, source, &self.acting_options(admitted)?)
     }
 
@@ -584,7 +591,7 @@ impl StatementExecutor {
         params: Option<HashMap<String, Value>>,
         source: Option<&SourceContext>,
         admitted: &Admitted,
-    ) -> Result<CypherResult, DatabaseError> {
+    ) -> Result<StatementRun, DatabaseError> {
         let options = coordinode_embed::db::StatementOptions {
             actor: Some(actor.clone()),
             ..admitted.options()
@@ -598,18 +605,26 @@ impl StatementExecutor {
         params: Option<HashMap<String, Value>>,
         source: Option<&SourceContext>,
         options: &coordinode_embed::db::StatementOptions,
-    ) -> Result<CypherResult, DatabaseError> {
+    ) -> Result<StatementRun, DatabaseError> {
         #[cfg(test)]
         if let Some(stop) = &self.stop {
             stop.wait(options)?;
         }
+        // One handed back is observed when it has run.
         self.observed(
             query,
             || self.writer.execute(query, params, source, options),
-            answered,
+            |ran| match ran {
+                AdmittedRun::Done(result) => Some(result),
+                AdmittedRun::AdmitAgain(_) => None,
+            },
         )
     }
 }
+
+/// What a whole run of an admitted statement came to: its answer, or its
+/// parameters when it must be admitted again.
+pub(crate) type StatementRun = AdmittedRun<CypherResult, Option<HashMap<String, Value>>>;
 
 /// A statement's answer, which a whole run always has.
 fn answered(result: &CypherResult) -> Option<&CypherResult> {

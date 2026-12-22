@@ -44,6 +44,15 @@ async fn listen_timed(
     executor: crate::services::statement::StatementExecutor,
 ) -> u16 {
     let databases = crate::services::namespace::Databases::of(database);
+    listen_over(databases, slots, executor).await
+}
+
+/// [`listen_timed`] over the databases of a member as a server gives them.
+async fn listen_over(
+    databases: crate::services::namespace::Databases,
+    slots: coordinode_session::CommandSlots,
+    executor: crate::services::statement::StatementExecutor,
+) -> u16 {
     // Bind to port 0 so the OS picks a free port, then read it back.
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -77,6 +86,100 @@ async fn client(port: u16, dbname: &str) -> tokio_postgres::Client {
         let _ = connection.await;
     });
     client
+}
+
+/// A statement that writes, sent to a member just elected, waits for what the
+/// leader before it committed without keeping the database: it ends with the
+/// connection's statement timeout, and with `25006` once the member leads no
+/// more. Nothing of it is written.
+/// Bug prevented: the statement waited with the database locked for an apply
+/// that a member without the lead never reaches.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_on_a_leader_yet_to_apply_its_term_keeps_no_database() {
+    use std::time::Duration;
+    use tokio_postgres::error::SqlState;
+
+    let group = crate::services::just_elected::JustElected::open().await;
+    let port = listen_over(
+        group.databases(),
+        coordinode_embed::replication::routing::CheckedRoutingLimits::default().command_slots(),
+        crate::services::statement::StatementExecutor::new(Arc::clone(group.database())),
+    )
+    .await;
+    let client = client(port, coordinode_core::namespace::DEFAULT_NAMESPACE).await;
+
+    let timed = client
+        .simple_query("SET statement_timeout TO 500; CREATE TABLE Late (id BIGINT PRIMARY KEY)")
+        .await
+        .expect_err("no apply comes");
+    assert_eq!(timed.code(), Some(&SqlState::QUERY_CANCELED), "{timed:?}");
+
+    let write = client
+        .simple_query("SET statement_timeout TO 0; CREATE TABLE Late (id BIGINT PRIMARY KEY)");
+    let mut write = std::pin::pin!(write);
+    let early = tokio::time::timeout(Duration::from_millis(500), write.as_mut()).await;
+    assert!(early.is_err(), "nothing it waits for has come: {early:?}");
+    group.database_is_free().await;
+
+    let ((), refused) = tokio::join!(group.lose_the_lead(), write);
+    let refused = refused.expect_err("the table is not created here");
+    assert_eq!(
+        refused.code(),
+        Some(&SqlState::READ_ONLY_SQL_TRANSACTION),
+        "{refused:?}"
+    );
+    group.close("Late", 0).await;
+}
+
+/// Where a statement may run and how it is answered follow from what it does,
+/// whatever comments it opens with. Commented writes run on a member just
+/// elected and answer no rows; once the member leads no more, a commented
+/// read still answers its rows there, text that does not parse is a syntax
+/// error, and only the write is refused for want of the lead.
+/// Bug prevented: the first word of the text decided, so `/*app*/ SELECT` was
+/// taken for a write: refused on a member that does not lead, and answered
+/// without its rows on the one that does.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_statement_runs_where_its_plan_may_whatever_comments_it_opens_with() {
+    use tokio_postgres::error::SqlState;
+
+    let mut group = crate::services::just_elected::JustElected::open().await;
+    let port = listen_over(
+        group.databases(),
+        coordinode_embed::replication::routing::CheckedRoutingLimits::default().command_slots(),
+        group.executor(),
+    )
+    .await;
+    let client = client(port, coordinode_core::namespace::DEFAULT_NAMESPACE).await;
+    let write = client.simple_query(
+        "/*app*/ CREATE TABLE Kept (id BIGINT PRIMARY KEY); \
+         /*app*/ INSERT INTO Kept (id) VALUES (1)",
+    );
+    group.let_apply();
+    let written = write.await.expect("the member leads and is ready");
+    assert!(data_rows(&written).is_empty(), "{written:?}");
+
+    group.lose_the_lead().await;
+    let read = client
+        .simple_query("/*app*/ SELECT id FROM Kept")
+        .await
+        .expect("a read needs no lead");
+    let ids: Vec<_> = data_rows(&read)
+        .into_iter()
+        .map(|row| row.get("id").cloned())
+        .collect();
+    assert_eq!(ids, [Some("1".to_owned())]);
+    for (statement, code) in [
+        ("/*app*/ SELEC id FROM Kept", SqlState::SYNTAX_ERROR),
+        (
+            "/*app*/ INSERT INTO Kept (id) VALUES (2)",
+            SqlState::READ_ONLY_SQL_TRANSACTION,
+        ),
+    ] {
+        let refused = client.simple_query(statement).await.expect_err(statement);
+        assert_eq!(refused.code(), Some(&code), "{statement}: {refused:?}");
+    }
+    group.close("Kept", 1).await;
 }
 
 /// `CREATE NAMESPACE` over the wire answers its own command tag, `SHOW

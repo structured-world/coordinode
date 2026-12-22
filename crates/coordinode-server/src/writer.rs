@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use coordinode_core::graph::types::Value;
-use coordinode_embed::db::{CypherResult, FirstStep, StatementOptions, StatementRest};
+use coordinode_embed::db::{AdmittedRun, CypherResult, FirstStep, StatementOptions, StatementRest};
 use coordinode_embed::{Database, DatabaseError};
 use coordinode_query::advisor::source::SourceContext;
 use parking_lot::RwLock;
@@ -48,15 +48,18 @@ impl ReplicatedWriter {
     /// many clients against one database, so a setting belongs to the client
     /// session that names it and is carried in `options`, never written into
     /// the database where every other client's statements would read it.
+    ///
+    /// A statement that must be admitted again comes back with its
+    /// parameters ([`Database::execute_admitted_cypher`]).
     pub(crate) fn execute(
         &self,
         query: &str,
         params: Option<HashMap<String, Value>>,
         source: Option<&SourceContext>,
         options: &StatementOptions,
-    ) -> Result<CypherResult, DatabaseError> {
+    ) -> Result<AdmittedRun<CypherResult, Option<HashMap<String, Value>>>, DatabaseError> {
         self.read_handle(options.deadline)?
-            .execute_cypher_shared_with(query, params, source, options)
+            .execute_admitted_cypher(query, params, source, options)
     }
 
     /// [`Self::execute`] as a first step
@@ -104,5 +107,5 @@ impl ReplicatedWriter {
 }
 
 #[cfg(test)]
-#[allow(clippy::expect_used)]
+#[allow(clippy::expect_used, clippy::panic)]
 mod tests;

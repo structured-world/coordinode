@@ -9,6 +9,7 @@ use tonic::{Request, Response, Status};
 use coordinode_core::graph::node::NodeId;
 use coordinode_core::graph::types::Value;
 use coordinode_embed::Database;
+use coordinode_embed::db::AdmittedRun;
 
 use crate::proto::{common, graph};
 use crate::services::cypher::{proto_to_value, value_to_proto_pub};
@@ -115,6 +116,9 @@ fn cypher_ident(name: &str) -> String {
 pub struct GraphServiceImpl {
     /// The database of the namespace each call names.
     databases: super::namespace::Databases,
+    /// Where the server's statement timeout is read, live; `None` leaves a
+    /// write to its database's own.
+    timed_by: Option<super::statement::StatementExecutor>,
 }
 
 impl GraphServiceImpl {
@@ -127,32 +131,66 @@ impl GraphServiceImpl {
     /// A service answering from `databases`, each call in the namespace it
     /// names.
     pub fn serving(databases: super::namespace::Databases) -> Self {
-        Self { databases }
+        Self {
+            databases,
+            timed_by: None,
+        }
+    }
+
+    /// The same service with its writes under the statement timeout of
+    /// `executor`, as the statements it runs are.
+    #[must_use]
+    pub(crate) fn timed_by(self, executor: super::statement::StatementExecutor) -> Self {
+        Self {
+            timed_by: Some(executor),
+            ..self
+        }
     }
 
     /// Run the write `cypher` a typed call builds in `database` as `actor`,
     /// carrying out `operation` when the client named one: it is applied only
-    /// where `actor` holds the right, as any write is.
-    fn write(
+    /// where `actor` holds the right, as any write is. It runs once this
+    /// member may write; that wait and the run together end by the earliest
+    /// of the client's `transport` deadline and the statement timeouts, which
+    /// count from here.
+    async fn write(
+        &self,
         database: &RwLock<Database>,
+        transport: Option<std::time::Instant>,
         actor: coordinode_core::txn::command::ActingContext,
         cypher: &str,
         params: std::collections::HashMap<String, Value>,
         operation: Option<coordinode_embed::operation::OperationDescriptor>,
     ) -> Result<coordinode_embed::db::CypherResult, coordinode_embed::DatabaseError> {
+        let received = std::time::Instant::now();
+        let deadline = match &self.timed_by {
+            Some(executor) => executor.statement_deadline(received, None, transport),
+            None => transport,
+        };
+        let deadline = super::blocking(|| {
+            super::read_by(database, deadline)
+                .map(|db| db.statement_deadline(received, None, deadline))
+        })?;
         let options = coordinode_embed::db::StatementOptions {
             operation,
             actor: Some(actor),
+            deadline,
+            // Every limit is in the deadline already.
+            statement_timeout: Some(coordinode_core::txn::command::StatementTimeout::Unlimited),
             ..Default::default()
         };
-        super::blocking(|| {
-            database.read().execute_cypher_shared_with(
-                cypher,
-                (!params.is_empty()).then_some(params),
-                None,
-                &options,
-            )
-        })
+        let mut params = (!params.is_empty()).then_some(params);
+        loop {
+            self.databases.await_write_authority(deadline).await?;
+            let ran = super::blocking(|| {
+                super::read_by(database, deadline)?
+                    .execute_admitted_cypher(cypher, params, None, &options)
+            })?;
+            match ran {
+                AdmittedRun::Done(result) => return Ok(result),
+                AdmittedRun::AdmitAgain(back) => params = back,
+            }
+        }
     }
 }
 
@@ -163,6 +201,7 @@ impl graph::graph_service_server::GraphService for GraphServiceImpl {
         request: Request<graph::CreateNodeRequest>,
     ) -> Result<Response<graph::Node>, Status> {
         let (database, actor) = self.databases.bound(&request)?;
+        let deadline = super::cypher::grpc_deadline(request.metadata());
         let req = request.into_inner();
         let operation = super::operation::optional_descriptor("operation", req.operation.as_ref())?;
 
@@ -191,8 +230,10 @@ impl graph::graph_service_server::GraphService for GraphServiceImpl {
 
         let cypher = format!("CREATE (n{label_part}{props_part}) RETURN n");
 
-        let result = Self::write(&database, actor, &cypher, params, operation)
-            .map_err(|e| db_err_to_status("create_node", e))?;
+        let result = self
+            .write(&database, deadline, actor, &cypher, params, operation)
+            .await
+            .map_err(crate::services::cypher::db_error_to_status)?;
         // The version the node was created at, so a caller that means to
         // write it again conditionally already has what to state.
         let version = written_at(&result, "create_node")?;
@@ -220,6 +261,7 @@ impl graph::graph_service_server::GraphService for GraphServiceImpl {
         request: Request<graph::CreateNodesBatchRequest>,
     ) -> Result<Response<graph::CreateNodesBatchResponse>, Status> {
         let (database, actor) = self.databases.bound(&request)?;
+        let deadline = super::cypher::grpc_deadline(request.metadata());
         let req = request.into_inner();
         let operation = super::operation::optional_descriptor("operation", req.operation.as_ref())?;
         // The batch names its operation; one on an entry would bind part of
@@ -283,8 +325,10 @@ impl graph::graph_service_server::GraphService for GraphServiceImpl {
         let mut params: std::collections::HashMap<String, Value> = std::collections::HashMap::new();
         params.insert("rows".to_string(), Value::Array(rows));
 
-        let result = Self::write(&database, actor, &cypher, params, operation)
-            .map_err(|e| db_err_to_status("create_nodes_batch", e))?;
+        let result = self
+            .write(&database, deadline, actor, &cypher, params, operation)
+            .await
+            .map_err(crate::services::cypher::db_error_to_status)?;
         // One statement, one commit: the version of every node it created.
         let version = written_at(&result, "create_nodes_batch")?;
         let result_rows = result.rows;
@@ -395,6 +439,7 @@ impl graph::graph_service_server::GraphService for GraphServiceImpl {
         request: Request<graph::CreateEdgeRequest>,
     ) -> Result<Response<graph::Edge>, Status> {
         let (database, actor) = self.databases.bound(&request)?;
+        let deadline = super::cypher::grpc_deadline(request.metadata());
         let req = request.into_inner();
         let operation = super::operation::optional_descriptor("operation", req.operation.as_ref())?;
 
@@ -425,8 +470,10 @@ impl graph::graph_service_server::GraphService for GraphServiceImpl {
              RETURN src, dst"
         );
 
-        let rows = Self::write(&database, actor, &cypher, params, operation)
-            .map_err(|e| db_err_to_status("create_edge", e))?
+        let rows = self
+            .write(&database, deadline, actor, &cypher, params, operation)
+            .await
+            .map_err(crate::services::cypher::db_error_to_status)?
             .rows;
 
         let row = rows
