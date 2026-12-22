@@ -21,6 +21,7 @@ use coordinode_core::schema::label_id::LabelId;
 use coordinode_core::schema::labels::{
     LabelFacts, LabelKindError, Membership, NodeLabels, resolve_node_labels,
 };
+use coordinode_core::schema::triggers::TriggerTargetSchema;
 use coordinode_core::schema::validation::{validate_members, validate_one};
 use coordinode_core::txn::proposal::{ProposalIdGenerator, ProposalPipeline};
 use coordinode_core::txn::timestamp::{Timestamp, TimestampOracle};
@@ -16293,12 +16294,12 @@ fn execute_merge_relationship_create(
     // `$after` describe the freshly-created edge. Runs after the edgeprop
     // write so the trigger body sees the edge via RYOW.
     let trigger_params = trigger_params_for_edge_create(et, from_id, to_id, &resolved_props);
-    let target_segment =
-        coordinode_core::schema::triggers::TriggerTargetSchema::edge_type(et).index_key_segment();
-    let matched = ctx.lookup_matching_triggers(&target_segment, "c")?;
-    if !matched.is_empty() {
-        fire_before_commit_triggers(&matched, &trigger_params, ctx)?;
-    }
+    fire_triggers_on(
+        &TriggerTargetSchema::edge_type(et),
+        "c",
+        &trigger_params,
+        ctx,
+    )?;
 
     Ok(vec![row])
 }
@@ -16426,153 +16427,114 @@ fn execute_upsert(
         // since `mvcc_read_ts`. No byte-level CAS here: it would be
         // redundant and strictly less safe (it tolerates ABA writes,
         // OCC does not).
-        execute_update(&matches, on_match, &ViolationMode::Fail, ctx)
-    } else {
-        // Step 3: ON CREATE — create nodes and edges from patterns (two-pass)
-        // Safe-reject for temporal labels: UPSERT ON CREATE uses
-        // `encode_node_key` (16-byte form) directly and would silently
-        // bypass the per-version 25-byte key on a temporal label, also
-        // skipping `__ingestion_ts__` auto-population and the
-        // `valid_from`-required guard.
-        for create_pattern in on_create_patterns {
-            for element in &create_pattern.elements {
-                if let PatternElement::Node(np) = element {
-                    for lbl in &np.labels {
-                        if let Ok(Some(s)) = ctx.load_current_label_schema(lbl)
-                            && s.temporal
-                        {
-                            return Err(ExecutionError::Unsupported(format!(
-                                "UPSERT ON CREATE into temporal label '{lbl}' is not \
-                                 yet supported. Use an explicit CREATE clause for \
-                                 temporal labels."
-                            )));
-                        }
-                    }
-                }
-            }
-        }
-
-        let mut results = vec![Row::new()];
-
-        for create_pattern in on_create_patterns {
-            let elements = &create_pattern.elements;
-
-            // Pass 1: create nodes
-            let mut new_results = Vec::new();
-            for row in &results {
-                let mut current_row = row.clone();
-                for element in elements {
-                    if let PatternElement::Node(np) = element {
-                        // UPSERT's ON CREATE branch is a CREATE of the
-                        // pattern node: every label, the schema checks, the
-                        // index entries and the CREATE triggers of each label.
-                        let created = execute_create_node(
-                            std::slice::from_ref(&current_row),
-                            Some(np.variable.as_deref().unwrap_or("_")),
-                            &np.labels,
-                            &np.properties,
-                            ctx,
-                        )?;
-                        if let Some(created_row) = created.into_iter().next() {
-                            current_row = created_row;
-                        }
-                    }
-                }
-                new_results.push(current_row);
-            }
-
-            // Pass 2: create edges (all node IDs now in row)
-            let mut edge_results = Vec::new();
-            for row in &new_results {
-                let mut current_row = row.clone();
-                for (i, element) in elements.iter().enumerate() {
-                    if let PatternElement::Relationship(rp) = element {
-                        let source_var = if i > 0 {
-                            if let PatternElement::Node(np) = &elements[i - 1] {
-                                np.variable.as_deref().unwrap_or("")
-                            } else {
-                                ""
-                            }
-                        } else {
-                            ""
-                        };
-                        let target_var = if i + 1 < elements.len() {
-                            if let PatternElement::Node(np) = &elements[i + 1] {
-                                np.variable.as_deref().unwrap_or("")
-                            } else {
-                                ""
-                            }
-                        } else {
-                            ""
-                        };
-
-                        let (src, tgt) = match rp.direction {
-                            Direction::Incoming => (target_var, source_var),
-                            _ => (source_var, target_var),
-                        };
-
-                        let source_id = match current_row.get(src) {
-                            Some(Value::Int(id)) => NodeId::from_raw(*id as u64),
-                            _ => continue,
-                        };
-                        let target_id = match current_row.get(tgt) {
-                            Some(Value::Int(id)) => NodeId::from_raw(*id as u64),
-                            _ => continue,
-                        };
-
-                        let edge_type = rp.rel_types.first().cloned().unwrap_or_default();
-
-                        // Forward + reverse posting lists (commutative merge,
-                        // no read needed) via the typed Layer-4 store.
-                        ctx.adj_merge_add_fwd(&edge_type, source_id, target_id.as_raw());
-                        ctx.adj_merge_add_rev(&edge_type, target_id, source_id.as_raw());
-                        ctx.write_stats.edges_created += 1;
-
-                        // Fire BEFORE COMMIT CREATE triggers on the new
-                        // edge type. UPSERT's ON CREATE branch on a
-                        // relationship pattern is logically the same as
-                        // `CREATE (a)-[:TYPE]->(b)` and must fire the same
-                        // trigger. `$after` is empty (no inline properties
-                        // captured at the executor level for this path —
-                        // UPSERT ON CREATE patterns currently store edge
-                        // properties via subsequent SET items, not inline).
-                        if !edge_type.is_empty() {
-                            let resolved_props: Vec<(String, Value)> = Vec::new();
-                            let trigger_params = trigger_params_for_edge_create(
-                                &edge_type,
-                                source_id,
-                                target_id,
-                                &resolved_props,
-                            );
-                            let target_segment =
-                                coordinode_core::schema::triggers::TriggerTargetSchema::edge_type(
-                                    &edge_type,
-                                )
-                                .index_key_segment();
-                            let matched = ctx.lookup_matching_triggers(&target_segment, "c")?;
-                            if !matched.is_empty() {
-                                fire_before_commit_triggers(&matched, &trigger_params, ctx)?;
-                            }
-                        }
-
-                        if let Some(ev) = &rp.variable {
-                            current_row
-                                .insert(format!("{ev}.__type__"), Value::String(edge_type.clone()));
-                        }
-                    }
-                }
-                edge_results.push(current_row);
-            }
-
-            results = if edge_results.is_empty() {
-                new_results
-            } else {
-                edge_results
-            };
-        }
-
-        Ok(results)
+        return execute_update(&matches, on_match, &ViolationMode::Fail, ctx);
     }
+
+    // Step 3: ON CREATE: create the patterns, each one's nodes before its
+    // edges, all in one row.
+    refuse_temporal_upsert(on_create_patterns, ctx)?;
+    let mut row = Row::new();
+    for create_pattern in on_create_patterns {
+        for element in &create_pattern.elements {
+            let PatternElement::Node(np) = element else {
+                continue;
+            };
+            // A CREATE of the pattern node: every label, the schema checks,
+            // the index entries and the CREATE triggers of each label.
+            let created = execute_create_node(
+                std::slice::from_ref(&row),
+                Some(np.variable.as_deref().unwrap_or("_")),
+                &np.labels,
+                &np.properties,
+                ctx,
+            )?;
+            if let Some(created_row) = created.into_iter().next() {
+                row = created_row;
+            }
+        }
+        create_upsert_edges(&create_pattern.elements, &mut row, ctx)?;
+    }
+    Ok(vec![row])
+}
+
+/// Refuse an UPSERT that would create a node of a temporal label: its create
+/// branch does not take the version a temporal node is keyed by.
+fn refuse_temporal_upsert(
+    patterns: &[Pattern],
+    ctx: &mut ExecutionContext<'_>,
+) -> Result<(), ExecutionError> {
+    let labels = patterns
+        .iter()
+        .flat_map(|pattern| &pattern.elements)
+        .filter_map(|element| match element {
+            PatternElement::Node(np) => Some(&np.labels),
+            PatternElement::Relationship(_) => None,
+        })
+        .flatten();
+    for lbl in labels {
+        if let Ok(Some(s)) = ctx.load_current_label_schema(lbl)
+            && s.temporal
+        {
+            return Err(ExecutionError::Unsupported(format!(
+                "UPSERT ON CREATE into temporal label '{lbl}' is not \
+                 yet supported. Use an explicit CREATE clause for \
+                 temporal labels."
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Create the edges of an UPSERT's create pattern between the nodes `row`
+/// binds; an edge with an end that names no bound node is not created.
+fn create_upsert_edges(
+    elements: &[PatternElement],
+    row: &mut Row,
+    ctx: &mut ExecutionContext<'_>,
+) -> Result<(), ExecutionError> {
+    let bound = |at: Option<usize>, row: &Row| match elements.get(at?)? {
+        PatternElement::Node(np) => match row.get(np.variable.as_deref()?) {
+            Some(Value::Int(id)) => Some(NodeId::from_raw(*id as u64)),
+            _ => None,
+        },
+        PatternElement::Relationship(_) => None,
+    };
+    for (i, element) in elements.iter().enumerate() {
+        let PatternElement::Relationship(rp) = element else {
+            continue;
+        };
+        let (Some(left), Some(right)) = (bound(i.checked_sub(1), row), bound(Some(i + 1), row))
+        else {
+            continue;
+        };
+        let (source_id, target_id) = match rp.direction {
+            Direction::Incoming => (right, left),
+            Direction::Outgoing | Direction::Both => (left, right),
+        };
+        let edge_type = rp.rel_types.first().cloned().unwrap_or_default();
+
+        // Forward + reverse posting lists (commutative merge, no read needed)
+        // via the typed Layer-4 store.
+        ctx.adj_merge_add_fwd(&edge_type, source_id, target_id.as_raw());
+        ctx.adj_merge_add_rev(&edge_type, target_id, source_id.as_raw());
+        ctx.write_stats.edges_created += 1;
+
+        // The same as `CREATE (a)-[:TYPE]->(b)`, so the same triggers fire;
+        // `$after` is empty, as no property is written here.
+        if !edge_type.is_empty() {
+            let params = trigger_params_for_edge_create(&edge_type, source_id, target_id, &[]);
+            fire_triggers_on(
+                &TriggerTargetSchema::edge_type(&edge_type),
+                "c",
+                &params,
+                ctx,
+            )?;
+        }
+        if let Some(ev) = &rp.variable {
+            row.insert(format!("{ev}.__type__"), Value::String(edge_type));
+        }
+    }
+    Ok(())
 }
 
 /// Create a node from a pattern scan operator (extracts label + properties from NodeScan).
@@ -16766,15 +16728,14 @@ fn execute_create_node(
     // every version of a temporal node, user-immutable. Rejecting user-supplied values up
     // front prevents accidental shadowing and matches the symmetric DDL-time
     // reserved-name diagnostic in `execute_create_node_type`.
-    for (prop_name, _) in properties {
-        if coordinode_core::schema::definition::TEMPORAL_ENGINE_FIELDS.contains(&prop_name.as_str())
-        {
-            return Err(ExecutionError::Unsupported(format!(
-                "property name '{prop_name}' is reserved for engine-internal use \
-                 (the engine writes it into every version of a temporal node); \
-                 it cannot be assigned in CREATE"
-            )));
-        }
+    if let Some((prop_name, _)) = properties.iter().find(|(name, _)| {
+        coordinode_core::schema::definition::TEMPORAL_ENGINE_FIELDS.contains(&name.as_str())
+    }) {
+        return Err(ExecutionError::Unsupported(format!(
+            "property name '{prop_name}' is reserved for engine-internal use \
+             (the engine writes it into every version of a temporal node); \
+             it cannot be assigned in CREATE"
+        )));
     }
 
     // Write-time guard: temporal node types require `valid_from` on every
@@ -16794,14 +16755,13 @@ fn execute_create_node(
             break;
         }
     }
-    if let Some(ref tlabel) = temporal_label {
-        let has_valid_from = properties.iter().any(|(name, _)| name == "valid_from");
-        if !has_valid_from {
-            return Err(ExecutionError::Unsupported(format!(
-                "label '{tlabel}' is TEMPORAL: CREATE requires a 'valid_from' \
-                 timestamp property on every node"
-            )));
-        }
+    if let Some(tlabel) = temporal_label
+        && !properties.iter().any(|(name, _)| name == "valid_from")
+    {
+        return Err(ExecutionError::Unsupported(format!(
+            "label '{tlabel}' is TEMPORAL: CREATE requires a 'valid_from' \
+             timestamp property on every node"
+        )));
     }
 
     // Every row, of a table or not, is a node with an id from the lease. A
@@ -16818,7 +16778,6 @@ fn execute_create_node(
     // commit that gates the partitions' writes: its own verdict refuses the
     // statement before the first, so none of it lands.
     if table_columnar
-        && !input_rows.is_empty()
         && ctx.engine.columnar_write_pressure(&table_label)
             == coordinode_storage::engine::core::WritePressure::Stop
     {
@@ -16856,23 +16815,23 @@ fn execute_create_node(
     // For STRICT and VALIDATED: every required (NOT NULL) property is named
     // in the CREATE clause. Per proto PropertyDefinition.required: "Writes
     // missing this property are rejected in STRICT and VALIDATED modes."
-    // The clause is the same for every row, so it is checked once, when
-    // there is a row to create.
-    if !input_rows.is_empty()
-        && matches!(mode, SchemaMode::Strict | SchemaMode::Validated)
+    // The clause is the same for every row, so it is checked once.
+    if matches!(mode, SchemaMode::Strict | SchemaMode::Validated)
         && let Some(schema_ref) = schema.as_ref()
+        && let Some((prop_name, _)) = schema_ref.properties.iter().find(|(name, def)| {
+            def.not_null && def.default.is_none() && !properties.iter().any(|(n, _)| n == *name)
+        })
     {
-        for (prop_name, def) in &schema_ref.properties {
-            if def.not_null
-                && def.default.is_none()
-                && !properties.iter().any(|(n, _)| n == prop_name)
-            {
-                return Err(ExecutionError::SchemaViolation(format!(
-                    "required property '{prop_name}' is missing in CREATE"
-                )));
-            }
-        }
+        return Err(ExecutionError::SchemaViolation(format!(
+            "required property '{prop_name}' is missing in CREATE"
+        )));
     }
+
+    let rules = WrittenProperties {
+        mode,
+        schema: schema.as_deref(),
+        label: &table_label,
+    };
 
     for input_row in input_rows {
         // A lease this draw takes is the statement's own work.
@@ -16891,129 +16850,16 @@ fn execute_create_node(
         for ((prop_name, expr), &field_id) in properties.iter().zip(&field_ids) {
             // Map literals → Document for full dot-notation support in storage.
             let val = eval_neutral(expr, input_row)?.map_to_document();
-
-            match mode {
-                SchemaMode::Validated => {
-                    let Some(schema_ref) = schema.as_ref() else {
-                        unreachable!()
-                    };
-                    match schema_ref.get_property(prop_name) {
-                        Some(def) if def.is_computed() => {
-                            return Err(ExecutionError::SchemaViolation(format!(
-                                "cannot SET computed property '{prop_name}'"
-                            )));
-                        }
-                        Some(def) => {
-                            // Declared non-computed property → validate type, then set.
-                            validate_one(prop_name, &val, def).map_err(schema_refusal)?;
-                            record.set(field_id, val);
-                        }
-                        None => {
-                            // Undeclared in VALIDATED mode → extra overflow map.
-                            record.set_extra(prop_name, val);
-                        }
-                    }
-                }
-                SchemaMode::Strict => {
-                    let label_name = labels.first().map_or("?", String::as_str);
-                    match schema.as_ref().and_then(|s| s.get_property(prop_name)) {
-                        None => {
-                            return Err(ExecutionError::SchemaViolation(format!(
-                                "unknown property '{prop_name}' for strict label '{label_name}'"
-                            )));
-                        }
-                        Some(def) if def.is_computed() => {
-                            return Err(ExecutionError::SchemaViolation(format!(
-                                "cannot SET computed property '{prop_name}'"
-                            )));
-                        }
-                        Some(def) => {
-                            // Declared non-computed property → validate type, then set.
-                            validate_one(prop_name, &val, def).map_err(schema_refusal)?;
-                            record.set(field_id, val);
-                        }
-                    }
-                }
-                SchemaMode::Flexible => {
-                    // No type enforcement; the unordered members a property
-                    // declares hold in every mode.
-                    if let Some(def) = schema.as_ref().and_then(|s| s.get_property(prop_name)) {
-                        validate_members(prop_name, &val, def).map_err(schema_refusal)?;
-                    }
-                    record.set(field_id, val);
-                }
-            }
+            rules.set(&mut record, (prop_name, field_id), val)?;
         }
 
-        // Temporal storage path: when the (primary or any) label is
-        // TEMPORAL, extract `valid_from` from the supplied properties and
-        // emit the per-version key. Auto-populate `__ingestion_ts__` from
-        // the current HLC commit timestamp so the bitemporal system-axis is
-        // queryable without an additional lookup. Mirror of the temporal-
-        // edge write path in `execute_create_edge`.
-        let valid_from_for_key: Option<i64> = if let Some(ref tlabel) = temporal_label {
-            let mut vf: Option<i64> = None;
-            for (prop_name, expr) in properties {
-                if prop_name == "valid_from" {
-                    let val = eval_neutral(expr, input_row)?;
-                    vf = match &val {
-                        Value::Int(ms) => Some(*ms),
-                        Value::Timestamp(ms) => Some(*ms),
-                        Value::Null => {
-                            return Err(ExecutionError::Unsupported(format!(
-                                "label '{tlabel}' is TEMPORAL: valid_from must not be NULL"
-                            )));
-                        }
-                        other => {
-                            return Err(ExecutionError::Unsupported(format!(
-                                "label '{tlabel}' is TEMPORAL: valid_from must be INT or \
-                                 TIMESTAMP (epoch microseconds, as `now()` returns; \
-                                 `timestamp()` is milliseconds and will not compare \
-                                 against engine-assigned versions), got {other:?}"
-                            )));
-                        }
-                    };
-                    break;
-                }
-            }
-            // The earlier guard ensured a valid_from property was supplied;
-            // an absent value here would be a programmer error.
-            vf
-        } else {
-            None
+        // A node of a temporal label is keyed by its version's start; its
+        // interval and system time follow the rules of a temporal edge.
+        let valid_from_for_key = match temporal_label {
+            Some(tlabel) => node_version_start(tlabel, properties, input_row)?,
+            None => None,
         };
-
-        // Optional `valid_to` interval invariant: when both ends present,
-        // `valid_to` must be strictly greater than `valid_from`. Same rule
-        // as temporal edges — a zero-duration version is never useful and
-        // almost certainly a user mistake.
-        if let (Some(tlabel), Some(vf)) = (&temporal_label, valid_from_for_key) {
-            for (prop_name, expr) in properties {
-                if prop_name == "valid_to" {
-                    let val = eval_neutral(expr, input_row)?;
-                    let vt_opt: Option<i64> = match &val {
-                        Value::Int(ms) => Some(*ms),
-                        Value::Timestamp(ms) => Some(*ms),
-                        Value::Null => None,
-                        other => {
-                            return Err(ExecutionError::Unsupported(format!(
-                                "label '{tlabel}' is TEMPORAL: valid_to must be INT, TIMESTAMP, \
-                                 or NULL, got {other:?}"
-                            )));
-                        }
-                    };
-                    if let Some(vt) = vt_opt
-                        && vt <= vf
-                    {
-                        return Err(ExecutionError::Unsupported(format!(
-                            "label '{tlabel}' is TEMPORAL: valid_to ({vt}) must be strictly \
-                             greater than valid_from ({vf})"
-                        )));
-                    }
-                    break;
-                }
-            }
-
+        if valid_from_for_key.is_some() {
             // Auto-populate `__ingestion_ts__` from current HLC commit time.
             // The field is engine-owned, user-immutable, and lets bitemporal
             // AS-OF queries resolve the system-time axis without an extra
@@ -17065,13 +16911,12 @@ fn execute_create_node(
             let trigger_params = trigger_params_for_node_create(node_id, &props_map);
 
             for label in labels {
-                let target_segment =
-                    coordinode_core::schema::triggers::TriggerTargetSchema::label(label.clone())
-                        .index_key_segment();
-                let matched = ctx.lookup_matching_triggers(&target_segment, "c")?;
-                if !matched.is_empty() {
-                    fire_before_commit_triggers(&matched, &trigger_params, ctx)?;
-                }
+                fire_triggers_on(
+                    &TriggerTargetSchema::label(label),
+                    "c",
+                    &trigger_params,
+                    ctx,
+                )?;
             }
         }
 
@@ -17095,6 +16940,167 @@ fn execute_create_node(
     }
 
     Ok(results)
+}
+
+/// How the properties a CREATE writes are checked and stored: by the `schema`
+/// of the node's primary `label` in its `mode`.
+struct WrittenProperties<'a> {
+    mode: SchemaMode,
+    schema: Option<&'a LabelSchema>,
+    label: &'a str,
+}
+
+impl WrittenProperties<'_> {
+    /// Set the property `name`, registered as `field_id`, of `record` to
+    /// `value`.
+    fn set(
+        &self,
+        record: &mut NodeRecord,
+        (name, field_id): (&str, u32),
+        value: Value,
+    ) -> Result<(), ExecutionError> {
+        let declared = self.schema.and_then(|s| s.get_property(name));
+        match (self.mode, declared) {
+            // No type enforcement; the unordered members a property declares
+            // hold in every mode.
+            (SchemaMode::Flexible, declared) => {
+                if let Some(def) = declared {
+                    validate_members(name, &value, def).map_err(schema_refusal)?;
+                }
+            }
+            (SchemaMode::Validated | SchemaMode::Strict, Some(def)) => {
+                if def.is_computed() {
+                    return Err(ExecutionError::SchemaViolation(format!(
+                        "cannot SET computed property '{name}'"
+                    )));
+                }
+                validate_one(name, &value, def).map_err(schema_refusal)?;
+            }
+            // Undeclared: kept by name in the overflow map.
+            (SchemaMode::Validated, None) => {
+                record.set_extra(name, value);
+                return Ok(());
+            }
+            (SchemaMode::Strict, None) => {
+                return Err(ExecutionError::SchemaViolation(format!(
+                    "unknown property '{name}' for strict label '{}'",
+                    self.label
+                )));
+            }
+        }
+        record.set(field_id, value);
+        Ok(())
+    }
+}
+
+/// The start of the version a CREATE writes for a node of the temporal
+/// `label`: its `valid_from`, which `valid_to`, when given, must follow. A
+/// version of no duration is never useful and almost certainly a mistake.
+/// `None` when the CREATE names no `valid_from`.
+fn node_version_start(
+    label: &str,
+    properties: &[(String, crate::plan::expr::Expr)],
+    row: &Row,
+) -> Result<Option<i64>, ExecutionError> {
+    let given = |wanted: &str| {
+        properties
+            .iter()
+            .find(|(name, _)| name == wanted)
+            .map(|(_, expr)| eval_neutral(expr, row))
+            .transpose()
+    };
+    let from = match given("valid_from")? {
+        None => return Ok(None),
+        Some(Value::Int(us) | Value::Timestamp(us)) => us,
+        Some(Value::Null) => {
+            return Err(ExecutionError::Unsupported(format!(
+                "label '{label}' is TEMPORAL: valid_from must not be NULL"
+            )));
+        }
+        Some(other) => {
+            return Err(ExecutionError::Unsupported(format!(
+                "label '{label}' is TEMPORAL: valid_from must be INT or \
+                 TIMESTAMP (epoch microseconds, as `now()` returns; \
+                 `timestamp()` is milliseconds and will not compare \
+                 against engine-assigned versions), got {other:?}"
+            )));
+        }
+    };
+    match given("valid_to")? {
+        None | Some(Value::Null) => {}
+        Some(Value::Int(to) | Value::Timestamp(to)) => {
+            if to <= from {
+                return Err(ExecutionError::Unsupported(format!(
+                    "label '{label}' is TEMPORAL: valid_to ({to}) must be strictly \
+                     greater than valid_from ({from})"
+                )));
+            }
+        }
+        Some(other) => {
+            return Err(ExecutionError::Unsupported(format!(
+                "label '{label}' is TEMPORAL: valid_to must be INT, TIMESTAMP, \
+                 or NULL, got {other:?}"
+            )));
+        }
+    }
+    Ok(Some(from))
+}
+
+/// The interval of the version a CREATE writes for an edge of a temporal type,
+/// taken from the properties as they are evaluated.
+#[derive(Default)]
+struct EdgeInterval {
+    from: Option<i64>,
+    to: Option<i64>,
+}
+
+impl EdgeInterval {
+    /// Take the bound the property `name` gives, if it is one. Integers and
+    /// timestamps are both epoch microseconds: the start goes into the key
+    /// unconverted, so the caller's scale is the stored scale.
+    fn take(&mut self, edge_type: &str, name: &str, value: &Value) -> Result<(), ExecutionError> {
+        match (name, value) {
+            ("valid_from", Value::Int(us) | Value::Timestamp(us)) => self.from = Some(*us),
+            ("valid_from", Value::Null) => {
+                return Err(ExecutionError::Unsupported(format!(
+                    "temporal edge '{edge_type}': valid_from must not be NULL"
+                )));
+            }
+            ("valid_from", other) => {
+                return Err(ExecutionError::Unsupported(format!(
+                    "temporal edge '{edge_type}': valid_from must be INT or \
+                     TIMESTAMP (epoch microseconds, as `now()` returns; \
+                     `timestamp()` is milliseconds and will not compare \
+                     against microsecond versions), got {other:?}"
+                )));
+            }
+            ("valid_to", Value::Int(us) | Value::Timestamp(us)) => self.to = Some(*us),
+            ("valid_to", Value::Null) => self.to = None,
+            ("valid_to", other) => {
+                return Err(ExecutionError::Unsupported(format!(
+                    "temporal edge '{edge_type}': valid_to must be INT, \
+                     TIMESTAMP, or NULL, got {other:?}"
+                )));
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// The start the version is keyed by, `None` when no property gave one. An
+    /// end must follow it: a version of no duration is active at no instant,
+    /// so it is never useful data and almost certainly a mistake.
+    fn start(&self, edge_type: &str) -> Result<Option<i64>, ExecutionError> {
+        if let (Some(from), Some(to)) = (self.from, self.to)
+            && to <= from
+        {
+            return Err(ExecutionError::Unsupported(format!(
+                "temporal edge '{edge_type}': valid_to ({to}) must be strictly \
+                 greater than valid_from ({from})"
+            )));
+        }
+        Ok(self.from)
+    }
 }
 
 /// CREATE edge: add to both forward and reverse posting lists.
@@ -17166,9 +17172,6 @@ fn execute_create_edge(
         // Temporal:     key = edgeprop:<TYPE>:<src BE>:<tgt BE>:<valid_from BE>
         // Value: MessagePack map of field_id → Value (same as node properties)
         if !properties.is_empty() {
-            let mut prop_map: Vec<(u32, Value)> = Vec::with_capacity(properties.len());
-            let mut valid_from_value: Option<i64> = None;
-            let mut valid_to_value: Option<i64> = None;
             // Reject writes to reserved metadata field names that would
             // otherwise collide with engine-internal row columns, before any
             // name of the edge is registered.
@@ -17183,60 +17186,16 @@ fn execute_create_edge(
             }
             let names: Vec<&str> = properties.iter().map(|(n, _)| n.as_str()).collect();
             let field_ids = ctx.field_ids(&names)?;
+            let mut prop_map: Vec<(u32, Value)> = Vec::with_capacity(properties.len());
+            let mut interval = EdgeInterval::default();
             for ((prop_name, expr), field_id) in properties.iter().zip(field_ids) {
                 let value = eval_neutral(expr, row)?.map_to_document();
-                if is_temporal && prop_name == "valid_from" {
-                    // Accept both Int and Timestamp, both read as epoch
-                    // microseconds: the value goes into the key unconverted, so
-                    // the caller's scale is the stored scale.
-                    // Reject Null (explicit null violates the temporal contract)
-                    // and any other type.
-                    valid_from_value = match &value {
-                        Value::Int(us) => Some(*us),
-                        Value::Timestamp(us) => Some(*us),
-                        Value::Null => {
-                            return Err(ExecutionError::Unsupported(format!(
-                                "temporal edge '{edge_type}': valid_from must not be NULL"
-                            )));
-                        }
-                        other => {
-                            return Err(ExecutionError::Unsupported(format!(
-                                "temporal edge '{edge_type}': valid_from must be INT or \
-                                 TIMESTAMP (epoch microseconds, as `now()` returns; \
-                                 `timestamp()` is milliseconds and will not compare \
-                                 against microsecond versions), got {other:?}"
-                            )));
-                        }
-                    };
-                }
-                if is_temporal && prop_name == "valid_to" {
-                    valid_to_value = match &value {
-                        Value::Int(ms) => Some(*ms),
-                        Value::Timestamp(ms) => Some(*ms),
-                        Value::Null => None,
-                        other => {
-                            return Err(ExecutionError::Unsupported(format!(
-                                "temporal edge '{edge_type}': valid_to must be INT, \
-                                 TIMESTAMP, or NULL, got {other:?}"
-                            )));
-                        }
-                    };
+                if is_temporal {
+                    interval.take(edge_type, prop_name, &value)?;
                 }
                 prop_map.push((field_id, value));
             }
-            // Interval sanity check: valid_to (if set) must be > valid_from.
-            // A zero-duration version (valid_to == valid_from) is rejected too
-            // — temporal_active_at would never return true for it, so it is
-            // never a useful piece of data and almost certainly a bug.
-            if let (Some(vf), Some(vt)) = (valid_from_value, valid_to_value)
-                && vt <= vf
-            {
-                return Err(ExecutionError::Unsupported(format!(
-                    "temporal edge '{edge_type}': valid_to ({vt}) must be strictly \
-                     greater than valid_from ({vf})"
-                )));
-            }
-            let valid_from_for_key = if is_temporal { valid_from_value } else { None };
+            let valid_from_for_key = interval.start(edge_type)?;
             ctx.mvcc_put_edge_props_either(
                 edge_type,
                 source_id,
@@ -17257,13 +17216,8 @@ fn execute_create_edge(
         }
         let trigger_params =
             trigger_params_for_edge_create(edge_type, source_id, target_id, &resolved_props);
-        let target_segment =
-            coordinode_core::schema::triggers::TriggerTargetSchema::edge_type(edge_type)
-                .index_key_segment();
-        let matched = ctx.lookup_matching_triggers(&target_segment, "c")?;
-        if !matched.is_empty() {
-            fire_before_commit_triggers(&matched, &trigger_params, ctx)?;
-        }
+        let target = TriggerTargetSchema::edge_type(edge_type);
+        fire_triggers_on(&target, "c", &trigger_params, ctx)?;
 
         let mut out_row = row.clone();
         if let Some(ev) = edge_variable {
@@ -21064,16 +21018,13 @@ fn create_single_edge(
     // DETACH DOCUMENT (for the new connecting edge); semantically a
     // `CREATE (a)-[:TYPE]->(b)` so the same trigger must fire. No inline
     // properties are written here, so `$after` is empty.
-    let resolved_props: Vec<(String, Value)> = Vec::new();
-    let trigger_params = trigger_params_for_edge_create(edge_type, src, tgt, &resolved_props);
-    let target_segment =
-        coordinode_core::schema::triggers::TriggerTargetSchema::edge_type(edge_type)
-            .index_key_segment();
-    let matched = ctx.lookup_matching_triggers(&target_segment, "c")?;
-    if !matched.is_empty() {
-        fire_before_commit_triggers(&matched, &trigger_params, ctx)?;
-    }
-    Ok(())
+    let params = trigger_params_for_edge_create(edge_type, src, tgt, &[]);
+    fire_triggers_on(
+        &TriggerTargetSchema::edge_type(edge_type),
+        "c",
+        &params,
+        ctx,
+    )
 }
 
 /// Emit a `DocDelta::RemoveProperty` (for single-segment paths on an interned
@@ -24053,6 +24004,18 @@ pub(crate) fn fire_before_commit_triggers(
         }
     }
     Ok(())
+}
+
+/// Fire the triggers registered on `target` for `event` (`"c"`, `"u"` or
+/// `"d"`) with `params`.
+fn fire_triggers_on(
+    target: &TriggerTargetSchema,
+    event: &str,
+    params: &HashMap<String, Value>,
+    ctx: &mut ExecutionContext<'_>,
+) -> Result<(), ExecutionError> {
+    let matched = ctx.lookup_matching_triggers(&target.index_key_segment(), event)?;
+    fire_before_commit_triggers(&matched, params, ctx)
 }
 
 /// Persist a queued AFTER COMMIT event for `trigger` into the current
