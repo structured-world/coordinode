@@ -210,16 +210,21 @@ fn edge_identity_resolves_from_the_declaration() {
         })
     );
 
-    for temporal in [false, true] {
+    for (temporal, value_type) in [
+        (false, PropertyType::Blob),
+        (true, PropertyType::Blob),
+        (false, PropertyType::Binary),
+        (true, PropertyType::Binary),
+    ] {
         let mut asserts = EdgeTypeSchema::new("ASSERTS");
         asserts.set_temporal(temporal);
-        asserts.add_property(PropertyDef::new("key", PropertyType::Blob).not_null());
+        asserts.add_property(PropertyDef::new("key", value_type.clone()).not_null());
         asserts.resolve_identity(Some("key")).expect("explicit");
         assert_eq!(
             asserts
                 .discriminator()
                 .map(|d| (d.column.as_str(), &d.value_type)),
-            Some(("key", &PropertyType::Blob))
+            Some(("key", &value_type))
         );
         assert!(!asserts.is_start_identified(), "temporal={temporal}");
         let restored =
@@ -280,6 +285,61 @@ fn edge_identity_refuses_what_cannot_identify_an_instance() {
     micros.add_property(PropertyDef::new(VALID_FROM, PropertyType::Int));
     micros.resolve_identity(None).expect("int start");
     assert!(micros.is_start_identified());
+}
+
+/// A temporal type's bounds are times whichever property identifies its
+/// edges: a BINARY `valid_from` or `valid_to` is refused named as the
+/// discriminator, beside an independent one and beside none. A type that is
+/// not temporal has no bounds, and there the name is any other property's.
+#[test]
+fn a_temporal_bound_is_never_binary() {
+    let declared = |temporal: bool, bound: &str| {
+        let mut schema = EdgeTypeSchema::new("ASSERTS");
+        schema.set_temporal(temporal);
+        schema.add_property(PropertyDef::new("key", PropertyType::Binary).not_null());
+        schema.add_property(PropertyDef::new(bound, PropertyType::Binary).not_null());
+        schema
+    };
+    for bound in ["valid_from", "valid_to"] {
+        for discriminator in [Some(bound), Some("key"), None] {
+            let mut schema = declared(true, bound);
+            let error = schema
+                .resolve_identity(discriminator)
+                .expect_err("a binary bound");
+            assert!(
+                error.contains(&format!("'{bound}' is a TIMESTAMP")) && error.contains("BINARY"),
+                "{discriminator:?}: {error}"
+            );
+            assert_eq!(schema.discriminator(), None);
+        }
+        let mut plain = declared(false, bound);
+        plain.resolve_identity(Some(bound)).expect("not a bound");
+        assert!(!plain.is_start_identified());
+        assert_eq!(
+            plain.discriminator().map(|d| &d.value_type),
+            Some(&PropertyType::Binary)
+        );
+    }
+
+    // Beside time bounds, an independent BINARY discriminator stands.
+    let mut asserts = declared(true, "source");
+    asserts.add_property(PropertyDef::new("valid_from", PropertyType::Timestamp).not_null());
+    asserts.add_property(PropertyDef::new("valid_to", PropertyType::Int));
+    asserts.resolve_identity(Some("key")).expect("time bounds");
+    assert!(!asserts.is_start_identified());
+}
+
+/// A BINARY discriminator is held to what every discriminator is: declared,
+/// and never null.
+#[test]
+fn a_nullable_or_undeclared_binary_discriminator_is_refused() {
+    let mut schema = EdgeTypeSchema::new("ASSERTS");
+    schema.add_property(PropertyDef::new("key", PropertyType::Binary));
+    for (named, why) in [("key", "NOT NULL"), ("other", "does not declare")] {
+        let error = schema.resolve_identity(Some(named)).expect_err(why);
+        assert!(error.contains(why), "{error}");
+        assert_eq!(schema.discriminator(), None);
+    }
 }
 
 #[test]

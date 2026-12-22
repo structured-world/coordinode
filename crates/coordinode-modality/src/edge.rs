@@ -33,11 +33,11 @@
 //! posting lists) is a separate design and intentionally NOT decided here.
 
 use coordinode_core::graph::edge::{
-    EdgeProperties, PostingList, decode_discriminated_edgeprop_key, decode_temporal_edgeprop_key,
-    encode_adj_key_forward, encode_adj_key_reverse, encode_discriminated_edgeprop_key,
-    encode_edge_props, encode_edgeprop_key, encode_temporal_edgeprop_key,
-    temporal_edgeprop_pair_prefix, valid_from_upper_bound_key, write_adj_key_forward,
-    write_adj_key_reverse,
+    EdgeProperties, MAX_EDGEPROP_KEY_LEN, PostingList, decode_discriminated_edgeprop_key,
+    decode_temporal_edgeprop_key, encode_adj_key_forward, encode_adj_key_reverse,
+    encode_discriminated_edgeprop_key, encode_edge_props, encode_edgeprop_key,
+    encode_temporal_edgeprop_key, temporal_edgeprop_pair_prefix, valid_from_upper_bound_key,
+    write_adj_key_forward, write_adj_key_reverse,
 };
 use coordinode_core::graph::node::NodeId;
 use coordinode_core::graph::types::Value;
@@ -209,9 +209,12 @@ pub trait EdgeStore {
     /// edgeprop body is keyed by the discriminator value, and the adjacency
     /// posting gets a set-semantics add (a target appears iff at least one
     /// instance exists for the pair). `discriminator` must be a supported
-    /// discriminator type (Int / Timestamp / Float / Bool / String / Blob); a
-    /// non-supported value is a [`StoreError::Invariant`] — the schema validates
-    /// the column type at DDL time, so this cannot happen for correct callers.
+    /// discriminator type (Int / Timestamp / Float / Bool / String / Binary /
+    /// Blob); a non-supported value is a [`StoreError::Invariant`]: the schema
+    /// validates the column type at DDL time, so this cannot happen for correct
+    /// callers. A value whose complete key is longer than
+    /// [`MAX_EDGEPROP_KEY_LEN`] is a [`StoreError::Invariant`] too: it is never
+    /// cut to fit. Either way nothing is staged.
     fn put_edge_discriminated(
         &self,
         txn: &mut Transaction,
@@ -591,6 +594,19 @@ impl LocalEdgeStore {
         }
     }
 
+    /// Refuse an instance `key` of `edge_type` the store cannot hold, before
+    /// anything of its write is staged: the engine admits no longer key.
+    fn check_key_len(edge_type: &str, key: &[u8]) -> StoreResult<()> {
+        if key.len() > MAX_EDGEPROP_KEY_LEN {
+            return Err(StoreError::Invariant(format!(
+                "the key of an instance of edge type {edge_type} takes {} bytes with its \
+                 discriminator, over the {MAX_EDGEPROP_KEY_LEN} a key may take",
+                key.len()
+            )));
+        }
+        Ok(())
+    }
+
     fn encode_props(props: &EdgeProperties) -> StoreResult<Vec<u8>> {
         props.to_msgpack().map_err(|e| StoreError::Decode {
             kind: "edge properties",
@@ -684,6 +700,7 @@ impl EdgeStore for LocalEdgeStore {
             Some(suffix) => {
                 let mut key = temporal_edgeprop_pair_prefix(edge_type, src, tgt);
                 key.extend_from_slice(suffix);
+                Self::check_key_len(edge_type, &key)?;
                 key
             }
         };
@@ -838,6 +855,7 @@ impl EdgeStore for LocalEdgeStore {
                     "unsupported discriminator value for edge type {edge_type}: {discriminator:?}"
                 ))
             })?;
+        Self::check_key_len(edge_type, &ep_key)?;
         let body = Self::encode_props(props)?;
         Self::claim_endpoints_alive(txn, src, tgt);
         Self::claim_pair(
@@ -867,6 +885,10 @@ impl EdgeStore for LocalEdgeStore {
                     "unsupported discriminator value for edge type {edge_type}: {discriminator:?}"
                 ))
             })?;
+        // No stored key is this long, and the engine takes none to look up.
+        if key.len() > MAX_EDGEPROP_KEY_LEN {
+            return Ok(None);
+        }
         match txn.read_untracked(Partition::EdgeProp, &key)? {
             Some(bytes) => Self::decode_props(&bytes).map(Some),
             None => Ok(None),
@@ -1218,5 +1240,5 @@ impl EdgeStore for LocalEdgeStore {
 }
 
 #[cfg(test)]
-#[allow(clippy::expect_used, clippy::unwrap_used)]
+#[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 mod tests;

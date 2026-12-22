@@ -1208,6 +1208,9 @@ pub struct EdgeDiscriminator {
 /// identified by.
 pub const VALID_FROM: &str = "valid_from";
 
+/// The property holding the end of a temporal edge's valid time.
+const VALID_TO: &str = "valid_to";
+
 /// Schema definition for an edge type.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct EdgeTypeSchema {
@@ -1349,10 +1352,29 @@ impl EdgeTypeSchema {
     /// # Errors
     ///
     /// The discriminator is not a declared stored property, may be null, or
-    /// has a type that cannot identify an instance; a temporal type's
-    /// `valid_from` is declared with a type other than TIMESTAMP.
+    /// has a type that cannot identify an instance; a temporal type declares
+    /// its `valid_from` or `valid_to` with a type other than TIMESTAMP or
+    /// INT, whichever property identifies its instances.
     pub fn resolve_identity(&mut self, declared: Option<&str>) -> Result<(), String> {
         let name = &self.name;
+        if self.temporal {
+            // A bound is a TIMESTAMP or an INT of Unix microseconds, the unit
+            // both time axes share; as a start the two encode to one key.
+            for bound in [VALID_FROM, VALID_TO] {
+                if let Some(def) = self.properties.get(bound)
+                    && !matches!(
+                        def.property_type,
+                        PropertyType::Timestamp | PropertyType::Int
+                    )
+                {
+                    return Err(format!(
+                        "edge type '{name}' is temporal, so its '{bound}' is a TIMESTAMP \
+                         or an INT of Unix microseconds, not {}",
+                        def.property_type
+                    ));
+                }
+            }
+        }
         let discriminator = match declared {
             Some(column) => {
                 let Some(def) = self.properties.get(column) else {
@@ -1372,11 +1394,13 @@ impl EdgeTypeSchema {
                         | PropertyType::Bool
                         | PropertyType::Timestamp
                         | PropertyType::String
+                        | PropertyType::Binary
                         | PropertyType::Blob
                 ) {
                     return Err(format!(
                         "the discriminator '{column}' of edge type '{name}' is {}; an instance \
-                         is identified by an INT, FLOAT, BOOL, TIMESTAMP, STRING or BLOB value",
+                         is identified by an INT, FLOAT, BOOL, TIMESTAMP, STRING, BINARY or \
+                         BLOB value",
                         def.property_type
                     ));
                 }
@@ -1385,32 +1409,13 @@ impl EdgeTypeSchema {
                     value_type: def.property_type.clone(),
                 })
             }
-            None if self.temporal => {
-                // A start is a TIMESTAMP or an INT of Unix microseconds, the
-                // unit both time axes share; the two encode to one key.
-                let value_type = match self.properties.get(VALID_FROM) {
-                    None => PropertyType::Timestamp,
-                    Some(def)
-                        if matches!(
-                            def.property_type,
-                            PropertyType::Timestamp | PropertyType::Int
-                        ) =>
-                    {
-                        def.property_type.clone()
-                    }
-                    Some(def) => {
-                        return Err(format!(
-                            "edge type '{name}' is temporal, so its '{VALID_FROM}' is a TIMESTAMP \
-                             or an INT of Unix microseconds, not {}",
-                            def.property_type
-                        ));
-                    }
-                };
-                Some(EdgeDiscriminator {
-                    column: VALID_FROM.to_string(),
-                    value_type,
-                })
-            }
+            None if self.temporal => Some(EdgeDiscriminator {
+                column: VALID_FROM.to_string(),
+                value_type: self
+                    .properties
+                    .get(VALID_FROM)
+                    .map_or(PropertyType::Timestamp, |def| def.property_type.clone()),
+            }),
             None => None,
         };
         self.discriminator = discriminator;

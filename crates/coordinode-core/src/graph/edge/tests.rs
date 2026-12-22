@@ -632,6 +632,116 @@ fn discriminator_blob_is_its_complete_value() {
     );
 }
 
+/// A BINARY discriminator is its bytes, whatever they are: none at all, NUL,
+/// the key's own separator, invalid UTF-8, a time's eight bytes. Each comes
+/// back as declared from the whole key, and the key ends with the bytes
+/// verbatim.
+#[test]
+fn discriminator_binary_is_its_bytes_verbatim() {
+    let (src, tgt) = (NodeId::from_raw(1), NodeId::from_raw(2));
+    let start = 1_710_000_000_000_000_i64;
+    let start_bytes =
+        encode_discriminator_value(&PropertyValue::Timestamp(start)).expect("timestamp");
+    assert_eq!(start_bytes.len(), 8);
+    for bytes in [
+        vec![],
+        vec![0],
+        b":".to_vec(),
+        b"a:b:".to_vec(),
+        vec![0xff, 0xfe, 0x80],
+        start_bytes,
+        vec![0x5a; 16],
+        vec![0x5a; 300],
+    ] {
+        let value = PropertyValue::Binary(bytes.clone());
+        let key = encode_discriminated_edgeprop_key("ASSERTS", src, tgt, &value).expect("binary");
+        let mut expected = temporal_edgeprop_pair_prefix("ASSERTS", src, tgt);
+        expected.extend_from_slice(&bytes);
+        assert_eq!(key, expected, "no length, digest or conversion: {bytes:?}");
+        assert_eq!(
+            decode_discriminated_edgeprop_key(&key, &PropertyType::Binary),
+            Some(("ASSERTS".to_string(), src, tgt, value)),
+            "{bytes:?}"
+        );
+    }
+}
+
+/// The empty BINARY value is an instance of its own: its key ends with the
+/// separator, which the pair's property record does not have, and null
+/// identifies nothing.
+#[test]
+fn discriminator_empty_binary_is_not_an_absent_one() {
+    let (src, tgt) = (NodeId::from_raw(1), NodeId::from_raw(2));
+    let empty =
+        encode_discriminated_edgeprop_key("ASSERTS", src, tgt, &PropertyValue::Binary(Vec::new()))
+            .expect("empty binary");
+    let pair = encode_edgeprop_key("ASSERTS", src, tgt);
+    assert_ne!(empty, pair);
+    assert_eq!(
+        decode_discriminated_edgeprop_key(&pair, &PropertyType::Binary),
+        None,
+        "the pair's own record names no instance"
+    );
+    assert_eq!(
+        encode_discriminated_edgeprop_key("ASSERTS", src, tgt, &PropertyValue::Null),
+        None
+    );
+}
+
+/// BINARY keys sort as their bytes do, unsigned and a prefix first, and a
+/// value is told from every extension of it.
+#[test]
+fn discriminator_binary_sorts_as_unsigned_bytes_a_prefix_first() {
+    let ascending: [&[u8]; 7] = [&[], &[0], &[0, 0], &[0, 1], &[1], &[0x7f, 0xff], &[0x80]];
+    let keys: Vec<Vec<u8>> = ascending
+        .iter()
+        .map(|bytes| {
+            encode_discriminated_edgeprop_key(
+                "ASSERTS",
+                NodeId::from_raw(1),
+                NodeId::from_raw(2),
+                &PropertyValue::Binary(bytes.to_vec()),
+            )
+            .expect("binary")
+        })
+        .collect();
+    assert!(keys.windows(2).all(|w| w[0] < w[1]), "{keys:?}");
+}
+
+/// The declared type says what a suffix is: the same eight bytes are the
+/// bytes of a BINARY, a reference of a BLOB, an instant of a TIMESTAMP.
+#[test]
+fn discriminator_suffix_is_read_by_its_declared_type() {
+    let instant = PropertyValue::Timestamp(1_710_000_000_000_000);
+    let suffix = encode_discriminator_value(&instant).expect("timestamp");
+    assert_eq!(
+        decode_discriminator_value(&suffix, &PropertyType::Binary),
+        Some(PropertyValue::Binary(suffix.clone()))
+    );
+    assert_eq!(
+        decode_discriminator_value(&suffix, &PropertyType::Blob),
+        Some(PropertyValue::Blob(suffix.clone()))
+    );
+    assert_eq!(
+        decode_discriminator_value(&suffix, &PropertyType::Timestamp),
+        Some(instant)
+    );
+    // Bytes no TIMESTAMP or STRING has are refused there and read here.
+    let odd = [0xff, 0xfe, 0x80];
+    assert_eq!(
+        decode_discriminator_value(&odd, &PropertyType::Timestamp),
+        None
+    );
+    assert_eq!(
+        decode_discriminator_value(&odd, &PropertyType::String),
+        None
+    );
+    assert_eq!(
+        decode_discriminator_value(&odd, &PropertyType::Binary),
+        Some(PropertyValue::Binary(odd.to_vec()))
+    );
+}
+
 /// FLOAT identity follows `=`: negative and positive zero are one value and
 /// share one key; NaN, equal to nothing, cannot identify an instance.
 #[test]

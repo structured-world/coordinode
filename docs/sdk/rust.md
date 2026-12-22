@@ -347,6 +347,39 @@ if publication.is_ready() {
 - The answer's receipt joins the client's causal session, so its next
   transaction sees every object reported ready.
 
+An edge type goes into the same package. Its `discriminator` names the required
+property that, with the two endpoints, identifies one edge, here an
+application's own binary identifier:
+
+```rust
+use coordinode_client::schema::{EdgeTypeDeclaration, PublicationDisposition};
+
+let publication = client
+    .publish_schema(SchemaPackage {
+        edge_types: vec![EdgeTypeDeclaration {
+            name: "ASSERTS".into(),
+            properties: vec![schema::property("fact_id", ScalarType::Binary, true)],
+            temporal: true,
+            discriminator: "fact_id".into(),
+            expected_revision: None,
+        }],
+        ..SchemaPackage::default()
+    })
+    .await?;
+let asserts = publication.object("ASSERTS").expect("declared above");
+// Published before with this very definition: kept, at the same revision.
+let kept = asserts.disposition == PublicationDisposition::Retained;
+```
+
+- A discriminator is an `Int64`, `Float64`, `Bool`, `Timestamp`, `String`,
+  `Binary` or `Blob` property declared required. One that is optional or not
+  declared refuses the whole package with `Reason::InvalidField`, whose `field`
+  is `edge_types[<index>].discriminator`; nothing of the package is published.
+- `Binary` values are compared by length and bytes, and the empty value is a
+  value. A temporal type's `valid_from` and `valid_to` are times and cannot be
+  `Binary`.
+- The discriminator and `temporal` are fixed when the type is created.
+
 The declaration messages are the protocol's own, re-exported from
 `coordinode_client::schema`.
 

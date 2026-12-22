@@ -868,6 +868,131 @@ fn scan_discriminators_sorted_with_set_adjacency() {
     assert_eq!(store.scan_neighbors_out(&r, "KNOWS", a).unwrap(), vec![b]);
 }
 
+/// Parallel instances told apart by BINARY values alone, empty, prefixes of
+/// one another, holding the key's separator, invalid UTF-8 or a time's eight
+/// bytes: each is read back by its exact value and by no other, the scan
+/// gives them in byte order under the declared type, and the pair is
+/// adjacent once.
+#[test]
+fn binary_discriminators_are_exact_instances_of_one_pair() {
+    let db = open();
+    let (a, b) = (NodeId::from_raw(10), NodeId::from_raw(20));
+    let ascending: [&[u8]; 7] = [
+        &[],
+        &[0],
+        &[0, 0],
+        &[0x01, b':', b'x'],
+        &[0x80, 0, 0, 0, 0, 0, 0, 5],
+        &[0xff, 0xfe],
+        &[0xff, 0xfe, 0],
+    ];
+    db.write(|s, t| {
+        for (i, bytes) in ascending.iter().enumerate().rev() {
+            s.put_edge_discriminated(
+                t,
+                "ASSERTS",
+                a,
+                b,
+                &Value::Binary(bytes.to_vec()),
+                &props_with(1, i as i64),
+            )
+            .unwrap();
+        }
+    });
+
+    let store = LocalEdgeStore;
+    let r = db.read();
+    for (i, bytes) in ascending.iter().enumerate() {
+        let props = store
+            .get_props_for(&r, "ASSERTS", a, b, &Value::Binary(bytes.to_vec()))
+            .unwrap()
+            .unwrap_or_else(|| panic!("the instance {bytes:?}"));
+        assert_eq!(props.get(1), Some(&Value::Int(i as i64)), "{bytes:?}");
+    }
+    // A prefix or an extension of stored values that is not one itself.
+    for absent in [&[0xff_u8][..], &[0, 0, 0], &[0x01, b':']] {
+        assert!(
+            store
+                .get_props_for(&r, "ASSERTS", a, b, &Value::Binary(absent.to_vec()))
+                .unwrap()
+                .is_none(),
+            "{absent:?}"
+        );
+    }
+    let scanned: Vec<Value> = store
+        .scan_discriminators(&r, "ASSERTS", a, b, &PropertyType::Binary)
+        .unwrap()
+        .into_iter()
+        .map(|(value, _)| value)
+        .collect();
+    let expected: Vec<Value> = ascending
+        .iter()
+        .map(|bytes| Value::Binary(bytes.to_vec()))
+        .collect();
+    assert_eq!(scanned, expected);
+    assert_eq!(store.scan_neighbors_out(&r, "ASSERTS", a).unwrap(), vec![b]);
+}
+
+/// A discriminator filling the longest key the store holds is stored whole;
+/// one byte more is refused before anything is staged, never cut, whether an
+/// edge is written or restored, and a read by it finds nothing.
+#[test]
+fn a_discriminator_past_the_longest_key_is_refused_unstaged() {
+    let db = open();
+    let (a, b, c) = (
+        NodeId::from_raw(10),
+        NodeId::from_raw(20),
+        NodeId::from_raw(30),
+    );
+    let room = MAX_EDGEPROP_KEY_LEN - temporal_edgeprop_pair_prefix("ASSERTS", a, b).len();
+    let longest = vec![7_u8; room];
+    let longer = vec![7_u8; room + 1];
+    let refused = |result: StoreResult<()>| match result {
+        Err(StoreError::Invariant(why)) => assert!(why.contains("65536 bytes"), "{why}"),
+        other => panic!("not refused as too long: {other:?}"),
+    };
+    db.write(|s, t| {
+        s.put_edge_discriminated(
+            t,
+            "ASSERTS",
+            a,
+            b,
+            &Value::Binary(longest.clone()),
+            &props_with(1, 1),
+        )
+        .unwrap();
+        refused(s.put_edge_discriminated(
+            t,
+            "ASSERTS",
+            a,
+            c,
+            &Value::Binary(longer.clone()),
+            &props_with(1, 2),
+        ));
+        refused(s.put_restored_props(t, "ASSERTS", a, c, Some(&longer), &props_with(1, 3)));
+    });
+
+    let store = LocalEdgeStore;
+    let r = db.read();
+    assert_eq!(
+        store
+            .scan_discriminators(&r, "ASSERTS", a, b, &PropertyType::Binary)
+            .unwrap(),
+        vec![(Value::Binary(longest), props_with(1, 1))]
+    );
+    assert!(
+        store
+            .get_props_for(&r, "ASSERTS", a, b, &Value::Binary(longer))
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        store.scan_neighbors_out(&r, "ASSERTS", a).unwrap(),
+        vec![b],
+        "the refused edge left no adjacency"
+    );
+}
+
 /// Attaching an edge to a node that is being deleted must not commit.
 ///
 /// The two write disjoint keys: the deletion writes the node row, the

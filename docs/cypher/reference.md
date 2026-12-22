@@ -456,11 +456,18 @@ CREATE EDGE TYPE KNOWS WITH (
 CREATE EDGE TYPE ASSERTS TEMPORAL DISCRIMINATED BY (assertion_key) WITH (
   assertion_key: STRING NOT NULL
 )
+
+-- An application's own binary identifier, kept byte for byte.
+CREATE EDGE TYPE CITES WITH (
+  fact_id: BINARY NOT NULL
+) DISCRIMINATED BY (fact_id)
 ```
 
 - `TEMPORAL` opts the type into bitemporal semantics. On `CREATE`, every instance must supply `valid_from`. The engine auto-populates `__ingestion_ts__` (HLC commit-ts, user-readable, immutable). See [Temporal Edges](./temporal-edges.md) for the full bitemporal model.
-- `DISCRIMINATED BY (col)` names the property that, with the endpoints, identifies an edge. The column must be declared in `WITH (...)` as `NOT NULL` with type `INT`, `FLOAT`, `BOOL`, `TIMESTAMP`, `STRING` or `BLOB`; anything else is refused when the type is created, and nothing is written. Two edges are the same edge exactly when their discriminator values are equal: `-0.0` and `0.0` are one value, `NaN` is not accepted, and a `BLOB` is compared by its whole value.
-- A `TEMPORAL` type that names no discriminator is identified by `valid_from` (a `TIMESTAMP`, or an `INT` of Unix microseconds). The resolved discriminator is returned by the statement as `discriminator` and by the schema API.
+- `DISCRIMINATED BY (col)` names the property that, with the endpoints, identifies an edge. The column must be declared in `WITH (...)` as `NOT NULL` with type `INT`, `FLOAT`, `BOOL`, `TIMESTAMP`, `STRING`, `BINARY` or `BLOB`; anything else is refused when the type is created, and nothing is written. Two edges are the same edge exactly when their discriminator values are equal: `-0.0` and `0.0` are one value, `NaN` is not accepted, and a `BLOB` is compared by its whole value.
+- A `BINARY` discriminator is any bytes, for example an application's own identifier. Two values are equal when they have the same length and the same bytes; the empty value is a value, not a missing one, and nothing is read into the bytes (eight of them are not a time, sixteen are not a UUID). Values are ordered as unsigned bytes, a prefix before what extends it. A value is stored whole, never shortened: the edge's stored key, which holds the type's name, the two endpoints and the value, takes at most 65535 bytes.
+- `valid_from` and `valid_to` of a `TEMPORAL` type, when declared, are each a `TIMESTAMP` or an `INT` of Unix microseconds, whichever property identifies its edges. In a type that is not `TEMPORAL` they are ordinary properties.
+- A `TEMPORAL` type that names no discriminator is identified by `valid_from`. The resolved discriminator is returned by the statement as `discriminator` and by the schema API.
 - What identifies an edge is fixed when the type is created; migration is "create new type, copy data, drop old".
 - Reading and writing edges of a type that names its own discriminator is not supported yet: a statement naming such a type is refused by name, and a statement ranging over every type (`MATCH (a)-[r]->(b)`) passes it over.
 - Non-temporal and temporal labels coexist in the same database out of the box — non-temporal pays zero per-node storage overhead.

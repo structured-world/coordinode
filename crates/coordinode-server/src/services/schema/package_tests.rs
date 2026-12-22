@@ -248,6 +248,134 @@ async fn a_malformed_declaration_names_its_field() {
     assert!(labels.is_empty());
 }
 
+/// An edge type identified by its BINARY `fact_id`, holding null when
+/// `required` is false.
+fn identified_by_bytes(name: &str, temporal: bool, required: bool) -> schema::EdgeTypeDeclaration {
+    schema::EdgeTypeDeclaration {
+        name: name.into(),
+        properties: vec![schema::PropertyDefinition {
+            r#type: Some(schema::PropertyType {
+                r#type: Some(schema::property_type::Type::Scalar(
+                    schema::ScalarType::Binary as i32,
+                )),
+            }),
+            required,
+            ..string_property("fact_id")
+        }],
+        temporal,
+        discriminator: "fact_id".into(),
+        expected_revision: None,
+    }
+}
+
+fn edge_types_only(edge_types: Vec<schema::EdgeTypeDeclaration>) -> schema::PublishSchemaRequest {
+    schema::PublishSchemaRequest {
+        labels: vec![],
+        edge_types,
+        constraints: vec![],
+        operation: None,
+        ready_wait: None,
+    }
+}
+
+async fn listed_edge_types(svc: &SchemaServiceImpl) -> Vec<schema::EdgeType> {
+    svc.list_edge_types(Request::new(schema::ListEdgeTypesRequest {}))
+        .await
+        .expect("list")
+        .into_inner()
+        .edge_types
+}
+
+/// Edge types identified by a BINARY property, temporal and not, are
+/// published in force at once and listed as declared; the same package again
+/// commits nothing and moves no revision.
+#[tokio::test]
+async fn binary_discriminators_are_published_and_kept() {
+    let (svc, _dir) = test_service();
+    let package = edge_types_only(vec![
+        identified_by_bytes("ASSERTS", true, true),
+        identified_by_bytes("CITES", false, true),
+    ]);
+    let first = svc
+        .publish_schema(Request::new(package.clone()))
+        .await
+        .expect("publish")
+        .into_inner();
+    assert!(first.committed);
+    assert!(
+        first.objects.iter().all(|o| o.operation.is_none()
+            && o.disposition == schema::PublicationDisposition::Created as i32
+            && o.readiness == schema::SchemaReadinessState::Ready as i32),
+        "{first:?}"
+    );
+    let listed = listed_edge_types(&svc).await;
+    assert_eq!(listed.len(), 2, "{listed:?}");
+    for (edge_type, declared) in listed.iter().zip(&package.edge_types) {
+        assert_eq!(edge_type.name, declared.name);
+        assert!(edge_type.declared);
+        assert_eq!(edge_type.temporal, declared.temporal);
+        assert_eq!(edge_type.properties, declared.properties);
+        assert_eq!(edge_type.discriminator, "fact_id");
+    }
+
+    let again = svc
+        .publish_schema(Request::new(package))
+        .await
+        .expect("again")
+        .into_inner();
+    assert!(!again.committed);
+    assert!(
+        again
+            .objects
+            .iter()
+            .all(|o| o.disposition == schema::PublicationDisposition::Retained as i32),
+        "{again:?}"
+    );
+    let revisions = |r: &schema::PublishSchemaResponse| {
+        r.objects.iter().map(|o| o.revision).collect::<Vec<_>>()
+    };
+    assert_eq!(revisions(&again), revisions(&first));
+    assert_eq!(listed_edge_types(&svc).await, listed);
+}
+
+/// A BINARY discriminator that may be null, that the type does not declare,
+/// or that is a temporal type's own bound is refused at that edge type's
+/// `discriminator`, and the valid edge type declared before it is not
+/// published either.
+#[tokio::test]
+async fn a_refused_binary_discriminator_publishes_no_sibling() {
+    let (svc, _dir) = test_service();
+    let mut undeclared = identified_by_bytes("CITES", false, true);
+    undeclared.discriminator = "missing".into();
+    let bound = |name: &str| {
+        let mut declared = identified_by_bytes("CITES", true, true);
+        declared.properties[0].name = name.into();
+        declared.discriminator = name.into();
+        declared
+    };
+    for (refused, why) in [
+        (identified_by_bytes("CITES", false, false), "NOT NULL"),
+        (identified_by_bytes("CITES", true, false), "NOT NULL"),
+        (undeclared, "does not declare"),
+        (bound("valid_from"), "TIMESTAMP"),
+        (bound("valid_to"), "TIMESTAMP"),
+    ] {
+        let package = edge_types_only(vec![identified_by_bytes("ASSERTS", true, true), refused]);
+        let status = svc
+            .publish_schema(Request::new(package))
+            .await
+            .expect_err(why);
+        assert_eq!(status.code(), tonic::Code::InvalidArgument, "{status:?}");
+        assert_eq!(reason(&status), "INVALID_FIELD");
+        assert!(status.message().contains(why), "{status:?}");
+        let field = status
+            .get_details_error_info()
+            .and_then(|i| i.metadata.get("field").cloned());
+        assert_eq!(field.as_deref(), Some("edge_types[1].discriminator"));
+        assert!(listed_edge_types(&svc).await.is_empty(), "{why}");
+    }
+}
+
 /// A request carrying an operation takes effect once: the same request
 /// again under that operation is FAILED_PRECONDITION, reason
 /// OPERATION_SETTLED.

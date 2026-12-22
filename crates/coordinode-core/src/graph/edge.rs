@@ -311,11 +311,13 @@ pub(crate) fn decode_f64_sortable(bytes: [u8; 8]) -> f64 {
 ///
 /// Supported discriminator types: `Int` / `Timestamp` (8-byte sign-flipped BE,
 /// byte-identical to temporal `valid_from`), `Float` (8-byte sortable), `Bool`
-/// (1 byte), `String` (raw UTF-8) and `Blob` (the serialized blob reference).
+/// (1 byte), `String` (raw UTF-8), `Binary` (the bytes verbatim) and `Blob`
+/// (the serialized blob reference).
 /// Every encoding is the complete value, so two keys are equal exactly when the
-/// values are equal; no digest stands in for a value. `String` and `Blob` carry
-/// no length prefix: the discriminator is the last key component (so the
-/// encoding is unambiguous without one) and raw bytes keep byte-order ==
+/// values are equal; no digest stands in for a value. `String`, `Binary` and
+/// `Blob` carry no length prefix: the discriminator is the last key component
+/// (so the encoding is unambiguous without one, whatever bytes it holds; an
+/// empty suffix is the empty value) and raw bytes keep byte-order ==
 /// value-order, which the planner relies on for range push-down on the
 /// discriminator column. `Float` negative zero is positive zero, as `=` has it;
 /// NaN, equal to nothing, identifies nothing. Returns `None` for NaN and for
@@ -330,14 +332,16 @@ pub fn encode_discriminator_value(value: &PropertyValue) -> Option<Vec<u8>> {
         PropertyValue::Float(f) => Some(encode_f64_sortable(*f + 0.0).to_vec()),
         PropertyValue::Bool(b) => Some(vec![u8::from(*b)]),
         PropertyValue::String(s) => Some(s.as_bytes().to_vec()),
+        PropertyValue::Binary(bytes) => Some(bytes.clone()),
         PropertyValue::Blob(reference) => Some(reference.clone()),
         _ => None,
     }
 }
 
 /// Decode a discriminator key suffix back into a `Value`, given the declared
-/// discriminator [`PropertyType`] (read from the edge type schema by the caller —
-/// the store stays schema-agnostic).
+/// discriminator [`PropertyType`] (read from the edge type schema by the caller,
+/// as the store stays schema-agnostic). The declared type alone says what the
+/// bytes are: eight bytes of a `Binary` are those bytes, never an instant.
 pub fn decode_discriminator_value(bytes: &[u8], kind: &PropertyType) -> Option<PropertyValue> {
     match kind {
         PropertyType::Int => Some(PropertyValue::Int(decode_valid_from_sortable(
@@ -357,10 +361,15 @@ pub fn decode_discriminator_value(bytes: &[u8], kind: &PropertyType) -> Option<P
         PropertyType::String => Some(PropertyValue::String(
             std::str::from_utf8(bytes).ok()?.to_string(),
         )),
+        PropertyType::Binary => Some(PropertyValue::Binary(bytes.to_vec())),
         PropertyType::Blob => Some(PropertyValue::Blob(bytes.to_vec())),
         _ => None,
     }
 }
+
+/// The longest edge property key the store holds: it keeps a key's length in
+/// two bytes. A discriminator is never cut to fit.
+pub const MAX_EDGEPROP_KEY_LEN: usize = u16::MAX as usize;
 
 /// Encode a discriminated edge property key:
 /// `edgeprop:<edge_type>:<src BE>:<tgt BE>:<discriminator>`.
@@ -382,7 +391,8 @@ pub fn encode_discriminated_edgeprop_key(
 /// `(edge_type, src, tgt, discriminator)`, given the discriminator's declared type.
 ///
 /// Forward-parses (edge type names are colon-free identifiers) so a variable-length
-/// `String` discriminator decodes unambiguously.
+/// `String`, `Binary` or `Blob` discriminator decodes unambiguously, one holding
+/// ':' included.
 pub fn decode_discriminated_edgeprop_key(
     key: &[u8],
     kind: &PropertyType,

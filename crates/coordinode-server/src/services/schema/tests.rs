@@ -1196,6 +1196,22 @@ async fn create_edge_type_declares_its_discriminator() {
         .into_inner();
     assert_eq!(asserts.discriminator, "assertion_key");
     assert!(asserts.temporal);
+    for (name, temporal) in [("CITES", false), ("STATES", true)] {
+        let fact_id = prop("fact_id", schema::ScalarType::Binary, true);
+        let created = svc
+            .create_edge_type(Request::new(create(
+                name,
+                vec![fact_id.clone()],
+                temporal,
+                "fact_id",
+            )))
+            .await
+            .expect("binary discriminator")
+            .into_inner();
+        assert_eq!(created.discriminator, "fact_id");
+        assert_eq!(created.temporal, temporal);
+        assert_eq!(created.properties, [fact_id]);
+    }
 
     for (name, properties, discriminator) in [
         (
@@ -1212,6 +1228,11 @@ async fn create_edge_type_declares_its_discriminator() {
             "MAPPED",
             vec![prop("context", schema::ScalarType::Map, true)],
             "context",
+        ),
+        (
+            "NULLABLE_BYTES",
+            vec![prop("fact_id", schema::ScalarType::Binary, false)],
+            "fact_id",
         ),
     ] {
         invalid(
@@ -1232,7 +1253,7 @@ async fn create_edge_type_declares_its_discriminator() {
         .collect();
     assert_eq!(
         listed,
-        ["ASSERTS", "KNOWS"],
+        ["ASSERTS", "CITES", "KNOWS", "STATES"],
         "the refused ones left nothing"
     );
 }

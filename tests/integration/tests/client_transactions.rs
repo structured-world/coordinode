@@ -23,8 +23,11 @@ use coordinode_client::{
     BeginOptions, CausalToken, ClientError, CommitOptions, CoordinodeClient, Expect, IssuerState,
     OperationOutcome, Reason, Value,
 };
-use coordinode_integration::harness::{CoordinodeProcess, NAMESPACE};
+use coordinode_integration::harness::{CoordinodeProcess, NAMESPACE, NAMESPACE_HEADER};
 use coordinode_integration::proto::query::ExplainCypherRequest;
+use coordinode_integration::proto::v2::graph::{
+    EdgeType, ListEdgeTypesRequest, property_type, schema_service_client::SchemaServiceClient,
+};
 
 async fn client_at(endpoint: String) -> CoordinodeClient {
     CoordinodeClient::builder(endpoint)
@@ -180,6 +183,143 @@ async fn a_first_publication_in_a_new_namespace_is_one_call() {
     // A client keeps its session stream open while it lives, and a stopping
     // server lets open streams drain for longer than this stop waits: the
     // clients end with the scenario, before the stop.
+    drop(app);
+    drop(admin);
+    server.stop().await;
+}
+
+/// An edge type identified by its own `fact_id`, declared `required` or not.
+fn identified_by_fact(name: &str, temporal: bool, required: bool) -> schema::EdgeTypeDeclaration {
+    schema::EdgeTypeDeclaration {
+        name: name.into(),
+        properties: vec![schema::property("fact_id", ScalarType::Binary, required)],
+        temporal,
+        discriminator: "fact_id".into(),
+        expected_revision: None,
+    }
+}
+
+/// The edge types the catalog of `namespace` lists.
+async fn listed_edge_types(server: &CoordinodeProcess, namespace: &'static str) -> Vec<EdgeType> {
+    let mut request = tonic::Request::new(ListEdgeTypesRequest {});
+    request.metadata_mut().insert(
+        NAMESPACE_HEADER,
+        tonic::metadata::MetadataValue::from_static(namespace),
+    );
+    SchemaServiceClient::connect(server.endpoint())
+        .await
+        .expect("connect to the schema service")
+        .list_edge_types(request)
+        .await
+        .expect("list edge types")
+        .into_inner()
+        .edge_types
+}
+
+/// An application declares edge types identified by bytes, a temporal one
+/// and a plain one, in a namespace of its own: published in one call and in
+/// force, kept by the same package again without a commit, and listed by the
+/// catalog as declared. A package whose discriminator may be null or is not
+/// declared is refused naming that field, and the valid edge type beside it
+/// is not published.
+#[tokio::test]
+async fn edge_types_identified_by_bytes_are_published_whole_or_not_at_all() {
+    const APP: &str = "app_facts";
+    let server = CoordinodeProcess::start().await;
+    let mut admin = client(&server).await;
+    admin
+        .execute_cypher(format!("CREATE NAMESPACE {APP}"))
+        .await
+        .expect("create the namespace");
+    let mut app = CoordinodeClient::builder(server.endpoint())
+        .namespace(APP)
+        .build()
+        .await
+        .expect("connect coordinode-client");
+
+    let package = SchemaPackage {
+        edge_types: vec![
+            identified_by_fact("ASSERTS", true, true),
+            identified_by_fact("CITES", false, true),
+        ],
+        ready_wait: Some(Duration::from_secs(30)),
+        ..SchemaPackage::default()
+    };
+    let first = publish(&mut app, package.clone()).await;
+    assert!(first.committed, "{first:?}");
+    for name in ["ASSERTS", "CITES"] {
+        let object = first
+            .object(name)
+            .unwrap_or_else(|| panic!("{name} in the answer: {first:?}"));
+        assert_eq!(object.kind, schema::SchemaObjectKind::EdgeType, "{name}");
+        assert_eq!(
+            object.disposition,
+            schema::PublicationDisposition::Created,
+            "{name}"
+        );
+        assert_eq!(object.readiness, SchemaReadinessState::Ready, "{name}");
+    }
+    let listed = listed_edge_types(&server, APP).await;
+    assert_eq!(
+        listed
+            .iter()
+            .map(|t| (t.name.as_str(), t.declared, t.temporal))
+            .collect::<Vec<_>>(),
+        [("ASSERTS", true, true), ("CITES", true, false)]
+    );
+    for edge_type in &listed {
+        assert_eq!(edge_type.discriminator, "fact_id", "{edge_type:?}");
+        let [fact_id] = edge_type.properties.as_slice() else {
+            panic!("one declared property: {edge_type:?}");
+        };
+        assert_eq!(fact_id.name, "fact_id");
+        assert!(fact_id.required, "{edge_type:?}");
+        assert_eq!(
+            fact_id.r#type.as_ref().and_then(|t| t.r#type.as_ref()),
+            Some(&property_type::Type::Scalar(ScalarType::Binary as i32)),
+            "{edge_type:?}"
+        );
+        let object = first.object(&edge_type.name).expect("published");
+        assert_eq!(edge_type.schema_revision, object.revision, "{edge_type:?}");
+    }
+
+    let again = publish(&mut app, package).await;
+    assert!(!again.committed, "{again:?}");
+    assert!(again.is_ready(), "{again:?}");
+    for (kept, created) in again.objects.iter().zip(&first.objects) {
+        assert_eq!(kept.name, created.name);
+        assert_eq!(kept.disposition, schema::PublicationDisposition::Retained);
+        assert_eq!(kept.revision, created.revision, "{}", kept.name);
+    }
+    assert_eq!(again.objects.len(), first.objects.len());
+    assert_eq!(listed_edge_types(&server, APP).await, listed);
+
+    let mut undeclared = identified_by_fact("REFUSED", false, true);
+    undeclared.discriminator = "missing".into();
+    for refused in [
+        identified_by_fact("REFUSED", false, false),
+        identified_by_fact("REFUSED", true, false),
+        undeclared,
+    ] {
+        let error = app
+            .publish_schema(SchemaPackage {
+                edge_types: vec![identified_by_fact("SIBLING", true, true), refused],
+                ..SchemaPackage::default()
+            })
+            .await
+            .expect_err("a discriminator that identifies nothing");
+        assert_eq!(error.reason(), Some(Reason::InvalidField), "{error}");
+        let ClientError::Server(refusal) = &error else {
+            panic!("a server refusal: {error}");
+        };
+        assert_eq!(refusal.meta("field"), Some("edge_types[1].discriminator"));
+        assert_eq!(
+            listed_edge_types(&server, APP).await,
+            listed,
+            "neither the refused type nor its sibling is published"
+        );
+    }
+    // The clients end before the stop, which would wait for their streams.
     drop(app);
     drop(admin);
     server.stop().await;

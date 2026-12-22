@@ -791,8 +791,35 @@ fn an_edge_type_keeps_the_discriminator_it_was_created_with() {
             .expect("start-identified");
         db.execute_cypher("CREATE EDGE TYPE LIKES")
             .expect("single-edge");
+        db.execute_cypher(
+            "CREATE EDGE TYPE CITES WITH (fact_id: BINARY NOT NULL) DISCRIMINATED BY (fact_id)",
+        )
+        .expect("identified by bytes");
+        db.execute_cypher(
+            "CREATE EDGE TYPE OBSERVES TEMPORAL DISCRIMINATED BY (fact_id) \
+             WITH (fact_id: BINARY NOT NULL, valid_from: TIMESTAMP, valid_to: TIMESTAMP)",
+        )
+        .expect("temporal, identified by bytes");
     }
     let db = Database::open(dir.path()).expect("reopen");
+    for schema in db.edge_type_schemas().expect("edge types") {
+        if schema.name != "CITES" && schema.name != "OBSERVES" {
+            continue;
+        }
+        assert_eq!(schema.temporal, schema.name == "OBSERVES");
+        assert!(!schema.is_start_identified(), "{}", schema.name);
+        assert_eq!(
+            schema.discriminator().map(|d| &d.value_type),
+            Some(&coordinode_core::schema::definition::PropertyType::Binary),
+            "{}",
+            schema.name
+        );
+    }
+    assert_eq!(discriminator_of(&db, "CITES").as_deref(), Some("fact_id"));
+    assert_eq!(
+        discriminator_of(&db, "OBSERVES").as_deref(),
+        Some("fact_id")
+    );
     assert_eq!(discriminator_of(&db, "KNOWS").as_deref(), Some("context"));
     assert_eq!(
         discriminator_of(&db, "ASSERTS").as_deref(),
@@ -808,7 +835,8 @@ fn an_edge_type_keeps_the_discriminator_it_was_created_with() {
 /// A discriminator that cannot identify an edge is refused before anything
 /// is written: one the type does not declare, one that may be null, one of
 /// a type that holds no single comparable value, and a temporal type's
-/// valid_from declared as anything but a timestamp.
+/// valid_from or valid_to declared as anything but a time, named as the
+/// discriminator or not.
 #[test]
 fn an_edge_type_whose_discriminator_cannot_identify_an_edge_is_refused() {
     let (mut db, _dir) = open_db();
@@ -828,6 +856,20 @@ fn an_edge_type_whose_discriminator_cannot_identify_an_edge_is_refused() {
         (
             "CREATE EDGE TYPE D TEMPORAL WITH (valid_from: STRING)",
             "TIMESTAMP",
+        ),
+        (
+            "CREATE EDGE TYPE E WITH (fact_id: BINARY) DISCRIMINATED BY (fact_id)",
+            "NOT NULL",
+        ),
+        (
+            "CREATE EDGE TYPE F TEMPORAL DISCRIMINATED BY (valid_from) \
+             WITH (valid_from: BINARY NOT NULL)",
+            "'valid_from' is a TIMESTAMP",
+        ),
+        (
+            "CREATE EDGE TYPE G TEMPORAL DISCRIMINATED BY (valid_to) \
+             WITH (valid_to: BINARY NOT NULL)",
+            "'valid_to' is a TIMESTAMP",
         ),
     ] {
         let error = db.execute_cypher(statement).expect_err(statement);

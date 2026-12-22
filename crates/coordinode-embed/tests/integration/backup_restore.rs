@@ -539,6 +539,119 @@ fn edge_discriminators_survive_every_format_with_a_schema() {
     }
 }
 
+/// Instances identified by bytes come back with exactly those bytes in every
+/// format, on a temporal type and on a plain one, and stay after a reopen:
+/// none at all, zeroes, a separator, invalid UTF-8, and eight bytes that a
+/// time would also take.
+#[test]
+fn binary_discriminators_survive_every_format_and_a_reopen() {
+    use coordinode_core::graph::edge::EdgeProperties;
+    use coordinode_core::graph::node::NodeId;
+    use coordinode_core::schema::definition::PropertyType;
+    use coordinode_core::txn::write_concern::WriteConcern;
+    use coordinode_modality::{EdgeStore as _, LocalEdgeStore};
+    use coordinode_storage::engine::transaction::{CommitContext, Transaction};
+
+    const EDGE_TYPES: [&str; 2] = [
+        "CREATE EDGE TYPE CITES WITH (fact_id: BINARY NOT NULL) DISCRIMINATED BY (fact_id)",
+        "CREATE EDGE TYPE OBSERVES TEMPORAL DISCRIMINATED BY (fact_id) \
+         WITH (fact_id: BINARY NOT NULL)",
+    ];
+    // In the order the scan gives them: by bytes, a prefix first.
+    let ascending: [&[u8]; 6] = [
+        &[],
+        &[0],
+        &[0, 0],
+        b"a:b; // discriminator",
+        &[0x80, 0, 0, 0, 0, 0, 0, 5],
+        &[0xff, 0xfe],
+    ];
+    let fact_ids: Vec<Value> = ascending
+        .iter()
+        .map(|bytes| Value::Binary(bytes.to_vec()))
+        .collect();
+    let stored = |db: &Database, edge_type: &str, a: NodeId, b: NodeId| -> Vec<Value> {
+        let oracle = db.engine().oracle().expect("a clock");
+        let txn = Transaction::begin(db.engine(), Some(&oracle), oracle.next());
+        LocalEdgeStore
+            .scan_discriminators(&txn, edge_type, a, b, &PropertyType::Binary)
+            .unwrap()
+            .into_iter()
+            .map(|(value, _)| value)
+            .collect()
+    };
+
+    for format in OWN_FORMATS {
+        let dir1 = tempfile::tempdir().unwrap();
+        let mut db1 = Database::open(dir1.path()).unwrap();
+        for statement in EDGE_TYPES {
+            db1.execute_cypher(statement).unwrap();
+        }
+        db1.execute_cypher("CREATE (:Person {name: 'a'}), (:Person {name: 'b'})")
+            .unwrap();
+        let people = person_ids(&mut db1);
+        let (a, b) = (
+            NodeId::from_raw(people[0].1 as u64),
+            NodeId::from_raw(people[1].1 as u64),
+        );
+        let oracle = db1.engine().oracle().expect("a clock");
+        let mut txn = Transaction::begin(db1.engine(), Some(&oracle), oracle.next());
+        for edge_type in ["CITES", "OBSERVES"] {
+            for fact_id in &fact_ids {
+                LocalEdgeStore
+                    .put_edge_discriminated(
+                        &mut txn,
+                        edge_type,
+                        a,
+                        b,
+                        fact_id,
+                        &EdgeProperties::new(),
+                    )
+                    .unwrap();
+            }
+        }
+        txn.commit(&CommitContext {
+            write_concern: &WriteConcern::majority(),
+            pipeline: None,
+            id_gen: None,
+        })
+        .unwrap();
+        let dump = dump_of(&db1, format);
+
+        let dir2 = tempfile::tempdir().unwrap();
+        {
+            let mut db2 = Database::open(dir2.path()).unwrap();
+            // A cypher dump carries data only; the others bring their schema.
+            if format == BackupFormat::Cypher {
+                for statement in EDGE_TYPES {
+                    db2.execute_cypher(statement).unwrap();
+                }
+            }
+            db2.restore(format, &dump, &RestoreOptions::default())
+                .unwrap();
+        }
+        let db2 = Database::open(dir2.path()).unwrap();
+        for edge_type in ["CITES", "OBSERVES"] {
+            assert_eq!(
+                stored(&db2, edge_type, a, b),
+                fact_ids,
+                "{format:?} {edge_type}"
+            );
+        }
+        for schema in db2.edge_type_schemas().unwrap() {
+            assert_eq!(
+                schema
+                    .discriminator()
+                    .map(|d| (d.column.as_str(), &d.value_type)),
+                Some(("fact_id", &PropertyType::Binary)),
+                "{format:?} {}",
+                schema.name
+            );
+            assert_eq!(schema.temporal, schema.name == "OBSERVES");
+        }
+    }
+}
+
 /// Every version of a temporal node comes back in every format, under its
 /// own identifier and valid_from: the text formats used to skip versions.
 #[test]
