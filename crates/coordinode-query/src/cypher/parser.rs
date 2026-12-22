@@ -942,7 +942,7 @@ fn build_yield_item(pair: Pair<'_, Rule>) -> YieldItem {
     for part in pair.into_inner() {
         match part.as_rule() {
             Rule::symbolic_name => name = extract_identifier(part),
-            Rule::alias => alias = identifiers(part).pop(),
+            Rule::alias => alias = identifiers(part).next(),
             _ => {}
         }
     }
@@ -2691,31 +2691,35 @@ fn split_property_path(
     pair: Pair<'_, Rule>,
     shape: &str,
 ) -> Result<(String, Vec<String>), ParseError> {
-    let mut path = identifiers(pair);
-    if path.len() < 2 {
-        return Err(ParseError::Invalid(shape.to_string()));
+    let mut names = identifiers(pair);
+    let variable = names.next();
+    let path: Vec<String> = names.collect();
+    match variable {
+        Some(variable) if !path.is_empty() => Ok((variable, path)),
+        _ => Err(ParseError::Invalid(shape.to_string())),
     }
-    let variable = path.remove(0);
-    Ok((variable, path))
 }
 
 /// `TRANSFER EDGES ON <node> TO <target> WHERE <predicate>`.
 fn build_transfer_edges(pair: Pair<'_, Rule>) -> Result<TransferEdgesSpec, ParseError> {
-    let mut variables = Vec::with_capacity(2);
+    let mut node_variable = None;
+    let mut target_variable = None;
     let mut predicate = None;
     for part in pair.into_inner() {
         match part.as_rule() {
-            Rule::identifier => variables.push(extract_identifier(part)),
+            Rule::identifier if node_variable.is_none() => {
+                node_variable = Some(extract_identifier(part));
+            }
+            Rule::identifier => target_variable = Some(extract_identifier(part)),
             Rule::where_inline => predicate = Some(find_expression(part)?),
             _ => {}
         }
     }
-    let mut variables = variables.into_iter();
     Ok(TransferEdgesSpec {
-        node_variable: variables.next().ok_or_else(|| {
+        node_variable: node_variable.ok_or_else(|| {
             ParseError::Invalid("TRANSFER EDGES requires ON <node_var>".to_string())
         })?,
-        target_variable: variables.next().ok_or_else(|| {
+        target_variable: target_variable.ok_or_else(|| {
             ParseError::Invalid("TRANSFER EDGES requires TO <target_var>".to_string())
         })?,
         predicate: predicate.ok_or_else(|| {
@@ -2927,7 +2931,8 @@ fn build_set_item(pair: Pair<'_, Rule>) -> Result<SetItem, ParseError> {
         Rule::set_doc_function => build_set_doc_function(inner),
         Rule::set_property_item => {
             // identifier ("." identifier)+ = expression
-            let (ids, expr) = assignment_sides(inner)?;
+            let mut ids = Vec::new();
+            let expr = assignment_sides(inner, |name| ids.push(name))?;
             let expr =
                 expr.ok_or_else(|| ParseError::Invalid("SET property missing expression".into()))?;
             if ids.len() == 2 {
@@ -2950,10 +2955,10 @@ fn build_set_item(pair: Pair<'_, Rule>) -> Result<SetItem, ParseError> {
         }
         Rule::set_merge_props_item => {
             // identifier += expression
-            let (mut ids, expr) = assignment_sides(inner)?;
+            let mut variable = None;
+            let expr = assignment_sides(inner, |name| variable = Some(name))?;
             Ok(SetItem::MergeProperties {
-                variable: ids
-                    .pop()
+                variable: variable
                     .ok_or_else(|| ParseError::Invalid("SET += missing variable".into()))?,
                 expr: expr
                     .ok_or_else(|| ParseError::Invalid("SET += missing expression".into()))?,
@@ -2961,10 +2966,10 @@ fn build_set_item(pair: Pair<'_, Rule>) -> Result<SetItem, ParseError> {
         }
         Rule::set_replace_props_item => {
             // identifier = expression
-            let (mut ids, expr) = assignment_sides(inner)?;
+            let mut variable = None;
+            let expr = assignment_sides(inner, |name| variable = Some(name))?;
             Ok(SetItem::ReplaceProperties {
-                variable: ids
-                    .pop()
+                variable: variable
                     .ok_or_else(|| ParseError::Invalid("SET = missing variable".into()))?,
                 expr: expr.ok_or_else(|| ParseError::Invalid("SET = missing expression".into()))?,
             })
@@ -2990,51 +2995,53 @@ fn build_set_item(pair: Pair<'_, Rule>) -> Result<SetItem, ParseError> {
 fn build_set_doc_function(pair: Pair<'_, Rule>) -> Result<SetItem, ParseError> {
     // doc_function_name "(" property_or_variable "," expression ")"
     let mut function = String::new();
-    let mut ids = Vec::new();
+    let mut variable = None;
+    let mut path = Vec::new();
     let mut expr = None;
     for child in pair.into_inner() {
         match child.as_rule() {
             Rule::doc_function_name => function = child.as_str().to_string(),
-            Rule::property_or_variable => ids = identifiers(child),
+            Rule::property_or_variable => {
+                let mut names = identifiers(child);
+                variable = names.next();
+                path = names.collect();
+            }
             Rule::expression => expr = Some(build_expression(child)?),
             _ => {}
         }
     }
-    if ids.is_empty() {
-        return Err(ParseError::Invalid(
-            "doc function missing property path".into(),
-        ));
-    }
-    let variable = ids.remove(0);
     Ok(SetItem::DocFunction {
         function,
-        variable,
-        path: ids,
+        variable: variable
+            .ok_or_else(|| ParseError::Invalid("doc function missing property path".into()))?,
+        path,
         value_expr: expr
             .ok_or_else(|| ParseError::Invalid("doc function missing value argument".into()))?,
     })
 }
 
 /// The names written directly in `pair`, in order.
-fn identifiers(pair: Pair<'_, Rule>) -> Vec<String> {
+fn identifiers(pair: Pair<'_, Rule>) -> impl Iterator<Item = String> {
     pair.into_inner()
         .filter(|p| p.as_rule() == Rule::identifier)
         .map(extract_identifier)
-        .collect()
 }
 
-/// The names left of an assignment, in order, and the expression right of it.
-fn assignment_sides(pair: Pair<'_, Rule>) -> Result<(Vec<String>, Option<Expr>), ParseError> {
-    let mut ids = Vec::new();
+/// Hand each name left of an assignment to `name`, in order, and return the
+/// expression right of it.
+fn assignment_sides(
+    pair: Pair<'_, Rule>,
+    mut name: impl FnMut(String),
+) -> Result<Option<Expr>, ParseError> {
     let mut expr = None;
     for child in pair.into_inner() {
         match child.as_rule() {
-            Rule::identifier => ids.push(extract_identifier(child)),
+            Rule::identifier => name(extract_identifier(child)),
             Rule::expression => expr = Some(build_expression(child)?),
             _ => {}
         }
     }
-    Ok((ids, expr))
+    Ok(expr)
 }
 
 /// The variable of `n:Label` and the first label after it.
@@ -3044,7 +3051,7 @@ fn variable_and_first_label(pair: Pair<'_, Rule>) -> (Option<String>, Option<Str
     for child in pair.into_inner() {
         match child.as_rule() {
             Rule::identifier if variable.is_none() => variable = Some(extract_identifier(child)),
-            Rule::label_list => label = identifiers(child).into_iter().next(),
+            Rule::label_list => label = identifiers(child).next(),
             _ => {}
         }
     }
@@ -3074,7 +3081,7 @@ fn build_remove_item(pair: Pair<'_, Rule>) -> Result<RemoveItem, ParseError> {
     let inner = first_inner(pair)?;
     match inner.as_rule() {
         Rule::remove_property_item => {
-            let ids = identifiers(inner);
+            let ids: Vec<String> = identifiers(inner).collect();
             if ids.len() == 2 {
                 Ok(RemoveItem::Property {
                     variable: ids[0].clone(),
