@@ -7104,6 +7104,19 @@ async fn decommission_follower_succeeds_in_3_node_cluster() {
 
         tokio::time::sleep(Duration::from_millis(500)).await;
 
+        // The leader never removes itself, without a handover: refused, and
+        // it stays a member.
+        let refused = n1
+            .node
+            .decommission_node(1, false, false)
+            .await
+            .expect_err("the leader has not handed over");
+        assert!(
+            refused.to_string().contains("does not remove itself"),
+            "{refused}"
+        );
+        assert!(n1.node.member_identity(1).is_some(), "n1 is still a member");
+
         // Decommission node 3 (follower) — must succeed.
         let result = n1
             .node

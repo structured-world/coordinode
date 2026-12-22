@@ -2301,8 +2301,10 @@ impl RaftNode {
     ///
     /// Asks the group nothing, so it answers at once whatever the group's
     /// state: what a node needs when deciding its own shutdown, where waiting
-    /// on peers that are gone would keep it from stopping.
-    fn leads_by_its_own_account(&self) -> bool {
+    /// on peers that are gone would keep it from stopping, and when it leaves
+    /// the group, where leadership no quorum has confirmed lately is still
+    /// leadership to hand over.
+    pub fn leads_by_its_own_account(&self) -> bool {
         use openraft::async_runtime::watch::WatchReceiver;
         let metrics = self.raft.metrics().borrow_watched().clone();
         metrics.state.is_leader() && metrics.current_leader == Some(self.node_id)
@@ -3350,6 +3352,9 @@ impl RaftNode {
     /// transfer before calling this method (service layer responsibility). This
     /// method returns `RaftNodeError::Membership` if called as non-leader when
     /// `node_id` is the current leader — the service layer must transfer first.
+    /// A member's own removal is refused here whether or not it leads: it hands
+    /// over leadership and the next leader removes it
+    /// ([`Self::decommission_forwarded_self`]).
     ///
     /// ## Step 3: membership remove
     /// Calls `change_membership(remove: node_id)` via openraft. Only succeeds
@@ -3394,8 +3399,6 @@ impl RaftNode {
             // If the target node is the current leader and it is NOT us (this node),
             // we cannot call change_membership (only the leader can). Return an error
             // so the service layer can handle forwarding.
-            // If the target IS us and we are the leader, the service layer must have
-            // already transferred leadership before calling this method.
             let current_leader = metrics.current_leader;
             if current_leader == Some(node_id) && node_id != self.node_id {
                 return Err(RaftNodeError::Membership(format!(
@@ -3404,10 +3407,15 @@ impl RaftNode {
                      or transfer leadership first via `coordinode admin node transfer-leader`."
                 )));
             }
-            // If node_id == self.node_id and we are the leader: the service layer is
-            // responsible for transferring leadership before calling this method.
-            // By the time we reach here, we should no longer be the leader.
-            // This is enforced in ClusterServiceImpl::decommission_node().
+            // This member never removes itself: whatever it knows of its
+            // leadership now, a change it could make is one made by a leader
+            // that has not handed over. The leader that follows it does.
+            if node_id == self.node_id {
+                return Err(RaftNodeError::Membership(format!(
+                    "node {node_id} does not remove itself: it hands over leadership, and the \
+                     leader removes it. Nothing was changed."
+                )));
+            }
         }
 
         // Step 3: membership remove, to the voters computed above. Retention

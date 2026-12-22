@@ -35,26 +35,7 @@ impl JustElected {
         let ports = [alloc_port(), alloc_port()];
         let open = |id: u64, founding: Founding| {
             let at = usize::try_from(id - 1).expect("a small id");
-            let mut options = MemberOptions::new(id);
-            options.peering = Some(Peering {
-                security: pki.context(id),
-                advertise: format!("127.0.0.1:{}", ports[at]),
-                founding,
-                timeouts: PeerTimeouts::default(),
-            });
-            let config = StorageConfig::with_endpoints(vec![EndpointConfig::new(
-                "default",
-                dirs[at].path(),
-                Media::Hdd,
-                Durability::Durable,
-                Tier::Warm,
-            )]);
-            let listen = format!("127.0.0.1:{}", ports[at]).parse().expect("addr");
-            async move {
-                ReplicatedDatabase::open(&config, options, Some(listen))
-                    .await
-                    .expect("open member")
-            }
+            open_member(&pki, id, dirs[at].path(), ports[at], founding)
         };
         let former = open(1, Founding::Form { deployment: None }).await;
         let enrollment = former
@@ -199,6 +180,36 @@ impl JustElected {
         };
         let found = self.former.execute(read).await.expect("read at the leader");
         found.value.rows.len()
+    }
+}
+
+/// Open member `id` on `port` with its store in `dir`.
+pub(crate) fn open_member(
+    pki: &TestPki,
+    id: u64,
+    dir: &std::path::Path,
+    port: u16,
+    founding: Founding,
+) -> impl Future<Output = ReplicatedDatabase> + use<> {
+    let mut options = MemberOptions::new(id);
+    options.peering = Some(Peering {
+        security: pki.context(id),
+        advertise: format!("127.0.0.1:{port}"),
+        founding,
+        timeouts: PeerTimeouts::default(),
+    });
+    let config = StorageConfig::with_endpoints(vec![EndpointConfig::new(
+        "default",
+        dir,
+        Media::Hdd,
+        Durability::Durable,
+        Tier::Warm,
+    )]);
+    let listen = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    async move {
+        ReplicatedDatabase::open(&config, options, Some(listen))
+            .await
+            .expect("open member")
     }
 }
 

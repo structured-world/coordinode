@@ -483,14 +483,19 @@ impl ClusterService for ClusterServiceImpl {
             "DecommissionNode: initiating decommission lifecycle"
         );
 
-        // Self-decommission path (this node is the leader and is being decommissioned):
+        // Self-decommission path (this node is being decommissioned):
         //   1. Transfer leadership to a peer.
         //   2. Forward DecommissionNode to the new leader, which runs the quorum
         //      gate and the membership remove.
-        let is_self = node_id == self.raft_node.node_id();
-        let is_leader = self.raft_node.is_leader().await;
-
-        if is_self && is_leader && !force {
+        // Taken by the node's own account of its leadership: a leader no
+        // quorum has confirmed lately still leads, and must hand over too. A
+        // node that does not lead sends the caller to the one that does.
+        if node_id == self.raft_node.node_id() && !force {
+            if !self.raft_node.leads_by_its_own_account() {
+                return Err(not_the_leader(
+                    self.raft_node.current_leader().filter(|l| *l != node_id),
+                ));
+            }
             return self
                 .decommission_self(node_id, pruning, skip_confirmation)
                 .await;
@@ -552,6 +557,18 @@ impl ClusterService for ClusterServiceImpl {
             old_node_id: r.old_node_id,
             new_node_id: r.new_node_id,
         }))
+    }
+}
+
+/// The refusal of a member's own decommission asked of it while it does not
+/// lead: the leader makes the change, and while none is known the caller can
+/// retry.
+fn not_the_leader(leader: Option<u64>) -> Status {
+    match leader {
+        Some(leader) => Status::failed_precondition(format!(
+            "node {leader} is the leader; send the change there. Nothing was changed."
+        )),
+        None => Status::unavailable("no leader is known now. Nothing was changed."),
     }
 }
 
@@ -636,11 +653,13 @@ impl ClusterServiceImpl {
             .await
             .map_err(decommission_refusal)?;
 
-        // Find a peer to transfer leadership to.
+        // Find a peer to transfer leadership to. The check above left at least
+        // two other voters, so none here means none answered this leader
+        // within an election timeout: a state the caller can retry.
         let peer_id = self.raft_node.find_transfer_target().ok_or_else(|| {
-            Status::failed_precondition(
-                "self-decommission: no peer voter available for leadership transfer — \
-                 cannot decommission the only cluster member",
+            Status::unavailable(
+                "self-decommission: no other voter has answered this leader lately, so none \
+                 can take over leadership. Nothing was changed.",
             )
         })?;
 
