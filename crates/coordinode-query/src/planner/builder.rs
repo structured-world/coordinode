@@ -439,89 +439,129 @@ fn match_is_bound_continuation(mc: &MatchClause, prior_vars: &[String]) -> bool 
     matches!(mc.patterns.as_slice(), [p] if pattern_is_bound_continuation(p, prior_vars))
 }
 
+/// Add a MATCH to the current plan.
+fn apply_match(current: Option<LogicalOp>, mc: &MatchClause) -> Result<LogicalOp, PlanError> {
+    let Some(existing) = current else {
+        return build_match_op(mc);
+    };
+    let prior_vars = collect_op_variables(&existing);
+
+    // Continuation: this MATCH traverses out of a node already bound by a
+    // prior clause. Build the traversal on top of `existing` (preserving its
+    // filters) instead of re-scanning, then apply this MATCH's own WHERE on
+    // top.
+    if match_is_bound_continuation(mc, &prior_vars) {
+        let chain = build_pattern_chain(&mc.patterns[0].elements, Some(existing))?;
+        return match &mc.where_clause {
+            Some(pred) => apply_compound_where(pred, chain),
+            None => Ok(chain),
+        };
+    }
+
+    let Some(predicate) = &mc.where_clause else {
+        return Ok(beside(Some(existing), build_match_op(mc)?));
+    };
+
+    // The WHERE may reference variables from both the prior plan (existing)
+    // and this MATCH's patterns. A predicate is "cross-scope" if it
+    // references any variable introduced by the prior plan that is NOT also
+    // introduced by this branch's patterns; such predicates must be lifted
+    // ABOVE the CartesianProduct.
+    let branch_vars = collect_pattern_variables(&mc.patterns);
+    let (lifted, local): (Vec<Expr>, Vec<Expr>) =
+        flatten_and(predicate).into_iter().partition(|conj| {
+            collect_expr_variables(conj)
+                .iter()
+                .any(|v| prior_vars.contains(v) && !branch_vars.contains(v))
+        });
+
+    // Build match op with only local predicates.
+    let local_mc = MatchClause {
+        patterns: mc.patterns.clone(),
+        where_clause: (!local.is_empty()).then(|| conjoin_predicates(local)),
+    };
+    let joined = beside(Some(existing), build_match_op(&local_mc)?);
+    if lifted.is_empty() {
+        return Ok(joined);
+    }
+    // All variables are in scope above the CartesianProduct.
+    apply_compound_where(&conjoin_predicates(lifted), joined)
+}
+
+/// `op` joined to every row of the plan before it, or alone when it is the
+/// first.
+fn beside(current: Option<LogicalOp>, op: LogicalOp) -> LogicalOp {
+    match current {
+        Some(existing) => LogicalOp::CartesianProduct {
+            left: Box::new(existing),
+            right: Box::new(op),
+        },
+        None => op,
+    }
+}
+
+/// The update chain or subquery `clauses` spell, as an independent plan whose
+/// leaf is Empty: the executor injects the row it runs for there.
+fn build_body(clauses: &[Clause]) -> Result<LogicalOp, PlanError> {
+    let mut body = None;
+    for clause in clauses {
+        body = Some(apply_clause(body, clause)?);
+    }
+    body.ok_or(PlanError::EmptyQuery)
+}
+
+/// The operator a CREATE VECTOR INDEX makes.
+fn create_vector_index_op(
+    c: &crate::cypher::ast::CreateVectorIndexClause,
+) -> Result<LogicalOp, PlanError> {
+    // A trailing extension clause (e.g. an engine-extension's `SHARDED BY
+    // ...`) after the known CREATE VECTOR INDEX syntax routes to an
+    // extension handler: serialize the parsed clause (params + raw tail)
+    // as the opaque payload and emit an Extension op. The base engine
+    // registers no handler, so this errors clearly at execution; an
+    // extension layer parses the tail in its own handler.
+    if c.extension_tail.is_some() {
+        let payload =
+            rmp_serde::to_vec(c).map_err(|e| PlanError::ExtensionPayloadEncode(e.to_string()))?;
+        return Ok(LogicalOp::Extension {
+            name: "vector_index.create_ext".to_string(),
+            payload,
+        });
+    }
+    let online_during_build = match c
+        .online_during_build
+        .as_deref()
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("partial-recall") | Some("partial_recall") => {
+            crate::index::OnlineDuringBuild::PartialRecall
+        }
+        Some("offline") => crate::index::OnlineDuringBuild::Offline,
+        // Default + every other value (including the explicit "block")
+        // resolves to Block. Unknown values are silently accepted to match
+        // the existing OPTIONS parser tolerance for typos.
+        _ => crate::index::OnlineDuringBuild::Block,
+    };
+    Ok(LogicalOp::CreateVectorIndex {
+        name: c.name.clone(),
+        label: c.label.clone(),
+        property: c.property.clone(),
+        m: c.m.unwrap_or(16),
+        ef_construction: c.ef_construction.unwrap_or(200),
+        metric: parse_vector_metric(c.metric.as_deref()),
+        dimensions: c.dimensions.unwrap_or(0),
+        quantization: parse_quantization_codec(c.quantization.as_deref()),
+        online_during_build,
+        ef_search: c.ef_search,
+        rerank_candidates: c.rerank_candidates,
+    })
+}
+
 /// Apply a single clause to the current plan, producing a new operator.
 fn apply_clause(current: Option<LogicalOp>, clause: &Clause) -> Result<LogicalOp, PlanError> {
     match clause {
-        Clause::Match(mc) => {
-            match current {
-                // Continuation: this MATCH traverses out of a node already bound
-                // by a prior clause. Build the traversal on top of `existing`
-                // (preserving its filters) instead of re-scanning, then apply
-                // this MATCH's own WHERE on top.
-                Some(existing)
-                    if match_is_bound_continuation(mc, &collect_op_variables(&existing)) =>
-                {
-                    let chain = build_pattern_chain(&mc.patterns[0].elements, Some(existing))?;
-                    Ok(match &mc.where_clause {
-                        Some(pred) => apply_compound_where(pred, chain)?,
-                        None => chain,
-                    })
-                }
-                Some(existing) if mc.where_clause.is_some() => {
-                    // When building on top of a prior clause, the WHERE
-                    // may reference variables from both the prior plan (existing)
-                    // and this MATCH's patterns. Predicates referencing prior
-                    // variables must be lifted ABOVE the CartesianProduct.
-                    let prior_vars = collect_op_variables(&existing);
-                    let branch_vars = collect_pattern_variables(&mc.patterns);
-                    // Safe: guard `mc.where_clause.is_some()` checked above.
-                    let Some(predicate) = &mc.where_clause else {
-                        unreachable!()
-                    };
-                    let conjuncts = flatten_and(predicate);
-
-                    let mut local = Vec::new();
-                    let mut lifted = Vec::new();
-
-                    for conj in conjuncts {
-                        let refs = collect_expr_variables(&conj);
-                        // A predicate is "cross-scope" if it references any
-                        // variable introduced by the prior plan that is NOT
-                        // also introduced by this branch's patterns.
-                        let needs_prior = refs
-                            .iter()
-                            .any(|v| prior_vars.contains(v) && !branch_vars.contains(v));
-                        if needs_prior {
-                            lifted.push(conj);
-                        } else {
-                            local.push(conj);
-                        }
-                    }
-
-                    // Build match op with only local predicates.
-                    let local_mc = MatchClause {
-                        patterns: mc.patterns.clone(),
-                        where_clause: if local.is_empty() {
-                            None
-                        } else {
-                            Some(conjoin_predicates(local))
-                        },
-                    };
-                    let scan = build_match_op(&local_mc)?;
-
-                    let mut result = LogicalOp::CartesianProduct {
-                        left: Box::new(existing),
-                        right: Box::new(scan),
-                    };
-
-                    // Apply lifted predicates above CartesianProduct where
-                    // all variables are in scope.
-                    if !lifted.is_empty() {
-                        result = apply_compound_where(&conjoin_predicates(lifted), result)?;
-                    }
-
-                    Ok(result)
-                }
-                Some(existing) => {
-                    let scan = build_match_op(mc)?;
-                    Ok(LogicalOp::CartesianProduct {
-                        left: Box::new(existing),
-                        right: Box::new(scan),
-                    })
-                }
-                None => Ok(build_match_op(mc)?),
-            }
-        }
+        Clause::Match(mc) => apply_match(current, mc),
         Clause::OptionalMatch(mc) => {
             let scan = build_match_op(mc)?;
             match current {
@@ -593,13 +633,7 @@ fn apply_clause(current: Option<LogicalOp>, clause: &Clause) -> Result<LogicalOp
                 on_create: lower_set_items(&mc.on_create)?,
                 multi: false,
             };
-            match current {
-                Some(existing) => Ok(LogicalOp::CartesianProduct {
-                    left: Box::new(existing),
-                    right: Box::new(merge_op),
-                }),
-                None => Ok(merge_op),
-            }
+            Ok(beside(current, merge_op))
         }
         Clause::MergeMany(mc) => {
             let scan = build_pattern_scan(&mc.pattern)?;
@@ -609,13 +643,7 @@ fn apply_clause(current: Option<LogicalOp>, clause: &Clause) -> Result<LogicalOp
                 on_create: lower_set_items(&mc.on_create)?,
                 multi: true,
             };
-            match current {
-                Some(existing) => Ok(LogicalOp::CartesianProduct {
-                    left: Box::new(existing),
-                    right: Box::new(merge_op),
-                }),
-                None => Ok(merge_op),
-            }
+            Ok(beside(current, merge_op))
         }
         Clause::Upsert(uc) => {
             let scan = build_pattern_scan(&uc.pattern)?;
@@ -628,13 +656,7 @@ fn apply_clause(current: Option<LogicalOp>, clause: &Clause) -> Result<LogicalOp
                     .map(lower_pattern)
                     .collect::<Result<Vec<_>, _>>()?,
             };
-            match current {
-                Some(existing) => Ok(LogicalOp::CartesianProduct {
-                    left: Box::new(existing),
-                    right: Box::new(upsert_op),
-                }),
-                None => Ok(upsert_op),
-            }
+            Ok(beside(current, upsert_op))
         }
         Clause::Delete(dc) => {
             let input = current.unwrap_or(LogicalOp::Empty);
@@ -717,13 +739,7 @@ fn apply_clause(current: Option<LogicalOp>, clause: &Clause) -> Result<LogicalOp
         }
         Clause::Foreach(fc) => {
             let input = current.unwrap_or(LogicalOp::Empty);
-            // Build the body as an independent update chain whose leaf is Empty;
-            // the executor injects the per-iteration scope at that leaf.
-            let mut body: Option<LogicalOp> = None;
-            for body_clause in &fc.body {
-                body = Some(apply_clause(body, body_clause)?);
-            }
-            let body = body.ok_or(PlanError::EmptyQuery)?;
+            let body = build_body(&fc.body)?;
             Ok(LogicalOp::Foreach {
                 input: Box::new(input),
                 variable: fc.variable.clone(),
@@ -733,15 +749,10 @@ fn apply_clause(current: Option<LogicalOp>, clause: &Clause) -> Result<LogicalOp
         }
         Clause::CallSubquery(cs) => {
             let input = current.unwrap_or(LogicalOp::Empty);
-            // Build the subquery body as an independent plan. A leading
-            // importing WITH lands on an Empty leaf (the executor injects the
-            // outer row there for correlation); an uncorrelated body starts
+            // A leading importing WITH lands on the Empty leaf (the outer row
+            // is injected there for correlation); an uncorrelated body starts
             // with its own scan.
-            let mut body: Option<LogicalOp> = None;
-            for body_clause in &cs.body {
-                body = Some(apply_clause(body, body_clause)?);
-            }
-            let body = body.ok_or(PlanError::EmptyQuery)?;
+            let body = build_body(&cs.body)?;
             Ok(LogicalOp::CallSubquery {
                 input: Box::new(input),
                 body: Box::new(body),
@@ -876,52 +887,7 @@ fn apply_clause(current: Option<LogicalOp>, clause: &Clause) -> Result<LogicalOp
         }),
         Clause::ShowNamespaces => Ok(LogicalOp::ShowNamespaces),
         Clause::Access(change) => Ok(LogicalOp::Access(change.clone())),
-        Clause::CreateVectorIndex(c) => {
-            // A trailing extension clause (e.g. an engine-extension's `SHARDED BY
-            // ...`) after the known CREATE VECTOR INDEX syntax routes to an
-            // extension handler: serialize the parsed clause (params + raw tail)
-            // as the opaque payload and emit an Extension op. The base engine
-            // registers no handler, so this errors clearly at execution; an
-            // extension layer parses the tail in its own handler.
-            if c.extension_tail.is_some() {
-                let payload = rmp_serde::to_vec(c)
-                    .map_err(|e| PlanError::ExtensionPayloadEncode(e.to_string()))?;
-                return Ok(LogicalOp::Extension {
-                    name: "vector_index.create_ext".to_string(),
-                    payload,
-                });
-            }
-            let metric = parse_vector_metric(c.metric.as_deref());
-            let quantization = parse_quantization_codec(c.quantization.as_deref());
-            let online_during_build = match c
-                .online_during_build
-                .as_deref()
-                .map(str::to_ascii_lowercase)
-                .as_deref()
-            {
-                Some("partial-recall") | Some("partial_recall") => {
-                    crate::index::OnlineDuringBuild::PartialRecall
-                }
-                Some("offline") => crate::index::OnlineDuringBuild::Offline,
-                // Default + every other value (including the explicit "block")
-                // resolves to Block. Unknown values are silently accepted to match
-                // the existing OPTIONS parser tolerance for typos.
-                _ => crate::index::OnlineDuringBuild::Block,
-            };
-            Ok(LogicalOp::CreateVectorIndex {
-                name: c.name.clone(),
-                label: c.label.clone(),
-                property: c.property.clone(),
-                m: c.m.unwrap_or(16),
-                ef_construction: c.ef_construction.unwrap_or(200),
-                metric,
-                dimensions: c.dimensions.unwrap_or(0),
-                quantization,
-                online_during_build,
-                ef_search: c.ef_search,
-                rerank_candidates: c.rerank_candidates,
-            })
-        }
+        Clause::CreateVectorIndex(c) => create_vector_index_op(c),
         Clause::DropVectorIndex(c) => Ok(LogicalOp::DropVectorIndex {
             name: c.name.clone(),
         }),
@@ -1018,13 +984,7 @@ fn apply_clause(current: Option<LogicalOp>, clause: &Clause) -> Result<LogicalOp
             let scan = build_match_op(&match_clause)?;
             // Compose with the prior plan if present (e.g. user wrote
             // `MATCH ... ATTACH ...`), otherwise use the synthesized scan alone.
-            let input = match current {
-                Some(existing) => LogicalOp::CartesianProduct {
-                    left: Box::new(existing),
-                    right: Box::new(scan),
-                },
-                None => scan,
-            };
+            let input = beside(current, scan);
             Ok(LogicalOp::AttachDocument {
                 input: Box::new(input),
                 source_variable: ad.source_variable.clone(),
@@ -3170,7 +3130,7 @@ fn rewrite_top_k_at_root(op: LogicalOp) -> LogicalOp {
         count,
     } = op
     else {
-        return op_identity_limit(op);
+        return op;
     };
 
     // k must be a non-negative integer literal.
@@ -3241,7 +3201,7 @@ fn rewrite_top_k_at_root(op: LogicalOp) -> LogicalOp {
     {
         // Ascending for distance/manhattan, descending for similarity/dot_product.
         if !is_valid_direction(&function, sort_item.ascending) {
-            return reconstruct_limit_sort(k, sort_item, *sort_input);
+            return limit_over_sort(sort_input, sort_item, count);
         }
 
         // Pattern A correctness check: when Sort.input is a Project that does NOT
@@ -3255,13 +3215,7 @@ fn rewrite_top_k_at_root(op: LogicalOp) -> LogicalOp {
         if let LogicalOp::Project { items, .. } = sort_input.as_ref()
             && !project_preserves_vector_expr(&vector_expr, items)
         {
-            return LogicalOp::Limit {
-                input: Box::new(LogicalOp::Sort {
-                    input: sort_input,
-                    items: vec![sort_item],
-                }),
-                count,
-            };
+            return limit_over_sort(sort_input, sort_item, count);
         }
 
         return LogicalOp::VectorTopK {
@@ -3283,7 +3237,7 @@ fn rewrite_top_k_at_root(op: LogicalOp) -> LogicalOp {
             // ASC would mean "lowest similarity first" which is never the
             // intent for late-interaction retrieval. Fall back to the
             // generic Sort + Limit so the user's literal request stands.
-            return reconstruct_limit_sort(k, sort_item, *sort_input);
+            return limit_over_sort(sort_input, sort_item, count);
         }
         // Correctness check: when Sort.input is a Project that does NOT
         // carry through the variable bound to the doc property, MaxSimTopK
@@ -3293,13 +3247,7 @@ fn rewrite_top_k_at_root(op: LogicalOp) -> LogicalOp {
         if let LogicalOp::Project { items, .. } = sort_input.as_ref()
             && !project_preserves_vector_expr(&doc_expr, items)
         {
-            return LogicalOp::Limit {
-                input: Box::new(LogicalOp::Sort {
-                    input: sort_input,
-                    items: vec![sort_item],
-                }),
-                count,
-            };
+            return limit_over_sort(sort_input, sort_item, count);
         }
         return LogicalOp::MaxSimTopK {
             input: sort_input,
@@ -3312,99 +3260,70 @@ fn rewrite_top_k_at_root(op: LogicalOp) -> LogicalOp {
 
     // Pattern B: sort expr is a variable reference to an alias defined in
     // the inner Project.
-    let alias_name = match &sort_item.expr {
-        crate::plan::expr::Expr::Variable(v) => Some(v.clone()),
-        _ => None,
-    };
-
-    if let Some(alias) = alias_name {
-        // Inner input must be a Project where one item is `vector_distance(...) AS alias`.
-        if let LogicalOp::Project {
-            input: proj_input,
-            items,
-            distinct,
-        } = *sort_input
-        {
-            // Find the project item whose alias matches.
-            let matching_idx = items
-                .iter()
-                .position(|it| it.alias.as_ref() == Some(&alias));
-            if let Some(idx) = matching_idx
-                && let Some((vector_expr, query_vector, function)) =
-                    match_vector_distance_call(&items[idx].expr)
-                && is_valid_direction(&function, sort_item.ascending)
-            {
-                // Remove the vector_distance item from the Project items;
-                // VectorTopK will write the alias directly into result rows.
-                // Preserve other Project items by wrapping VectorTopK in a
-                // replacement Project.
-                let mut other_items: Vec<ProjectItem> = items
-                    .into_iter()
-                    .enumerate()
-                    .filter_map(|(i, it)| if i == idx { None } else { Some(it) })
-                    .collect();
-                // Ensure the alias is still projected as a passthrough so
-                // downstream operators see it.
-                other_items.push(ProjectItem {
-                    expr: crate::plan::expr::Expr::Variable(alias.clone()),
-                    alias: Some(alias.clone()),
-                });
-
-                let top_k = LogicalOp::VectorTopK {
-                    input: proj_input,
-                    vector_expr,
-                    query_vector,
-                    function,
-                    k,
-                    distance_alias: Some(alias),
-                    hnsw_index: None,
-                    predicate: None,
-                };
-
-                return LogicalOp::Project {
-                    input: Box::new(top_k),
-                    items: other_items,
-                    distinct,
-                };
-            }
-
-            // Pattern B didn't match — rebuild original tree.
-            return LogicalOp::Limit {
-                input: Box::new(LogicalOp::Sort {
-                    input: Box::new(LogicalOp::Project {
-                        input: proj_input,
-                        items,
-                        distinct,
-                    }),
-                    items: vec![sort_item],
-                }),
-                count,
-            };
-        }
-
-        // alias lookup failed — rebuild original tree
-        return LogicalOp::Limit {
-            input: Box::new(LogicalOp::Sort {
-                input: sort_input,
-                items: vec![sort_item],
-            }),
-            count,
+    if let crate::plan::expr::Expr::Variable(alias) = &sort_item.expr {
+        return match top_k_by_alias(*sort_input, alias, sort_item.ascending, k) {
+            Ok(top_k) => top_k,
+            Err(sort_input) => limit_over_sort(sort_input, sort_item, count),
         };
     }
 
-    // Neither pattern matched — rebuild original tree
-    LogicalOp::Limit {
-        input: Box::new(LogicalOp::Sort {
-            input: sort_input,
-            items: vec![sort_item],
-        }),
-        count,
-    }
+    // Neither pattern matched: rebuild the original tree
+    limit_over_sort(sort_input, sort_item, count)
 }
 
-/// Identity rebuild for non-Limit operators (recursive descent already handled children).
-fn op_identity_limit(op: LogicalOp) -> LogicalOp {
-    op
+/// The first `k` rows of `input` by the vector distance it projects as
+/// `alias`, or `input` back when it projects no such distance or the order is
+/// not the one its metric ranks by.
+fn top_k_by_alias(
+    input: LogicalOp,
+    alias: &str,
+    ascending: bool,
+    k: usize,
+) -> Result<LogicalOp, Box<LogicalOp>> {
+    let LogicalOp::Project {
+        input: proj_input,
+        mut items,
+        distinct,
+    } = input
+    else {
+        return Err(Box::new(input));
+    };
+    let ranked = items
+        .iter()
+        .position(|it| it.alias.as_deref() == Some(alias))
+        .and_then(|idx| Some((idx, match_vector_distance_call(&items[idx].expr)?)))
+        .filter(|(_, (_, _, function))| is_valid_direction(function, ascending));
+    let Some((idx, (vector_expr, query_vector, function))) = ranked else {
+        return Err(Box::new(LogicalOp::Project {
+            input: proj_input,
+            items,
+            distinct,
+        }));
+    };
+
+    // Remove the vector_distance item from the Project items; VectorTopK
+    // writes the alias directly into result rows. The other items stay in a
+    // replacement Project, with the alias as a passthrough so downstream
+    // operators see it.
+    items.remove(idx);
+    items.push(ProjectItem {
+        expr: crate::plan::expr::Expr::Variable(alias.to_string()),
+        alias: Some(alias.to_string()),
+    });
+    Ok(LogicalOp::Project {
+        input: Box::new(LogicalOp::VectorTopK {
+            input: proj_input,
+            vector_expr,
+            query_vector,
+            function,
+            k,
+            distance_alias: Some(alias.to_string()),
+            hnsw_index: None,
+            predicate: None,
+        }),
+        items,
+        distinct,
+    })
 }
 
 /// Check whether a Project's items preserve the variable referenced by `vector_expr`.
@@ -3506,17 +3425,17 @@ fn is_valid_direction(function: &str, ascending: bool) -> bool {
 }
 
 /// Rebuild a `Limit { Sort { ... } }` subtree (used when optimization was rejected).
-fn reconstruct_limit_sort(
-    k: usize,
+fn limit_over_sort(
+    sort_input: Box<LogicalOp>,
     sort_item: crate::plan::SortItem,
-    sort_input: LogicalOp,
+    count: crate::plan::expr::Expr,
 ) -> LogicalOp {
     LogicalOp::Limit {
         input: Box::new(LogicalOp::Sort {
-            input: Box::new(sort_input),
+            input: sort_input,
             items: vec![sort_item],
         }),
-        count: crate::plan::expr::Expr::Literal(Value::Int(k as i64)),
+        count,
     }
 }
 
@@ -4461,6 +4380,24 @@ fn build_with_op(input: LogicalOp, wc: &WithClause) -> Result<LogicalOp, PlanErr
     Ok(result)
 }
 
+/// The row column the id of the node at `at` in a CREATE pattern lives under;
+/// `None` where the pattern has no node there.
+///
+/// A path node written without a variable still has to be addressable by the
+/// relationships beside it, and distinctly from the other anonymous nodes of
+/// the same path, so it gets a name no identifier can spell. A lone anonymous
+/// node has nobody referring to it and keeps the executor's default.
+fn node_column(elements: &[PatternElement], pattern_idx: usize, at: usize) -> Option<String> {
+    let PatternElement::Node(np) = elements.get(at)? else {
+        return None;
+    };
+    match &np.variable {
+        Some(v) => Some(v.clone()),
+        None if elements.len() > 1 => Some(format!("_#{pattern_idx}_{at}")),
+        None => None,
+    }
+}
+
 /// Build CREATE operations.
 fn build_create_op(current: Option<LogicalOp>, cc: &CreateClause) -> Result<LogicalOp, PlanError> {
     let mut result = current.unwrap_or(LogicalOp::Empty);
@@ -4468,19 +4405,6 @@ fn build_create_op(current: Option<LogicalOp>, cc: &CreateClause) -> Result<Logi
     for (pattern_idx, pattern) in cc.patterns.iter().enumerate() {
         let elements = &pattern.elements;
         let is_path = elements.len() > 1;
-
-        // The row column a pattern node's id lives under. A path node written
-        // without a variable still has to be addressable by the relationships
-        // beside it, and distinctly from the other anonymous nodes of the same
-        // path, so it gets a name no identifier can spell. A lone anonymous
-        // node has nobody referring to it and keeps the executor's default.
-        let node_column = |elem_idx: usize, np: &NodePattern| -> Option<String> {
-            match &np.variable {
-                Some(v) => Some(v.clone()),
-                None if is_path => Some(format!("_#{pattern_idx}_{elem_idx}")),
-                None => None,
-            }
-        };
 
         // Two-pass: first create all nodes, then all edges.
         // This ensures that both source and target nodes exist in the row
@@ -4495,7 +4419,7 @@ fn build_create_op(current: Option<LogicalOp>, cc: &CreateClause) -> Result<Logi
                 if has_content || (is_path && np.variable.is_none()) {
                     result = LogicalOp::CreateNode {
                         input: Some(Box::new(result)),
-                        variable: node_column(elem_idx, np),
+                        variable: node_column(elements, pattern_idx, elem_idx),
                         labels: np.labels.clone(),
                         properties: lower_property_filters(&np.properties)?,
                     };
@@ -4506,23 +4430,11 @@ fn build_create_op(current: Option<LogicalOp>, cc: &CreateClause) -> Result<Logi
         // Pass 2: create edges (nodes are now in scope with their IDs)
         for (i, element) in elements.iter().enumerate() {
             if let PatternElement::Relationship(rp) = element {
-                let source_var = if i > 0 {
-                    match &elements[i - 1] {
-                        PatternElement::Node(np) => node_column(i - 1, np).unwrap_or_default(),
-                        _ => String::new(),
-                    }
-                } else {
-                    String::new()
-                };
-
-                let target_var = if i + 1 < elements.len() {
-                    match &elements[i + 1] {
-                        PatternElement::Node(np) => node_column(i + 1, np).unwrap_or_default(),
-                        _ => String::new(),
-                    }
-                } else {
-                    String::new()
-                };
+                let source_var = i
+                    .checked_sub(1)
+                    .and_then(|before| node_column(elements, pattern_idx, before))
+                    .unwrap_or_default();
+                let target_var = node_column(elements, pattern_idx, i + 1).unwrap_or_default();
 
                 // Swap source/target for incoming direction
                 let (src, tgt) = match rp.direction {
@@ -4570,117 +4482,74 @@ fn takes_percentile(name: &str) -> bool {
 ///
 /// Returns Some(VectorFilter) if the predicate matches, None otherwise.
 fn try_extract_vector_filter(expr: &Expr, input: LogicalOp) -> Option<LogicalOp> {
-    if let Expr::BinaryOp { left, op, right } = expr {
-        // Check: vector_fn(a, b) < threshold  or  vector_fn(a, b) > threshold
-        let (fn_expr, threshold_expr, less_than) = match op {
-            BinaryOperator::Lt | BinaryOperator::Lte => (left.as_ref(), right.as_ref(), true),
-            BinaryOperator::Gt | BinaryOperator::Gte => (left.as_ref(), right.as_ref(), false),
-            _ => return None,
-        };
-
-        if let Expr::FunctionCall { name, args, .. } = fn_expr {
-            let is_vector_fn = matches!(
-                name.as_str(),
-                "vector_distance" | "vector_similarity" | "vector_dot" | "vector_manhattan"
-            );
-            if !is_vector_fn || args.len() != 2 {
-                return None;
-            }
-
-            // Extract threshold as f64 literal
-            let threshold = match threshold_expr {
-                Expr::Literal(Value::Float(f)) => *f,
-                Expr::Literal(Value::Int(i)) => *i as f64,
-                _ => return None, // non-literal threshold → keep as Filter
-            };
-
-            // VectorFilter is optimized for constant query vectors (HNSW index scan).
-            // When both args are row property references (variable-vs-variable comparison),
-            // fall through to generic Filter which correctly evaluates both from the row.
-            let query_is_constant = matches!(
-                &args[1],
-                Expr::Literal(_) | Expr::Parameter(_) | Expr::List(_)
-            );
-            if !query_is_constant {
-                return None; // variable-vs-variable → generic Filter
-            }
-
-            return Some(LogicalOp::VectorFilter {
-                input: Box::new(input),
-                vector_expr: super::lower_expr(&args[0]).ok()?,
-                query_vector: super::lower_expr(&args[1]).ok()?,
-                function: name.clone(),
-                less_than,
-                threshold,
-                decay_field: None,
-                push_down: None,
-            });
-        }
-
-        // Detect decay-weighted vector pattern:
-        //   vector_fn(a, b) * decay_expr > threshold
-        //   decay_expr * vector_fn(a, b) > threshold
-        if let Expr::BinaryOp {
-            left: mul_left,
-            op: BinaryOperator::Mul,
-            right: mul_right,
-        } = fn_expr
-        {
-            // Try both orderings: vector_fn * decay or decay * vector_fn
-            let (vec_fn, decay_expr) = if matches!(mul_left.as_ref(), Expr::FunctionCall { .. }) {
-                (mul_left.as_ref(), mul_right.as_ref())
-            } else if matches!(mul_right.as_ref(), Expr::FunctionCall { .. }) {
-                (mul_right.as_ref(), mul_left.as_ref())
-            } else {
-                return None;
-            };
-
-            // decay_expr must be a property reference (e.g., n._recency), not a literal.
-            // Reject literal multipliers like `vector_similarity(...) * 0.5` — those
-            // should stay in generic Filter, not be treated as decay fields.
-            let is_property_ref =
-                matches!(decay_expr, Expr::PropertyAccess { .. } | Expr::Variable(_));
-            if !is_property_ref {
-                return None;
-            }
-
-            if let Expr::FunctionCall { name, args, .. } = vec_fn {
-                let is_vector_fn = matches!(
-                    name.as_str(),
-                    "vector_distance" | "vector_similarity" | "vector_dot" | "vector_manhattan"
-                );
-                if !is_vector_fn || args.len() != 2 {
-                    return None;
-                }
-
-                let threshold = match threshold_expr {
-                    Expr::Literal(Value::Float(f)) => *f,
-                    Expr::Literal(Value::Int(i)) => *i as f64,
-                    _ => return None,
-                };
-
-                let query_is_constant = matches!(
-                    &args[1],
-                    Expr::Literal(_) | Expr::Parameter(_) | Expr::List(_)
-                );
-                if !query_is_constant {
-                    return None;
-                }
-
-                return Some(LogicalOp::VectorFilter {
-                    input: Box::new(input),
-                    vector_expr: super::lower_expr(&args[0]).ok()?,
-                    query_vector: super::lower_expr(&args[1]).ok()?,
-                    function: name.clone(),
-                    less_than,
-                    threshold,
-                    decay_field: Some(super::lower_expr(decay_expr).ok()?),
-                    push_down: None,
-                });
-            }
-        }
+    // vector_fn(a, b) < threshold  or  vector_fn(a, b) > threshold
+    let Expr::BinaryOp { left, op, right } = expr else {
+        return None;
+    };
+    let less_than = match op {
+        BinaryOperator::Lt | BinaryOperator::Lte => true,
+        BinaryOperator::Gt | BinaryOperator::Gte => false,
+        _ => return None,
+    };
+    let (call, decay_expr) = split_decay(left)?;
+    let Expr::FunctionCall { name, args, .. } = call else {
+        return None;
+    };
+    let is_vector_fn = matches!(
+        name.as_str(),
+        "vector_distance" | "vector_similarity" | "vector_dot" | "vector_manhattan"
+    );
+    let [vector_expr, query_vector] = args.as_slice() else {
+        return None;
+    };
+    // VectorFilter is optimized for constant query vectors (HNSW index scan).
+    // When both args are row property references (variable-vs-variable comparison),
+    // fall through to generic Filter which correctly evaluates both from the row.
+    let query_is_constant = matches!(
+        query_vector,
+        Expr::Literal(_) | Expr::Parameter(_) | Expr::List(_)
+    );
+    if !is_vector_fn || !query_is_constant {
+        return None;
     }
-    None
+    let threshold = match right.as_ref() {
+        Expr::Literal(Value::Float(f)) => *f,
+        Expr::Literal(Value::Int(i)) => *i as f64,
+        _ => return None, // non-literal threshold: keep as Filter
+    };
+
+    Some(LogicalOp::VectorFilter {
+        input: Box::new(input),
+        vector_expr: super::lower_expr(vector_expr).ok()?,
+        query_vector: super::lower_expr(query_vector).ok()?,
+        function: name.clone(),
+        less_than,
+        threshold,
+        decay_field: decay_expr.map(super::lower_expr).transpose().ok()?,
+        push_down: None,
+    })
+}
+
+/// The function call in `scored` and the decay it is multiplied by, if any:
+/// `vector_fn(a, b)`, `vector_fn(a, b) * decay` or `decay * vector_fn(a, b)`.
+///
+/// The decay must be a property reference (e.g., `n._recency`), not a literal:
+/// `vector_similarity(...) * 0.5` stays in a generic Filter.
+fn split_decay(scored: &Expr) -> Option<(&Expr, Option<&Expr>)> {
+    let Expr::BinaryOp {
+        left,
+        op: BinaryOperator::Mul,
+        right,
+    } = scored
+    else {
+        return Some((scored, None));
+    };
+    let (call, decay) = match (left.as_ref(), right.as_ref()) {
+        (call @ Expr::FunctionCall { .. }, decay) => (call, decay),
+        (decay, call @ Expr::FunctionCall { .. }) => (call, decay),
+        _ => return None,
+    };
+    matches!(decay, Expr::PropertyAccess { .. } | Expr::Variable(_)).then_some((call, Some(decay)))
 }
 
 /// Find the last variable name from a logical operator (for traversal chaining).
@@ -4884,12 +4753,7 @@ fn collect_expr_variables_inner(expr: &Expr, vars: &mut Vec<String>) {
             collect_expr_variables_inner(right, vars);
         }
         Expr::UnaryOp { expr, .. } => collect_expr_variables_inner(expr, vars),
-        Expr::FunctionCall { args, .. } => {
-            for arg in args {
-                collect_expr_variables_inner(arg, vars);
-            }
-        }
-        Expr::List(items) => {
+        Expr::FunctionCall { args: items, .. } | Expr::List(items) => {
             for item in items {
                 collect_expr_variables_inner(item, vars);
             }
@@ -4933,28 +4797,7 @@ fn collect_expr_variables_inner(expr: &Expr, vars: &mut Vec<String>) {
                 collect_expr_variables_inner(e, vars);
             }
         }
-        Expr::PatternPredicate(pattern) => {
-            for elem in &pattern.elements {
-                match elem {
-                    PatternElement::Node(node) => {
-                        if let Some(ref name) = node.variable {
-                            vars.push(name.clone());
-                        }
-                        for (_, v) in &node.properties {
-                            collect_expr_variables_inner(v, vars);
-                        }
-                    }
-                    PatternElement::Relationship(rel) => {
-                        if let Some(ref name) = rel.variable {
-                            vars.push(name.clone());
-                        }
-                        for (_, v) in &rel.properties {
-                            collect_expr_variables_inner(v, vars);
-                        }
-                    }
-                }
-            }
-        }
+        Expr::PatternPredicate(pattern) => collect_pattern_references(pattern, vars),
         Expr::Subscript { expr, index } => {
             collect_expr_variables_inner(expr, vars);
             collect_expr_variables_inner(index, vars);
@@ -5014,6 +4857,21 @@ fn collect_expr_variables_inner(expr: &Expr, vars: &mut Vec<String>) {
         | Expr::CollectSubquery { .. }
         | Expr::PatternComprehension { .. } => {}
         Expr::Literal(_) | Expr::Parameter(_) | Expr::Star => {}
+    }
+}
+
+/// Collect the variables a pattern predicate names and those its property
+/// expressions reference.
+fn collect_pattern_references(pattern: &Pattern, vars: &mut Vec<String>) {
+    for elem in &pattern.elements {
+        let (variable, properties) = match elem {
+            PatternElement::Node(node) => (&node.variable, &node.properties),
+            PatternElement::Relationship(rel) => (&rel.variable, &rel.properties),
+        };
+        vars.extend(variable.clone());
+        for (_, value) in properties {
+            collect_expr_variables_inner(value, vars);
+        }
     }
 }
 

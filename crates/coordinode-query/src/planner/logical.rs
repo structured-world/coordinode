@@ -1327,11 +1327,7 @@ impl LogicalOp {
             LogicalOp::Extension { .. } => {}
             LogicalOp::NodeScan {
                 property_filters, ..
-            } => {
-                for (_, expr) in property_filters {
-                    f(expr);
-                }
-            }
+            } => for_each_property_expr(property_filters, f),
             LogicalOp::Traverse {
                 input,
                 target_filters,
@@ -1339,12 +1335,8 @@ impl LogicalOp {
                 ..
             } => {
                 input.for_each_expr_mut(f);
-                for (_, expr) in target_filters {
-                    f(expr);
-                }
-                for (_, expr) in edge_filters {
-                    f(expr);
-                }
+                for_each_property_expr(target_filters, f);
+                for_each_property_expr(edge_filters, f);
             }
             LogicalOp::IndexScan { value_expr, .. } => f(value_expr),
             LogicalOp::NodeCountFromCounter { fallback, .. } => fallback.for_each_expr_mut(f),
@@ -1364,9 +1356,7 @@ impl LogicalOp {
                 aggregates,
             } => {
                 input.for_each_expr_mut(f);
-                for expr in group_by {
-                    f(expr);
-                }
+                group_by.iter_mut().for_each(&mut *f);
                 for agg in aggregates {
                     f(&mut agg.arg);
                 }
@@ -1408,17 +1398,13 @@ impl LogicalOp {
                 if let Some(inp) = input {
                     inp.for_each_expr_mut(f);
                 }
-                for (_, expr) in properties {
-                    f(expr);
-                }
+                for_each_property_expr(properties, f);
             }
             LogicalOp::CreateEdge {
                 input, properties, ..
             } => {
                 input.for_each_expr_mut(f);
-                for (_, expr) in properties {
-                    f(expr);
-                }
+                for_each_property_expr(properties, f);
             }
             LogicalOp::Update {
                 input,
@@ -1426,9 +1412,7 @@ impl LogicalOp {
                 violation_mode: _,
             } => {
                 input.for_each_expr_mut(f);
-                for item in items {
-                    for_each_set_item_expr(item, f);
-                }
+                for_each_set_expr(items, f);
             }
             LogicalOp::RemoveOp { input, .. }
             | LogicalOp::Delete { input, .. }
@@ -1453,9 +1437,8 @@ impl LogicalOp {
                 ..
             } => {
                 pattern.for_each_expr_mut(f);
-                for item in on_match.iter_mut().chain(on_create) {
-                    for_each_set_item_expr(item, f);
-                }
+                for_each_set_expr(on_match, f);
+                for_each_set_expr(on_create, f);
             }
             LogicalOp::Upsert {
                 pattern,
@@ -1463,9 +1446,7 @@ impl LogicalOp {
                 on_create_patterns,
             } => {
                 pattern.for_each_expr_mut(f);
-                for item in on_match {
-                    for_each_set_item_expr(item, f);
-                }
+                for_each_set_expr(on_match, f);
                 for pat in on_create_patterns {
                     for_each_pattern_expr(pat, f);
                 }
@@ -1525,12 +1506,7 @@ impl LogicalOp {
                 ..
             } => {
                 input.for_each_expr_mut(f);
-                for arg in args {
-                    f(arg);
-                }
-                if let Some(filter) = filter {
-                    f(filter);
-                }
+                args.iter_mut().chain(filter).for_each(f);
             }
             LogicalOp::RankFuse {
                 input,
@@ -1540,15 +1516,11 @@ impl LogicalOp {
                 ..
             } => {
                 input.for_each_expr_mut(f);
-                for m in methods {
-                    f(m);
-                }
-                if let Some(qv) = query_vector {
-                    f(qv);
-                }
-                if let Some(qt) = query_text {
-                    f(qt);
-                }
+                methods
+                    .iter_mut()
+                    .chain(query_vector)
+                    .chain(query_text)
+                    .for_each(f);
             }
             LogicalOp::DocScore {
                 input,
@@ -1569,9 +1541,7 @@ impl LogicalOp {
             } => {
                 input.for_each_expr_mut(f);
                 if let crate::plan::MergeNodesConflictStrategy::SetExpressions(items) = conflict {
-                    for item in items {
-                        for_each_set_item_expr(item, f);
-                    }
+                    for_each_set_expr(items, f);
                 }
             }
             LogicalOp::CloneNode {
@@ -1581,9 +1551,7 @@ impl LogicalOp {
                 ..
             } => {
                 input.for_each_expr_mut(f);
-                for item in set_items {
-                    for_each_set_item_expr(item, f);
-                }
+                for_each_set_expr(set_items, f);
                 if let Some(e) = as_of {
                     f(e);
                 }
@@ -1592,9 +1560,7 @@ impl LogicalOp {
                 input, set_items, ..
             } => {
                 input.for_each_expr_mut(f);
-                for item in set_items {
-                    for_each_set_item_expr(item, f);
-                }
+                for_each_set_expr(set_items, f);
             }
             LogicalOp::AlterLabel { .. }
             | LogicalOp::AlterLabelHistory { .. }
@@ -1633,19 +1599,31 @@ impl LogicalOp {
     }
 }
 
-/// Call `f` on a SET item's expressions.
-fn for_each_set_item_expr(
-    item: &mut crate::plan::SetItem,
+/// Call `f` on the expression each named property is given or compared to.
+fn for_each_property_expr(
+    properties: &mut [(String, crate::plan::expr::Expr)],
+    f: &mut impl FnMut(&mut crate::plan::expr::Expr),
+) {
+    for (_, expr) in properties {
+        f(expr);
+    }
+}
+
+/// Call `f` on the expressions of SET `items`.
+fn for_each_set_expr(
+    items: &mut [crate::plan::SetItem],
     f: &mut impl FnMut(&mut crate::plan::expr::Expr),
 ) {
     use crate::plan::SetItem;
-    match item {
-        SetItem::Property { expr, .. }
-        | SetItem::PropertyPath { expr, .. }
-        | SetItem::ReplaceProperties { expr, .. }
-        | SetItem::MergeProperties { expr, .. } => f(expr),
-        SetItem::DocFunction { value_expr, .. } => f(value_expr),
-        SetItem::AddLabel { .. } => {}
+    for item in items {
+        match item {
+            SetItem::Property { expr, .. }
+            | SetItem::PropertyPath { expr, .. }
+            | SetItem::ReplaceProperties { expr, .. }
+            | SetItem::MergeProperties { expr, .. } => f(expr),
+            SetItem::DocFunction { value_expr, .. } => f(value_expr),
+            SetItem::AddLabel { .. } => {}
+        }
     }
 }
 
@@ -1849,6 +1827,72 @@ fn expr_contains_vector_fn(expr: &crate::plan::expr::Expr) -> bool {
     }
 }
 
+/// The rows a scan of the nodes carrying `labels` yields, `filtered` by
+/// property values or not.
+fn scanned_rows(
+    labels: &[String],
+    filtered: bool,
+    defaults: &CostDefaults,
+    stats: Option<&dyn StorageStats>,
+) -> f64 {
+    let base = if labels.is_empty() {
+        defaults.node_count
+    } else {
+        // Use per-label count from stats when available
+        labels
+            .iter()
+            .find_map(|l| stats.and_then(|s| s.node_count_for_label(l)))
+            .map_or(defaults.node_count / defaults.label_count, |n| n as f64)
+    };
+    if filtered {
+        // Property filter on scan is very selective (usually unique-ish)
+        (base * 0.1).max(1.0)
+    } else {
+        base
+    }
+}
+
+/// The average depth of the paths of a variable-length traversal within
+/// `bounds`, and how many there are from one source node, with a hint when
+/// they may be too many.
+fn variable_length_paths(bounds: LengthBound, fan_out: f64, hints: &mut Vec<String>) -> (f64, f64) {
+    let min_h = bounds.min.unwrap_or(1) as f64;
+    let max_h = bounds.max.unwrap_or(10).min(10) as f64;
+    let avg_depth = (min_h + max_h) / 2.0;
+    // Sum of fan_out^d for d in min..=max
+    let mut total = 0.0;
+    for d in (min_h as u64)..=(max_h as u64) {
+        total += fan_out.powi(d as i32);
+    }
+    if max_h >= 5.0 {
+        hints.push(format!(
+            "variable-length path *{}..{} may be expensive \
+             (est. {} paths). Consider reducing depth to *{}..3",
+            min_h as u64, max_h as u64, total as u64, min_h as u64,
+        ));
+    }
+    (avg_depth, total)
+}
+
+/// The comparisons sorting `rows` rows takes: N log N.
+fn sort_cost(rows: f64) -> f64 {
+    if rows > 1.0 { rows * rows.log2() } else { 0.0 }
+}
+
+/// The row count a LIMIT or SKIP names, when the plan holds it as a literal.
+fn literal_count(count: &crate::plan::expr::Expr) -> Option<f64> {
+    match count {
+        crate::plan::expr::Expr::Literal(Value::Int(n)) => Some(*n as f64),
+        _ => None,
+    }
+}
+
+/// What TRANSFER EDGES, when a statement has it, adds to the cost of a row:
+/// every edge type is scanned.
+fn transfer_cost(transfers: bool) -> f64 {
+    if transfers { 5.0 } else { 0.0 }
+}
+
 /// Recursive cost estimation for a single operator.
 /// Returns (cost_units, estimated_output_rows).
 fn estimate_op_cost(
@@ -1866,25 +1910,7 @@ fn estimate_op_cost(
             property_filters,
             ..
         } => {
-            let base = if labels.is_empty() {
-                defaults.node_count
-            } else {
-                // Use per-label count from stats when available
-                let label_count = labels
-                    .iter()
-                    .filter_map(|l| stats.and_then(|s| s.node_count_for_label(l)))
-                    .next();
-                match label_count {
-                    Some(count) => count as f64,
-                    None => defaults.node_count / defaults.label_count,
-                }
-            };
-            let rows = if property_filters.is_empty() {
-                base
-            } else {
-                // Property filter on scan is very selective (usually unique-ish)
-                (base * 0.1).max(1.0)
-            };
+            let rows = scanned_rows(labels, !property_filters.is_empty(), defaults, stats);
             (rows, rows)
         }
 
@@ -1926,28 +1952,9 @@ fn estimate_op_cost(
                 .unwrap_or(defaults.avg_fan_out);
 
             let (depth, fan_out_total) = match length {
-                Some(lb) => {
-                    let min_h = lb.min.unwrap_or(1) as f64;
-                    let max_h = lb.max.unwrap_or(10).min(10) as f64;
-                    let avg_depth = (min_h + max_h) / 2.0;
-                    // Variable-length: sum of fan_out^d for d in min..max
-                    let mut total = 0.0;
-                    for d in (min_h as u64)..=(max_h as u64) {
-                        total += fan_out.powi(d as i32);
-                    }
-                    if max_h >= 5.0 {
-                        hints.push(format!(
-                            "variable-length path *{}..{} may be expensive \
-                             (est. {} paths). Consider reducing depth to *{}..3",
-                            min_h as u64, max_h as u64, total as u64, min_h as u64,
-                        ));
-                    }
-                    (avg_depth, total)
-                }
-                None => {
-                    // Single hop
-                    (1.0, fan_out)
-                }
+                Some(bounds) => variable_length_paths(*bounds, fan_out, hints),
+                // Single hop
+                None => (1.0, fan_out),
             };
 
             let rows = input_rows * fan_out_total;
@@ -1989,29 +1996,18 @@ fn estimate_op_cost(
 
         LogicalOp::Sort { input, .. } => {
             let (input_cost, input_rows) = estimate_op_cost(input, defaults, stats, hints);
-            let sort_cost = if input_rows > 1.0 {
-                input_rows * input_rows.log2()
-            } else {
-                0.0
-            };
-            (input_cost + sort_cost * 0.01, input_rows)
+            (input_cost + sort_cost(input_rows) * 0.01, input_rows)
         }
 
         LogicalOp::Limit { input, count } => {
             let (input_cost, input_rows) = estimate_op_cost(input, defaults, stats, hints);
-            let limit_val = match count {
-                crate::plan::expr::Expr::Literal(Value::Int(n)) => *n as f64,
-                _ => input_rows, // can't statically determine
-            };
+            let limit_val = literal_count(count).unwrap_or(input_rows);
             (input_cost, input_rows.min(limit_val))
         }
 
         LogicalOp::Skip { input, count } => {
             let (input_cost, input_rows) = estimate_op_cost(input, defaults, stats, hints);
-            let skip_val = match count {
-                crate::plan::expr::Expr::Literal(Value::Int(n)) => *n as f64,
-                _ => 0.0,
-            };
+            let skip_val = literal_count(count).unwrap_or(0.0);
             (input_cost, (input_rows - skip_val).max(0.0))
         }
 
@@ -2174,19 +2170,17 @@ fn estimate_op_cost(
         } => {
             let (input_cost, input_rows) = estimate_op_cost(input, defaults, stats, hints);
             // Per row: read node, create node, create edge, remove property =
-            // ~4 storage ops. +5x if TRANSFER EDGES (scan all edge types).
-            let base = 4.0;
-            let transfer_cost = if transfer.is_some() { 5.0 } else { 0.0 };
-            (input_cost + input_rows * (base + transfer_cost), input_rows)
+            // ~4 storage ops.
+            let per_row = 4.0 + transfer_cost(transfer.is_some());
+            (input_cost + input_rows * per_row, input_rows)
         }
         LogicalOp::AttachDocument {
             input, transfer, ..
         } => {
             let (input_cost, input_rows) = estimate_op_cost(input, defaults, stats, hints);
             // Per row: read node, write delta, delete edge, delete node + cascade = ~5.
-            let base = 5.0;
-            let transfer_cost = if transfer.is_some() { 5.0 } else { 0.0 };
-            (input_cost + input_rows * (base + transfer_cost), input_rows)
+            let per_row = 5.0 + transfer_cost(transfer.is_some());
+            (input_cost + input_rows * per_row, input_rows)
         }
 
         LogicalOp::Merge { pattern, .. } | LogicalOp::Upsert { pattern, .. } => {
@@ -2230,16 +2224,12 @@ fn estimate_op_cost(
             // VectorFilter). Ranks assignment is O(N log N) sort per method.
             let methods_n = methods.len() as f64;
             let score_cost = input_rows * methods_n;
-            let sort_cost = if input_rows > 1.0 {
-                input_rows * input_rows.log2() * methods_n
-            } else {
-                0.0
-            };
+            let ranks_cost = sort_cost(input_rows) * methods_n;
             let output_rows = match shard_overfetch_cap {
                 Some(cap) => input_rows.min(*cap as f64),
                 None => input_rows,
             };
-            (input_cost + score_cost + sort_cost * 0.01, output_rows)
+            (input_cost + score_cost + ranks_cost * 0.01, output_rows)
         }
 
         LogicalOp::DocScore { input, .. } => {
@@ -2420,6 +2410,79 @@ fn op_contains_vector_filter(op: &LogicalOp) -> bool {
     }
 }
 
+/// `text` when the operator has the option it names, else nothing.
+fn tag(on: bool, text: &'static str) -> &'static str {
+    if on { text } else { "" }
+}
+
+/// `names` joined by `separator` after a colon, as a pattern writes labels
+/// and edge types; nothing for no names.
+fn after_colon(names: &[String], separator: &str) -> String {
+    if names.is_empty() {
+        return String::new();
+    }
+    format!(":{}", names.join(separator))
+}
+
+/// The side of its threshold a vector predicate keeps.
+fn threshold_side(less_than: bool) -> &'static str {
+    if less_than { "<" } else { ">" }
+}
+
+/// The arrow a pattern writes a direction with.
+fn arrow(direction: Direction) -> &'static str {
+    match direction {
+        Direction::Outgoing => "->",
+        Direction::Incoming => "<-",
+        Direction::Both => "--",
+    }
+}
+
+/// How a fusion of ranked lists is named, with its parameters.
+fn fusion_tag(fusion: &FusionStrategy) -> String {
+    match fusion {
+        FusionStrategy::Rrf { k } => format!("rrf k={k}"),
+        FusionStrategy::ConvexCombination { weights } => format!("cc weights={weights:?}"),
+        FusionStrategy::Dbsf { weights } => format!("dbsf weights={weights:?}"),
+    }
+}
+
+/// How MERGE NODES settles a property both nodes hold.
+fn conflict_tag(conflict: &crate::plan::MergeNodesConflictStrategy) -> &'static str {
+    use crate::plan::MergeNodesConflictStrategy as Conflict;
+    match conflict {
+        Conflict::KeepFirst => "KEEP_FIRST",
+        Conflict::KeepLast => "KEEP_LAST",
+        Conflict::Coalesce => "COALESCE",
+        Conflict::SetExpressions(_) => "SET",
+    }
+}
+
+/// How MERGE NODES settles an edge both nodes hold; nothing for keeping
+/// both.
+fn duplicate_tag(duplicate: &crate::plan::MergeNodesDuplicateStrategy) -> &'static str {
+    use crate::plan::MergeNodesDuplicateStrategy as Duplicate;
+    match duplicate {
+        Duplicate::KeepBoth => "",
+        Duplicate::MergeProperties => " DUP_MERGE",
+        Duplicate::KeepTarget => " DUP_KEEP_TGT",
+    }
+}
+
+/// What CREATE NODE TYPE says of a label besides its properties: that it is
+/// auxiliary, or the labels it implies.
+fn label_kind(auxiliary: bool, implies: &[String]) -> String {
+    if auxiliary {
+        " AUXILIARY".to_string()
+    } else if implies.is_empty() {
+        String::new()
+    } else {
+        format!(" IMPLIES ({})", implies.join(", "))
+    }
+}
+
+/// Append `op` and its inputs to `output`, a line each, the inputs indented
+/// beneath it.
 fn explain_op(op: &LogicalOp, indent: usize, output: &mut String) {
     let prefix = "  ".repeat(indent);
 
@@ -2430,14 +2493,10 @@ fn explain_op(op: &LogicalOp, indent: usize, output: &mut String) {
         LogicalOp::NodeScan {
             variable, labels, ..
         } => {
-            if labels.is_empty() {
-                output.push_str(&format!("{prefix}NodeScan({variable})\n"));
-            } else {
-                output.push_str(&format!(
-                    "{prefix}NodeScan({variable}:{})\n",
-                    labels.join(":")
-                ));
-            }
+            output.push_str(&format!(
+                "{prefix}NodeScan({variable}{})\n",
+                after_colon(labels, ":")
+            ));
         }
         LogicalOp::IndexScan {
             variable,
@@ -2470,7 +2529,7 @@ fn explain_op(op: &LogicalOp, indent: usize, output: &mut String) {
                 .as_deref()
                 .map(|a| format!(" AS {a}"))
                 .unwrap_or_default();
-            let only = if *vectors_only { ", vectors only" } else { "" };
+            let only = tag(*vectors_only, ", vectors only");
             output.push_str(&format!(
                 "{prefix}HnswScan({binding}:{label} ON {index_name}({property}), {function} k={k}{alias_info}{only})\n"
             ));
@@ -2500,16 +2559,8 @@ fn explain_op(op: &LogicalOp, indent: usize, output: &mut String) {
             temporal_filter,
             ..
         } => {
-            let arrow = match direction {
-                Direction::Outgoing => "->",
-                Direction::Incoming => "<-",
-                Direction::Both => "--",
-            };
-            let types = if edge_types.is_empty() {
-                String::new()
-            } else {
-                format!(":{}", edge_types.join("|"))
-            };
+            let arrow = arrow(*direction);
+            let types = after_colon(edge_types, "|");
             let len = length.map_or(String::new(), |lb| {
                 format!(
                     "*{}..{}",
@@ -2540,7 +2591,7 @@ fn explain_op(op: &LogicalOp, indent: usize, output: &mut String) {
             items,
             distinct,
         } => {
-            let dist = if *distinct { " DISTINCT" } else { "" };
+            let dist = tag(*distinct, " DISTINCT");
             let cols: Vec<String> = items
                 .iter()
                 .map(|i| {
@@ -2598,8 +2649,7 @@ fn explain_op(op: &LogicalOp, indent: usize, output: &mut String) {
             explain_op(right, indent + 1, output);
         }
         LogicalOp::Union { inputs, all } => {
-            let kind = if *all { "UnionAll" } else { "Union" };
-            output.push_str(&format!("{prefix}{kind}\n"));
+            output.push_str(&format!("{prefix}Union{}\n", tag(*all, "All")));
             for input in inputs {
                 explain_op(input, indent + 1, output);
             }
@@ -2619,12 +2669,8 @@ fn explain_op(op: &LogicalOp, indent: usize, output: &mut String) {
             body,
             optional,
         } => {
-            let kind = if *optional {
-                "OptionalCallSubquery"
-            } else {
-                "CallSubquery"
-            };
-            output.push_str(&format!("{prefix}{kind}\n"));
+            let optional = tag(*optional, "Optional");
+            output.push_str(&format!("{prefix}{optional}CallSubquery\n"));
             explain_op(input, indent + 1, output);
             explain_op(body, indent + 1, output);
         }
@@ -2669,7 +2715,7 @@ fn explain_op(op: &LogicalOp, indent: usize, output: &mut String) {
             variables,
             detach,
         } => {
-            let d = if *detach { "DETACH " } else { "" };
+            let d = tag(*detach, "DETACH ");
             output.push_str(&format!("{prefix}{d}Delete({})\n", variables.join(", ")));
             explain_op(input, indent + 1, output);
         }
@@ -2685,18 +2731,11 @@ fn explain_op(op: &LogicalOp, indent: usize, output: &mut String) {
             ..
         } => {
             let path = target_property_path.join(".");
-            let mut flags = String::new();
-            if transfer.is_some() {
-                flags.push_str(" TRANSFER");
-            }
-            if *on_conflict_replace {
-                flags.push_str(" REPLACE");
-            }
-            if *on_remaining_fail {
-                flags.push_str(" REMAINING-FAIL");
-            }
+            let moved = tag(transfer.is_some(), " TRANSFER");
+            let replace = tag(*on_conflict_replace, " REPLACE");
+            let remaining = tag(*on_remaining_fail, " REMAINING-FAIL");
             output.push_str(&format!(
-                "{prefix}AttachDocument(({source_variable})-[:{edge_type}]->({target_variable}) INTO {target_variable}.{path}{flags})\n",
+                "{prefix}AttachDocument(({source_variable})-[:{edge_type}]->({target_variable}) INTO {target_variable}.{path}{moved}{replace}{remaining})\n",
             ));
             explain_op(input, indent + 1, output);
         }
@@ -2710,13 +2749,9 @@ fn explain_op(op: &LogicalOp, indent: usize, output: &mut String) {
             transfer,
             ..
         } => {
-            let labels = if target_labels.is_empty() {
-                String::new()
-            } else {
-                format!(":{}", target_labels.join(":"))
-            };
+            let labels = after_colon(target_labels, ":");
             let path = property_path.join(".");
-            let transfer_str = if transfer.is_some() { " TRANSFER" } else { "" };
+            let transfer_str = tag(transfer.is_some(), " TRANSFER");
             output.push_str(&format!(
                 "{prefix}DetachDocument({source_variable}.{path} AS ({target_variable}{labels})-[:{edge_type}]->{source_variable}{transfer_str})\n",
             ));
@@ -2728,9 +2763,9 @@ fn explain_op(op: &LogicalOp, indent: usize, output: &mut String) {
             on_create,
             multi,
         } => {
-            let op_name = if *multi { "MergeMany" } else { "Merge" };
             output.push_str(&format!(
-                "{prefix}{op_name}(on_match={}, on_create={})\n",
+                "{prefix}Merge{}(on_match={}, on_create={})\n",
+                tag(*multi, "Many"),
                 on_match.len(),
                 on_create.len()
             ));
@@ -2757,12 +2792,8 @@ fn explain_op(op: &LogicalOp, indent: usize, output: &mut String) {
             push_down,
             ..
         } => {
-            let op = if *less_than { "<" } else { ">" };
-            let decay_info = if decay_field.is_some() {
-                " * decay"
-            } else {
-                ""
-            };
+            let op = threshold_side(*less_than);
+            let decay_info = tag(decay_field.is_some(), " * decay");
             // Surface the push-down strategy on the operator line when the
             // planner attached a decision (graph→vector push-down).
             let strategy_info = push_down
@@ -2783,7 +2814,7 @@ fn explain_op(op: &LogicalOp, indent: usize, output: &mut String) {
             strategy,
             ..
         } => {
-            let op = if *less_than { "<" } else { ">" };
+            let op = threshold_side(*less_than);
             output.push_str(&format!(
                 "{prefix}EdgeVectorSearch(:{edge_type}, {function} {op} {threshold}, strategy: {strategy})\n"
             ));
@@ -2797,14 +2828,14 @@ fn explain_op(op: &LogicalOp, indent: usize, output: &mut String) {
             hnsw_index,
             ..
         } => {
-            let alias_info = match distance_alias {
-                Some(a) => format!(" AS {a}"),
-                None => String::new(),
-            };
-            let strategy = match hnsw_index {
-                Some(idx) => format!("HnswScan({idx})"),
-                None => "BruteForce".to_string(),
-            };
+            let alias_info = distance_alias
+                .as_ref()
+                .map(|a| format!(" AS {a}"))
+                .unwrap_or_default();
+            let strategy = hnsw_index.as_ref().map_or_else(
+                || "BruteForce".to_string(),
+                |idx| format!("HnswScan({idx})"),
+            );
             output.push_str(&format!(
                 "{prefix}VectorTopK({function} k={k}{alias_info}, strategy: {strategy})\n"
             ));
@@ -2816,10 +2847,10 @@ fn explain_op(op: &LogicalOp, indent: usize, output: &mut String) {
             score_alias,
             ..
         } => {
-            let alias_info = match score_alias {
-                Some(a) => format!(" AS {a}"),
-                None => String::new(),
-            };
+            let alias_info = score_alias
+                .as_ref()
+                .map(|a| format!(" AS {a}"))
+                .unwrap_or_default();
             output.push_str(&format!(
                 "{prefix}MaxSimTopK(maxsim_score k={k}{alias_info}, strategy: BruteForce)\n"
             ));
@@ -2831,15 +2862,13 @@ fn explain_op(op: &LogicalOp, indent: usize, output: &mut String) {
             language,
             ..
         } => {
-            if let Some(lang) = language {
-                output.push_str(&format!(
-                    "{prefix}TextFilter(text_match \"{query_string}\", language: \"{lang}\")\n"
-                ));
-            } else {
-                output.push_str(&format!(
-                    "{prefix}TextFilter(text_match \"{query_string}\")\n"
-                ));
-            }
+            let language = language
+                .as_ref()
+                .map(|l| format!(", language: \"{l}\""))
+                .unwrap_or_default();
+            output.push_str(&format!(
+                "{prefix}TextFilter(text_match \"{query_string}\"{language})\n"
+            ));
             explain_op(input, indent + 1, output);
         }
         LogicalOp::EncryptedFilter { input, .. } => {
@@ -2868,11 +2897,7 @@ fn explain_op(op: &LogicalOp, indent: usize, output: &mut String) {
             path_variable,
             ..
         } => {
-            let types = if edge_types.is_empty() {
-                String::new()
-            } else {
-                format!(":{}", edge_types.join("|"))
-            };
+            let types = after_colon(edge_types, "|");
             output.push_str(&format!(
                 "{prefix}ShortestPath({path_variable} = ({source})-[{types}*..{max_depth}]->({target}))\n"
             ));
@@ -2901,28 +2926,19 @@ fn explain_op(op: &LogicalOp, indent: usize, output: &mut String) {
             fusion,
         } => {
             let method_strs: Vec<String> = methods.iter().map(|m| format!("{m:?}")).collect();
-            let mut query_parts = Vec::new();
-            if query_vector.is_some() {
-                query_parts.push("vector");
-            }
-            if query_text.is_some() {
-                query_parts.push("text");
-            }
-            let cap_str = match shard_overfetch_cap {
-                Some(cap) => format!(", cap={cap}"),
-                None => String::new(),
+            let query = match (query_vector, query_text) {
+                (Some(_), Some(_)) => "vector, text",
+                (Some(_), None) => "vector",
+                (None, Some(_)) => "text",
+                (None, None) => "",
             };
-            let fusion_str = match fusion {
-                FusionStrategy::Rrf { k } => format!("rrf k={k}"),
-                FusionStrategy::ConvexCombination { weights } => {
-                    format!("cc weights={weights:?}")
-                }
-                FusionStrategy::Dbsf { weights } => format!("dbsf weights={weights:?}"),
-            };
+            let cap_str = shard_overfetch_cap
+                .map(|cap| format!(", cap={cap}"))
+                .unwrap_or_default();
+            let fusion_str = fusion_tag(fusion);
             output.push_str(&format!(
-                "{prefix}RankFuse(methods=[{}], query={{{}}}, {fusion_str}{cap_str})\n",
+                "{prefix}RankFuse(methods=[{}], query={{{query}}}, {fusion_str}{cap_str})\n",
                 method_strs.join(", "),
-                query_parts.join(", "),
             ));
             explain_op(input, indent + 1, output);
         }
@@ -2993,28 +3009,22 @@ fn explain_op(op: &LogicalOp, indent: usize, output: &mut String) {
             maintenance,
             on_duplicate_rename,
         } => {
-            let mut flags = String::new();
-            if *unique {
-                flags.push_str(" UNIQUE");
-            }
-            if *sparse {
-                flags.push_str(" SPARSE");
-            }
-            let filter_str = if let Some(f) = filter {
-                format!(", filter={f:?}")
-            } else {
-                String::new()
-            };
-            let maintenance_str = match maintenance {
-                Some(p) => format!(", maintenance={p:?}"),
-                None => String::new(),
-            };
-            let rename_str = match on_duplicate_rename {
-                Some(p) => format!(", on_duplicate=RENAME {p}"),
-                None => String::new(),
-            };
+            let unique = tag(*unique, " UNIQUE");
+            let sparse = tag(*sparse, " SPARSE");
+            let filter_str = filter
+                .as_ref()
+                .map(|f| format!(", filter={f:?}"))
+                .unwrap_or_default();
+            let maintenance_str = maintenance
+                .as_ref()
+                .map(|p| format!(", maintenance={p:?}"))
+                .unwrap_or_default();
+            let rename_str = on_duplicate_rename
+                .as_ref()
+                .map(|p| format!(", on_duplicate=RENAME {p}"))
+                .unwrap_or_default();
             output.push_str(&format!(
-                "{prefix}CreateIndex({name}{flags} ON :{label}({property}){filter_str}{maintenance_str}{rename_str})\n"
+                "{prefix}CreateIndex({name}{unique}{sparse} ON :{label}({property}){filter_str}{maintenance_str}{rename_str})\n"
             ));
         }
         LogicalOp::CreateConstraint {
@@ -3027,10 +3037,10 @@ fn explain_op(op: &LogicalOp, indent: usize, output: &mut String) {
         } => {
             let name = name.as_deref().unwrap_or("<derived>");
             let properties = properties.join(", ");
-            let rename_str = match on_duplicate_rename {
-                Some(p) => format!(" ON DUPLICATE RENAME {p}"),
-                None => String::new(),
-            };
+            let rename_str = on_duplicate_rename
+                .as_ref()
+                .map(|p| format!(" ON DUPLICATE RENAME {p}"))
+                .unwrap_or_default();
             output.push_str(&format!(
                 "{prefix}CreateConstraint({name} ON :{label}({properties}) {kind}{rename_str})\n"
             ));
@@ -3088,7 +3098,7 @@ fn explain_op(op: &LogicalOp, indent: usize, output: &mut String) {
             properties,
             discriminated_by,
         } => {
-            let temporal_marker = if *temporal { " TEMPORAL" } else { "" };
+            let temporal_marker = tag(*temporal, " TEMPORAL");
             let discriminator = discriminated_by
                 .as_deref()
                 .map_or(String::new(), |d| format!(" DISCRIMINATED BY ({d})"));
@@ -3104,14 +3114,8 @@ fn explain_op(op: &LogicalOp, indent: usize, output: &mut String) {
             implies,
             auxiliary,
         } => {
-            let temporal_marker = if *temporal { " TEMPORAL" } else { "" };
-            let kind = if *auxiliary {
-                " AUXILIARY".to_string()
-            } else if implies.is_empty() {
-                String::new()
-            } else {
-                format!(" IMPLIES ({})", implies.join(", "))
-            };
+            let temporal_marker = tag(*temporal, " TEMPORAL");
+            let kind = label_kind(*auxiliary, implies);
             output.push_str(&format!(
                 "{prefix}CreateNodeType({name}{temporal_marker}{kind}, props={})\n",
                 properties.len()
@@ -3140,26 +3144,13 @@ fn explain_op(op: &LogicalOp, indent: usize, output: &mut String) {
             duplicate,
             transfer_edge_properties,
         } => {
-            let conflict_tag = match conflict {
-                crate::plan::MergeNodesConflictStrategy::KeepFirst => "KEEP_FIRST",
-                crate::plan::MergeNodesConflictStrategy::KeepLast => "KEEP_LAST",
-                crate::plan::MergeNodesConflictStrategy::Coalesce => "COALESCE",
-                crate::plan::MergeNodesConflictStrategy::SetExpressions(_) => "SET",
-            };
-            let transfer_tag = match transfer_edges {
-                Some(t) => format!(" TRANSFER {}→{}", t.src, t.dst),
-                None => String::new(),
-            };
-            let dup_tag = match duplicate {
-                crate::plan::MergeNodesDuplicateStrategy::KeepBoth => "",
-                crate::plan::MergeNodesDuplicateStrategy::MergeProperties => " DUP_MERGE",
-                crate::plan::MergeNodesDuplicateStrategy::KeepTarget => " DUP_KEEP_TGT",
-            };
-            let props_tag = if *transfer_edge_properties {
-                " +EDGE_PROPS"
-            } else {
-                ""
-            };
+            let conflict_tag = conflict_tag(conflict);
+            let transfer_tag = transfer_edges
+                .as_ref()
+                .map(|t| format!(" TRANSFER {}→{}", t.src, t.dst))
+                .unwrap_or_default();
+            let dup_tag = duplicate_tag(duplicate);
+            let props_tag = tag(*transfer_edge_properties, " +EDGE_PROPS");
             output.push_str(&format!(
                 "{prefix}MergeNodes({source_a},{source_b}) INTO {target} {conflict_tag}{transfer_tag}{dup_tag}{props_tag}\n"
             ));
@@ -3174,7 +3165,7 @@ fn explain_op(op: &LogicalOp, indent: usize, output: &mut String) {
             set_items,
             as_of,
         } => {
-            let edges_tag = if *with_edges { " WITH_EDGES" } else { "" };
+            let edges_tag = tag(*with_edges, " WITH_EDGES");
             let props_tag = if *with_properties {
                 " WITH_PROPS"
             } else {
@@ -3185,7 +3176,7 @@ fn explain_op(op: &LogicalOp, indent: usize, output: &mut String) {
             } else {
                 format!(" SET×{}", set_items.len())
             };
-            let as_of_tag = if as_of.is_some() { " AS_OF" } else { "" };
+            let as_of_tag = tag(as_of.is_some(), " AS_OF");
             output.push_str(&format!(
                 "{prefix}CloneNode({source} AS {target}){as_of_tag}{edges_tag}{props_tag}{set_tag}\n"
             ));
@@ -3203,10 +3194,10 @@ fn explain_op(op: &LogicalOp, indent: usize, output: &mut String) {
                 crate::plan::RedirectDirection::Outgoing => " OUTGOING",
                 crate::plan::RedirectDirection::Incoming => " INCOMING",
             };
-            let type_tag = match edge_types {
-                Some(ts) => format!(" TYPES[{}]", ts.join(",")),
-                None => String::new(),
-            };
+            let type_tag = edge_types
+                .as_ref()
+                .map(|ts| format!(" TYPES[{}]", ts.join(",")))
+                .unwrap_or_default();
             output.push_str(&format!(
                 "{prefix}RedirectEdges({source} → {target}){dir_tag}{type_tag}\n"
             ));
