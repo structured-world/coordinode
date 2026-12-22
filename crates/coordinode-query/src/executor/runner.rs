@@ -7875,18 +7875,7 @@ impl VectorRanking<'_> {
         if k == 0 {
             return Ok(Vec::new());
         }
-        let from_index = try_hnsw_vector_top_k(
-            rows,
-            self.vector_expr,
-            self.query_vector,
-            self.function,
-            k,
-            self.distance_alias,
-            self.index_name,
-            self.predicate,
-            ctx,
-        )?;
-        match from_index {
+        match self.through_index(rows, k, ctx)? {
             Some(ranked) => Ok(ranked),
             None => execute_vector_top_k_brute_force(
                 rows,
@@ -12404,36 +12393,6 @@ struct VectorScoreParams<'a> {
 /// gives exact results without any intersection bookkeeping.
 const VECTOR_TOP_K_BRUTE_FORCE_THRESHOLD: usize = 1000;
 
-/// Try HNSW-accelerated top-K search for `LogicalOp::VectorTopK`.
-///
-/// Returns `Some(Vec<Row>)` when the HNSW path is applicable (index exists,
-/// input rows map to a single label, and the row set is large enough to benefit
-/// from HNSW acceleration). Returns `None` to signal fallback to brute force.
-///
-/// Algorithm:
-/// 1. Extract `(variable, property)` from `vector_expr` (must be `n.prop` form)
-/// 2. Resolve `(label, property)` via planner annotation (preferred) or `rows[0]["variable.__label__"]`
-/// 3. Evaluate the query vector
-/// 5. Call `registry.search(label, property, query_vec, overfetch)` — may return
-///    candidates not present in input rows (after Filter/Traverse)
-/// 6. Intersect HNSW results with input row set (lookup by node_id)
-/// 7. Return top-K rows in HNSW order, augmented with `distance_alias` column
-///
-/// **Small row sets**: when `rows.len() < VECTOR_TOP_K_BRUTE_FORCE_THRESHOLD`,
-/// brute force is faster — HNSW overhead outweighs its benefit. Returns `None`
-/// immediately to force the fallback path.
-///
-/// **Overfetch strategy**: request `max(k * 4, rows.len() * 2, 100)` candidates
-/// from HNSW to tolerate row set reduction from upstream filters. The
-/// `rows.len() * 2` term ensures that filter/traverse subsets which are large
-/// but still narrower than the global index get enough HNSW candidates to
-/// produce a meaningful intersection. If the intersection is still < k, fall
-/// back to brute force on the full row set.
-/// `hnsw_index_name`: optional index name from the planner annotation (set by
-/// `annotate_vector_top_k`). When provided, (label, property) are resolved via
-/// `registry.get_definition_by_name` — skipping the `__label__` row heuristic.
-/// When None, falls back to detecting label from `rows[0].__label__`.
-#[allow(clippy::too_many_arguments)]
 /// Walk a [`VectorPredicate`] tree and collect every property name into the
 /// supplied map, with its resolved field id (or skipped when the interner
 /// doesn't know the name — predicate evaluation will then reject the leaf).
@@ -12488,239 +12447,248 @@ fn collect_predicate_implying(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn try_hnsw_vector_top_k(
-    rows: &[Row],
-    vector_expr: &crate::plan::expr::Expr,
-    query_vector_expr: &crate::plan::expr::Expr,
-    function: &str,
-    k: usize,
-    distance_alias: Option<&str>,
-    hnsw_index_name: Option<&str>,
-    predicate: Option<&crate::planner::logical::VectorPredicate>,
-    ctx: &mut ExecutionContext<'_>,
-) -> Result<Option<Vec<Row>>, ExecutionError> {
-    if rows.is_empty() || k == 0 {
-        return Ok(Some(Vec::new()));
-    }
-
-    // `exact` asks for every vector to be evaluated, never the index.
-    if ctx.vector_consistency == VectorConsistencyMode::Exact {
-        return Ok(None);
-    }
-
-    let Some(indexes) = ctx.vector_indexes else {
-        return Ok(None);
+/// The variable and the property `expr` reads, when it is `variable.property`.
+fn variable_property(expr: &crate::plan::expr::Expr) -> Option<(&str, &str)> {
+    use crate::plan::expr::Expr;
+    let Expr::Property { base, key } = expr else {
+        return None;
     };
-    let registry = indexes.registry;
+    match base.as_ref() {
+        Expr::Variable(variable) => Some((variable, key)),
+        _ => None,
+    }
+}
 
-    // Extract variable name and property from vector_expr (e.g. n.embedding).
-    let (variable, property) = match vector_expr {
-        crate::plan::expr::Expr::Property { base, key } => match base.as_ref() {
-            crate::plan::expr::Expr::Variable(var) => (var.as_str(), key.as_str()),
-            _ => return Ok(None),
-        },
-        _ => return Ok(None),
-    };
-
-    // Resolve (label, property) — prefer the planner annotation over row heuristic.
-    //
-    // Using the planner annotation avoids a runtime string lookup in `rows[0]` and
-    // handles cases where `__label__` may not be projected into the row set.
-    // Falls back to `__label__` detection when the annotation is absent or the
-    // named index was dropped between plan and execution.
-    let (label_str, property_str): (String, String) = if let Some(name) = hnsw_index_name {
-        if let Some(def) = registry.get_definition_by_name(name) {
-            // Planner annotation resolves index directly by name — no row scan needed.
-            (def.label.clone(), def.property().to_string())
-        } else {
-            // Index was dropped after planning — fall back to row-based detection.
-            let label_key = format!("{variable}.__label__");
-            let l = match rows[0].get(&label_key) {
-                Some(Value::String(l)) => l.clone(),
-                _ => return Ok(None),
-            };
-            if !registry.has_index(&l, property) {
-                return Ok(None);
-            }
-            (l, property.to_string())
-        }
-    } else {
-        // No planner annotation — detect label from the first row's __label__ field.
-        let label_key = format!("{variable}.__label__");
-        let l = match rows[0].get(&label_key) {
-            Some(Value::String(l)) => l.clone(),
-            _ => return Ok(None),
-        };
-        if !registry.has_index(&l, property) {
+impl VectorRanking<'_> {
+    /// The best `k` of `rows` through the vector index; `None` when the rows
+    /// have to be ranked one by one: there is no index for them, there are too
+    /// few of them for the index to pay off, or too few of the index's hits
+    /// are among them.
+    fn through_index(
+        &self,
+        rows: &[Row],
+        k: usize,
+        ctx: &mut ExecutionContext<'_>,
+    ) -> Result<Option<Vec<Row>>, ExecutionError> {
+        // `exact` asks for every vector to be evaluated, never the index.
+        // Small input: brute force is cheaper than HNSW + intersection
+        // overhead. This covers the typical hybrid_search case where traversal
+        // narrows the candidate set to a handful of nodes per query.
+        if ctx.vector_consistency == VectorConsistencyMode::Exact
+            || rows.len() < VECTOR_TOP_K_BRUTE_FORCE_THRESHOLD
+        {
             return Ok(None);
         }
-        (l, property.to_string())
-    };
-
-    // Refused before the size threshold below, so whether a read at a named
-    // timestamp is answered does not depend on how many rows it sees.
-    // Small input: brute force is cheaper than HNSW + intersection overhead.
-    // This covers the typical hybrid_search case where traversal narrows the
-    // candidate set to a handful of nodes per query.
-    if rows.len() < VECTOR_TOP_K_BRUTE_FORCE_THRESHOLD {
-        return Ok(None);
-    }
-
-    // Evaluate the query vector (constant across all rows).
-    let query_val = eval_neutral(query_vector_expr, &rows[0])?;
-    let query_vec = match coerce_value_to_vec(&query_val) {
-        Some(v) => v,
-        None => return Ok(None),
-    };
-
-    // Overfetch strategy — request enough HNSW candidates to cover:
-    // - k * 4: baseline margin for ordering stability
-    // - rows.len() * 2: double the filter-reduced subset size, so intersection
-    //   likely contains at least k actual rows even when HNSW's globally-nearest
-    //   are not in our filtered subset
-    // - 100: floor for very small k
-    // Capped at 10_000 to prevent excessive memory for massive result sets.
-    let overfetch = (k * 4).max(rows.len() * 2).clamp(100, 10_000);
-
-    // The index answers with this statement's interpretation of the label.
-    let carriers = view_carriers(ctx, &label_str)?;
-    let reader = crate::index::vector_registry::Reader::Of(carriers.as_ref());
-    gate_vector_index_read(indexes, &label_str, &property_str, reader)?;
-    // The commits the index has not folded yet, and the transaction's own
-    // writes or (at a named timestamp) the nodes written since, are answered
-    // from the rows, which hold this statement's view of every node; with no
-    // record of which nodes the commits touched, the rows are ranked exactly.
-    let delta = read_delta(registry.delta(ctx.shard_id), ctx)?;
-    if delta == IndexDelta::Unknown {
-        return Ok(None);
-    }
-
-    // ACORN-style filtered search: when the planner pushed a predicate down,
-    // pass it as a visibility closure so the HNSW traversal prunes branches
-    // that can't pass the filter. Otherwise fall back to the unfiltered path.
-    // Either runs against the statement's budget.
-    let budget = Arc::clone(&ctx.budget);
-    let mut search = coordinode_core::budget::BatchedWork::new(&budget);
-    let search_results = if let Some(pred) = predicate {
-        // Resolve property names referenced by the predicate once, outside
-        // the closure, so the search hot path never re-enters the interner
-        // lock. We snapshot every PropertyEq leaf into a stable map.
-        let mut field_ids: std::collections::HashMap<String, u32> =
-            std::collections::HashMap::new();
-        collect_predicate_property_ids(pred, ctx.interner, &mut field_ids);
-        let mut implying = crate::executor::vector_predicate::Implying::new();
-        collect_predicate_implying(pred, ctx, &mut implying)?;
-
-        let engine = ctx.engine;
-        let shard_id = ctx.shard_id;
-        let pred_clone = pred.clone();
-        let lookup = move |name: &str| field_ids.get(name).copied();
-        let is_visible = move |node_id: u64| {
-            crate::executor::vector_predicate::evaluate_predicate(
-                engine,
-                shard_id,
-                coordinode_core::graph::node::NodeId::from_raw(node_id),
-                &pred_clone,
-                &lookup,
-                &implying,
-            )
+        let Some(indexes) = ctx.vector_indexes else {
+            return Ok(None);
         };
-        // A node the predicate refuses leads the traversal on but is never
-        // a hit, so the search ends with as many visible hits as it asked
-        // for whenever the index holds them.
-        match registry.search_with_visibility(
-            (&label_str, &property_str),
-            reader,
-            &query_vec,
-            overfetch,
-            is_visible,
-            &mut search,
-        )? {
-            Some(r) => r,
-            None => return Ok(None),
-        }
-    } else {
-        match registry.search_with_loader(
-            (&label_str, &property_str),
-            reader,
-            &query_vec,
-            overfetch,
-            ctx.vector_loader,
-            &mut search,
-        )? {
-            Some(r) => r,
-            None => return Ok(None),
-        }
-    };
-    search.finish()?;
+        let Some((variable, property)) = variable_property(self.vector_expr) else {
+            return Ok(None);
+        };
+        let Some((label, property)) =
+            self.indexed_property(&rows[0], (variable, property), indexes.registry)
+        else {
+            return Ok(None);
+        };
+        // The query vector is constant across the rows.
+        let Some(query) = coerce_value_to_vec(&eval_neutral(self.query_vector, &rows[0])?) else {
+            return Ok(None);
+        };
 
-    // Build node_id → row map from input rows for intersection.
-    let mut row_by_id: std::collections::HashMap<u64, &Row> = std::collections::HashMap::new();
-    for row in rows {
-        if let Some(Value::Int(id)) = row.get(variable) {
-            row_by_id.insert(*id as u64, row);
+        // The commits the index has not folded yet, and the transaction's own
+        // writes or (at a named timestamp) the nodes written since, are
+        // answered from the rows, which hold this statement's view of every
+        // node; with no record of which nodes the commits touched, the rows
+        // are ranked exactly.
+        let carriers = view_carriers(ctx, &label)?;
+        let reader = crate::index::vector_registry::Reader::Of(carriers.as_ref());
+        gate_vector_index_read(indexes, &label, &property, reader)?;
+        let delta = read_delta(indexes.registry.delta(ctx.shard_id), ctx)?;
+        if delta == IndexDelta::Unknown {
+            return Ok(None);
         }
+
+        // Enough candidates to cover:
+        // - k * 4: baseline margin for ordering stability
+        // - rows.len() * 2: double the filter-reduced subset size, so the
+        //   intersection likely contains at least k actual rows even when the
+        //   globally nearest are not in the filtered subset
+        // - 100: floor for very small k
+        // Capped at 10_000 to prevent excessive memory for massive result sets.
+        let overfetch = (k * 4).max(rows.len() * 2).clamp(100, 10_000);
+        let index = (label.as_str(), property.as_str());
+        let Some(hits) = self.index_hits(index, reader, &query, overfetch, ctx)? else {
+            return Ok(None);
+        };
+
+        // Fewer than k rows among the hits: the filter before the ranking was
+        // very restrictive, and the index missed rows it kept.
+        let needed = k.min(rows.len());
+        let candidates = rows_among_hits(rows, variable, &hits, &delta);
+        if candidates.len() < needed {
+            return Ok(None);
+        }
+        // Ranked by the function the query orders by, computed exactly on each
+        // row: the index's own scores are its metric's ranking distance, and
+        // the written nodes have none.
+        let mut scored = Vec::with_capacity(candidates.len());
+        for (id, row) in candidates {
+            let score = recompute_score_for_row(self.vector_expr, &query, self.function, row)?;
+            if let Some(score) = score {
+                scored.push((score, Some(id), row));
+            }
+        }
+        // A written node that no longer holds a vector leaves fewer than k
+        // scored hits, and the rows the index did not return may hold the
+        // missing ones.
+        if scored.len() < needed {
+            return Ok(None);
+        }
+        Ok(Some(best_rows(
+            scored,
+            self.function,
+            k,
+            self.distance_alias,
+        )))
     }
 
-    // Intersect the HNSW candidates with the input rows. A hit of a node the
-    // delta names is replaced by that node's row.
-    let mut intersected: Vec<(u64, &Row)> = Vec::new();
-    for result in &search_results {
-        if delta.contains(NodeId::from_raw(result.id)) {
-            continue;
+    /// The label and property of the index that ranks `variable.property`: the
+    /// one the planner named, or the one of the label `first` binds the
+    /// variable with when there is no such name or its index has been dropped
+    /// since planning.
+    fn indexed_property(
+        &self,
+        first: &Row,
+        (variable, property): (&str, &str),
+        registry: &crate::index::VectorIndexRegistry,
+    ) -> Option<(String, String)> {
+        if let Some(def) = self
+            .index_name
+            .and_then(|name| registry.get_definition_by_name(name))
+        {
+            return Some((def.label.clone(), def.property().to_string()));
         }
-        if let Some(row) = row_by_id.get(&result.id) {
-            intersected.push((result.id, row));
+        let label = first.get(&format!("{variable}.__label__"))?.as_str()?;
+        registry
+            .has_index(label, property)
+            .then(|| (label.to_string(), property.to_string()))
+    }
+
+    /// The `count` nearest members of the index of `(label, property)` that
+    /// pass the predicate pushed down to the ranking, if any, found against
+    /// the statement's budget; `None` when the index does not answer `reader`.
+    fn index_hits(
+        &self,
+        index: (&str, &str),
+        reader: crate::index::vector_registry::Reader<'_>,
+        query: &[f32],
+        count: usize,
+        ctx: &mut ExecutionContext<'_>,
+    ) -> Result<Option<Vec<coordinode_vector::hnsw::SearchResult>>, ExecutionError> {
+        let Some(registry) = ctx.vector_index_registry() else {
+            return Ok(None);
+        };
+        let budget = Arc::clone(&ctx.budget);
+        let mut search = coordinode_core::budget::BatchedWork::new(&budget);
+        let hits = if let Some(predicate) = self.predicate {
+            // The names and labels the predicate refers to are resolved once,
+            // so the search never re-enters the interner lock or the catalog.
+            let mut field_ids = std::collections::HashMap::new();
+            collect_predicate_property_ids(predicate, ctx.interner, &mut field_ids);
+            let mut implying = crate::executor::vector_predicate::Implying::new();
+            collect_predicate_implying(predicate, ctx, &mut implying)?;
+            let (engine, shard_id) = (ctx.engine, ctx.shard_id);
+            let lookup = |name: &str| field_ids.get(name).copied();
+            let is_visible = |node_id: u64| {
+                crate::executor::vector_predicate::evaluate_predicate(
+                    engine,
+                    shard_id,
+                    NodeId::from_raw(node_id),
+                    predicate,
+                    &lookup,
+                    &implying,
+                )
+            };
+            // A node the predicate refuses leads the traversal on but is never
+            // a hit, so the search ends with as many visible hits as it asked
+            // for whenever the index holds them.
+            registry.search_with_visibility(index, reader, query, count, is_visible, &mut search)?
+        } else {
+            registry.search_with_loader(
+                index,
+                reader,
+                query,
+                count,
+                ctx.vector_loader,
+                &mut search,
+            )?
+        };
+        if hits.is_some() {
+            search.finish()?;
+        }
+        Ok(hits)
+    }
+}
+
+/// The rows whose `variable` is one of the index's `hits`, each with its node.
+/// The nodes of `delta` come with their rows whether or not they are hits: the
+/// index does not hold their current state.
+fn rows_among_hits<'r>(
+    rows: &'r [Row],
+    variable: &str,
+    hits: &[coordinode_vector::hnsw::SearchResult],
+    delta: &IndexDelta,
+) -> Vec<(u64, &'r Row)> {
+    let row_by_id: HashMap<u64, &'r Row> = rows
+        .iter()
+        .filter_map(|row| Some((row_node_id(row, variable)?, row)))
+        .collect();
+    let mut found = Vec::new();
+    for hit in hits {
+        if !delta.contains(NodeId::from_raw(hit.id))
+            && let Some(row) = row_by_id.get(&hit.id)
+        {
+            found.push((hit.id, *row));
         }
     }
-    if let IndexDelta::Nodes(written) = &delta {
+    if let IndexDelta::Nodes(written) = delta {
         for id in written {
             if let Some(row) = row_by_id.get(&id.as_raw()) {
-                intersected.push((id.as_raw(), row));
+                found.push((id.as_raw(), *row));
             }
         }
     }
+    found
+}
 
-    // If intersection is smaller than k, fall back to brute force. The HNSW
-    // top-`overfetch` missed too many candidates that are in `rows` — meaning
-    // the upstream filter was very restrictive and our overfetch was too small.
-    if intersected.len() < k.min(rows.len()) {
-        return Ok(None);
-    }
-
-    // Ranked by the function the query orders by, computed exactly on each
-    // row, equal scores by node id: the index's own scores are its metric's
-    // ranking distance, and the written nodes have none.
-    let mut scored = Vec::with_capacity(intersected.len());
-    for (id, row) in intersected {
-        if let Some(exact) = recompute_score_for_row(vector_expr, &query_vec, function, row)? {
-            scored.push((exact, id, row));
-        }
-    }
-    // A written node that no longer holds a vector leaves fewer than k scored
-    // hits, and the rows the index did not return may hold the missing ones.
-    if scored.len() < k.min(rows.len()) {
-        return Ok(None);
-    }
+/// The first `k` of the `scored` rows, each with its score under `alias`.
+///
+/// Distance/manhattan ascending, similarity/dot descending, equal scores by
+/// node id. The sort is stable, so rows of no node keep the input's order.
+fn best_rows(
+    mut scored: Vec<(f64, Option<u64>, &Row)>,
+    function: &str,
+    k: usize,
+    alias: Option<&str>,
+) -> Vec<Row> {
     let ascending = vector_function_ascending(function);
-    scored.sort_by(|a, b| {
+    scored.sort_by(|(a, a_node, _), (b, b_node, _)| {
         let order = if ascending {
-            a.0.total_cmp(&b.0)
+            a.total_cmp(b)
         } else {
-            b.0.total_cmp(&a.0)
+            b.total_cmp(a)
         };
-        order.then(a.1.cmp(&b.1))
+        order.then(a_node.cmp(b_node))
     });
-    let mut result_rows = Vec::with_capacity(k);
-    for (exact, _, row) in scored.into_iter().take(k) {
-        let mut cloned = row.clone();
-        if let Some(alias) = distance_alias {
-            cloned.insert(alias.to_string(), Value::Float(exact));
+    let mut best = Vec::with_capacity(k.min(scored.len()));
+    for (score, _, row) in scored.into_iter().take(k) {
+        let mut row = row.clone();
+        if let Some(alias) = alias {
+            row.insert(alias.to_string(), Value::Float(score));
         }
-        result_rows.push(cloned);
+        best.push(row);
     }
-    Ok(Some(result_rows))
+    best
 }
 
 /// The exact score of `function` for the vector `vector_expr` yields on
@@ -12745,7 +12713,7 @@ fn recompute_score_for_row(
 
 /// Brute-force top-K: compute distance per row, sort, take first K.
 ///
-/// Used as fallback when `try_hnsw_vector_top_k` returns `None` (no index,
+/// Used as fallback when `VectorRanking::through_index` returns `None` (no index,
 /// non-NodeScan input rows, or insufficient HNSW intersection).
 fn execute_vector_top_k_brute_force(
     rows: &[Row],
@@ -12769,13 +12737,7 @@ fn execute_vector_top_k_brute_force(
     // Compute (score, node, row) triples, skipping rows that hold no vector; a
     // vector the metric cannot evaluate against the query is a domain error.
     // The node is the one the vector expression reads, when it reads one.
-    let owner = match vector_expr {
-        crate::plan::expr::Expr::Property { base, .. } => match base.as_ref() {
-            crate::plan::expr::Expr::Variable(v) => Some(v.as_str()),
-            _ => None,
-        },
-        _ => None,
-    };
+    let owner = variable_property(vector_expr).map(|(variable, _)| variable);
     let mut scored: Vec<(f64, Option<u64>, &Row)> = Vec::with_capacity(rows.len());
     for row in rows {
         if let Some(score) = recompute_score_for_row(vector_expr, &query_vec, function, row)? {
@@ -12783,29 +12745,7 @@ fn execute_vector_top_k_brute_force(
             scored.push((score, node, row));
         }
     }
-
-    // Distance/manhattan ascending, similarity/dot descending, equal scores by
-    // node id. The sort is stable, so rows of no node keep the input's order.
-    let ascending = vector_function_ascending(function);
-    scored.sort_by(|(a, a_node, _), (b, b_node, _)| {
-        let order = if ascending {
-            a.total_cmp(b)
-        } else {
-            b.total_cmp(a)
-        };
-        order.then(a_node.cmp(b_node))
-    });
-
-    // Take top-K, optionally augment with distance alias.
-    let mut result = Vec::with_capacity(k.min(scored.len()));
-    for (score, _, row) in scored.into_iter().take(k) {
-        let mut row = row.clone();
-        if let Some(alias) = distance_alias {
-            row.insert(alias.to_string(), Value::Float(score));
-        }
-        result.push(row);
-    }
-    Ok(result)
+    Ok(best_rows(scored, function, k, distance_alias))
 }
 
 /// The positions, in input order, of the first `limit` rows of `rows` whose
@@ -12817,13 +12757,7 @@ fn rows_without_vector(
 ) -> Result<Vec<usize>, ExecutionError> {
     // A node property is the row's `var.prop` column: read in place, the
     // vector is not copied to be looked at.
-    let column = match vector_expr {
-        crate::plan::expr::Expr::Property { base, key } => match base.as_ref() {
-            crate::plan::expr::Expr::Variable(v) => Some(format!("{v}.{key}")),
-            _ => None,
-        },
-        _ => None,
-    };
+    let column = variable_property(vector_expr).map(|(v, key)| format!("{v}.{key}"));
     let mut found = Vec::new();
     for (at, row) in rows.iter().enumerate() {
         if found.len() == limit {
@@ -13109,82 +13043,52 @@ fn execute_rank_fuse(
     materialize_own_node_writes(ctx)?;
 
     // Resolve all methods up-front so we fail fast on a single bad method.
-    let mut kinds = Vec::with_capacity(methods.len());
-    let mut needs_vec = false;
-    let mut needs_text = false;
-    for m in methods {
-        let kind = resolve_rank_fuse_method(m, &rows, ctx)?;
-        match &kind {
-            RankFuseMethodKind::VectorHnsw { .. } | RankFuseMethodKind::VectorBruteForce => {
-                needs_vec = true;
-            }
-            RankFuseMethodKind::TextBm25 { .. } => {
-                needs_text = true;
-            }
-        }
-        kinds.push(kind);
-    }
+    let kinds = methods
+        .iter()
+        .map(|method| resolve_rank_fuse_method(method, &rows, ctx))
+        .collect::<Result<Vec<_>, _>>()?;
+    let needs_text = kinds
+        .iter()
+        .any(|kind| matches!(kind, RankFuseMethodKind::TextBm25 { .. }));
+    let needs_vec = kinds
+        .iter()
+        .any(|kind| !matches!(kind, RankFuseMethodKind::TextBm25 { .. }));
 
     // Evaluate query once — it may be a Parameter resolved elsewhere, so a
     // zero-row eval against an empty Row is sufficient for literal / parameter
     // shapes. Params have already been substituted by `substitute_params`.
-    let qv_value = match query_vector {
-        Some(e) => eval_neutral(e, &Row::new())?,
-        None => Value::Null,
+    let evaluate = |query: Option<&crate::plan::expr::Expr>| {
+        query.map_or(Ok(Value::Null), |e| eval_neutral(e, &Row::new()))
     };
-    let qt_value = match query_text {
-        Some(e) => eval_neutral(e, &Row::new())?,
-        None => Value::Null,
-    };
+    let qv_value = evaluate(query_vector)?;
+    let qt_value = evaluate(query_text)?;
 
-    let query_vec: Option<Vec<f32>> = coerce_value_to_vec(&qv_value);
-    let query_text_str: Option<String> = match &qt_value {
-        Value::String(s) => Some(s.clone()),
-        _ => None,
+    // A query no method reads may be absent.
+    let query_vec = match coerce_value_to_vec(&qv_value) {
+        None if needs_vec => {
+            return Err(ExecutionError::Unsupported(
+                "rrf_score(): at least one method is a vector property but the \
+                 query map has no `vector` key (or it is not a vector value)"
+                    .to_string(),
+            ));
+        }
+        vector => vector.unwrap_or_default(),
     };
-
-    if needs_vec && query_vec.is_none() {
-        return Err(ExecutionError::Unsupported(
-            "rrf_score(): at least one method is a vector property but the \
-             query map has no `vector` key (or it is not a vector value)"
-                .to_string(),
-        ));
-    }
-    if needs_text && query_text_str.is_none() {
-        return Err(ExecutionError::Unsupported(
-            "rrf_score(): at least one method is a text property but the \
-             query map has no `text` key (or it is not a string value)"
-                .to_string(),
-        ));
-    }
+    let qv_slice = query_vec.as_slice();
+    let qt_slice = match qt_value.as_str() {
+        None if needs_text => {
+            return Err(ExecutionError::Unsupported(
+                "rrf_score(): at least one method is a text property but the \
+                 query map has no `text` key (or it is not a string value)"
+                    .to_string(),
+            ));
+        }
+        text => text.unwrap_or_default(),
+    };
 
     let n = rows.len();
     // ranks[method_i][row_idx] = Some(rank) if matched, None → penalty = matched+1.
     let mut ranks: Vec<Vec<Option<usize>>> = Vec::with_capacity(methods.len());
-
-    // Defensive: the needs_vec / needs_text guards above already rejected
-    // missing-query cases with user-facing errors. These `ok_or_else` checks
-    // convert any drift in the guard logic into a regular ExecutionError
-    // rather than an internal panic.
-    let qv_slice: &[f32] = match query_vec.as_deref() {
-        Some(v) => v,
-        None if needs_vec => {
-            return Err(ExecutionError::Unsupported(
-                "rrf_score(): internal invariant violated — vector query missing after guard"
-                    .into(),
-            ));
-        }
-        None => &[],
-    };
-    let qt_slice: &str = match query_text_str.as_deref() {
-        Some(s) => s,
-        None if needs_text => {
-            return Err(ExecutionError::Unsupported(
-                "rrf_score(): internal invariant violated — text query missing after guard".into(),
-            ));
-        }
-        None => "",
-    };
 
     for (method_expr, kind) in methods.iter().zip(kinds.iter()) {
         let row_ranks = match kind {
@@ -13263,16 +13167,14 @@ fn execute_rank_fuse(
         && out_rows.len() > cap
     {
         // Sort by __rrf_score__ DESC and truncate to keep best candidates.
+        let score = |row: &Row| match row.get("__rrf_score__") {
+            Some(Value::Float(score)) => Some(*score),
+            _ => None,
+        };
         out_rows.sort_by(|a, b| {
-            let sa = a.get("__rrf_score__").and_then(|v| match v {
-                Value::Float(f) => Some(*f),
-                _ => None,
-            });
-            let sb = b.get("__rrf_score__").and_then(|v| match v {
-                Value::Float(f) => Some(*f),
-                _ => None,
-            });
-            sb.partial_cmp(&sa).unwrap_or(std::cmp::Ordering::Equal)
+            score(b)
+                .partial_cmp(&score(a))
+                .unwrap_or(std::cmp::Ordering::Equal)
         });
         out_rows.truncate(cap);
     }
@@ -13661,103 +13563,115 @@ fn execute_doc_score(
         ));
     }
 
-    let has_chunk = "HAS_CHUNK".to_string();
+    let has_chunk = ["HAS_CHUNK".to_string()];
     let embedding_fid = ctx.interner.lookup("embedding");
 
     let mut out_rows: Vec<Row> = Vec::with_capacity(rows.len());
-    for row in rows {
-        let doc_id = match row.get(doc_variable) {
-            Some(Value::Int(id)) => NodeId::from_raw(*id as u64),
-            _ => {
-                // Not a bound node — emit 0 and move on; matches "zero
-                // matching chunks returns 0" spirit rather than erroring.
-                let mut out = row;
-                out.insert("__doc_score__".to_string(), Value::Float(0.0));
-                out_rows.push(out);
-                continue;
+    for mut row in rows {
+        // A row that binds no document scores 0, as one without chunks does.
+        let score = match row_node_id(&row, doc_variable) {
+            Some(doc) => {
+                let chunks = ChunkScores::of(doc, &has_chunk, embedding_fid, &query_vec, ctx)?;
+                if chunks.total == 0 {
+                    0.0
+                } else {
+                    let coverage = chunks.matching as f64 / chunks.total as f64;
+                    alpha_f * chunks.max + beta_f * chunks.average() + gamma_f * coverage
+                }
             }
+            None => 0.0,
         };
+        row.insert("__doc_score__".to_string(), Value::Float(score));
+        out_rows.push(row);
+    }
 
-        // Traverse outward HAS_CHUNK edges; each neighbour is a chunk node id.
-        // The list is held, and charged, while this document is scored.
+    Ok(out_rows)
+}
+
+/// How the chunks of one document score against a query vector.
+#[derive(Default)]
+struct ChunkScores {
+    /// The chunks the document has, those without a vector included.
+    total: usize,
+    /// The chunks holding a vector.
+    scored: usize,
+    /// The chunks with a positive similarity.
+    matching: usize,
+    max: f64,
+    sum: f64,
+}
+
+impl ChunkScores {
+    fn of(
+        doc: u64,
+        has_chunk: &[String],
+        embedding: Option<u32>,
+        query: &[f32],
+        ctx: &mut ExecutionContext<'_>,
+    ) -> Result<Self, ExecutionError> {
+        // Each neighbour is a chunk node id. The list is held, and charged,
+        // while this document is scored.
         let budget = Arc::clone(&ctx.budget);
         let mut held = budget.empty_charge();
-        let neighbours = expand_one_hop(
-            doc_id,
-            std::slice::from_ref(&has_chunk),
+        let chunks = expand_one_hop(
+            NodeId::from_raw(doc),
+            has_chunk,
             Direction::Outgoing,
             ctx,
             &mut held,
         )?;
-
-        if neighbours.is_empty() {
-            let mut out = row;
-            out.insert("__doc_score__".to_string(), Value::Float(0.0));
-            out_rows.push(out);
-            continue;
-        }
-
-        let total = neighbours.len() as f64;
-        let mut max_score: f64 = 0.0;
-        let mut sum_score: f64 = 0.0;
-        let mut scored_count: usize = 0;
-        let mut matching: usize = 0;
-
-        for Hop {
-            target: chunk_uid, ..
-        } in &neighbours
-        {
+        let mut scores = Self {
+            total: chunks.len(),
+            ..Self::default()
+        };
+        for hop in &chunks {
             // A chunk read and scored.
             ctx.budget.work(1)?;
-            let chunk = match ctx.mvcc_get_node(ctx.shard_id, NodeId::from_raw(*chunk_uid))? {
-                Some(rec) => rec,
-                None => continue,
-            };
-            let emb = embedding_fid.and_then(|fid| chunk.get(fid)).or_else(|| {
-                // Fallback: linear search by interned name (handles cases where
-                // the writer interned "embedding" under a different id than
-                // the reader has seen yet).
-                chunk.props.iter().find_map(|(fid, v)| {
-                    if ctx.interner.resolve(*fid) == Some("embedding") {
-                        Some(v)
-                    } else {
-                        None
-                    }
-                })
-            });
-            let vec_val = match emb {
-                Some(v) => v.clone(),
-                None => continue,
-            };
-            let Some(chunk_vec) = coerce_value_to_vec(&vec_val) else {
-                continue;
-            };
-            let sim = coordinode_vector::metrics::exact::cosine_similarity(&chunk_vec, &query_vec)?;
-            if scored_count == 0 || sim > max_score {
-                max_score = sim;
-            }
-            sum_score += sim;
-            scored_count += 1;
-            if sim > 0.0 {
-                matching += 1;
+            let chunk = ctx.mvcc_get_node(ctx.shard_id, NodeId::from_raw(hop.target))?;
+            let vector = chunk
+                .as_ref()
+                .and_then(|chunk| chunk_embedding(chunk, embedding, ctx.interner))
+                .and_then(coerce_value_to_vec);
+            if let Some(vector) = vector {
+                scores.add(coordinode_vector::metrics::exact::cosine_similarity(
+                    &vector, query,
+                )?);
             }
         }
-
-        let avg_score = if scored_count > 0 {
-            sum_score / scored_count as f64
-        } else {
-            0.0
-        };
-        let coverage = matching as f64 / total;
-        let effective_max = if scored_count > 0 { max_score } else { 0.0 };
-        let score = alpha_f * effective_max + beta_f * avg_score + gamma_f * coverage;
-
-        let mut out = row;
-        out.insert("__doc_score__".to_string(), Value::Float(score));
-        out_rows.push(out);
+        Ok(scores)
     }
 
-    Ok(out_rows)
+    fn add(&mut self, similarity: f64) {
+        if self.scored == 0 || similarity > self.max {
+            self.max = similarity;
+        }
+        self.sum += similarity;
+        self.scored += 1;
+        if similarity > 0.0 {
+            self.matching += 1;
+        }
+    }
+
+    fn average(&self) -> f64 {
+        if self.scored == 0 {
+            return 0.0;
+        }
+        self.sum / self.scored as f64
+    }
+}
+
+/// The `embedding` property of `chunk`, by its field id or, when the writer
+/// interned the name under an id the reader has not seen yet, by its name.
+fn chunk_embedding<'c>(
+    chunk: &'c NodeRecord,
+    embedding: Option<u32>,
+    interner: &FieldInterner,
+) -> Option<&'c Value> {
+    embedding.and_then(|field| chunk.get(field)).or_else(|| {
+        chunk.props.iter().find_map(|(field, value)| {
+            (interner.resolve(*field) == Some("embedding")).then_some(value)
+        })
+    })
 }
 
 /// Execute MaxSimTopK: late-interaction (ColBERT-style) top-K via the
@@ -14072,103 +13986,44 @@ fn execute_text_filter(
     // The registry is keyed by (label, property) — extract property from text_expr.
     // A directly wired index is asked for every match, from one commit:
     // the predicate is membership, which a top-K cutoff would truncate.
-    // Extract property name from text_expr (PropertyAccess { var, property }).
-    let property = match text_expr {
-        crate::plan::expr::Expr::Property { key, .. } => Some(key.as_str()),
-        _ => None,
-    };
-    // Extract label from the first row's __label__ field, if the variable is
-    // bound and carries its label.
-    let label_owned: Option<String> = match text_expr {
-        crate::plan::expr::Expr::Property { base, .. } => match base.as_ref() {
-            crate::plan::expr::Expr::Variable(var) => rows.first().and_then(|r| {
-                r.get(&format!("{var}.__label__"))
-                    .and_then(|v| v.as_str().map(|s| s.to_string()))
-            }),
-            _ => None,
+    let (variable, property) = match text_expr {
+        crate::plan::expr::Expr::Property { base, key } => match base.as_ref() {
+            crate::plan::expr::Expr::Variable(var) => (Some(var.as_str()), Some(key.as_str())),
+            _ => (None, Some(key.as_str())),
         },
-        _ => None,
+        _ => (None, None),
     };
-    let label = label_owned.as_deref();
-    let variable = match text_expr {
-        crate::plan::expr::Expr::Property { base, .. } => match base.as_ref() {
-            crate::plan::expr::Expr::Variable(var) => var.as_str(),
-            _ => "",
-        },
-        _ => "",
-    };
+    // The label the variable carries in the first row, when it is bound.
+    let label = variable
+        .and_then(|var| rows.first()?.get(&format!("{var}.__label__")))
+        .and_then(Value::as_str);
 
-    let search_results: Vec<coordinode_search::tantivy::TextSearchResult> =
-        if let Some(registry) = ctx.text_index_registry {
-            if let (Some(l), Some(p)) = (label, property) {
-                // Every match, not a top-K: the predicate is membership.
-                match text_index_matches(registry, (variable, l, p), query_string, language, ctx)
+    let matching_scores: HashMap<u64, f32> =
+        match (ctx.text_index_registry, variable, label, property) {
+            // Every match, not a top-K: the predicate is membership. A registry
+            // without an index for (label, property) is an error: the rows are
+            // not silently passed through.
+            (Some(registry), Some(variable), Some(l), Some(p)) => {
+                text_index_matches(registry, (variable, l, p), query_string, language, ctx)
                     .map_err(|e| text_search_error("text search error", e))?
-                {
-                    Some(matches) => matches
-                        .into_iter()
-                        .map(
-                            |(node_id, score)| coordinode_search::tantivy::TextSearchResult {
-                                node_id,
-                                score,
-                            },
-                        )
-                        .collect(),
-                    // Registry is wired but has no index for (label, property) —
-                    // hard-fail, don't silently pass every row through.
-                    None => return Err(text_match_missing_index_error(Some(l), Some(p))),
-                }
-            } else if let Some(text_index) = ctx.text_index {
-                // Registry present but we couldn't determine (label, property) from
-                // the text_expr shape: the directly wired index answers.
-                text_index
-                    .search_all(query_string, language)
-                    .map_err(|e| direct_text_search_error((label, property), e))?
-            } else {
-                // Neither registry lookup worked nor legacy index present.
-                return Err(text_match_missing_index_error(label, property));
+                    .ok_or_else(|| text_match_missing_index_error(label, property))?
             }
-        } else if let Some(text_index) = ctx.text_index {
-            // A single text index wired directly.
-            text_index
+            // No registry, or an expression that does not name (label,
+            // property): the directly wired index answers.
+            _ => ctx
+                .text_index
+                .ok_or_else(|| text_match_missing_index_error(label, property))?
                 .search_all(query_string, language)
                 .map_err(|e| direct_text_search_error((label, property), e))?
-        } else {
-            // No registry and no legacy index — hard-fail.
-            return Err(text_match_missing_index_error(label, property));
+                .into_iter()
+                .map(|hit| (hit.node_id, hit.score))
+                .collect(),
         };
 
-    // Build a map of matching node IDs → BM25 scores
-    let matching_scores: std::collections::HashMap<u64, f32> = search_results
-        .iter()
-        .map(|r| (r.node_id, r.score))
-        .collect();
-
-    // Filter rows: keep those whose node ID is in the match set.
-    // The node ID is extracted from the text_expr's variable.
+    // Keep the rows whose variable is a matching node.
     let mut results = Vec::new();
     for row in rows {
-        // Extract node ID from the row based on text_expr.
-        // text_expr is typically PropertyAccess { expr: Variable("a"), property: "body" }.
-        // We need the variable's ID, not the property value.
-        let node_id = match text_expr {
-            crate::plan::expr::Expr::Property { base, .. } => {
-                if let crate::plan::expr::Expr::Variable(var) = base.as_ref() {
-                    row.get(var).and_then(|v| {
-                        if let Value::Int(id) = v {
-                            Some(*id as u64)
-                        } else {
-                            None
-                        }
-                    })
-                } else {
-                    None
-                }
-            }
-            _ => None,
-        };
-
-        if let Some(nid) = node_id
+        if let Some(nid) = variable.and_then(|var| row_node_id(row, var))
             && let Some(&score) = matching_scores.get(&nid)
         {
             let mut out_row = row.clone();
