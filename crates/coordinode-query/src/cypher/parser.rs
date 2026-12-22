@@ -921,33 +921,32 @@ fn build_call_yield(pair: Pair<'_, Rule>) -> Result<CallYield, ParseError> {
         match inner.as_rule() {
             Rule::yield_all => return Ok(CallYield::All),
             Rule::yield_items => {
-                for item in inner.into_inner() {
-                    if item.as_rule() != Rule::yield_item {
-                        continue;
-                    }
-                    let mut name = String::new();
-                    let mut alias = None;
-                    for yi in item.into_inner() {
-                        match yi.as_rule() {
-                            Rule::symbolic_name => name = extract_identifier(yi),
-                            Rule::alias => {
-                                for a in yi.into_inner() {
-                                    if a.as_rule() == Rule::identifier {
-                                        alias = Some(extract_identifier(a));
-                                    }
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                    items.push(YieldItem { name, alias });
-                }
+                items.extend(
+                    inner
+                        .into_inner()
+                        .filter(|item| item.as_rule() == Rule::yield_item)
+                        .map(build_yield_item),
+                );
             }
             Rule::where_clause => filter = Some(find_expression(inner)?),
             _ => {}
         }
     }
     Ok(CallYield::Items { items, filter })
+}
+
+/// One column a procedure yields, and the name it is given.
+fn build_yield_item(pair: Pair<'_, Rule>) -> YieldItem {
+    let mut name = String::new();
+    let mut alias = None;
+    for part in pair.into_inner() {
+        match part.as_rule() {
+            Rule::symbolic_name => name = extract_identifier(part),
+            Rule::alias => alias = identifiers(part).pop(),
+            _ => {}
+        }
+    }
+    YieldItem { name, alias }
 }
 
 fn build_order_by(pair: Pair<'_, Rule>) -> Result<Vec<SortItem>, ParseError> {
@@ -1605,44 +1604,13 @@ fn build_create_table_clause(
                 name = inner.as_str().to_string();
             }
             Rule::table_column_decl_list => {
-                for decl in inner.into_inner() {
-                    if decl.as_rule() != Rule::table_column_decl {
-                        continue;
-                    }
-                    let mut col_name = String::new();
-                    let mut type_name = String::new();
-                    let mut primary_key = false;
-                    let mut not_null = false;
-                    let mut unique = false;
-                    for part in decl.into_inner() {
-                        match part.as_rule() {
-                            Rule::identifier if col_name.is_empty() => {
-                                col_name = part.as_str().to_string();
-                            }
-                            Rule::table_column_type => {
-                                type_name = part.as_str().to_uppercase();
-                            }
-                            Rule::table_column_modifier => {
-                                match part.into_inner().next().map(|p| p.as_rule()) {
-                                    Some(Rule::kw_primary) => primary_key = true,
-                                    Some(Rule::kw_not) => not_null = true,
-                                    Some(Rule::kw_unique) => unique = true,
-                                    _ => {}
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                    if !col_name.is_empty() && !type_name.is_empty() {
-                        columns.push(TableColumnDecl {
-                            name: col_name,
-                            type_name,
-                            primary_key,
-                            not_null,
-                            unique,
-                        });
-                    }
-                }
+                columns.extend(
+                    inner
+                        .into_inner()
+                        .filter(|decl| decl.as_rule() == Rule::table_column_decl)
+                        .map(build_table_column)
+                        .filter(|column| !column.name.is_empty() && !column.type_name.is_empty()),
+                );
             }
             Rule::table_storage_layout => {
                 if let Some(p) = inner.into_inner().next() {
@@ -1674,7 +1642,46 @@ fn build_create_table_clause(
     })
 }
 
+/// One column of `CREATE TABLE`: its name, type and modifiers.
+fn build_table_column(pair: Pair<'_, Rule>) -> crate::cypher::ast::TableColumnDecl {
+    let mut column = crate::cypher::ast::TableColumnDecl {
+        name: String::new(),
+        type_name: String::new(),
+        primary_key: false,
+        not_null: false,
+        unique: false,
+    };
+    for part in pair.into_inner() {
+        match part.as_rule() {
+            Rule::identifier if column.name.is_empty() => column.name = part.as_str().to_string(),
+            Rule::table_column_type => column.type_name = part.as_str().to_uppercase(),
+            Rule::table_column_modifier => match part.into_inner().next().map(|p| p.as_rule()) {
+                Some(Rule::kw_primary) => column.primary_key = true,
+                Some(Rule::kw_not) => column.not_null = true,
+                Some(Rule::kw_unique) => column.unique = true,
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    column
+}
+
 // ----- Trigger DDL builders -----
+
+/// The events of `ON CREATE | UPDATE | DELETE`.
+fn build_trigger_events(pair: Pair<'_, Rule>) -> TriggerEvents {
+    let mut events = TriggerEvents::default();
+    for keyword in pair.into_inner().flat_map(Pair::into_inner) {
+        match keyword.as_rule() {
+            Rule::kw_create => events.on_create = true,
+            Rule::kw_update => events.on_update = true,
+            Rule::kw_delete => events.on_delete = true,
+            _ => {}
+        }
+    }
+    events
+}
 
 fn build_create_trigger_clause(pair: Pair<'_, Rule>) -> Result<CreateTriggerClause, ParseError> {
     let mut name: Option<String> = None;
@@ -1722,20 +1729,7 @@ fn build_create_trigger_clause(pair: Pair<'_, Rule>) -> Result<CreateTriggerClau
                     }
                 }
             }
-            Rule::trigger_event_list => {
-                for ev in inner.into_inner() {
-                    if ev.as_rule() == Rule::trigger_event {
-                        for tok in ev.into_inner() {
-                            match tok.as_rule() {
-                                Rule::kw_create => events.on_create = true,
-                                Rule::kw_update => events.on_update = true,
-                                Rule::kw_delete => events.on_delete = true,
-                                _ => {}
-                            }
-                        }
-                    }
-                }
-            }
+            Rule::trigger_event_list => events = build_trigger_events(inner),
             Rule::trigger_timing => {
                 for tok in inner.into_inner() {
                     match tok.as_rule() {
@@ -2348,99 +2342,17 @@ fn build_merge_nodes_clause(pair: Pair<'_, Rule>) -> Result<MergeNodesClause, Pa
     for opt in options {
         let inner = first_inner(opt)?;
         match inner.as_rule() {
-            Rule::merge_nodes_on_conflict => {
-                // Skip the `ON CONFLICT` literal token pairs (kw_on, kw_conflict)
-                // and pick the strategy node.
-                let strategy = inner
-                    .into_inner()
-                    .find(|p| {
-                        matches!(
-                            p.as_rule(),
-                            Rule::mn_strategy_keep_first
-                                | Rule::mn_strategy_keep_last
-                                | Rule::mn_strategy_coalesce
-                                | Rule::mn_strategy_set
-                        )
-                    })
-                    .ok_or_else(|| {
-                        ParseError::Invalid("MERGE NODES ON CONFLICT: missing strategy".into())
-                    })?;
-                conflict = match strategy.as_rule() {
-                    Rule::mn_strategy_keep_first => MergeNodesConflictStrategy::KeepFirst,
-                    Rule::mn_strategy_keep_last => MergeNodesConflictStrategy::KeepLast,
-                    Rule::mn_strategy_coalesce => MergeNodesConflictStrategy::Coalesce,
-                    Rule::mn_strategy_set => {
-                        let mut items = Vec::new();
-                        for c in strategy.into_inner() {
-                            if c.as_rule() == Rule::set_items {
-                                items = build_set_items(c)?;
-                            }
-                        }
-                        MergeNodesConflictStrategy::SetExpressions(items)
-                    }
-                    other => {
-                        return Err(ParseError::Invalid(format!(
-                            "MERGE NODES ON CONFLICT: unexpected strategy node {other:?}"
-                        )));
-                    }
-                };
-            }
+            Rule::merge_nodes_on_conflict => conflict = build_merge_nodes_conflict(inner)?,
             Rule::merge_nodes_transfer_edges => {
-                let mut ids = Vec::with_capacity(2);
-                for c in inner.into_inner() {
-                    if c.as_rule() == Rule::identifier {
-                        ids.push(c.as_str().to_string());
-                    }
-                }
-                if ids.len() != 2 {
-                    return Err(ParseError::Invalid(
-                        "MERGE NODES TRANSFER EDGES expected `FROM <src> TO <dst>`".into(),
-                    ));
-                }
-                let dst = ids.remove(1);
-                let src = ids.remove(0);
-                // Semantic checks: dst must be target; src must be the other source.
-                if dst != target {
-                    return Err(ParseError::Invalid(format!(
-                        "MERGE NODES TRANSFER EDGES TO `{dst}` must match INTO target `{target}`"
-                    )));
-                }
-                let expected_src = if target == source_a {
+                let removed = if target == source_a {
                     &source_b
                 } else {
                     &source_a
                 };
-                if src != *expected_src {
-                    return Err(ParseError::Invalid(format!(
-                        "MERGE NODES TRANSFER EDGES FROM `{src}` must be the non-surviving source `{expected_src}`"
-                    )));
-                }
-                transfer_edges = Some(TransferEdgesEndpoints { src, dst });
+                transfer_edges = Some(build_merge_nodes_transfer(inner, removed, &target)?);
             }
             Rule::merge_nodes_on_duplicate => {
-                let strategy = inner
-                    .into_inner()
-                    .find(|p| {
-                        matches!(
-                            p.as_rule(),
-                            Rule::mn_dup_keep_both
-                                | Rule::mn_dup_merge_properties
-                                | Rule::mn_dup_keep_target
-                        )
-                    })
-                    .ok_or_else(|| {
-                        ParseError::Invalid("MERGE NODES ON DUPLICATE: missing strategy".into())
-                    })?;
-                duplicate = Some(match strategy.as_rule() {
-                    Rule::mn_dup_keep_both => MergeNodesDuplicateStrategy::KeepBoth,
-                    Rule::mn_dup_merge_properties => MergeNodesDuplicateStrategy::MergeProperties,
-                    Rule::mn_dup_keep_target => MergeNodesDuplicateStrategy::KeepTarget,
-                    other => {
-                        return Err(ParseError::Invalid(format!(
-                            "MERGE NODES ON DUPLICATE: unexpected strategy node {other:?}"
-                        )));
-                    }
-                });
+                duplicate = Some(build_merge_nodes_duplicate(inner)?);
             }
             Rule::merge_nodes_transfer_edge_props => {
                 transfer_edge_properties = true;
@@ -2468,6 +2380,74 @@ fn build_merge_nodes_clause(pair: Pair<'_, Rule>) -> Result<MergeNodesClause, Pa
         duplicate: duplicate.unwrap_or_default(),
         transfer_edge_properties,
     })
+}
+
+/// The strategy of `ON CONFLICT <strategy>`; the keywords before it are
+/// passed over.
+fn build_merge_nodes_conflict(
+    pair: Pair<'_, Rule>,
+) -> Result<MergeNodesConflictStrategy, ParseError> {
+    for part in pair.into_inner() {
+        return Ok(match part.as_rule() {
+            Rule::mn_strategy_keep_first => MergeNodesConflictStrategy::KeepFirst,
+            Rule::mn_strategy_keep_last => MergeNodesConflictStrategy::KeepLast,
+            Rule::mn_strategy_coalesce => MergeNodesConflictStrategy::Coalesce,
+            Rule::mn_strategy_set => {
+                let items = part.into_inner().find(|c| c.as_rule() == Rule::set_items);
+                MergeNodesConflictStrategy::SetExpressions(
+                    items.map(build_set_items).transpose()?.unwrap_or_default(),
+                )
+            }
+            _ => continue,
+        });
+    }
+    Err(ParseError::Invalid(
+        "MERGE NODES ON CONFLICT: missing strategy".into(),
+    ))
+}
+
+/// The endpoints of `TRANSFER EDGES FROM <src> TO <dst>`: edges move from
+/// the node the merge removes to the one it keeps, and no other way.
+fn build_merge_nodes_transfer(
+    pair: Pair<'_, Rule>,
+    removed: &str,
+    kept: &str,
+) -> Result<TransferEdgesEndpoints, ParseError> {
+    // As written, like the clause's own variables they are compared with.
+    let names: Vec<String> = pair
+        .into_inner()
+        .filter(|p| p.as_rule() == Rule::identifier)
+        .map(|p| p.as_str().to_string())
+        .collect();
+    let [src, dst] = <[String; 2]>::try_from(names).map_err(|_| {
+        ParseError::Invalid("MERGE NODES TRANSFER EDGES expected `FROM <src> TO <dst>`".into())
+    })?;
+    if dst != kept {
+        return Err(ParseError::Invalid(format!(
+            "MERGE NODES TRANSFER EDGES TO `{dst}` must match INTO target `{kept}`"
+        )));
+    }
+    if src != removed {
+        return Err(ParseError::Invalid(format!(
+            "MERGE NODES TRANSFER EDGES FROM `{src}` must be the non-surviving source `{removed}`"
+        )));
+    }
+    Ok(TransferEdgesEndpoints { src, dst })
+}
+
+/// The strategy of `ON DUPLICATE <strategy>`; the keywords before it are
+/// passed over.
+fn build_merge_nodes_duplicate(
+    pair: Pair<'_, Rule>,
+) -> Result<MergeNodesDuplicateStrategy, ParseError> {
+    pair.into_inner()
+        .find_map(|part| match part.as_rule() {
+            Rule::mn_dup_keep_both => Some(MergeNodesDuplicateStrategy::KeepBoth),
+            Rule::mn_dup_merge_properties => Some(MergeNodesDuplicateStrategy::MergeProperties),
+            Rule::mn_dup_keep_target => Some(MergeNodesDuplicateStrategy::KeepTarget),
+            _ => None,
+        })
+        .ok_or_else(|| ParseError::Invalid("MERGE NODES ON DUPLICATE: missing strategy".into()))
 }
 
 fn build_clone_node_clause(pair: Pair<'_, Rule>) -> Result<CloneNodeClause, ParseError> {
@@ -2684,6 +2664,66 @@ fn build_delete_clause(pair: Pair<'_, Rule>, detach: bool) -> Result<DeleteClaus
     Ok(DeleteClause { detach, exprs })
 }
 
+/// Two nodes and the relationship between them, in the order written;
+/// `shape` is the refusal of anything else.
+fn build_single_edge_pattern(
+    pair: Pair<'_, Rule>,
+    shape: &str,
+) -> Result<(NodePattern, RelationshipPattern, NodePattern), ParseError> {
+    let mut nodes = Vec::with_capacity(2);
+    let mut rel = None;
+    for part in pair.into_inner() {
+        match part.as_rule() {
+            Rule::node_pattern => nodes.push(build_node_pattern(part)?),
+            Rule::relationship_pattern => rel = Some(build_relationship_pattern(part)?),
+            _ => {}
+        }
+    }
+    match (<[NodePattern; 2]>::try_from(nodes), rel) {
+        (Ok([left, right]), Some(rel)) => Ok((left, rel, right)),
+        _ => Err(ParseError::Invalid(shape.to_string())),
+    }
+}
+
+/// The variable of a property path and the properties after it; `shape` is
+/// the refusal of a path without one.
+fn split_property_path(
+    pair: Pair<'_, Rule>,
+    shape: &str,
+) -> Result<(String, Vec<String>), ParseError> {
+    let mut path = identifiers(pair);
+    if path.len() < 2 {
+        return Err(ParseError::Invalid(shape.to_string()));
+    }
+    let variable = path.remove(0);
+    Ok((variable, path))
+}
+
+/// `TRANSFER EDGES ON <node> TO <target> WHERE <predicate>`.
+fn build_transfer_edges(pair: Pair<'_, Rule>) -> Result<TransferEdgesSpec, ParseError> {
+    let mut variables = Vec::with_capacity(2);
+    let mut predicate = None;
+    for part in pair.into_inner() {
+        match part.as_rule() {
+            Rule::identifier => variables.push(extract_identifier(part)),
+            Rule::where_inline => predicate = Some(find_expression(part)?),
+            _ => {}
+        }
+    }
+    let mut variables = variables.into_iter();
+    Ok(TransferEdgesSpec {
+        node_variable: variables.next().ok_or_else(|| {
+            ParseError::Invalid("TRANSFER EDGES requires ON <node_var>".to_string())
+        })?,
+        target_variable: variables.next().ok_or_else(|| {
+            ParseError::Invalid("TRANSFER EDGES requires TO <target_var>".to_string())
+        })?,
+        predicate: predicate.ok_or_else(|| {
+            ParseError::Invalid("TRANSFER EDGES requires a WHERE predicate".to_string())
+        })?,
+    })
+}
+
 fn build_detach_document_clause(pair: Pair<'_, Rule>) -> Result<DetachDocumentClause, ParseError> {
     let mut source_variable = String::new();
     let mut property_path: Vec<String> = Vec::new();
@@ -2693,83 +2733,18 @@ fn build_detach_document_clause(pair: Pair<'_, Rule>) -> Result<DetachDocumentCl
     for inner in pair.into_inner() {
         match inner.as_rule() {
             Rule::detach_doc_source => {
-                let mut segs: Vec<String> = inner
-                    .into_inner()
-                    .filter(|p| p.as_rule() == Rule::identifier)
-                    .map(extract_identifier)
-                    .collect();
-                if segs.len() < 2 {
-                    return Err(ParseError::Invalid(
-                        "DETACH DOCUMENT source must be a property path (e.g. n.address)"
-                            .to_string(),
-                    ));
-                }
-                source_variable = segs.remove(0);
-                property_path = segs;
+                (source_variable, property_path) = split_property_path(
+                    inner,
+                    "DETACH DOCUMENT source must be a property path (e.g. n.address)",
+                )?;
             }
             Rule::detach_doc_target => {
-                let mut nodes: Vec<NodePattern> = Vec::new();
-                let mut rel: Option<RelationshipPattern> = None;
-                for part in inner.into_inner() {
-                    match part.as_rule() {
-                        Rule::node_pattern => nodes.push(build_node_pattern(part)?),
-                        Rule::relationship_pattern => rel = Some(build_relationship_pattern(part)?),
-                        _ => {}
-                    }
-                }
-                let rel_value = rel.ok_or_else(|| {
-                    ParseError::Invalid(
-                        "DETACH DOCUMENT target must be (a:Label)-[:TYPE]->(n)".to_string(),
-                    )
-                })?;
-                if nodes.len() != 2 {
-                    return Err(ParseError::Invalid(
-                        "DETACH DOCUMENT target must be (a:Label)-[:TYPE]->(n)".to_string(),
-                    ));
-                }
-                let tgt = nodes.pop().ok_or_else(|| {
-                    ParseError::Invalid("DETACH DOCUMENT: missing target node".to_string())
-                })?;
-                let src_in_pattern = nodes.pop().ok_or_else(|| {
-                    ParseError::Invalid("DETACH DOCUMENT: missing anchor node".to_string())
-                })?;
-                target_pattern = Some((src_in_pattern, rel_value, tgt));
+                target_pattern = Some(build_single_edge_pattern(
+                    inner,
+                    "DETACH DOCUMENT target must be (a:Label)-[:TYPE]->(n)",
+                )?);
             }
-            Rule::detach_doc_transfer => {
-                let mut node_var: Option<String> = None;
-                let mut target_var: Option<String> = None;
-                let mut predicate: Option<Expr> = None;
-                for part in inner.into_inner() {
-                    match part.as_rule() {
-                        Rule::identifier => {
-                            let ident = extract_identifier(part);
-                            if node_var.is_none() {
-                                node_var = Some(ident);
-                            } else if target_var.is_none() {
-                                target_var = Some(ident);
-                            }
-                        }
-                        Rule::where_inline => {
-                            predicate = Some(find_expression(part)?);
-                        }
-                        _ => {}
-                    }
-                }
-                let node_variable = node_var.ok_or_else(|| {
-                    ParseError::Invalid("TRANSFER EDGES requires ON <node_var>".to_string())
-                })?;
-                let target_variable = target_var.ok_or_else(|| {
-                    ParseError::Invalid("TRANSFER EDGES requires TO <target_var>".to_string())
-                })?;
-                let predicate = predicate.ok_or_else(|| {
-                    ParseError::Invalid("TRANSFER EDGES requires a WHERE predicate".to_string())
-                })?;
-                transfer = Some(TransferEdgesSpec {
-                    node_variable,
-                    target_variable,
-                    predicate,
-                });
-            }
+            Rule::detach_doc_transfer => transfer = Some(build_transfer_edges(inner)?),
             _ => {}
         }
     }
@@ -2836,86 +2811,23 @@ fn build_attach_document_clause(pair: Pair<'_, Rule>) -> Result<AttachDocumentCl
     for inner in pair.into_inner() {
         match inner.as_rule() {
             Rule::attach_doc_pattern => {
-                let mut nodes: Vec<NodePattern> = Vec::new();
-                let mut rel: Option<RelationshipPattern> = None;
-                for part in inner.into_inner() {
-                    match part.as_rule() {
-                        Rule::node_pattern => nodes.push(build_node_pattern(part)?),
-                        Rule::relationship_pattern => rel = Some(build_relationship_pattern(part)?),
-                        _ => {}
-                    }
-                }
-                let rel_value = rel.ok_or_else(|| {
-                    ParseError::Invalid("ATTACH pattern missing relationship".to_string())
-                })?;
-                if nodes.len() != 2 {
-                    return Err(ParseError::Invalid(
-                        "ATTACH pattern must be `(a)-[:TYPE]->(u)`".to_string(),
-                    ));
-                }
-                let tgt = nodes.pop().ok_or_else(|| {
-                    ParseError::Invalid("ATTACH: missing target node".to_string())
-                })?;
-                let src = nodes.pop().ok_or_else(|| {
-                    ParseError::Invalid("ATTACH: missing source node".to_string())
-                })?;
-                pattern = Some((src, rel_value, tgt));
+                pattern = Some(build_single_edge_pattern(
+                    inner,
+                    "ATTACH pattern must be `(a)-[:TYPE]->(u)`",
+                )?);
             }
             Rule::attach_doc_target => {
-                let mut segs: Vec<String> = inner
-                    .into_inner()
-                    .filter(|p| p.as_rule() == Rule::identifier)
-                    .map(extract_identifier)
-                    .collect();
-                if segs.len() < 2 {
-                    return Err(ParseError::Invalid(
-                        "ATTACH INTO must be a property path (e.g. u.address)".to_string(),
-                    ));
-                }
-                target_var = Some(segs.remove(0));
-                target_path = segs;
+                let (variable, path) = split_property_path(
+                    inner,
+                    "ATTACH INTO must be a property path (e.g. u.address)",
+                )?;
+                target_var = Some(variable);
+                target_path = path;
             }
             Rule::attach_doc_option => {
                 for opt in inner.into_inner() {
                     match opt.as_rule() {
-                        Rule::attach_doc_transfer => {
-                            let mut node_var: Option<String> = None;
-                            let mut tgt_var: Option<String> = None;
-                            let mut predicate: Option<Expr> = None;
-                            for part in opt.into_inner() {
-                                match part.as_rule() {
-                                    Rule::identifier => {
-                                        let ident = extract_identifier(part);
-                                        if node_var.is_none() {
-                                            node_var = Some(ident);
-                                        } else if tgt_var.is_none() {
-                                            tgt_var = Some(ident);
-                                        }
-                                    }
-                                    Rule::where_inline => {
-                                        predicate = Some(find_expression(part)?);
-                                    }
-                                    _ => {}
-                                }
-                            }
-                            transfer = Some(TransferEdgesSpec {
-                                node_variable: node_var.ok_or_else(|| {
-                                    ParseError::Invalid(
-                                        "TRANSFER EDGES requires ON <node_var>".to_string(),
-                                    )
-                                })?,
-                                target_variable: tgt_var.ok_or_else(|| {
-                                    ParseError::Invalid(
-                                        "TRANSFER EDGES requires TO <target_var>".to_string(),
-                                    )
-                                })?,
-                                predicate: predicate.ok_or_else(|| {
-                                    ParseError::Invalid(
-                                        "TRANSFER EDGES requires a WHERE predicate".to_string(),
-                                    )
-                                })?,
-                            });
-                        }
+                        Rule::attach_doc_transfer => transfer = Some(build_transfer_edges(opt)?),
                         Rule::attach_doc_on_conflict => {
                             on_conflict_replace = true;
                         }
@@ -3012,50 +2924,10 @@ fn build_set_items(pair: Pair<'_, Rule>) -> Result<Vec<SetItem>, ParseError> {
 fn build_set_item(pair: Pair<'_, Rule>) -> Result<SetItem, ParseError> {
     let inner = first_inner(pair)?;
     match inner.as_rule() {
-        Rule::set_doc_function => {
-            // doc_function_name "(" property_or_variable "," expression ")"
-            let mut function = String::new();
-            let mut ids = Vec::new();
-            let mut expr = None;
-            for child in inner.into_inner() {
-                match child.as_rule() {
-                    Rule::doc_function_name => function = child.as_str().to_string(),
-                    Rule::property_or_variable => {
-                        for id in child.into_inner() {
-                            if id.as_rule() == Rule::identifier {
-                                ids.push(extract_identifier(id));
-                            }
-                        }
-                    }
-                    Rule::expression => expr = Some(build_expression(child)?),
-                    _ => {}
-                }
-            }
-            if ids.is_empty() {
-                return Err(ParseError::Invalid(
-                    "doc function missing property path".into(),
-                ));
-            }
-            Ok(SetItem::DocFunction {
-                function,
-                variable: ids[0].clone(),
-                path: ids[1..].to_vec(),
-                value_expr: expr.ok_or_else(|| {
-                    ParseError::Invalid("doc function missing value argument".into())
-                })?,
-            })
-        }
+        Rule::set_doc_function => build_set_doc_function(inner),
         Rule::set_property_item => {
             // identifier ("." identifier)+ = expression
-            let mut ids = Vec::new();
-            let mut expr = None;
-            for child in inner.into_inner() {
-                match child.as_rule() {
-                    Rule::identifier => ids.push(extract_identifier(child)),
-                    Rule::expression => expr = Some(build_expression(child)?),
-                    _ => {}
-                }
-            }
+            let (ids, expr) = assignment_sides(inner)?;
             let expr =
                 expr.ok_or_else(|| ParseError::Invalid("SET property missing expression".into()))?;
             if ids.len() == 2 {
@@ -3078,17 +2950,10 @@ fn build_set_item(pair: Pair<'_, Rule>) -> Result<SetItem, ParseError> {
         }
         Rule::set_merge_props_item => {
             // identifier += expression
-            let mut variable = None;
-            let mut expr = None;
-            for child in inner.into_inner() {
-                match child.as_rule() {
-                    Rule::identifier => variable = Some(extract_identifier(child)),
-                    Rule::expression => expr = Some(build_expression(child)?),
-                    _ => {}
-                }
-            }
+            let (mut ids, expr) = assignment_sides(inner)?;
             Ok(SetItem::MergeProperties {
-                variable: variable
+                variable: ids
+                    .pop()
                     .ok_or_else(|| ParseError::Invalid("SET += missing variable".into()))?,
                 expr: expr
                     .ok_or_else(|| ParseError::Invalid("SET += missing expression".into()))?,
@@ -3096,51 +2961,22 @@ fn build_set_item(pair: Pair<'_, Rule>) -> Result<SetItem, ParseError> {
         }
         Rule::set_replace_props_item => {
             // identifier = expression
-            let mut variable = None;
-            let mut expr = None;
-            for child in inner.into_inner() {
-                match child.as_rule() {
-                    Rule::identifier => variable = Some(extract_identifier(child)),
-                    Rule::expression => expr = Some(build_expression(child)?),
-                    _ => {}
-                }
-            }
+            let (mut ids, expr) = assignment_sides(inner)?;
             Ok(SetItem::ReplaceProperties {
-                variable: variable
+                variable: ids
+                    .pop()
                     .ok_or_else(|| ParseError::Invalid("SET = missing variable".into()))?,
                 expr: expr.ok_or_else(|| ParseError::Invalid("SET = missing expression".into()))?,
             })
         }
         Rule::set_label_item => {
             // identifier :Label
-            let mut variable = None;
-            let mut labels = Vec::new();
-            for child in inner.into_inner() {
-                match child.as_rule() {
-                    Rule::identifier if variable.is_none() => {
-                        variable = Some(extract_identifier(child));
-                    }
-                    Rule::label_list => {
-                        for label in child.into_inner() {
-                            if label.as_rule() == Rule::identifier {
-                                labels.push(extract_identifier(label));
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            let var =
-                variable.ok_or_else(|| ParseError::Invalid("SET label missing variable".into()))?;
-            // Only one label per SetItem; if multiple, we create multiple SetItems
-            // But since we return one SetItem, use the first label
-            let label = labels
-                .into_iter()
-                .next()
-                .ok_or_else(|| ParseError::Invalid("SET label missing label name".into()))?;
+            let (variable, label) = variable_and_first_label(inner);
             Ok(SetItem::AddLabel {
-                variable: var,
-                label,
+                variable: variable
+                    .ok_or_else(|| ParseError::Invalid("SET label missing variable".into()))?,
+                label: label
+                    .ok_or_else(|| ParseError::Invalid("SET label missing label name".into()))?,
             })
         }
         _ => Err(ParseError::Invalid(format!(
@@ -3148,6 +2984,71 @@ fn build_set_item(pair: Pair<'_, Rule>) -> Result<SetItem, ParseError> {
             inner.as_rule()
         ))),
     }
+}
+
+/// `doc_push(n.path, value)` and its kin, as a `SET` item.
+fn build_set_doc_function(pair: Pair<'_, Rule>) -> Result<SetItem, ParseError> {
+    // doc_function_name "(" property_or_variable "," expression ")"
+    let mut function = String::new();
+    let mut ids = Vec::new();
+    let mut expr = None;
+    for child in pair.into_inner() {
+        match child.as_rule() {
+            Rule::doc_function_name => function = child.as_str().to_string(),
+            Rule::property_or_variable => ids = identifiers(child),
+            Rule::expression => expr = Some(build_expression(child)?),
+            _ => {}
+        }
+    }
+    if ids.is_empty() {
+        return Err(ParseError::Invalid(
+            "doc function missing property path".into(),
+        ));
+    }
+    let variable = ids.remove(0);
+    Ok(SetItem::DocFunction {
+        function,
+        variable,
+        path: ids,
+        value_expr: expr
+            .ok_or_else(|| ParseError::Invalid("doc function missing value argument".into()))?,
+    })
+}
+
+/// The names written directly in `pair`, in order.
+fn identifiers(pair: Pair<'_, Rule>) -> Vec<String> {
+    pair.into_inner()
+        .filter(|p| p.as_rule() == Rule::identifier)
+        .map(extract_identifier)
+        .collect()
+}
+
+/// The names left of an assignment, in order, and the expression right of it.
+fn assignment_sides(pair: Pair<'_, Rule>) -> Result<(Vec<String>, Option<Expr>), ParseError> {
+    let mut ids = Vec::new();
+    let mut expr = None;
+    for child in pair.into_inner() {
+        match child.as_rule() {
+            Rule::identifier => ids.push(extract_identifier(child)),
+            Rule::expression => expr = Some(build_expression(child)?),
+            _ => {}
+        }
+    }
+    Ok((ids, expr))
+}
+
+/// The variable of `n:Label` and the first label after it.
+fn variable_and_first_label(pair: Pair<'_, Rule>) -> (Option<String>, Option<String>) {
+    let mut variable = None;
+    let mut label = None;
+    for child in pair.into_inner() {
+        match child.as_rule() {
+            Rule::identifier if variable.is_none() => variable = Some(extract_identifier(child)),
+            Rule::label_list => label = identifiers(child).into_iter().next(),
+            _ => {}
+        }
+    }
+    (variable, label)
 }
 
 fn build_remove_clause(pair: Pair<'_, Rule>) -> Result<Vec<RemoveItem>, ParseError> {
@@ -3173,11 +3074,7 @@ fn build_remove_item(pair: Pair<'_, Rule>) -> Result<RemoveItem, ParseError> {
     let inner = first_inner(pair)?;
     match inner.as_rule() {
         Rule::remove_property_item => {
-            let ids: Vec<String> = inner
-                .into_inner()
-                .filter(|p| p.as_rule() == Rule::identifier)
-                .map(extract_identifier)
-                .collect();
+            let ids = identifiers(inner);
             if ids.len() == 2 {
                 Ok(RemoveItem::Property {
                     variable: ids[0].clone(),
@@ -3195,32 +3092,12 @@ fn build_remove_item(pair: Pair<'_, Rule>) -> Result<RemoveItem, ParseError> {
             }
         }
         Rule::remove_label_item => {
-            let mut variable = None;
-            let mut labels = Vec::new();
-            for child in inner.into_inner() {
-                match child.as_rule() {
-                    Rule::identifier if variable.is_none() => {
-                        variable = Some(extract_identifier(child));
-                    }
-                    Rule::label_list => {
-                        for label in child.into_inner() {
-                            if label.as_rule() == Rule::identifier {
-                                labels.push(extract_identifier(label));
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            let var = variable
-                .ok_or_else(|| ParseError::Invalid("REMOVE label missing variable".into()))?;
-            let label = labels
-                .into_iter()
-                .next()
-                .ok_or_else(|| ParseError::Invalid("REMOVE label missing label name".into()))?;
+            let (variable, label) = variable_and_first_label(inner);
             Ok(RemoveItem::Label {
-                variable: var,
-                label,
+                variable: variable
+                    .ok_or_else(|| ParseError::Invalid("REMOVE label missing variable".into()))?,
+                label: label
+                    .ok_or_else(|| ParseError::Invalid("REMOVE label missing label name".into()))?,
             })
         }
         _ => Err(ParseError::Invalid(format!(
