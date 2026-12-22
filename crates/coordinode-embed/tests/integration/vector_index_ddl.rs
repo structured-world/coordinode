@@ -645,6 +645,231 @@ fn a_transaction_ranks_at_its_own_snapshot() {
     db.rollback_transaction(tx).expect("rollback");
 }
 
+/// The rows of `query` in `tx`, or in a statement of its own without one.
+fn rows_in(
+    db: &mut Database,
+    tx: Option<coordinode_embed::db::TransactionId>,
+    query: &str,
+) -> Vec<std::collections::BTreeMap<String, Value>> {
+    match tx {
+        Some(tx) => db.execute_in_transaction(tx, query, None),
+        None => db.execute_cypher(query),
+    }
+    .expect("read")
+}
+
+/// The four nearest to `[1, 0, 0]`, answered by the index in the view of `tx`
+/// or the committed one: names in the order answered, with their distances
+/// and whether the graph gave the node, or the store for a write the graph
+/// does not hold as this view has it.
+fn four_nearest_in(
+    db: &mut Database,
+    tx: Option<coordinode_embed::db::TransactionId>,
+) -> Vec<(String, f64, bool)> {
+    let query = "MATCH (n:Embed) WITH n, vector_distance(n.vec, [1.0, 0.0, 0.0]) AS d \
+                 ORDER BY d LIMIT 4 RETURN id(n) AS id, n.name AS name, d";
+    let rows = rows_in(db, tx, query);
+    let from_graph = coordinode_query::executor::runner::take_index_answer()
+        .expect("this search is answered by the index");
+    rows.into_iter()
+        .map(|row| match (row.get("id"), row.get("name"), row.get("d")) {
+            (Some(Value::Int(id)), Some(Value::String(name)), Some(Value::Float(d))) => {
+                let id = coordinode_core::graph::node::NodeId::from_raw(*id as u64);
+                (name.clone(), *d, from_graph.contains(&id))
+            }
+            other => panic!("id, name and distance: {other:?}"),
+        })
+        .collect()
+}
+
+/// What [`four_nearest_in`] must answer, from the stored vectors of the same
+/// view: every node of the label read by a scan that names no index, its
+/// distance computed here.
+fn four_nearest_of_the_source(
+    db: &mut Database,
+    tx: Option<coordinode_embed::db::TransactionId>,
+) -> Vec<(String, f64)> {
+    let mut all: Vec<(String, f64)> = rows_in(
+        db,
+        tx,
+        "MATCH (n:Embed) RETURN n.name AS name, n.vec AS vec",
+    )
+    .into_iter()
+    .map(|row| {
+        let vec: Vec<f64> = match row.get("vec") {
+            Some(Value::Vector(v)) => v.iter().map(|x| f64::from(*x)).collect(),
+            Some(Value::Array(v)) => v
+                .iter()
+                .map(|x| match x {
+                    Value::Float(x) => *x,
+                    other => panic!("component: {other:?}"),
+                })
+                .collect(),
+            other => panic!("vector: {other:?}"),
+        };
+        let squares: f64 = vec
+            .iter()
+            .zip([1.0, 0.0, 0.0])
+            .map(|(x, q)| (x - q) * (x - q))
+            .sum();
+        match row.get("name") {
+            Some(Value::String(name)) => (name.clone(), squares.sqrt()),
+            other => panic!("name: {other:?}"),
+        }
+    })
+    .collect();
+    all.sort_by(|a, b| a.1.total_cmp(&b.1));
+    all.truncate(4);
+    all
+}
+
+/// One graph, unchanged, answers three views at once: a transaction begun
+/// before other commits, the committed state after them, and a transaction
+/// with changes of its own on top. Commits and private changes alike put in a
+/// new winner, move the former one away and delete a near hit; each view
+/// ranks what the store holds for it, and a rollback leaves the committed
+/// view as it was. The views hold as well once the graph took the commits.
+#[test]
+fn one_graph_ranks_each_view_by_its_own_rows() {
+    use coordinode_embed::vector_worker::BEFORE_FOLD;
+
+    let (mut db, _dir) = open_db();
+    db.execute_cypher(r#"CREATE VECTOR INDEX l2_idx ON :Embed(vec) OPTIONS {metric: "l2"}"#)
+        .expect("create l2 index");
+    // `[1, y, 0]` lies at distance y; every distance here is exact in f32.
+    for (name, y) in [
+        ("first", "1.0"),
+        ("second", "2.0"),
+        ("third", "3.0"),
+        ("still", "4.0"),
+        ("last", "6.0"),
+    ] {
+        db.execute_cypher(&format!(
+            "CREATE (:Embed {{name: '{name}', vec: [1.0, {y}, 0.0]}})"
+        ))
+        .expect("create");
+    }
+    await_folded(&db);
+    let graph_ids = |db: &Database| {
+        let graph = db
+            .vector_index_registry()
+            .get("Embed", "vec")
+            .expect("the index");
+        let hits = graph.read().expect("graph").search(&[1.0, 0.0, 0.0], 16);
+        hits.iter()
+            .map(|hit| (hit.id, hit.score.to_bits()))
+            .collect::<Vec<_>>()
+    };
+    let published = graph_ids(&db);
+    assert_eq!(published.len(), 5, "the graph holds every node");
+
+    let before = db.begin_transaction().expect("begin before the commits");
+    // No commit from here on reaches the graph until `release` goes: nothing
+    // is ever sent, so the wait ends with the sender.
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    *BEFORE_FOLD.lock() = Some(Box::new(move || assert!(released.recv().is_err())));
+    for change in [
+        "CREATE (:Embed {name: 'committed', vec: [1.0, 0.5, 0.0]})",
+        "MATCH (n:Embed {name: 'first'}) SET n.vec = [1.0, 5.0, 0.0]",
+        "MATCH (n:Embed {name: 'second'}) DELETE n",
+    ] {
+        db.execute_cypher(change).expect("commit");
+    }
+    let own = db.begin_transaction().expect("begin after the commits");
+    for change in [
+        "CREATE (:Embed {name: 'private', vec: [1.0, 0.25, 0.0]})",
+        "MATCH (n:Embed {name: 'committed'}) SET n.vec = [1.0, 7.0, 0.0]",
+        "MATCH (n:Embed {name: 'third'}) DELETE n",
+    ] {
+        db.execute_in_transaction(own, change, None)
+            .expect("change privately");
+    }
+
+    // A view's four nearest by name and distance, and whether the graph gives
+    // the node to that view.
+    type Ranked = [(&'static str, f64, bool); 4];
+    let assert_view = |db: &mut Database, tx, expected: Ranked, view: &str| {
+        let found = four_nearest_in(db, tx);
+        let expected = expected.map(|(name, d, graph)| (name.to_owned(), d, graph));
+        assert_eq!(found, expected, "{view}");
+        let ranked: Vec<(String, f64)> = found.into_iter().map(|(name, d, _)| (name, d)).collect();
+        assert_eq!(
+            ranked,
+            four_nearest_of_the_source(db, tx),
+            "{view}: the index against the store"
+        );
+    };
+
+    // The nodes changed since `before` began stay with the store for it, the
+    // graph holding them as they were or as they are now.
+    let begun_before = [
+        ("first", 1.0, false),
+        ("second", 2.0, false),
+        ("third", 3.0, true),
+        ("still", 4.0, true),
+    ];
+    assert_view(&mut db, Some(before), begun_before, "before, unfolded");
+    assert_view(
+        &mut db,
+        None,
+        [
+            ("committed", 0.5, false),
+            ("third", 3.0, true),
+            ("still", 4.0, true),
+            ("first", 5.0, false),
+        ],
+        "committed, unfolded",
+    );
+    assert_view(
+        &mut db,
+        Some(own),
+        [
+            ("private", 0.25, false),
+            ("still", 4.0, true),
+            ("first", 5.0, false),
+            ("last", 6.0, true),
+        ],
+        "own changes, unfolded",
+    );
+    assert_eq!(graph_ids(&db), published, "the graph has not changed");
+
+    drop(release);
+    await_folded(&db);
+    assert_ne!(graph_ids(&db), published, "the graph took the commits");
+    let committed = [
+        ("committed", 0.5, true),
+        ("third", 3.0, true),
+        ("still", 4.0, true),
+        ("first", 5.0, true),
+    ];
+    assert_view(&mut db, Some(before), begun_before, "before, folded");
+    assert_view(&mut db, None, committed, "committed, folded");
+    assert_view(
+        &mut db,
+        Some(own),
+        [
+            ("private", 0.25, false),
+            ("still", 4.0, true),
+            ("first", 5.0, true),
+            ("last", 6.0, true),
+        ],
+        "own changes, folded",
+    );
+
+    db.rollback_transaction(own).expect("rollback");
+    assert_view(&mut db, None, committed, "committed, after the rollback");
+    let next = db.begin_transaction().expect("begin after the rollback");
+    assert_view(
+        &mut db,
+        Some(next),
+        committed,
+        "a transaction begun after the rollback",
+    );
+    db.rollback_transaction(next).expect("end the reader");
+    db.rollback_transaction(before)
+        .expect("end the first reader");
+}
+
 /// When the writes the graph lacks are not known (an event was dropped), an
 /// index search ranks every node of the label from the store.
 #[test]
@@ -1477,44 +1702,26 @@ fn vector_search_executes_correctly_after_reopen() {
     }
 }
 
-/// The two nodes nearest to `[1, 0, 0]` by the index's access path: their
-/// ids, in the order answered, with the distance the query computed.
-fn two_nearest_ids(db: &mut Database) -> Vec<(coordinode_core::graph::node::NodeId, f64)> {
-    const QUERY: &str = "MATCH (n:Embed) WITH n, vector_distance(n.vec, [1.0, 0.0, 0.0]) AS d \
-                         ORDER BY d LIMIT 2 RETURN id(n) AS id, d";
-    // The search first, so nothing of this helper comes before it; the plan
-    // it ran by after.
-    let found = db
-        .execute_cypher(QUERY)
-        .expect("search")
-        .into_iter()
+/// The two nodes nearest to `[1, 0, 0]`, answered by the index: their ids, in
+/// the order answered, with the distance the query computed and whether the
+/// graph gave the node, or the store for a write the graph does not hold.
+fn two_nearest_ids(db: &mut Database) -> Vec<(coordinode_core::graph::node::NodeId, f64, bool)> {
+    let rows = db
+        .execute_cypher(
+            "MATCH (n:Embed) WITH n, vector_distance(n.vec, [1.0, 0.0, 0.0]) AS d \
+             ORDER BY d LIMIT 2 RETURN id(n) AS id, d",
+        )
+        .expect("search");
+    let from_graph = coordinode_query::executor::runner::take_index_answer()
+        .expect("this search is answered by the index");
+    rows.into_iter()
         .map(|row| match (row.get("id"), row.get("d")) {
-            (Some(Value::Int(id)), Some(Value::Float(d))) => (
-                coordinode_core::graph::node::NodeId::from_raw(*id as u64),
-                *d,
-            ),
+            (Some(Value::Int(id)), Some(Value::Float(d))) => {
+                let id = coordinode_core::graph::node::NodeId::from_raw(*id as u64);
+                (id, *d, from_graph.contains(&id))
+            }
             other => panic!("id and distance: {other:?}"),
         })
-        .collect();
-    let plan = db.explain_cypher(QUERY).expect("explain");
-    assert!(
-        plan.lines()
-            .any(|line| line.trim_start().starts_with("HnswScan(")),
-        "not the index path:\n{plan}"
-    );
-    found
-}
-
-/// The ids the graph of `:Embed(vec)` itself ranks nearest to `[1, 0, 0]`,
-/// without what a search adds from the store.
-fn graph_order(db: &Database) -> Vec<coordinode_core::graph::node::NodeId> {
-    let graph = db
-        .vector_index_registry()
-        .get("Embed", "vec")
-        .expect("the index");
-    let hits = graph.read().expect("graph").search(&[1.0, 0.0, 0.0], 3);
-    hits.iter()
-        .map(|hit| coordinode_core::graph::node::NodeId::from_raw(hit.id))
         .collect()
 }
 
@@ -1526,85 +1733,49 @@ fn graph_order(db: &Database) -> Vec<coordinode_core::graph::node::NodeId> {
 #[test]
 fn a_vector_replaced_after_a_reopen_ranks_where_it_is_now() {
     use coordinode_embed::vector_worker::BEFORE_FOLD;
-    use coordinode_query::index::IndexDelta;
 
     let dir = tempfile::tempdir().expect("tempdir");
-    let (a, b, c) = {
+    let (a, b) = {
         let mut db = Database::open(dir.path()).expect("open");
         db.execute_cypher(r#"CREATE VECTOR INDEX l2_idx ON :Embed(vec) OPTIONS {metric: "l2"}"#)
             .expect("create l2 index");
-        // `c` is never among the two nearest: it takes a place only when the
-        // graph lacks one of the others, which is what shows below that the
-        // graph, and no scan, answered.
-        for (name, v) in [
-            ("a", "[1.0, 0.0, 0.0]"),
-            ("b", "[1.0, 1.0, 0.0]"),
-            ("c", "[1.0, 9.0, 0.0]"),
-        ] {
+        for (name, v) in [("a", "[1.0, 0.0, 0.0]"), ("b", "[1.0, 1.0, 0.0]")] {
             db.execute_cypher(&format!("CREATE (:Embed {{name: '{name}', vec: {v}}})"))
                 .expect("create");
         }
-        (
-            embed_id(&mut db, "a"),
-            embed_id(&mut db, "b"),
-            embed_id(&mut db, "c"),
-        )
-    };
-    // Every component and every distance here is exact in f32 and f64.
-    let expected = [(b, 1.0), (a, 2.0)];
-    // With `a` taken out of the graph alone, the store still holding it, an
-    // index search has only `c` for the second place; a scan would find `a`.
-    let answered_by_the_graph = |db: &mut Database| {
-        db.vector_index_registry()
-            .on_vector_removed("Embed", "vec", a);
-        assert_eq!(two_nearest_ids(db), [(b, 1.0), (c, 9.0)]);
+        (embed_id(&mut db, "a"), embed_id(&mut db, "b"))
     };
 
+    // Every component and every distance here is exact in f32 and f64.
     {
         let mut db = Database::open(dir.path()).expect("reopen");
-        // The worker keeps the write out of the graph until `release` goes.
-        let (reached_tx, reached) = std::sync::mpsc::channel::<()>();
+        // The worker keeps the write out of the graph until `release` goes:
+        // nothing is ever sent, so the wait ends with the sender.
         let (release, released) = std::sync::mpsc::channel::<()>();
-        *BEFORE_FOLD.lock() = Some(Box::new(move || {
-            // The test may have failed and gone: then there is nothing to hold.
-            if reached_tx.send(()).is_ok() {
-                // Ends when the test drops `release`: it never sends.
-                assert!(released.recv().is_err());
-            }
-        }));
+        *BEFORE_FOLD.lock() = Some(Box::new(move || assert!(released.recv().is_err())));
         db.execute_cypher("MATCH (n:Embed {name: 'a'}) SET n.vec = [1.0, 0.0, 2.0]")
             .expect("replace the vector");
-
-        assert_eq!(two_nearest_ids(&mut db), expected, "before the fold");
-        reached
-            .recv_timeout(std::time::Duration::from_secs(60))
-            .expect("the worker takes the write");
-        match db.vector_index_registry().delta(1) {
-            IndexDelta::Nodes(nodes) => {
-                assert!(nodes.contains(&a), "a was folded already: {nodes:?}")
-            }
-            IndexDelta::Unknown => panic!("the search ranked the store, not the index"),
-        }
         assert_eq!(
-            graph_order(&db),
-            [a, b, c],
-            "the graph holds the old vector"
+            two_nearest_ids(&mut db),
+            [(b, 1.0, true), (a, 2.0, false)],
+            "before the fold"
         );
 
         drop(release);
         await_folded(&db);
         assert_eq!(
-            graph_order(&db),
-            [b, a, c],
-            "the graph holds the new vector"
+            two_nearest_ids(&mut db),
+            [(b, 1.0, true), (a, 2.0, true)],
+            "after the fold"
         );
-        assert_eq!(two_nearest_ids(&mut db), expected, "after the fold");
-        answered_by_the_graph(&mut db);
     }
 
     let mut db = Database::open(dir.path()).expect("reopen again");
-    assert_eq!(two_nearest_ids(&mut db), expected, "after another reopen");
-    answered_by_the_graph(&mut db);
+    assert_eq!(
+        two_nearest_ids(&mut db),
+        [(b, 1.0, true), (a, 2.0, true)],
+        "after another reopen"
+    );
 }
 
 /// REMOVE a.embedding removes the property from the HNSW index.

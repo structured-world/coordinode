@@ -10672,6 +10672,8 @@ fn execute_hnsw_scan(
     vectors_only: bool,
     ctx: &mut ExecutionContext<'_>,
 ) -> Result<Option<Vec<Row>>, ExecutionError> {
+    #[cfg(any(test, feature = "test-hooks"))]
+    INDEX_ANSWER.set(None);
     let Some(indexes) = ctx.vector_indexes else {
         return Err(ExecutionError::Unsupported(format!(
             "HnswScan({index_name}) requires vector indexes in ExecutionContext"
@@ -10721,6 +10723,11 @@ fn execute_hnsw_scan(
         // the scan answers.
         return Ok(None);
     };
+    #[cfg(any(test, feature = "test-hooks"))]
+    let from_index = candidates
+        .iter()
+        .map(|(id, _)| NodeId::from_raw(*id))
+        .collect();
     let field = ctx.interner.lookup(property);
     if !delta.is_empty() {
         candidates.extend(written_vector_nodes(&delta, label, field, ctx)?);
@@ -10773,7 +10780,27 @@ fn execute_hnsw_scan(
     rows_charge.keep_until_query_ends();
     // The records the rows were built from go now, with their charge.
     drop(held);
+    #[cfg(any(test, feature = "test-hooks"))]
+    INDEX_ANSWER.set(Some(from_index));
     Ok(Some(results))
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+thread_local! {
+    /// What [`take_index_answer`] hands out: per thread, as a statement runs
+    /// on its caller's, so tests side by side do not see each other's.
+    static INDEX_ANSWER: std::cell::Cell<Option<Vec<NodeId>>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// The nodes the index itself gave the last index scan run on this thread,
+/// as candidates: those a search adds from the store, for writes the index
+/// does not hold, are not among them. `None` when that scan did not answer
+/// from the index (it failed, or left the answer to a scan of the label), or
+/// when its answer was taken already.
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn take_index_answer() -> Option<Vec<NodeId>> {
+    INDEX_ANSWER.take()
 }
 
 /// Node records by id, and the charge paying for them.

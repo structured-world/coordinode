@@ -194,6 +194,91 @@ fn a_cancelled_statement_answers_with_a_cancellation() {
     assert_eq!(refused.0.code, coordinode_session::ErrorCode::Cancelled);
 }
 
+/// A cursor over a vector ranking, opened in a transaction, keeps the ranking
+/// of the moment it opened: the transaction's later changes put in a new
+/// winner, move a row the cursor has not returned yet and delete another, and
+/// the cursor still returns both where they were. The transaction's next
+/// statement ranks the changes; after a rollback nothing of them is left.
+#[test]
+fn a_cursor_keeps_its_ranking_past_later_changes_of_its_transaction() {
+    let database = seeded_db(0);
+    {
+        let mut db = database.write();
+        db.execute_cypher(r#"CREATE VECTOR INDEX near ON :Spot(vec) OPTIONS {metric: "l2"}"#)
+            .expect("create l2 index");
+        // `[1, y, 0]` lies at distance y from the query.
+        for (name, y) in [("a", "1.0"), ("b", "2.0"), ("c", "3.0"), ("d", "4.0")] {
+            db.execute_cypher(&format!(
+                "CREATE (:Spot {{name: '{name}', vec: [1.0, {y}, 0.0]}})"
+            ))
+            .expect("seed");
+        }
+    }
+    let engine = DatabaseCursorEngine::new(database);
+    let id = coordinode_embed::db::draw_transaction_id();
+    engine
+        .begin_transaction(id, &unset(), None, None, &CancelFlag::new())
+        .expect("begin");
+    let transaction = coordinode_session::InTransaction {
+        id,
+        start: None,
+        for_update: false,
+    };
+    let open = |query: &str, transaction: Option<&coordinode_session::InTransaction>| {
+        engine
+            .open_cursor(
+                query,
+                HashMap::new(),
+                transaction,
+                &unset(),
+                None,
+                None,
+                &CancelFlag::new(),
+                None,
+            )
+            .expect("open")
+    };
+    let change = |query: &str| {
+        assert!(drain(open(query, Some(&transaction)).as_mut(), 8).is_empty());
+    };
+    let nearest = "MATCH (n:Spot) WITH n, vector_distance(n.vec, [1.0, 0.0, 0.0]) AS d \
+                   ORDER BY d LIMIT 4 RETURN n.name AS name, d";
+    let in_columns = |rows: &[(&str, f64)]| -> Vec<Vec<Value>> {
+        rows.iter()
+            .map(|(name, d)| vec![Value::Float(*d), Value::String((*name).into())])
+            .collect()
+    };
+
+    change("CREATE (:Spot {name: 'own', vec: [1.0, 0.5, 0.0]})");
+    let mut cursor = open(nearest, Some(&transaction));
+    assert_eq!(cursor.columns(), ["d", "name"]);
+    assert_eq!(
+        cursor.next_batch(1).expect("the first row"),
+        in_columns(&[("own", 0.5)])
+    );
+
+    change("CREATE (:Spot {name: 'later', vec: [1.0, 0.25, 0.0]})");
+    change("MATCH (n:Spot {name: 'a'}) SET n.vec = [1.0, 5.0, 0.0]");
+    change("MATCH (n:Spot {name: 'b'}) DELETE n");
+
+    assert_eq!(
+        drain(cursor.as_mut(), 1),
+        in_columns(&[("a", 1.0), ("b", 2.0), ("c", 3.0)]),
+        "the rest of the open cursor"
+    );
+    assert_eq!(
+        drain(open(nearest, Some(&transaction)).as_mut(), 1),
+        in_columns(&[("later", 0.25), ("own", 0.5), ("c", 3.0), ("d", 4.0)]),
+        "the next statement"
+    );
+    engine.rollback_transaction(id).expect("rollback");
+    assert_eq!(
+        drain(open(nearest, None).as_mut(), 1),
+        in_columns(&[("a", 1.0), ("b", 2.0), ("c", 3.0), ("d", 4.0)]),
+        "after the rollback"
+    );
+}
+
 #[test]
 fn keyset_cursor_empty_label_yields_no_rows() {
     let engine = DatabaseCursorEngine::new(seeded_db(0));
