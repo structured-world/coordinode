@@ -480,36 +480,10 @@ impl Shared {
         } = refusals;
         let env = self.env.as_ref();
         let store = LocalIndexStore::new(env.engine());
-        let schemas = LocalSchemaStore::new(env.engine());
         let page_bytes = self.config.read().maintenance_page_bytes;
-        let mut coupled = false;
-        // The set's labels are read at one view of the catalog.
-        let (view, pin) = schemas.pin_catalog_view();
-        for label in labels {
-            coupled |= schemas
-                .load_label_at(view, label)
-                .map_err(text)?
-                .is_some_and(|s| {
-                    s.candidate().is_some_and(|c| c.operation == generation)
-                        && s.candidate_changes_implies()
-                });
-        }
-        drop(pin);
-        let withdraw_all = |refused: &mut Vec<(String, String)>| {
-            for label in labels {
-                if !refused.iter().any(|(l, _)| l == label) {
-                    refused.push((
-                        label.clone(),
-                        format!(
-                            "the definition of :{label} is withdrawn with the change it was \
-                             published with"
-                        ),
-                    ));
-                }
-            }
-        };
+        let coupled = is_coupled(env.engine(), labels, generation).map_err(text)?;
         if coupled && !refused.is_empty() {
-            withdraw_all(&mut refused);
+            withdraw_all(labels, &mut refused);
         }
         for () in move_attempts() {
             let Some((mut record, version)) = store.load_certification(generation).map_err(text)?
@@ -524,29 +498,16 @@ impl Shared {
             }
             let committed = {
                 let mut txn = begin_catalog_move(env);
-                let mut withdrawn = refused.clone();
-                for label in labels {
-                    if withdrawn.iter().any(|(l, _)| l == label) {
-                        stage_withdrawal(env.engine(), &mut txn, label, generation)
-                            .map_err(text)?;
-                    } else if !stage_activation(env.engine(), &mut txn, label, generation)
-                        .map_err(text)?
-                    {
-                        // Withdrawn or replaced meanwhile: nothing of it is
-                        // left to put in force.
-                        withdrawn.push((
-                            label.clone(),
-                            format!("the candidate definition of :{label} is no longer published"),
-                        ));
-                    }
-                }
+                let withdrawn =
+                    stage_candidates(env.engine(), &mut txn, labels, generation, &refused)
+                        .map_err(text)?;
                 if coupled && withdrawn.len() > refused.len() {
                     // A coupled candidate vanished after others were staged
                     // in force: none of them may be. Staged again, all
                     // withdrawn.
                     drop(txn);
                     refused = withdrawn;
-                    withdraw_all(&mut refused);
+                    withdraw_all(labels, &mut refused);
                     continue;
                 }
                 if coupled && withdrawn.is_empty() {
@@ -565,21 +526,8 @@ impl Shared {
                     page_bytes,
                 )
                 .map_err(text)?;
-                let outcome = if withdrawn.is_empty() {
-                    record.state = BuildState::Published;
-                    IndexBuildOutcome::Published { indexed: None }
-                } else {
-                    let reason = withdrawn
-                        .iter()
-                        .map(|(_, why)| why.as_str())
-                        .collect::<Vec<_>>()
-                        .join("; ");
-                    record.state = BuildState::Failed {
-                        reason: reason.clone(),
-                        cause,
-                    };
-                    IndexBuildOutcome::Failed(BuildError::of(cause, reason))
-                };
+                let (state, outcome) = ending(&withdrawn, cause);
+                record.state = state;
                 record.refused = withdrawn;
                 store
                     .put_certification_txn(&mut txn, &record, Some(version))
@@ -601,6 +549,96 @@ impl Shared {
             generation.as_raw()
         ))
     }
+}
+
+/// Whether the certification `generation` holds a candidate of `labels`
+/// changing what a type implies, which couples the whole set.
+fn is_coupled(
+    engine: &coordinode_storage::engine::core::StorageEngine,
+    labels: &[String],
+    generation: GenerationId,
+) -> Result<bool, StoreError> {
+    let schemas = LocalSchemaStore::new(engine);
+    // The set's labels are read at one view of the catalog.
+    let (view, _pin) = schemas.pin_catalog_view();
+    for label in labels {
+        let couples = schemas.load_label_at(view, label)?.is_some_and(|s| {
+            s.candidate().is_some_and(|c| c.operation == generation)
+                && s.candidate_changes_implies()
+        });
+        if couples {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Add to `refused` every label of the coupled set `labels` it does not name
+/// yet.
+fn withdraw_all(labels: &[String], refused: &mut Vec<(String, String)>) {
+    for label in labels {
+        if !refused.iter().any(|(l, _)| l == label) {
+            refused.push((
+                label.clone(),
+                format!(
+                    "the definition of :{label} is withdrawn with the change it was \
+                     published with"
+                ),
+            ));
+        }
+    }
+}
+
+/// Stage every candidate `generation` of `labels` put in force, the
+/// `refused` ones withdrawn. Returns the labels not put in force, each with
+/// why: the refused ones, and those whose candidate was withdrawn or
+/// replaced meanwhile, of which nothing is left to put in force.
+fn stage_candidates(
+    engine: &coordinode_storage::engine::core::StorageEngine,
+    txn: &mut coordinode_storage::engine::transaction::Transaction<'_>,
+    labels: &[String],
+    generation: GenerationId,
+    refused: &[(String, String)],
+) -> Result<Vec<(String, String)>, StoreError> {
+    let mut withdrawn = refused.to_vec();
+    for label in labels {
+        if withdrawn.iter().any(|(l, _)| l == label) {
+            stage_withdrawal(engine, txn, label, generation)?;
+        } else if !stage_activation(engine, txn, label, generation)? {
+            withdrawn.push((
+                label.clone(),
+                format!("the candidate definition of :{label} is no longer published"),
+            ));
+        }
+    }
+    Ok(withdrawn)
+}
+
+/// How a certification that put in force every candidate but the
+/// `withdrawn` ones ends: the state its record takes, and the outcome its
+/// waiters learn.
+fn ending(
+    withdrawn: &[(String, String)],
+    cause: Option<coordinode_modality::FailureCause>,
+) -> (BuildState, IndexBuildOutcome) {
+    if withdrawn.is_empty() {
+        return (
+            BuildState::Published,
+            IndexBuildOutcome::Published { indexed: None },
+        );
+    }
+    let reason = withdrawn
+        .iter()
+        .map(|(_, why)| why.as_str())
+        .collect::<Vec<_>>()
+        .join("; ");
+    (
+        BuildState::Failed {
+            reason: reason.clone(),
+            cause,
+        },
+        IndexBuildOutcome::Failed(BuildError::of(cause, reason)),
+    )
 }
 
 /// Register the indexes with parts of the certification `generation` with

@@ -410,17 +410,16 @@ fn reap_computed_ttl_inner<'a>(
         .unwrap_or(0);
 
     result.labels_scanned = targets.len();
-    reap_shard(
+    let mut pass = Pass {
         engine,
         shard_id,
-        &targets,
-        now_us,
-        batch_size,
+        max_deletions: batch_size,
         oracle,
         commit,
-        &mut result,
-    );
-    result
+        result,
+    };
+    pass.reap(&targets, now_us);
+    pass.result
 }
 
 /// Scan label schemas and find all COMPUTED TTL properties.
@@ -540,117 +539,235 @@ fn discover_ttl_targets(
 
 /// List all registered edge type names via the schema store. Versioned keys
 /// (`schema:edge_type:<name>:<version>`) dedup to one entry per name.
+///
+/// Listed per page, after the page's view was taken: an edge of a type
+/// created since the pass began is one the page must find. Read at or after
+/// the view, the list holds every type the view can hold.
 fn list_edge_types(engine: &StorageEngine) -> Result<Vec<String>, String> {
     LocalSchemaStore::new(engine)
         .list_edge_type_names_engine()
-        .map_err(|e| e.to_string())
+        .map_err(|e| format!("edge type scan error: {e}"))
 }
 
-/// Reap every target in one read of the shard. Collects mutations and
-/// submits them via pipeline (if provided) or applies them directly.
-///
-/// A record is first read by its labels alone; only one of a label with a
-/// target is decoded in full, so the cost of the records of other labels
-/// does not grow with their size or with the number of targets.
-#[allow(clippy::too_many_arguments)]
-fn reap_shard<'a>(
+/// A target with the instant, in microseconds, before which an anchor has
+/// expired.
+#[derive(Clone, Copy)]
+struct Due<'t> {
+    target: &'t TtlTarget,
+    cutoff_us: i64,
+}
+
+/// A node a page may reap, as the page's view holds it.
+#[derive(Clone, Copy)]
+struct Candidate<'r> {
+    node_id: NodeId,
+    /// The storage key of its record.
+    key: &'r [u8],
+    record: &'r NodeRecord,
+}
+
+/// What one page read and staged, to be counted once it commits.
+struct StagedPage {
+    /// The keys of the records it changes, which its commit is conditioned
+    /// on.
+    changed: Vec<Vec<u8>>,
+    outcome: ComputedTtlReapResult,
+    /// Whether nothing follows the page.
+    exhausted: bool,
+    /// Where the next page resumes.
+    resume: Option<Vec<u8>>,
+}
+
+/// One reap pass: where it reads and commits, and what it came to so far.
+struct Pass<'a, 'p> {
     engine: &'a StorageEngine,
     shard_id: u16,
-    targets: &[TtlTarget],
-    now_us: i64,
     max_deletions: usize,
     oracle: Option<&'a TimestampOracle>,
-    commit: &mut dyn FnMut(&mut Transaction<'a>) -> Result<(), CommitError>,
-    result: &mut ComputedTtlReapResult,
-) {
-    // The targets of each label, with the instant before which an anchor has
-    // expired. A Subtree target whose target field the dictionary does not
-    // know is left out with one diagnostic: it cannot become known during the
-    // pass, and every expired node would otherwise repeat the same error.
-    let mut by_label: FxHashMap<LabelId, Vec<(&TtlTarget, i64)>> = FxHashMap::default();
-    for target in targets {
-        if let (TtlScope::Subtree, Some(tf), None) = (
-            target.scope,
-            target.target_field.as_deref(),
-            target.target_field_id,
-        ) {
-            result.errors.push(format!(
-                "label {}: target_field '{tf}' not in interner — Subtree deletion skipped",
-                target.label,
-            ));
-            continue;
-        }
-        let cutoff_us = now_us - (target.duration_secs as i64 * 1_000_000);
-        // A target with a ready index on its anchor reads its candidates
-        // there and leaves the shard alone.
-        if let Some(index) = target
-            .indexes
-            .anchor_index(&target.label, &target.anchor_field)
-        {
-            reap_through_index(
-                engine,
-                shard_id,
+    commit: &'p mut dyn FnMut(&mut Transaction<'a>) -> Result<(), CommitError>,
+    result: ComputedTtlReapResult,
+}
+
+impl<'a> Pass<'a, '_> {
+    /// Reap every target: one with a ready index on its anchor through that
+    /// index, the others in one read of the shard.
+    fn reap(&mut self, targets: &[TtlTarget], now_us: i64) {
+        // A Subtree target whose target field the dictionary does not know is
+        // left out with one diagnostic: it cannot become known during the
+        // pass, and every expired node would otherwise repeat the same error.
+        let mut by_label: FxHashMap<LabelId, Vec<Due<'_>>> = FxHashMap::default();
+        for target in targets {
+            if let (TtlScope::Subtree, Some(tf), None) = (
+                target.scope,
+                target.target_field.as_deref(),
+                target.target_field_id,
+            ) {
+                self.result.errors.push(format!(
+                    "label {}: target_field '{tf}' not in interner; Subtree deletion skipped",
+                    target.label,
+                ));
+                continue;
+            }
+            let due = Due {
                 target,
-                &index,
-                cutoff_us,
-                max_deletions,
-                oracle,
-                commit,
-                result,
-            );
-            continue;
+                cutoff_us: now_us - (target.duration_secs as i64 * 1_000_000),
+            };
+            // A target with a ready index on its anchor reads its candidates
+            // there and leaves the shard alone.
+            match target
+                .indexes
+                .anchor_index(&target.label, &target.anchor_field)
+            {
+                Some(index) => self.reap_through_index(due, &index),
+                None => by_label.entry(target.label_id).or_default().push(due),
+            }
         }
-        by_label
-            .entry(target.label_id)
-            .or_default()
-            .push((target, cutoff_us));
-    }
-    if by_label.is_empty() {
-        return;
+        if by_label.is_empty() {
+            return;
+        }
+        let prefix = LocalNodeStore.shard_scan_prefix(self.shard_id);
+        self.reap_pages(|pass, txn, after| {
+            pass.stage_shard_page(txn, &by_label, &prefix, after)
+                .map(Some)
+        });
     }
 
-    // The shard is read a page at a time, each page in a transaction of its
-    // own. A page that meets a concurrent change (a renewal of a record it
-    // reaps, an edge attached to a node it deletes) is refused at commit and
-    // read again on a fresh view, where the renewed record is no longer
-    // expired.
-    let nodes = LocalNodeStore;
-    let prefix = nodes.shard_scan_prefix(shard_id);
-    let mut start_after: Option<Vec<u8>> = None;
-    let mut retries = 0u32;
-    'pages: while result.total_deletions() < max_deletions {
-        let mut txn = match oracle {
-            Some(oracle) => Transaction::begin(engine, Some(oracle), oracle.next()),
-            None => Transaction::new(engine, None, Timestamp::ZERO, None),
-        };
-        let page = match nodes.prefix_scan_paged_tracked(
-            &mut txn,
-            &prefix,
-            start_after.as_deref(),
-            PAGE,
-        ) {
-            Ok(page) => page,
-            Err(e) => {
-                result.errors.push(format!("node scan error: {e}"));
-                break;
-            }
-        };
+    /// Reap the target of `due` from the candidates its ready anchor `index`
+    /// holds below the cutoff, in anchor order. The index only proposes: each
+    /// candidate is read and decided on its record as the page's view holds
+    /// it, and the page commits conditioned on those versions, as a shard
+    /// page does.
+    fn reap_through_index(&mut self, due: Due<'_>, index: &super::IndexDefinition) {
+        use coordinode_modality::{IndexStore as _, LocalIndexStore};
 
-        // Listed per page, after the page's view was taken: an edge of a type
-        // created since the pass began is one this page must find. Read at or
-        // after the view, the list holds every type the view can hold.
-        let edge_types = match list_edge_types(engine) {
-            Ok(types) => types,
+        // While a change of what a type implies keeps the label's carriers in
+        // parts, the members in force stand in the parts that interpretation
+        // reads as well as in the index's own entries. A member a fold moves
+        // during the pass is reaped by the next one.
+        let stored = match LocalIndexStore::new(self.engine).load_definition(index.id) {
+            Ok(stored) => stored,
             Err(e) => {
-                result.errors.push(format!("edge type scan error: {e}"));
-                break;
+                self.result
+                    .errors
+                    .push(format!("label {}: index definition: {e}", due.target.label));
+                return;
             }
         };
-        let budget = max_deletions - result.total_deletions();
-        let mut page_result = ComputedTtlReapResult::default();
+        let scopes = match stored {
+            Some(def) if def.generation == index.generation => def.eligible_scopes(
+                due.target.label_id,
+                coordinode_modality::Interpretation::InForce,
+            ),
+            _ => smallvec::smallvec![index.generation],
+        };
+        for scope in scopes {
+            let scoped = if scope == index.generation {
+                std::borrow::Cow::Borrowed(index)
+            } else {
+                std::borrow::Cow::Owned(index.in_scope(scope))
+            };
+            self.reap_scope(due, &scoped);
+        }
+    }
+
+    /// [`Self::reap_through_index`] over the entries of one key scope of
+    /// `index`. Anchors are kept as timestamps or as integers, so both ranges
+    /// are read; a failure in the first leaves the second to the next pass.
+    fn reap_scope(&mut self, due: Due<'_>, index: &super::IndexDefinition) {
+        let ranges = [
+            (Value::Int(i64::MIN), Value::Int(due.cutoff_us)),
+            (Value::Timestamp(i64::MIN), Value::Timestamp(due.cutoff_us)),
+        ];
+        for (from, to) in &ranges {
+            if !self.reap_pages(|pass, txn, after| {
+                pass.stage_index_page(txn, due, (index, from, to), after)
+            }) {
+                return;
+            }
+        }
+    }
+
+    /// Reap what `stage` reads and stages a page at a time, given the
+    /// transaction of the page and where it resumes, until it has no page
+    /// left or the pass deleted all it may. `false` when a failure, recorded
+    /// in the result, stopped it.
+    ///
+    /// Each page is a transaction of its own. A page that meets a concurrent
+    /// change (a renewal of a record it reaps, an edge attached to a node it
+    /// deletes) is refused at commit and read again on a fresh view, where
+    /// the renewed record is no longer expired.
+    fn reap_pages(
+        &mut self,
+        stage: impl Fn(&Self, &mut Transaction<'a>, Option<&[u8]>) -> Result<Option<StagedPage>, String>,
+    ) -> bool {
+        let mut after: Option<Vec<u8>> = None;
+        let mut retries = 0u32;
+        while self.result.total_deletions() < self.max_deletions {
+            let mut txn = match self.oracle {
+                Some(oracle) => Transaction::begin(self.engine, Some(oracle), oracle.next()),
+                None => Transaction::new(self.engine, None, Timestamp::ZERO, None),
+            };
+            let page = match stage(self, &mut txn, after.as_deref()) {
+                Ok(Some(page)) => page,
+                Ok(None) => break,
+                // The staged work of the page is no longer one decision;
+                // nothing of it is committed.
+                Err(e) => {
+                    self.result.errors.push(e);
+                    return false;
+                }
+            };
+            let outcome = match commit_page(
+                &mut txn,
+                &page.changed,
+                &mut *self.commit,
+                &mut self.result.errors,
+            ) {
+                PageCommit::Done => page.outcome,
+                PageCommit::Retry if retries < MAX_PAGE_RETRIES => {
+                    retries += 1;
+                    continue;
+                }
+                PageCommit::Retry => left_for_next_pass(page.outcome),
+                PageCommit::Abort => return false,
+            };
+            retries = 0;
+            absorb(&mut self.result, outcome);
+            if page.exhausted {
+                break;
+            }
+            after = page.resume;
+        }
+        true
+    }
+
+    /// How many more deletions the pass may make.
+    fn room(&self) -> usize {
+        self.max_deletions - self.result.total_deletions()
+    }
+
+    /// Stage the page of the shard's rows under `prefix` after `after`, each
+    /// row reaped by the targets of the labels it stores.
+    ///
+    /// A record is first read by its labels alone; only one of a label with a
+    /// target is decoded in full, so the cost of the records of other labels
+    /// does not grow with their size or with the number of targets.
+    fn stage_shard_page(
+        &self,
+        txn: &mut Transaction<'_>,
+        by_label: &FxHashMap<LabelId, Vec<Due<'_>>>,
+        prefix: &[u8],
+        after: Option<&[u8]>,
+    ) -> Result<StagedPage, String> {
+        let page = LocalNodeStore
+            .prefix_scan_paged_tracked(txn, prefix, after, PAGE)
+            .map_err(|e| format!("node scan error: {e}"))?;
+        let edge_types = list_edge_types(self.engine)?;
+        let room = self.room();
+        let mut outcome = ComputedTtlReapResult::default();
         let mut changed: Vec<Vec<u8>> = Vec::new();
         for (key, bytes) in &page.rows {
-            if page_result.total_deletions() >= budget {
+            if outcome.total_deletions() >= room {
                 break;
             }
             // Temporal versions are keyed apart, and a record that does not
@@ -658,7 +775,7 @@ fn reap_shard<'a>(
             let Some((_, node_id)) = decode_node_key(key) else {
                 continue;
             };
-            page_result.records_scanned += 1;
+            outcome.records_scanned += 1;
             let Ok(labels) = NodeRecord::labels_from_msgpack(bytes) else {
                 continue;
             };
@@ -668,246 +785,118 @@ fn reap_shard<'a>(
             let Ok(record) = NodeRecord::from_msgpack(bytes) else {
                 continue;
             };
-            page_result.records_decoded += 1;
-            let mut staged = false;
-            'targets: for label in &labels {
-                for (target, cutoff_us) in by_label.get(label).into_iter().flatten() {
-                    let deleted_before = page_result.nodes_deleted;
-                    match stage_expired(
-                        engine,
-                        &mut txn,
-                        shard_id,
-                        target,
-                        node_id,
-                        key,
-                        &record,
-                        *cutoff_us,
-                        &edge_types,
-                        &mut page_result,
-                    ) {
-                        Ok(true) => staged = true,
-                        Ok(false) => {}
-                        Err(e) => {
-                            // The staged work of the page is no longer one
-                            // decision; nothing of it is committed.
-                            result.errors.push(format!(
-                                "label {}: node {}: {e}",
-                                target.label,
-                                node_id.as_raw()
-                            ));
-                            break 'pages;
-                        }
-                    }
-                    // A deleted node has nothing left for another target.
-                    if page_result.nodes_deleted > deleted_before {
-                        break 'targets;
-                    }
-                }
-            }
-            if staged {
+            let candidate = Candidate {
+                node_id,
+                key,
+                record: &record,
+            };
+            let dues = labels.iter().filter_map(|l| by_label.get(l)).flatten();
+            if self.stage_candidate(txn, candidate, dues, &edge_types, &mut outcome)? {
                 changed.push(key.clone());
             }
         }
-
-        match commit_page(&mut txn, &changed, commit, &mut result.errors) {
-            PageCommit::Done => {}
-            PageCommit::Retry => {
-                retries += 1;
-                if retries <= MAX_PAGE_RETRIES {
-                    continue;
-                }
-                page_result = left_for_next_pass(page_result);
-            }
-            PageCommit::Abort => break,
-        }
-        retries = 0;
-        absorb(result, page_result);
-        if page.exhausted {
-            break;
-        }
-        start_after = page.last_key;
+        Ok(StagedPage {
+            changed,
+            outcome,
+            exhausted: page.exhausted,
+            resume: page.last_key,
+        })
     }
-}
 
-/// Reap `target` from the candidates its ready anchor `index` holds below
-/// `cutoff_us`, in anchor order, a page at a time. The index only proposes:
-/// each candidate is read and decided on its record as the page's view holds
-/// it, and the page commits conditioned on those versions, as a shard page
-/// does. Anchors are kept as timestamps or as integers, so both ranges are
-/// read.
-#[allow(clippy::too_many_arguments)]
-fn reap_through_index<'a>(
-    engine: &'a StorageEngine,
-    shard_id: u16,
-    target: &TtlTarget,
-    index: &super::IndexDefinition,
-    cutoff_us: i64,
-    max_deletions: usize,
-    oracle: Option<&'a TimestampOracle>,
-    commit: &mut dyn FnMut(&mut Transaction<'a>) -> Result<(), CommitError>,
-    result: &mut ComputedTtlReapResult,
-) {
-    use coordinode_modality::{IndexStore as _, LocalIndexStore};
+    /// Stage the page of candidates `index` holds with an anchor in
+    /// `[from, to)` after `after`. `None` when there is no page to read.
+    fn stage_index_page(
+        &self,
+        txn: &mut Transaction<'_>,
+        due: Due<'_>,
+        (index, from, to): (&super::IndexDefinition, &Value, &Value),
+        after: Option<&[u8]>,
+    ) -> Result<Option<StagedPage>, String> {
+        use coordinode_modality::{IndexStore as _, LocalIndexStore};
 
-    let store = LocalIndexStore::new(engine);
-    // While a change of what a type implies keeps the label's carriers in
-    // parts, the members in force stand in the parts that interpretation
-    // reads as well as in the index's own entries. A member a fold moves
-    // during the pass is reaped by the next one.
-    let stored = match store.load_definition(index.id) {
-        Ok(stored) => stored,
-        Err(e) => {
-            result
-                .errors
-                .push(format!("label {}: index definition: {e}", target.label));
-            return;
-        }
-    };
-    let scopes = match stored {
-        Some(def) if def.generation == index.generation => def.eligible_scopes(
-            target.label_id,
-            coordinode_modality::Interpretation::InForce,
-        ),
-        _ => smallvec::smallvec![index.generation],
-    };
-    for scope in scopes {
-        let scoped = if scope == index.generation {
-            std::borrow::Cow::Borrowed(index)
-        } else {
-            std::borrow::Cow::Owned(index.in_scope(scope))
+        let label = &due.target.label;
+        let Some(page) = LocalIndexStore::new(self.engine)
+            .scan_entries_in(txn, index, from, to, after, PAGE)
+            .map_err(|e| format!("label {label}: index scan: {e}"))?
+        else {
+            return Ok(None);
         };
-        reap_scope(
-            engine,
-            shard_id,
-            target,
-            &scoped,
-            cutoff_us,
-            max_deletions,
-            oracle,
-            commit,
-            result,
-        );
-    }
-}
-
-/// [`reap_through_index`] over the entries of one key scope of `index`.
-#[allow(clippy::too_many_arguments)]
-fn reap_scope<'a>(
-    engine: &'a StorageEngine,
-    shard_id: u16,
-    target: &TtlTarget,
-    index: &super::IndexDefinition,
-    cutoff_us: i64,
-    max_deletions: usize,
-    oracle: Option<&'a TimestampOracle>,
-    commit: &mut dyn FnMut(&mut Transaction<'a>) -> Result<(), CommitError>,
-    result: &mut ComputedTtlReapResult,
-) {
-    use coordinode_modality::{IndexStore as _, LocalIndexStore};
-
-    let store = LocalIndexStore::new(engine);
-    let nodes = LocalNodeStore;
-    let ranges = [
-        (Value::Int(i64::MIN), Value::Int(cutoff_us)),
-        (Value::Timestamp(i64::MIN), Value::Timestamp(cutoff_us)),
-    ];
-    for (from, to) in &ranges {
-        let mut after: Option<Vec<u8>> = None;
-        let mut retries = 0u32;
-        while result.total_deletions() < max_deletions {
-            let mut txn = match oracle {
-                Some(oracle) => Transaction::begin(engine, Some(oracle), oracle.next()),
-                None => Transaction::new(engine, None, Timestamp::ZERO, None),
-            };
-            let page =
-                match store.scan_entries_in(&mut txn, index, from, to, after.as_deref(), PAGE) {
-                    Ok(Some(page)) => page,
-                    Ok(None) => break,
-                    Err(e) => {
-                        result
-                            .errors
-                            .push(format!("label {}: index scan: {e}", target.label));
-                        return;
-                    }
-                };
-            // The reaper reaps nodes, not single versions of temporal ones.
-            let ids: Vec<NodeId> = page
-                .entries
-                .iter()
-                .filter(|(_, valid_from)| valid_from.is_none())
-                .map(|(id, _)| *id)
-                .collect();
-            let edge_types = match list_edge_types(engine) {
-                Ok(types) => types,
-                Err(e) => {
-                    result.errors.push(format!("edge type scan error: {e}"));
-                    return;
-                }
-            };
-            let records = match nodes.get_many(&txn, shard_id, &ids) {
-                Ok(records) => records,
-                Err(e) => {
-                    result
-                        .errors
-                        .push(format!("label {}: candidate read: {e}", target.label));
-                    return;
-                }
-            };
-            let budget = max_deletions - result.total_deletions();
-            let mut page_result = ComputedTtlReapResult::default();
-            let mut changed: Vec<Vec<u8>> = Vec::new();
-            for (node_id, record) in ids.iter().zip(records) {
-                if page_result.total_deletions() >= budget {
-                    break;
-                }
-                // Gone since the entry was read: nothing to reap.
-                let Some(record) = record else {
-                    continue;
-                };
-                page_result.records_decoded += 1;
-                let key = LocalNodeStore::record_key(shard_id, *node_id);
-                match stage_expired(
-                    engine,
-                    &mut txn,
-                    shard_id,
-                    target,
-                    *node_id,
-                    &key,
-                    &record,
-                    cutoff_us,
-                    &edge_types,
-                    &mut page_result,
-                ) {
-                    Ok(true) => changed.push(key),
-                    Ok(false) => {}
-                    Err(e) => {
-                        result.errors.push(format!(
-                            "label {}: node {}: {e}",
-                            target.label,
-                            node_id.as_raw()
-                        ));
-                        return;
-                    }
-                }
-            }
-            match commit_page(&mut txn, &changed, commit, &mut result.errors) {
-                PageCommit::Done => {}
-                PageCommit::Retry => {
-                    retries += 1;
-                    if retries <= MAX_PAGE_RETRIES {
-                        continue;
-                    }
-                    page_result = left_for_next_pass(page_result);
-                }
-                PageCommit::Abort => return,
-            }
-            retries = 0;
-            absorb(result, page_result);
-            if page.exhausted {
+        // The reaper reaps nodes, not single versions of temporal ones.
+        let ids: Vec<NodeId> = page
+            .entries
+            .iter()
+            .filter(|(_, valid_from)| valid_from.is_none())
+            .map(|(id, _)| *id)
+            .collect();
+        let edge_types = list_edge_types(self.engine)?;
+        let records = LocalNodeStore
+            .get_many(txn, self.shard_id, &ids)
+            .map_err(|e| format!("label {label}: candidate read: {e}"))?;
+        let room = self.room();
+        let mut outcome = ComputedTtlReapResult::default();
+        let mut changed: Vec<Vec<u8>> = Vec::new();
+        for (&node_id, record) in ids.iter().zip(records) {
+            if outcome.total_deletions() >= room {
                 break;
             }
-            after = page.resume;
+            // Gone since the entry was read: nothing to reap.
+            let Some(record) = record else {
+                continue;
+            };
+            let key = LocalNodeStore::record_key(self.shard_id, node_id);
+            let candidate = Candidate {
+                node_id,
+                key: &key,
+                record: &record,
+            };
+            if self.stage_candidate(txn, candidate, [&due], &edge_types, &mut outcome)? {
+                changed.push(key);
+            }
         }
+        Ok(Some(StagedPage {
+            changed,
+            outcome,
+            exhausted: page.exhausted,
+            resume: page.resume,
+        }))
+    }
+
+    /// Stage the cleanup of one decoded record under each of `dues` it has
+    /// expired for. Returns whether anything was staged.
+    fn stage_candidate<'d>(
+        &self,
+        txn: &mut Transaction<'_>,
+        candidate: Candidate<'_>,
+        dues: impl IntoIterator<Item = &'d Due<'d>>,
+        edge_types: &[String],
+        outcome: &mut ComputedTtlReapResult,
+    ) -> Result<bool, String> {
+        outcome.records_decoded += 1;
+        let deleted_before = outcome.nodes_deleted;
+        let mut staged = false;
+        for &due in dues {
+            staged |= stage_expired(
+                self.engine,
+                txn,
+                self.shard_id,
+                due,
+                candidate,
+                edge_types,
+                outcome,
+            )
+            .map_err(|e| {
+                format!(
+                    "label {}: node {}: {e}",
+                    due.target.label,
+                    candidate.node_id.as_raw()
+                )
+            })?;
+            // A deleted node has nothing left for another target.
+            if outcome.nodes_deleted > deleted_before {
+                break;
+            }
+        }
+        Ok(staged)
     }
 }
 
@@ -990,16 +979,16 @@ const MAX_PAGE_RETRIES: u32 = 3;
 /// Stage the cleanup of one record if it is expired, in `txn`. Returns
 /// whether anything was staged; a record kept for a reason the operator
 /// should see adds that reason to `result.errors`.
-#[allow(clippy::too_many_arguments)]
 fn stage_expired(
     engine: &StorageEngine,
     txn: &mut Transaction<'_>,
     shard_id: u16,
-    target: &TtlTarget,
-    node_id: NodeId,
-    key: &[u8],
-    record: &NodeRecord,
-    cutoff_us: i64,
+    Due { target, cutoff_us }: Due<'_>,
+    Candidate {
+        node_id,
+        key,
+        record,
+    }: Candidate<'_>,
     edge_types: &[String],
     result: &mut ComputedTtlReapResult,
 ) -> Result<bool, String> {
@@ -1101,7 +1090,7 @@ fn stage_expired(
         TtlScope::Subtree => {
             // Subtree: delete `target_field` if specified and resolved,
             // otherwise fall back to the anchor field (same as Field scope).
-            // An unresolved `target_field` returned early at reap_label entry.
+            // A target whose `target_field` is unresolved is left out of the pass.
             let (del_field_id, del_field_name) =
                 match (&target.target_field, target.target_field_id) {
                     (Some(tf), Some(field_id)) => {
