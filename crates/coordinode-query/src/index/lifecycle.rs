@@ -1782,12 +1782,14 @@ impl Drop for Seat<'_> {
     }
 }
 
-/// Whether a failed commit met another move, so reading the record again
-/// may let the mover retry.
+/// Whether a failed commit met another move or a new leader's term, so
+/// reading the record again may let the mover retry.
 fn is_contention(e: &CommitError) -> bool {
     matches!(
         e,
-        CommitError::Conflict(_) | CommitError::RevisionMismatch { .. }
+        CommitError::Conflict(_)
+            | CommitError::LeadershipChanged { .. }
+            | CommitError::RevisionMismatch { .. }
     )
 }
 

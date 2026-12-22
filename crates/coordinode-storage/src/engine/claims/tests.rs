@@ -95,7 +95,7 @@ fn a_destroy_waits_for_the_references_to_go() {
 /// released within its wait.
 #[test]
 fn a_waiting_attempt_is_admitted_once_the_conflict_is_released() {
-    let reg = ClaimRegistry::new(64);
+    let reg = Arc::new(ClaimRegistry::new(64));
     let held = reg.reserve_attempt(&bound_on(7)).expect("first attempt");
     std::thread::scope(|s| {
         s.spawn(move || {
@@ -115,7 +115,7 @@ fn a_waiting_attempt_is_admitted_once_the_conflict_is_released() {
 /// holder, as an attempt that does not wait is refused at once.
 #[test]
 fn a_waiting_attempt_is_refused_when_the_conflict_outlives_the_wait() {
-    let reg = ClaimRegistry::new(64);
+    let reg = Arc::new(ClaimRegistry::new(64));
     let _held = reg.reserve_attempt(&bound_on(7)).expect("first attempt");
     let started = std::time::Instant::now();
     let refusal = reg
@@ -124,8 +124,7 @@ fn a_waiting_attempt_is_refused_when_the_conflict_outlives_the_wait() {
             std::time::Instant::now() + std::time::Duration::from_millis(100),
             None,
         )
-        .err()
-        .expect("the conflict is still there");
+        .expect_err("the conflict is still there");
     assert!(started.elapsed() >= std::time::Duration::from_millis(100));
     assert!(
         matches!(*refusal, ClaimRefusal::Incompatible { .. }),

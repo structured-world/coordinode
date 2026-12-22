@@ -194,13 +194,15 @@ async fn a_failed_write_answers_every_queued_append_with_the_error() {
     answer(warm_rx).await.expect("first append durable");
     f.oplog.lock().unwrap().fail_writes();
 
-    let mut told = f
+    let told = f
         .notifier
         .subscribe(ProposalId::from_raw(9), LogReach::Durable);
     let (a, a_rx) = append(2..=2, vec![(ProposalId::from_raw(9), 2)]);
     f.sync.submit(a);
     assert!(answer(a_rx).await.is_err(), "the append is refused");
-    assert!(told.try_recv().is_err(), "no writer hears durable");
+    // A zero timeout still polls once.
+    let heard = tokio::time::timeout(Duration::ZERO, told).await;
+    assert!(!matches!(heard, Ok(Ok(_))), "no writer hears durable");
 
     let (b, b_rx) = append(3..=3, Vec::new());
     f.sync.submit(b);

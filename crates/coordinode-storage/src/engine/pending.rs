@@ -21,10 +21,16 @@
 //! refused, and the loser retries against a state that now contains the
 //! winner.
 //!
+//! A registration lasts until the writes are this store's state or are proven
+//! never to be, not until the caller is answered: a caller may be answered
+//! while the entry is in the log and not applied, or give up on one that still
+//! commits. The hand-over to the log ([`PendingCommits::hand_over`]) keeps it
+//! from there on.
+//!
 //! The table is leader-local and in memory: a registration stands for a commit
-//! this process is running, and a commit this process is no longer running
-//! needs no registration. Durable protection for work that has reached a
-//! promise is the prepared-participant mechanism, with its own lifetime.
+//! this process is running or handed to the log, and a commit it is no longer
+//! running needs no registration. Durable protection for work that has reached
+//! a promise is the prepared-participant mechanism, with its own lifetime.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -34,10 +40,12 @@ use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
 use parking_lot::{Condvar, Mutex};
+use smallvec::SmallVec;
 
 use coordinode_core::budget::{BudgetStop, QueryBudget};
 use coordinode_core::txn::proposal::ProposalId;
 
+use crate::engine::claims::Reservation;
 use crate::engine::scope::{NamespaceId, TreeId};
 
 /// A key a commit writes or conditions on, with the tree it lives in: keys
@@ -173,6 +181,9 @@ struct Admitted {
     /// after the condition was checked; two commits that only condition on
     /// the same key leave it where both found it, so they do not collide.
     guards: Vec<TreeKey>,
+    /// The conditions it reserved, once its write is sealed into a proposal:
+    /// they protect what its keys do, for as long.
+    claims: Option<Reservation>,
 }
 
 /// The registered commits holding one key, by identity.
@@ -259,10 +270,10 @@ struct Table {
     max_released: u64,
     /// How many timestamps were withdrawn, for a waiter on the next one.
     withdrawals: u64,
-    /// The tasks waiting without a thread for a commit to finish
-    /// ([`CompleteAt`]), each under its wait's own number and only while that
-    /// wait lives: as many as the waits in progress. Woken with the threads
-    /// that wait for one.
+    /// The tasks waiting without a thread for a commit to finish or a term
+    /// to begin applying ([`PendingWait`]), each under its wait's own number
+    /// and only while that wait lives: as many as the waits in progress.
+    /// Woken with the threads that wait for one.
     wakers: HashMap<u64, Waker>,
 }
 
@@ -275,17 +286,75 @@ struct SealedProposal {
     appended: Option<Leadership>,
     /// Whether this member applied it.
     applied: bool,
+    /// The term its commit was decided in ([`Admission::seal`]); `None` for a
+    /// proposal carrying no commit, or one decided against nothing.
+    decided_in: Option<u64>,
+    /// How many hand-overs of it to the log have no outcome yet
+    /// ([`PendingCommits::hand_over`]).
+    handed: u32,
+    /// The commit registrations sealed into it whose callers are gone while
+    /// it can still apply: released when it applies here, or when its last
+    /// hand-over ends.
+    left: SmallVec<[u64; 1]>,
 }
 
+/// Registrations taken out of the table, to drop once it is unlocked: a
+/// reservation wakes its own waiters. One proposal carries one commit, so
+/// one fits without an allocation.
+type Released = SmallVec<[Admitted; 1]>;
+
 impl Table {
-    /// Seal registration `id` into `proposal`.
-    fn seal(&mut self, id: u64, proposal: ProposalId) {
-        match self.sealed.insert(id, proposal) {
-            Some(was) if was == proposal => return,
-            Some(was) => self.release_seal(was),
-            None => {}
+    /// Remove commit registration `id` and count it withdrawn; the removed
+    /// registration, whose reservation the caller drops once the table is
+    /// unlocked. `None` when it was released before.
+    fn release(&mut self, id: u64) -> Option<Admitted> {
+        self.unseal(id);
+        let admitted = self.admitted.remove(&id)?;
+        self.unindex(id, &admitted);
+        self.max_released = self.max_released.max(admitted.commit_ts);
+        self.withdrawals += 1;
+        Some(admitted)
+    }
+
+    /// Whether commit registration `id` stays past its caller: its proposal
+    /// was handed to the log, where it can still apply, and has not applied
+    /// here. Recorded as left to that proposal.
+    fn leave_to_log(&mut self, id: u64) -> bool {
+        if !self.admitted.contains_key(&id) {
+            return false;
         }
-        self.proposals.entry(proposal).or_default().registrations += 1;
+        let Some(sealing) = self
+            .sealed
+            .get(&id)
+            .and_then(|proposal| self.proposals.get_mut(proposal))
+        else {
+            return false;
+        };
+        let stays = sealing.handed > 0 && !sealing.applied;
+        if stays {
+            sealing.left.push(id);
+        }
+        stays
+    }
+
+    /// Release the registrations `left` to a proposal.
+    fn release_left(&mut self, left: SmallVec<[u64; 1]>, released: &mut Released) {
+        released.extend(left.into_iter().filter_map(|id| self.release(id)));
+    }
+
+    /// Seal registration `id` into `proposal`; what is kept of that proposal.
+    fn seal(&mut self, id: u64, proposal: ProposalId) -> &mut SealedProposal {
+        let was = self.sealed.insert(id, proposal);
+        if let Some(was) = was
+            && was != proposal
+        {
+            self.release_seal(was);
+        }
+        let sealing = self.proposals.entry(proposal).or_default();
+        if was != Some(proposal) {
+            sealing.registrations += 1;
+        }
+        sealing
     }
 
     /// End registration `id`'s seal, if it has one.
@@ -312,6 +381,16 @@ impl Table {
         self.proposals
             .get(proposal)
             .is_some_and(|sealing| sealing.appended == Some(leading))
+    }
+
+    /// Whether any of `proposals` carries a commit decided in a term other
+    /// than `term` and not applied here.
+    fn any_decided_outside(&self, proposals: &[ProposalId], term: u64) -> bool {
+        proposals.iter().any(|proposal| {
+            self.proposals.get(proposal).is_some_and(|sealing| {
+                !sealing.applied && sealing.decided_in.is_some_and(|decided| decided != term)
+            })
+        })
     }
 }
 
@@ -340,6 +419,9 @@ pub struct PendingCommits {
     /// durable view and the GC watermark stay below it. The journal lowers it
     /// before an entry is applied and raises it after a sync.
     durable_ceiling: std::sync::atomic::AtomicU64,
+    /// The term of the last entry of the group's log applied here
+    /// ([`Self::note_term`]); 0, in which no member leads, before any was.
+    applied_term: std::sync::atomic::AtomicU64,
 }
 
 /// Why a wait for the commits a scan waits for ended before they finished
@@ -395,7 +477,33 @@ impl PendingCommits {
             finished: Condvar::new(),
             max_in_flight,
             durable_ceiling: std::sync::atomic::AtomicU64::new(u64::MAX),
+            applied_term: std::sync::atomic::AtomicU64::new(0),
         }
+    }
+
+    /// Record that an entry of `term` is about to apply here, every entry of
+    /// an earlier term that will ever commit having applied. Called by the
+    /// one task that applies.
+    pub fn note_term(&self, term: u64) {
+        use std::sync::atomic::Ordering;
+        // Written once per term: every attempt reads it as it opens, and a
+        // store per entry would take the line from them each time.
+        if self.applied_term.load(Ordering::Relaxed) != term {
+            // Released after those entries' effects, so whoever reads the
+            // term finds them. Stored before the table is locked to take the
+            // wakers, as the durable ceiling is.
+            self.applied_term.store(term, Ordering::Release);
+            self.wake_all(self.inner.lock());
+        }
+    }
+
+    /// The term whose predecessors' entries are all in the state read from
+    /// here on. A commit decided against that state holds for the log only
+    /// while a member leads in this very term: before a later one, another
+    /// leader may write what the decision did not see, and under a timestamp
+    /// below its view when that leader's clock is behind.
+    pub fn applied_term(&self) -> u64 {
+        self.applied_term.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// See the field: the first commit timestamp a durable view excludes.
@@ -581,25 +689,28 @@ impl PendingCommits {
     /// no thread while it waits: ready once no commit that view can see at or
     /// below `ts` is in flight. Woken by the commits that finish, as the
     /// threads waiting for one are; its caller bounds the wait.
-    pub fn complete_at(self: &Arc<Self>, ts: u64, scope: ViewScope) -> CompleteAt {
-        CompleteAt {
-            pending: Arc::clone(self),
-            ts,
-            scope,
-            durable: false,
-            registered: None,
-        }
+    pub fn complete_at(self: &Arc<Self>, ts: u64, scope: ViewScope) -> PendingWait {
+        self.wait_until(Until::Complete { ts, scope })
     }
 
     /// [`Self::complete_at`] for a view that holds only durable effects:
     /// ready once, besides, every journal entry at or below `ts` is synced.
     /// Woken by the commits that finish and by the journal's syncs.
-    pub fn durable_at(self: &Arc<Self>, ts: u64, scope: ViewScope) -> CompleteAt {
-        CompleteAt {
+    pub fn durable_at(self: &Arc<Self>, ts: u64, scope: ViewScope) -> PendingWait {
+        self.wait_until(Until::Durable { ts, scope })
+    }
+
+    /// Ready once [`Self::applied_term`] is `term` or later: a view chosen
+    /// from then on holds all that the leaders before `term` committed.
+    /// Holds no thread while it waits; its caller bounds the wait.
+    pub fn term_applied(self: &Arc<Self>, term: u64) -> PendingWait {
+        self.wait_until(Until::TermApplied(term))
+    }
+
+    fn wait_until(self: &Arc<Self>, until: Until) -> PendingWait {
+        PendingWait {
             pending: Arc::clone(self),
-            ts,
-            scope,
-            durable: true,
+            until,
             registered: None,
         }
     }
@@ -703,6 +814,7 @@ impl PendingCommits {
             footprint,
             scope,
             guards,
+            claims: None,
         };
         match wait {
             AdmissionWait::Refuse => {
@@ -927,6 +1039,7 @@ impl PendingCommits {
                 footprint: candidate.footprint,
                 scope: candidate.scope.clone(),
                 guards: candidate.guards.clone(),
+                claims: None,
             },
         );
         id
@@ -1125,6 +1238,7 @@ impl PendingCommits {
                 pending: Arc::clone(self),
                 id,
                 local: false,
+                handed: None,
             },
         )
     }
@@ -1139,21 +1253,33 @@ impl PendingCommits {
         (commit_ts, held)
     }
 
-    /// Hold `commit_ts` as not yet logged past the hold the caller has on it
-    /// now (an [`Admission`] or another [`Unlogged`]): a commit applied
-    /// locally whose entry reaches the log later, or an entry handed to the
-    /// log from another task. Taking it while that hold stands leaves no
-    /// moment in which a bound can pass over it.
-    pub fn hold(self: &Arc<Self>, commit_ts: u64) -> Unlogged {
+    /// Hand `proposal`, writing at `commit_ts`, over to the log: taken before
+    /// the log is given its entry, while the caller still holds the timestamp
+    /// (an [`Admission`] or another [`Unlogged`]), so no bound passes over it
+    /// in between. Dropped only once the hand-over has an outcome: the entry
+    /// applied here, or the log refused it or gave it up.
+    ///
+    /// Until then the commits sealed into the proposal keep their keys and
+    /// their reserved conditions, whether their callers were answered or gave
+    /// up: the entry can still apply. They are let go when it applies here
+    /// ([`Self::mark_applied`]) or when its last hand-over ends without
+    /// that. An entry the log gave up to another leader's may still commit
+    /// there: that leader's log answers for it, no longer this table.
+    #[must_use = "the hand-over holds its commits' keys until it drops"]
+    pub fn hand_over(self: &Arc<Self>, proposal: ProposalId, commit_ts: u64) -> Unlogged {
         let mut table = self.inner.lock();
         let id = self
             .next_id
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         table.unlogged.insert(id, commit_ts);
+        // A retry hands over the same proposal: its entry may close this
+        // hold as it closes the caller's.
+        table.seal(id, proposal).handed += 1;
         Unlogged {
             pending: Arc::clone(self),
             id,
             local: false,
+            handed: Some(proposal),
         }
     }
 
@@ -1167,7 +1293,20 @@ impl PendingCommits {
     /// clock cannot pass a timestamp between its allocation and its
     /// registration.
     pub fn stamp_closed_below(&self, read_clock: impl FnOnce() -> u64) -> u64 {
-        self.stamp_closed_below_sealing(&mut [], None, read_clock)
+        Self::raise_closed(&mut self.inner.lock(), &[], None, read_clock)
+    }
+
+    /// The bound an entry carrying `sealed`, sorted by id, takes now,
+    /// recorded in `table` as handed out.
+    fn raise_closed(
+        table: &mut Table,
+        sealed: &[ProposalId],
+        leading: Option<Leadership>,
+        read_clock: impl FnOnce() -> u64,
+    ) -> u64 {
+        let bound = Self::closed_below_except(table, read_clock(), sealed, leading);
+        table.last_closed = table.last_closed.max(bound);
+        bound
     }
 
     /// Record that each proposal was appended to this member's log under
@@ -1201,6 +1340,11 @@ impl PendingCommits {
     /// entry's bound, and every overlap check, still sees it until it is
     /// withdrawn.
     ///
+    /// `None`, with nothing recorded, when one of them carries a commit not
+    /// applied here that was decided in a term other than `leading`'s
+    /// ([`Self::applied_term`]): the entry must not be appended. A commit
+    /// applied here can only settle to what it made.
+    ///
     /// `sealed` is sorted in place, so each registration is checked against
     /// a batch entry's proposals by search rather than by a scan of them.
     pub fn stamp_closed_below_sealing(
@@ -1208,13 +1352,19 @@ impl PendingCommits {
         sealed: &mut [ProposalId],
         leading: Option<Leadership>,
         read_clock: impl FnOnce() -> u64,
-    ) -> u64 {
+    ) -> Option<u64> {
         sealed.sort_unstable_by_key(|p| p.as_raw());
         let mut table = self.inner.lock();
-        let latest = read_clock();
-        let bound = Self::closed_below_except(&table, latest, sealed, leading);
-        table.last_closed = table.last_closed.max(bound);
-        bound
+        if leading.is_some_and(|leading| table.any_decided_outside(sealed, leading.term)) {
+            return None;
+        }
+        Some(Self::raise_closed(&mut table, sealed, leading, read_clock))
+    }
+
+    /// Whether any of `proposals` carries a commit
+    /// [`Self::stamp_closed_below_sealing`] refuses to a leader in `term`.
+    pub fn any_decided_outside(&self, proposals: &[ProposalId], term: u64) -> bool {
+        self.inner.lock().any_decided_outside(proposals, term)
     }
 
     /// The bound a closing entry stamped under `leading` would carry now,
@@ -1280,17 +1430,21 @@ impl PendingCommits {
         held.unwrap_or(latest + 1)
     }
 
+    /// The caller of commit registration `id` is done with it: released,
+    /// unless its proposal is in the log's hands and can still apply.
     fn withdraw(&self, id: u64) {
         let mut table = self.inner.lock();
-        table.unseal(id);
+        if table.leave_to_log(id) {
+            return;
+        }
         // One already landed ([`Self::land_sealed`]) changes nothing a waiter
         // waits on: no one is woken for it.
-        if let Some(admitted) = table.admitted.remove(&id) {
-            table.unindex(id, &admitted);
-            table.max_released = table.max_released.max(admitted.commit_ts);
-            table.withdrawals += 1;
+        let released = table.release(id);
+        if released.is_some() {
             self.wake_all(table);
         }
+        // Its reserved conditions wake their own waiters: after the table.
+        drop(released);
     }
 
     /// Whether a commit admitted or not yet logged below `ts` still holds the
@@ -1311,8 +1465,12 @@ impl PendingCommits {
 
     /// Record that each proposal of `applied` was applied here. Only a
     /// proposal something is sealed into keeps the mark, and only while it
-    /// is (see [`Self::settles_where_it_landed`]).
+    /// is (see [`Self::settles_where_it_landed`]). The commits left to it by
+    /// their callers ([`Self::hand_over`]) are released: their writes are
+    /// this store's state now.
     pub fn mark_applied(&self, applied: impl IntoIterator<Item = ProposalId>) {
+        // Declared before the table, so it is dropped after it is unlocked.
+        let mut released = Released::new();
         let mut table = self.inner.lock();
         if table.proposals.is_empty() {
             return;
@@ -1320,7 +1478,12 @@ impl PendingCommits {
         for proposal in applied {
             if let Some(sealing) = table.proposals.get_mut(&proposal) {
                 sealing.applied = true;
+                let left = std::mem::take(&mut sealing.left);
+                table.release_left(left, &mut released);
             }
+        }
+        if !released.is_empty() {
+            self.wake_all(table);
         }
     }
 
@@ -1339,11 +1502,27 @@ impl PendingCommits {
             .is_some_and(|sealing| sealing.applied || sealing.appended == Some(leading))
     }
 
-    /// Seal registration `id` into `proposal`, if it is still registered.
+    /// Seal the not-yet-logged hold `id` into `proposal`, if it still stands.
     fn seal(&self, id: u64, proposal: ProposalId) {
         let mut table = self.inner.lock();
-        if table.admitted.contains_key(&id) || table.unlogged.contains_key(&id) {
+        if table.unlogged.contains_key(&id) {
             table.seal(id, proposal);
+        }
+    }
+
+    /// [`Self::seal`] for a commit decided in the term `decided_in`, whose
+    /// registration takes over `claims`.
+    fn seal_commit(
+        &self,
+        id: u64,
+        proposal: ProposalId,
+        claims: Option<Reservation>,
+        decided_in: Option<u64>,
+    ) {
+        let mut table = self.inner.lock();
+        if let Some(admitted) = table.admitted.get_mut(&id) {
+            admitted.claims = claims;
+            table.seal(id, proposal).decided_in = decided_in;
         }
     }
 
@@ -1362,7 +1541,7 @@ impl PendingCommits {
     /// have every seal keep an index for it.
     pub fn land_sealed(&self, proposal: ProposalId) {
         let mut table = self.inner.lock();
-        let landing: Vec<u64> = table
+        let landing: SmallVec<[u64; 1]> = table
             .sealed
             .iter()
             .filter(|(id, sealed)| **sealed == proposal && table.admitted.contains_key(id))
@@ -1371,15 +1550,11 @@ impl PendingCommits {
         if landing.is_empty() {
             return;
         }
-        for id in landing {
-            table.unseal(id);
-            if let Some(admitted) = table.admitted.remove(&id) {
-                table.unindex(id, &admitted);
-                table.max_released = table.max_released.max(admitted.commit_ts);
-                table.withdrawals += 1;
-            }
-        }
+        let mut released = Released::new();
+        table.release_left(landing, &mut released);
         self.wake_all(table);
+        // Its reserved conditions wake their own waiters: after the table.
+        drop(released);
     }
 
     /// Register a write applied straight to the trees, outside any log, under
@@ -1397,6 +1572,7 @@ impl PendingCommits {
             footprint: Footprint::Unknown,
             scope: Vec::new(),
             guards: Vec::new(),
+            claims: None,
         };
         let commit_ts = candidate.commit_ts;
         let id = self
@@ -1419,9 +1595,22 @@ impl PendingCommits {
 
     /// Release an unlogged timestamp. One whose entry went to the log counts
     /// toward a closing entry; a `local` one never reaches the log, so only
-    /// stops holding the bound.
-    fn withdraw_unlogged(&self, id: u64, local: bool) {
+    /// stops holding the bound. The end of the last hand-over of `handed`
+    /// releases the commits left to it.
+    fn withdraw_unlogged(&self, id: u64, local: bool, handed: Option<ProposalId>) {
+        // Declared before the table, so it is dropped after it is unlocked.
+        let mut released = Released::new();
         let mut table = self.inner.lock();
+        if let Some(proposal) = handed
+            && let Some(sealing) = table.proposals.get_mut(&proposal)
+        {
+            // Counted up once by the hand-over that ends here.
+            sealing.handed -= 1;
+            if sealing.handed == 0 {
+                let left = std::mem::take(&mut sealing.left);
+                table.release_left(left, &mut released);
+            }
+        }
         table.unseal(id);
         if let Some(commit_ts) = table.unlogged.remove(&id)
             && !local
@@ -1433,31 +1622,39 @@ impl PendingCommits {
     }
 }
 
-/// The wait of [`PendingCommits::complete_at`] and
-/// [`PendingCommits::durable_at`]. Its waker is registered under its own
-/// number while it waits, and withdrawn when it is met or dropped.
+/// What a [`PendingWait`] waits for.
+#[derive(Debug, Clone, Copy)]
+enum Until {
+    /// No commit at or below `ts` a view of `scope` can see is in flight.
+    Complete { ts: u64, scope: ViewScope },
+    /// That, and every journal entry at or below `ts` is synced.
+    Durable { ts: u64, scope: ViewScope },
+    /// An entry of this term or a later one reached the apply.
+    TermApplied(u64),
+}
+
+/// The wait of [`PendingCommits::complete_at`],
+/// [`PendingCommits::durable_at`] and [`PendingCommits::term_applied`]. Its
+/// waker is registered under its own number while it waits, and withdrawn
+/// when it is met or dropped.
 #[derive(Debug)]
-pub struct CompleteAt {
+pub struct PendingWait {
     pending: Arc<PendingCommits>,
-    ts: u64,
-    /// The view whose commits it waits for.
-    scope: ViewScope,
-    /// Whether the entries at or below `ts` must be synced too.
-    durable: bool,
+    until: Until,
     /// The number this wait's waker is registered under, once it was.
     registered: Option<u64>,
 }
 
-impl Future for CompleteAt {
+impl Future for PendingWait {
     type Output = ();
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
         let this = self.get_mut();
         let mut table = this.pending.inner.lock();
-        let met = if this.durable {
-            this.pending.durable_met(&table, this.ts, this.scope)
-        } else {
-            PendingCommits::first_at(&table, this.ts, this.scope).is_none()
+        let met = match this.until {
+            Until::Complete { ts, scope } => PendingCommits::first_at(&table, ts, scope).is_none(),
+            Until::Durable { ts, scope } => this.pending.durable_met(&table, ts, scope),
+            Until::TermApplied(term) => this.pending.applied_term() >= term,
         };
         if met {
             if let Some(id) = this.registered.take() {
@@ -1465,10 +1662,10 @@ impl Future for CompleteAt {
             }
             return Poll::Ready(());
         }
-        // Registered under the lock the finishing commit and a raised
-        // durable ceiling take, so their wake cannot fall between this check
-        // and the registration. A wake takes
-        // every registration out, so one may be gone: it is made again.
+        // Registered under the lock the finishing commit, a raised durable
+        // ceiling and a new term take, so their wake cannot fall between this
+        // check and the registration. A wake takes every registration out, so
+        // one may be gone: it is made again.
         let id = *this.registered.get_or_insert_with(|| {
             this.pending
                 .next_id
@@ -1484,7 +1681,7 @@ impl Future for CompleteAt {
     }
 }
 
-impl Drop for CompleteAt {
+impl Drop for PendingWait {
     fn drop(&mut self) {
         if let Some(id) = self.registered {
             self.pending.inner.lock().wakers.remove(&id);
@@ -1500,6 +1697,8 @@ pub struct Unlogged {
     id: u64,
     /// Taken for a write that never goes to the log.
     local: bool,
+    /// The proposal this is a hand-over of ([`PendingCommits::hand_over`]).
+    handed: Option<ProposalId>,
 }
 
 impl Unlogged {
@@ -1514,13 +1713,16 @@ impl Unlogged {
 
 impl Drop for Unlogged {
     fn drop(&mut self) {
-        self.pending.withdraw_unlogged(self.id, self.local);
+        self.pending
+            .withdraw_unlogged(self.id, self.local, self.handed);
     }
 }
 
 /// An admitted commit's registration. Withdraws it on drop, so a commit that
 /// fails after admission holds nothing, and one that succeeds holds nothing
-/// once its writes are the state everyone else validates against.
+/// once its writes are the state everyone else validates against. One whose
+/// proposal is still in the log's hands is left to that hand-over
+/// ([`PendingCommits::hand_over`]).
 #[derive(Debug)]
 pub struct Admission<'p> {
     pending: &'p PendingCommits,
@@ -1531,9 +1733,14 @@ impl Admission<'_> {
     /// Record that this commit's writes travel in `proposal`, sealed: the
     /// entry carrying it may close the bound past it (see
     /// [`PendingCommits::stamp_closed_below_sealing`]). Seal only the
-    /// proposal that carries every write of the commit.
-    pub fn seal(&self, proposal: ProposalId) {
-        self.pending.seal(self.id, proposal);
+    /// proposal that carries every write of the commit. The conditions it
+    /// reserved, `claims`, are released with the registration. `decided_in`
+    /// is the term it was decided in ([`PendingCommits::applied_term`], read
+    /// before any state it depends on): only a leader in that term may append
+    /// it. `None` for a write that depends on no state read.
+    pub fn seal(&self, proposal: ProposalId, claims: Option<Reservation>, decided_in: Option<u64>) {
+        self.pending
+            .seal_commit(self.id, proposal, claims, decided_in);
     }
 }
 

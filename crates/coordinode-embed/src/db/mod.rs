@@ -4,6 +4,7 @@
 //! `replication` module lets an embedding host run a member of a replicated
 //! group and transition an existing local store into that mode.
 
+use std::ops::ControlFlow;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -4135,8 +4136,32 @@ impl Database {
         }
     }
 
+    /// Wait, within `budget`, until an entry of the leader's `term` reached
+    /// the apply here: a view chosen then holds what the leaders before it
+    /// committed.
+    fn await_term_applied(
+        &self,
+        term: u64,
+        budget: &coordinode_core::budget::QueryBudget,
+    ) -> Result<(), DatabaseError> {
+        use coordinode_core::budget::BudgetStop;
+        let left = budget.time_left_nanos().map(Duration::from_nanos);
+        let until = wait_end(left.unwrap_or(UNLIMITED_WAIT), left)?;
+        let applied = self.engine.pending_commits().term_applied(term);
+        match wait_on_events(applied, Some(budget), until) {
+            WaitEnd::Ready => Ok(()),
+            WaitEnd::Cancelled => Err(DatabaseError::Budget(BudgetStop::Cancelled)),
+            WaitEnd::TimedOut => Err(DatabaseError::Budget(BudgetStop::Deadline)),
+        }
+    }
+
     /// Run the statement, again while it is refused at commit for contention
     /// and may run again, until it ran, stopped or failed.
+    ///
+    /// A statement refused only because this member, leading, has not applied
+    /// what the leaders before it committed meets no contention: it waits for
+    /// that and runs again, and the run counts against no limit. Each such
+    /// wait is for a term later than the last, so none repeats.
     fn run_attempts(
         &self,
         run: &StatementRun<'_>,
@@ -4168,7 +4193,15 @@ impl Database {
                     backoff *= 2;
                     attempt += 1;
                 }
-                outcome => return outcome,
+                Ok(ControlFlow::Continue(term)) => {
+                    tracing::debug!(
+                        term,
+                        "auto-commit statement runs again once the leader's term applies here"
+                    );
+                    self.await_term_applied(term, &run.session.budget)?;
+                }
+                Ok(ControlFlow::Break(attempt)) => return Ok(attempt),
+                Err(e) => return Err(e),
             }
         }
     }
@@ -4336,13 +4369,15 @@ impl Database {
     }
 
     /// The transaction an attempt in `txn_mode` runs in: a fresh one at
-    /// `read_ts` for auto-commit, the parked one otherwise. With it, where the
-    /// rest of a stopped statement goes on from.
+    /// `read_ts`, chosen in the group's `term`, for auto-commit, the parked
+    /// one otherwise. With it, where the rest of a stopped statement goes on
+    /// from.
     fn open_transaction(
         &self,
         txn_mode: TxnMode,
         run: &StatementRun<'_>,
         read_ts: Timestamp,
+        term: u64,
     ) -> (
         coordinode_storage::engine::transaction::Transaction<'_>,
         Option<ResumedStep>,
@@ -4366,7 +4401,8 @@ impl Database {
                 )
             }
             TxnMode::AutoCommit => {
-                let mut txn = Transaction::new(&self.engine, Some(&self.oracle), read_ts, None);
+                let mut txn =
+                    Transaction::new_in_term(&self.engine, Some(&self.oracle), read_ts, None, term);
                 if let Some((op, intent)) = run.session.operation {
                     txn.bind_operation(op, intent);
                 }
@@ -4429,16 +4465,21 @@ impl Database {
     }
 
     /// Run the statement's plan once: choose its view, execute, and commit
-    /// unless it belongs to an interactive transaction.
+    /// unless it belongs to an interactive transaction. `Continue` names the
+    /// term this member leads in and has applied nothing of yet, for a
+    /// statement that proposed nothing and may run again once it has.
     fn attempt_statement(
         &self,
         run: &StatementRun<'_>,
         mut txn_mode: TxnMode,
         scan_paging: &mut Option<ScanPaging>,
         read_hold: Option<&mut ReadHold>,
-    ) -> Result<Attempt, DatabaseError> {
+    ) -> Result<ControlFlow<Attempt, u64>, DatabaseError> {
         let &StatementRun { plan, session, .. } = run;
         let aligned = plan.read_consistency.requires_aligned_view();
+        // Before the view: a fresh one can lie past a write another leader
+        // stamped lower and this member has not applied yet.
+        let term = self.engine.pending_commits().applied_term();
         let StatementView {
             read_ts,
             snapshot,
@@ -4460,7 +4501,7 @@ impl Database {
         // An interactive statement runs without committing and hands its
         // transaction back.
         let interactive = matches!(txn_mode, TxnMode::Interactive(_));
-        let (txn, resumed) = self.open_transaction(txn_mode, run, read_ts);
+        let (txn, resumed) = self.open_transaction(txn_mode, run, read_ts, term);
         // Every commit of the statement acts for the transaction's
         // principal, its catalog changes and DDL entries included.
         let actor = txn.actor().cloned();
@@ -4605,7 +4646,7 @@ impl Database {
                 };
                 let state = ctx.txn.take_state();
                 drop(ctx);
-                return Ok(Attempt::Stopped(Box::new(RestState {
+                return Ok(ControlFlow::Break(Attempt::Stopped(Box::new(RestState {
                     state,
                     named_read_ts,
                     valid_now,
@@ -4613,7 +4654,14 @@ impl Database {
                     scan,
                     advised: None,
                     ran_us: start.elapsed().as_micros() as u64,
-                })));
+                }))));
+            }
+            // Only while the term is still to apply: an attempt it overtook
+            // is refused as any contention, and runs again under that limit.
+            Err(ExecutionError::LeadershipChanged { term })
+                if run.reexecutable && self.engine.pending_commits().applied_term() < term =>
+            {
+                return Ok(ControlFlow::Continue(term));
             }
             ran => ran?,
         };
@@ -4642,7 +4690,12 @@ impl Database {
         drop(ctx);
         // Held to here: the statement's whole read.
         drop(retention_hold);
-        Ok(Attempt::Ran(results, write_stats, out_state, duration_us))
+        Ok(ControlFlow::Break(Attempt::Ran(
+            results,
+            write_stats,
+            out_state,
+            duration_us,
+        )))
     }
 
     /// Publish exactly the bindings `bytes` carries (a dictionary written by

@@ -30,7 +30,7 @@ use std::time::Duration;
 use coordinode_core::txn::proposal::ProposalError;
 use coordinode_storage::engine::core::StorageEngine;
 use coordinode_storage::engine::pending::Leadership;
-use openraft::error::{ClientWriteError, RaftError};
+use openraft::error::ClientWriteError;
 use openraft::raft::ClientWriteResponse;
 
 use crate::storage::{CommittedLeaderId, CoordinodeStateMachine, Request, TypeConfig};
@@ -76,26 +76,103 @@ impl StampedUnder {
     /// node that does not lead gets, without appending it: a stamp is never
     /// reused under the next leadership, whose log need not hold what this
     /// one appended.
-    pub(crate) async fn client_write(
+    ///
+    /// `kept` lasts until the log answers for the entry, not until the caller
+    /// stops waiting: a caller that gives up (a timeout, a lost leadership)
+    /// proves nothing about an entry the log may still append and apply.
+    ///
+    /// # Errors
+    ///
+    /// [`ProposalError::NotLeader`] when nothing was appended, and
+    /// [`ProposalError::LeadershipLost`] when the entry may have been: the
+    /// log gave it up to another leader's, which may still commit it, or
+    /// stopped without an answer.
+    pub(crate) async fn client_write<K: Send + 'static>(
         self,
         raft: &RaftInstance,
         request: Request,
-    ) -> Result<ClientWriteResponse<TypeConfig>, RaftError<TypeConfig, ClientWriteError<TypeConfig>>>
-    {
-        let Self(Some(leader)) = self else {
-            return raft.client_write(request).await;
+        kept: K,
+    ) -> Result<ClientWriteResponse<TypeConfig>, ProposalError> {
+        use openraft::async_runtime::watch::WatchReceiver as _;
+
+        let term = match &self.0 {
+            Some(leader) => leader.term,
+            None => raft.metrics().borrow_watched().current_term,
         };
         let (responder, answered) = openraft::impls::ProgressResponder::complete_only();
-        raft.write(request)
-            .with_leader(leader)
-            .responder(responder)
-            .await
-            .map_err(RaftError::Fatal)?;
-        match answered.await {
-            Ok(answer) => answer.map_err(RaftError::APIError),
-            // The core dropped the write unanswered: it stopped.
-            Err(_) => Err(RaftError::Fatal(openraft::errors::Fatal::Stopped)),
+        // Before the write is submitted: from here on the caller may be gone
+        // at any await.
+        let handed = HandedOver {
+            waiting: Some((answered, kept)),
+            runtime: tokio::runtime::Handle::current(),
+        };
+        let write = raft.write(request).responder(responder);
+        let write = match self.0 {
+            Some(leader) => write.with_leader(leader),
+            None => write,
+        };
+        // A core that stopped before it took the write drops the responder,
+        // which is the answer read below.
+        if let Err(stopped) = write.await {
+            tracing::warn!(error = %stopped, "the log stopped before it took an entry");
         }
+        match handed.answer().await {
+            Some(Ok(response)) => Ok(response),
+            Some(Err(ClientWriteError::ForwardToLeader(to))) => Err(ProposalError::NotLeader {
+                leader_id: to.leader_id,
+            }),
+            Some(Err(discarded @ ClientWriteError::LogEntryDiscarded(_))) => {
+                tracing::warn!(error = %discarded, "an appended entry was given up");
+                Err(ProposalError::LeadershipLost { term })
+            }
+            // Refused before it was appended, for what the request asks.
+            Some(Err(refused)) => Err(ProposalError::Raft(refused.to_string())),
+            None => Err(ProposalError::LeadershipLost { term }),
+        }
+    }
+}
+
+/// The log's answer for an entry given to it: applied here, refused, or
+/// given up. The log drops it unanswered only when it stops.
+type Answered = openraft::type_config::alias::OneshotReceiverOf<TypeConfig, WriteResult>;
+
+/// What the log answers for one entry.
+type WriteResult = openraft::raft::ClientWriteResult<TypeConfig>;
+
+/// An entry given to the log and what its caller keeps until the log answers
+/// for it. Dropped before the answer, it waits for it in a task of its own,
+/// which ends with the entry's fate and never outlives the log.
+struct HandedOver<K: Send + 'static> {
+    /// Taken once answered.
+    waiting: Option<(Answered, K)>,
+    runtime: tokio::runtime::Handle,
+}
+
+impl<K: Send + 'static> HandedOver<K> {
+    /// The log's answer, with everything kept let go; `None` when the log
+    /// stopped without one.
+    async fn answer(mut self) -> Option<WriteResult> {
+        let (answered, _) = self.waiting.as_mut()?;
+        let answer = answered.await.ok();
+        drop(self.waiting.take());
+        answer
+    }
+}
+
+impl<K: Send + 'static> Drop for HandedOver<K> {
+    fn drop(&mut self) {
+        let Some((answered, kept)) = self.waiting.take() else {
+            return;
+        };
+        if !core::mem::needs_drop::<K>() {
+            return;
+        }
+        self.runtime.spawn(async move {
+            if answered.await.is_err() {
+                tracing::debug!("the log stopped without answering for an entry");
+            }
+            drop(kept);
+        });
     }
 }
 
@@ -111,6 +188,8 @@ impl StampedUnder {
 /// this node does not lead: an entry left unstamped here would carry no
 /// leadership, so this node leading again could append it below a bound
 /// already handed out, unchecked against it;
+/// [`ProposalError::LeadershipChanged`] when a commit in the request, not
+/// applied here, was decided in another term than the one this node leads in;
 /// [`ProposalError::LeaderNotReady`] when the leader has not applied an
 /// entry of its term within [`LEADER_READY_WAIT`];
 /// [`ProposalError::BelowClosedBound`] when a proposal's timestamp is below
@@ -121,23 +200,24 @@ pub(crate) async fn stamp(
     engine: &StorageEngine,
     request: &mut Request,
 ) -> Result<StampedUnder, ProposalError> {
-    use openraft::async_runtime::watch::WatchReceiver as _;
-
     let Some(oracle) = engine.oracle() else {
         return Ok(StampedUnder::UNSTAMPED);
     };
-    let not_leading = {
-        let metrics = raft.metrics();
-        let current = metrics.borrow_watched();
-        (!current.state.is_leader()).then_some(current.current_leader)
-    };
-    if let Some(leader_id) = not_leading {
-        return Err(ProposalError::NotLeader { leader_id });
-    }
+    let mut sealed: Vec<_> = request.proposals.iter().map(|p| p.id).collect();
     // The leadership that was ready, handed over below as the only one that
     // may append the entry: lost since, the entry is refused, never appended
     // under a later one.
-    let leader = wait_ready(raft).await?;
+    let leader = match leading(raft)? {
+        Leading::Ready(leader) => leader,
+        // A commit not decided in the term this node is getting ready in
+        // will be refused in it: it does not wait for that.
+        Leading::Unready { term }
+            if engine.pending_commits().any_decided_outside(&sealed, term) =>
+        {
+            return Err(ProposalError::LeadershipChanged { term });
+        }
+        Leading::Unready { .. } => wait_ready(raft).await?,
+    };
     let closed = engine.closure_frontier();
     // A proposal below the bound is refused: the bound promised no commit
     // there follows. The exception is one that can only settle to the
@@ -160,12 +240,17 @@ pub(crate) async fn stamp(
     // A member applies every proposal of the entry before its bound, so a
     // commit sealed into one of them may be closed by this very entry; and
     // one sealed into a proposal this leadership appended already is in the
-    // log before it, since only this leadership appends it.
-    let mut sealed: Vec<_> = request.proposals.iter().map(|p| p.id).collect();
-    request.closed_below =
+    // log before it, since only this leadership appends it. A commit decided
+    // in another term did not see what a leader in between wrote: no bound,
+    // and nothing is handed over.
+    let Some(bound) =
         engine
             .pending_commits()
-            .stamp_closed_below_sealing(&mut sealed, Some(leading), || oracle.current().as_raw());
+            .stamp_closed_below_sealing(&mut sealed, Some(leading), || oracle.current().as_raw())
+    else {
+        return Err(ProposalError::LeadershipChanged { term: leader.term });
+    };
+    request.closed_below = bound;
     Ok(StampedUnder(Some(leader)))
 }
 
@@ -174,6 +259,39 @@ pub(crate) fn leadership(leader: &CommittedLeaderId) -> Leadership {
     Leadership {
         term: leader.term,
         node: leader.node_id,
+    }
+}
+
+/// What a node that leads can stamp now.
+enum Leading {
+    /// Every entry, under this leadership.
+    Ready(CommittedLeaderId),
+    /// Nothing yet: it has not applied an entry of its leadership in `term`
+    /// ([`wait_ready`]).
+    Unready { term: u64 },
+}
+
+/// How this node leads, from its latest report.
+///
+/// # Errors
+///
+/// [`ProposalError::NotLeader`], naming the leader this node knows.
+fn leading(raft: &RaftInstance) -> Result<Leading, ProposalError> {
+    use openraft::async_runtime::watch::WatchReceiver as _;
+
+    let metrics = raft.metrics();
+    let current = metrics.borrow_watched();
+    if current.state.is_leader() {
+        Ok(match ready_leadership(&current) {
+            Some(leader) => Leading::Ready(leader),
+            None => Leading::Unready {
+                term: current.current_term,
+            },
+        })
+    } else {
+        Err(ProposalError::NotLeader {
+            leader_id: current.current_leader,
+        })
     }
 }
 
@@ -254,7 +372,7 @@ pub(crate) fn spawn_closer(
             let mut request = Request::closing(0);
             match stamp(&raft, &engine, &mut request).await {
                 Ok(stamped) if request.closed_below > 0 => {
-                    if let Err(e) = stamped.client_write(&raft, request).await {
+                    if let Err(e) = stamped.client_write(&raft, request, ()).await {
                         tracing::debug!(error = %e, "closing entry not appended");
                     }
                 }

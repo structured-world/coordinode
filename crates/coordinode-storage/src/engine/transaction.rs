@@ -86,6 +86,19 @@ pub enum CommitError {
     /// response, and the only commit failure for which that helps.
     #[error("{0}")]
     Conflict(String),
+    /// This member leads in `term`, and the attempt's view was chosen before
+    /// everything the earlier leaders committed had applied here. Nothing was
+    /// proposed. Answered as a conflict; a new attempt gets past it once its
+    /// view is chosen after the term began applying
+    /// ([`PendingCommits::term_applied`](crate::engine::pending::PendingCommits::term_applied)).
+    #[error(
+        "the leadership changed after the transaction's view was taken: this member leads in \
+         term {term}. Nothing was applied; retry the whole transaction."
+    )]
+    LeadershipChanged {
+        /// The term this member leads in.
+        term: u64,
+    },
     /// Underlying storage failure during flush.
     #[error(transparent)]
     Storage(#[from] StorageError),
@@ -304,6 +317,7 @@ fn proposal_err_to_commit(err: ProposalError) -> CommitError {
         e @ (ProposalError::BelowClosedBound { .. } | ProposalError::LeaderNotReady { .. }) => {
             CommitError::Conflict(e.to_string())
         }
+        ProposalError::LeadershipChanged { term } => CommitError::LeadershipChanged { term },
         ProposalError::OutOfSpace {
             path,
             available_bytes,
@@ -500,6 +514,10 @@ pub struct Transaction<'a> {
     /// snapshot but after the reads, so validating from the snapshot alone
     /// would forgive exactly the writes this transaction missed.
     validate_from: Option<StorageSnapshot>,
+    /// The term of the group's log this member's state stood in when the
+    /// attempt began, before it read anything
+    /// ([`crate::engine::pending::PendingCommits::applied_term`]).
+    opened_in: u64,
     /// This transaction's entry among the engine's open transactions, from
     /// creation until its last state drops. `None` only once
     /// [`Self::take_state`] has moved it to the parked state.
@@ -673,6 +691,8 @@ pub struct TransactionState {
     schema_changed: bool,
     snapshot_pin: Option<SnapshotPin>,
     validate_from: Option<StorageSnapshot>,
+    /// Parked: the attempt began once, whatever leads when it goes on.
+    opened_in: u64,
     /// Parked with the rest: the transaction stays open between statements.
     open: Option<OpenTransaction>,
     /// Parked: a table one statement created or dropped commits with the
@@ -839,8 +859,26 @@ impl<'a> Transaction<'a> {
         read_ts: Timestamp,
         snapshot: Option<StorageSnapshot>,
     ) -> Self {
+        let term = engine.pending_commits().applied_term();
+        Self::new_in_term(engine, oracle, read_ts, snapshot, term)
+    }
+
+    /// [`Self::new`] for a caller that chose the view before it opens the
+    /// transaction: `term` is
+    /// [`PendingCommits::applied_term`](crate::engine::pending::PendingCommits::applied_term)
+    /// read before that choice, and the commit holds only under a leader of
+    /// that term. A view every commit below is known to have applied under
+    /// (the closed bound's) needs no such care: no later write lands beneath
+    /// it.
+    pub fn new_in_term(
+        engine: &'a StorageEngine,
+        oracle: Option<&'a TimestampOracle>,
+        read_ts: Timestamp,
+        snapshot: Option<StorageSnapshot>,
+        term: u64,
+    ) -> Self {
         let pin = snapshot.and_then(|s| engine.pin_snapshot_at(s));
-        Self::with_pin(engine, oracle, read_ts, snapshot, pin)
+        Self::with_pin(engine, oracle, read_ts, snapshot, pin, term)
     }
 
     /// Open a transaction at the latest complete state, its snapshot pinned
@@ -852,8 +890,10 @@ impl<'a> Transaction<'a> {
         oracle: Option<&'a TimestampOracle>,
         read_ts: Timestamp,
     ) -> Self {
+        // Before the view: a term that begins between the two is refused.
+        let term = engine.pending_commits().applied_term();
         let (snapshot, pin) = engine.pin_latest_view();
-        Self::with_pin(engine, oracle, read_ts, Some(snapshot), pin)
+        Self::with_pin(engine, oracle, read_ts, Some(snapshot), pin, term)
     }
 
     /// [`Self::begin`] for a scan of one shard's nodes: its view is not held
@@ -867,11 +907,20 @@ impl<'a> Transaction<'a> {
         read_ts: Timestamp,
         scan: crate::engine::pending::NodeScan<'_>,
     ) -> Self {
+        let term = engine.pending_commits().applied_term();
         let (snapshot, pin) = engine.pin_view_for_scan(scan);
         // Chosen under the admission lock below every commit the scan must
         // wait for: the first of those it may have missed is at the snapshot
         // itself.
-        Self::with_pin_validating(engine, oracle, read_ts, Some(snapshot), pin, Some(snapshot))
+        Self::with_pin_validating(
+            engine,
+            oracle,
+            read_ts,
+            Some(snapshot),
+            pin,
+            Some(snapshot),
+            term,
+        )
     }
 
     /// [`Self::begin`] reading a view that holds only durable effects
@@ -884,8 +933,9 @@ impl<'a> Transaction<'a> {
         oracle: Option<&'a TimestampOracle>,
         read_ts: Timestamp,
     ) -> Self {
+        let term = engine.pending_commits().applied_term();
         let (snapshot, pin) = engine.pin_durable_view();
-        Self::with_pin(engine, oracle, read_ts, Some(snapshot), pin)
+        Self::with_pin(engine, oracle, read_ts, Some(snapshot), pin, term)
     }
 
     fn with_pin(
@@ -894,6 +944,7 @@ impl<'a> Transaction<'a> {
         read_ts: Timestamp,
         snapshot: Option<StorageSnapshot>,
         snapshot_pin: Option<SnapshotPin>,
+        opened_in: u64,
     ) -> Self {
         let validate_from = snapshot.map(|s| Self::first_unseen(engine, s));
         Self::with_pin_validating(
@@ -903,6 +954,7 @@ impl<'a> Transaction<'a> {
             snapshot,
             snapshot_pin,
             validate_from,
+            opened_in,
         )
     }
 
@@ -915,6 +967,7 @@ impl<'a> Transaction<'a> {
         snapshot: Option<StorageSnapshot>,
         snapshot_pin: Option<SnapshotPin>,
         validate_from: Option<StorageSnapshot>,
+        opened_in: u64,
     ) -> Self {
         Self {
             engine,
@@ -940,6 +993,7 @@ impl<'a> Transaction<'a> {
             schema_changed: false,
             snapshot_pin,
             validate_from,
+            opened_in,
             open: Some(engine.open_transaction()),
             tree_set: None,
             created_tables: Vec::new(),
@@ -1246,6 +1300,7 @@ impl<'a> Transaction<'a> {
             merge_counter_deltas: self.merge_counter_deltas,
             snapshot_pin: self.snapshot_pin,
             validate_from: self.validate_from,
+            opened_in: self.opened_in,
             open: self.open,
             tree_set: self.tree_set,
             created_tables: self.created_tables,
@@ -1287,6 +1342,7 @@ impl<'a> Transaction<'a> {
             merge_counter_deltas: std::mem::take(&mut self.merge_counter_deltas),
             snapshot_pin: self.snapshot_pin.take(),
             validate_from: self.validate_from,
+            opened_in: self.opened_in,
             open: self.open.take(),
             tree_set: self.tree_set.take(),
             created_tables: std::mem::take(&mut self.created_tables),
@@ -1336,6 +1392,7 @@ impl<'a> Transaction<'a> {
             merge_counter_deltas: state.merge_counter_deltas,
             snapshot_pin: state.snapshot_pin,
             validate_from: state.validate_from,
+            opened_in: state.opened_in,
             open: state.open,
             tree_set: state.tree_set,
             created_tables: state.created_tables,
@@ -3030,7 +3087,7 @@ impl<'a> Transaction<'a> {
         // A statement's commit waits no longer than the statement may.
         let stop = self.write_budget.clone();
         let stop = stop.as_deref();
-        let reservation = self.reserve_conditions(overlap_until, stop)?;
+        let mut reservation = self.reserve_conditions(overlap_until, stop)?;
 
         // The scope this commit is about to write, registered together with
         // the timestamp it will land at and held until its writes are there.
@@ -3151,8 +3208,11 @@ impl<'a> Transaction<'a> {
                 bypass_rate_limiter: crate::engine::footprint::reclaiming(),
             };
             // The proposal carries every write of the commit, so the entry
-            // carrying it may close the bound past it.
-            admission.seal(proposal.id);
+            // carrying it may close the bound past it. The conditions go with
+            // the keys: both protect the writes until they apply. Everything
+            // this attempt read, for its values and for the checks above, it
+            // read since it opened: a leader of a later term refuses it.
+            admission.seal(proposal.id, reservation.take(), Some(self.opened_in));
 
             // The wait is bounded by wtimeout when one is set. Per MongoDB:
             // on timeout the data is NOT rolled back, the proposal may still
@@ -3197,9 +3257,12 @@ impl<'a> Transaction<'a> {
         // validating against committed state and being part of it; holding it
         // through a replication wait would pin every reader's snapshot on this
         // node for as long as the slowest member takes to acknowledge, which
-        // is durability, not visibility. The claims are released at the same
-        // point: held through the fsync below, they refused an attempt that
-        // only had to be judged against the state these writes left.
+        // is durability, not visibility. A concern answered before the entry
+        // applies here leaves both to the hand-over, which releases them when
+        // it does; so does a proposal given up on above. The claims are
+        // released at the same point: held through the fsync below, they
+        // refused an attempt that only had to be judged against the state
+        // these writes left.
         drop(admission);
         drop(reservation);
 
@@ -3372,12 +3435,11 @@ impl<'a> Transaction<'a> {
         &self,
         overlap_until: Option<std::time::Instant>,
         stop: Option<&coordinode_core::budget::QueryBudget>,
-    ) -> Result<Option<crate::engine::claims::Reservation<'a>>, CommitError> {
+    ) -> Result<Option<crate::engine::claims::Reservation>, CommitError> {
         if self.claims.is_empty() {
             return Ok(None);
         }
-        let engine: &'a StorageEngine = self.engine;
-        let registry = engine.claim_registry();
+        let registry = self.engine.claim_registry();
         // A commit that waits for one in flight on its keys waits for one in
         // flight on its claims too: that commit's effect can already be
         // visible while its reservation is still held.

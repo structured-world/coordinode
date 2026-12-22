@@ -1004,6 +1004,10 @@ impl From<ExecutionError> for DatabaseError {
                 transaction: None,
                 message,
             },
+            conflict @ E::LeadershipChanged { .. } => Self::TransactionConflict {
+                transaction: None,
+                message: conflict.to_string(),
+            },
             E::InvariantRefused(reason) => Self::InvariantRefused {
                 transaction: None,
                 reason,

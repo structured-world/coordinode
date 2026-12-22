@@ -3315,6 +3315,154 @@ async fn a_leader_behind_a_primary_reads_bound_waits_for_it_there() {
     assert!(result.is_ok(), "TIMED OUT");
 }
 
+/// Reports that a statement waits for its leader's term to apply.
+struct WaitsForTerm(tokio::sync::mpsc::UnboundedSender<()>);
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for WaitsForTerm {
+    fn on_event(
+        &self,
+        event: &tracing::Event<'_>,
+        _context: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        if event.metadata().target() == "coordinode_embed::db"
+            && event.metadata().fields().field("term").is_some()
+        {
+            // A test that has ended listens no more.
+            self.0.send(()).expect("the test listens");
+        }
+    }
+}
+
+/// A write sent to a member just elected, whose applies have not reached its
+/// own term, waits there for what the leader before it committed and builds
+/// on it: the increment lands once, over a write the member had not applied
+/// when the statement came. While that is held back, the statement ends with
+/// its own deadline or cancellation and writes nothing.
+/// Bug prevented: the statement ran again at once until its runs were spent,
+/// each on the same stale view, and was refused as a conflict nobody caused.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_on_a_leader_yet_to_apply_its_term_waits_for_it() {
+    use coordinode_core::budget::BudgetStop;
+    use coordinode_embed::db::StatementOptions;
+    use tracing_subscriber::layer::SubscriberExt as _;
+
+    const INCREMENT: &str = "MATCH (n:Item {k: 1}) SET n.v = n.v + 1";
+    let value = |member: &ReplicatedDatabase| {
+        member
+            .database()
+            .read()
+            .execute_cypher_shared(
+                "MATCH (n:Item {k: 1}) RETURN n.v AS v",
+                None,
+                None,
+                None,
+                None,
+            )
+            .ok()
+            .and_then(|read| read.rows.first().and_then(|row| row.get("v").cloned()))
+    };
+    let result = tokio::time::timeout(TEST_TIMEOUT, async {
+        let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+        let (members, _ports) = group(&dirs, None).await;
+        followers_reach_the_leader(&members).await;
+        members[0]
+            .execute(Statement::new("CREATE (:Item {k: 1, v: 1})"))
+            .await
+            .expect("the node");
+        for member in &members {
+            wait_until("every member holds the node", || {
+                value(member) == Some(Value::Int(1))
+            })
+            .await;
+        }
+
+        // Stopped at an entry of the present leader, so none of the next
+        // term's applies there. Both writes commit on the other two.
+        let next = &members[1];
+        let node = next.member().node();
+        let (reached, release) = node.pause_apply_at(node.applied_index() + 1);
+        for write in [
+            "MATCH (n:Item {k: 1}) SET n.v = 4",
+            "MATCH (n:Item {k: 1}) SET n.v = 5",
+        ] {
+            members[0]
+                .execute(Statement::new(write))
+                .await
+                .expect("a write of the first leader");
+        }
+        reached.await.expect("the applies stopped");
+        members[0]
+            .transfer_leadership(2)
+            .await
+            .expect("hand the lead over");
+        wait_until("the next member leads", || next.leader() == Some(2)).await;
+        let pending = Arc::clone(next.member().engine().pending_commits());
+        assert!(
+            pending.applied_term() < node.current_term(),
+            "nothing of the new term applied there"
+        );
+
+        // Runs the increment there; the receiver hears once it waits.
+        let increment = |options: StatementOptions| {
+            let database = Arc::clone(next.database());
+            let (waits, waiting) = tokio::sync::mpsc::unbounded_channel();
+            let running = tokio::task::spawn_blocking(move || {
+                let subscriber = tracing_subscriber::registry().with(WaitsForTerm(waits));
+                tracing::subscriber::with_default(subscriber, || {
+                    database
+                        .read()
+                        .execute_cypher_shared_with(INCREMENT, None, None, &options)
+                        .map(drop)
+                })
+            });
+            (running, waiting)
+        };
+
+        let (timed, _waiting) = increment(StatementOptions {
+            deadline: Some(Instant::now() + Duration::from_secs(1)),
+            ..StatementOptions::default()
+        });
+        let timed = timed.await.expect("join");
+        assert!(
+            matches!(timed, Err(DatabaseError::Budget(BudgetStop::Deadline))),
+            "the statement ends with its own deadline: {timed:?}"
+        );
+
+        let cancel = CancelFlag::new();
+        let (cancelled, mut waiting) = increment(StatementOptions {
+            cancel: Some(cancel.clone()),
+            ..StatementOptions::default()
+        });
+        waiting.recv().await.expect("the statement waits");
+        cancel.cancel();
+        let cancelled = cancelled.await.expect("join");
+        assert!(
+            matches!(cancelled, Err(DatabaseError::Budget(BudgetStop::Cancelled))),
+            "the statement ends with its cancellation: {cancelled:?}"
+        );
+
+        let (landed, mut waiting) = increment(StatementOptions::default());
+        waiting.recv().await.expect("the statement waits");
+        assert!(!landed.is_finished(), "nothing it waits for has come");
+        drop(release);
+        landed
+            .await
+            .expect("join")
+            .expect("the statement runs once the term applies");
+        for member in &members {
+            wait_until("one increment over the last write, everywhere", || {
+                value(member) == Some(Value::Int(6))
+            })
+            .await;
+        }
+        for m in members.into_iter().rev() {
+            m.shutdown().await.unwrap();
+        }
+    })
+    .await;
+    assert!(result.is_ok(), "TIMED OUT");
+}
+
 /// While one namespace is held on the leader (a commit in flight in it that
 /// never lands, and the opening of its trees) and a member is cut off,
 /// another namespace of the same group works as usual before the member

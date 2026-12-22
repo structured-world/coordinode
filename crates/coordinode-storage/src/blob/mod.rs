@@ -1002,7 +1002,9 @@ impl BlobStore {
         loop {
             match attempt(self) {
                 Err(BlobError::Commit(
-                    e @ (CommitError::Conflict(_) | CommitError::RevisionMismatch { .. }),
+                    e @ (CommitError::Conflict(_)
+                    | CommitError::LeadershipChanged { .. }
+                    | CommitError::RevisionMismatch { .. }),
                 )) => {
                     if std::time::Instant::now() + backoff >= deadline {
                         return Err(BlobError::Contended {

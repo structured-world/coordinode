@@ -300,10 +300,10 @@ fn attempt(
     match ctx.mvcc_flush() {
         Ok(_) => Ok(Attempt::Committed),
         Err(ExecutionError::UniqueViolation { .. }) => Ok(Attempt::Taken),
-        Err(ExecutionError::Conflict(_)) => {
+        Err(ExecutionError::Conflict(_) | ExecutionError::LeadershipChanged { .. }) => {
             // A cancellation or a takeover moved the build record; anything
-            // else that conflicted changed the node, which the page reads
-            // again.
+            // else that conflicted changed the node, or began a leader's
+            // term, and the page reads again.
             let still_ours = store.load_build(build.generation)?.is_some_and(|(r, _)| {
                 r.state
                     == BuildState::Running {

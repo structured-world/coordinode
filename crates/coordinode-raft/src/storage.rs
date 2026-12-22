@@ -764,7 +764,8 @@ fn replay_entry_proposals(
 pub struct AppendNotifier {
     waiters: Mutex<HashMap<coordinode_core::txn::proposal::ProposalId, Waiter>>,
     /// Waiters subscribed for [`LogReach::Written`], so an append with none
-    /// skips the lookup. Counts registrations, so it can only overstate.
+    /// skips the lookup. Raised before a waiter is registered and lowered
+    /// after it is gone, so it never understates.
     written: std::sync::atomic::AtomicUsize,
 }
 
@@ -782,24 +783,99 @@ struct Waiter {
     reach: LogReach,
 }
 
+/// The wait [`AppendNotifier::subscribe`] returns: resolves to the log index
+/// of the proposal. Dropped before the append answered it, it takes its
+/// registration with it, so a proposal that never reaches the log leaves
+/// nothing behind.
+pub struct AppendWait<'n> {
+    notifier: &'n AppendNotifier,
+    id: coordinode_core::txn::proposal::ProposalId,
+    rx: tokio::sync::oneshot::Receiver<u64>,
+    /// The registration is gone: the wait resolved.
+    settled: bool,
+}
+
+impl std::future::Future for AppendWait<'_> {
+    type Output = Result<u64, tokio::sync::oneshot::error::RecvError>;
+
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        let answered = std::pin::Pin::new(&mut self.rx).poll(cx);
+        self.settled = answered.is_ready();
+        answered
+    }
+}
+
+impl Drop for AppendWait<'_> {
+    fn drop(&mut self) {
+        // An answer that arrived unread took the registration too, as every
+        // append does that commits before its waiter is polled: the lock is
+        // taken only for a registration still standing.
+        self.rx.close();
+        if !self.settled && self.rx.try_recv().is_err() {
+            self.notifier.abandon(self.id);
+        }
+    }
+}
+
 impl AppendNotifier {
     /// Wait for `id` to reach this member's log as far as `reach`; resolves
     /// to its log index. Subscribe before submitting the proposal, or the
-    /// append may fire first and the receiver never resolves.
+    /// append may fire first and the wait never resolves. A proposal has one
+    /// waiter: a later one takes the place of the one before.
     pub fn subscribe(
         &self,
         id: coordinode_core::txn::proposal::ProposalId,
         reach: LogReach,
-    ) -> tokio::sync::oneshot::Receiver<u64> {
+    ) -> AppendWait<'_> {
         let (tx, rx) = tokio::sync::oneshot::channel();
         if let Ok(mut waiters) = self.waiters.lock() {
             if reach == LogReach::Written {
                 self.written
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
-            waiters.insert(id, Waiter { tx, reach });
+            if let Some(replaced) = waiters.insert(id, Waiter { tx, reach }) {
+                self.uncount(&replaced);
+            }
         }
-        rx
+        AppendWait {
+            notifier: self,
+            id,
+            rx,
+            settled: false,
+        }
+    }
+
+    /// `waiter` is no longer registered.
+    fn uncount(&self, waiter: &Waiter) {
+        if waiter.reach == LogReach::Written {
+            self.written
+                .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// Remove the registration of `id` whose wait was dropped. One that took
+    /// its place still has its wait and stays.
+    fn abandon(&self, id: coordinode_core::txn::proposal::ProposalId) {
+        let Ok(mut waiters) = self.waiters.lock() else {
+            return;
+        };
+        if waiters.get(&id).is_some_and(|w| w.tx.is_closed())
+            && let Some(waiter) = waiters.remove(&id)
+        {
+            self.uncount(&waiter);
+        }
+    }
+
+    /// The waiters registered, and how many of them are counted as waiting
+    /// for a write alone.
+    #[cfg(test)]
+    pub(crate) fn registered(&self) -> (usize, usize) {
+        let waiters = self.waiters.lock().map_or(0, |waiters| waiters.len());
+        let written = self.written.load(std::sync::atomic::Ordering::Relaxed);
+        (waiters, written)
     }
 
     /// `proposals` were written to the log: answer the waiters that asked
@@ -820,8 +896,7 @@ impl AppendNotifier {
                 .is_some_and(|w| w.reach == LogReach::Written)
                 && let Some(waiter) = waiters.remove(&id)
             {
-                self.written
-                    .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                self.uncount(&waiter);
                 waiter.answer(index);
             }
         }
@@ -835,10 +910,7 @@ impl AppendNotifier {
             Err(_) => None,
         };
         if let Some(waiter) = waiter {
-            if waiter.reach == LogReach::Written {
-                self.written
-                    .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-            }
+            self.uncount(&waiter);
             waiter.answer(index);
         }
     }
@@ -2552,6 +2624,13 @@ impl CoordinodeStateMachine {
         // Until an entry applies, what the store holds is as of the clock it
         // reopened at.
         let reopened_at = engine.oracle().map_or(0, |o| o.current().as_raw());
+        // A member can lead again in the term it applied last, with nothing
+        // more to apply first.
+        if let Some(applied) = &last_applied {
+            engine
+                .pending_commits()
+                .note_term(applied.committed_leader_id().term);
+        }
 
         Ok(Self {
             engine: crate::engine_hold::EngineHold::new(engine, "state machine"),
@@ -3185,6 +3264,12 @@ impl RaftStateMachine<TypeConfig> for CoordinodeStateMachine {
             let applying = std::time::Instant::now();
             #[cfg(feature = "stage-timing")]
             coordinode_storage::stage_timing::trace::mark(entry.log_id.index, "apply", 0);
+
+            // Before the entry applies, hence before this member can lead in
+            // its term: it leads only once such an entry has applied.
+            self.engine
+                .pending_commits()
+                .note_term(entry.log_id.committed_leader_id().term);
 
             // Membership changes are applied before normal entries (pure metadata,
             // no tree mutations, no crash-consistency concern with ordering).

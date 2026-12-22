@@ -194,10 +194,14 @@ impl RaftProposalPipeline {
     }
 
     /// `proposal` as the entry this leader hands to the log, stamped with
-    /// its closed bound, the leadership that alone may append it, and a hold
-    /// on the proposal's timestamp to keep until the entry is handed over,
-    /// for a hand-over in another task. `attempt` counts the hand-overs of
-    /// this proposal before this one.
+    /// its closed bound, the leadership that alone may append it, and the
+    /// hand-over of the proposal to keep until the log answers for the entry
+    /// ([`PendingCommits::hand_over`]): it holds the timestamp, and the keys
+    /// of the commit sealed into the proposal, past a caller that is answered
+    /// early or gives up. `attempt` counts the hand-overs of this proposal
+    /// before this one.
+    ///
+    /// [`PendingCommits::hand_over`]: coordinode_storage::engine::pending::PendingCommits::hand_over
     async fn entry(
         &self,
         proposal: &RaftProposal,
@@ -221,17 +225,17 @@ impl RaftProposalPipeline {
             Err(
                 ProposalError::BelowClosedBound { .. }
                 | ProposalError::LeaderNotReady { .. }
+                | ProposalError::LeadershipChanged { .. }
                 | ProposalError::NotLeader { .. },
             ) if attempt > 0 => {
                 return Err(ProposalError::Timeout { retries: attempt });
             }
             Err(e) => return Err(e),
         };
-        let hold = engine.pending_commits().hold(proposal.commit_ts.as_raw());
-        // A retry hands over the same proposal: its entry may close this
-        // hold as it closes the caller's.
-        hold.seal(proposal.id);
-        Ok((request, stamped, Some(hold)))
+        let handed = engine
+            .pending_commits()
+            .hand_over(proposal.id, proposal.commit_ts.as_raw());
+        Ok((request, stamped, Some(handed)))
     }
 
     /// Refuse writes whenever `gate` says this member does not run its
@@ -363,16 +367,17 @@ impl RaftProposalPipeline {
                 });
             }
         }
-        let _permit = self.admit(proposal, 0).await?;
+        // Held while Raft works on the entry, as under any other concern: the
+        // caller leaves at the hand-over, the work it caused is not done yet.
+        let permit = self.admit(proposal, 0).await?;
         let raft = Arc::clone(&self.raft);
-        let (request, stamped, hold) = self.entry(proposal, 0).await?;
+        let (request, stamped, handed) = self.entry(proposal, 0).await?;
         let id = proposal.id;
         let spawn = self.spawn_handle()?;
         spawn.spawn(async move {
-            let written = stamped.client_write(&raft, request).await;
-            // Handed to the log (or refused) by now.
-            drop(hold);
+            let written = stamped.client_write(&raft, request, handed).await;
             drop(room);
+            drop(permit);
             if let Err(e) = written {
                 tracing::warn!(proposal_id = %id, error = %e, "w:0 write did not commit");
             }
@@ -418,19 +423,17 @@ impl RaftProposalPipeline {
             )));
         }
 
-        // Subscribe before submitting: the append may fire before the future
-        // below is even polled.
-        let mut appended = notifier.subscribe(proposal.id, reach);
         // Held while Raft works on the entry, given back with the commit
         // below: the acks still to come after it ask nothing of the limiter.
         let permit = self.admit(proposal, 0).await?;
         let raft = Arc::clone(&self.raft);
-        let (request, stamped, hold) = self.entry(proposal, 0).await?;
+        let (request, stamped, handed) = self.entry(proposal, 0).await?;
         let spawn = self.spawn_handle()?;
         // The commit registered for this proposal, to withdraw once its
         // entry applied here, while the caller still waits for more members
         // to hold it than commit it. A caller answered by a majority or
-        // fewer withdraws it itself when it is answered.
+        // fewer withdraws it itself when it is answered, or leaves it to the
+        // hand-over when the entry has not applied by then.
         let pending = (n > majority)
             .then(|| {
                 self.closure
@@ -439,8 +442,11 @@ impl RaftProposalPipeline {
             })
             .flatten();
         let id = proposal.id;
+        // Subscribed once nothing is left to refuse the hand-over, and before
+        // it: the append may fire before this task runs again.
+        let mut appended = notifier.subscribe(id, reach);
         let mut commit = spawn.spawn(async move {
-            let written = stamped.client_write(&raft, request).await;
+            let written = stamped.client_write(&raft, request, handed).await;
             // Applied on this leader: the commit's writes are its state now,
             // so it holds no later view or bound back for the acks still to
             // come. Only this attempt's own apply says so.
@@ -449,28 +455,26 @@ impl RaftProposalPipeline {
             {
                 pending.land_sealed(id);
             }
-            // Handed to the log (or refused) by now.
-            drop(hold);
+            // The log answered for the entry.
             drop(room);
             drop(permit);
             written
         });
 
+        // Handed over: what ends without the log's own answer from here on
+        // says nothing about the entry, which may be in the log.
+        let unknown = |why: &str| {
+            tracing::warn!(proposal_id = %id, why, "a write's outcome is unknown");
+            ProposalError::LeadershipLost { term }
+        };
         // The entry's index: from the local append, or from the commit if
         // that lands first (a one-member group commits on append).
         let index = tokio::select! {
-            appended = &mut appended => appended.map_err(|_| {
-                ProposalError::Raft("the log store dropped the append notifier".to_string())
-            })?,
+            appended = &mut appended => appended
+                .map_err(|_| unknown("the log store dropped the append notifier"))?,
             committed = &mut commit => match committed {
-                Ok(Ok(response)) => response.log_id.index,
-                Ok(Err(raft_err)) => {
-                    return Err(match extract_forward_leader(&raft_err) {
-                        Some(leader_id) => ProposalError::NotLeader { leader_id },
-                        None => ProposalError::Raft(raft_err.to_string()),
-                    });
-                }
-                Err(join) => return Err(ProposalError::Raft(format!("commit task failed: {join}"))),
+                Ok(written) => written?.log_id.index,
+                Err(_) => return Err(unknown("the commit task failed")),
             },
         };
 
@@ -500,11 +504,10 @@ impl RaftProposalPipeline {
                         .increment(1);
                     return Ok(outcome);
                 }
-                metrics_rx.changed().await.map_err(|_| {
-                    ProposalError::Raft(
-                        "raft metrics channel closed while waiting for acks".to_string(),
-                    )
-                })?;
+                metrics_rx
+                    .changed()
+                    .await
+                    .map_err(|_| unknown("the log stopped while the acks were awaited"))?;
             }
         };
         tokio::select! {
@@ -566,15 +569,16 @@ impl RaftProposalPipeline {
             // backpressure from regular mutation proposals.
             let _permit = self.admit(proposal, attempt).await?;
 
-            // Stamped per attempt: a retry is a new hand-over. The caller's
-            // own hold covers the timestamp until this returns.
+            // Stamped per attempt: a retry is a new hand-over. One given up
+            // on below lasts until the log answers for its entry.
             #[cfg(feature = "stage-timing")]
             let stamping = std::time::Instant::now();
-            let (request, stamped, _hold) = self.entry(proposal, attempt).await?;
+            let (request, stamped, handed) = self.entry(proposal, attempt).await?;
             #[cfg(feature = "stage-timing")]
             coordinode_storage::stage_timing::record("raft.stamp", stamping);
             let leading = crate::authority::leading_term(&self.raft);
-            let write = tokio::time::timeout(timeout, stamped.client_write(&self.raft, request));
+            let write =
+                tokio::time::timeout(timeout, stamped.client_write(&self.raft, request, handed));
             let result = match leading {
                 // A definite answer wins a tie with the loss of authority.
                 Some(term) => tokio::select! {
@@ -615,28 +619,24 @@ impl RaftProposalPipeline {
                     // instead of sampling the node's current applied index.
                     return Ok(ProposalOutcome::replicated(committed_index));
                 }
-                Ok(Err(raft_err)) => {
+                Ok(Err(refused)) => {
                     let elapsed = start.elapsed().as_secs_f64();
                     metrics::histogram!("coordinode_raft_proposal_duration_seconds")
                         .record(elapsed);
-                    // Check if it's a ForwardToLeader error. For a retry it
-                    // says only that the retry wrote nothing: the earlier
-                    // attempt is in the log, where it may commit.
-                    if attempt > 0 && extract_forward_leader(&raft_err).is_some() {
-                        return Err(ProposalError::Timeout { retries: attempt });
-                    }
-                    if let Some(leader) = extract_forward_leader(&raft_err) {
-                        metrics::counter!(
-                            "coordinode_raft_proposals_total",
-                            "status" => "not_leader"
-                        )
+                    let status = match &refused {
+                        // For a retry it says only that the retry wrote
+                        // nothing: the earlier attempt is in the log, where
+                        // it may commit.
+                        ProposalError::NotLeader { .. } if attempt > 0 => {
+                            return Err(ProposalError::Timeout { retries: attempt });
+                        }
+                        ProposalError::NotLeader { .. } => "not_leader",
+                        ProposalError::LeadershipLost { .. } => "leadership_lost",
+                        _ => "error",
+                    };
+                    metrics::counter!("coordinode_raft_proposals_total", "status" => status)
                         .increment(1);
-                        return Err(ProposalError::NotLeader { leader_id: leader });
-                    }
-                    // Fatal Raft error — no retry
-                    metrics::counter!("coordinode_raft_proposals_total", "status" => "error")
-                        .increment(1);
-                    return Err(ProposalError::Raft(raft_err.to_string()));
+                    return Err(refused);
                 }
                 Err(_elapsed) => {
                     // Timeout — retry with exponential backoff
@@ -676,22 +676,6 @@ pub(crate) fn skip_error(skip: coordinode_core::txn::proposal::UnitSkip) -> Prop
     match skip {
         UnitSkip::NamespaceDropped(namespace) => ProposalError::NamespaceDropped(namespace),
         UnitSkip::CatalogBehind => ProposalError::CatalogBehind,
-    }
-}
-
-/// Extract leader ID from a ClientWriteError::ForwardToLeader, if present.
-///
-/// Uses openraft's `TryAsRef` trait for proper structured error matching
-/// (not string-based). Returns `Some(leader_id)` if this is a forward
-/// error, `None` otherwise.
-fn extract_forward_leader(
-    err: &openraft::error::RaftError<TypeConfig, openraft::error::ClientWriteError<TypeConfig>>,
-) -> Option<Option<u64>> {
-    match err {
-        openraft::error::RaftError::APIError(
-            openraft::error::ClientWriteError::ForwardToLeader(fwd),
-        ) => Some(fwd.leader_id),
-        _ => None,
     }
 }
 

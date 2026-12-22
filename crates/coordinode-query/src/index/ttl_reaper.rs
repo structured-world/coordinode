@@ -927,6 +927,7 @@ fn commit_page<'a>(
             Ok(()) => PageCommit::Done,
             Err(
                 CommitError::Conflict(_)
+                | CommitError::LeadershipChanged { .. }
                 | CommitError::RevisionMismatch { .. }
                 | CommitError::InvariantRefused { .. },
             ) => PageCommit::Retry,

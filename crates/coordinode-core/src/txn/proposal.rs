@@ -1348,6 +1348,17 @@ pub enum ProposalError {
         /// How long the proposal waited.
         waited_ms: u64,
     },
+
+    /// This node leads, but the commit was decided against its state before
+    /// it led in this term: another leader may have written since what the
+    /// decision relied on. Nothing was proposed; a new attempt reads anew.
+    #[error(
+        "the leadership changed after the commit's view was taken: this node leads in term {term}"
+    )]
+    LeadershipChanged {
+        /// The term this node leads in now.
+        term: u64,
+    },
 }
 
 /// Outcome of a successfully applied proposal.

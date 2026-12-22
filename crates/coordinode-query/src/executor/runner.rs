@@ -202,6 +202,19 @@ pub enum ExecutionError {
     #[error("write conflict: {0}")]
     Conflict(String),
 
+    /// This member leads in `term`, and the statement's view was chosen
+    /// before everything the earlier leaders committed had applied here.
+    /// Nothing was applied; run again from a view chosen once the term began
+    /// applying, the statement gets past it.
+    #[error(
+        "the leadership changed after the statement's view was taken: this member leads in \
+         term {term}, and nothing was applied"
+    )]
+    LeadershipChanged {
+        /// The term this member leads in.
+        term: u64,
+    },
+
     /// A condition the statement's result depends on no longer holds, or
     /// another statement in flight holds an incompatible one. Nothing was
     /// applied; re-running the statement re-reads the state it depends on.
@@ -26603,6 +26616,7 @@ pub fn commit_err_to_execution(
     use coordinode_storage::engine::transaction::CommitError;
     match err {
         CommitError::Conflict(msg) => ExecutionError::Conflict(msg),
+        CommitError::LeadershipChanged { term } => ExecutionError::LeadershipChanged { term },
         CommitError::Storage(e) => ExecutionError::Storage(e),
         CommitError::Serialization(msg) => ExecutionError::Serialization(msg),
         CommitError::OutcomeUnknown(cause) => ExecutionError::OutcomeUnknown(cause),

@@ -37,6 +37,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use coordinode_core::txn::proposal::{ProposalError, RaftProposal};
+use coordinode_storage::engine::pending::Unlogged;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::proposal::RateLimiter;
@@ -83,6 +84,19 @@ struct BatchEntry {
     /// The room its write was admitted for on this member, held until it
     /// is answered: held for its drop.
     _room: coordinode_storage::engine::footprint::Admitted,
+    /// The hand-over of its proposal, taken while its submitter still held
+    /// the commit: a queued entry goes to the log whether or not the
+    /// submitter waits for it. `None` without a store to hold it in.
+    handed: Option<Unlogged>,
+}
+
+/// The hand-overs of a batch's proposals, shared by its attempts: one given
+/// up on keeps them until the log answers for its entry.
+type HandedOver = Arc<Vec<Unlogged>>;
+
+/// Take the hand-overs out of `batch`.
+fn take_handed(batch: &mut [BatchEntry]) -> HandedOver {
+    Arc::new(batch.iter_mut().filter_map(|e| e.handed.take()).collect())
 }
 
 /// Batched proposal service for concurrent `w:majority` writers.
@@ -200,6 +214,13 @@ impl WaitForMajorityService {
             }
             None => coordinode_storage::engine::footprint::Admitted::default(),
         };
+        // Owned by the entry from here: dropped with it if it never gets into
+        // the queue.
+        let handed = self.admission.as_ref().map(|engine| {
+            engine
+                .pending_commits()
+                .hand_over(proposal.id, proposal.commit_ts.as_raw())
+        });
         let (response_tx, response_rx) = oneshot::channel();
 
         self.tx
@@ -207,6 +228,7 @@ impl WaitForMajorityService {
                 proposal,
                 response_tx,
                 _room: room,
+                handed,
             })
             .await
             .map_err(|_| ProposalError::ShuttingDown)?;
@@ -282,7 +304,7 @@ async fn drain_loop(
         // bypass_rate_limiter proposals (delta/membership) are latency-sensitive
         // and must not be delayed by rate limiter backpressure. They get their
         // own batch submitted without acquiring a rate limiter permit.
-        let (bypass, normal): (Vec<_>, Vec<_>) = batch
+        let (bypass, mut normal): (Vec<_>, Vec<_>) = batch
             .into_iter()
             .partition(|e| e.proposal.bypass_rate_limiter);
 
@@ -297,9 +319,8 @@ async fn drain_loop(
                 Ok(permit) => permit,
                 Err(e) => {
                     // Rate limiter shut down — notify all waiters
-                    for entry in normal {
-                        let _ = entry.response_tx.send(Err(e.clone()));
-                    }
+                    let handed = take_handed(&mut normal);
+                    refuse_all(normal, handed, &e);
                     return;
                 }
             };
@@ -327,10 +348,11 @@ const BATCH_MAX_RETRIES: u32 = 3;
 async fn submit_batch(
     raft: &RaftInstance,
     closure: Option<&coordinode_storage::engine::core::StorageEngine>,
-    batch: Vec<BatchEntry>,
+    mut batch: Vec<BatchEntry>,
     kind: &str,
 ) {
     let batch_size = batch.len();
+    let handed = take_handed(&mut batch);
 
     metrics::counter!("coordinode_raft_batch_proposals_total", "kind" => kind.to_owned())
         .increment(batch_size as u64);
@@ -343,13 +365,14 @@ async fn submit_batch(
         let timeout = BATCH_BASE_TIMEOUT * (1 << attempt);
         let proposals: Vec<RaftProposal> = batch.iter().map(|e| e.proposal.clone()).collect();
         let mut request = Request::batch(proposals);
-        // Each submitter holds its timestamp until its submission returns,
-        // which is after this hand-over.
+        // The hand-overs hold every timestamp of the batch, its submitters
+        // gone or not; sealed into its proposals, they do not hold its own
+        // bound.
         let stamped = match closure {
             Some(engine) => match crate::closure::stamp(raft, engine, &mut request).await {
                 Ok(stamped) => stamped,
                 Err(e) => {
-                    refuse_all(batch, &stamp_refusal(e, attempt));
+                    refuse_all(batch, handed, &stamp_refusal(e, attempt));
                     return;
                 }
             },
@@ -357,14 +380,17 @@ async fn submit_batch(
         };
 
         let leading = crate::authority::leading_term(raft);
-        let write = tokio::time::timeout(timeout, stamped.client_write(raft, request));
+        let write = tokio::time::timeout(
+            timeout,
+            stamped.client_write(raft, request, Arc::clone(&handed)),
+        );
         let result = match leading {
             // A definite answer wins a tie with the loss of authority.
             Some(term) => tokio::select! {
                 biased;
                 result = write => result,
                 lost = crate::authority::lost(raft, term) => {
-                    refuse_all(batch, &lost);
+                    refuse_all(batch, handed, &lost);
                     return;
                 }
             },
@@ -392,15 +418,14 @@ async fn submit_batch(
                 )
                 .increment(1);
                 metrics::histogram!("coordinode_raft_batch_duration_seconds").record(elapsed);
-                answer_committed(batch, &response.data);
+                answer_committed(batch, handed, &response.data);
                 return;
             }
-            Ok(Err(raft_err)) => {
-                // A Raft error: check whether it is retryable. A refusal of
-                // a retry says nothing was written by it; the earlier attempt
-                // is in the log, where it may commit, so its outcome is
-                // unknown.
-                let proposal_err = match convert_raft_error(&raft_err) {
+            Ok(Err(refused)) => {
+                // A refusal of a retry says nothing was written by it; the
+                // earlier attempt is in the log, where it may commit, so its
+                // outcome is unknown.
+                let proposal_err = match refused {
                     ProposalError::NotLeader { .. } if attempt > 0 => {
                         ProposalError::Timeout { retries: attempt }
                     }
@@ -412,16 +437,19 @@ async fn submit_batch(
                     ProposalError::NotLeader { .. } => {
                         ("not_leader", "batched proposal: not leader")
                     }
+                    ProposalError::LeadershipLost { .. } => {
+                        ("leadership_lost", "batched proposal: outcome unknown")
+                    }
                     _ => ("error", "batched proposal: fatal raft error"),
                 };
-                tracing::warn!(batch_size, kind, error = %raft_err, "{message}");
+                tracing::warn!(batch_size, kind, error = %proposal_err, "{message}");
                 metrics::counter!(
                     "coordinode_raft_batch_entries_total",
                     "status" => status,
                     "kind" => kind.to_owned()
                 )
                 .increment(1);
-                refuse_all(batch, &proposal_err);
+                refuse_all(batch, handed, &proposal_err);
                 return;
             }
             Err(_elapsed) => {
@@ -457,14 +485,19 @@ async fn submit_batch(
     metrics::histogram!("coordinode_raft_batch_duration_seconds").record(elapsed);
     refuse_all(
         batch,
+        handed,
         &ProposalError::Timeout {
             retries: BATCH_MAX_RETRIES,
         },
     );
 }
 
-/// Answer every proposal of `batch` with `error`.
-fn refuse_all(batch: Vec<BatchEntry>, error: &ProposalError) {
+/// Answer every proposal of `batch` with `error`. This batch's share in
+/// `handed` ends first, so a submitter refused for good can run again at once
+/// without meeting its own attempt; one the log may still apply is held by
+/// the attempt given up on.
+fn refuse_all(batch: Vec<BatchEntry>, handed: HandedOver, error: &ProposalError) {
+    drop(handed);
     for entry in batch {
         let _ = entry.response_tx.send(Err(error.clone()));
     }
@@ -477,6 +510,7 @@ fn stamp_refusal(e: ProposalError, attempt: u32) -> ProposalError {
     match e {
         ProposalError::BelowClosedBound { .. }
         | ProposalError::LeaderNotReady { .. }
+        | ProposalError::LeadershipChanged { .. }
         | ProposalError::NotLeader { .. }
             if attempt > 0 =>
         {
@@ -488,8 +522,10 @@ fn stamp_refusal(e: ProposalError, attempt: u32) -> ProposalError {
 
 /// Answer each proposal of a committed batch: its refusal or its skip, if
 /// the entry recorded one, else success. A proposal's position in the entry
-/// is its place in the batch: the entry carries them in this order.
-fn answer_committed(batch: Vec<BatchEntry>, data: &crate::storage::Response) {
+/// is its place in the batch: the entry carries them in this order. The
+/// batch's share in `handed` ends first, as in [`refuse_all`].
+fn answer_committed(batch: Vec<BatchEntry>, handed: HandedOver, data: &crate::storage::Response) {
+    drop(handed);
     for (sub, entry) in batch.into_iter().enumerate() {
         let sub = u32::try_from(sub).ok();
         let answer = match (
@@ -501,20 +537,6 @@ fn answer_committed(batch: Vec<BatchEntry>, data: &crate::storage::Response) {
             (None, None) => Ok(()),
         };
         let _ = entry.response_tx.send(answer);
-    }
-}
-
-/// Convert an openraft error to a ProposalError.
-fn convert_raft_error(
-    err: &openraft::error::RaftError<TypeConfig, openraft::error::ClientWriteError<TypeConfig>>,
-) -> ProposalError {
-    match err {
-        openraft::error::RaftError::APIError(
-            openraft::error::ClientWriteError::ForwardToLeader(fwd),
-        ) => ProposalError::NotLeader {
-            leader_id: fwd.leader_id,
-        },
-        other => ProposalError::Raft(other.to_string()),
     }
 }
 

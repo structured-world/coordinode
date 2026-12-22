@@ -10492,3 +10492,224 @@ async fn a_lost_leader_lets_go_of_the_keys_of_an_entry_its_log_gave_up() {
         "TIMED OUT: a_lost_leader_lets_go_of_the_keys_of_an_entry_its_log_gave_up"
     );
 }
+
+/// Wait until `member` leads and its state holds everything earlier leaders
+/// committed: an attempt opened from here on is decided in its term.
+async fn await_leading_state(member: &Clocked) {
+    await_leadership(&member.node).await;
+    await_condition(
+        Duration::from_secs(10),
+        "the leader applies its term's first entry",
+        || member.engine.pending_commits().applied_term() == member.node.current_term(),
+    )
+    .await;
+}
+
+/// A member takes the lead while its applies are stopped, so it leads and is
+/// not ready. An attempt it opened before that is refused at once: it can
+/// only be refused once the leader is ready, and the wait for that (seconds)
+/// is not the command's to spend. Nothing of it reaches the log.
+/// Bug prevented: a commit waited for the leader outside its own deadline and
+/// cancellation.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_attempt_from_before_the_election_does_not_wait_for_the_new_leader() {
+    use coordinode_core::txn::proposal::fresh_proposal_id_base;
+    use coordinode_core::txn::write_concern::WriteConcern;
+    use coordinode_storage::engine::transaction::{CommitContext, CommitError, Transaction};
+
+    let result = tokio::time::timeout(Duration::from_secs(120), async {
+        let dirs: Vec<_> = (0..3)
+            .map(|_| tempfile::tempdir().expect("tempdir"))
+            .collect();
+        let members = clocked_group(&dirs).await;
+        let key = b"node:0:before-the-election".to_vec();
+        let (at, seeded) = propose_through_leader(&members, &key).await;
+        await_closed_past(&members, seeded, "every member holds the seed").await;
+        let next = &members[(at + 1) % members.len()];
+        let view = next.engine.snapshot();
+        let mut attempt = Transaction::new(
+            &next.engine,
+            Some(&next.oracle),
+            Timestamp::from_raw(view),
+            Some(view),
+        );
+        attempt.put(Partition::Node, &key, b"stale").expect("stage");
+
+        // Stopped at an entry of the present leader, so none of the next
+        // term's applies there. The write commits on the other two.
+        let (reached, release) = next.node.pause_apply_at(next.node.applied_index() + 1);
+        propose_through_leader(&members, b"node:0:stops-the-applies").await;
+        reached.await.expect("the applies stopped");
+        members[at]
+            .node
+            .transfer_leadership_to(next.id)
+            .await
+            .expect("hand the lead over");
+        // By its own account: `is_leader` waits for the applies stopped here.
+        await_condition(
+            Duration::from_secs(10),
+            "the member leads with its applies stopped",
+            || next.node.current_leader() == Some(next.id),
+        )
+        .await;
+        assert_ne!(
+            next.engine.pending_commits().applied_term(),
+            next.node.current_term(),
+            "nothing of its own term applied yet"
+        );
+
+        let pipeline = next.node.pipeline();
+        let ids = ProposalIdGenerator::with_base(fresh_proposal_id_base());
+        let committing = std::time::Instant::now();
+        let stale = attempt.commit(&CommitContext {
+            write_concern: &WriteConcern::majority(),
+            pipeline: Some(&pipeline),
+            id_gen: Some(&ids),
+        });
+        let took = committing.elapsed();
+        drop(release);
+        assert!(
+            matches!(stale, Err(CommitError::LeadershipChanged { term }) if term == next.node.current_term()),
+            "refused for the term it was not decided in: {:?}",
+            stale.map(|_| ())
+        );
+        assert!(
+            took < coordinode_raft::closure::LEADER_READY_WAIT / 2,
+            "it waited for the leader: {took:?}"
+        );
+        drop(attempt);
+
+        await_leading_state(next).await;
+        commit_from(
+            next,
+            next.engine.snapshot(),
+            &key,
+            (b"v", b"after"),
+            WriteConcern::majority(),
+            fresh_proposal_id_base(),
+        )
+        .expect("an attempt of the new term reads the seed and commits");
+        for m in members {
+            m.node.shutdown().await.expect("shutdown");
+        }
+    })
+    .await;
+    assert!(
+        result.is_ok(),
+        "TIMED OUT: an_attempt_from_before_the_election_does_not_wait_for_the_new_leader"
+    );
+}
+
+/// An attempt reads a key on one member; another member leads, writes that
+/// key and hands the lead over to the first one, where the attempt commits.
+/// The first member's clock runs ahead, so the write in between carries a
+/// timestamp below the attempt's view. The attempt is refused as a conflict
+/// and the write stands; an attempt from a new view commits.
+/// Bug prevented: the check for a later write compares timestamps with the
+/// view, so it did not find that write and the attempt replaced it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_view_older_than_the_leadership_does_not_replace_what_was_written_between() {
+    use coordinode_core::txn::proposal::fresh_proposal_id_base;
+    use coordinode_core::txn::write_concern::WriteConcern;
+    use coordinode_storage::engine::transaction::{CommitContext, CommitError, Transaction};
+
+    let result = tokio::time::timeout(Duration::from_secs(120), async {
+        let dirs: Vec<_> = (0..3)
+            .map(|_| tempfile::tempdir().expect("tempdir"))
+            .collect();
+        let members = clocked_group(&dirs).await;
+        let key = b"node:0:between-leaderships".to_vec();
+        let (at, seeded) = propose_through_leader(&members, &key).await;
+        await_closed_past(&members, seeded, "every member holds the seed").await;
+        let first = &members[at];
+        let between = &members[(at + 1) % members.len()];
+        first
+            .node
+            .transfer_leadership_to(between.id)
+            .await
+            .expect("hand the lead over");
+        await_leading_state(between).await;
+
+        // Set ahead once the member no longer leads: a leader's timestamps
+        // reach the others with its entries and would move their clocks.
+        first.oracle.advance_to(Timestamp::from_raw(
+            first.oracle.current().as_raw() + 5_000_000,
+        ));
+        let view = first.engine.snapshot();
+        let mut attempt = Transaction::new(
+            &first.engine,
+            Some(&first.oracle),
+            Timestamp::from_raw(view),
+            Some(view),
+        );
+        assert_eq!(
+            attempt.get(Partition::Node, &key).expect("read").as_deref(),
+            Some(b"v".as_slice())
+        );
+        attempt.put(Partition::Node, &key, b"stale").expect("stage");
+
+        commit_from(
+            between,
+            between.engine.snapshot(),
+            &key,
+            (b"v", b"between"),
+            WriteConcern::majority(),
+            fresh_proposal_id_base(),
+        )
+        .expect("the write in between commits");
+        assert!(
+            between.oracle.current().as_raw() < view,
+            "it is stamped below the attempt's view"
+        );
+        await_condition(
+            Duration::from_secs(10),
+            "the first member applies the write in between",
+            || {
+                first
+                    .engine
+                    .get(Partition::Node, &key)
+                    .expect("read")
+                    .as_deref()
+                    == Some(b"between".as_slice())
+            },
+        )
+        .await;
+        between
+            .node
+            .transfer_leadership_to(first.id)
+            .await
+            .expect("hand the lead back");
+        await_leading_state(first).await;
+
+        let pipeline = first.node.pipeline();
+        let ids = ProposalIdGenerator::with_base(fresh_proposal_id_base());
+        let stale = attempt.commit(&CommitContext {
+            write_concern: &WriteConcern::majority(),
+            pipeline: Some(&pipeline),
+            id_gen: Some(&ids),
+        });
+        assert!(
+            matches!(stale, Err(CommitError::LeadershipChanged { .. })),
+            "the attempt from the earlier view is refused: {:?}",
+            stale.map(|_| ())
+        );
+        drop(attempt);
+        commit_from(
+            first,
+            first.engine.snapshot(),
+            &key,
+            (b"between", b"after"),
+            WriteConcern::majority(),
+            fresh_proposal_id_base(),
+        )
+        .expect("an attempt from a new view commits");
+        for m in members {
+            m.node.shutdown().await.expect("shutdown");
+        }
+    })
+    .await;
+    assert!(
+        result.is_ok(),
+        "TIMED OUT: a_view_older_than_the_leadership_does_not_replace_what_was_written_between"
+    );
+}

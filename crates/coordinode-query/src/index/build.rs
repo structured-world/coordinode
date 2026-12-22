@@ -102,7 +102,11 @@ pub(crate) fn check_stop(
 pub(crate) fn landed(commit: Result<(), CommitError>) -> Result<bool, BackfillError> {
     match commit {
         Ok(()) => Ok(true),
-        Err(CommitError::Conflict(_) | CommitError::RevisionMismatch { .. }) => Ok(false),
+        Err(
+            CommitError::Conflict(_)
+            | CommitError::LeadershipChanged { .. }
+            | CommitError::RevisionMismatch { .. },
+        ) => Ok(false),
         Err(e) => Err(BackfillError::Commit(e)),
     }
 }

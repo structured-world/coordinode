@@ -17,6 +17,18 @@ fn a_statement_conflict_is_the_transaction_conflict_variant() {
     assert_eq!(err.to_string(), "write conflict: key k");
 }
 
+/// A statement refused for the term its view was not chosen in reaches the
+/// caller as a conflict, which starts it over.
+#[test]
+fn a_changed_leadership_is_the_transaction_conflict_variant() {
+    let err = DatabaseError::from(ExecutionError::LeadershipChanged { term: 7 });
+    assert!(
+        matches!(&err, DatabaseError::TransactionConflict { transaction: None, message }
+            if message.contains("leads in term 7")),
+        "{err:?}"
+    );
+}
+
 /// A version mismatch keeps both versions as fields, absent ones absent.
 #[test]
 fn a_statement_revision_mismatch_keeps_its_versions() {

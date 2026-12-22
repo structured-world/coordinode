@@ -365,12 +365,11 @@ fn a_landed_commit_holds_nothing_back_while_its_caller_waits() {
     let pending = Arc::new(table());
     let proposal = coordinode_core::txn::proposal::ProposalId::from_raw(77);
     let admission = admit_at(&pending, 10, key(Partition::Node, b"k")).expect("admit");
-    admission.seal(proposal);
-    let hold = pending.hold(10);
-    hold.seal(proposal);
+    admission.seal(proposal, None, None);
+    let hold = pending.hand_over(proposal, 10);
     let other = coordinode_core::txn::proposal::ProposalId::from_raw(78);
     let unrelated = admit_at(&pending, 30, key(Partition::Node, b"u")).expect("admit");
-    unrelated.seal(other);
+    unrelated.seal(other, None, None);
 
     pending.land_sealed(proposal);
     assert_eq!(pending.in_flight(), 1, "only the unrelated commit is left");
@@ -566,7 +565,7 @@ fn a_waits_registration_ends_with_the_wait() {
         }
     }
     let count = || Arc::new(Count(AtomicUsize::new(0)));
-    let poll = |wait: &mut CompleteAt, by: &Arc<Count>| {
+    let poll = |wait: &mut PendingWait, by: &Arc<Count>| {
         let waker = Waker::from(Arc::clone(by));
         Pin::new(wait).poll(&mut Context::from_waker(&waker))
     };
@@ -652,6 +651,41 @@ fn a_wait_dropped_as_its_commit_finishes_leaves_nothing_behind() {
         assert_eq!(Arc::strong_count(&by), 1, "round {round} left a waker");
         assert!(by.0.load(Ordering::SeqCst) <= 1, "woken at most once");
     }
+}
+
+/// A wait for a term is woken by the term's first entry reaching the apply,
+/// not by an entry of the term already applied; a later term meets it too,
+/// and a term already applied is not waited for.
+#[test]
+fn a_wait_for_a_term_ends_once_it_or_a_later_one_applies() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::Wake;
+
+    struct Count(AtomicUsize);
+    impl Wake for Count {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    let pending = Arc::new(table());
+    pending.note_term(3);
+    let by = Arc::new(Count(AtomicUsize::new(0)));
+    let waker = Waker::from(Arc::clone(&by));
+    let mut cx = Context::from_waker(&waker);
+    assert!(
+        Pin::new(&mut pending.term_applied(3))
+            .poll(&mut cx)
+            .is_ready()
+    );
+
+    let mut next = pending.term_applied(4);
+    assert!(Pin::new(&mut next).poll(&mut cx).is_pending());
+    pending.note_term(3);
+    assert_eq!(by.0.load(Ordering::SeqCst), 0, "the same term woke it");
+    pending.note_term(5);
+    assert_eq!(by.0.load(Ordering::SeqCst), 1, "a new term wakes it");
+    assert!(Pin::new(&mut next).poll(&mut cx).is_ready());
 }
 
 /// A sync that leaves the durable ceiling where it was wakes no durable wait:
@@ -925,6 +959,162 @@ fn a_waiter_gives_up_at_its_deadline_and_releases_its_keys() {
         .expect("no reservation is left behind");
 }
 
+/// A commit whose caller leaves while its proposal is handed to the log keeps
+/// its keys, its view and its reserved conditions until the entry applies
+/// here, and the apply lets them all go, whatever is left of the hand-over.
+/// Bug prevented: a commit answered before its entry applied (`w:1`, `w:0`, a
+/// timeout) freed its keys with the answer, and a second attempt from the
+/// same version replaced it.
+#[test]
+fn a_commit_left_to_the_log_holds_until_its_entry_applies() {
+    use coordinode_core::graph::node::NodeId;
+    use coordinode_core::txn::invariant::{Claim, ClaimPredicate, ClaimScope, ClaimSet};
+    let pending = Arc::new(table());
+    let registry = Arc::new(crate::engine::claims::ClaimRegistry::new(64));
+    let mut claims = ClaimSet::new();
+    claims.insert(Claim::new(
+        ClaimScope::Node(NodeId::from_raw(1)),
+        ClaimPredicate::EndpointDestroyed,
+        1,
+    ));
+    let proposal = ProposalId::from_raw(7);
+
+    let admission = admit_at(&pending, 10, key(Partition::Node, b"k")).expect("admit");
+    let reserved = registry.reserve_attempt(&claims).expect("reserve");
+    admission.seal(proposal, Some(reserved), None);
+    let handed = pending.hand_over(proposal, 10);
+    drop(admission);
+
+    let refused = admit_at(&pending, 11, key(Partition::Node, b"k"))
+        .map(drop)
+        .expect_err("the entry can still apply");
+    assert_eq!(holder_of(&refused), 10);
+    assert_eq!(
+        pending.snapshot_floor(|| 20),
+        10,
+        "nor does a view cover it"
+    );
+    assert_eq!(registry.attempts(), 1, "its conditions are still reserved");
+
+    let woken = Arc::new(WakeCount::default());
+    let waker = std::task::Waker::from(Arc::clone(&woken));
+    let mut waiting = Box::pin(pending.complete_at(10, ViewScope::Deployment));
+    let polled = waiting
+        .as_mut()
+        .poll(&mut std::task::Context::from_waker(&waker));
+    assert!(polled.is_pending());
+
+    pending.mark_applied([proposal]);
+    assert_eq!(pending.in_flight(), 0);
+    assert_eq!(registry.attempts(), 0);
+    assert_eq!(
+        woken.0.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the apply wakes who waited for it"
+    );
+    drop(admit_at(&pending, 11, key(Partition::Node, b"k")).expect("the key is free"));
+    drop(handed);
+    assert_eq!(pending.in_flight(), 0);
+    assert!(!pending.holds_sealed(proposal), "nothing is left of it");
+}
+
+/// A hand-over the log answers without applying it (refused, or given up to
+/// another leader) releases the commit left to it: no holder outlives the
+/// entry. One of two hand-overs ending does not: the other's entry can still
+/// apply.
+#[test]
+fn the_last_hand_over_to_end_releases_the_commit_left_to_it() {
+    let pending = Arc::new(table());
+    let proposal = ProposalId::from_raw(7);
+    let admission = admit_at(&pending, 10, key(Partition::Node, b"k")).expect("admit");
+    admission.seal(proposal, None, None);
+    let first = pending.hand_over(proposal, 10);
+    let retry = pending.hand_over(proposal, 10);
+    drop(admission);
+
+    drop(retry);
+    assert_eq!(
+        pending.in_flight(),
+        1,
+        "the first attempt's entry can still apply"
+    );
+    drop(first);
+    assert_eq!(pending.in_flight(), 0);
+    assert!(!pending.holds_sealed(proposal));
+}
+
+/// A caller that leaves once nothing of its proposal can still apply here
+/// releases at once: a hand-over refused before it returned, or one applied
+/// already. A definite refusal can then be retried without meeting itself.
+#[test]
+fn a_commit_with_nothing_left_in_the_log_is_released_by_its_caller() {
+    let pending = Arc::new(table());
+    let refused = ProposalId::from_raw(7);
+    let admission = admit_at(&pending, 10, key(Partition::Node, b"k")).expect("admit");
+    admission.seal(refused, None, None);
+    drop(pending.hand_over(refused, 10));
+    assert_eq!(pending.in_flight(), 1, "the caller still holds it");
+    drop(admission);
+    assert_eq!(pending.in_flight(), 0);
+
+    let applied = ProposalId::from_raw(8);
+    let admission = admit_at(&pending, 11, key(Partition::Node, b"k")).expect("admit");
+    admission.seal(applied, None, None);
+    let handed = pending.hand_over(applied, 11);
+    pending.mark_applied([applied]);
+    drop(admission);
+    assert_eq!(pending.in_flight(), 0, "its writes are the state already");
+    drop(handed);
+}
+
+/// An entry carrying a commit is stamped only in the term the commit was
+/// decided in, until the commit applies; one carrying none (metadata) in any.
+/// A refusal records no bound: a withdrawal it would have covered is still
+/// due a closing entry.
+/// Bug prevented: a commit checked before another leader wrote was appended
+/// by its first leader leading again, and replaced that write.
+#[test]
+fn a_commit_is_stamped_only_in_the_term_it_was_decided_in() {
+    let pending = Arc::new(table());
+    let (decided, metadata) = (ProposalId::from_raw(7), ProposalId::from_raw(8));
+    let own = Leadership { term: 3, node: 1 };
+    let later = Leadership { term: 4, node: 1 };
+
+    let admission = admit_at(&pending, 60, key(Partition::Node, b"k")).expect("admit");
+    admission.seal(decided, None, Some(own.term));
+    let (_, withdrawn) = unlogged(&pending, 50);
+    drop(withdrawn);
+    assert_eq!(
+        pending.stamp_closed_below_sealing(&mut [metadata, decided], Some(later), || 70),
+        None
+    );
+    assert!(pending.any_decided_outside(&[metadata, decided], later.term));
+    assert_eq!(
+        pending.closure_due(None, || 70),
+        Some(60),
+        "the refused entry promised nothing"
+    );
+
+    assert_eq!(
+        pending.stamp_closed_below_sealing(&mut [metadata], Some(later), || 70),
+        Some(60),
+        "metadata is decided where it applies"
+    );
+    assert!(!pending.any_decided_outside(&[decided], own.term));
+    assert_eq!(
+        pending.stamp_closed_below_sealing(&mut [metadata, decided], Some(own), || 70),
+        Some(71)
+    );
+
+    pending.mark_applied([decided]);
+    assert_eq!(
+        pending.stamp_closed_below_sealing(&mut [decided], Some(later), || 70),
+        Some(71),
+        "applied, it can only settle"
+    );
+    drop(admission);
+}
+
 /// The closed bound stops at the lowest timestamp not yet in the log,
 /// admitted or held as unlogged alike, and passes the clock once nothing is.
 #[test]
@@ -943,8 +1133,8 @@ fn the_closed_bound_stops_below_every_timestamp_not_yet_logged() {
 
     drop(held);
     assert_eq!(pending.stamp_closed_below(|| 70), 60, "the admitted one");
-    // Taken while the admission still holds it, the hold outlives it.
-    let kept = pending.hold(60);
+    // Taken while the admission still holds it, the hand-over outlives it.
+    let kept = pending.hand_over(ProposalId::from_raw(1), 60);
     drop(admitted);
     assert_eq!(pending.stamp_closed_below(|| 70), 60, "still not logged");
     drop(kept);
@@ -963,15 +1153,15 @@ fn an_entry_closes_the_commit_sealed_into_it_and_nothing_else() {
     let (own, other) = (ProposalId::from_raw(7), ProposalId::from_raw(8));
 
     let admitted = admit_at(&pending, 60, key(Partition::Node, b"a")).expect("admit");
-    admitted.seal(own);
+    admitted.seal(own, None, None);
     assert_eq!(
         pending.stamp_closed_below_sealing(&mut [own], None, || 70),
-        71,
+        Some(71),
         "its own entry closes past it"
     );
     assert_eq!(
         pending.stamp_closed_below_sealing(&mut [other], None, || 70),
-        60,
+        Some(60),
         "another entry does not"
     );
     assert_eq!(pending.stamp_closed_below(|| 70), 60, "nor an unsealed one");
@@ -980,22 +1170,22 @@ fn an_entry_closes_the_commit_sealed_into_it_and_nothing_else() {
     let (_, low) = unlogged(&pending, 55);
     assert_eq!(
         pending.stamp_closed_below_sealing(&mut [own], None, || 70),
-        55
+        Some(55)
     );
     low.seal(other);
     assert_eq!(
         pending.stamp_closed_below_sealing(&mut [own], None, || 70),
-        55,
+        Some(55),
         "sealed into another proposal, it holds this entry's bound"
     );
     assert_eq!(
         pending.stamp_closed_below_sealing(&mut [other], None, || 70),
-        60,
+        Some(60),
         "and the other entry's bound stays below the first commit"
     );
     assert_eq!(
         pending.stamp_closed_below_sealing(&mut [other, own], None, || 70),
-        71,
+        Some(71),
         "one entry carrying both closes both, in whatever order it lists them"
     );
     drop(low);
@@ -1016,7 +1206,7 @@ fn a_seal_ends_with_its_registration() {
     let (_, next) = unlogged(&pending, 50);
     assert_eq!(
         pending.stamp_closed_below_sealing(&mut [own], None, || 60),
-        50,
+        Some(50),
         "the new registration was never sealed"
     );
     drop(next);
@@ -1037,29 +1227,29 @@ fn an_appended_commit_does_not_hold_its_leaderships_later_entries() {
     let next = Leadership { term: 4, node: 1 };
 
     let admitted = admit_at(&pending, 60, key(Partition::Node, b"a")).expect("admit");
-    admitted.seal(earlier);
+    admitted.seal(earlier, None, None);
     let (_, held) = unlogged(&pending, 65);
     held.seal(later);
     assert_eq!(
         pending.stamp_closed_below_sealing(&mut [later], Some(first), || 70),
-        60,
+        Some(60),
         "not appended yet, the earlier commit holds the later entry"
     );
 
     pending.mark_appended([(earlier, first)]);
     assert_eq!(
         pending.stamp_closed_below_sealing(&mut [later], Some(first), || 70),
-        71,
+        Some(71),
         "appended under this leadership, it holds the later entry no more"
     );
     assert_eq!(
         pending.stamp_closed_below_sealing(&mut [later], Some(next), || 70),
-        60,
+        Some(60),
         "appended under another leadership, it still does"
     );
     assert_eq!(
         pending.stamp_closed_below_sealing(&mut [later], None, || 70),
-        60,
+        Some(60),
         "a stamp naming no leadership relies on no append"
     );
     assert!(
@@ -1070,7 +1260,7 @@ fn an_appended_commit_does_not_hold_its_leaderships_later_entries() {
     pending.mark_appended([(earlier, next)]);
     assert_eq!(
         pending.stamp_closed_below_sealing(&mut [later], Some(next), || 70),
-        71,
+        Some(71),
         "appended again under the next leadership, it is behind that one's entries"
     );
     drop(held);
@@ -1135,13 +1325,13 @@ fn an_append_mark_lives_with_the_seals_of_its_proposal() {
     late.seal(unsealed);
     assert_eq!(
         pending.stamp_closed_below_sealing(&mut [entry], Some(leading), || 60),
-        40,
+        Some(40),
         "marked before anything was sealed into it, the append is not known"
     );
     pending.mark_appended([(unsealed, leading)]);
     assert_eq!(
         pending.stamp_closed_below_sealing(&mut [entry], Some(leading), || 60),
-        61
+        Some(61)
     );
     drop(late);
 
@@ -1149,7 +1339,7 @@ fn an_append_mark_lives_with_the_seals_of_its_proposal() {
     again.seal(unsealed);
     assert_eq!(
         pending.stamp_closed_below_sealing(&mut [entry], Some(leading), || 60),
-        50,
+        Some(50),
         "the mark ended with the last seal of its proposal"
     );
     drop(again);

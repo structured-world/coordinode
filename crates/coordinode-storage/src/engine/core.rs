@@ -123,7 +123,7 @@ pub struct Deployment {
     /// Invariant claims of the attempts running against this engine. Shared
     /// by every transaction, because a condition is only protected if the
     /// attempt that would break it is looking at the same table.
-    claim_registry: crate::engine::claims::ClaimRegistry,
+    claim_registry: Arc<crate::engine::claims::ClaimRegistry>,
     /// Counts the schema changes this process has applied. A claim carries the
     /// value it read, so a predicate evaluated before a definition changed is
     /// not taken as evidence about the graph after it.
@@ -1748,7 +1748,9 @@ impl Deployment {
             flush_manager: Some(flush_manager),
             compaction_scheduler: Some(compaction_scheduler),
             coordinator,
-            claim_registry: crate::engine::claims::ClaimRegistry::new(config.max_invariant_claims),
+            claim_registry: Arc::new(crate::engine::claims::ClaimRegistry::new(
+                config.max_invariant_claims,
+            )),
             schema_generation: AtomicU64::new(0),
             repairs: parking_lot::Mutex::new(RepairMarks::default()),
             metadata_decisions: parking_lot::Mutex::new(()),
@@ -9290,7 +9292,7 @@ impl Deployment {
     ///
     /// Shared rather than per-transaction: a condition is only protected if
     /// the attempt that would break it consults the same table.
-    pub fn claim_registry(&self) -> &crate::engine::claims::ClaimRegistry {
+    pub fn claim_registry(&self) -> &Arc<crate::engine::claims::ClaimRegistry> {
         &self.claim_registry
     }
 

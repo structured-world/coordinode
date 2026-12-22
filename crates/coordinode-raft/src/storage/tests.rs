@@ -70,6 +70,61 @@ fn received(engine: &StorageEngine, bytes: &[u8]) -> SnapshotData {
     )
 }
 
+// -- AppendNotifier --
+
+/// A wait dropped before its proposal reached the log (Raft refused it, or
+/// the caller gave up) leaves nothing registered, however far it waited for
+/// the entry to go. One answered and never read leaves nothing either.
+/// Bug prevented: each such wait stayed registered for good, and one for a
+/// write alone made every later append look its proposals up.
+#[test]
+fn a_dropped_append_wait_leaves_nothing_registered() {
+    use coordinode_core::txn::proposal::ProposalId;
+
+    let notifier = AppendNotifier::default();
+    let id = ProposalId::from_raw(1);
+    for (reach, registered) in [(LogReach::Durable, (1, 0)), (LogReach::Written, (1, 1))] {
+        let refused = notifier.subscribe(id, reach);
+        assert_eq!(notifier.registered(), registered, "{reach:?}: waiting");
+        drop(refused);
+        assert_eq!(notifier.registered(), (0, 0), "{reach:?}: given up");
+
+        let unread = notifier.subscribe(id, reach);
+        notifier.notify_written(&[(id, 7)]);
+        notifier.notify(id, 7);
+        assert_eq!(notifier.registered(), (0, 0), "{reach:?}: answered");
+        drop(unread);
+        assert_eq!(notifier.registered(), (0, 0), "{reach:?}: never read");
+    }
+}
+
+/// A wait that took the place of another for the same proposal outlives it:
+/// dropping the one before neither removes it nor miscounts it, and it is
+/// answered.
+#[tokio::test]
+async fn a_dropped_append_wait_leaves_the_one_that_replaced_it() {
+    use coordinode_core::txn::proposal::ProposalId;
+
+    let notifier = AppendNotifier::default();
+    let id = ProposalId::from_raw(1);
+    for reach in [LogReach::Durable, LogReach::Written] {
+        let before = notifier.subscribe(id, LogReach::Written);
+        let kept = notifier.subscribe(id, reach);
+        let live = (1, usize::from(reach == LogReach::Written));
+        assert_eq!(
+            notifier.registered(),
+            live,
+            "{reach:?}: one takes the place"
+        );
+        drop(before);
+        assert_eq!(notifier.registered(), live, "{reach:?}: the live one stays");
+        notifier.notify_written(&[(id, 7)]);
+        notifier.notify(id, 7);
+        assert_eq!(kept.await.expect("answered"), 7, "{reach:?}");
+        assert_eq!(notifier.registered(), (0, 0));
+    }
+}
+
 // -- LogStore --
 
 mod pending_apply;

@@ -20,6 +20,7 @@
 pub mod evaluate;
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use coordinode_core::txn::invariant::{Claim, ClaimSet};
 use parking_lot::Mutex;
@@ -91,7 +92,10 @@ impl ClaimRegistry {
     /// timestamp: transactions that began with no commit between them share
     /// that timestamp, and two attempts under one identity would replace each
     /// other's claims instead of being checked against them.
-    pub fn reserve_attempt(&self, claims: &ClaimSet) -> Result<Reservation<'_>, Box<ClaimRefusal>> {
+    pub fn reserve_attempt(
+        self: &Arc<Self>,
+        claims: &ClaimSet,
+    ) -> Result<Reservation, Box<ClaimRefusal>> {
         let attempt = self
             .next_attempt
             .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
@@ -111,11 +115,11 @@ impl ClaimRegistry {
     /// The conflict is still there at `until`, the table is full, or
     /// [`ClaimRefusal::Stopped`] with the command's own reason.
     pub fn reserve_attempt_waiting(
-        &self,
+        self: &Arc<Self>,
         claims: &ClaimSet,
         until: std::time::Instant,
         stop: Option<&coordinode_core::budget::QueryBudget>,
-    ) -> Result<Reservation<'_>, Box<ClaimRefusal>> {
+    ) -> Result<Reservation, Box<ClaimRefusal>> {
         let attempt = self
             .next_attempt
             .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
@@ -161,7 +165,7 @@ impl ClaimRegistry {
             }
         }
         Ok(Reservation {
-            registry: self,
+            registry: Arc::clone(self),
             attempt,
         })
     }
@@ -238,15 +242,17 @@ impl ClaimRegistry {
     /// the lifetime of the guard. Tying it to a value the compiler drops on
     /// every path, rather than to a call at each exit, is what keeps a
     /// refusal, an error and a success from each needing their own release,
-    /// and one forgotten path from filling the table for good.
-    pub fn reserve_held<'r>(
-        &'r self,
+    /// and one forgotten path from filling the table for good. The guard owns
+    /// its share of the registry: the writes can apply after the caller that
+    /// reserved was answered and is gone.
+    pub fn reserve_held(
+        self: &Arc<Self>,
         attempt: u64,
         claims: &ClaimSet,
-    ) -> Result<Reservation<'r>, Box<ClaimRefusal>> {
+    ) -> Result<Reservation, Box<ClaimRefusal>> {
         self.reserve(attempt, claims)?;
         Ok(Reservation {
-            registry: self,
+            registry: Arc::clone(self),
             attempt,
         })
     }
@@ -264,12 +270,20 @@ impl ClaimRegistry {
 }
 
 /// One attempt's live reservation. Releases it on drop.
-pub struct Reservation<'r> {
-    registry: &'r ClaimRegistry,
+pub struct Reservation {
+    registry: Arc<ClaimRegistry>,
     attempt: u64,
 }
 
-impl Drop for Reservation<'_> {
+impl core::fmt::Debug for Reservation {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Reservation")
+            .field("attempt", &self.attempt)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for Reservation {
     fn drop(&mut self) {
         self.registry.release(self.attempt);
     }

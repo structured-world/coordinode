@@ -168,6 +168,7 @@ async fn a_batch_stamped_while_its_node_does_not_lead_is_refused() {
         proposal: make_proposal(&ProposalIdGenerator::new(), "node:1:batched", "v", ts),
         response_tx,
         _room: coordinode_storage::engine::footprint::Admitted::default(),
+        handed: None,
     };
     submit_batch(&raft, Some(&engine), vec![entry], "normal").await;
     let answer = answered.await.expect("answered");
@@ -175,6 +176,108 @@ async fn a_batch_stamped_while_its_node_does_not_lead_is_refused() {
         matches!(answer, Err(ProposalError::NotLeader { .. })),
         "refused as not the leader: {answer:?}"
     );
+}
+
+/// Wait until `cond` holds, for at most 10 s; fail naming `what` if it never
+/// does.
+async fn until(what: &str, cond: impl Fn() -> bool) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while !cond() {
+        assert!(tokio::time::Instant::now() < deadline, "{what}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// A submitter that leaves while its proposal is queued leaves the commit's
+/// keys to the queued entry, which goes to the log regardless: another commit
+/// of the key is refused while the entry is queued and while it is in the log
+/// and not applied, and admitted once it applied.
+/// Bug prevented: the keys were taken over only when the batch was built, so
+/// between the submitter's leaving and that a second commit was admitted, and
+/// the queued entry then replaced it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_queued_entry_keeps_the_keys_of_a_submitter_that_left() {
+    use coordinode_storage::engine::pending::Refusal;
+
+    let dir = TempDir::new().expect("tempdir");
+    let config = StorageConfig::with_endpoints(vec![EndpointConfig::new(
+        "default",
+        dir.path(),
+        Media::Hdd,
+        Durability::Durable,
+        Tier::Warm,
+    )]);
+    let oracle = Arc::new(coordinode_core::txn::timestamp::TimestampOracle::new());
+    let engine =
+        Arc::new(StorageEngine::open_with_oracle(&config, Arc::clone(&oracle)).expect("open"));
+    let node = RaftNode::open_with_oracle(1, Arc::clone(&engine), Some(Arc::clone(&oracle)))
+        .await
+        .expect("open raft node");
+    until("the node's startup writes are done", || {
+        node.version().group_pair().is_some()
+    })
+    .await;
+
+    // The only permit is taken, so the service holds the batch and gives
+    // nothing to the log.
+    let limiter = RateLimiter::new(1);
+    let permit = limiter.acquire(0).await.expect("the only permit");
+    let service = WaitForMajorityService::spawn_stamping(
+        Arc::clone(node.raft()),
+        limiter,
+        BatchConfig::default(),
+        Some(Arc::clone(&engine)),
+    );
+
+    let key = "node:1:queued";
+    let admit = || {
+        engine.pending_commits().admit_allocated(
+            || oracle.next().as_raw(),
+            vec![(engine.tree_id(Partition::Node), key.as_bytes().to_vec())],
+            Vec::new(),
+            None,
+        )
+    };
+    let refused = |when: &str| {
+        let second = admit().map(|(ts, _)| ts);
+        assert!(
+            matches!(second, Err(Refusal::Overlap { .. })),
+            "{when}: {second:?}"
+        );
+    };
+    let decided_in = engine.pending_commits().applied_term();
+    let (ts, admission) = admit().expect("the first commit");
+    let proposal = make_proposal(&ProposalIdGenerator::new(), key, "first", ts);
+    let id = proposal.id;
+    admission.seal(id, None, Some(decided_in));
+    let left = tokio::time::timeout(Duration::from_millis(50), service.submit(proposal)).await;
+    assert!(left.is_err(), "answered while queued: {left:?}");
+    drop(admission);
+    refused("the entry is queued");
+
+    let (reached, release) = node.pause_apply_at(node.applied_index() + 1);
+    drop(permit);
+    // The entry's own apply, or one before it: either way it is not finished
+    // until released.
+    reached.await.expect("the applies stopped");
+    assert!(engine.pending_commits().holds_sealed(id));
+    drop(release);
+    until("the queued entry applies", || {
+        engine
+            .get(Partition::Node, key.as_bytes())
+            .expect("read")
+            .as_deref()
+            == Some(b"first".as_slice())
+    })
+    .await;
+    until("nothing holds the key any more", || {
+        engine.pending_commits().in_flight() == 0
+    })
+    .await;
+    drop(admit().expect("a commit after it applied"));
+
+    service.shutdown().await;
+    node.shutdown().await.expect("shutdown");
 }
 
 /// batch_pipeline() convenience method on RaftNode works end-to-end.

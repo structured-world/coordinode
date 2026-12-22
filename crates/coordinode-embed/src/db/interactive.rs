@@ -1109,6 +1109,10 @@ impl Database {
                 transaction: Some(id),
                 message: detail,
             },
+            e @ CommitError::LeadershipChanged { .. } => DatabaseError::TransactionConflict {
+                transaction: Some(id),
+                message: e.to_string(),
+            },
             CommitError::Storage(s) => s.into(),
             CommitError::Serialization(detail) => {
                 DatabaseError::Other(format!("commit failed: {detail}"))

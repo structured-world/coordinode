@@ -100,8 +100,8 @@ coordinode-storage = { workspace = true, features = ["test-faults"] }
 # A vector test prints the graph when a search misses a node.
 coordinode-vector = { workspace = true, features = ["graph-dump"] }
 # The oplog placement test opens the consensus log store on an embedded
-# directory.
-coordinode-raft = { workspace = true }
+# directory; a replicated test holds one member's applies back.
+coordinode-raft = { workspace = true, features = ["test-faults"] }
 tempfile = { workspace = true }
 coordinode-test-fixtures = { workspace = true }
 metrics = { workspace = true }

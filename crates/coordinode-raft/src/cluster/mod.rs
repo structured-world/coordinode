@@ -218,16 +218,14 @@ impl Commands {
         for proposal in &request.proposals {
             held.seal(proposal.id);
         }
-        let written = match crate::closure::stamp(&self.raft, &self.engine, &mut request).await {
-            Ok(stamped) => stamped
-                .client_write(&self.raft, request)
-                .await
-                .map(|_| ())
-                .map_err(|e| e.to_string()),
-            Err(e) => Err(e.to_string()),
-        };
-        drop(held);
-        written
+        let stamped = crate::closure::stamp(&self.raft, &self.engine, &mut request)
+            .await
+            .map_err(|e| e.to_string())?;
+        stamped
+            .client_write(&self.raft, request, held)
+            .await
+            .map(|_| ())
+            .map_err(|e| e.to_string())
     }
 }
 

@@ -884,20 +884,14 @@ async fn an_entry_stamped_under_an_earlier_leadership_is_not_appended() {
     )
     .await;
 
-    let refused = stamped.client_write(node.raft(), request).await;
+    let refused = stamped.client_write(node.raft(), request, hold).await;
     assert!(
-        matches!(
-            refused,
-            Err(openraft::error::RaftError::APIError(
-                openraft::error::ClientWriteError::ForwardToLeader(_)
-            ))
-        ),
+        matches!(refused, Err(ProposalError::NotLeader { .. })),
         "refused under the later leadership: {refused:?}"
     );
     // Refused, so nothing of it is in flight any more. A write handed over
     // afterwards applies after anything appended before it: once it has, the
     // refused entry would have applied too.
-    drop(hold);
     drop(held);
     drop(
         closed_by_its_own_entry(
@@ -975,8 +969,7 @@ async fn a_write_stamped_while_its_node_does_not_lead_is_refused() {
         .await
         .expect("reopen raft node");
     if let Ok((request, stamped, hold)) = first {
-        let landed = stamped.client_write(node.raft(), request).await;
-        drop(hold);
+        let landed = stamped.client_write(node.raft(), request, hold).await;
         assert!(landed.is_err(), "appended below the bound: {landed:?}");
     }
     assert!(
@@ -984,6 +977,322 @@ async fn a_write_stamped_while_its_node_does_not_lead_is_refused() {
         "nothing of it below the bound"
     );
     node.shutdown().await.expect("shutdown");
+}
+
+/// A commit decided in one term is not stamped in a later one of the same
+/// node: another leader may have written in between what the decision did not
+/// see. A first hand-over is refused with nothing proposed, so the commit
+/// starts over; a retry, whose earlier attempt may be in the log, has an
+/// unknown outcome. One already applied is stamped again: it can only settle.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_commit_decided_in_an_earlier_term_is_not_stamped() {
+    let dir = TempDir::new().expect("tempdir");
+    let config = StorageConfig::with_endpoints(vec![EndpointConfig::new(
+        "default",
+        dir.path(),
+        Media::Hdd,
+        Durability::Durable,
+        Tier::Warm,
+    )]);
+    let oracle = Arc::new(coordinode_core::txn::timestamp::TimestampOracle::new());
+    let engine =
+        Arc::new(StorageEngine::open_with_oracle(&config, Arc::clone(&oracle)).expect("open"));
+    let node = RaftNode::open_with_oracle(1, Arc::clone(&engine), Some(Arc::clone(&oracle)))
+        .await
+        .expect("open raft node");
+    settle(&node, &engine, &oracle).await;
+    let pending = engine.pending_commits();
+    let term = pending.applied_term();
+    assert_eq!(term, node.current_term());
+
+    node.shutdown().await.expect("shutdown");
+    let node = RaftNode::open_with_oracle(1, Arc::clone(&engine), Some(Arc::clone(&oracle)))
+        .await
+        .expect("reopen raft node");
+    until(
+        Duration::from_secs(10),
+        "the node leads again in a later term",
+        || {
+            pending.applied_term() > term
+                && pending.applied_term() == node.current_term()
+                && node.raft().as_leader().is_ok()
+        },
+    )
+    .await;
+    let pipeline = node.pipeline();
+    let ids = ProposalIdGenerator::with_base(1 << 59);
+    // A commit of `key` whose decision was made in the term given.
+    let admit = |key: &[u8], decided_in: u64| {
+        let (ts, admission) = pending
+            .admit_allocated(
+                || oracle.next().as_raw(),
+                vec![(engine.tree_id(Partition::Node), key.to_vec())],
+                Vec::new(),
+                None,
+            )
+            .expect("admitted");
+        let proposal = RaftProposal {
+            id: ids.next(),
+            mutations: unit![Mutation::Put {
+                partition: PartitionId::Node,
+                key: key.to_vec(),
+                value: b"v".to_vec(),
+            }],
+            commit_ts: Timestamp::from_raw(ts),
+            start_ts: Timestamp::from_raw(ts),
+            bypass_rate_limiter: false,
+        };
+        admission.seal(proposal.id, None, Some(decided_in));
+        (proposal, admission)
+    };
+
+    let (stale, stale_admission) = admit(b"node:1:decided-earlier", term);
+    let first = pipeline.entry(&stale, 0).await.map(|_| ());
+    assert!(
+        matches!(first, Err(ProposalError::LeadershipChanged { term: now }) if now > term),
+        "refused in the later term: {first:?}"
+    );
+    let retry = pipeline.entry(&stale, 1).await.map(|_| ());
+    assert!(
+        matches!(retry, Err(ProposalError::Timeout { retries: 1 })),
+        "a retry's first attempt may be in the log: {retry:?}"
+    );
+
+    // An early answer waits for the leader's append, which a refused commit
+    // never makes: it leaves no wait behind for one.
+    let before = node.append_notifier().registered();
+    let mut left_behind = Vec::new();
+    for (name, concern) in [
+        ("w:1 journal", WriteConcern::w1()),
+        ("w:1 memory", WriteConcern::memory()),
+    ] {
+        let (early, admission) = admit(format!("node:1:{name}").as_bytes(), term);
+        let refused = pipeline.propose_with_concern(&early, &concern);
+        assert!(
+            matches!(refused, Err(ProposalError::LeadershipChanged { term: now }) if now > term),
+            "{name}: refused before the hand-over: {refused:?}"
+        );
+        drop(admission);
+        left_behind.push((name, node.append_notifier().registered()));
+    }
+    assert_eq!(
+        left_behind,
+        [("w:1 journal", before), ("w:1 memory", before)],
+        "waits registered (all, for a write alone)"
+    );
+
+    let (current, current_admission) = admit(b"node:1:decided-now", pending.applied_term());
+    pipeline
+        .entry(&current, 0)
+        .await
+        .map(|_| ())
+        .expect("decided in the term it is stamped in");
+
+    pending.mark_applied([stale.id]);
+    pipeline
+        .entry(&stale, 1)
+        .await
+        .map(|_| ())
+        .expect("an applied one settles");
+    drop(stale_admission);
+    drop(current_admission);
+    node.shutdown().await.expect("shutdown");
+}
+
+/// A caller that goes away right after giving its entry to the log leaves the
+/// hand-over behind: it stands while the entry is not applied, and ends with
+/// the apply. The write is polled once and dropped, so nothing the caller
+/// could have learnt (the append among it) has reached it.
+/// Bug prevented: the hold dropped with the waiting future, freeing the keys
+/// of a commit that applied afterwards.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_abandoned_hand_over_stands_until_its_entry_applies() {
+    use std::future::Future as _;
+
+    let dir = TempDir::new().expect("tempdir");
+    let config = StorageConfig::with_endpoints(vec![EndpointConfig::new(
+        "default",
+        dir.path(),
+        Media::Hdd,
+        Durability::Durable,
+        Tier::Warm,
+    )]);
+    let oracle = Arc::new(coordinode_core::txn::timestamp::TimestampOracle::new());
+    let engine =
+        Arc::new(StorageEngine::open_with_oracle(&config, Arc::clone(&oracle)).expect("open"));
+    let node = RaftNode::open_with_oracle(1, Arc::clone(&engine), Some(Arc::clone(&oracle)))
+        .await
+        .expect("open raft node");
+    settle(&node, &engine, &oracle).await;
+    let pipeline = Arc::new(node.pipeline());
+    let ids = ProposalIdGenerator::new();
+    let put = |ts: u64, key: &[u8]| RaftProposal {
+        id: ids.next(),
+        mutations: unit![Mutation::Put {
+            partition: PartitionId::Node,
+            key: key.to_vec(),
+            value: b"v".to_vec(),
+        }],
+        commit_ts: Timestamp::from_raw(ts),
+        start_ts: Timestamp::from_raw(ts),
+        bypass_rate_limiter: false,
+    };
+
+    // The applies stop at the entry before the abandoned one.
+    let (reached, release) = node.pause_apply_at(node.applied_index() + 1);
+    let (blocker_ts, blocker_held) = held_write(&engine, &oracle);
+    let blocker = {
+        let pipeline = Arc::clone(&pipeline);
+        let proposal = put(blocker_ts, b"node:1:blocker");
+        tokio::spawn(async move { pipeline.propose_async(&proposal).await })
+    };
+    reached.await.expect("the applies stopped");
+
+    let (ts, held) = held_write(&engine, &oracle);
+    let key = b"node:1:abandoned";
+    let proposal = put(ts, key);
+    let (request, stamped, handed) = pipeline.entry(&proposal, 0).await.expect("stamped");
+    let mut write = Box::pin(stamped.client_write(node.raft(), request, handed));
+    let polled = std::future::poll_fn(|cx| {
+        std::task::Poll::Ready(write.as_mut().poll(cx).map(|answer| answer.map(|_| ())))
+    })
+    .await;
+    assert!(polled.is_pending(), "answered while paused: {polled:?}");
+    drop(write);
+    drop(held);
+
+    assert!(
+        engine.get(Partition::Node, key).expect("read").is_none(),
+        "the applies are stopped"
+    );
+    assert!(
+        engine.pending_commits().holds_sealed(proposal.id),
+        "the entry can still apply"
+    );
+
+    drop(release);
+    until(
+        Duration::from_secs(10),
+        "the abandoned entry applies",
+        || engine.get(Partition::Node, key).ok().flatten().is_some(),
+    )
+    .await;
+    until(Duration::from_secs(10), "its hand-over ends", || {
+        !engine.pending_commits().holds_sealed(proposal.id)
+    })
+    .await;
+    blocker.await.expect("join").expect("the blocker commits");
+    drop(blocker_held);
+    node.shutdown().await.expect("shutdown");
+}
+
+/// A `w:0` caller is answered at the hand-over, and its write counts against
+/// the limiter until the log answers for it, as under any other concern.
+/// Bug prevented: the permit went with the answer, so writes nobody waits for
+/// piled up in the log past the limit that holds every other one back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_nobody_waits_for_keeps_its_permit_until_the_log_answers() {
+    let dir = TempDir::new().expect("tempdir");
+    let config = StorageConfig::with_endpoints(vec![EndpointConfig::new(
+        "default",
+        dir.path(),
+        Media::Hdd,
+        Durability::Durable,
+        Tier::Warm,
+    )]);
+    let oracle = Arc::new(coordinode_core::txn::timestamp::TimestampOracle::new());
+    let engine =
+        Arc::new(StorageEngine::open_with_oracle(&config, Arc::clone(&oracle)).expect("open"));
+    let node = RaftNode::open_with_oracle(1, Arc::clone(&engine), Some(Arc::clone(&oracle)))
+        .await
+        .expect("open raft node");
+    settle(&node, &engine, &oracle).await;
+    let pipeline = RaftProposalPipeline {
+        rate_limiter: RateLimiter::new(1),
+        ..node.pipeline()
+    };
+    let (ts, held) = held_write(&engine, &oracle);
+    let proposal = RaftProposal {
+        id: ProposalIdGenerator::new().next(),
+        mutations: unit![Mutation::Put {
+            partition: PartitionId::Node,
+            key: b"node:1:unwaited".to_vec(),
+            value: b"v".to_vec(),
+        }],
+        commit_ts: Timestamp::from_raw(ts),
+        start_ts: Timestamp::from_raw(ts),
+        bypass_rate_limiter: false,
+    };
+
+    // The apply of this write, or of an entry before it, stops: the log has
+    // not answered for it.
+    let (reached, release) = node.pause_apply_at(node.applied_index() + 1);
+    pipeline
+        .propose_unacked(&proposal)
+        .await
+        .expect("answered at the hand-over");
+    reached.await.expect("the applies stopped");
+    let second =
+        tokio::time::timeout(Duration::from_millis(200), pipeline.rate_limiter.acquire(0)).await;
+    assert!(second.is_err(), "the write gave its permit back early");
+
+    drop(release);
+    tokio::time::timeout(Duration::from_secs(10), pipeline.rate_limiter.acquire(0))
+        .await
+        .expect("the permit comes back once the write applied")
+        .map(drop)
+        .expect("the limiter stands");
+    drop(held);
+    node.shutdown().await.expect("shutdown");
+}
+
+/// A log that stopped answers no write: the caller learns that the outcome is
+/// unknown, never that nothing was written, and the hand-over ends with it,
+/// so a stopped log leaves no holder behind.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_given_to_a_stopped_log_has_an_unknown_outcome() {
+    let dir = TempDir::new().expect("tempdir");
+    let config = StorageConfig::with_endpoints(vec![EndpointConfig::new(
+        "default",
+        dir.path(),
+        Media::Hdd,
+        Durability::Durable,
+        Tier::Warm,
+    )]);
+    let oracle = Arc::new(coordinode_core::txn::timestamp::TimestampOracle::new());
+    let engine =
+        Arc::new(StorageEngine::open_with_oracle(&config, Arc::clone(&oracle)).expect("open"));
+    let node = RaftNode::open_with_oracle(1, Arc::clone(&engine), Some(Arc::clone(&oracle)))
+        .await
+        .expect("open raft node");
+    settle(&node, &engine, &oracle).await;
+    let term = node.current_term();
+    let (ts, held) = held_write(&engine, &oracle);
+    let proposal = RaftProposal {
+        id: ProposalIdGenerator::new().next(),
+        mutations: unit![Mutation::Put {
+            partition: PartitionId::Node,
+            key: b"node:1:stopped".to_vec(),
+            value: b"v".to_vec(),
+        }],
+        commit_ts: Timestamp::from_raw(ts),
+        start_ts: Timestamp::from_raw(ts),
+        bypass_rate_limiter: false,
+    };
+    let (request, stamped, handed) = node
+        .pipeline()
+        .entry(&proposal, 0)
+        .await
+        .expect("stamped while it leads");
+    node.shutdown().await.expect("shutdown");
+
+    let answer = stamped.client_write(node.raft(), request, handed).await;
+    assert!(
+        matches!(answer, Err(ProposalError::LeadershipLost { term: lost }) if lost == term),
+        "a stopped log says nothing of the entry: {answer:?}"
+    );
+    drop(held);
+    assert!(!engine.pending_commits().holds_sealed(proposal.id));
 }
 
 /// The last log index `node` holds.

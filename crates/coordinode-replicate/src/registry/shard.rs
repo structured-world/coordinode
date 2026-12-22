@@ -490,6 +490,7 @@ impl RegistryCore {
             Err(
                 e @ (ProposalError::BelowClosedBound { .. }
                 | ProposalError::LeaderNotReady { .. }
+                | ProposalError::LeadershipChanged { .. }
                 | ProposalError::Unencodable(_)
                 | ProposalError::OutOfSpace { .. }
                 | ProposalError::CapacityExhausted { .. }
@@ -535,7 +536,8 @@ impl RegistryCore {
     }
 
     /// Commit what `stage` puts into one registry transaction. `Ok(false)`
-    /// when a condition it stated no longer holds.
+    /// when a condition it stated no longer holds, or it was read before this
+    /// member's term as leader began applying.
     fn commit_staged(
         &self,
         stage: impl FnOnce(&mut Transaction<'_>) -> Result<(), RegistryError>,
@@ -558,7 +560,11 @@ impl RegistryCore {
         };
         match txn.commit(&ctx) {
             Ok(_) => Ok(true),
-            Err(CommitError::RevisionMismatch { .. } | CommitError::Conflict(_)) => Ok(false),
+            Err(
+                CommitError::RevisionMismatch { .. }
+                | CommitError::Conflict(_)
+                | CommitError::LeadershipChanged { .. },
+            ) => Ok(false),
             Err(CommitError::NotLeader { leader_id }) => {
                 Err(RegistryError::NotLeader { leader_id })
             }
