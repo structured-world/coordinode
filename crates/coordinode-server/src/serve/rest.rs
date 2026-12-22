@@ -49,6 +49,47 @@ where
     }
 }
 
+/// The embedded REST/JSON proxy of the port at `listen`: it transcodes
+/// HTTP/JSON requests to the gRPC services via their `google.api.http`
+/// annotations.
+///
+/// # Errors
+///
+/// The proxy refuses its configuration.
+pub(super) fn transcoder(listen: &str) -> Result<structured_proxy::ProxyServer, String> {
+    use structured_proxy::config::{DescriptorSource, ProxyConfig};
+    // The config types are #[non_exhaustive]: start from the proxy's defaults
+    // and set what CoordiNode wires. Everything not named here keeps the
+    // default, including the forwarded headers (authorization, dpop, request
+    // id, forwarding and client headers, idempotency key).
+    let mut config = ProxyConfig::default();
+    config.descriptors = vec![DescriptorSource::Embedded {
+        bytes: super::CLIENT_DESCRIPTOR_SET,
+    }];
+    config.listen.http = listen.to_owned();
+    config.service.name = "coordinode".into();
+    // A REST call names its namespace as a gRPC call does: the header reaches
+    // the service it is transcoded to.
+    config
+        .forwarded_headers
+        .push(crate::services::namespace::NAMESPACE_HEADER.to_owned());
+    // So does the API key it proves its principal with; the service accepts it
+    // only over the port's TLS, which the transcoded call carries as the gRPC
+    // port's own calls do.
+    config
+        .forwarded_headers
+        .push(crate::client_access::API_KEY_HEADER.to_owned());
+    // The proxy would otherwise mount its own /health and /metrics on the REST
+    // port, reporting proxy state. CoordiNode publishes those for the database
+    // itself on the ops port, where the documented endpoints live.
+    config.health.enabled = false;
+    config.metrics.enabled = false;
+    config
+        .validate()
+        .map_err(|e| format!("REST proxy config: {e}"))?;
+    Ok(structured_proxy::ProxyServer::from_config(config))
+}
+
 /// What the REST port serves with, gathered while the server starts.
 pub(super) struct RestPort {
     /// The port, already bound.

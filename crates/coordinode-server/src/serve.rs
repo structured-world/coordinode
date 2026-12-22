@@ -7,14 +7,12 @@ use std::sync::Arc;
 use tonic::transport::Server;
 use tracing::info;
 
-use crate::checkpoint;
 use crate::config;
 use crate::grpc;
 use crate::logging;
 use crate::ops;
 use crate::pg;
 use crate::proto;
-use crate::registry;
 use crate::services;
 
 /// The encoded descriptor set of the client-facing services: what the REST
@@ -50,56 +48,6 @@ fn set_nofile_limit(target: Option<u64>) -> Option<(u64, u64)> {
 #[cfg(not(unix))]
 fn set_nofile_limit(_target: Option<u64>) -> Option<(u64, u64)> {
     None
-}
-
-/// Delay before a periodic task's first run: `node_id mod 16` sixteenths of
-/// its interval, so a fleet does not run it in lockstep. The product is at
-/// most the interval itself, so it cannot overflow.
-fn startup_jitter(interval: std::time::Duration, node_id: u64) -> std::time::Duration {
-    // Below 16, so the conversion is lossless.
-    let slot = (node_id % 16) as u32;
-    interval / 16 * slot
-}
-
-/// The client profile shown to clients on the gRPC and REST ports: read and
-/// admit the certificate and key `(cert, key)` and, when given, the client CA
-/// at `ca` (mandatory client certificates with `require_client_auth`), all
-/// before the server binds a port, opens its store or joins a cluster. On a
-/// node with peers, a certificate claiming a node identity under `node`'s
-/// trust is refused as a client certificate.
-fn load_client_tls(
-    (cert, key): (&str, &str),
-    ca: Option<&str>,
-    require_client_auth: bool,
-    node: Option<&crate::node_identity::NodeIdentity>,
-) -> Result<coordinode_wire::peer::ClientTls, String> {
-    use coordinode_wire::peer::ClientCertificatePolicy;
-    let cert_pem = std::fs::read(cert).map_err(|e| format!("read tls_cert {cert}: {e}"))?;
-    let key_pem = std::fs::read(key).map_err(|e| format!("read tls_key {key}: {e}"))?;
-    let chain =
-        coordinode_wire::tls::load_certs(&cert_pem).map_err(|e| format!("tls_cert {cert}: {e}"))?;
-    let parsed = coordinode_wire::tls::load_private_key(&key_pem)
-        .map_err(|e| format!("tls_key {key}: {e}"))?;
-    let credentials = coordinode_wire::tls::ClientCredentials::new(chain, parsed)
-        .map_err(|e| format!("tls_cert {cert} / tls_key {key}: {e}"))?;
-    let policy = match ca {
-        Some(path) => {
-            let pem = std::fs::read(path).map_err(|e| format!("read tls_ca {path}: {e}"))?;
-            let roots = coordinode_wire::tls::load_certs(&pem)
-                .map_err(|e| format!("tls_ca {path}: {e}"))?;
-            if require_client_auth {
-                ClientCertificatePolicy::Required(roots)
-            } else {
-                ClientCertificatePolicy::Optional(roots)
-            }
-        }
-        None => ClientCertificatePolicy::NotVerified,
-    };
-    coordinode_wire::peer::ClientTls::new(&credentials, policy, node.map(|node| node.context()))
-        .map_err(|e| match ca {
-            Some(path) => format!("tls_ca {path}: {e}"),
-            None => format!("client TLS: {e}"),
-        })
 }
 
 /// Run the server until SIGTERM or Ctrl+C.
@@ -150,66 +98,81 @@ pub(crate) async fn serve(
         }
     };
 
-    // Resolve the storage topology (an explicit multi-endpoint list or
-    // the single-endpoint `data_dir` desugar) and the page-ECC request
-    // once, while the config is still whole — the destructure below
-    // moves it field-by-field.
-    let mut storage_config = match cfg.resolve_storage_config() {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("error: storage endpoints: {e}");
-            std::process::exit(1);
-        }
-    };
-    let page_ecc_requested = cfg.page_ecc_requested();
-    let sizes = match cfg.byte_sizes() {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("error: {e}");
-            std::process::exit(1);
-        }
-    };
+    // Resolve the storage topology: an explicit multi-endpoint list or the
+    // single-endpoint `data_dir` desugar.
+    let mut storage_config = or_exit(cfg.resolve_storage_config(), "storage endpoints: ");
+    let sizes = or_exit(cfg.byte_sizes(), "");
 
-    // Bind the resolved settings into the local names the rest of the
-    // handler uses. `peers` becomes `None` when empty (= standalone),
-    // matching the cluster-detection contract below.
-    // Capture the scrub config before destructuring moves `cfg`.
     let scrub_cfg = cfg.scrub_config();
-    // Capture checkpoint settings before destructuring moves `cfg`.
-    let checkpoint_enabled = cfg.checkpoint_enabled;
-    let checkpoint_interval_secs = cfg.checkpoint_interval_secs;
-    let checkpoint_keep = cfg.checkpoint_keep;
     let checkpoint_dir = cfg.checkpoint_directory();
-    // Capture AFTER COMMIT trigger dispatch settings before the move
-    // (config-file surface; applied to the Database / worker below).
-    let trigger_dispatch_cfg = cfg.trigger_dispatch_config();
-    let trigger_dispatch_interval = cfg.trigger_dispatch_interval();
-    let namespace_session_limits = cfg.namespace_session_limits();
-    let blob_gc_policy = cfg.blob_gc_policy();
     let statement_defaults = cfg.statement_defaults();
     let peer_timeouts = cfg.peer_timeouts();
     // Refused at start: a timing that keeps a healthy group electing is not
     // one to run with.
     let election_timing = cfg.election_timing()?;
-    let election_preference = cfg.election_preference();
+    check_together(&cfg)?;
+    let clustered = !cfg.peers.is_empty();
+    let node_identity = credentials::node_identity(clustered, cfg.node_identity.take())?;
+    let client_tls = credentials::client_tls(&cfg, node_identity.as_deref())?;
+    // Who client sessions act as, chosen by the configuration before any
+    // request and checked against the client profile above. A configuration
+    // that chooses nothing serves no client: nothing is put in force in its
+    // place.
+    let client_access = Arc::new(
+        crate::client_access::ClientAccess::from_config(
+            cfg.client_access,
+            &cfg.api_keys,
+            client_tls.is_some(),
+            client_tls
+                .as_ref()
+                .is_some_and(coordinode_wire::peer::ClientTls::verifies_clients),
+        )
+        .map_err(|e| e.to_string())?,
+    );
+    let extension_config = std::mem::take(&mut cfg.extensions);
+
+    // Every setting is named here, so one added to the configuration does not
+    // compile until it is taken up: bound for this function, or `_` with what
+    // applies it. The bound ones are borrowed or copied; `cfg` stays whole.
     let config::ServerConfig {
         node_id,
-        grpc_addr,
-        advertise_addr,
-        rest_addr,
-        ops_addr,
-        pg_addr,
-        data_dir,
-        storage: _,
+        ref grpc_addr,
+        ref rest_addr,
+        ref ops_addr,
+        ref pg_addr,
+        ref data_dir,
         nofile,
-        max_connections,
-        request_timeout_secs,
         shutdown_grace_secs,
-        http2_keepalive_secs,
+        cdc_batch_size,
+        cdc_buffer_bytes,
+        slow_query_ms,
+        tls_require_client_auth,
+        checkpoint_enabled,
+        checkpoint_interval_secs,
+        checkpoint_keep,
+        // Resolved above: the mode, the storage topology, the wire level, the
+        // node identity, the client profile and access, the extensions' own.
+        mode: _,
+        storage: _,
+        wire_compression_level: _,
+        peers: _,
+        node_identity: _,
+        tls_cert: _,
+        tls_key: _,
+        tls_ca: _,
+        client_access: _,
+        api_keys: _,
+        extensions: _,
+        // Applied by `limited_server`, and the first two to the REST port.
+        request_timeout_secs: _,
+        max_connections: _,
+        http2_keepalive_secs: _,
         // Converted to bytes above (`sizes`).
         max_request_size_mb: _,
         cache_size_mb: _,
         write_buffer_mb: _,
+        maintenance_mb_per_sec: _,
+        write_slowdown_mb_per_sec: _,
         // Applied to the engine through resolve_storage_config above.
         retention_window_secs: _,
         max_invariant_claims: _,
@@ -222,10 +185,8 @@ pub(crate) async fn serve(
         temporal_node_copies: _,
         resume_free_bytes: _,
         free_space_check_ms: _,
-        maintenance_mb_per_sec: _,
         maintenance_backoff_ms: _,
         compaction_strategy: _,
-        write_slowdown_mb_per_sec: _,
         vector_locality_depth: _,
         scan_read_ahead_bytes: _,
         blob_block_bytes: _,
@@ -233,81 +194,66 @@ pub(crate) async fn serve(
         blob_file_dictionary_bytes: _,
         columnar_encoded_from_level: _,
         node_shard: _,
-        registry_heartbeat_ms,
-        cdc_batch_size,
-        cdc_buffer_bytes,
-        // Already captured above (statement_defaults) before the move.
+        // Resolved above into `statement_defaults`.
         default_read_concern: _,
         default_read_preference: _,
         default_write_concern: _,
         statement_timeout_ms: _,
-        interactive_txn_idle_timeout_secs,
-        interactive_txn_max_bytes,
-        interactive_txn_timeout_outcome,
-        autocommit_retry_attempts,
-        autocommit_retry_backoff_ms,
-        operation_admission_window,
-        peers: peers_vec,
-        membership_change_timeout_secs,
-        join_readiness_lag_entries,
-        join_timeout_secs,
-        raft_snapshot_entries,
-        raft_snapshot_log_bytes,
-        raft_snapshot_min_interval_secs,
-        commands_max,
-        session_commands_max,
-        waiting_commands_max,
-        routed_frames_ahead,
-        routed_row_batch_bytes,
-        // Already captured above (election_timing / _preference) before the move.
+        // Resolved above into `election_timing`.
         election_profile: _,
         election_heartbeat_ms: _,
         election_timeout_min_ms: _,
         election_timeout_max_ms: _,
-        election_preference: _,
-        planner_stats_ttl_secs,
-        slow_query_ms,
-        auto_advisory,
-        vector_build_wait_ms,
-        query_memory_limit_mb,
-        vector_retired_bytes_budget,
-        index_build_max_running,
-        index_build_older_transactions_wait_secs,
-        index_build_unique_read_limit,
-        index_build_statement_wait_secs,
-        index_check_interval_secs,
-        index_check_repair_batch,
-        index_check_memory_mb,
-        index_check_max_repairs,
-        index_implication_page,
-        index_fold_page,
-        index_maintenance_page_mb,
-        mode: _,
-        // Already consumed above via set_wire_zstd_level before serving.
-        wire_compression_level: _,
-        tls_cert,
-        tls_key,
-        tls_ca,
-        tls_require_client_auth,
-        client_access: client_access_setting,
-        api_keys,
-        node_identity: node_identity_settings,
-        // Already captured above (peer_timeouts) before the move.
+        // Resolved above into `peer_timeouts`.
         peer_connect_timeout_ms: _,
         peer_call_timeout_ms: _,
         peer_handshake_timeout_ms: _,
         tcp_keepalive_idle_secs: _,
         tcp_keepalive_interval_secs: _,
-        // Already captured above via scrub_cfg before the move.
+        // Resolved above into `scrub_cfg` and `checkpoint_dir`.
         scrub_enabled: _,
         scrub_interval_secs: _,
         scrub_throttle_ms: _,
-        // Already captured above before the move.
-        checkpoint_enabled: _,
-        checkpoint_interval_secs: _,
         checkpoint_dir: _,
-        checkpoint_keep: _,
-        // Already captured above (blob_gc_policy) before the move.
+        // Applied by `member::options`.
+        advertise_addr: _,
+        election_preference: _,
+        registry_heartbeat_ms: _,
+        raft_snapshot_entries: _,
+        raft_snapshot_log_bytes: _,
+        raft_snapshot_min_interval_secs: _,
+        commands_max: _,
+        session_commands_max: _,
+        waiting_commands_max: _,
+        routed_frames_ahead: _,
+        routed_row_batch_bytes: _,
+        // Applied by `member::apply_membership_limits`.
+        membership_change_timeout_secs: _,
+        join_readiness_lag_entries: _,
+        join_timeout_secs: _,
+        // Applied by `database_settings::apply`.
+        interactive_txn_idle_timeout_secs: _,
+        interactive_txn_max_bytes: _,
+        interactive_txn_timeout_outcome: _,
+        autocommit_retry_attempts: _,
+        autocommit_retry_backoff_ms: _,
+        operation_admission_window: _,
+        planner_stats_ttl_secs: _,
+        auto_advisory: _,
+        vector_build_wait_ms: _,
+        query_memory_limit_mb: _,
+        vector_retired_bytes_budget: _,
+        index_build_max_running: _,
+        index_build_older_transactions_wait_secs: _,
+        index_build_unique_read_limit: _,
+        index_build_statement_wait_secs: _,
+        index_check_interval_secs: _,
+        index_check_repair_batch: _,
+        index_check_memory_mb: _,
+        index_check_max_repairs: _,
+        index_implication_page: _,
+        index_fold_page: _,
+        index_maintenance_page_mb: _,
         blob_gc_grace_secs: _,
         blob_gc_upload_expiry_secs: _,
         blob_gc_batch: _,
@@ -316,104 +262,17 @@ pub(crate) async fn serve(
         blob_gc_retry_interval_secs: _,
         blob_gc_compact_after_mb: _,
         blob_gc_compact_after_secs: _,
-        // Already captured above (trigger_dispatch_cfg / _interval) before the move.
         trigger_max_cascade_depth: _,
         trigger_default_retry_attempts: _,
         trigger_default_backoff_ms: _,
+        // Applied where the member's background work and served namespaces
+        // are set up, below.
         trigger_dispatch_interval_ms: _,
-        // Already captured above (namespace_session_limits) before the move.
         namespace_idle_close_secs: _,
         max_open_namespaces: _,
-        extensions: extension_config,
     } = cfg;
-    let peers = if peers_vec.is_empty() {
-        None
-    } else {
-        Some(peers_vec)
-    };
     #[cfg(not(feature = "rest-proxy"))]
     let _ = rest_addr;
-
-    // Cross-field validation, deferred from CLI parse because the peer
-    // list can arrive from the config file: a node id above 1 only makes
-    // sense as a member of a multi-node cluster.
-    if node_id > 1 && peers.is_none() {
-        eprintln!(
-            "error: node_id={node_id} requires peers. \
-                     Single-node deployments always use node-id=1."
-        );
-        std::process::exit(1);
-    }
-    if tls_require_client_auth && tls_ca.is_none() {
-        return Err("tls_require_client_auth requires tls_ca".into());
-    }
-    // A node with peers authenticates every inter-node call under its node
-    // identity; there is no plaintext peer channel to fall back to. The node
-    // identity serves its peers only: clients see the client certificate
-    // below, never the node's.
-    let node_identity = match (&peers, node_identity_settings) {
-        (Some(_), None) => {
-            return Err(
-                "a node with peers needs node_identity: the certificate, key and \
-                        trust bundles it proves itself to its peers with"
-                    .into(),
-            );
-        }
-        (Some(_), Some(settings)) => Some(Arc::new(
-            crate::node_identity::NodeIdentity::load(settings)
-                .map_err(|e| format!("node_identity: {e}"))?,
-        )),
-        (None, Some(_)) => {
-            // Logging starts below; this line must not be lost.
-            eprintln!("warning: node_identity is configured without peers and is not used");
-            None
-        }
-        (None, None) => None,
-    };
-    // The client profile (tls_cert/tls_key, tls_ca, tls_require_client_auth),
-    // on a standalone server and on a node with peers alike, built whole before
-    // anything binds, opens or joins: a half pair, an unsupported key, a key
-    // that is not the certificate's or an unusable CA never leaves a server
-    // serving plaintext or announcing itself ready. Client certificates are
-    // verified within a client TLS connection, which needs the client
-    // profile's own certificate; the node identity never stands in for it.
-    let client_tls = match (tls_cert.as_deref(), tls_key.as_deref()) {
-        (None, None) if tls_require_client_auth || tls_ca.is_some() => {
-            return Err(
-                "tls_ca and tls_require_client_auth need the server's tls_cert and tls_key: \
-                        clients connect over TLS only under that certificate"
-                    .into(),
-            );
-        }
-        (None, None) => None,
-        (Some(cert), Some(key)) => Some(load_client_tls(
-            (cert, key),
-            tls_ca.as_deref(),
-            tls_require_client_auth,
-            node_identity.as_deref(),
-        )?),
-        (Some(_), None) => {
-            return Err("tls_cert is set without tls_key: set both, or neither".into());
-        }
-        (None, Some(_)) => {
-            return Err("tls_key is set without tls_cert: set both, or neither".into());
-        }
-    };
-    // Who client sessions act as, chosen by the configuration before any
-    // request and checked against the client profile above. A configuration
-    // that chooses nothing serves no client: nothing is put in force in its
-    // place.
-    let client_access = Arc::new(
-        crate::client_access::ClientAccess::from_config(
-            client_access_setting,
-            &api_keys,
-            client_tls.is_some(),
-            client_tls
-                .as_ref()
-                .is_some_and(coordinode_wire::peer::ClientTls::verifies_clients),
-        )
-        .map_err(|e| e.to_string())?,
-    );
 
     let cdc_tuning = {
         let default = services::cdc::CdcStreamTuning::default();
@@ -455,33 +314,20 @@ pub(crate) async fn serve(
     let rest_listener = tokio::net::TcpListener::bind(rest_addr.as_str())
         .await
         .map_err(|e| format!("cannot bind the REST address {rest_addr}: {e}"))?;
-    // Advertise address is what peers use to connect to this node.
-    // Falls back to grpc_addr when not explicitly set.
-    let effective_advertise = advertise_addr.unwrap_or_else(|| grpc_addr.clone());
-    let cluster_mode = peers.is_some();
     info!(
         data_dir = %data_dir,
         mode = %mode,
         node_id = node_id,
-        cluster = cluster_mode,
-        advertise = %effective_advertise,
+        cluster = clustered,
+        advertise = %member::advertised_address(&cfg),
         "coordinode v{} starting on {addr}",
         env!("CARGO_PKG_VERSION")
     );
     // The start's phases at debug level under one target, so a slow start can
     // be told apart (bind, store, consensus, serving) by enabling just these.
     tracing::debug!(target: "coordinode::startup", "listeners bound");
-    // Test builds only: COORDINODE_TEST_STARTUP_DELAY_MS holds the start
-    // between binding and opening the store, so a test drives a slow or hung
-    // start through the process.
     #[cfg(feature = "test-faults")]
-    if let Some(ms) = std::env::var("COORDINODE_TEST_STARTUP_DELAY_MS")
-        .ok()
-        .and_then(|ms| ms.parse::<u64>().ok())
-    {
-        tracing::warn!(ms, "test fault: the start is held before the store opens");
-        tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
-    }
+    test_faults::hold_start().await;
 
     coordinode_vector::metrics::log_simd_capabilities();
 
@@ -492,95 +338,30 @@ pub(crate) async fn serve(
     // - Cluster (--peers): multi-node Raft (GrpcNetwork, leader election).
     //   Writes replicated to followers before commit.
     //
-    // `raft_node_shared` provides the follower-read fence, ClusterService
-    // administration, and ensures consistent apply ordering via oracle.
-
-    // Common setup: open storage engine + timestamp oracle. The storage
-    // topology was resolved from config above (a multi-endpoint list or
-    // the single-endpoint `data_dir` desugar); apply the cache / write-
-    // buffer size overrides on top.
-    if let Some(bytes) = sizes.cache_bytes {
-        storage_config.block_cache_bytes = bytes;
-    }
-    if let Some(bytes) = sizes.write_buffer_bytes {
-        storage_config.max_write_buffer_bytes = bytes;
-    }
-    if let Some(bytes) = sizes.maintenance_bytes_per_sec {
-        storage_config.maintenance_bytes_per_sec = bytes;
-    }
-    if let Some(bytes) = sizes.write_slowdown_bytes_per_sec {
-        storage_config.write_slowdown_bytes_per_sec = bytes;
-    }
+    // The member's consensus node provides the follower-read fence,
+    // ClusterService administration, and ensures consistent apply ordering via
+    // oracle.
+    member::apply_sizes(&mut storage_config, &sizes);
     // Surface the page-ECC build/config mismatch: an operator who asked
     // for per-block ECC on a binary built without the feature gets a
     // no-op, not a silent one.
-    if page_ecc_requested && !cfg!(feature = "page_ecc") {
+    if cfg.page_ecc_requested() && !cfg!(feature = "page_ecc") {
         tracing::warn!(
             "a storage endpoint requests per-block ECC (page_ecc) but \
-                     this binary was built without the `page_ecc` feature — the \
-                     request has no on-disk effect; rebuild with \
-                     `--features page_ecc` to enable it"
+             this binary was built without the `page_ecc` feature: the \
+             request has no on-disk effect; rebuild with \
+             `--features page_ecc` to enable it"
         );
     }
     // The member: the store, its consensus node and the database over the
     // replicated pipeline, assembled by the embedded library the same way an
-    // embedding host gets it. Every mode writes through the log: a standalone
-    // server is a group of one, which is what lets it grow later.
-    let defaults = coordinode_raft::cluster::SnapshotTriggerConfig::default();
-    let mut member_options = coordinode_embed::replication::MemberOptions::new(node_id);
-    member_options.snapshots = coordinode_raft::cluster::SnapshotTriggerConfig {
-        logs_since_last: raft_snapshot_entries.map_or(defaults.logs_since_last, |n| n.get()),
-        log_bytes: raft_snapshot_log_bytes.map_or(defaults.log_bytes, |n| n.get()),
-        min_interval: raft_snapshot_min_interval_secs.map_or(defaults.min_interval, |n| {
-            std::time::Duration::from_secs(n.get())
-        }),
-    };
-    let routing = coordinode_embed::replication::routing::RoutingLimits::default();
-    member_options.routing = coordinode_embed::replication::routing::RoutingLimits {
-        commands: commands_max.map_or(routing.commands, |n| n.get()),
-        session_commands: session_commands_max.map_or(routing.session_commands, |n| n.get()),
-        waiting_commands: waiting_commands_max.unwrap_or(routing.waiting_commands),
-        frames_ahead: routed_frames_ahead.map_or(routing.frames_ahead, |n| n.get()),
-        row_batch_bytes: routed_row_batch_bytes.map_or(routing.row_batch_bytes, |n| n.get()),
-    };
-    member_options.timing = election_timing;
-    member_options.preference = election_preference;
-    // The member's database opens the one consumer registry over the
-    // group's log; the operator's cadence reaches its background service.
-    member_options.consumers = registry::background_config(registry::RegistryTuning {
-        heartbeat_window_ms: registry_heartbeat_ms,
-    });
-    // A server is not embedded in an application with a format of its own:
-    // its host epoch is zero.
-    member_options.host_epoch = 0;
-    if let (Some(peers_list), Some(identity)) = (&peers, &node_identity) {
-        info!(identity = %identity.context().identity(), "node identity");
-        let founding = if node_id == 1 {
-            info!(
-                peers = peers_list.len(),
-                node_id, "cluster mode: the member the group is formed around"
-            );
-            // A deployment named here is the one an existing deployment's
-            // node forms its group in; none founds a new one.
-            coordinode_embed::replication::Founding::Form {
-                deployment: identity.deployment()?,
-            }
-        } else {
-            info!(
-                peers = peers_list.len(),
-                node_id, "cluster mode: joining node"
-            );
-            coordinode_embed::replication::Founding::Join(identity.enrollment()?)
-        };
-        member_options.peering = Some(coordinode_embed::replication::Peering {
-            security: Arc::clone(identity.context()),
-            advertise: effective_advertise.clone(),
-            founding,
-            timeouts: peer_timeouts,
-        });
-    } else {
-        info!(node_id, "standalone mode: a group of one");
-    }
+    // embedding host gets it. Every mode writes through the log.
+    let member_options = member::options(
+        &cfg,
+        election_timing,
+        peer_timeouts,
+        node_identity.as_deref(),
+    )?;
     let mut member = coordinode_embed::replication::Member::open(&storage_config, member_options)
         .await
         .map_err(|e| format!("failed to open the member: {e}"))?;
@@ -593,431 +374,64 @@ pub(crate) async fn serve(
     // What it answers from the database is set once the member serves it.
     let readiness = ops::Readiness::default();
     let ops_views = Arc::new(ops::DatabaseViews::default());
-    // Consensus that stopped on a fatal error commits nothing more, and the
-    // process does not try to carry on: after a failed log sync the kernel
-    // may already have dropped the unsynced pages, so nothing written since
-    // the last good sync can be trusted. The node stops reporting ready and
-    // shuts down with an error; its supervisor restarts it and recovery
-    // replays the durable state, where every acknowledged write is.
-    let (fatal_tx, fatal_rx) = tokio::sync::watch::channel(None::<String>);
-    {
-        let node = Arc::clone(&raft_node);
-        let consensus_readiness = readiness.clone();
-        tokio::spawn(async move {
-            if let Some(fatal) = node.consensus_stopped().await {
-                // Down before anything else, so no probe that follows the
-                // report finds the node ready.
-                consensus_readiness.consensus_failed();
-                tracing::error!(
-                    %fatal,
-                    "consensus stopped on a fatal error; the process exits so it restarts \
-                     from its durable state"
-                );
-                fatal_tx.send_replace(Some(fatal));
-            }
-        });
-    }
-    // Test builds only: SIGUSR1 makes every later write of the Raft log fail,
-    // as a full disk does, so a test drives the failure through the process.
+    let fatal_rx = stopping::watch_consensus(Arc::clone(&raft_node), readiness.clone());
     #[cfg(all(unix, feature = "test-faults"))]
-    {
-        let mut fault =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::user_defined1())
-                .map_err(|e| format!("failed to install SIGUSR1 handler: {e}"))?;
-        let node = Arc::clone(&raft_node);
-        tokio::spawn(async move {
-            while fault.recv().await.is_some() {
-                node.fail_log_writes();
-                tracing::warn!("test fault: Raft log writes now fail");
-            }
-        });
-        // SIGUSR2 starts, and the next one stops, a stalling disk under the
-        // Raft log. By default each of its syncs first writes to the disk for
-        // a second, so the node waits on real block I/O as a disk shared with
-        // other writers makes it, and slows every process on that disk; a
-        // duration, not an amount, so a fast disk stalls as long. A
-        // process started with COORDINODE_TEST_DISK_STALL_OWN_MS instead
-        // holds each of its own syncs that long, as its own slow disk does,
-        // and leaves the disk to the others.
-        let own_ms: Option<u64> = std::env::var("COORDINODE_TEST_DISK_STALL_OWN_MS")
-            .ok()
-            .and_then(|ms| ms.parse().ok());
-        let mut stall =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::user_defined2())
-                .map_err(|e| format!("failed to install SIGUSR2 handler: {e}"))?;
-        tokio::spawn(async move {
-            use coordinode_storage::oplog::segment::{SYNC_STALL_IO_MS, SYNC_STALL_MS};
-            use std::sync::atomic::Ordering;
-            let (switch, on) = match own_ms {
-                Some(ms) => (&SYNC_STALL_MS, ms),
-                None => (&SYNC_STALL_IO_MS, 1_000),
-            };
-            while stall.recv().await.is_some() {
-                let stalled = switch.load(Ordering::Relaxed) == 0;
-                switch.store(if stalled { on } else { 0 }, Ordering::Relaxed);
-                tracing::warn!(
-                    stalled,
-                    own = own_ms.is_some(),
-                    "test fault: Raft log syncs stall"
-                );
-            }
-        });
-    }
-    // Reading the node's files again, on `POST /reload` and on SIGHUP: a
-    // renewed certificate or changed trust bundles take effect without a
-    // restart, and a set that does not validate leaves the last in force.
-    let reload: Option<ops::ReloadHook> = node_identity.clone().map(|identity| {
-        let hook: ops::ReloadHook = Arc::new(move || {
-            let outcome = identity.reload();
-            match &outcome {
-                Ok(()) => info!("node credentials and trust reloaded"),
-                Err(e) => tracing::error!(%e, "node credentials and trust not reloaded; the last valid ones stay"),
-            }
-            outcome
-        });
-        hook
-    });
+    test_faults::listen(Arc::clone(&raft_node))?;
+    let reload = node_identity.clone().map(credentials::reload_hook);
     #[cfg(unix)]
     if let Some(reload) = reload.clone() {
-        let mut hangup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
-            .map_err(|e| format!("failed to install SIGHUP handler: {e}"))?;
-        tokio::spawn(async move {
-            while hangup.recv().await.is_some() {
-                let reload = Arc::clone(&reload);
-                // The outcome is logged by the hook.
-                let _ = tokio::task::spawn_blocking(move || reload()).await;
-            }
-        });
+        credentials::reload_on_hangup(reload)?;
     }
-    let version_view: ops::VersionView = {
-        let node = Arc::clone(&raft_node);
-        Arc::new(move || {
-            serde_json::to_string(&node.version_report())
-                .unwrap_or_else(|e| format!(r#"{{"error":"version report: {e}"}}"#))
-        })
-    };
-    {
-        let (readiness, views) = (readiness.clone(), Arc::clone(&ops_views));
-        tokio::spawn(async move {
-            if let Err(e) =
-                ops::start_ops_server(ops_listener, readiness, version_view, reload, views).await
-            {
-                tracing::error!("ops server error: {e}");
-            }
-        });
+    ops_port::spawn(
+        ops_listener,
+        readiness.clone(),
+        Arc::clone(&raft_node),
+        reload,
+        Arc::clone(&ops_views),
+    );
+
+    // The background integrity scrub, and the repair of what it finds.
+    if scrub_cfg.enabled {
+        let scrub = maintenance::Scrub::new(
+            Arc::clone(&engine),
+            Arc::clone(&raft_node),
+            checkpoint_dir.clone(),
+            scrub_cfg,
+        );
+        tokio::spawn(scrub.run(node_id));
     }
 
-    // Background integrity scrub. Each node verifies its OWN local
-    // storage independently (no leader election — silent bit rot is a
-    // per-node, per-disk concern), so this is multi-instance-safe with
-    // no shared state. The scan is blocking file I/O, kept off the async
-    // runtime via spawn_blocking and throttled per config so it yields to
-    // production traffic.
-    {
-        if scrub_cfg.enabled {
-            let scrub_engine = Arc::clone(&engine);
-            let interval = scrub_cfg.interval;
-            // For WAL-replay repair: the Raft oplog source + the checkpoint
-            // base directory.
-            let scrub_raft = Arc::clone(&raft_node);
-            let scrub_ckpt_dir = checkpoint_dir.clone();
-            // Peers to pull a fresh copy from when scrub finds corruption
-            // (CE basic replica-fetch repair): the members at repair time,
-            // none when standalone. Each node repairs its own corruption
-            // independently.
-            let repair_installer = Arc::new(coordinode_replicate::SegmentInstaller::new(
-                Arc::clone(&engine),
-            ));
-            // Stagger the first run by node id so a fleet does not scrub
-            // in lockstep and saturate I/O cluster-wide at once.
-            let jitter = startup_jitter(interval, node_id);
-            tokio::spawn(async move {
-                tokio::time::sleep(jitter).await;
-                let mut ticker = tokio::time::interval(interval);
-                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                loop {
-                    ticker.tick().await;
-                    let eng = Arc::clone(&scrub_engine);
-                    let cfg2 = scrub_cfg.clone();
-                    match tokio::task::spawn_blocking(move || {
-                        coordinode_storage::scrub::scrub_all(&eng, &cfg2)
-                    })
-                    .await
-                    {
-                        Ok(Ok(report)) => {
-                            let now = std::time::SystemTime::now()
-                                .duration_since(std::time::UNIX_EPOCH)
-                                .map(|d| d.as_secs_f64())
-                                .unwrap_or(0.0);
-                            metrics::gauge!("coordinode_scrub_last_timestamp_seconds").set(now);
-                            metrics::gauge!("coordinode_scrub_duration_seconds")
-                                .set(report.duration.as_secs_f64());
-                            metrics::gauge!("coordinode_scrub_blocks_checked")
-                                .set(report.blocks_checked as f64);
-                            metrics::counter!("coordinode_scrub_pages_scanned_total")
-                                .increment(report.blocks_checked);
-                            let mut corrupt = std::collections::HashSet::new();
-                            if report.has_errors() {
-                                metrics::counter!("coordinode_scrub_errors_total")
-                                    .increment(report.errors.len() as u64);
-                                for err in &report.errors {
-                                    tracing::error!(
-                                        tree = %err.tree,
-                                        detail = %err.message,
-                                        "scrub detected corruption"
-                                    );
-                                    corrupt.insert(err.tree);
-                                }
-                            }
-                            // A rebuild a crash interrupted left its tree with
-                            // an unknown part of its data; the tree scrubs
-                            // clean, so only its intent says so.
-                            match scrub_engine.pending_rebuilds() {
-                                Ok(pending) => {
-                                    for id in pending {
-                                        tracing::error!(
-                                            tree = %id,
-                                            "tree rebuild was interrupted"
-                                        );
-                                        corrupt.insert(id);
-                                    }
-                                }
-                                Err(e) => tracing::warn!(%e, "reading rebuild intents failed"),
-                            }
-                            if !corrupt.is_empty() {
-                                // Basic replica-fetch repair: re-pull each
-                                // affected tree from healthy peers over the
-                                // swarm transport and re-install it. A
-                                // standalone node has no peer to repair from.
-                                // Peers serve the same tree, the same
-                                // partition of the same namespace, so a
-                                // namespace's corruption is repaired from its
-                                // own copies and no other.
-                                let trees: std::collections::BTreeSet<_> =
-                                    corrupt.into_iter().collect();
-                                for tree in trees {
-                                    // 1) Replica-fetch repair from healthy peers.
-                                    let repair_peers =
-                                        coordinode_embed::replication::segment_peers(&scrub_raft);
-                                    let from_peers = match &repair_peers {
-                                        None => None,
-                                        Some((links, peers)) => Some(
-                                            repair_installer
-                                                .repair_tree(
-                                                    links,
-                                                    peers,
-                                                    tree,
-                                                    1 << 20,
-                                                    coordinode_replicate::PieceEncoding::None,
-                                                )
-                                                .await,
-                                        ),
-                                    };
-                                    match from_peers {
-                                        Some(Ok(bytes)) => {
-                                            metrics::counter!("coordinode_scrub_repairs_total")
-                                                .increment(1);
-                                            tracing::info!(
-                                                %tree,
-                                                bytes,
-                                                "repaired tree from peers"
-                                            );
-                                            continue;
-                                        }
-                                        // No reachable replica (or none configured) → fall
-                                        // through to WAL-replay repair below.
-                                        None
-                                        | Some(Err(coordinode_replicate::RepairError::NoSource(
-                                            _,
-                                        ))) => {}
-                                        Some(Err(e)) => {
-                                            tracing::warn!(%tree, %e, "tree repair failed");
-                                            continue;
-                                        }
-                                    }
-
-                                    // 2) Rebuild from the latest local checkpoint and
-                                    // the Raft log, with the applies paused.
-                                    let Some(ckpt) = checkpoint::latest_checkpoint(&scrub_ckpt_dir)
-                                    else {
-                                        tracing::warn!(
-                                            %tree,
-                                            "no checkpoint available for WAL-replay repair"
-                                        );
-                                        continue;
-                                    };
-                                    let raft = Arc::clone(&scrub_raft);
-                                    match tokio::task::spawn_blocking(move || {
-                                        raft.rebuild_tree_from_checkpoint(&ckpt, tree)
-                                    })
-                                    .await
-                                    {
-                                        Ok(Ok(())) => {
-                                            metrics::counter!("coordinode_scrub_wal_repairs_total")
-                                                .increment(1);
-                                            tracing::info!(
-                                                %tree,
-                                                "repaired tree by WAL replay from checkpoint"
-                                            );
-                                        }
-                                        Ok(Err(e)) => {
-                                            tracing::warn!(%tree, %e, "WAL-replay repair failed")
-                                        }
-                                        Err(e) => {
-                                            tracing::warn!(%tree, %e, "WAL-replay repair task panicked")
-                                        }
-                                    }
-                                }
-                            } else {
-                                tracing::info!(
-                                    blocks = report.blocks_checked,
-                                    ssts = report.sst_files_checked,
-                                    duration_ms = report.duration.as_millis(),
-                                    "background scrub clean"
-                                );
-                            }
-                        }
-                        Ok(Err(e)) => tracing::warn!(%e, "background scrub failed"),
-                        Err(e) => tracing::warn!(%e, "background scrub task panicked"),
-                    }
-                }
-            });
-        }
-    }
-
-    // Periodic local checkpoints: the base WAL-replay repair rebuilds a
-    // corrupt partition from when no healthy replica can serve it. Per
-    // node, no leader election; blocking I/O kept off the runtime.
-    {
-        if checkpoint_enabled {
-            let ckpt_engine = Arc::clone(&engine);
-            let interval = std::time::Duration::from_secs(checkpoint_interval_secs.max(1));
-            let jitter = startup_jitter(interval, node_id);
-            tokio::spawn(async move {
-                tokio::time::sleep(jitter).await;
-                let mut ticker = tokio::time::interval(interval);
-                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                loop {
-                    ticker.tick().await;
-                    // A checkpoint copies the store to disk; with the disk
-                    // below its reserve it waits for the next tick.
-                    if ckpt_engine.space().is_paused() {
-                        tracing::warn!(
-                            "periodic checkpoint skipped: disk below its free-space reserve"
-                        );
-                        continue;
-                    }
-                    let eng = Arc::clone(&ckpt_engine);
-                    let dir = checkpoint_dir.clone();
-                    let now_secs = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_secs())
-                        .unwrap_or(0);
-                    match tokio::task::spawn_blocking(move || {
-                        let path = checkpoint::run_checkpoint_cycle(
-                            &eng,
-                            &dir,
-                            checkpoint_keep,
-                            now_secs,
-                        )?;
-                        // A rebuild from this checkpoint replays the Raft log
-                        // from what its trees lack; the log keeps that.
-                        let floor =
-                            coordinode_storage::engine::core::Deployment::checkpoint_raft_floor(
-                                &path,
-                            )
-                            .map_err(|e| format!("read the checkpoint's raft floor: {e}"))?;
-                        eng.set_raft_log_keep_from(floor);
-                        Ok::<_, String>(path)
-                    })
-                    .await
-                    {
-                        Ok(Ok(path)) => {
-                            metrics::counter!("coordinode_checkpoint_total").increment(1);
-                            metrics::gauge!("coordinode_checkpoint_last_timestamp_seconds")
-                                .set(now_secs as f64);
-                            tracing::info!(checkpoint = %path.display(), "checkpoint written");
-                        }
-                        Ok(Err(e)) => {
-                            metrics::counter!("coordinode_checkpoint_failures_total").increment(1);
-                            tracing::warn!(%e, "periodic checkpoint failed");
-                        }
-                        Err(e) => tracing::warn!(%e, "checkpoint task panicked"),
-                    }
-                }
-            });
-        }
+    // The checkpoints a damaged tree is rebuilt from when no healthy replica
+    // can serve it.
+    if checkpoint_enabled {
+        let checkpoints = maintenance::Checkpoints {
+            engine: Arc::clone(&engine),
+            dir: checkpoint_dir,
+            keep: checkpoint_keep,
+            interval: std::time::Duration::from_secs(checkpoint_interval_secs.max(1)),
+        };
+        tokio::spawn(checkpoints.run(node_id));
     }
 
     // The deployment a node joining this one's is configured with.
     if let Some(deployment) = raft_node.deployment() {
         info!(%deployment, "deployment");
     }
-    if let Some(secs) = membership_change_timeout_secs {
-        raft_node.set_membership_settle_timeout(std::time::Duration::from_secs(secs));
-    }
-    if let Some(entries) = join_readiness_lag_entries {
-        raft_node.set_join_readiness_lag(entries);
-    }
-    if let Some(secs) = join_timeout_secs {
-        raft_node.set_join_timeout(std::time::Duration::from_secs(secs.get()));
-    }
+    member::apply_membership_limits(&raft_node, &cfg);
 
-    // A member that joins its group serves its peers before it serves data:
-    // the group reaches it on the gRPC port to catch it up, and its clients
-    // are served once its namespace has arrived. Until then the port answers
-    // nodes only, through a second handle on the bound socket, so the port
-    // is held throughout and the full server below takes it over.
+    // A member that joins its group serves its peers before it serves data;
+    // the full server below takes the port over.
     let grpc_listener = match member.database() {
         Some(_) => grpc_listener,
         None => {
-            let identity = node_identity
-                .as_ref()
-                .ok_or("a joining member needs node_identity to serve its peers")?;
-            let held = grpc_listener
-                .into_std()
-                .map_err(|e| format!("the gRPC port: {e}"))?;
-            let early = held
-                .try_clone()
-                .and_then(tokio::net::TcpListener::from_std)
-                .map_err(|e| format!("the gRPC port: {e}"))?;
-            let held = tokio::net::TcpListener::from_std(held)
-                .map_err(|e| format!("the gRPC port: {e}"))?;
-            let incoming = coordinode_wire::peer::incoming(
-                early,
-                Some(identity.context()),
-                coordinode_wire::peer::Accept {
-                    clients: None,
-                    handshake_timeout: peer_timeouts.handshake,
-                    keepalive: peer_timeouts.keepalive,
-                },
+            member::serve_peers_until_caught_up(
+                &mut member,
+                grpc_listener,
+                node_identity.as_deref(),
+                &peer_timeouts,
+                sizes.max_request_bytes,
             )
-            .map_err(|e| format!("gRPC port TLS configuration: {e}"))?;
-            let mut routes = tonic::service::Routes::builder();
-            member.add_inter_node_services(&mut routes, sizes.max_request_bytes);
-            let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-            let peers_served = tokio::spawn(
-                Server::builder()
-                    .add_routes(routes.routes())
-                    .serve_with_incoming_shutdown(incoming, async {
-                        if stopped.await.is_err() {
-                            tracing::debug!("the joining member's peer listener lost its handle");
-                        }
-                    }),
-            );
-            info!(
-                node_id,
-                "awaiting the group's catalog before serving clients"
-            );
-            let served = member.serve().await.map(|_| ());
-            drop(stop);
-            match peers_served.await {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => tracing::warn!(%e, "the joining member's peer listener failed"),
-                Err(e) => tracing::warn!(%e, "the joining member's peer listener task failed"),
-            }
-            served.map_err(|e| format!("the member never served: {e}"))?;
-            held
+            .await?
         }
     };
     // The database is configured before the member's background work
@@ -1029,75 +443,8 @@ pub(crate) async fn serve(
     );
     {
         let mut database = database.write();
-        if let Some(secs) = planner_stats_ttl_secs {
-            database.set_stats_ttl(std::time::Duration::from_secs(secs));
-        }
-        if let Some(ms) = vector_build_wait_ms {
-            database.set_vector_build_wait(std::time::Duration::from_millis(ms));
-        }
-        database.set_auto_advisory(auto_advisory);
-        if let Some(mib) = query_memory_limit_mb {
-            // Refused at start rather than clamped: an operator who wrote a
-            // limit past the ceiling meant something the server cannot honour.
-            let bytes = mib
-                .checked_mul(1 << 20)
-                .ok_or_else(|| format!("query_memory_limit_mb = {mib} does not fit in bytes"))?;
-            database
-                .set_query_memory_limit(bytes)
-                .map_err(|e| format!("query_memory_limit_mb = {mib}: {e}"))?;
-        }
-        if let Some(bytes) = vector_retired_bytes_budget {
-            // A budget past the address space is no bound at all, which is what
-            // `usize::MAX` means.
-            database.set_vector_retired_bytes_budget(usize::try_from(bytes).unwrap_or(usize::MAX));
-        }
-        // Before any build resumes: this process takes up interrupted builds only
-        // once it leads, below.
-        let defaults = database.index_build_config();
-        let check_memory = match index_check_memory_mb {
-            None => defaults.check_memory,
-            // Refused at start rather than clamped, as the query limit is.
-            Some(mib) => mib
-                .get()
-                .checked_mul(1 << 20)
-                .ok_or_else(|| format!("index_check_memory_mb = {mib} does not fit in bytes"))?,
-        };
-        let maintenance_page_bytes = match index_maintenance_page_mb {
-            None => defaults.maintenance_page_bytes,
-            // Refused at start rather than clamped, as the check memory is.
-            Some(mib) => mib.get().checked_mul(1 << 20).ok_or_else(|| {
-                format!("index_maintenance_page_mb = {mib} does not fit in bytes")
-            })?,
-        };
-        database.set_index_build_config(coordinode_query::index::IndexBuildConfig {
-            max_running: index_build_max_running.map_or(defaults.max_running, |n| n.get()),
-            older_transactions_wait: index_build_older_transactions_wait_secs.map_or(
-                defaults.older_transactions_wait,
-                std::time::Duration::from_secs,
-            ),
-            unique_admission_read_limit: index_build_unique_read_limit
-                .unwrap_or(defaults.unique_admission_read_limit),
-            statement_wait: index_build_statement_wait_secs
-                .map_or(defaults.statement_wait, std::time::Duration::from_secs),
-            check_repair_batch: index_check_repair_batch
-                .map_or(defaults.check_repair_batch, |n| n.get()),
-            check_memory,
-            check_max_repairs: index_check_max_repairs.unwrap_or(defaults.check_max_repairs),
-            // Zero turns the periodic check off; reports and requests still
-            // check.
-            check_interval: match index_check_interval_secs {
-                None => defaults.check_interval,
-                Some(0) => None,
-                Some(secs) => Some(std::time::Duration::from_secs(secs)),
-            },
-            reconcile_page: index_implication_page.map_or(defaults.reconcile_page, |n| n.get()),
-            fold_page: index_fold_page.map_or(defaults.fold_page, |n| n.get()),
-            maintenance_page_bytes,
-        });
-        // What a statement executes under when neither it nor its session names a
-        // concern.
-        database.set_read_concern(statement_defaults.read_concern);
-        database.set_write_concern(statement_defaults.write_concern);
+        database_settings::apply(&mut database, &cfg, &statement_defaults)?;
+        database_settings::register_extensions(&mut database, &extensions)?;
     }
 
     // Live session registry for operational introspection
@@ -1106,45 +453,6 @@ pub(crate) async fn serve(
     // transactions) and the query engine (which reads a snapshot). The
     // transactions themselves, with their countdowns, are the database's.
     let session_registry = Arc::new(coordinode_session::SessionRegistry::new());
-
-    // Interactive-transaction tunables. Always resolved (the
-    // config gate carries the built-in defaults: 30s idle timeout,
-    // 256 MiB buffered-write ceiling per open transaction). The member's idle
-    // reaper reads the timeout set here at every pass.
-    {
-        let mut db = database.write();
-        db.set_interactive_idle_timeout(std::time::Duration::from_secs(
-            interactive_txn_idle_timeout_secs,
-        ));
-        db.set_max_interactive_txn_bytes(interactive_txn_max_bytes as usize);
-        db.set_interactive_timeout_outcome(interactive_txn_timeout_outcome.into());
-        db.set_autocommit_retry(
-            autocommit_retry_attempts,
-            std::time::Duration::from_millis(autocommit_retry_backoff_ms),
-        );
-        db.set_operation_admission_window(operation_admission_window);
-        // AFTER COMMIT trigger dispatch knobs from the config file.
-        // The same setter is the runtime `setParameters` seam.
-        db.set_trigger_dispatch_config(trigger_dispatch_cfg);
-        // Orphan blob collection from the config file; the same setter
-        // retunes the running collector.
-        db.set_blob_gc_policy(blob_gc_policy);
-        // Extension-op handlers registered by a downstream distribution. The
-        // planner resolves an op to its handler by name while building the
-        // plan, so this costs nothing on the row path. CE registers none and
-        // the registry stays empty.
-        for (name, handler) in &extensions.query_extensions {
-            db.register_extension(name.clone(), Arc::clone(handler));
-            info!(extension = %name, "query extension registered");
-        }
-        // Procedures a downstream distribution adds to the CE catalog. A name
-        // clash stops startup: serving a different procedure than the one
-        // registered would be worse than not serving.
-        for procedure in &extensions.procedures {
-            db.register_procedure(Arc::clone(procedure))?;
-            info!(procedure = %procedure.signature().name, "procedure registered");
-        }
-    }
 
     // Per-shard consumer-retention registry: every change-stream consumer is
     // registered here with its retention policy, over the history this node
@@ -1160,151 +468,26 @@ pub(crate) async fn serve(
     // Vector index observability: per-index serving state + freshness lag as
     // Prometheus gauges. The lag needs the engine's current committed HLC,
     // which is only meaningful at sample time, so a scrape samples them.
-    let sample_gauges: ops::SampleGauges = {
-        let db_metrics = Arc::clone(&database);
-        let engine_metrics = Arc::clone(&engine);
-        let version_node = Arc::clone(&raft_node);
-        let registry_metrics = consumer_registry.clone();
-        Arc::new(move || {
-            // Log lines dropped because the log writer fell behind.
-            metrics::gauge!("coordinode_log_dropped_lines").set(dropped_log_lines.get() as f64);
-            // How far each change-stream consumer is behind, sampled per
-            // scrape.
-            registry::sample_consumer_gauges(&registry_metrics);
-            // Where this member stands in consensus, sampled per scrape.
-            {
-                let raft = &version_node;
-                metrics::gauge!("coordinode_raft_term").set(raft.current_term() as f64);
-                metrics::gauge!("coordinode_raft_commit_index").set(raft.commit_index() as f64);
-                metrics::gauge!("coordinode_raft_applied_index").set(raft.applied_index() as f64);
-                let leads = raft.current_leader() == Some(raft.node_id());
-                metrics::gauge!("coordinode_raft_leader").set(if leads { 1.0 } else { 0.0 });
-            }
-            // This member's version, its group's, and whether it is
-            // read-only or its group paused: sampled per scrape.
-            {
-                let report = version_node.version_report();
-                metrics::gauge!("coordinode_version_engine_format").set(report.pair.engine as f64);
-                metrics::gauge!("coordinode_version_host_epoch").set(report.pair.host_epoch as f64);
-                if let Some(group) = report.group_pair {
-                    metrics::gauge!("coordinode_version_group_engine_format")
-                        .set(group.pair.engine as f64);
-                    metrics::gauge!("coordinode_version_group_host_epoch")
-                        .set(group.pair.host_epoch as f64);
-                }
-                metrics::gauge!("coordinode_version_read_only")
-                    .set(if report.read_only.is_some() { 1.0 } else { 0.0 });
-                metrics::gauge!("coordinode_version_pause_seconds")
-                    .set(report.pause_ms.map_or(0.0, |ms| ms as f64 / 1000.0));
-            }
-            // Orphan blob collection: backlog, what holds it, and what came
-            // back, sampled per scrape.
-            match db_metrics.read().blob_gc_status() {
-                Ok(status) => ops::sample_blob_gc(&status),
-                Err(e) => tracing::warn!(error = %e, "blob collection status unavailable"),
-            }
-            {
-                let committed = engine_metrics.snapshot();
-                let health = db_metrics.read().vector_index_registry().all_health();
-                for (label, property, state) in health {
-                    let code = match &state {
-                        coordinode_vector::health::IndexHealthState::Ready { .. } => 0.0,
-                        coordinode_vector::health::IndexHealthState::Rebuilding { .. } => 1.0,
-                        coordinode_vector::health::IndexHealthState::Offline { .. } => 2.0,
-                    };
-                    metrics::gauge!(
-                        "coordinode_vector_index_state",
-                        "label" => label.clone(),
-                        "property" => property.clone(),
-                    )
-                    .set(code);
-                    // Clamped at zero on purpose: the index may pass
-                    // `committed` after it was sampled, which is no lag.
-                    let lag = state
-                        .indexed_hlc()
-                        .map(|h| committed.saturating_sub(h))
-                        .unwrap_or(0);
-                    metrics::gauge!(
-                        "coordinode_vector_index_lag_hlc",
-                        "label" => label,
-                        "property" => property,
-                    )
-                    .set(lag as f64);
-                }
-                // Neighbour-list publication: memory replaced lists still
-                // hold for running searches, the age of the oldest of those,
-                // contention, and writers held off by the budget.
-                let publication = db_metrics
-                    .read()
-                    .vector_index_registry()
-                    .all_publication_stats();
-                for (label, property, s) in publication {
-                    let gauges: [(&'static str, f64); 5] = [
-                        (
-                            "coordinode_vector_index_retired_bytes",
-                            s.retired_bytes as f64,
-                        ),
-                        (
-                            "coordinode_vector_index_retired_lists",
-                            s.retired_lists as f64,
-                        ),
-                        (
-                            "coordinode_vector_index_oldest_operation_seconds",
-                            s.oldest_operation.as_secs_f64(),
-                        ),
-                        (
-                            "coordinode_vector_index_retired_nodes",
-                            s.retired_nodes as f64,
-                        ),
-                        ("coordinode_vector_index_free_slots", s.free_slots as f64),
-                    ];
-                    for (name, value) in gauges {
-                        metrics::gauge!(
-                            name,
-                            "label" => label.clone(),
-                            "property" => property.clone(),
-                        )
-                        .set(value);
-                    }
-                    // Monotonic since the index was created.
-                    let counters: [(&'static str, u64); 3] = [
-                        ("coordinode_vector_index_lost_cas_total", s.lost_cas),
-                        (
-                            "coordinode_vector_index_admission_waits_total",
-                            s.admission_waits,
-                        ),
-                        (
-                            "coordinode_vector_index_admission_wait_microseconds_total",
-                            s.admission_wait.as_micros() as u64,
-                        ),
-                    ];
-                    for (name, value) in counters {
-                        metrics::counter!(
-                            name,
-                            "label" => label.clone(),
-                            "property" => property.clone(),
-                        )
-                        .absolute(value);
-                    }
-                }
-            }
-        })
-    };
-
-    let raft_node_shared: Option<Arc<coordinode_raft::cluster::RaftNode>> =
-        Some(Arc::clone(&raft_node));
+    let sample_gauges = gauges::GaugeSources {
+        database: Arc::clone(&database),
+        engine: Arc::clone(&engine),
+        raft: Arc::clone(&raft_node),
+        consumers: consumer_registry.clone(),
+        dropped_log_lines,
+    }
+    .into_sampler();
 
     // The member's background work, now that the database is configured:
     // index definitions brought live as their entries apply, and on the
     // leader the index builds no executor finishes and AFTER COMMIT trigger
-    // dispatch, passes at least `trigger_dispatch_interval` apart.
-    member.start_background(trigger_dispatch_interval);
+    // dispatch, passes at least the configured interval apart.
+    member.start_background(cfg.trigger_dispatch_interval());
 
     // Each typed call works in the namespace it names, through the database
     // the member serves for it.
     member
         .served_database()
-        .set_session_limits(namespace_session_limits);
+        .set_session_limits(cfg.namespace_session_limits());
     let databases = services::namespace::Databases::serving(
         Arc::clone(member.served_database()),
         Arc::clone(&client_access),
@@ -1313,26 +496,21 @@ pub(crate) async fn serve(
     // One path for every Cypher statement, whichever transport carries it:
     // the unary service and the session share the settings, fence and
     // forwarding; the database records each statement for the advisor.
-    let statement_executor = {
-        // Over every namespace the member serves: a client session names its
-        // namespace, whose session opens beside the member on first use.
-        let executor = services::statement::StatementExecutor::serving(
-            Arc::clone(member.served_database()),
-            Arc::clone(&client_access),
-        )?
-        .with_statement_defaults(statement_defaults)
-        // The member's slots: its clients' commands and the ones its
-        // peers route here run in the same ones.
-        .with_command_slots(member.command_slots().clone())
-        .with_slow_query_threshold(Some(slow_query_ms.map_or(
-            services::statement::DEFAULT_SLOW_QUERY,
-            std::time::Duration::from_millis,
-        )));
-        match raft_node_shared {
-            Some(ref rn) => executor.with_raft_node(Arc::clone(rn)),
-            None => executor,
-        }
-    };
+    // Over every namespace the member serves: a client session names its
+    // namespace, whose session opens beside the member on first use.
+    let statement_executor = services::statement::StatementExecutor::serving(
+        Arc::clone(member.served_database()),
+        Arc::clone(&client_access),
+    )?
+    .with_statement_defaults(statement_defaults)
+    // The member's slots: its clients' commands and the ones its peers route
+    // here run in the same ones.
+    .with_command_slots(member.command_slots().clone())
+    .with_slow_query_threshold(Some(slow_query_ms.map_or(
+        services::statement::DEFAULT_SLOW_QUERY,
+        std::time::Duration::from_millis,
+    )))
+    .with_raft_node(Arc::clone(&raft_node));
     let cypher_service =
         services::cypher::CypherServiceImpl::from_executor(statement_executor.clone());
     // A publication this member does not decide goes to the leader the
@@ -1343,24 +521,13 @@ pub(crate) async fn serve(
     let text_service = services::text::TextServiceImpl::serving(databases.clone());
     let health_service = services::health::HealthServiceImpl;
     // CDC service: tails the Raft log up to the entries this node applied.
-    // Empty stream in embedded mode: there is no Raft log. Shared with the
-    // session service, whose subscriptions read through it.
+    // Shared with the session service, whose subscriptions read through it.
     let cdc_service = Arc::new(
-        match raft_node_shared {
-            Some(ref rn) => services::cdc::ChangeEventServiceImpl::for_raft_node(
-                &database.read().engine_shared(),
-                Arc::clone(rn),
-                consumer_registry,
-            )?,
-            None => services::cdc::ChangeEventServiceImpl::new(
-                0,
-                database.read().engine_shared(),
-                Vec::new(),
-                consumer_registry,
-                Arc::new(|| 0),
-                None,
-            ),
-        }
+        services::cdc::ChangeEventServiceImpl::for_raft_node(
+            &database.read().engine_shared(),
+            Arc::clone(&raft_node),
+            consumer_registry,
+        )?
         .with_tuning(cdc_tuning)
         // Its clients' streams read for the principal they prove.
         .with_client_access(Arc::clone(&client_access)),
@@ -1374,119 +541,45 @@ pub(crate) async fn serve(
             Arc::clone(&cdc_service),
         )));
 
-    // ClusterService: cluster join/leave lifecycle.
-    // Available only in cluster mode (requires a RaftNode).
-    let cluster_service = raft_node_shared.as_ref().map(|rn| {
-        // Its clients act as their credentials prove, as on every
-        // service; a member's forwarded decommission is admitted apart.
-        services::cluster::ClusterServiceImpl::new(Arc::clone(rn))
-            .with_client_access(Arc::clone(&client_access))
-    });
+    // ClusterService: cluster join/leave lifecycle. Its clients act as their
+    // credentials prove, as on every service; a member's forwarded
+    // decommission is admitted apart.
+    let cluster_service = services::cluster::ClusterServiceImpl::new(Arc::clone(&raft_node))
+        .with_client_access(Arc::clone(&client_access));
 
     // BlobService writes through the database, whose commits go through the
     // same log as every other write.
     let blob_service =
         services::blob::BlobServiceImpl::serving(databases).with_node(Arc::clone(&raft_node));
 
-    // What the ops server answers from the database, now that the member
-    // serves it: the gauges sampled per scrape, the series that go with what
-    // they describe (a columnar table's with its drop, a label's with its
-    // last node) and the operator's view of orphan blob collection.
-    let owned_series: ops::OwnedSeries = {
-        let engine = Arc::clone(&engine);
-        Arc::new(move |out: &mut String| {
-            engine.table_metrics().render(out);
-            engine.node_counts().render(out);
-        })
-    };
-    let blob_gc: ops::BlobGcView = {
-        let database = Arc::clone(&database);
-        Arc::new(move |request| {
-            let db = database.read();
-            match request {
-                ops::BlobGcRequest::Status => db
-                    .blob_gc_status()
-                    .map_err(|e| e.to_string())
-                    .and_then(|status| serde_json::to_string(&status).map_err(|e| e.to_string())),
-                ops::BlobGcRequest::Run { reconcile } => db
-                    .run_blob_gc(reconcile)
-                    .map_err(|e| e.to_string())
-                    .and_then(|pass| serde_json::to_string(&pass).map_err(|e| e.to_string())),
-            }
-        })
-    };
-    if ops_views.sample.set(sample_gauges).is_err()
-        || ops_views.owned.set(owned_series).is_err()
-        || ops_views.blob_gc.set(blob_gc).is_err()
-    {
-        return Err("the ops server's database views were set twice".into());
-    }
+    ops_port::publish_database_views(
+        &ops_views,
+        sample_gauges,
+        Arc::clone(&engine),
+        Arc::clone(&database),
+    )?;
 
     // The embedded REST/JSON proxy (default :7081, configurable via
-    // --rest-addr) transcodes HTTP/JSON requests to the gRPC services via
-    // their google.api.http annotations. It is configured here and starts
-    // serving once the services are registered, below. Compiled only when the
-    // `rest-proxy` feature is enabled (default); disable for embedded/mobile
-    // builds: --no-default-features --features vector,full-text
+    // --rest-addr). It is configured here and starts serving once the services
+    // are registered, below. Compiled only when the `rest-proxy` feature is
+    // enabled (default); disable for embedded/mobile builds:
+    // --no-default-features --features vector,full-text
     #[cfg(feature = "rest-proxy")]
-    let rest_proxy = {
-        use structured_proxy::config::{DescriptorSource, ProxyConfig};
-        // The config types are #[non_exhaustive]: start from the proxy's
-        // defaults and set what CoordiNode wires. Everything not named here
-        // keeps the default, including the forwarded headers (authorization,
-        // dpop, request id, forwarding and client headers, idempotency key).
-        let mut config = ProxyConfig::default();
-        config.descriptors = vec![DescriptorSource::Embedded {
-            bytes: CLIENT_DESCRIPTOR_SET,
-        }];
-        config.listen.http = rest_addr.clone();
-        config.service.name = "coordinode".into();
-        // A REST call names its namespace as a gRPC call does: the header
-        // reaches the service it is transcoded to.
-        config
-            .forwarded_headers
-            .push(services::namespace::NAMESPACE_HEADER.to_owned());
-        // So does the API key it proves its principal with; the service
-        // accepts it only over the port's TLS, which the transcoded call
-        // carries as the gRPC port's own calls do.
-        config
-            .forwarded_headers
-            .push(crate::client_access::API_KEY_HEADER.to_owned());
-        // The proxy would otherwise mount its own /health and /metrics on the
-        // REST port, reporting proxy state. CoordiNode publishes those for the
-        // database itself on the ops port, where the documented endpoints live.
-        config.health.enabled = false;
-        config.metrics.enabled = false;
-        config
-            .validate()
-            .map_err(|e| format!("REST proxy config: {e}"))?;
-        structured_proxy::ProxyServer::from_config(config)
-    };
+    let rest_proxy = rest::transcoder(rest_addr)?;
 
-    // PostgreSQL wire-protocol frontend: opt-in (only when an address is
-    // configured), trust authentication. Shares the same database handle
-    // as the gRPC/REST services so SQL over the wire sees identical state.
+    // PostgreSQL wire-protocol frontend: opt-in, only when an address is
+    // configured.
     if let Some(pg_addr) = pg_addr {
-        match pg_addr.parse::<SocketAddr>() {
-            Ok(pg_sockaddr) => {
-                let pg_db = services::namespace::Databases::serving(
-                    Arc::clone(member.served_database()),
-                    Arc::clone(&client_access),
-                );
-                // SQL statements run in the member's slots, as every other
-                // command does.
-                let pg_slots = member.command_slots().clone();
-                // The server's statement timeout, read live, for connections
-                // that set none.
-                let pg_executor = statement_executor.clone();
-                tokio::spawn(async move {
-                    if let Err(e) = pg::serve(pg_sockaddr, pg_db, pg_slots, pg_executor).await {
-                        tracing::error!("PostgreSQL wire server error: {e}");
-                    }
-                });
-            }
-            Err(e) => tracing::error!(addr = %pg_addr, "invalid --pg-addr: {e}"),
-        }
+        let databases = services::namespace::Databases::serving(
+            Arc::clone(member.served_database()),
+            Arc::clone(&client_access),
+        );
+        spawn_pg(
+            pg_addr,
+            databases,
+            member.command_slots().clone(),
+            statement_executor.clone(),
+        );
     }
 
     info!(
@@ -1501,76 +594,13 @@ pub(crate) async fn serve(
     // connections and waits for in-flight RPCs to complete before returning.
     // The returned future resolves → all Arc<Database> / Arc<RaftNode> drop
     // → StorageEngine::Drop flushes all memtables to SST files.
-    #[cfg(unix)]
-    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        .map_err(|e| format!("failed to install SIGTERM handler: {e}"))?;
+    let stop_requests = stop_request::StopRequests::listen()?;
 
-    let shutdown_readiness = readiness.clone();
-    let signals = async move {
-        #[cfg(unix)]
-        tokio::select! {
-            _ = sigterm.recv() => {
-                info!("SIGTERM received, initiating graceful shutdown");
-            }
-            _ = tokio::signal::ctrl_c() => {
-                info!("Ctrl+C received, initiating graceful shutdown");
-            }
-        }
-        // A Windows console process is asked to stop by a console control
-        // event, not a signal: Ctrl+C at a terminal, CTRL_BREAK from a
-        // supervisor that started it in its own process group, CTRL_CLOSE
-        // when its console goes away (`docker stop` on a Windows container)
-        // and CTRL_SHUTDOWN when the system shuts down. Each one gets the
-        // same graceful shutdown as SIGTERM.
-        #[cfg(windows)]
-        {
-            use tokio::signal::windows;
-            match (
-                windows::ctrl_c(),
-                windows::ctrl_break(),
-                windows::ctrl_close(),
-                windows::ctrl_shutdown(),
-            ) {
-                (Ok(mut c), Ok(mut brk), Ok(mut close), Ok(mut shutdown)) => {
-                    let event = tokio::select! {
-                        _ = c.recv() => "CTRL_C",
-                        _ = brk.recv() => "CTRL_BREAK",
-                        _ = close.recv() => "CTRL_CLOSE",
-                        _ = shutdown.recv() => "CTRL_SHUTDOWN",
-                    };
-                    info!(
-                        event,
-                        "console control event received, initiating graceful shutdown"
-                    );
-                }
-                // Without the handlers the process would still end on these
-                // events, only without draining; Ctrl+C alone is what is left.
-                _ => {
-                    tracing::warn!(
-                        "could not install the console control handlers; only Ctrl+C \
-                         shuts down gracefully"
-                    );
-                    if let Err(e) = tokio::signal::ctrl_c().await {
-                        tracing::warn!(%e, "Ctrl+C handler failed");
-                    }
-                }
-            }
-        }
-        #[cfg(not(any(unix, windows)))]
-        {
-            if let Err(e) = tokio::signal::ctrl_c().await {
-                tracing::warn!(%e, "Ctrl+C handler failed");
-            }
-            info!("Ctrl+C received, initiating graceful shutdown");
-        }
-    };
-    let mut fatal_watch = fatal_rx.clone();
     // Set once the stop starts: the drain window counts from it.
     let (stopping_tx, stopping_rx) = tokio::sync::watch::channel(false);
     // Sent on the stop request, and again when the gRPC serving ends on its
     // own: the REST port stops then too, its window counted from that moment.
     let stopping_tx = Arc::new(stopping_tx);
-    let stopping_on_signal = Arc::clone(&stopping_tx);
     // The member stops taking work once, on the stop request or when the
     // serving ends otherwise: /ready turns a balancer away, and new commands,
     // from clients or routed by peers, are refused while those running end
@@ -1580,7 +610,7 @@ pub(crate) async fn serve(
     // those. Commands already admitted and the log's apply still write.
     let stop_taking_work = {
         let (readiness, slots, engine) = (
-            shutdown_readiness,
+            readiness.clone(),
             member.command_slots().clone(),
             Arc::clone(member.engine()),
         );
@@ -1590,79 +620,32 @@ pub(crate) async fn serve(
             engine.stop_starting_compactions();
         }
     };
-    let stop_taking_work_on_signal = stop_taking_work.clone();
     // The member's consensus stops in a task of its own, started by the stop
     // request or by the serving's end, whichever comes first, and run to its
     // end once: the serving can be cut off at the drain window without
     // cutting off the stop.
-    let (stop_consensus, mut consensus_asked) = tokio::sync::watch::channel(false);
+    let (stop_consensus, consensus_asked) = tokio::sync::watch::channel(false);
     let (consensus_done, consensus_stopped) = tokio::sync::watch::channel(false);
-    // The node connections of the shared port, once it accepts them: after
-    // the consensus stops they carry nothing this member serves, and the
-    // peers, still running, would hold them open through the drain.
+    // The node connections of the shared port, once it accepts them.
     let node_connections: Arc<std::sync::OnceLock<coordinode_wire::peer::NodeConnections>> =
         Arc::default();
-    let consensus_stop = {
-        let node = Arc::clone(&raft_node);
-        let node_connections = Arc::clone(&node_connections);
-        tokio::spawn(async move {
-            if consensus_asked.wait_for(|asked| *asked).await.is_err() {
-                // The sender dropped with the serving: stop then too.
-                tracing::debug!("the serving ended without a stop request");
-            }
-            info!("stopping consensus before closing connections");
-            #[cfg(feature = "test-faults")]
-            consensus_stop_fault(&node, "start");
-            let stopped = node.shutdown().await;
-            #[cfg(feature = "test-faults")]
-            consensus_stop_fault(&node, "end");
-            if let Some(connections) = node_connections.get() {
-                connections.close();
-            }
-            consensus_done.send_replace(true);
-            stopped
-        })
-    };
-    let stop_consensus_on_signal = stop_consensus.clone();
-    let shutdown = async move {
-        tokio::select! {
-            () = signals => {}
-            () = fatal_reported(&mut fatal_watch) => {
-                info!("shutting down after a fatal consensus error");
-            }
-        }
-        stop_taking_work_on_signal();
-        stopping_on_signal.send_replace(true);
-        // Consensus stops while the server still serves: a leader hands its
-        // leadership over through the peers' connections, which only close
-        // after this. Waiting for them first would keep a member that no
-        // longer takes connections in the group, leading, until they did.
-        stop_consensus_on_signal.send_replace(true);
-        let mut stopped = consensus_stopped;
-        if stopped.wait_for(|done| *done).await.is_err() {
-            // The stop task ended without reporting: it is over either way.
-            tracing::debug!("the consensus stop task ended");
-        }
-    };
+    let consensus_stop = tokio::spawn(stopping::stop_consensus_when_asked(
+        Arc::clone(&raft_node),
+        consensus_asked,
+        Arc::clone(&node_connections),
+        consensus_done,
+    ));
+    let shutdown = stopping::Shutdown {
+        requests: stop_requests,
+        fatal: fatal_rx.clone(),
+        stop_taking_work: stop_taking_work.clone(),
+        stopping: Arc::clone(&stopping_tx),
+        stop_consensus: stop_consensus.clone(),
+        consensus_stopped,
+    }
+    .run();
     let grace = std::time::Duration::from_secs(shutdown_grace_secs.map_or(15, |s| s.get()));
-
-    // Network limits: per-request timeout, per-connection in-flight cap,
-    // and HTTP/2 keepalive pings. Each applies only when configured.
-    let mut server = Server::builder();
-    if let Some(secs) = request_timeout_secs {
-        server = server.timeout(std::time::Duration::from_secs(secs));
-    }
-    if let Some(n) = max_connections {
-        server = server.concurrency_limit_per_connection(n);
-    }
-    if let Some(secs) = http2_keepalive_secs {
-        server = server.http2_keepalive_interval(Some(std::time::Duration::from_secs(secs)));
-    }
-    // TCP keepalive on the standalone listener, as on the shared port, whose
-    // own accept loop applies it.
-    server = server
-        .tcp_keepalive(Some(peer_timeouts.keepalive.idle))
-        .tcp_keepalive_interval(Some(peer_timeouts.keepalive.interval));
+    let server = limited_server(&cfg, peer_timeouts.keepalive);
 
     // Client TLS: one client profile (tls_cert/tls_key, tls_ca,
     // tls_require_client_auth) for the gRPC and REST ports, standalone and
@@ -1716,7 +699,7 @@ pub(crate) async fn serve(
     let ctx = crate::builder::ServerContext::new(
         node_id,
         data_dir.clone(),
-        cluster_mode,
+        clustered,
         max_req_bytes,
         Arc::clone(&database),
         Arc::clone(&engine),
@@ -1742,6 +725,14 @@ pub(crate) async fn serve(
     // distribution can contribute its own before the router is assembled.
     // `Server::add_routes` and `Server::add_service` both end at
     // `Router::new`, so registration order is what it always was.
+    let session_service = services::session::SessionSvc::new(
+        statement_executor.clone(),
+        Arc::clone(&session_registry),
+    )
+    .with_change_streams(Arc::clone(&cdc_service))
+    // A session reports what its node can actually do: whether a leader is
+    // reachable, and so whether writes go through.
+    .with_cluster(Arc::clone(&raft_node));
     let mut routes = tonic::service::Routes::builder();
     routes
         .add_service(
@@ -1763,22 +754,8 @@ pub(crate) async fn serve(
             .max_decoding_message_size(max_req_bytes),
         )
         .add_service(
-            proto::session::session_service_server::SessionServiceServer::new({
-                let svc = services::session::SessionSvc::new(
-                    statement_executor.clone(),
-                    Arc::clone(&session_registry),
-                )
-                .with_change_streams(Arc::clone(&cdc_service));
-                // In a cluster, a session reports what its node can
-                // actually do: whether a leader is reachable, and so
-                // whether writes go through. Standalone keeps the
-                // always-writable default, which there is the truth.
-                match raft_node_shared.as_ref() {
-                    Some(raft) => svc.with_cluster(Arc::clone(raft)),
-                    None => svc,
-                }
-            })
-            .max_decoding_message_size(max_req_bytes),
+            proto::session::session_service_server::SessionServiceServer::new(session_service)
+                .max_decoding_message_size(max_req_bytes),
         )
         .add_service(
             proto::query::vector_service_server::VectorServiceServer::new(vector_service)
@@ -1801,16 +778,14 @@ pub(crate) async fn serve(
                 cdc_service,
             )
             .max_decoding_message_size(max_req_bytes),
+        )
+        .add_service(
+            proto::admin::cluster::cluster_service_server::ClusterServiceServer::new(
+                cluster_service,
+            )
+            .max_decoding_message_size(max_req_bytes),
         );
-
-    // Register ClusterService only in cluster mode (requires Raft node).
-    if let Some(cs) = cluster_service {
-        routes.add_service(
-            proto::admin::cluster::cluster_service_server::ClusterServiceServer::new(cs)
-                .max_decoding_message_size(max_req_bytes),
-        );
-        info!("ClusterService registered — cluster join/leave management available");
-    }
+    info!("ClusterService registered: cluster join/leave management available");
 
     // The services peers call (version handshake, consensus, segment
     // transfer) share the main gRPC port with the client services; each one
@@ -1843,13 +818,8 @@ pub(crate) async fn serve(
     ) {
         inter_node.push(coordinode_raft::proto::ROUTING_DESCRIPTOR_SET);
     }
-    let mut node_methods = Vec::new();
-    for set in &inter_node {
-        node_methods.extend(
-            grpc::routed_methods(set)
-                .map_err(|e| format!("an inter-node service's descriptor set: {e}"))?,
-        );
-    }
+    let node_methods = methods_of(&inter_node)
+        .map_err(|e| format!("an inter-node service's descriptor set: {e}"))?;
     routed.extend(inter_node);
 
     // Services contributed by a downstream distribution, added after the
@@ -1858,28 +828,15 @@ pub(crate) async fn serve(
         provider.register(&ctx, &mut routes);
         routed.push(provider.file_descriptor_set());
     }
-    let mut routed_methods = Vec::new();
-    for set in routed {
-        routed_methods.extend(
-            grpc::routed_methods(set)
-                .map_err(|e| format!("a gRPC service's descriptor set: {e}"))?,
-        );
-    }
+    let routed_methods =
+        methods_of(&routed).map_err(|e| format!("a gRPC service's descriptor set: {e}"))?;
 
     // NodeInfoLayer: inject x-coordinode-node / x-coordinode-hops /
     // x-coordinode-load response headers on every gRPC response, and on a
     // member that does not lead, the leader to move to.
-    let leadership: grpc::LeadershipSource = {
-        let node = Arc::clone(&raft_node);
-        Arc::new(move || match node.current_leader() {
-            Some(id) if id == node.node_id() => grpc::Leadership::Here,
-            Some(id) => grpc::Leadership::Elsewhere(id),
-            None => grpc::Leadership::Unknown,
-        })
-    };
     let node_info = grpc::NodeInfoLayer::new(node_id)
         .serving(routed_methods)
-        .with_leadership(leadership);
+        .with_leadership(leadership_of(Arc::clone(&raft_node)));
     // A later layer wraps the earlier ones: a node connection's call outside
     // the inter-node methods is refused before any service sees it.
     let mut server = server
@@ -1905,8 +862,8 @@ pub(crate) async fn serve(
         proxy: rest_proxy,
         routes: rest_routes,
         node_info,
-        request_timeout_secs,
-        max_connections,
+        request_timeout_secs: cfg.request_timeout_secs,
+        max_connections: cfg.max_connections,
         // The client profile of the gRPC port, with the very client
         // verifier, offering HTTP/1.1 beside HTTP/2.
         tls: client_tls.map(|tls| tls.http_config().clone()),
@@ -1924,9 +881,7 @@ pub(crate) async fn serve(
             match coordinode_wire::peer::incoming(grpc_listener, context.as_ref(), accept) {
                 Ok(incoming) => {
                     // Set before serving, which is what starts a stop.
-                    if node_connections.set(incoming.node_connections()).is_err() {
-                        tracing::error!("the shared port's node connections were set twice");
-                    }
+                    stopping::hold_node_connections(&node_connections, incoming.node_connections());
                     drain_within(
                         router.serve_with_incoming_shutdown(incoming, shutdown),
                         stopping_rx,
@@ -1985,6 +940,109 @@ pub(crate) async fn serve(
     Ok(())
 }
 
+/// `result`, or the end of the process with exit code 1 when a setting is
+/// refused: the refusal, after `context`, goes to stderr, as logging has not
+/// started yet.
+fn or_exit<T, E: std::fmt::Display>(result: Result<T, E>, context: &str) -> T {
+    match result {
+        Ok(value) => value,
+        Err(e) => {
+            eprintln!("error: {context}{e}");
+            std::process::exit(1);
+        }
+    }
+}
+
+/// Check the settings no single setting's parser can: those that need each
+/// other. They are checked here because either may come from the config file.
+///
+/// # Errors
+///
+/// `tls_require_client_auth` is set without the CA it verifies against. A
+/// node id that needs peers and has none ends the process.
+fn check_together(cfg: &config::ServerConfig) -> Result<(), String> {
+    // A node id above 1 only makes sense as a member of a multi-node cluster.
+    if cfg.node_id > 1 && cfg.peers.is_empty() {
+        eprintln!(
+            "error: node_id={} requires peers. \
+                     Single-node deployments always use node-id=1.",
+            cfg.node_id
+        );
+        std::process::exit(1);
+    }
+    if cfg.tls_require_client_auth && cfg.tls_ca.is_none() {
+        return Err("tls_require_client_auth requires tls_ca".to_owned());
+    }
+    Ok(())
+}
+
+/// A server under the configured network limits: per-request timeout,
+/// per-connection in-flight cap and HTTP/2 keepalive pings, each only when
+/// configured. TCP keepalive applies to the standalone listener as to the
+/// shared port, whose own accept loop applies it.
+fn limited_server(
+    cfg: &config::ServerConfig,
+    keepalive: coordinode_wire::peer::Keepalive,
+) -> Server {
+    let mut server = Server::builder();
+    if let Some(secs) = cfg.request_timeout_secs {
+        server = server.timeout(std::time::Duration::from_secs(secs));
+    }
+    if let Some(n) = cfg.max_connections {
+        server = server.concurrency_limit_per_connection(n);
+    }
+    if let Some(secs) = cfg.http2_keepalive_secs {
+        server = server.http2_keepalive_interval(Some(std::time::Duration::from_secs(secs)));
+    }
+    server
+        .tcp_keepalive(Some(keepalive.idle))
+        .tcp_keepalive_interval(Some(keepalive.interval))
+}
+
+/// Start the PostgreSQL wire-protocol frontend on `addr`: trust
+/// authentication, over the namespaces the gRPC and REST services serve, so
+/// SQL over the wire sees identical state. Its statements run in the member's
+/// `slots`, as every other command does, and connections that set no
+/// statement timeout read the server's live from `executor`. An address that
+/// does not parse or bind is logged and stops nothing else.
+fn spawn_pg(
+    addr: &str,
+    databases: services::namespace::Databases,
+    slots: coordinode_embed::replication::routing::CommandSlots,
+    executor: services::statement::StatementExecutor,
+) {
+    let sockaddr = match addr.parse::<SocketAddr>() {
+        Ok(sockaddr) => sockaddr,
+        Err(e) => {
+            tracing::error!(addr = %addr, "invalid --pg-addr: {e}");
+            return;
+        }
+    };
+    tokio::spawn(async move {
+        if let Err(e) = pg::serve(sockaddr, databases, slots, executor).await {
+            tracing::error!("PostgreSQL wire server error: {e}");
+        }
+    });
+}
+
+/// The methods the services of these encoded descriptor sets route.
+fn methods_of(descriptor_sets: &[&[u8]]) -> Result<Vec<String>, prost::DecodeError> {
+    let mut methods = Vec::new();
+    for set in descriptor_sets {
+        methods.extend(grpc::routed_methods(set)?);
+    }
+    Ok(methods)
+}
+
+/// Where the group's leader is, as `node` sees it at each call.
+fn leadership_of(node: Arc<coordinode_raft::cluster::RaftNode>) -> grpc::LeadershipSource {
+    Arc::new(move || match node.current_leader() {
+        Some(id) if id == node.node_id() => grpc::Leadership::Here,
+        Some(id) => grpc::Leadership::Elsewhere(id),
+        None => grpc::Leadership::Unknown,
+    })
+}
+
 /// Run `serving` until it returns, or until `grace` has passed since
 /// `stopping` was set, whichever comes first; dropping it then closes the
 /// connections still open. A graceful stop waits for every connection to
@@ -2015,35 +1073,6 @@ async fn drain_within<E>(
     }
 }
 
-/// Test builds only: `COORDINODE_TEST_CONSENSUS_STOP_MARKS` names a file
-/// that gets a line with `mark` each time the member's consensus stop starts
-/// and ends, so a test counts the stops; at the start,
-/// `COORDINODE_TEST_CONSENSUS_STOP_DELAY_MS` holds the stop that long before
-/// the consensus goes down, so a test drives it past the drain window.
-#[cfg(feature = "test-faults")]
-fn consensus_stop_fault(node: &coordinode_raft::cluster::RaftNode, mark: &str) {
-    use std::io::Write;
-
-    if let Some(path) = std::env::var_os("COORDINODE_TEST_CONSENSUS_STOP_MARKS") {
-        let written = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)
-            .and_then(|mut marks| writeln!(marks, "{mark}"));
-        if let Err(e) = written {
-            tracing::error!(%e, "test fault: writing a consensus stop mark");
-        }
-    }
-    if mark == "start"
-        && let Some(ms) = std::env::var("COORDINODE_TEST_CONSENSUS_STOP_DELAY_MS")
-            .ok()
-            .and_then(|ms| ms.parse::<u64>().ok())
-    {
-        tracing::warn!(ms, "test fault: the consensus stop is held");
-        node.before_consensus_stop(tokio::time::sleep(std::time::Duration::from_millis(ms)));
-    }
-}
-
 /// Resolves once the consensus watcher reports a fatal error; never when the
 /// watcher ends without one, which is a normal stop.
 async fn fatal_reported(fatal: &mut tokio::sync::watch::Receiver<Option<String>>) {
@@ -2052,8 +1081,18 @@ async fn fatal_reported(fatal: &mut tokio::sync::watch::Receiver<Option<String>>
     }
 }
 
+mod credentials;
+mod database_settings;
+mod gauges;
+mod maintenance;
+mod member;
+mod ops_port;
 #[cfg(feature = "rest-proxy")]
 mod rest;
+mod stop_request;
+mod stopping;
+#[cfg(feature = "test-faults")]
+mod test_faults;
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests;
