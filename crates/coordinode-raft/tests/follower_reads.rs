@@ -373,6 +373,106 @@ async fn a_linearizable_read_on_the_leader_waits_for_its_point_only_when_it_asks
     writer.await.expect("writer").expect("the held write lands");
 }
 
+/// Stop `leader`'s periodic heartbeats and wait until it holds no quorum
+/// acknowledgement a linearizable read could reuse, as a leader just elected
+/// holds none; the refusal a read that waits for nothing then gets. The
+/// caller has turned the other members' elections off.
+async fn without_a_lease(leader: &RaftNode) -> ReadFenceError {
+    leader.raft().runtime_config().heartbeat(false);
+    loop {
+        let read = leader
+            .read_fence()
+            .apply_default(ReadPreference::Primary, ReadConcern::Linearizable)
+            .await;
+        match read {
+            // Proved, and only the log behind it: the lease still holds.
+            Ok(()) => {}
+            Err(ReadFenceError::NotReady { missing, .. }) if missing.starts_with("the log") => {}
+            Err(refused) => return refused,
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// A linearizable read on a leader without a fresh quorum acknowledgement is
+/// refused at once as not ready when it waits for nothing, and otherwise
+/// obtains one from its group and is served.
+/// Bug prevented: the read only looked at the lease, so on a leader just
+/// elected in a healthy group it failed as a consensus error, however long it
+/// was allowed to wait.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_linearizable_read_without_a_lease_asks_the_quorum() {
+    tokio::time::timeout(CLUSTER_TEST_TIMEOUT, async {
+        let (_d1, _d2, _d3, n1, n2, n3) = bootstrap_3node().await;
+        for follower in [&n2, &n3] {
+            follower.raft().runtime_config().elect(false);
+        }
+
+        let refused = without_a_lease(&n1).await;
+        assert!(
+            matches!(refused, ReadFenceError::NotReady { waited: false, .. }),
+            "refused at once as not ready, got {refused:?}"
+        );
+        // No periodic heartbeat comes: only the read's own round can prove it.
+        n1.read_fence()
+            .apply(
+                ReadPreference::Primary,
+                ReadConcern::Linearizable,
+                READ_FENCE_TIMEOUT,
+                Some(std::time::Instant::now() + READ_FENCE_TIMEOUT),
+            )
+            .await
+            .expect("the group confirms its leader");
+
+        n1.shutdown().await.expect("s1");
+        n2.shutdown().await.expect("s2");
+        n3.shutdown().await.expect("s3");
+    })
+    .await
+    .expect("the test ends in time");
+}
+
+/// A leader no quorum answers never serves a linearizable read: the read is
+/// refused as not ready when its own wait ends first, and as unconfirmed
+/// leadership when the bound on proving it does.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_linearizable_read_no_quorum_confirms_is_refused() {
+    tokio::time::timeout(CLUSTER_TEST_TIMEOUT, async {
+        let (_d1, _d2, _d3, n1, n2, n3) = bootstrap_3node().await;
+        n2.shutdown().await.expect("s2");
+        n3.shutdown().await.expect("s3");
+        without_a_lease(&n1).await;
+
+        let short = Duration::from_millis(200);
+        for (bound, wait) in [(READ_FENCE_TIMEOUT, short), (short, READ_FENCE_TIMEOUT)] {
+            let refused = n1
+                .read_fence()
+                .apply(
+                    ReadPreference::Primary,
+                    ReadConcern::Linearizable,
+                    bound,
+                    Some(std::time::Instant::now() + wait),
+                )
+                .await
+                .expect_err("no quorum confirms the leader");
+            if wait < bound {
+                assert!(
+                    matches!(refused, ReadFenceError::NotReady { waited: true, .. }),
+                    "its own wait ended, got {refused:?}"
+                );
+            } else {
+                assert!(
+                    matches!(refused, ReadFenceError::LeaseTimeout { timeout_ms: 200 }),
+                    "the bound on the proof ended, got {refused:?}"
+                );
+            }
+        }
+        n1.shutdown().await.expect("s1");
+    })
+    .await
+    .expect("the test ends in time");
+}
+
 /// Majority concern: CE equivalent to Local. Passes.
 #[tokio::test(flavor = "multi_thread")]
 async fn majority_concern_passes_on_leader() {
