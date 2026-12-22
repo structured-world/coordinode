@@ -7516,6 +7516,11 @@ fn attach_document_into_temporal_target_writes_new_version_with_property() {
         matches!(new_version.get("address"), Some(Value::Document(_))),
         "new version carries attached address doc: {new_version:?}"
     );
+    assert_eq!(
+        db.label_counts().expect("label counts").get("Person"),
+        Some(&2),
+        "a temporal node counts once per stored version"
+    );
 }
 
 /// DETACH DOCUMENT FROM a TEMPORAL source works via
@@ -7566,6 +7571,11 @@ fn detach_document_from_temporal_source_writes_new_version_without_property() {
     assert!(
         matches!(new_version.get("address"), None | Some(Value::Null)),
         "new version must not have address: {new_version:?}"
+    );
+    assert_eq!(
+        db.label_counts().expect("label counts").get("Person"),
+        Some(&2),
+        "a temporal node counts once per stored version"
     );
 
     // The promoted Address node exists (created by execute_create_node).
