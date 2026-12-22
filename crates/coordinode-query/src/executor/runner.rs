@@ -10747,7 +10747,7 @@ fn indexed_candidates<'b>(
         let _lists = budget.reserve(
             list_bytes::<&coordinode_vector::hnsw::SearchResult>(hits.len())
                 .checked_add(list_bytes::<NodeId>(hits.len()))
-                .and_then(|b| b.checked_add(list_bytes::<(u64, f32, NodeRecord)>(hits.len())))
+                .and_then(|b| b.checked_add(list_bytes::<(u64, f64, NodeRecord)>(hits.len())))
                 .unwrap_or(u64::MAX),
         )?;
         let kept: Vec<_> = hits
@@ -10784,7 +10784,7 @@ fn carried_hits<'b>(
     budget: &'b coordinode_core::budget::QueryBudget,
     held: &mut coordinode_core::budget::MemoryCharge<'b>,
     ctx: &mut ExecutionContext<'_>,
-) -> Result<Vec<(u64, f32, NodeRecord)>, ExecutionError> {
+) -> Result<Vec<(u64, f64, NodeRecord)>, ExecutionError> {
     use coordinode_modality::NodeStore as _;
     let nodes = coordinode_modality::LocalNodeStore;
     let ids: Vec<NodeId> = hits.iter().map(|h| NodeId::from_raw(h.id)).collect();
