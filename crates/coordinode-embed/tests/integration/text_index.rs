@@ -771,6 +771,16 @@ fn assert_ranks_as_built_from(
     tx: Option<TransactionId>,
     live: &std::collections::BTreeMap<String, String>,
 ) {
+    assert_answers_as_built_from(db, tx, live, &QUERIES);
+}
+
+/// [`assert_ranks_as_built_from`] for the queries given.
+fn assert_answers_as_built_from(
+    db: &mut Database,
+    tx: Option<TransactionId>,
+    live: &std::collections::BTreeMap<String, String>,
+    queries: &[&str],
+) {
     let (mut model, model_dir) = open_db();
     model
         .execute_cypher("CREATE TEXT INDEX doc_body ON :Doc(body)")
@@ -780,7 +790,7 @@ fn assert_ranks_as_built_from(
             .execute_cypher(&format!("CREATE (:Doc {{name: '{name}', body: '{body}'}})"))
             .expect("model doc");
     }
-    for query in QUERIES {
+    for query in queries {
         let ours = doc_scores(db, tx, query);
         let expected = doc_scores(&mut model, None, query);
         assert_eq!(
@@ -940,6 +950,151 @@ fn own_writes_rank_as_an_index_holding_them() {
     );
     assert_ranks_as_built_from(&mut db, Some(tx), &live);
     db.rollback_transaction(tx).expect("rollback");
+}
+
+/// One text index read by three views at once: a transaction begun over
+/// `start`, the latest commit after document `later` was written, and a
+/// transaction on top of that commit with its own uncommitted `own`. Each is
+/// asked `queries` and must answer as an index holding exactly its documents;
+/// the scores of the first query are returned in that order. With `folded`
+/// the index holds the later commit itself, otherwise it is read from the
+/// store.
+fn three_views_of_one_text_index(
+    start: &[(&str, String)],
+    later: (&str, String),
+    own: (&str, String),
+    queries: &[&str],
+    folded: bool,
+) -> (
+    Database,
+    tempfile::TempDir,
+    Option<HeldCoverage>,
+    [std::collections::BTreeMap<String, f64>; 3],
+) {
+    let write = |live: &std::collections::BTreeMap<String, String>,
+                 (name, body): &(&str, String)| {
+        if live.contains_key(*name) {
+            format!("MATCH (n:Doc {{name: '{name}'}}) SET n.body = '{body}'")
+        } else {
+            format!("CREATE (:Doc {{name: '{name}', body: '{body}'}})")
+        }
+    };
+    let (mut db, dir) = open_db();
+    db.execute_cypher("CREATE TEXT INDEX doc_body ON :Doc(body)")
+        .expect("create text index");
+    let mut before = std::collections::BTreeMap::new();
+    for doc in start {
+        db.execute_cypher(&write(&before, doc)).expect("start doc");
+        before.insert(doc.0.to_owned(), doc.1.clone());
+    }
+    await_folded(&db);
+    let held = (!folded).then(|| HeldCoverage::hold(&db, 1024));
+
+    let earlier = db.begin_transaction().expect("begin at the start");
+    db.execute_cypher(&write(&before, &later))
+        .expect("later commit");
+    let mut latest = before.clone();
+    latest.insert(later.0.to_owned(), later.1.clone());
+    if folded {
+        await_folded(&db);
+    }
+    let writer = db.begin_transaction().expect("begin after the commit");
+    db.execute_in_transaction(writer, &write(&latest, &own), None)
+        .expect("own write");
+    let mut private = latest.clone();
+    private.insert(own.0.to_owned(), own.1.clone());
+
+    let views = [
+        (Some(earlier), &before),
+        (None, &latest),
+        (Some(writer), &private),
+    ];
+    let scores = views.map(|(tx, live)| {
+        assert_answers_as_built_from(&mut db, tx, live, queries);
+        doc_scores(&mut db, tx, queries[0])
+    });
+    db.rollback_transaction(writer)
+        .expect("rollback the writer");
+    assert_answers_as_built_from(&mut db, None, &latest, queries);
+    db.rollback_transaction(earlier).expect("end the reader");
+    (db, dir, held, scores)
+}
+
+/// The order of two matches follows the view's own corpus. Only a document
+/// that does not match changes, and only its length: over short documents
+/// the short match leads, over long ones the match with more occurrences.
+#[test]
+fn a_change_away_from_the_matches_reorders_them_in_its_own_view_only() {
+    use coordinode_search::tantivy::multi_lang::TextRequest;
+    use coordinode_search::tantivy::pending::Matches;
+
+    let words = |hits: usize, word: &str, count: usize| {
+        let all = std::iter::repeat_n("rust", hits).chain(std::iter::repeat_n(word, count));
+        all.collect::<Vec<_>>().join(" ")
+    };
+    let mut start = vec![
+        ("short", words(1, "graph", 3)),
+        ("frequent", words(3, "graph", 29)),
+    ];
+    for name in ["f0", "f1", "f2", "f3", "f4", "f5", "f6", "f7"] {
+        start.push((name, words(0, "engine", 1)));
+    }
+    for folded in [false, true] {
+        let (mut db, _dir, _held, [earlier, latest, own]) = three_views_of_one_text_index(
+            &start,
+            ("f0", words(0, "engine", 600)),
+            ("f0", words(0, "engine", 1)),
+            &["rust"],
+            folded,
+        );
+        assert!(earlier["short"] > earlier["frequent"], "{earlier:?}");
+        assert!(latest["frequent"] > latest["short"], "{latest:?}");
+        assert!(own["short"] > own["frequent"], "{own:?}");
+
+        // A search for the best match alone agrees with the whole ranking.
+        let rows = db
+            .execute_cypher("MATCH (n:Doc {name: 'frequent'}) RETURN id(n) AS id")
+            .expect("id");
+        let best = db
+            .text_search(
+                "Doc",
+                "body",
+                TextRequest::Terms {
+                    query: "rust",
+                    language: None,
+                    snippets: false,
+                },
+                Matches::Top(1),
+            )
+            .expect("search")
+            .expect("the index exists");
+        let best: Vec<Value> = best.iter().map(|h| Value::Int(h.node_id as i64)).collect();
+        assert_eq!(rows[0].get("id"), best.first());
+    }
+}
+
+/// A word first written by a later commit, or by the reader itself, is one
+/// more word a prefix starts in that view and in no other, and counts in the
+/// scores there alone.
+#[test]
+fn a_prefix_matches_a_new_word_in_the_views_that_hold_it() {
+    let start = [
+        ("old", "storage graph".to_owned()),
+        ("other", "engine graph".to_owned()),
+    ];
+    for folded in [false, true] {
+        let (_db, _dir, _held, views) = three_views_of_one_text_index(
+            &start,
+            ("new", "storm graph".to_owned()),
+            ("mine", "stork graph".to_owned()),
+            &["stor*", "graph", "storm", "stork"],
+            folded,
+        );
+        let names = views.map(|scores| scores.into_keys().collect::<Vec<_>>());
+        assert_eq!(names[0], ["old"]);
+        assert_eq!(names[1], ["new", "old"]);
+        assert_eq!(names[2], ["mine", "new", "old"]);
+    }
 }
 
 /// A commit refused for a write conflict leaves nothing searchable: the
