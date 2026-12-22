@@ -13,7 +13,7 @@ use coordinode_core::schema::definition::{EdgeTypeSchema, LabelSchema};
 use super::ast::{
     CallYield, Clause, CreateClause, DeleteClause, Expr, MapProjectionItem, MatchClause,
     MergeClause, MergeNodesConflictStrategy, Pattern, PatternElement, Query, RemoveItem,
-    ReturnClause, SetItem, UnwindClause, UpsertClause, WithClause,
+    ReturnClause, SetItem, UnwindClause, UpsertClause, WithClause, YieldItem,
 };
 use crate::plan::TRANSFER_EDGE_VARIABLE;
 
@@ -272,11 +272,7 @@ impl<'a> Analyzer<'a> {
                 self.analyze_delete(dc);
             }
             Clause::DetachDocument(dd) => {
-                if !self.scope.contains_key(&dd.source_variable) {
-                    self.errors.push(SemanticError::UndefinedVariable {
-                        name: dd.source_variable.clone(),
-                    });
-                }
+                self.check_var_defined(&dd.source_variable);
                 // Bind the new target variable for subsequent clauses.
                 self.scope
                     .insert(dd.target_variable.clone(), dd.target_labels.clone());
@@ -298,92 +294,43 @@ impl<'a> Analyzer<'a> {
             }
             Clause::MergeNodes(mn) => {
                 // Both source variables must be bound by a preceding MATCH.
-                for v in [&mn.source_a, &mn.source_b] {
-                    if !self.scope.contains_key(v) {
-                        self.errors
-                            .push(SemanticError::UndefinedVariable { name: v.clone() });
-                    }
-                }
+                self.check_var_defined(&mn.source_a);
+                self.check_var_defined(&mn.source_b);
                 if let MergeNodesConflictStrategy::SetExpressions(ref items) = mn.conflict {
-                    for item in items {
-                        self.check_set_item(item);
-                    }
+                    self.check_set_items(items);
                 }
             }
             Clause::CloneNode(cn) => {
                 // Source must be bound by a preceding MATCH.
-                if !self.scope.contains_key(&cn.source) {
-                    self.errors.push(SemanticError::UndefinedVariable {
-                        name: cn.source.clone(),
-                    });
-                }
+                self.check_var_defined(&cn.source);
                 // Bind the clone variable for subsequent clauses, inheriting the
                 // source's statically-known labels (the clone keeps them).
                 let labels = self.scope.get(&cn.source).cloned().unwrap_or_default();
                 self.scope.insert(cn.target.clone(), labels);
-                for item in &cn.set_items {
-                    self.check_set_item(item);
-                }
+                self.check_set_items(&cn.set_items);
             }
             Clause::RedirectEdges(re) => {
                 // Both endpoints must be bound by a preceding MATCH; the clause
                 // introduces no new variables.
-                for v in [&re.source, &re.target] {
-                    if !self.scope.contains_key(v) {
-                        self.errors
-                            .push(SemanticError::UndefinedVariable { name: v.clone() });
-                    }
-                }
+                self.check_var_defined(&re.source);
+                self.check_var_defined(&re.target);
             }
             Clause::RetypeNode(rn) => {
                 // The node must be bound; from here on it carries the new type.
-                if self.scope.contains_key(&rn.variable) {
-                    self.scope
-                        .insert(rn.variable.clone(), vec![rn.label.clone()]);
-                } else {
-                    self.errors.push(SemanticError::UndefinedVariable {
-                        name: rn.variable.clone(),
-                    });
+                self.check_var_defined(&rn.variable);
+                if let Some(labels) = self.scope.get_mut(&rn.variable) {
+                    *labels = vec![rn.label.clone()];
                 }
-                for item in &rn.set_items {
-                    self.check_set_item(item);
-                }
-                for item in &rn.remove_items {
-                    self.check_remove_item(item);
-                }
+                self.check_set_items(&rn.set_items);
+                self.check_remove_items(&rn.remove_items);
             }
-            Clause::Set(items, _violation_mode) => {
-                for item in items {
-                    self.check_set_item(item);
-                }
-            }
-            Clause::Remove(items) => {
-                for item in items {
-                    self.check_remove_item(item);
-                }
-            }
+            Clause::Set(items, _violation_mode) => self.check_set_items(items),
+            Clause::Remove(items) => self.check_remove_items(items),
             Clause::Call(cc) => {
-                for arg in &cc.args {
-                    self.check_expr(arg);
-                }
-                // Yielded columns become variables; one already in scope, or
-                // yielded twice, would be declared twice.
+                self.check_exprs(&cc.args);
                 if let Some(CallYield::Items { items, filter }) = &cc.yields {
-                    let mut yielded = std::collections::HashSet::new();
-                    for item in items {
-                        let name = item.binding();
-                        if self.scope.contains_key(name) || !yielded.insert(name) {
-                            self.errors.push(SemanticError::DuplicateVariable {
-                                name: name.to_string(),
-                            });
-                        }
-                    }
-                    for item in items {
-                        self.scope.insert(item.binding().to_string(), Vec::new());
-                    }
-                    if let Some(filter) = filter {
-                        self.check_expr(filter);
-                    }
+                    self.bind_yielded(items);
+                    self.check_exprs(filter);
                 }
             }
             Clause::AlterLabel(_)
@@ -429,18 +376,11 @@ impl<'a> Analyzer<'a> {
                 self.check_expr(&fc.list);
                 // The loop variable is bound only inside the body; record it,
                 // analyze the body clauses, then restore the outer scope.
-                let had_var = self.scope.insert(fc.variable.clone(), Vec::new());
+                let outer = self.scope.insert(fc.variable.clone(), Vec::new());
                 for body_clause in &fc.body {
                     self.analyze_clause(body_clause);
                 }
-                match had_var {
-                    Some(prev) => {
-                        self.scope.insert(fc.variable.clone(), prev);
-                    }
-                    None => {
-                        self.scope.remove(&fc.variable);
-                    }
-                }
+                self.restore_binding(&fc.variable, outer);
             }
             Clause::CallSubquery(cs) => {
                 // The subquery runs in its own scope. A leading `WITH` imports
@@ -457,6 +397,23 @@ impl<'a> Analyzer<'a> {
                     self.scope.entry(k).or_insert(v);
                 }
             }
+        }
+    }
+
+    /// Bind the columns a procedure yields. One already in scope, or yielded
+    /// twice, would be declared twice.
+    fn bind_yielded(&mut self, items: &[YieldItem]) {
+        let mut yielded = std::collections::HashSet::new();
+        for item in items {
+            let name = item.binding();
+            if self.scope.contains_key(name) || !yielded.insert(name) {
+                self.errors.push(SemanticError::DuplicateVariable {
+                    name: name.to_string(),
+                });
+            }
+        }
+        for name in yielded {
+            self.scope.insert(name.to_string(), Vec::new());
         }
     }
 
@@ -624,26 +581,13 @@ impl<'a> Analyzer<'a> {
             .scope
             .insert(TRANSFER_EDGE_VARIABLE.to_string(), Vec::new());
         self.check_expr(predicate);
-        match outer {
-            Some(labels) => {
-                self.scope
-                    .insert(TRANSFER_EDGE_VARIABLE.to_string(), labels);
-            }
-            None => {
-                self.scope.remove(TRANSFER_EDGE_VARIABLE);
-            }
-        }
+        self.restore_binding(TRANSFER_EDGE_VARIABLE, outer);
     }
 
     /// Check that all variable references in an expression are defined.
     fn check_expr(&mut self, expr: &Expr) {
         match expr {
-            Expr::Variable(name) => {
-                if !self.scope.contains_key(name) {
-                    self.errors
-                        .push(SemanticError::UndefinedVariable { name: name.clone() });
-                }
-            }
+            Expr::Variable(name) => self.check_var_defined(name),
             Expr::PropertyAccess { expr, property } => {
                 self.check_expr(expr);
                 // If we can resolve the variable's label, check the property
@@ -659,32 +603,17 @@ impl<'a> Analyzer<'a> {
                 self.check_expr(expr);
             }
             Expr::FunctionCall { args, .. } => {
-                for arg in args {
-                    if *arg != Expr::Star {
-                        self.check_expr(arg);
-                    }
-                }
+                self.check_exprs(args);
             }
-            Expr::List(items) => {
-                for item in items {
-                    self.check_expr(item);
-                }
-            }
+            Expr::List(items) => self.check_exprs(items),
             Expr::MapLiteral(entries) => {
-                for (_, v) in entries {
-                    self.check_expr(v);
-                }
+                self.check_exprs(entries.iter().map(|(_, value)| value));
             }
             Expr::In { expr, list } => {
                 self.check_expr(expr);
                 self.check_expr(list);
             }
-            Expr::IsNull { expr, .. } => {
-                self.check_expr(expr);
-            }
-            Expr::IsTyped { expr, .. } => {
-                self.check_expr(expr);
-            }
+            Expr::IsNull { expr, .. } | Expr::IsTyped { expr, .. } => self.check_expr(expr),
             Expr::StringMatch { expr, pattern, .. } => {
                 self.check_expr(expr);
                 self.check_expr(pattern);
@@ -694,16 +623,12 @@ impl<'a> Analyzer<'a> {
                 when_clauses,
                 else_clause,
             } => {
-                if let Some(op) = operand {
-                    self.check_expr(op);
-                }
+                self.check_exprs(operand.as_deref());
                 for (when, then) in when_clauses {
                     self.check_expr(when);
                     self.check_expr(then);
                 }
-                if let Some(el) = else_clause {
-                    self.check_expr(el);
-                }
+                self.check_exprs(else_clause.as_deref());
             }
             Expr::MapProjection { expr, items } => {
                 self.check_expr(expr);
@@ -713,41 +638,14 @@ impl<'a> Analyzer<'a> {
                     }
                 }
             }
-            Expr::PatternPredicate(pattern) => {
-                // Check variables referenced in pattern nodes/relationships
-                for elem in &pattern.elements {
-                    match elem {
-                        PatternElement::Node(node) => {
-                            if let Some(ref name) = node.variable
-                                && !self.scope.contains_key(name)
-                            {
-                                self.errors
-                                    .push(SemanticError::UndefinedVariable { name: name.clone() });
-                            }
-                            for (_, v) in &node.properties {
-                                self.check_expr(v);
-                            }
-                        }
-                        PatternElement::Relationship(rel) => {
-                            for (_, v) in &rel.properties {
-                                self.check_expr(v);
-                            }
-                        }
-                    }
-                }
-            }
+            Expr::PatternPredicate(pattern) => self.check_pattern_predicate(pattern),
             Expr::Subscript { expr, index } => {
                 self.check_expr(expr);
                 self.check_expr(index);
             }
             Expr::Slice { expr, start, end } => {
                 self.check_expr(expr);
-                if let Some(s) = start {
-                    self.check_expr(s);
-                }
-                if let Some(e) = end {
-                    self.check_expr(e);
-                }
+                self.check_exprs(start.as_deref().into_iter().chain(end.as_deref()));
             }
             Expr::Reduce {
                 acc,
@@ -760,25 +658,11 @@ impl<'a> Analyzer<'a> {
                 // bound only while checking the step expression, then restored.
                 self.check_expr(init);
                 self.check_expr(list);
-                let prev_acc = self.scope.insert(acc.clone(), Vec::new());
-                let prev_var = self.scope.insert(var.clone(), Vec::new());
+                let outer_acc = self.scope.insert(acc.clone(), Vec::new());
+                let outer_var = self.scope.insert(var.clone(), Vec::new());
                 self.check_expr(expr);
-                match prev_var {
-                    Some(v) => {
-                        self.scope.insert(var.clone(), v);
-                    }
-                    None => {
-                        self.scope.remove(var);
-                    }
-                }
-                match prev_acc {
-                    Some(v) => {
-                        self.scope.insert(acc.clone(), v);
-                    }
-                    None => {
-                        self.scope.remove(acc);
-                    }
-                }
+                self.restore_binding(var, outer_var);
+                self.restore_binding(acc, outer_acc);
             }
             Expr::ExistsSubquery(_) | Expr::CountSubquery(_) | Expr::CollectSubquery { .. } => {
                 // The inner MATCH introduces its own scope (and may correlate on
@@ -795,16 +679,9 @@ impl<'a> Analyzer<'a> {
                 // list resolves in the outer scope; var is bound only while
                 // checking the predicate, then restored.
                 self.check_expr(list);
-                let prev = self.scope.insert(var.clone(), Vec::new());
+                let outer = self.scope.insert(var.clone(), Vec::new());
                 self.check_expr(pred);
-                match prev {
-                    Some(v) => {
-                        self.scope.insert(var.clone(), v);
-                    }
-                    None => {
-                        self.scope.remove(var);
-                    }
-                }
+                self.restore_binding(var, outer);
             }
             Expr::ListComprehension {
                 var,
@@ -813,24 +690,60 @@ impl<'a> Analyzer<'a> {
                 map,
             } => {
                 self.check_expr(list);
-                let prev = self.scope.insert(var.clone(), Vec::new());
-                if let Some(p) = pred {
-                    self.check_expr(p);
-                }
-                if let Some(m) = map {
-                    self.check_expr(m);
-                }
-                match prev {
-                    Some(v) => {
-                        self.scope.insert(var.clone(), v);
-                    }
-                    None => {
-                        self.scope.remove(var);
-                    }
-                }
+                let outer = self.scope.insert(var.clone(), Vec::new());
+                self.check_exprs(pred.as_deref().into_iter().chain(map.as_deref()));
+                self.restore_binding(var, outer);
             }
             // Literals, parameters, star — no variable references
             Expr::Literal(_) | Expr::Parameter(_) | Expr::Star => {}
+        }
+    }
+
+    fn check_exprs<'e>(&mut self, exprs: impl IntoIterator<Item = &'e Expr>) {
+        for expr in exprs {
+            self.check_expr(expr);
+        }
+    }
+
+    /// A pattern used as a predicate binds nothing: its nodes must be known
+    /// already.
+    fn check_pattern_predicate(&mut self, pattern: &Pattern) {
+        for element in &pattern.elements {
+            let properties = match element {
+                PatternElement::Node(node) => {
+                    if let Some(name) = &node.variable {
+                        self.check_var_defined(name);
+                    }
+                    &node.properties
+                }
+                PatternElement::Relationship(rel) => &rel.properties,
+            };
+            self.check_exprs(properties.iter().map(|(_, value)| value));
+        }
+    }
+
+    /// End a binding of `name` made for a part of the statement: `outer`,
+    /// what the name meant around it, is back, or the name is unbound.
+    fn restore_binding(&mut self, name: &str, outer: Option<Vec<String>>) {
+        match outer {
+            Some(labels) => {
+                self.scope.insert(name.to_string(), labels);
+            }
+            None => {
+                self.scope.remove(name);
+            }
+        }
+    }
+
+    fn check_set_items(&mut self, items: &[SetItem]) {
+        for item in items {
+            self.check_set_item(item);
+        }
+    }
+
+    fn check_remove_items(&mut self, items: &[RemoveItem]) {
+        for item in items {
+            self.check_remove_item(item);
         }
     }
 
