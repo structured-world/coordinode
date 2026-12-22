@@ -5809,7 +5809,8 @@ impl<'a> ExecutionContext<'a> {
 }
 
 /// The variable-length traversal of a statement that gives each target its
-/// rows once, found by [`varlen_target_dedup`].
+/// rows once, because what stands above it in the plan collapses the equal
+/// rows that several paths to one target would give.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TargetDedup {
     /// Where in the plan the traversal stands. Another traversal of the
