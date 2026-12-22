@@ -23,6 +23,59 @@ use coordinode_storage::engine::core::StorageEngine;
 pub use coordinode_test_fixtures::CHILD_KILL_SIGNAL;
 pub use coordinode_test_fixtures::die_killed;
 
+/// A store that syncs its journal for no age: the journal flusher stays
+/// asleep, and no memtable is flushed for how long it has held data. A
+/// volatile write stays unsynced until a statement or background work syncs
+/// the journal; [`settle`] ends the background work the setup started.
+#[allow(clippy::unwrap_used)]
+pub fn open_flusher_held(dir: &std::path::Path) -> coordinode_embed::Database {
+    use coordinode_storage::engine::config::{
+        Durability, EndpointConfig, Media, StorageConfig, Tier,
+    };
+    let mut config = StorageConfig::with_endpoints(vec![EndpointConfig::new(
+        "default",
+        dir.join("data"),
+        Media::Hdd,
+        Durability::Durable,
+        Tier::Warm,
+    )]);
+    config.volatile_flush_interval_ms = 600_000;
+    config.max_memtable_age_secs = 0;
+    coordinode_embed::Database::open_with_config(config).unwrap()
+}
+
+/// Let the background work the setup started finish and make it durable, so
+/// that every sync afterwards is one a statement asked for: the label
+/// lookup's build, and the spare NodeId lease the first CREATE asks for (a
+/// durable grant, whose sync covers every entry journaled before it) would
+/// otherwise add one when the machine is slow. Call after the first CREATE.
+#[allow(clippy::expect_used)]
+pub fn settle(db: &coordinode_embed::Database) {
+    // The first CREATE takes the lease (0, 10000] and asks for the spare
+    // (10000, 20000] in the background.
+    const SPARE_LEASE_CEILING: u64 = 20_000;
+    use coordinode_modality::{IndexStore as _, LocalIndexStore};
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let lookup = LocalIndexStore::new(db.engine())
+            .label_lookup()
+            .expect("read")
+            .expect("every store has its label lookup");
+        let spare = coordinode_storage::engine::metadata::node_lease_ceiling(db.engine())
+            .expect("read the lease records");
+        if lookup.state == coordinode_modality::IndexState::Ready && spare >= SPARE_LEASE_CEILING {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the setup's background work never finished: label lookup {:?}, lease ceiling {spare}",
+            lookup.state
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    db.engine().sync_applied().expect("sync");
+}
+
 /// The catalog identity of `label`, bound on first use as a write binds it.
 #[allow(clippy::expect_used)]
 pub fn bind_label(

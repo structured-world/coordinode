@@ -15,6 +15,8 @@ use coordinode_embed::Database;
 use coordinode_embed::db::DatabaseError;
 use tempfile::tempdir;
 
+use super::helpers::{open_flusher_held, settle};
+
 /// A write under `concern` reads back the moment it returns, and once.
 fn visible_at_once(concern: WriteConcern) {
     let dir = tempdir().unwrap();
@@ -133,23 +135,6 @@ fn a_memory_write_on_an_in_memory_store() {
     assert_eq!(read.len(), 1);
 }
 
-/// A store whose journal flusher stays asleep for the test: a volatile write
-/// stays unsynced until something else syncs the journal.
-fn open_flusher_held(dir: &std::path::Path) -> Database {
-    use coordinode_storage::engine::config::{
-        Durability, EndpointConfig, Media, StorageConfig, Tier,
-    };
-    let mut config = StorageConfig::with_endpoints(vec![EndpointConfig::new(
-        "default",
-        dir.join("data"),
-        Media::Hdd,
-        Durability::Durable,
-        Tier::Warm,
-    )]);
-    config.volatile_flush_interval_ms = 600_000;
-    Database::open_with_config(config).unwrap()
-}
-
 fn read_at(level: ReadConcernLevel, at_timestamp: Option<u64>) -> ReadConcern {
     ReadConcern {
         level,
@@ -226,6 +211,9 @@ fn a_local_read_across_modalities_sees_an_unsynced_write() {
         "CREATE (:User {name: 'reader'}), (:Note {name: 'n', embedding: [1.0, 0.0, 0.0]})",
     )
     .unwrap();
+    // The background work the nodes started syncs the journal as it lands;
+    // landing after the edge it would sync the edge too.
+    settle(&db);
     let linked = write_volatile(
         &mut db,
         "MATCH (u:User {name: 'reader'}), (n:Note {name: 'n'}) CREATE (u)-[:WROTE]->(n)",
@@ -253,6 +241,10 @@ fn a_local_read_across_modalities_sees_an_unsynced_write() {
         1,
         "the vector-filtered traversal reads the same edge (synced: {})",
         synced(&db, linked)
+    );
+    assert!(
+        !synced(&db, linked),
+        "both reads ran while the edge was unsynced"
     );
 }
 

@@ -7,56 +7,10 @@
 use coordinode_embed::Database;
 use tempfile::tempdir;
 
-/// A store whose journal flusher stays asleep, so every counted sync is one a
-/// statement asked for.
-fn open_flusher_held(dir: &std::path::Path) -> Database {
-    use coordinode_storage::engine::config::{
-        Durability, EndpointConfig, Media, StorageConfig, Tier,
-    };
-    let mut config = StorageConfig::with_endpoints(vec![EndpointConfig::new(
-        "default",
-        dir.join("data"),
-        Media::Hdd,
-        Durability::Durable,
-        Tier::Warm,
-    )]);
-    config.volatile_flush_interval_ms = 600_000;
-    Database::open_with_config(config).unwrap()
-}
+use super::helpers::{open_flusher_held, settle};
 
 fn syncs(db: &Database) -> u64 {
     db.engine().journal_syncs().expect("a store with a journal")
-}
-
-/// Let the background work the setup started finish and make it durable, so
-/// the syncs counted afterwards are the statement's own: the label lookup's
-/// build, and the spare NodeId lease the first CREATE asks for (a durable
-/// grant, synced when it lands) would otherwise add one when the machine is
-/// slow.
-fn settle(db: &Database) {
-    // The first CREATE takes the lease (0, 10000] and asks for the spare
-    // (10000, 20000] in the background.
-    const SPARE_LEASE_CEILING: u64 = 20_000;
-    use coordinode_modality::{IndexStore as _, LocalIndexStore};
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-    loop {
-        let lookup = LocalIndexStore::new(db.engine())
-            .label_lookup()
-            .expect("read")
-            .expect("every store has its label lookup");
-        let spare = coordinode_storage::engine::metadata::node_lease_ceiling(db.engine())
-            .expect("read the lease records");
-        if lookup.state == coordinode_modality::IndexState::Ready && spare >= SPARE_LEASE_CEILING {
-            break;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the setup's background work never finished: label lookup {:?}, lease ceiling {spare}",
-            lookup.state
-        );
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-    db.engine().sync_applied().expect("sync");
 }
 
 /// A journaled write that registers a new property name syncs the journal
