@@ -83,7 +83,7 @@ impl TableMetrics {
     }
 
     /// Whether `namespace` has its tables' series here, set or not.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "columnar"))]
     pub(crate) fn keeps(&self, namespace: NamespaceId) -> bool {
         self.namespaces.lock().contains_key(&namespace)
     }
