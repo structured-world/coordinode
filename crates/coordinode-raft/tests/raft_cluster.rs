@@ -10528,19 +10528,23 @@ async fn await_leading_state(member: &Clocked) {
 /// election timeout may end with another member elected, and that one hands
 /// the lead on; any other failure of a transfer fails the test.
 async fn hand_the_lead_to(members: &[Clocked], target: &Clocked) {
-    while target.node.current_leader() != Some(target.id) {
-        for m in members {
-            if m.node.current_leader() != Some(m.id) {
-                continue;
-            }
-            match m.node.transfer_leadership_to(target.id).await {
+    loop {
+        // A deposed leader may still name itself: the latest term decides.
+        let leader = members
+            .iter()
+            .filter(|m| m.node.current_leader() == Some(m.id))
+            .max_by_key(|m| m.node.current_term());
+        match leader {
+            Some(leader) if leader.id == target.id => return,
+            Some(leader) => match leader.node.transfer_leadership_to(target.id).await {
                 Err(RaftNodeError::TransferSuperseded { leader, .. }) => {
                     eprintln!("member {leader} was elected instead of {}", target.id);
                 }
                 handed => handed.expect("hand the lead over"),
-            }
+            },
+            // Between two leaderships.
+            None => tokio::time::sleep(Duration::from_millis(100)).await,
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
 
@@ -10725,11 +10729,7 @@ async fn a_view_older_than_the_leadership_does_not_replace_what_was_written_betw
         await_closed_past(&members, seeded, "every member holds the seed").await;
         let first = &members[at];
         let between = &members[(at + 1) % members.len()];
-        first
-            .node
-            .transfer_leadership_to(between.id)
-            .await
-            .expect("hand the lead over");
+        hand_the_lead_to(&members, between).await;
         await_leading_state(between).await;
 
         // Set ahead once the member no longer leads: a leader's timestamps
