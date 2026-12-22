@@ -638,8 +638,6 @@ impl ReadFence {
         timeout: Option<Duration>,
         until: Option<std::time::Instant>,
     ) -> Result<openraft::raft::linearizable_read::Linearizer<TypeConfig>, ReadFenceError> {
-        use openraft::error::{LinearizableReadError, RaftError};
-
         let left = until.map_or(Duration::ZERO, |until| {
             until.saturating_duration_since(std::time::Instant::now())
         });
@@ -656,27 +654,95 @@ impl ReadFence {
             },
         };
         let wait = shorter.unwrap_or(left);
-        let proof = openraft::LinearizerOption::new(None, true).with_wait_timeout(wait);
-        // The core counts the wait from when it takes the request up, so the
-        // wait is counted here from now. A read that waits for nothing still
-        // has to hear from the core, and is bounded only against one that
-        // does not answer.
+        // The time a request waits for the core to take it up is part of the
+        // wait. A read that waits for nothing still has to hear from the
+        // core, and is bounded only against one that does not answer.
         let answer_within = if wait.is_zero() {
             timeout.unwrap_or(READ_FENCE_TIMEOUT)
         } else {
             wait
         };
-        match tokio::time::timeout(answer_within, self.raft.get_read_linearizer(proof)).await {
-            Err(_) => Err(unproved()),
-            Ok(Ok(linearizer)) => Ok(linearizer),
-            Ok(Err(RaftError::APIError(LinearizableReadError::QuorumNotEnough(_)))) => {
-                Err(unproved())
+        let proof = async {
+            match self.lease_proof().await? {
+                None if !wait.is_zero() => self.next_lease_proof().await.map(Some),
+                answered => Ok(answered),
             }
-            // It lost the lead, or is handing it over, while the read waited.
-            Ok(Err(RaftError::APIError(LinearizableReadError::ForwardToLeader(_)))) => {
+        };
+        match tokio::time::timeout(answer_within, proof).await {
+            Ok(Ok(Some(linearizer))) => Ok(linearizer),
+            Ok(Err(refused)) => Err(refused),
+            Ok(Ok(None)) | Err(_) => Err(unproved()),
+        }
+    }
+
+    /// The consensus core's answer now: the read point, when a quorum
+    /// acknowledgement within the lease proves this leader's authority;
+    /// `None` when none does. The core keeps nothing of the request.
+    async fn lease_proof(
+        &self,
+    ) -> Result<Option<openraft::raft::linearizable_read::Linearizer<TypeConfig>>, ReadFenceError>
+    {
+        use openraft::error::{LinearizableReadError, RaftError};
+
+        match self
+            .raft
+            .get_read_linearizer(openraft::raft::ReadPolicy::LeaseRead)
+            .await
+        {
+            Ok(linearizer) => Ok(Some(linearizer)),
+            Err(RaftError::APIError(LinearizableReadError::QuorumNotEnough(_))) => Ok(None),
+            // It does not lead, or is handing the lead over.
+            Err(RaftError::APIError(LinearizableReadError::ForwardToLeader(_))) => {
                 Err(ReadFenceError::LinearizableRequiresLeader)
             }
-            Ok(Err(e)) => Err(ReadFenceError::Raft(e.to_string())),
+            Err(e) => Err(ReadFenceError::Raft(e.to_string())),
+        }
+    }
+
+    /// Ask the group for a heartbeat round and wait, with no end of its own,
+    /// until the core proves this leader's authority. The wait lives in this
+    /// future alone: a request left waiting in the core would outlive a
+    /// cancelled read, for as long as no quorum answers.
+    async fn next_lease_proof(
+        &self,
+    ) -> Result<openraft::raft::linearizable_read::Linearizer<TypeConfig>, ReadFenceError> {
+        use openraft::async_runtime::watch::WatchReceiver as _;
+
+        // What the core's answer can turn on. The metrics are published for
+        // much else (each such answer among it), so only a change here is a
+        // reason to ask again; they never prove anything themselves.
+        let grounds = |m: &openraft::RaftMetrics<TypeConfig>| {
+            (
+                m.current_term,
+                m.state,
+                m.current_leader,
+                m.last_quorum_acked,
+                *m.membership_config.log_id(),
+            )
+        };
+        let mut metrics = self.raft.metrics();
+        let mut round_asked = false;
+        loop {
+            // Read before asking: an acknowledgement that arrives after the
+            // answer differs from it, and is not slept through.
+            let seen = grounds(&metrics.borrow_watched());
+            if let Some(linearizer) = self.lease_proof().await? {
+                return Ok(linearizer);
+            }
+            if !round_asked {
+                self.raft
+                    .trigger()
+                    .heartbeat()
+                    .await
+                    .map_err(|e| ReadFenceError::Raft(e.to_string()))?;
+                round_asked = true;
+            }
+            while grounds(&metrics.borrow_watched()) == seen {
+                metrics
+                    .changed()
+                    .await
+                    .map_err(|e| ReadFenceError::Raft(e.to_string()))?;
+            }
         }
     }
 

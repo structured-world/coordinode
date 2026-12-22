@@ -4732,12 +4732,12 @@ async fn a_transaction_opens_with_its_first_statement() {
 
 /// A linearizable read on a leader no quorum answers waits for as long as its
 /// statement does: one with a deadline ends at it, as that deadline, and one
-/// without a limit waits on until it is cancelled.
+/// without a limit, as an embedded statement that names none is, waits on
+/// until it is cancelled.
 /// Bug prevented: the fence's own 10 s bound refused both before their time.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_linearizable_read_waits_for_a_quorum_as_long_as_its_statement() {
     use coordinode_core::budget::BudgetStop;
-    use coordinode_core::txn::command::StatementTimeout;
     use coordinode_core::txn::read_concern::{ReadConcernLevel, Readiness};
     use coordinode_raft::read_fence::READ_FENCE_TIMEOUT;
 
@@ -4757,7 +4757,6 @@ async fn a_linearizable_read_waits_for_a_quorum_as_long_as_its_statement() {
             requested: Requested {
                 read_concern: Some(ReadConcernLevel::Linearizable),
                 readiness: Readiness::Await,
-                statement_timeout: Some(StatementTimeout::Unlimited),
                 deadline,
                 cancel,
                 ..Requested::default()

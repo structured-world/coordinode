@@ -38,6 +38,12 @@ use coordinode_storage::engine::config::{Durability, EndpointConfig, Media, Stor
 use coordinode_storage::engine::core::StorageEngine;
 use coordinode_test_fixtures::{TestPki, alloc_port, member_engine_at};
 
+/// Counts what a piece of work left allocated, for the tests that ask
+/// (`coordinode_test_fixtures::alloc_peak`).
+#[global_allocator]
+static ALLOCATOR: tracking_allocator::Allocator<std::alloc::System> =
+    tracking_allocator::Allocator::system();
+
 /// Hard timeout for multi-node tests that require cluster formation.
 const CLUSTER_TEST_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -481,6 +487,99 @@ async fn a_linearizable_read_no_quorum_confirms_is_refused() {
     })
     .await
     .expect("the test ends in time");
+}
+
+/// Reads without a limit, cancelled while their leader is cut off from its
+/// group, leave nothing behind while it stays cut off; one still waiting is
+/// served by the first quorum acknowledgement once the group answers again.
+/// Bug prevented: each cancelled read stayed queued in the consensus core
+/// until the group was back, so retries grew its memory without bound.
+///
+/// Counted is what the reads' own thread allocated and nobody freed, which
+/// includes the channel the core would answer each of them on.
+#[test]
+fn cancelled_reads_leave_nothing_on_a_leader_cut_off_from_its_group() {
+    use coordinode_raft::cluster::nemesis;
+    use coordinode_test_fixtures::alloc_peak::peak_and_kept_of;
+
+    const READS: usize = 4000;
+    /// Far below one answer channel, and above the few blocks of its request
+    /// queue the core keeps for reuse, spread over the reads.
+    const KEPT_PER_READ: usize = 64;
+
+    /// Two requests of ours answered after everything `read` sent before
+    /// them: its first question, and what it did on the answer.
+    async fn handled(node: &RaftNode) {
+        for _ in 0..2 {
+            node.raft()
+                .with_raft_state(|_| ())
+                .await
+                .expect("the core answers");
+        }
+    }
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let until = std::time::Instant::now() + Duration::from_secs(24 * 60 * 60);
+    let read = async |node: &RaftNode| {
+        node.read_fence()
+            .apply(
+                ReadPreference::Primary,
+                ReadConcern::Linearizable,
+                None,
+                Some(until),
+            )
+            .await
+    };
+
+    let (_d1, _d2, _d3, n1, n2, n3) = runtime.block_on(async {
+        let group = bootstrap_3node().await;
+        let (_, _, _, n1, n2, n3) = &group;
+        for follower in [n2, n3] {
+            follower.raft().runtime_config().elect(false);
+        }
+        nemesis::isolate(1, &[2, 3]);
+        without_a_lease(n1).await;
+        group
+    });
+
+    let ((), _, kept) = peak_and_kept_of(|| {
+        runtime.block_on(async {
+            for _ in 0..READS {
+                tokio::select! {
+                    biased;
+                    ended = read(&n1) => panic!("a read no quorum confirms ended: {ended:?}"),
+                    () = handled(&n1) => {}
+                }
+            }
+        });
+    });
+    assert!(
+        kept < READS * KEPT_PER_READ,
+        "{READS} cancelled reads left {kept} bytes"
+    );
+
+    runtime.block_on(async {
+        tokio::time::timeout(CLUSTER_TEST_TIMEOUT, async {
+            let mut waiting = std::pin::pin!(read(&n1));
+            tokio::select! {
+                biased;
+                ended = &mut waiting => panic!("a read no quorum confirms ended: {ended:?}"),
+                () = handled(&n1) => {}
+            }
+            nemesis::heal();
+            n1.raft().runtime_config().heartbeat(true);
+            waiting.await.expect("the group confirms its leader again");
+        })
+        .await
+        .expect("served once the group answers");
+
+        n1.shutdown().await.expect("s1");
+        n2.shutdown().await.expect("s2");
+        n3.shutdown().await.expect("s3");
+    });
 }
 
 /// The time a read's request waits for the consensus core to take it up
