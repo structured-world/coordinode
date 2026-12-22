@@ -912,6 +912,55 @@ fn a_numeric_map_field_after_a_list_position_is_still_declared() {
     push(&mut db, 2).expect("a new member");
 }
 
+/// A node attached as the document of a property is judged as any other
+/// write of it: a list declared unordered that would hold one member twice
+/// refuses the ATTACH, which leaves both nodes and their relationship, and
+/// the same node without the repeated member is attached.
+#[test]
+fn attaching_a_node_that_repeats_a_member_is_refused() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut db = open_declared(dir.path());
+    for statement in [
+        "CREATE (:Fact {key: 'k'})",
+        "CREATE (:Draft {ops: [1, 1]})",
+        "MATCH (d:Draft), (f:Fact) CREATE (d)-[:FILLS]->(f)",
+    ] {
+        db.execute_cypher(statement).expect(statement);
+    }
+    let attach = "ATTACH (d:Draft)-[:FILLS]->(f:Fact) INTO f.body";
+
+    match db.execute_cypher(attach) {
+        Err(DatabaseError::DuplicateMember { property, path }) => {
+            assert_eq!((property.as_str(), path.as_str()), ("body", "ops"));
+        }
+        other => panic!("expected a duplicate member refusal, got {other:?}"),
+    }
+    let kept = db
+        .execute_cypher("MATCH (d:Draft)-[:FILLS]->(f:Fact) RETURN f.key AS key, f.body AS body")
+        .expect("read");
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    assert_eq!(kept[0].get("key"), Some(&Value::String("k".into())));
+    assert!(
+        matches!(kept[0].get("body"), None | Some(Value::Null)),
+        "{kept:?}"
+    );
+
+    db.execute_cypher("MATCH (d:Draft) SET d.ops = [1, 2]")
+        .expect("distinct members");
+    db.execute_cypher(attach).expect("attach");
+    assert_eq!(
+        stored(&mut db, "k"),
+        Value::Document(map(vec![(
+            "ops",
+            Doc::Array(vec![Doc::from(1), Doc::from(2)])
+        )]))
+    );
+    let drafts = db
+        .execute_cypher("MATCH (d:Draft) RETURN d")
+        .expect("read the source label");
+    assert!(drafts.is_empty(), "{drafts:?}");
+}
+
 /// A value taken out of its node compares as the property it was taken
 /// from: `WITH n.body AS b WHERE b = $c` selects the rows `n.body = $c`
 /// selects, over rows of a type that declares the list and one that does

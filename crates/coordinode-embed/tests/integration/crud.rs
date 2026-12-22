@@ -7586,6 +7586,52 @@ fn detach_document_from_temporal_source_writes_new_version_without_property() {
     assert_eq!(addr[0].get("city"), Some(&Value::String("NYC".into())));
 }
 
+/// DETACH DOCUMENT with TRANSFER EDGES from a temporal node is refused, and
+/// the node keeps its document, its one version and its relationship.
+#[test]
+fn detach_document_with_transfer_from_temporal_source_changes_nothing() {
+    use coordinode_core::graph::types::Value;
+    let mut db = open_db();
+    for statement in [
+        "CREATE NODE TYPE Person TEMPORAL",
+        "ALTER LABEL Person SET SCHEMA FLEXIBLE",
+        "CREATE (p:Person {name: 'Alice', valid_from: 100, address: {city: 'NYC'}})",
+        "CREATE (s:Shop {name: 'S'})",
+        "MATCH (p:Person), (s:Shop) CREATE (p)-[:SHIPS_TO]->(s)",
+    ] {
+        db.execute_cypher(statement).expect(statement);
+    }
+
+    let err = db
+        .execute_cypher(
+            "MATCH (p:Person) \
+             DETACH DOCUMENT p.address AS (a:Address)-[:HAS_ADDRESS]->(p) \
+             TRANSFER EDGES ON p TO a WHERE type(r) IN ['SHIPS_TO']",
+        )
+        .expect_err("no version would own the transferred relationships");
+    let message = err.to_string();
+    assert!(
+        message.contains("TRANSFER EDGES on a temporal source"),
+        "{message}"
+    );
+
+    let versions = super::helpers::temporal_versions(&db, "Person");
+    assert_eq!(versions.len(), 1, "{versions:?}");
+    assert!(
+        matches!(versions[0].get("address"), Some(Value::Document(_))),
+        "{versions:?}"
+    );
+    let created = db
+        .execute_cypher("MATCH (a:Address) RETURN a.city AS city")
+        .expect("read the target label");
+    assert!(created.is_empty(), "{created:?}");
+    let shipped = db
+        .execute_cypher("MATCH (p:Person)-[:SHIPS_TO]->(s:Shop) RETURN p.name AS name")
+        .expect("read the relationship");
+    assert_eq!(shipped.len(), 1, "{shipped:?}");
+    assert_eq!(shipped[0].get("name"), Some(&Value::String("Alice".into())));
+}
+
 /// DETACH DOCUMENT ... TRANSFER EDGES ... WHERE type(r) IN [...] through
 /// the full Cypher pipeline: the edge variable `r` exists only inside the
 /// TRANSFER EDGES predicate, and the statement must pass semantic analysis
