@@ -91,8 +91,8 @@ impl<'a> VisitedListHandle<'a> {
     /// inside [`check_and_mark`] (the `id >= len` resize gate and the
     /// implicit `Vec` index bounds check) are PURE overhead on the hot
     /// path — the pool already resized to `num_elements` in
-    /// [`VisitedPool::get`], and `search_layer_ctx_no_rerank` already
-    /// gates `neighbor_idx < n_nodes` before calling. Skipping those
+    /// [`VisitedPool::get`], and `take_unvisited` already gates
+    /// `neighbor < n_nodes` before calling. Skipping those
     /// two checks here saves ~10 ns × thousands of calls per query.
     ///
     /// # Safety

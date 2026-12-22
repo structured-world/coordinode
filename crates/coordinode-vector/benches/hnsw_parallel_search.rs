@@ -59,6 +59,30 @@ fn build_index(vectors: &[Vec<f32>]) -> HnswIndex {
     index
 }
 
+/// Run `total` top-10 searches over `query_set`, wrapping around it, on
+/// `threads` workers that take the next query from one shared counter.
+fn search_on(threads: usize, total: usize, index: &Arc<HnswIndex>, query_set: &Arc<Vec<Vec<f32>>>) {
+    let next_query = Arc::new(AtomicUsize::new(0));
+    thread::scope(|scope| {
+        for _ in 0..threads {
+            let index = index.clone();
+            let query_set = query_set.clone();
+            let next_query = next_query.clone();
+            scope.spawn(move || {
+                loop {
+                    let idx = next_query.fetch_add(1, Ordering::Relaxed);
+                    if idx >= total {
+                        break;
+                    }
+                    let q = &query_set[idx % query_set.len()];
+                    let results = index.search(q, 10).unwrap();
+                    std::hint::black_box(results);
+                }
+            });
+        }
+    });
+}
+
 /// Criterion bench: per-thread-count throughput. Reports wall-clock time
 /// for N parallel searches per iteration, so QPS(N) = N / time(N).
 fn bench_parallel_search(c: &mut Criterion) {
@@ -79,26 +103,7 @@ fn bench_parallel_search(c: &mut Criterion) {
             BenchmarkId::new("queries_per_iter_64_top10", threads),
             &threads,
             |b, &threads| {
-                b.iter(|| {
-                    let next_query = Arc::new(AtomicUsize::new(0));
-                    thread::scope(|scope| {
-                        for _ in 0..threads {
-                            let index = index.clone();
-                            let query_set = query_set.clone();
-                            let next_query = next_query.clone();
-                            scope.spawn(move || {
-                                loop {
-                                    let idx = next_query.fetch_add(1, Ordering::Relaxed);
-                                    if idx >= queries {
-                                        break;
-                                    }
-                                    let results = index.search(&query_set[idx], 10).unwrap();
-                                    std::hint::black_box(results);
-                                }
-                            });
-                        }
-                    });
-                });
+                b.iter(|| search_on(threads, queries, &index, &query_set));
             },
         );
     }
@@ -134,25 +139,7 @@ fn bench_scaling_report(c: &mut Criterion) {
             b.iter_custom(|iters| {
                 let start = Instant::now();
                 for _ in 0..iters {
-                    let next_query = Arc::new(AtomicUsize::new(0));
-                    thread::scope(|scope| {
-                        for _ in 0..threads {
-                            let index = index.clone();
-                            let query_set = query_set.clone();
-                            let next_query = next_query.clone();
-                            scope.spawn(move || {
-                                loop {
-                                    let idx = next_query.fetch_add(1, Ordering::Relaxed);
-                                    if idx >= total_queries {
-                                        break;
-                                    }
-                                    let q = &query_set[idx % query_set.len()];
-                                    let results = index.search(q, 10).unwrap();
-                                    std::hint::black_box(results);
-                                }
-                            });
-                        }
-                    });
+                    search_on(threads, total_queries, &index, &query_set);
                 }
                 let elapsed = start.elapsed();
                 let qps = (iters as f64 * total_queries as f64) / elapsed.as_secs_f64();

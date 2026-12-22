@@ -841,6 +841,72 @@ impl Ord for FarCandidate {
     }
 }
 
+/// Mark the nodes of `connections` visited and collect into `out` (cleared
+/// first) those a layer pass had not visited yet. Ids at or past `n_nodes`
+/// were inserted after the pass began and are skipped. The visited cell of
+/// the next id is prefetched while one is checked, as hnswlib does.
+///
+/// # Safety
+///
+/// `visited` was taken from its pool for at least `n_nodes` nodes.
+#[inline(always)]
+unsafe fn take_unvisited(
+    connections: &[u64],
+    n_nodes: usize,
+    visited: &mut visited::VisitedListHandle<'_>,
+    out: &mut Vec<usize>,
+) {
+    out.clear();
+    for (i, &neighbor) in connections.iter().enumerate() {
+        if i + 1 < connections.len()
+            && let Some(cell) = visited.counter_ptr(connections[i + 1] as usize)
+        {
+            prefetch_read_data(cell);
+        }
+        let neighbor = neighbor as usize;
+        // SAFETY: `neighbor < n_nodes`, which the visited list covers.
+        if neighbor < n_nodes && !unsafe { visited.check_and_mark_unchecked(neighbor) } {
+            out.push(neighbor);
+        }
+    }
+}
+
+/// Offer `found` to `results`, the `ef` nearest of a layer pass, and return
+/// the distance of the farthest one kept; `farthest` stays while none is.
+///
+/// A full heap has its top replaced in place, which sifts once when the
+/// guard drops, where a push and a pop would sift twice. A NaN at the top (no
+/// distance) gives way to any number.
+#[inline(always)]
+fn keep_nearest(
+    results: &mut BinaryHeap<FarCandidate>,
+    ef: usize,
+    found: FarCandidate,
+    farthest: f32,
+) -> f32 {
+    if results.len() < ef {
+        results.push(found);
+    } else if let Some(mut top) = results.peek_mut()
+        && metrics::nearer(found.distance, top.distance)
+    {
+        *top = found;
+    }
+    results.peek().map_or(farthest, |top| top.distance)
+}
+
+/// The results of a layer pass, nearest first, equal distances by index.
+fn nearest_first(results: BinaryHeap<FarCandidate>) -> Vec<Candidate> {
+    let mut nearest: Vec<Candidate> = results
+        .into_iter()
+        .map(|r| Candidate {
+            distance: r.distance,
+            idx: r.idx,
+        })
+        .collect();
+    nearest.sort_by(|a, b| metrics::distance_order(a.distance, b.distance).then(a.idx.cmp(&b.idx)));
+    nearest
+}
+
 /// A result kept by an exact top-k selection: its exact ranking distance and
 /// the node's id, ordered as the ranking is, by
 /// [`metrics::exact::ranked_order`]. The heap holds the worst kept result at
@@ -2250,29 +2316,7 @@ impl HnswIndex {
         let mut list = Vec::new();
         let mut reached = vec![false; n];
         let mut frontier = Vec::new();
-        let mut reach_from = |start: usize, reached: &mut [bool], list: &mut Vec<u64>| {
-            if reached[start] {
-                return;
-            }
-            reached[start] = true;
-            frontier.push(start);
-            while let Some(i) = frontier.pop() {
-                // A search walks the upper layers before layer 0, so an
-                // edge on any layer of a reached node leads somewhere it
-                // can get to.
-                for level in 0..self.node_levels(i) {
-                    self.layer_snapshot_into(i, level, list);
-                    for &nb in list.iter() {
-                        let nb = nb as usize;
-                        if nb < n && !reached[nb] {
-                            reached[nb] = true;
-                            frontier.push(nb);
-                        }
-                    }
-                }
-            }
-        };
-        reach_from(entry, &mut reached, &mut list);
+        self.reach_from(entry, &mut reached, &mut frontier, &mut list);
         // Layer-0 edges from reached nodes only: an edge from a node no
         // search gets to keeps nothing reachable.
         let mut in_degree = vec![0u32; n];
@@ -2285,7 +2329,6 @@ impl HnswIndex {
             }
         }
 
-        let max_conn = self.config.m_max0;
         let mut unreached = 0;
         // One estimator for the evictions' distance comparisons.
         let wide = self
@@ -2310,46 +2353,83 @@ impl HnswIndex {
                 .into_iter()
                 .filter(|&p| p != u && p < n && reached[p] && live(p))
                 .collect();
-            let mut linked = false;
-            for p in candidates {
-                let mut evicted = None;
-                let published = self.layer_update(p, 0, |current| {
-                    evicted = None;
-                    if current.contains(&(u as u64)) {
-                        return None;
-                    }
-                    let mut next = current.to_vec();
-                    if next.len() >= max_conn {
-                        // Only a neighbour something else also reaches may
-                        // go, or the repair would orphan it.
-                        let w = next
-                            .iter()
-                            .copied()
-                            .filter(|&w| in_degree.get(w as usize).is_some_and(|&d| d > 1))
-                            .max_by(|&a, &b| {
-                                self.distance_between_nodes(p, a as usize, wide)
-                                    .total_cmp(&self.distance_between_nodes(p, b as usize, wide))
-                            })?;
-                        evicted = Some(w);
-                        next.retain(|&x| x != w);
-                    }
-                    next.push(u as u64);
-                    Some(next)
-                });
-                if published {
-                    if let Some(w) = evicted {
-                        in_degree[w as usize] -= 1;
-                    }
-                    linked = true;
-                    break;
-                }
-            }
+            let linked = candidates
+                .into_iter()
+                .any(|p| self.link_unreached(u, p, &mut in_degree, wide));
             if linked {
-                in_degree[u] += 1;
-                reach_from(u, &mut reached, &mut list);
+                self.reach_from(u, &mut reached, &mut frontier, &mut list);
             }
         }
         unreached
+    }
+
+    /// Mark `start` and every node its edges lead to as `reached`.
+    /// `frontier` (empty between calls) and `list` are the walk's buffers.
+    fn reach_from(
+        &self,
+        start: usize,
+        reached: &mut [bool],
+        frontier: &mut Vec<usize>,
+        list: &mut Vec<u64>,
+    ) {
+        if reached[start] {
+            return;
+        }
+        reached[start] = true;
+        frontier.push(start);
+        while let Some(i) = frontier.pop() {
+            // A search walks the upper layers before layer 0, so an edge on
+            // any layer of a reached node leads somewhere it can get to.
+            for level in 0..self.node_levels(i) {
+                self.layer_snapshot_into(i, level, list);
+                for &nb in list.iter() {
+                    let nb = nb as usize;
+                    if nb < reached.len() && !reached[nb] {
+                        reached[nb] = true;
+                        frontier.push(nb);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Give the unreached node `u` a layer-0 edge from the reached node `p`,
+    /// and keep `in_degree`, the edges from reached nodes, in step. A full
+    /// list gives up its farthest neighbour that another reached node also
+    /// links. `false` when `p` links `u` already or has none to give up.
+    fn link_unreached(&self, u: usize, p: usize, in_degree: &mut [u32], wide: bool) -> bool {
+        let mut evicted = None;
+        let published = self.layer_update(p, 0, |current| {
+            evicted = None;
+            if current.contains(&(u as u64)) {
+                return None;
+            }
+            let mut next = current.to_vec();
+            if next.len() >= self.config.m_max0 {
+                // Only a neighbour something else also reaches may go, or
+                // the repair would orphan it.
+                let w = next
+                    .iter()
+                    .copied()
+                    .filter(|&w| in_degree.get(w as usize).is_some_and(|&d| d > 1))
+                    .max_by(|&a, &b| {
+                        self.distance_between_nodes(p, a as usize, wide)
+                            .total_cmp(&self.distance_between_nodes(p, b as usize, wide))
+                    })?;
+                evicted = Some(w);
+                next.retain(|&x| x != w);
+            }
+            next.push(u as u64);
+            Some(next)
+        });
+        if !published {
+            return false;
+        }
+        if let Some(w) = evicted {
+            in_degree[w as usize] -= 1;
+        }
+        in_degree[u] += 1;
+        true
     }
 
     /// Retire node `old`, removed or replaced by a newer node of the same id:
@@ -3464,31 +3544,15 @@ impl HnswIndex {
             if level > 0 && level >= self.node_levels(closest.idx as usize) {
                 continue;
             }
-            if level == 0 {
-                self.read_layer0_neighbours_with(closest.idx as usize, &mut connections, guard);
-            } else {
-                connections.clear();
-                self.neighbours_at(closest.idx as usize, level)
-                    .snapshot_into(&mut connections);
-            }
-
-            unvisited_neighbors.clear();
-            for (i, &neighbor_idx_u64) in connections.iter().enumerate() {
-                if i + 1 < connections.len() {
-                    let next_idx = connections[i + 1] as usize;
-                    if let Some(p) = visited.counter_ptr(next_idx) {
-                        prefetch_read_data(p);
-                    }
-                }
-                let neighbor_idx = neighbor_idx_u64 as usize;
-                if neighbor_idx < n_nodes {
-                    // SAFETY: visited_pool.get(self.nodes.len()) has
-                    // already resized counters >= n_nodes; the neighbor
-                    // gate above just bounded neighbor_idx < n_nodes.
-                    if !unsafe { visited.check_and_mark_unchecked(neighbor_idx) } {
-                        unvisited_neighbors.push(neighbor_idx);
-                    }
-                }
+            self.pass_neighbours_into(closest.idx as usize, level, &mut connections, guard);
+            // SAFETY: the visited list was taken for `n_nodes` nodes.
+            unsafe {
+                take_unvisited(
+                    &connections,
+                    n_nodes,
+                    &mut visited,
+                    &mut unvisited_neighbors,
+                );
             }
 
             if let Some(&first) = unvisited_neighbors.first() {
@@ -3513,38 +3577,52 @@ impl HnswIndex {
                     if !admits(neighbor_idx) {
                         continue;
                     }
-                    if results.len() < ef {
-                        results.push(FarCandidate {
-                            distance: dist,
-                            idx: neighbor_idx as u32,
-                        });
-                    } else if let Some(mut top) = results.peek_mut()
-                        && metrics::nearer(dist, top.distance)
-                    {
-                        *top = FarCandidate {
-                            distance: dist,
-                            idx: neighbor_idx as u32,
-                        };
-                    }
-                    if let Some(top) = results.peek() {
-                        farthest_dist = top.distance;
-                    }
+                    let found = FarCandidate {
+                        distance: dist,
+                        idx: neighbor_idx as u32,
+                    };
+                    farthest_dist = keep_nearest(&mut results, ef, found, farthest_dist);
                 }
             }
             meter.work(unvisited_neighbors.len() as u64)?;
         }
 
-        let mut result_vec: Vec<Candidate> = results
-            .into_iter()
-            .map(|r| Candidate {
-                distance: r.distance,
-                idx: r.idx,
-            })
-            .collect();
-        result_vec.sort_by(|a, b| {
-            metrics::distance_order(a.distance, b.distance).then(a.idx.cmp(&b.idx))
-        });
-        Ok(result_vec)
+        Ok(nearest_first(results))
+    }
+
+    /// Read the neighbours of node `idx` at `level`, which it takes part in,
+    /// into `out` for a layer pass, under the pass's epoch pin.
+    #[inline(always)]
+    fn pass_neighbours_into(
+        &self,
+        idx: usize,
+        level: usize,
+        out: &mut Vec<u64>,
+        guard: &crossbeam_epoch::Guard,
+    ) {
+        if level == 0 {
+            self.read_layer0_neighbours_with(idx, out, guard);
+        } else {
+            out.clear();
+            self.neighbours_at(idx, level).snapshot_into(out);
+        }
+    }
+
+    /// The exact distance of node `idx`, whose traversal distance is `cheap`:
+    /// the same value when no quantizer makes the traversal cheaper.
+    #[inline(always)]
+    fn verified_distance(
+        &self,
+        ctx: &QueryCtx<'_>,
+        idx: usize,
+        cheap: f32,
+        cheap_is_exact: bool,
+    ) -> f32 {
+        if cheap_is_exact {
+            cheap
+        } else {
+            self.compute_exact_distance(ctx, idx)
+        }
     }
 
     /// Cheap-distance HNSW traversal followed by ONE exact f32 rerank
@@ -3636,11 +3714,7 @@ impl HnswIndex {
         let cheap_is_exact = self.rabitq_params.is_none() && self.sq8_params.is_none();
 
         let cheap_ep = self.compute_distance(ctx, ep);
-        let exact_ep = if cheap_is_exact {
-            cheap_ep
-        } else {
-            self.compute_exact_distance(ctx, ep)
-        };
+        let exact_ep = self.verified_distance(ctx, ep, cheap_ep, cheap_is_exact);
 
         let heap_cap = ef + 16;
         let mut candidates: BinaryHeap<Candidate> = BinaryHeap::with_capacity(heap_cap);
@@ -3693,125 +3767,56 @@ impl HnswIndex {
             }
 
             // Every node takes part in layer 0, so only upper layers ask.
-            if level == 0 || level < self.node_levels(closest.idx as usize) {
-                unvisited_neighbors.clear();
-                // Read this node's neighbour row: layer 0 from the contiguous
-                // data_level0 block (co-located with the f32 vector, ids u32),
-                // layers >= 1 from the SoA upper store. The hnswlib one-ahead
-                // prefetch trick (`hnswalg.h:371-374`) is preserved by peeking
-                // the next id in `connections`.
-                {
-                    if level == 0 {
-                        self.read_layer0_neighbours_with(
-                            closest.idx as usize,
-                            &mut connections,
-                            guard,
-                        );
-                    } else {
-                        connections.clear();
-                        self.neighbours_at(closest.idx as usize, level)
-                            .snapshot_into(&mut connections);
-                    }
-                    for (i, &neighbor_idx_u64) in connections.iter().enumerate() {
-                        if i + 1 < connections.len() {
-                            let next_idx = connections[i + 1] as usize;
-                            if let Some(p) = visited.counter_ptr(next_idx) {
-                                prefetch_read_data(p);
-                            }
-                        }
-                        let neighbor_idx = neighbor_idx_u64 as usize;
-                        if neighbor_idx < n_nodes {
-                            // SAFETY: visited_pool.get(self.nodes.len())
-                            // resized counters >= n_nodes; neighbor_idx <
-                            // n_nodes per the gate above.
-                            if !unsafe { visited.check_and_mark_unchecked(neighbor_idx) } {
-                                unvisited_neighbors.push(neighbor_idx);
-                            }
-                        }
-                    }
-                }
-
-                if let Some(&first) = unvisited_neighbors.first() {
-                    self.prefetch_node_vector(first);
-                }
-
-                for (i, &neighbor_idx) in unvisited_neighbors.iter().enumerate() {
-                    if i + 1 < unvisited_neighbors.len() {
-                        let next_idx = unvisited_neighbors[i + 1];
-                        self.prefetch_node_vector(next_idx);
-                    }
-
-                    let cheap_dist = self.compute_distance(ctx, neighbor_idx);
-
-                    if metrics::nearer(cheap_dist, farthest_dist) || results.len() < ef {
-                        // Promising under the cheap metric — verify with
-                        // exact f32 before letting it into the kept top-ef.
-                        // Unless no quantizer is active: then the frontier
-                        // score IS the exact f32 distance already.
-                        let exact_dist = if cheap_is_exact {
-                            cheap_dist
-                        } else {
-                            self.compute_exact_distance(ctx, neighbor_idx)
-                        };
-
-                        candidates.push(Candidate {
-                            distance: cheap_dist,
-                            idx: neighbor_idx as u32,
-                        });
-                        // A node not admitted guides the pass but is no
-                        // result.
-                        if !admits(neighbor_idx) {
-                            continue;
-                        }
-
-                        // Fixed-length results: peek_mut + in-place swap when
-                        // full, single push during fill. The push+pop pattern
-                        // we used before paid two `O(log ef)` percolations per
-                        // overflow update (one to insert, one to evict); the
-                        // peek_mut+swap pattern (Qdrant's
-                        // `FixedLengthPriorityQueue::push`) does one
-                        // re-sift-on-drop and the work is amortised to a single
-                        // percolation. At ef=800 each overflow now costs ~10
-                        // swaps instead of ~20.
-                        if results.len() < ef {
-                            results.push(FarCandidate {
-                                distance: exact_dist,
-                                idx: neighbor_idx as u32,
-                            });
-                            if let Some(top) = results.peek() {
-                                farthest_dist = top.distance;
-                            }
-                        } else {
-                            // peek_mut sifts on drop, after the replacement.
-                            if let Some(mut top) = results.peek_mut()
-                                && metrics::nearer(exact_dist, top.distance)
-                            {
-                                *top = FarCandidate {
-                                    distance: exact_dist,
-                                    idx: neighbor_idx as u32,
-                                };
-                            }
-                            if let Some(top) = results.peek() {
-                                farthest_dist = top.distance;
-                            }
-                        }
-                    }
-                }
-                meter.work(unvisited_neighbors.len() as u64)?;
+            if level > 0 && level >= self.node_levels(closest.idx as usize) {
+                continue;
             }
+            self.pass_neighbours_into(closest.idx as usize, level, &mut connections, guard);
+            // SAFETY: the visited list was taken for `n_nodes` nodes.
+            unsafe {
+                take_unvisited(
+                    &connections,
+                    n_nodes,
+                    &mut visited,
+                    &mut unvisited_neighbors,
+                );
+            }
+
+            if let Some(&first) = unvisited_neighbors.first() {
+                self.prefetch_node_vector(first);
+            }
+
+            for (i, &neighbor_idx) in unvisited_neighbors.iter().enumerate() {
+                if i + 1 < unvisited_neighbors.len() {
+                    self.prefetch_node_vector(unvisited_neighbors[i + 1]);
+                }
+
+                let cheap_dist = self.compute_distance(ctx, neighbor_idx);
+
+                if metrics::nearer(cheap_dist, farthest_dist) || results.len() < ef {
+                    // Promising under the cheap metric: verified with the
+                    // exact f32 distance before it may enter the kept top-ef.
+                    let exact_dist =
+                        self.verified_distance(ctx, neighbor_idx, cheap_dist, cheap_is_exact);
+
+                    candidates.push(Candidate {
+                        distance: cheap_dist,
+                        idx: neighbor_idx as u32,
+                    });
+                    // A node not admitted guides the pass but is no result.
+                    if !admits(neighbor_idx) {
+                        continue;
+                    }
+                    let found = FarCandidate {
+                        distance: exact_dist,
+                        idx: neighbor_idx as u32,
+                    };
+                    farthest_dist = keep_nearest(&mut results, ef, found, farthest_dist);
+                }
+            }
+            meter.work(unvisited_neighbors.len() as u64)?;
         }
 
-        let mut result_vec: Vec<Candidate> = results
-            .into_iter()
-            .map(|r| Candidate {
-                distance: r.distance,
-                idx: r.idx,
-            })
-            .collect();
-        result_vec.sort_by(|a, b| {
-            metrics::distance_order(a.distance, b.distance).then(a.idx.cmp(&b.idx))
-        });
-        Ok(result_vec)
+        Ok(nearest_first(results))
     }
 
     /// Compute distance between the search query and a node.

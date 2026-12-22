@@ -241,6 +241,26 @@ fn padding_preserves_cosine_ranking_dim_100() {
     );
 }
 
+/// Two groups far apart end with a centroid at the mean of each, whichever
+/// points the seed starts from, and the same seed gives the same centroids
+/// in the same order: codes of a reopened index depend on both.
+#[test]
+fn kmeans_puts_a_centroid_at_the_mean_of_each_group() {
+    let training = [[0.0, 7.0], [2.0, 7.0], [100.0, 7.0], [102.0, 7.0]].map(|p| p.to_vec());
+    for seed in 0..32 {
+        let centroids = kmeans_lloyd(&training, 2, 2, seed);
+        assert!(
+            centroids == [1.0, 7.0, 101.0, 7.0] || centroids == [101.0, 7.0, 1.0, 7.0],
+            "seed {seed}: {centroids:?}"
+        );
+        assert_eq!(
+            centroids,
+            kmeans_lloyd(&training, 2, 2, seed),
+            "seed {seed}"
+        );
+    }
+}
+
 #[test]
 fn calibrate_rejects_zero_dims() {
     let r = std::panic::catch_unwind(|| RaBitQParams::calibrate(0, 0));

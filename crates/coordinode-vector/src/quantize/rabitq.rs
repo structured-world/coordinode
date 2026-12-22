@@ -59,12 +59,23 @@ fn l2_sq(a: &[f32], b: &[f32]) -> f32 {
 /// that empirically, and the upper bound keeps calibration latency
 /// bounded.
 fn kmeans_lloyd(training: &[Vec<f32>], dims: usize, k: usize, seed: u64) -> Vec<f32> {
+    let mut centroids = spread_centroids(training, dims, k, seed);
+    let mut assignments = vec![0u16; training.len()];
+    for _iter in 0..12 {
+        if !assign_to_nearest(training, &centroids, dims, &mut assignments) {
+            break;
+        }
+        move_to_means(training, &assignments, dims, &mut centroids);
+    }
+    centroids
+}
+
+/// K-means++ initialisation: the first centroid is uniform-random; each
+/// subsequent one is sampled with probability proportional to `min_dist²`,
+/// so the initial set spreads across the data.
+fn spread_centroids(training: &[Vec<f32>], dims: usize, k: usize, seed: u64) -> Vec<f32> {
     let n = training.len();
     let mut rng = Xorshift64Star::new(seed);
-
-    // K-means++ init: first centroid uniform-random; each subsequent
-    // centroid sampled with probability proportional to `min_dist²` so
-    // the initial set spreads across the data.
     let mut centroids: Vec<f32> = Vec::with_capacity(k * dims);
     let first = (rng.next_u64() as usize) % n;
     centroids.extend_from_slice(&training[first]);
@@ -99,58 +110,59 @@ fn kmeans_lloyd(training: &[Vec<f32>], dims: usize, k: usize, seed: u64) -> Vec<
         }
     }
 
-    // Lloyd iterations: assign each point to nearest centroid, update
-    // centroids to assigned-set mean. 12-iteration ceiling.
-    let mut assignments = vec![0u16; n];
-    for _iter in 0..12 {
-        // Assignment pass.
-        let mut changed = false;
-        for (i, v) in training.iter().enumerate() {
-            let mut best_k = 0u16;
-            let mut best_d = f32::INFINITY;
-            for ck in 0..k {
-                let c = &centroids[ck * dims..(ck + 1) * dims];
-                let d = l2_sq(v, c);
-                if d < best_d {
-                    best_d = d;
-                    best_k = ck as u16;
-                }
-            }
-            if assignments[i] != best_k {
-                assignments[i] = best_k;
-                changed = true;
-            }
-        }
-        if !changed {
-            break;
-        }
+    centroids
+}
 
-        // Update pass: recompute each centroid as the mean of its
-        // assigned vectors. Empty clusters keep their previous centroid
-        // (no Forgy-style reset — k-means++ init makes empties rare).
-        let mut sums = vec![0.0f32; k * dims];
-        let mut counts = vec![0u32; k];
-        for (i, v) in training.iter().enumerate() {
-            let ck = assignments[i] as usize;
-            let base = ck * dims;
-            for j in 0..dims {
-                sums[base + j] += v[j];
+/// Assign each point to its nearest centroid, the first of equally near
+/// ones. Returns whether any assignment changed.
+fn assign_to_nearest(
+    training: &[Vec<f32>],
+    centroids: &[f32],
+    dims: usize,
+    assignments: &mut [u16],
+) -> bool {
+    let mut changed = false;
+    for (v, assigned) in training.iter().zip(assignments) {
+        let mut best_k = 0u16;
+        let mut best_d = f32::INFINITY;
+        for (ck, c) in centroids.chunks_exact(dims).enumerate() {
+            let d = l2_sq(v, c);
+            if d < best_d {
+                best_d = d;
+                best_k = ck as u16;
             }
-            counts[ck] += 1;
         }
-        for (ck, &count) in counts.iter().enumerate().take(k) {
-            if count == 0 {
-                continue;
-            }
-            let inv = 1.0 / count as f32;
-            let base = ck * dims;
-            for j in 0..dims {
-                centroids[base + j] = sums[base + j] * inv;
-            }
+        if *assigned != best_k {
+            *assigned = best_k;
+            changed = true;
         }
     }
+    changed
+}
 
-    centroids
+/// Move each centroid to the mean of its assigned vectors. Empty clusters
+/// keep their previous centroid (no Forgy-style reset: k-means++ init makes
+/// empties rare).
+fn move_to_means(training: &[Vec<f32>], assignments: &[u16], dims: usize, centroids: &mut [f32]) {
+    let mut sums = vec![0.0f32; centroids.len()];
+    let mut counts = vec![0u32; centroids.len() / dims];
+    for (v, &ck) in training.iter().zip(assignments) {
+        let base = ck as usize * dims;
+        for j in 0..dims {
+            sums[base + j] += v[j];
+        }
+        counts[ck as usize] += 1;
+    }
+    for (ck, &count) in counts.iter().enumerate() {
+        if count == 0 {
+            continue;
+        }
+        let inv = 1.0 / count as f32;
+        let base = ck * dims;
+        for j in 0..dims {
+            centroids[base + j] = sums[base + j] * inv;
+        }
+    }
 }
 
 /// Sign-flip helper: `x[i] *= -1` for every bit set in `signs` (LSB-first
