@@ -14454,7 +14454,7 @@ fn answer_shared_keys(
             continue;
         };
         // The keys this batch answers, with their candidates.
-        let mut pending: Vec<(usize, Vec<NodeId>)> = Vec::with_capacity(end - start);
+        let mut pending: Vec<KeyMember> = Vec::with_capacity(end - start);
         for (at, ids) in (start..end).zip(found) {
             match ids {
                 Some(ids) if ids.len() <= CANDIDATE_BATCH => pending.push((at, ids)),
@@ -14466,18 +14466,7 @@ fn answer_shared_keys(
         // are built.
         let mut group = pending.into_iter().peekable();
         while group.peek().is_some() {
-            let mut members: Vec<(usize, Vec<NodeId>)> = Vec::with_capacity(end - start);
-            let mut ids: Vec<NodeId> = Vec::with_capacity(CANDIDATE_BATCH);
-            while let Some((_, next)) = group.peek() {
-                if !members.is_empty() && ids.len() + next.len() > CANDIDATE_BATCH {
-                    break;
-                }
-                let Some((at, member_ids)) = group.next() else {
-                    break;
-                };
-                ids.extend_from_slice(&member_ids);
-                members.push((at, member_ids));
-            }
+            let (members, ids) = next_key_group(&mut group, end - start);
             // Each record charged before it is decoded.
             let (records, _batch) = coordinode_modality::LocalNodeStore.get_many_charged(
                 &ctx.txn,
@@ -14512,6 +14501,27 @@ fn answer_shared_keys(
         }
     }
     Ok(())
+}
+
+/// A key by its position, with its candidates.
+type KeyMember = (usize, Vec<NodeId>);
+
+/// Take the next of `pending` whose candidates together fit one batch, always
+/// one at least, with all their candidates in the same order. `most` bounds
+/// the keys taken.
+fn next_key_group(
+    pending: &mut core::iter::Peekable<impl Iterator<Item = KeyMember>>,
+    most: usize,
+) -> (Vec<KeyMember>, Vec<NodeId>) {
+    let mut members: Vec<KeyMember> = Vec::with_capacity(most);
+    let mut ids: Vec<NodeId> = Vec::with_capacity(CANDIDATE_BATCH);
+    while let Some(member) =
+        pending.next_if(|(_, next)| members.is_empty() || ids.len() + next.len() <= CANDIDATE_BATCH)
+    {
+        ids.extend_from_slice(&member.1);
+        members.push(member);
+    }
+    (members, ids)
 }
 
 /// [`keep_joined`] into a list whose slot for the row, `slot` bytes, was
@@ -14943,8 +14953,6 @@ fn execute_shortest_path(
     sp: &ShortestPathParams<'_>,
     ctx: &mut ExecutionContext<'_>,
 ) -> Result<Vec<Row>, ExecutionError> {
-    use std::collections::VecDeque;
-
     let max_d = sp.max_depth.min(DEFAULT_MAX_HOPS) as usize;
     let mut results = Vec::new();
 
@@ -14969,88 +14977,60 @@ fn execute_shortest_path(
             _ => continue,
         };
 
-        // BFS from src_uid to tgt_uid, recording each node's predecessor so the
-        // actual path can be reconstructed. Keys are internal ids, so a fast
-        // non-DoS hasher fits this hot loop. `pred[n]` is None for the source
-        // and Some((predecessor, hop that reached it)) otherwise.
-        let mut queue: VecDeque<(u64, usize)> = VecDeque::new();
-        let mut pred: rustc_hash::FxHashMap<u64, Option<(u64, Hop)>> =
-            rustc_hash::FxHashMap::default();
-        // The search's queue and predecessor map, held for this pair.
-        let budget = Arc::clone(&ctx.budget);
-        let mut searched = budget.empty_charge();
-
-        queue.push_back((src_uid, 0));
-        pred.insert(src_uid, None);
-
-        let mut found = false;
-        while let Some((uid, depth)) = queue.pop_front() {
-            if uid == tgt_uid {
-                found = true;
-                break;
-            }
-            if depth >= max_d {
-                continue;
-            }
-
-            let nid = NodeId::from_raw(uid);
-            let mut one = searched.empty_like();
-            let neighbors = expand_one_hop(nid, edge_types, sp.direction, ctx, &mut one)?;
-
-            for hop in neighbors {
-                if let std::collections::hash_map::Entry::Vacant(e) = pred.entry(hop.target) {
-                    // The map and the queue both grow by the new node.
-                    searched.grow(
-                        (core::mem::size_of::<(u64, Option<(u64, Hop)>)>()
-                            + 1
-                            + core::mem::size_of::<(u64, usize)>()) as u64,
-                    )?;
-                    e.insert(Some((uid, hop)));
-                    queue.push_back((hop.target, depth + 1));
-                }
-            }
-        }
-
+        let path = shortest_path((src_uid, tgt_uid), edge_types, sp.direction, max_d, ctx)?;
         let mut out = row.clone();
-        if found {
-            // Walk predecessors back from tgt to src, then reverse into a
-            // forward node/relationship sequence. A zero-length path (src ==
-            // tgt) yields a single node and no relationships.
-            let mut back: Vec<Hop> = Vec::new();
-            let mut cur = tgt_uid;
-            while let Some(Some((p, hop))) = pred.get(&cur).copied() {
-                back.push(hop);
-                cur = p;
-            }
-            back.reverse();
-
-            let mut nodes = Vec::with_capacity(back.len() + 1);
-            let mut rels = Vec::with_capacity(back.len());
-            nodes.push(src_uid);
-            let mut prev = src_uid;
-            for hop in back {
-                let edge_type = edge_types.get(hop.edge_type).cloned().unwrap_or_default();
-                // Each relationship under its stored source and target.
-                let (rel_source, rel_target) = hop.endpoints(prev);
-                rels.push(coordinode_core::graph::types::PathRel {
-                    edge_type,
-                    source: rel_source,
-                    target: rel_target,
-                });
-                nodes.push(hop.target);
-                prev = hop.target;
-            }
-            out.insert(
-                sp.path_variable.to_string(),
-                Value::Path(coordinode_core::graph::types::PathValue { nodes, rels }),
-            );
-        } else {
-            out.insert(sp.path_variable.to_string(), Value::Null);
-        }
+        out.insert(sp.path_variable.to_string(), path);
         results.push(out);
     }
 
     Ok(results)
+}
+
+/// The shortest route from `source` to `target` within `max_depth` hops, or
+/// NULL when there is none.
+fn shortest_path(
+    (source, target): (u64, u64),
+    edge_types: &[String],
+    direction: Direction,
+    max_depth: usize,
+    ctx: &mut ExecutionContext<'_>,
+) -> Result<Value, ExecutionError> {
+    use std::collections::{VecDeque, hash_map::Entry};
+
+    // The map and the queue both grow by each node found.
+    const FOUND_NODE: u64 = (core::mem::size_of::<(u64, Option<(u64, Hop)>)>()
+        + 1
+        + core::mem::size_of::<(u64, usize)>()) as u64;
+
+    // Breadth first, recording each node's predecessor so the actual path can
+    // be reconstructed. Keys are internal ids, so a fast non-DoS hasher fits
+    // this hot loop. `pred[n]` is None for the source and Some((predecessor,
+    // hop that reached it)) otherwise.
+    let mut queue: VecDeque<(u64, usize)> = VecDeque::from([(source, 0)]);
+    let mut pred: rustc_hash::FxHashMap<u64, Option<(u64, Hop)>> = rustc_hash::FxHashMap::default();
+    pred.insert(source, None);
+    // The search's queue and predecessor map, held for this pair.
+    let budget = Arc::clone(&ctx.budget);
+    let mut searched = budget.empty_charge();
+
+    while let Some((node, depth)) = queue.pop_front() {
+        if node == target {
+            return Ok(reconstruct_bfs_path(source, target, &pred, edge_types));
+        }
+        if depth >= max_depth {
+            continue;
+        }
+        let mut one = searched.empty_like();
+        let from = NodeId::from_raw(node);
+        for hop in expand_one_hop(from, edge_types, direction, ctx, &mut one)? {
+            if let Entry::Vacant(unseen) = pred.entry(hop.target) {
+                searched.grow(FOUND_NODE)?;
+                unseen.insert(Some((node, hop)));
+                queue.push_back((hop.target, depth + 1));
+            }
+        }
+    }
+    Ok(Value::Null)
 }
 
 /// Evaluate a scalar expression that may be a literal or a query parameter.
@@ -15289,115 +15269,19 @@ fn compute_aggregate(
     use crate::function::AggregateFn;
     let function = AggregateFn::resolve(&agg.function)
         .ok_or_else(|| EvalError::UnknownFunction(agg.function.clone()))?;
+    if function == AggregateFn::Count && agg.arg == crate::plan::expr::Expr::Star {
+        // count(*) counts every row, DISTINCT or not.
+        return Ok(Value::Int(rows.len() as i64));
+    }
+    let values = eval_aggregate_values(agg, rows, budget, held)?;
     Ok(match function {
-        AggregateFn::Count => {
-            if agg.arg == crate::plan::expr::Expr::Star {
-                // count(*) ignores DISTINCT — counts all rows
-                Value::Int(rows.len() as i64)
-            } else {
-                let values = eval_aggregate_values(agg, rows, budget, held)?;
-                Value::Int(values.len() as i64)
-            }
-        }
-        AggregateFn::Sum => {
-            let values = eval_aggregate_values(agg, rows, budget, held)?;
-            let mut int_sum: i64 = 0;
-            let mut float_sum: f64 = 0.0;
-            let mut has_float = false;
-            let mut has_value = false;
-            for v in &values {
-                match v {
-                    Value::Int(n) => {
-                        int_sum = int_sum.wrapping_add(*n);
-                        float_sum += *n as f64;
-                        has_value = true;
-                    }
-                    Value::Float(f) => {
-                        float_sum += f;
-                        has_float = true;
-                        has_value = true;
-                    }
-                    _ => {}
-                }
-            }
-            if !has_value {
-                Value::Null
-            } else if has_float {
-                Value::Float(float_sum)
-            } else {
-                Value::Int(int_sum)
-            }
-        }
-        AggregateFn::Avg => {
-            let values = eval_aggregate_values(agg, rows, budget, held)?;
-            let mut sum = 0.0f64;
-            let mut count = 0u64;
-            for v in &values {
-                match v {
-                    Value::Int(n) => {
-                        sum += *n as f64;
-                        count += 1;
-                    }
-                    Value::Float(f) => {
-                        sum += f;
-                        count += 1;
-                    }
-                    _ => {}
-                }
-            }
-            if count > 0 {
-                Value::Float(sum / count as f64)
-            } else {
-                Value::Null
-            }
-        }
-        AggregateFn::Min => {
-            let values = eval_aggregate_values(agg, rows, budget, held)?;
-            values
-                .into_iter()
-                .reduce(|a, b| {
-                    if compare_values(&b, &a) == std::cmp::Ordering::Less {
-                        b
-                    } else {
-                        a
-                    }
-                })
-                .unwrap_or(Value::Null)
-        }
-        AggregateFn::Max => {
-            let values = eval_aggregate_values(agg, rows, budget, held)?;
-            values
-                .into_iter()
-                .reduce(|a, b| {
-                    if compare_values(&b, &a) == std::cmp::Ordering::Greater {
-                        b
-                    } else {
-                        a
-                    }
-                })
-                .unwrap_or(Value::Null)
-        }
-        AggregateFn::Collect => {
-            let values = eval_aggregate_values(agg, rows, budget, held)?;
-            Value::Array(values)
-        }
+        AggregateFn::Count => Value::Int(values.len() as i64),
+        AggregateFn::Sum => sum_of(&values),
+        AggregateFn::Avg => average_of(&values),
+        AggregateFn::Min => first_ordered(values, std::cmp::Ordering::Less),
+        AggregateFn::Max => first_ordered(values, std::cmp::Ordering::Greater),
+        AggregateFn::Collect => Value::Array(values),
         AggregateFn::PercentileCont | AggregateFn::PercentileDisc => {
-            let agg_values = eval_aggregate_values(agg, rows, budget, held)?;
-            let mut values: Vec<f64> = agg_values
-                .iter()
-                .filter_map(|v| match v {
-                    Value::Int(n) => Some(*n as f64),
-                    Value::Float(f) => Some(*f),
-                    _ => None,
-                })
-                .collect();
-
-            if values.is_empty() {
-                return Ok(Value::Null);
-            }
-
-            values.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-
             // Percentile from the second argument expression; supports literals and $params.
             // Falls back to 0.5 (median) when the argument is absent or not a numeric scalar.
             let percentile = agg
@@ -15406,59 +15290,119 @@ fn compute_aggregate(
                 .and_then(|e| eval_scalar_expr(e, params))
                 .unwrap_or(0.5)
                 .clamp(0.0, 1.0);
-
-            if function == AggregateFn::PercentileDisc {
-                // Nearest rank method: ceil(p * n) gives 1-based index; clamp to [0, n-1].
-                let idx = ((percentile * values.len() as f64).ceil() as usize)
-                    .saturating_sub(1)
-                    .min(values.len() - 1);
-                Value::Float(values[idx])
-            } else {
-                // Linear interpolation (percentileCont)
-                let rank = percentile * (values.len() - 1) as f64;
-                let lower = rank.floor() as usize;
-                let upper = rank.ceil() as usize;
-                let frac = rank - lower as f64;
-
-                if lower == upper || upper >= values.len() {
-                    Value::Float(values[lower])
-                } else {
-                    Value::Float(values[lower] * (1.0 - frac) + values[upper] * frac)
-                }
-            }
+            let discrete = function == AggregateFn::PercentileDisc;
+            percentile_of(numbers(&values).collect(), percentile, discrete)
         }
-        AggregateFn::StDev | AggregateFn::StDevP => {
-            let agg_values = eval_aggregate_values(agg, rows, budget, held)?;
-            let values: Vec<f64> = agg_values
-                .iter()
-                .filter_map(|v| match v {
-                    Value::Int(n) => Some(*n as f64),
-                    Value::Float(f) => Some(*f),
-                    _ => None,
-                })
-                .collect();
-
-            if values.is_empty() {
-                return Ok(Value::Null);
-            }
-
-            let n = values.len() as f64;
-            let mean = values.iter().sum::<f64>() / n;
-            let variance: f64 = values.iter().map(|v| (v - mean).powi(2)).sum::<f64>();
-
-            if function == AggregateFn::StDevP {
-                // Population standard deviation
-                Value::Float((variance / n).sqrt())
-            } else {
-                // Sample standard deviation
-                if values.len() < 2 {
-                    Value::Float(0.0)
-                } else {
-                    Value::Float((variance / (n - 1.0)).sqrt())
-                }
-            }
-        }
+        AggregateFn::StDev => deviation_of(numbers(&values).collect(), false),
+        AggregateFn::StDevP => deviation_of(numbers(&values).collect(), true),
     })
+}
+
+/// The numeric ones of `values`.
+fn numbers(values: &[Value]) -> impl Iterator<Item = f64> {
+    values.iter().filter_map(|value| match value {
+        Value::Int(n) => Some(*n as f64),
+        Value::Float(f) => Some(*f),
+        _ => None,
+    })
+}
+
+/// The sum of the numeric `values`: an integer when all of them are, NULL when
+/// there is none.
+fn sum_of(values: &[Value]) -> Value {
+    let mut int_sum: i64 = 0;
+    let mut float_sum: f64 = 0.0;
+    let mut has_float = false;
+    let mut has_value = false;
+    for value in values {
+        match value {
+            Value::Int(n) => {
+                int_sum = int_sum.wrapping_add(*n);
+                float_sum += *n as f64;
+                has_value = true;
+            }
+            Value::Float(f) => {
+                float_sum += f;
+                has_float = true;
+                has_value = true;
+            }
+            _ => {}
+        }
+    }
+    if !has_value {
+        Value::Null
+    } else if has_float {
+        Value::Float(float_sum)
+    } else {
+        Value::Int(int_sum)
+    }
+}
+
+/// The mean of the numeric `values`, NULL when there is none.
+fn average_of(values: &[Value]) -> Value {
+    let (sum, count) = numbers(values).fold((0.0f64, 0u64), |(sum, count), n| (sum + n, count + 1));
+    if count == 0 {
+        return Value::Null;
+    }
+    Value::Float(sum / count as f64)
+}
+
+/// The value every other of `values` follows when `wanted` is the order of a
+/// better value against a worse one, the first of equals; NULL when there is
+/// no value.
+fn first_ordered(values: Vec<Value>, wanted: std::cmp::Ordering) -> Value {
+    values
+        .into_iter()
+        .reduce(|best, value| {
+            if compare_values(&value, &best) == wanted {
+                value
+            } else {
+                best
+            }
+        })
+        .unwrap_or(Value::Null)
+}
+
+/// The `percentile` (0 to 1) of `values`: one of them when `discrete`, else
+/// interpolated between the two nearest; NULL when there is no value.
+fn percentile_of(mut values: Vec<f64>, percentile: f64, discrete: bool) -> Value {
+    let Some(last) = values.len().checked_sub(1) else {
+        return Value::Null;
+    };
+    values.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    if discrete {
+        // Nearest rank: ceil(p * n) is a 1-based position, and p = 0 names
+        // the first value as well.
+        let position = (percentile * values.len() as f64).ceil() as usize;
+        return Value::Float(values[position.clamp(1, values.len()) - 1]);
+    }
+    let rank = percentile * last as f64;
+    let lower = rank.floor() as usize;
+    let upper = rank.ceil() as usize;
+    let frac = rank - lower as f64;
+    if lower == upper || upper > last {
+        Value::Float(values[lower])
+    } else {
+        Value::Float(values[lower] * (1.0 - frac) + values[upper] * frac)
+    }
+}
+
+/// The standard deviation of `values`, of the whole `population` or of a
+/// sample of it; NULL when there is no value.
+fn deviation_of(values: Vec<f64>, population: bool) -> Value {
+    if values.is_empty() {
+        return Value::Null;
+    }
+    let n = values.len() as f64;
+    let mean = values.iter().sum::<f64>() / n;
+    let squares = values.iter().map(|v| (v - mean).powi(2)).sum::<f64>();
+    if population {
+        Value::Float((squares / n).sqrt())
+    } else if values.len() < 2 {
+        Value::Float(0.0)
+    } else {
+        Value::Float((squares / (n - 1.0)).sqrt())
+    }
 }
 
 /// Compare two values for sorting.
@@ -15879,36 +15823,15 @@ fn execute_merge_relationship_check(
             (NodeId::from_raw(s), NodeId::from_raw(t))
         };
 
-        // Edge (src → tgt) exists in adjacency list.
-        // If edge_filters are specified, also verify that the stored edge properties
-        // match. Two MERGEs with different property values for the same (src, tgt, type) are
-        // treated as distinct — no match if properties differ (since the data model stores
-        // one EdgeProp record per (type, src, tgt), a mismatch means the edge's current
-        // properties don't satisfy this MERGE pattern).
+        // The edge is in the adjacency list. A pattern that names properties
+        // matches it only when the stored ones equal them: the pair has one
+        // property record per type, so a difference means no match.
+        let mut stored = Vec::new();
         if !edge_filters.is_empty() {
-            // Load stored edge properties into a flat name→value map.
-            let mut stored: std::collections::HashMap<String, Value> =
-                std::collections::HashMap::new();
-            if let Some(prop_map) = ctx.mvcc_get_edge_props(et, ep_src, ep_tgt)? {
-                for (field_id, value) in prop_map {
-                    if let Some(field_name) = ctx.interner.resolve(field_id) {
-                        stored.insert(field_name.to_string(), value);
-                    }
-                }
-            }
-            // All filter expressions must match stored values.
-            // A loop rather than `all`, so a filter that cannot be evaluated
-            // stops here instead of reading as "does not match".
-            let mut filters_match = true;
-            for (prop_name, filter_expr) in edge_filters.iter() {
-                let actual = stored.get(prop_name).cloned().unwrap_or(Value::Null);
-                if actual != eval_neutral(filter_expr, correlated)? {
-                    filters_match = false;
-                    break;
-                }
-            }
-            if !filters_match {
-                // This edge exists but has different property values — treat as no match.
+            stored = ctx
+                .mvcc_get_edge_props(et, ep_src, ep_tgt)?
+                .unwrap_or_default();
+            if !edge_holds(&stored, edge_filters, correlated, ctx.interner)? {
                 continue;
             }
         }
@@ -15924,15 +15847,11 @@ fn execute_merge_relationship_check(
             // new value and stored none of it.
             row.insert(format!("{ev}.__src__"), Value::Int(ep_src.as_raw() as i64));
             row.insert(format!("{ev}.__tgt__"), Value::Int(ep_tgt.as_raw() as i64));
-            // Populate stored edge properties into the result row so ON MATCH SET can
+            // The properties read for the pattern, so ON MATCH SET can
             // reference them via `r.prop_name`.
-            if !edge_filters.is_empty()
-                && let Some(prop_map) = ctx.mvcc_get_edge_props(et, ep_src, ep_tgt)?
-            {
-                for (field_id, value) in prop_map {
-                    if let Some(field_name) = ctx.interner.resolve(field_id) {
-                        row.insert(format!("{ev}.{field_name}"), value);
-                    }
+            for (field_id, value) in stored {
+                if let Some(field_name) = ctx.interner.resolve(field_id) {
+                    row.insert(format!("{ev}.{field_name}"), value);
                 }
             }
         }
@@ -15940,6 +15859,28 @@ fn execute_merge_relationship_check(
     }
 
     Ok(vec![])
+}
+
+/// Whether the properties `stored` on an edge equal every one of `wanted`,
+/// evaluated against `row`; a property the edge lacks is NULL.
+fn edge_holds(
+    stored: &[(u32, Value)],
+    wanted: &[(String, crate::plan::expr::Expr)],
+    row: &Row,
+    interner: &FieldInterner,
+) -> Result<bool, ExecutionError> {
+    // A loop rather than `all`, so a value that cannot be evaluated stops here
+    // instead of reading as "does not match".
+    for (name, expr) in wanted {
+        let actual = interner
+            .lookup(name)
+            .and_then(|field| stored.iter().rev().find(|(id, _)| *id == field))
+            .map_or(&Value::Null, |(_, value)| value);
+        if *actual != eval_neutral(expr, row)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 // ----------------------------------------------------------------------------
