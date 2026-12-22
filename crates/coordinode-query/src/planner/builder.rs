@@ -1888,7 +1888,7 @@ pub(crate) fn extract_index_property(
 ///
 /// This serves two purposes:
 /// 1. **EXPLAIN output** — drives the `strategy: HnswScan(idx, metric) | BruteForce` line.
-/// 2. **Executor optimization** — the executor's `VectorRanking` uses the
+/// 2. **Executor optimization**: the executor's `VectorRanking` uses the
 ///    annotation to resolve (label, property) by index name instead of scanning
 ///    `rows[0].__label__`. Falls back to row detection when annotation is absent
 ///    or the index was dropped between planning and execution.

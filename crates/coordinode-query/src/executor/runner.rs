@@ -12535,7 +12535,7 @@ impl VectorRanking<'_> {
         for (id, row) in candidates {
             let score = recompute_score_for_row(self.vector_expr, &query, self.function, row)?;
             if let Some(score) = score {
-                scored.push((score, Some(id), row));
+                scored.push((score, id, row));
             }
         }
         // A written node that no longer holds a vector leaves fewer than k
@@ -12665,8 +12665,8 @@ fn rows_among_hits<'r>(
 ///
 /// Distance/manhattan ascending, similarity/dot descending, equal scores by
 /// node id. The sort is stable, so rows of no node keep the input's order.
-fn best_rows(
-    mut scored: Vec<(f64, Option<u64>, &Row)>,
+fn best_rows<I: Ord>(
+    mut scored: Vec<(f64, I, &Row)>,
     function: &str,
     k: usize,
     alias: Option<&str>,
@@ -13043,16 +13043,16 @@ fn execute_rank_fuse(
     materialize_own_node_writes(ctx)?;
 
     // Resolve all methods up-front so we fail fast on a single bad method.
-    let kinds = methods
-        .iter()
-        .map(|method| resolve_rank_fuse_method(method, &rows, ctx))
-        .collect::<Result<Vec<_>, _>>()?;
-    let needs_text = kinds
-        .iter()
-        .any(|kind| matches!(kind, RankFuseMethodKind::TextBm25 { .. }));
-    let needs_vec = kinds
-        .iter()
-        .any(|kind| !matches!(kind, RankFuseMethodKind::TextBm25 { .. }));
+    let mut kinds = Vec::with_capacity(methods.len());
+    let mut needs_vec = false;
+    let mut needs_text = false;
+    for method in methods {
+        let kind = resolve_rank_fuse_method(method, &rows, ctx)?;
+        let is_text = matches!(kind, RankFuseMethodKind::TextBm25 { .. });
+        needs_text |= is_text;
+        needs_vec |= !is_text;
+        kinds.push(kind);
+    }
 
     // Evaluate query once — it may be a Parameter resolved elsewhere, so a
     // zero-row eval against an empty Row is sufficient for literal / parameter
