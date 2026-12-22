@@ -7601,6 +7601,8 @@ fn detach_document_with_transfer_from_temporal_source_changes_nothing() {
     ] {
         db.execute_cypher(statement).expect(statement);
     }
+    let before = super::helpers::temporal_versions(&db, "Person");
+    assert_eq!(before.len(), 1, "{before:?}");
 
     let err = db
         .execute_cypher(
@@ -7615,12 +7617,7 @@ fn detach_document_with_transfer_from_temporal_source_changes_nothing() {
         "{message}"
     );
 
-    let versions = super::helpers::temporal_versions(&db, "Person");
-    assert_eq!(versions.len(), 1, "{versions:?}");
-    assert!(
-        matches!(versions[0].get("address"), Some(Value::Document(_))),
-        "{versions:?}"
-    );
+    assert_eq!(super::helpers::temporal_versions(&db, "Person"), before);
     let created = db
         .execute_cypher("MATCH (a:Address) RETURN a.city AS city")
         .expect("read the target label");
