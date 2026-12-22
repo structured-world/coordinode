@@ -18,6 +18,7 @@
 //! two carriers hold under the candidate ends it too: the candidate cannot
 //! be put in force over them.
 
+use coordinode_core::budget::{BudgetStop, MemoryCharge, QueryBudget};
 use coordinode_core::graph::intern::FieldInterner;
 use coordinode_core::graph::node::{NodeId, NodeRecord, decode_node_key, decode_temporal_node_key};
 use coordinode_core::index::derive::EntryOwner;
@@ -25,18 +26,15 @@ use coordinode_core::schema::label_id::LabelId;
 use coordinode_core::txn::timestamp::{Timestamp, TimestampOracle};
 use coordinode_modality::{
     GenerationId, IndexDefinition, IndexStore as _, IndexType, LabelMembership, LocalIndexStore,
-    LocalNodeStore, NodeStore, PartState, StoreError,
+    LocalNodeStore, NodeStore, PartRole, PartState, SelectionPart, StoreError,
 };
 use coordinode_storage::engine::core::StorageEngine;
 use coordinode_storage::engine::pending::NodeScan;
 use coordinode_storage::engine::transaction::{CommitError, Transaction};
 
-use super::build::BackfillError;
+use super::build::{BackfillError, PagePace, check_stop, landed};
 use super::membership::CatalogMembership;
 use super::registry::{Carried, place_entry, record_lookup};
-
-/// Conflicts one page may meet in a row before the pass gives up.
-const MAX_PAGE_CONFLICTS: u32 = 64;
 
 /// A page's budget of `bytes`, holding first the `held` bytes the pass
 /// carries into it from the pages before. Nothing of the page exists before
@@ -49,11 +47,9 @@ const MAX_PAGE_CONFLICTS: u32 = 64;
 pub(crate) fn page_budget(
     bytes: u64,
     held: usize,
-) -> Result<std::sync::Arc<coordinode_core::budget::QueryBudget>, coordinode_core::budget::BudgetStop>
-{
-    let budget = std::sync::Arc::new(coordinode_core::budget::QueryBudget::new(bytes));
-    // Bytes of memory that already exist: fits in u64.
-    budget.reserve(held as u64)?.keep_until_query_ends();
+) -> Result<std::sync::Arc<QueryBudget>, BudgetStop> {
+    let budget = std::sync::Arc::new(QueryBudget::new(bytes));
+    charge(&budget, held)?;
     Ok(budget)
 }
 
@@ -81,29 +77,159 @@ pub(crate) struct Reconcile<'a> {
     pub stop: Option<&'a core::sync::atomic::AtomicBool>,
 }
 
-/// The size of a page that did not fit: half of it, or `None` when it was a
-/// single row already, which nothing smaller can hold.
-fn halved(page: usize) -> Option<usize> {
-    (page > 1).then_some(page / 2)
+/// After `error`, which left nothing of the page committed: halve the page
+/// when it did not fit its memory, to be tried again from the same row.
+///
+/// # Errors
+///
+/// The budget's refusal of a page of a single row, which nothing smaller can
+/// hold; any other `error` as it is.
+fn retry_smaller(pace: &mut PagePace, error: BackfillError) -> Result<(), BackfillError> {
+    match error.budget_stop() {
+        Some(_) if pace.shrink() => Ok(()),
+        Some(stop) => Err(BackfillError::Budget(stop)),
+        None => Err(error),
+    }
 }
 
-/// Make room in `labels` for `wanted` labels, passing `charge` the bytes its
-/// capacity is about to grow by, before it grows, and adding them to `held`.
-/// Emptied first, so the room asked for is `wanted` itself.
+/// Charge `budget` for `bytes` of memory about to be kept for the page.
+fn charge(budget: &QueryBudget, bytes: usize) -> Result<(), BudgetStop> {
+    // Bytes of memory: fits in u64.
+    budget.reserve(bytes as u64)?.keep_until_query_ends();
+    Ok(())
+}
+
+/// The refusal of a row of `owner`'s node that does not decode.
+fn undecodable(owner: EntryOwner) -> impl Fn(rmp_serde::decode::Error) -> StoreError {
+    move |e| StoreError::Decode {
+        kind: "node record",
+        message: format!("node {}: {e}", owner.node_id),
+    }
+}
+
+/// Make room in `labels` for `wanted` labels, charging `budget` the bytes
+/// its capacity is about to grow by, before it grows, and adding them to
+/// `held`. Emptied first, so the room asked for is `wanted` itself.
 fn reserve_labels(
     labels: &mut Vec<LabelId>,
     wanted: usize,
-    charge: &dyn Fn(usize) -> Result<(), coordinode_core::budget::BudgetStop>,
+    budget: &QueryBudget,
     held: &mut usize,
-) -> Result<(), coordinode_core::budget::BudgetStop> {
+) -> Result<(), BudgetStop> {
     labels.clear();
     if let Some(more) = wanted.checked_sub(labels.capacity()).filter(|m| *m > 0) {
         let bytes = more * core::mem::size_of::<LabelId>();
-        charge(bytes)?;
+        charge(budget, bytes)?;
         labels.reserve_exact(wanted);
         *held += bytes;
     }
     Ok(())
+}
+
+/// The labels one node carries under each interpretation, reused from node
+/// to node: they grow to the widest closure once and allocate nothing after.
+#[derive(Default)]
+struct CarriedLabels {
+    in_force: Vec<LabelId>,
+    candidate: Vec<LabelId>,
+    /// The bytes both keep. They count against every page they outlive,
+    /// charged into each page's budget before the page takes anything, and
+    /// every growth is charged before it happens.
+    held: usize,
+}
+
+impl CarriedLabels {
+    /// Take the labels of the node row `bytes` of `owner` as the facts in
+    /// force and the candidates judge them.
+    fn read(
+        &mut self,
+        owner: EntryOwner,
+        bytes: &[u8],
+        (in_force, candidate): (&mut CatalogMembership<'_>, &mut CatalogMembership<'_>),
+        budget: &QueryBudget,
+    ) -> Result<(), BackfillError> {
+        // The decoded labels live for this call only.
+        let stored_len = NodeRecord::labels_len_from_msgpack(bytes).map_err(undecodable(owner))?;
+        let _stored_held = budget.reserve((stored_len * core::mem::size_of::<LabelId>()) as u64)?;
+        let stored = NodeRecord::labels_from_msgpack(bytes).map_err(undecodable(owner))?;
+        let carried = in_force.of_stored(&stored)?;
+        reserve_labels(&mut self.in_force, carried.len(), budget, &mut self.held)?;
+        self.in_force.extend(carried.iter());
+        let carried = candidate.of_stored(&stored)?;
+        reserve_labels(&mut self.candidate, carried.len(), budget, &mut self.held)?;
+        self.candidate.extend(carried.iter());
+        Ok(())
+    }
+
+    /// Whether both interpretations give the node the same labels.
+    fn agree(&self) -> bool {
+        self.in_force.len() == self.candidate.len()
+            && self.in_force.iter().all(|l| self.candidate.contains(l))
+    }
+
+    /// Whether the node carries `label` under each interpretation.
+    fn carried(&self, label: LabelId) -> Carried {
+        Carried {
+            in_force: self.in_force.contains(&label),
+            candidate: self.candidate.contains(&label),
+        }
+    }
+}
+
+/// The properties the B-tree indexes a page places read: only they are
+/// decoded from a record.
+struct Projection<'p> {
+    names: Vec<&'p str>,
+    fields: Vec<u32>,
+}
+
+impl<'p> Projection<'p> {
+    /// The properties of the B-tree indexes of `placing`.
+    fn of(
+        placing: &'p [Placing],
+        interner: &FieldInterner,
+        budget: &QueryBudget,
+    ) -> Result<Self, BudgetStop> {
+        let btree = || {
+            placing
+                .iter()
+                .map(|p| &p.def)
+                .filter(|def| def.index_type == IndexType::BTree)
+        };
+        let wanted = btree()
+            .map(|def| def.properties.len() + usize::from(def.filter.is_some()))
+            .sum::<usize>();
+        charge(
+            budget,
+            wanted * (core::mem::size_of::<&str>() + core::mem::size_of::<u32>()),
+        )?;
+        let mut names: Vec<&str> = Vec::with_capacity(wanted);
+        for def in btree() {
+            names.extend(def.properties.iter().map(String::as_str));
+            names.extend(def.filter.as_ref().map(|f| f.property()));
+        }
+        let mut fields: Vec<u32> = Vec::with_capacity(wanted);
+        fields.extend(names.iter().filter_map(|n| interner.lookup(n)));
+        Ok(Self { names, fields })
+    }
+
+    /// These properties of the node row `bytes` of `owner`, with the charge
+    /// for them. The record, the values an entry clones from it and the key
+    /// it encodes them into live as long as the charge is kept: each is at
+    /// most the projection's bound.
+    fn read<'b>(
+        &self,
+        owner: EntryOwner,
+        bytes: &[u8],
+        budget: &'b QueryBudget,
+    ) -> Result<(NodeRecord, MemoryCharge<'b>), BackfillError> {
+        let bound = NodeRecord::projection_bound(bytes, &self.fields, &self.names)
+            .map_err(undecodable(owner))?;
+        let held = budget.reserve(3 * bound as u64)?;
+        let record = NodeRecord::project_from_msgpack(bytes, &self.fields, &self.names)
+            .map_err(undecodable(owner))?;
+        Ok((record, held))
+    }
 }
 
 /// An index with parts of the certification, as one page reads it.
@@ -113,6 +239,28 @@ struct Placing {
     /// lookup keeps parts for every label the certification changes, and
     /// places a node's postings for all of them at once.
     label: LabelId,
+}
+
+/// The definitions one page places under, as its snapshot holds them.
+enum PageDefinitions {
+    /// Every one of them, bound to its record.
+    Placing(Vec<Placing>),
+    /// The snapshot stands below a commit that wrote one: waited for.
+    Lags,
+    /// One moved since the listing: read again.
+    Moved,
+}
+
+/// What one page staged.
+struct StagedPage {
+    /// The keys of the node rows placed, which the commit is conditioned on.
+    read: Vec<Vec<u8>>,
+    /// The nodes placed.
+    placed: u64,
+    /// Whether no row follows the page.
+    exhausted: bool,
+    /// The last key the page read.
+    last_key: Option<Vec<u8>>,
 }
 
 impl Reconcile<'_> {
@@ -157,26 +305,13 @@ impl Reconcile<'_> {
         &self,
         commit: &mut dyn FnMut(&mut Transaction<'_>) -> Result<(), CommitError>,
     ) -> Result<u64, BackfillError> {
-        let store = LocalIndexStore::new(self.engine);
-        let nodes = LocalNodeStore;
-        let prefix = nodes.shard_scan_prefix(self.shard_id);
-        let field_of = |name: &str| self.interner.lookup(name);
+        let prefix = LocalNodeStore.shard_scan_prefix(self.shard_id);
         let mut start_after: Option<Vec<u8>> = None;
         let mut placed = 0u64;
-        let mut conflicts = 0u32;
         // Whether a page found parts of the certification to place into.
         let mut proposed_any = false;
-        // Rows one page reads: halved while a page does not fit its bytes,
-        // grown back towards the configured size once one does.
-        let mut size = self.page.max(1);
-        // The labels a node carries under each interpretation, reused from
-        // node to node: they grow to the widest closure once and allocate
-        // nothing after. Their bytes count against every page they outlive,
-        // charged into each page's budget before the page takes anything,
-        // and every growth is charged before it happens.
-        let mut scratch_held = 0usize;
-        let mut now: Vec<LabelId> = Vec::new();
-        let mut then: Vec<LabelId> = Vec::new();
+        let mut pace = PagePace::new(self.page);
+        let mut labels = CarriedLabels::default();
         // What the pages read of the node rows: the shard's. A commit in
         // flight whose one write is a node row outside them changes nothing a
         // page reads, nor the catalog it judges them by; every other one is
@@ -190,12 +325,7 @@ impl Reconcile<'_> {
         // first lag until a page commits.
         let mut lag_deadline: Option<std::time::Instant> = None;
         loop {
-            if self
-                .stop
-                .is_some_and(|s| s.load(core::sync::atomic::Ordering::Acquire))
-            {
-                return Err(BackfillError::Stopped);
-            }
+            check_stop(self.stop)?;
             // Both arms read at a pinned snapshot: the page's nodes and the
             // catalog it judges them by are read at it.
             let mut txn = match self.oracle {
@@ -211,64 +341,21 @@ impl Reconcile<'_> {
             // taken.
             let page_budget = page_budget(
                 self.page_bytes,
-                scratch_held + start_after.as_ref().map_or(0, Vec::capacity),
+                labels.held + start_after.as_ref().map_or(0, Vec::capacity),
             )?;
             txn.charge_writes_to(Some(std::sync::Arc::clone(&page_budget)));
-            let charge = |bytes: usize| -> Result<(), coordinode_core::budget::BudgetStop> {
-                // Bytes of memory about to exist: fits in u64.
-                page_budget.reserve(bytes as u64)?.keep_until_query_ends();
-                Ok(())
-            };
-            // Read for each page, each bound to the record as read: one the
-            // conclusion moved refuses the page.
-            let defs = store.definitions_with_part(
-                |p| p.operation == self.operation && p.state == PartState::Proposed,
-                &page_budget,
-            )?;
-            charge(defs.len() * core::mem::size_of::<Placing>())?;
-            let mut placing: Vec<Placing> = Vec::with_capacity(defs.len());
-            // Each definition the page places under must be one its snapshot
-            // holds, the catalog it judges nodes by being read there: the
-            // page binds to the version of that read. One it holds otherwise
-            // either moved since the listing, read again, or was written by
-            // a commit the snapshot stands below, waited for.
             let view = txn.snapshot().ok_or_else(|| {
                 StoreError::Invariant("a reconciliation page reads at no snapshot".into())
             })?;
-            let mut moved = false;
-            let mut lags = false;
-            for def in defs {
-                let Some(part) = def
-                    .selection
-                    .iter()
-                    .find(|p| p.operation == self.operation && p.state == PartState::Proposed)
-                else {
+            let placing = match self.page_definitions(&mut txn, view, &page_budget)? {
+                PageDefinitions::Placing(placing) => placing,
+                PageDefinitions::Lags => {
+                    drop(txn);
+                    self.await_view_past(view, scan, &mut lag_deadline)?;
                     continue;
-                };
-                let label = part.label;
-                let held = store
-                    .definition_versioned_at(view, def.id)?
-                    .filter(|(stored, _)| *stored == def);
-                let Some((_, version)) = held else {
-                    if store.definition_version_as(&def)?.is_some() {
-                        lags = true;
-                    } else {
-                        moved = true;
-                    }
-                    break;
-                };
-                txn.bind_index_condition(&def.schema_key(), Some(version))
-                    .map_err(StoreError::from)?;
-                placing.push(Placing { def, label });
-            }
-            if lags {
-                drop(txn);
-                self.await_view_past(view, scan, &mut lag_deadline)?;
-                continue;
-            }
-            if moved {
-                continue;
-            }
+                }
+                PageDefinitions::Moved => continue,
+            };
             if placing.is_empty() {
                 // A change moving no label's carriers (an implication
                 // already reached through another) was published with no
@@ -280,174 +367,173 @@ impl Reconcile<'_> {
                 return Err(BackfillError::Superseded);
             }
             proposed_any = true;
-            // Both interpretations of the catalog as the page's own snapshot
-            // reads it, the one its nodes are read at: every fact a node is
-            // judged by is of one committed state, never a mix.
-            let mut staged = || -> Result<_, BackfillError> {
-                let mut in_force =
-                    CatalogMembership::at(self.engine, view).charged_to(&page_budget);
-                let mut candidate =
-                    CatalogMembership::candidates_at(self.engine, view).charged_to(&page_budget);
-                // The properties a B-tree index the page places reads: only
-                // they are decoded from a record.
-                let wanted = placing
-                    .iter()
-                    .filter(|p| p.def.index_type == IndexType::BTree)
-                    .map(|p| p.def.properties.len() + usize::from(p.def.filter.is_some()))
-                    .sum::<usize>();
-                charge(wanted * (core::mem::size_of::<&str>() + core::mem::size_of::<u32>()))?;
-                let mut names: Vec<&str> = Vec::with_capacity(wanted);
-                for Placing { def, .. } in &placing {
-                    if def.index_type != IndexType::BTree {
-                        continue;
-                    }
-                    names.extend(def.properties.iter().map(String::as_str));
-                    names.extend(def.filter.as_ref().map(|f| f.property()));
-                }
-                let mut fields: Vec<u32> = Vec::with_capacity(wanted);
-                fields.extend(names.iter().filter_map(|n| self.interner.lookup(n)));
-
-                let page = nodes.prefix_scan_paged_charged(
-                    &mut txn,
-                    &prefix,
-                    start_after.as_deref(),
-                    size,
-                    &page_budget,
-                )?;
-                charge(page.rows.len() * core::mem::size_of::<Vec<u8>>())?;
-                let mut read = Vec::with_capacity(page.rows.len());
-                let mut page_placed = 0u64;
-                for (key, bytes) in &page.rows {
-                    let Some(owner) = stored_owner(key) else {
-                        continue;
-                    };
-                    let node = NodeId::from_raw(owner.node_id);
-                    let decode = |e: rmp_serde::decode::Error| StoreError::Decode {
-                        kind: "node record",
-                        message: format!("node {}: {e}", node.as_raw()),
-                    };
-                    // The decoded labels live for this row only.
-                    let labels_len = NodeRecord::labels_len_from_msgpack(bytes).map_err(decode)?;
-                    let _labels_held = page_budget
-                        .reserve((labels_len * core::mem::size_of::<LabelId>()) as u64)?;
-                    let stored = NodeRecord::labels_from_msgpack(bytes).map_err(decode)?;
-                    let carried_now = in_force.of_stored(&stored)?;
-                    reserve_labels(&mut now, carried_now.len(), &charge, &mut scratch_held)?;
-                    now.extend(carried_now.iter());
-                    let carried_then = candidate.of_stored(&stored)?;
-                    reserve_labels(&mut then, carried_then.len(), &charge, &mut scratch_held)?;
-                    then.extend(carried_then.iter());
-                    if now.len() == then.len() && now.iter().all(|l| then.contains(l)) {
-                        continue;
-                    }
-                    // The projected record, the values an entry clones from it
-                    // and the key it encodes them into live for this row
-                    // only: each is at most the projection's bound.
-                    let mut record_held = None;
-                    let mut record = None;
-                    for Placing { def, label } in &placing {
-                        let carried = Carried {
-                            in_force: now.contains(label),
-                            candidate: then.contains(label),
-                        };
-                        // The lookup moves the postings of every label the two
-                        // interpretations disagree on; a B-tree index only its
-                        // own label's entry.
-                        if def.index_type != IndexType::Labels
-                            && carried.in_force == carried.candidate
-                        {
-                            continue;
-                        }
-                        match def.index_type {
-                            IndexType::Labels => store.stage_label_postings_txn(
-                                &mut txn,
-                                def,
-                                self.shard_id,
-                                node,
-                                LabelMembership::settled(&now),
-                                LabelMembership {
-                                    in_force: &now,
-                                    candidate: &then,
-                                },
-                            )?,
-                            IndexType::BTree => {
-                                if record.is_none() {
-                                    let bound =
-                                        NodeRecord::projection_bound(bytes, &fields, &names)
-                                            .map_err(decode)?;
-                                    record_held = Some(page_budget.reserve(3 * bound as u64)?);
-                                    record = Some(
-                                        NodeRecord::project_from_msgpack(bytes, &fields, &names)
-                                            .map_err(decode)?,
-                                    );
-                                }
-                                let Some(record) = record.as_ref() else {
-                                    continue;
-                                };
-                                let value_of = record_lookup(record, self.interner);
-                                place_entry(
-                                    self.engine,
-                                    &mut txn,
-                                    self.shard_id,
-                                    def,
-                                    carried,
-                                    owner,
-                                    &value_of,
-                                    &field_of,
-                                )?;
-                            }
-                            // Publication refuses a change moving the carriers
-                            // of any other kind of index.
-                            _ => {}
-                        }
-                    }
-                    drop(record);
-                    drop(record_held);
-                    page_placed += 1;
-                    charge(key.len())?;
-                    read.push(key.clone());
-                }
-                Ok((read, page_placed, page.exhausted, page.last_key))
-            };
-            let (read, page_placed, exhausted, last_key) = match staged() {
+            let page = match self.stage_page(
+                &mut txn,
+                (&placing, view),
+                (&prefix, start_after.as_deref(), pace.size),
+                &mut labels,
+                &page_budget,
+            ) {
                 Ok(page) => page,
-                Err(error) => match error.budget_stop() {
-                    // A page that did not fit commits nothing: half of it is
-                    // tried from the same row; a single row that does not
-                    // fit stops the pass.
-                    Some(stop) => match halved(size) {
-                        Some(half) => {
-                            size = half;
-                            continue;
-                        }
-                        None => return Err(BackfillError::Budget(stop)),
-                    },
-                    None => return Err(error),
-                },
-            };
-            let unchanged = nodes.condition_unchanged(&mut txn, &read)?;
-            let committed = unchanged
-                && match commit(&mut txn) {
-                    Ok(()) => true,
-                    Err(CommitError::Conflict(_) | CommitError::RevisionMismatch { .. }) => false,
-                    Err(e) => return Err(BackfillError::Commit(e)),
-                };
-            if !committed {
-                conflicts += 1;
-                if conflicts > MAX_PAGE_CONFLICTS {
-                    return Err(BackfillError::Contended);
+                Err(error) => {
+                    retry_smaller(&mut pace, error)?;
+                    continue;
                 }
+            };
+            if !LocalNodeStore.condition_unchanged(&mut txn, &page.read)?
+                || !landed(commit(&mut txn))?
+            {
+                pace.conflicted()?;
                 continue;
             }
-            conflicts = 0;
+            pace.committed();
             lag_deadline = None;
-            placed += page_placed;
-            if exhausted {
+            placed += page.placed;
+            if page.exhausted {
                 return Ok(placed);
             }
-            start_after = last_key;
-            size = size.saturating_mul(2).min(self.page.max(1));
+            start_after = page.last_key;
         }
+    }
+
+    /// The indexes with proposed parts of the certification, each bound in
+    /// `txn` to its record as read: one the conclusion moved refuses the
+    /// page.
+    ///
+    /// Each definition must be one the snapshot `view` holds, the catalog
+    /// the page judges nodes by being read there: the page binds to the
+    /// version of that read. One it holds otherwise either moved since the
+    /// listing, or was written by a commit the snapshot stands below.
+    fn page_definitions(
+        &self,
+        txn: &mut Transaction<'_>,
+        view: u64,
+        budget: &QueryBudget,
+    ) -> Result<PageDefinitions, BackfillError> {
+        let store = LocalIndexStore::new(self.engine);
+        let proposed =
+            |p: &SelectionPart| p.operation == self.operation && p.state == PartState::Proposed;
+        let defs = store.definitions_with_part(proposed, budget)?;
+        charge(budget, defs.len() * core::mem::size_of::<Placing>())?;
+        let mut placing: Vec<Placing> = Vec::with_capacity(defs.len());
+        for def in defs {
+            let Some(label) = def.selection.iter().find(|p| proposed(p)).map(|p| p.label) else {
+                continue;
+            };
+            let held = store
+                .definition_versioned_at(view, def.id)?
+                .filter(|(stored, _)| *stored == def);
+            let Some((_, version)) = held else {
+                return Ok(if store.definition_version_as(&def)?.is_some() {
+                    PageDefinitions::Lags
+                } else {
+                    PageDefinitions::Moved
+                });
+            };
+            txn.bind_index_condition(&def.schema_key(), Some(version))
+                .map_err(StoreError::from)?;
+            placing.push(Placing { def, label });
+        }
+        Ok(PageDefinitions::Placing(placing))
+    }
+
+    /// Read one page of at most `size` rows under `prefix` after
+    /// `start_after` and stage the placement of every node whose labels the
+    /// two interpretations disagree on, both read at the page's own snapshot
+    /// `view`.
+    fn stage_page(
+        &self,
+        txn: &mut Transaction<'_>,
+        (placing, view): (&[Placing], u64),
+        (prefix, start_after, size): (&[u8], Option<&[u8]>, usize),
+        labels: &mut CarriedLabels,
+        budget: &QueryBudget,
+    ) -> Result<StagedPage, BackfillError> {
+        let mut in_force = CatalogMembership::at(self.engine, view).charged_to(budget);
+        let mut candidate = CatalogMembership::candidates_at(self.engine, view).charged_to(budget);
+        let projection = Projection::of(placing, self.interner, budget)?;
+        let page =
+            LocalNodeStore.prefix_scan_paged_charged(txn, prefix, start_after, size, budget)?;
+        charge(budget, page.rows.len() * core::mem::size_of::<Vec<u8>>())?;
+        let mut read = Vec::with_capacity(page.rows.len());
+        let mut placed = 0u64;
+        for (key, bytes) in &page.rows {
+            let Some(owner) = stored_owner(key) else {
+                continue;
+            };
+            labels.read(owner, bytes, (&mut in_force, &mut candidate), budget)?;
+            if labels.agree() {
+                continue;
+            }
+            self.place_node(txn, placing, &projection, (owner, bytes), labels, budget)?;
+            placed += 1;
+            charge(budget, key.len())?;
+            read.push(key.clone());
+        }
+        Ok(StagedPage {
+            read,
+            placed,
+            exhausted: page.exhausted,
+            last_key: page.last_key,
+        })
+    }
+
+    /// Stage in `txn` the postings and entries of the node row `bytes` of
+    /// `owner`, whose `labels` the two interpretations disagree on, in every
+    /// index of `placing` they move.
+    fn place_node(
+        &self,
+        txn: &mut Transaction<'_>,
+        placing: &[Placing],
+        projection: &Projection<'_>,
+        (owner, bytes): (EntryOwner, &[u8]),
+        labels: &CarriedLabels,
+        budget: &QueryBudget,
+    ) -> Result<(), BackfillError> {
+        // Decoded for the first index that reads it.
+        let mut row = None;
+        for Placing { def, label } in placing {
+            match def.index_type {
+                // The lookup moves the postings of every label the two
+                // interpretations disagree on.
+                IndexType::Labels => LocalIndexStore::new(self.engine).stage_label_postings_txn(
+                    txn,
+                    def,
+                    self.shard_id,
+                    NodeId::from_raw(owner.node_id),
+                    LabelMembership::settled(&labels.in_force),
+                    LabelMembership {
+                        in_force: &labels.in_force,
+                        candidate: &labels.candidate,
+                    },
+                )?,
+                // A B-tree index moves only its own label's entry.
+                IndexType::BTree => {
+                    let carried = labels.carried(*label);
+                    if carried.in_force == carried.candidate {
+                        continue;
+                    }
+                    let (record, _) = match &mut row {
+                        Some(row) => row,
+                        none => none.insert(projection.read(owner, bytes, budget)?),
+                    };
+                    place_entry(
+                        self.engine,
+                        txn,
+                        self.shard_id,
+                        def,
+                        carried,
+                        owner,
+                        &record_lookup(record, self.interner),
+                        &|name: &str| self.interner.lookup(name),
+                    )?;
+                }
+                // Publication refuses a change moving the carriers of any
+                // other kind of index.
+                _ => {}
+            }
+        }
+        Ok(())
     }
 }
 
@@ -489,21 +575,13 @@ impl Fold<'_> {
     ) -> Result<u64, BackfillError> {
         let store = LocalIndexStore::new(self.engine);
         let mut dropped = 0u64;
-        let mut conflicts = 0u32;
-        // Entries one step moves: halved while a step does not fit its
-        // bytes, grown back towards the configured size once one does.
-        let mut size = self.page.max(1);
+        // A step's page is the entries it moves.
+        let mut pace = PagePace::new(self.page);
         loop {
-            if self
-                .stop
-                .is_some_and(|s| s.load(core::sync::atomic::Ordering::Acquire))
-            {
-                return Err(BackfillError::Stopped);
-            }
+            check_stop(self.stop)?;
             // One budget per step, before anything is read: the definitions
             // it reads, then what it stages and the scratch it grows.
-            let step_budget =
-                std::sync::Arc::new(coordinode_core::budget::QueryBudget::new(self.page_bytes));
+            let step_budget = std::sync::Arc::new(QueryBudget::new(self.page_bytes));
             let next = store
                 .definitions_with_part(|p| p.state != PartState::Proposed, &step_budget)?
                 .into_iter()
@@ -530,54 +608,18 @@ impl Fold<'_> {
             let Some(version) = store.definition_version_as(&def)? else {
                 continue;
             };
-            // A step reads the index's entries and its definition, no node
-            // row: a commit in flight whose one effect is a node row of this
-            // namespace holds back neither its view nor its validation. Any
-            // other commit, an index entry or one of unknown effects among
-            // them, does.
-            let node_trees = LocalNodeStore::row_trees(self.engine);
-            let mut txn = match self.oracle {
-                Some(oracle) => Transaction::begin_for_scan(
-                    self.engine,
-                    Some(oracle),
-                    oracle.next(),
-                    NodeScan {
-                        trees: &node_trees,
-                        prefix: None,
-                    },
-                ),
-                None => Transaction::new(self.engine, None, Timestamp::ZERO, None),
-            };
+            let mut txn = self.begin();
             txn.bind_index_condition(&def.schema_key(), Some(version))
                 .map_err(StoreError::from)?;
             // What the step stages is charged to the same bytes, each write
             // before it is buffered.
             txn.charge_writes_to(Some(step_budget));
-            // Gained in force and retired withdrawn hold members: moved into
-            // the index's own entries. The others are read by nobody now.
-            let keep = matches!(
-                (part.state, part.role),
-                (PartState::InForce, coordinode_modality::PartRole::Gained)
-                    | (PartState::Withdrawn, coordinode_modality::PartRole::Retired)
-            );
-            let empty = if keep {
-                match store.move_scope_page_txn(&mut txn, part.part, def.generation, size) {
+            let empty = if holds_members(part) {
+                match store.move_scope_page_txn(&mut txn, part.part, def.generation, pace.size) {
                     Ok(empty) => empty,
                     Err(error) => {
-                        let failure = BackfillError::from(error);
-                        match failure.budget_stop() {
-                            // A step that did not fit commits nothing: half
-                            // of it is tried; a single entry that does not
-                            // fit stops.
-                            Some(stop) => match halved(size) {
-                                Some(half) => {
-                                    size = half;
-                                    continue;
-                                }
-                                None => return Err(BackfillError::Budget(stop)),
-                            },
-                            None => return Err(failure),
-                        }
+                        retry_smaller(&mut pace, error.into())?;
+                        continue;
                     }
                 }
             } else {
@@ -594,31 +636,53 @@ impl Fold<'_> {
                 store.put_definition_txn(&mut txn, &folded)?;
                 next_def = Some(folded);
             }
-            match commit(&mut txn) {
-                Ok(()) => {
-                    conflicts = 0;
-                    dropped += u64::from(empty);
-                    size = size.saturating_mul(2).min(self.page.max(1));
-                    if let (Some(registry), Some(folded)) = (self.registry, next_def) {
-                        registry
-                            .register_published(self.engine, folded)
-                            .map_err(StoreError::from)?;
-                    }
-                    #[cfg(any(test, feature = "test-hooks"))]
-                    if super::lifecycle::fold_stops_after(empty) {
-                        return Err(BackfillError::Stopped);
-                    }
-                }
-                Err(CommitError::Conflict(_) | CommitError::RevisionMismatch { .. }) => {
-                    conflicts += 1;
-                    if conflicts > MAX_PAGE_CONFLICTS {
-                        return Err(BackfillError::Contended);
-                    }
-                }
-                Err(e) => return Err(BackfillError::Commit(e)),
+            if !landed(commit(&mut txn))? {
+                pace.conflicted()?;
+                continue;
+            }
+            pace.committed();
+            dropped += u64::from(empty);
+            if let (Some(registry), Some(folded)) = (self.registry, next_def) {
+                registry
+                    .register_published(self.engine, folded)
+                    .map_err(StoreError::from)?;
+            }
+            #[cfg(any(test, feature = "test-hooks"))]
+            if super::lifecycle::fold_stops_after(empty) {
+                return Err(BackfillError::Stopped);
             }
         }
     }
+
+    /// The transaction of one step. A step reads the index's entries and its
+    /// definition, no node row: a commit in flight whose one effect is a node
+    /// row of this namespace holds back neither its view nor its validation.
+    /// Any other commit, an index entry or one of unknown effects among
+    /// them, does.
+    fn begin(&self) -> Transaction<'_> {
+        let Some(oracle) = self.oracle else {
+            return Transaction::new(self.engine, None, Timestamp::ZERO, None);
+        };
+        Transaction::begin_for_scan(
+            self.engine,
+            Some(oracle),
+            oracle.next(),
+            NodeScan {
+                trees: &LocalNodeStore::row_trees(self.engine),
+                prefix: None,
+            },
+        )
+    }
+}
+
+/// Whether the entries of the concluded `part` are members of the index:
+/// gained in force and retired withdrawn, moved into the index's own
+/// entries. The others are read by nobody now.
+fn holds_members(part: SelectionPart) -> bool {
+    matches!(
+        (part.state, part.role),
+        (PartState::InForce, PartRole::Gained) | (PartState::Withdrawn, PartRole::Retired)
+    )
 }
 
 /// Settle what the change `part` belongs to left pending for the count of
@@ -628,7 +692,7 @@ impl Fold<'_> {
 fn settle_count(
     engine: &StorageEngine,
     txn: &mut Transaction<'_>,
-    part: coordinode_modality::SelectionPart,
+    part: SelectionPart,
 ) -> Result<(), StoreError> {
     use coordinode_modality::{
         LocalSchemaStore, LocalStatsStore, SchemaStore as _, StatsStore as _,

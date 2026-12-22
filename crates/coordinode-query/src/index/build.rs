@@ -63,9 +63,7 @@ pub(crate) fn await_older_transactions(
     let boundary = engine.snapshot_boundary();
     let deadline = std::time::Instant::now() + wait;
     loop {
-        if stop.is_some_and(|s| s.load(core::sync::atomic::Ordering::Acquire)) {
-            return Err(BackfillError::Stopped);
-        }
+        check_stop(stop)?;
         // Past the deadline the time left is none, not negative.
         let slice = deadline
             .saturating_duration_since(std::time::Instant::now())
@@ -82,6 +80,84 @@ pub(crate) fn await_older_transactions(
 
 /// The stop a backfill run without one waits on: never set.
 static NEVER_STOPPED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// [`BackfillError::Stopped`] once `stop` is set: the process is closing.
+pub(crate) fn check_stop(
+    stop: Option<&core::sync::atomic::AtomicBool>,
+) -> Result<(), BackfillError> {
+    match stop {
+        Some(stop) if stop.load(core::sync::atomic::Ordering::Acquire) => {
+            Err(BackfillError::Stopped)
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Whether the commit of a page landed: `false` for a conflict, which the
+/// page is read again for.
+///
+/// # Errors
+///
+/// [`BackfillError::Commit`] for a failure reading again does not cure.
+pub(crate) fn landed(commit: Result<(), CommitError>) -> Result<bool, BackfillError> {
+    match commit {
+        Ok(()) => Ok(true),
+        Err(CommitError::Conflict(_) | CommitError::RevisionMismatch { .. }) => Ok(false),
+        Err(e) => Err(BackfillError::Commit(e)),
+    }
+}
+
+/// How the pages of a pass over stored rows go: how many rows the next one
+/// reads and how often the current one was refused in a row.
+pub(crate) struct PagePace {
+    /// Rows the next page reads: halved while a page does not fit its bytes,
+    /// grown back towards `full` once one does.
+    pub size: usize,
+    full: usize,
+    conflicts: u32,
+}
+
+impl PagePace {
+    /// Pages of `full` rows, one at least.
+    pub(crate) fn new(full: usize) -> Self {
+        let full = full.max(1);
+        Self {
+            size: full,
+            full,
+            conflicts: 0,
+        }
+    }
+
+    /// Read half as many rows next; `false` for a page of a single row,
+    /// which nothing smaller can hold.
+    pub(crate) fn shrink(&mut self) -> bool {
+        if self.size == 1 {
+            return false;
+        }
+        self.size /= 2;
+        true
+    }
+
+    /// The page was refused for a concurrent write and is read again.
+    ///
+    /// # Errors
+    ///
+    /// [`BackfillError::Contended`] once it was refused too often in a row.
+    pub(crate) fn conflicted(&mut self) -> Result<(), BackfillError> {
+        self.conflicts += 1;
+        if self.conflicts > MAX_PAGE_CONFLICTS {
+            return Err(BackfillError::Contended);
+        }
+        Ok(())
+    }
+
+    /// The page committed.
+    pub(crate) fn committed(&mut self) {
+        self.conflicts = 0;
+        // Never past `full`, so a doubling that does not fit is `full` too.
+        self.size = self.size.saturating_mul(2).min(self.full);
+    }
+}
 
 /// Why a backfill stopped.
 #[derive(Debug, thiserror::Error)]
@@ -373,13 +449,107 @@ impl<'a> Backfill<'a> {
         }
     }
 
-    /// [`BackfillError::Stopped`] once the process is closing.
-    fn check_stop(&self) -> Result<(), BackfillError> {
-        match self.stop {
-            Some(stop) if stop.load(core::sync::atomic::Ordering::Acquire) => {
-                Err(BackfillError::Stopped)
+    /// Take the definition of `index` as a page reading at `snapshot` sees
+    /// it, with the condition of that write: a change of what a type implies
+    /// moves the index's entries between its parts and writes it anew, and
+    /// the pages from here place their entries as it does. A definition
+    /// written back to the same value has another condition, and is a new
+    /// representation.
+    ///
+    /// `false` when the snapshot does not hold this build's definition while
+    /// the store does now: the snapshot stands below a commit of this
+    /// namespace still in flight, which wrote it.
+    ///
+    /// # Errors
+    ///
+    /// [`BackfillError::Superseded`] when the stored definition is another
+    /// index's.
+    fn follow_definition(
+        &self,
+        index: &IndexDefinition,
+        snapshot: Option<u64>,
+        followed: &mut Followed<'_, 'a>,
+    ) -> Result<bool, BackfillError> {
+        let store = coordinode_modality::LocalIndexStore::new(self.engine);
+        let read = match snapshot {
+            Some(at) => store.definition_versioned_at(at, index.id)?,
+            // A transaction straight on the engine reads the latest.
+            None => store.definition_versioned(index.id)?,
+        };
+        if let Some((stored, version)) = read.filter(|(stored, _)| index.same_except_parts(stored))
+        {
+            if followed.bound != Some(version) {
+                followed.compiled = None;
+                followed.definition = std::borrow::Cow::Owned(stored);
+                followed.bound = Some(version);
             }
-            _ => Ok(()),
+            return Ok(true);
+        }
+        match store.definition_versioned(index.id)? {
+            Some((stored, _)) if index.same_except_parts(&stored) => Ok(false),
+            _ => Err(BackfillError::Superseded),
+        }
+    }
+
+    /// What each type implies as a page reading at `snapshot` judges the
+    /// nodes of `index` by.
+    fn compile(
+        &self,
+        index: &IndexDefinition,
+        snapshot: Option<u64>,
+    ) -> Result<Compiled<'a>, BackfillError> {
+        use crate::index::membership::CatalogMembership;
+        let (mut in_force, candidate) = match snapshot {
+            Some(at) => (
+                CatalogMembership::at(self.engine, at),
+                CatalogMembership::candidates_at(self.engine, at),
+            ),
+            None => (
+                CatalogMembership::current(self.engine),
+                CatalogMembership::candidates(self.engine),
+            ),
+        };
+        let label = in_force.label_id(&index.label)?;
+        Ok(Compiled {
+            in_force,
+            candidate,
+            label,
+        })
+    }
+
+    /// Commit a page staged from the rows `read` under the definition of
+    /// `index` at version `bound`.
+    fn commit_page(
+        &self,
+        txn: &mut Transaction<'a>,
+        (index, bound): (&IndexDefinition, Option<u64>),
+        read: &[Vec<u8>],
+        commit: &mut dyn FnMut(&mut Transaction<'a>) -> Result<(), CommitError>,
+    ) -> Result<PageCommit, BackfillError> {
+        // The page's entries hold only if the rows they came from are still
+        // the rows it read when the page commits.
+        if !LocalNodeStore.condition_unchanged(txn, read)? {
+            return Ok(PageCommit::Refused);
+        }
+        if landed(commit(txn))? {
+            return Ok(PageCommit::Landed);
+        }
+        if !self.bind_definition {
+            return Ok(PageCommit::Refused);
+        }
+        // A conflict over the page's nodes, or a new version of the
+        // definition, is read again; a definition that became another index
+        // is not this build's any more.
+        let store = coordinode_modality::LocalIndexStore::new(self.engine);
+        match store.definition_versioned(index.id)? {
+            Some((stored, version)) if index.same_except_parts(&stored) => {
+                Ok(if bound == Some(version) {
+                    PageCommit::Refused
+                } else {
+                    PageCommit::DefinitionMoved
+                })
+            }
+            _ => Err(BackfillError::Superseded),
         }
     }
 
@@ -407,8 +577,7 @@ impl<'a> Backfill<'a> {
         // nothing a page reads, nor the catalog it reads beside them; every
         // other commit is waited for and read above, by one rule for the
         // snapshots and the waits.
-        let nodes = LocalNodeStore;
-        let prefix = nodes.shard_scan_prefix(self.shard_id);
+        let prefix = LocalNodeStore.shard_scan_prefix(self.shard_id);
         let node_trees = LocalNodeStore::row_trees(self.engine);
         let scan = NodeScan {
             trees: &node_trees,
@@ -430,32 +599,18 @@ impl<'a> Backfill<'a> {
         report(BackfillProgress::Indexed(0));
         let mut start_after: Option<Vec<u8>> = None;
         let mut indexed = 0u64;
-        let mut conflicts = 0u32;
         let mut page_repairs = 0usize;
-        // The definition the pages are built under: `index` as taken, then
-        // each version of it a change of what a type implies writes, its
-        // parts with it; and the version the pages bind to.
-        let store = coordinode_modality::LocalIndexStore::new(self.engine);
-        let mut current = std::borrow::Cow::Borrowed(index);
-        let mut bound: Option<u64> = None;
+        let mut followed = Followed {
+            definition: std::borrow::Cow::Borrowed(index),
+            bound: None,
+            compiled: None,
+        };
         // The end of the wait a page lagging the definition's write takes,
         // from its first lag until a page commits.
         let mut lag_deadline: Option<std::time::Instant> = None;
-        // What each type implies under the facts in force and under the
-        // candidates, compiled at the snapshot of the page that first read
-        // the definition's current condition, and kept while that condition
-        // stands: the page binds to it, so a change put in force after that
-        // snapshot moves the definition and refuses the page.
-        let mut compiled: Option<(
-            crate::index::membership::CatalogMembership<'_>,
-            crate::index::membership::CatalogMembership<'_>,
-            Option<LabelId>,
-        )> = None;
-        // Rows one page reads: halved while a page does not fit its bytes,
-        // grown back towards the full page once one does.
-        let mut size = PAGE;
+        let mut pace = PagePace::new(PAGE);
         loop {
-            self.check_stop()?;
+            check_stop(self.stop)?;
             let mut txn = match self.oracle {
                 Some(oracle) => {
                     Transaction::begin_for_scan(self.engine, Some(oracle), oracle.next(), scan)
@@ -463,64 +618,17 @@ impl<'a> Backfill<'a> {
                 None => Transaction::new(self.engine, None, Timestamp::ZERO, None),
             };
             let snapshot = txn.snapshot();
-            if self.bind_definition {
-                // Read for each page, as the page's own snapshot sees it,
-                // with the condition of that write: a change of what a type
-                // implies moves the index's entries between its parts and
-                // writes it anew, and the pages from here place their
-                // entries as it does. A definition written back to the same
-                // value has another condition, and is a new representation.
-                let read = match snapshot {
-                    Some(at) => store.definition_versioned_at(at, index.id)?,
-                    // A transaction straight on the engine reads the latest.
-                    None => store.definition_versioned(index.id)?,
-                };
-                match read.filter(|(stored, _)| index.same_except_parts(stored)) {
-                    Some((stored, version)) => {
-                        if bound != Some(version) {
-                            compiled = None;
-                            current = std::borrow::Cow::Owned(stored);
-                            bound = Some(version);
-                        }
-                    }
-                    // Not this build's definition at the page's snapshot,
-                    // but this build's now: the snapshot stands below a
-                    // commit of this namespace still in flight, which wrote
-                    // it. That commit is waited for, as the snapshot would
-                    // have waited for it, and the same page is read again;
-                    // nothing of the page moves meanwhile.
-                    None if store
-                        .definition_versioned(index.id)?
-                        .is_some_and(|(stored, _)| index.same_except_parts(&stored)) =>
-                    {
-                        drop(txn);
-                        self.await_view_past(snapshot, scan, &mut lag_deadline)?;
-                        continue;
-                    }
-                    None => return Err(BackfillError::Superseded),
-                }
+            if self.bind_definition && !self.follow_definition(index, snapshot, &mut followed)? {
+                // The commit the snapshot stands below is waited for, as the
+                // snapshot would have waited for it, and the same page is
+                // read again; nothing of the page moves meanwhile.
+                drop(txn);
+                self.await_view_past(snapshot, scan, &mut lag_deadline)?;
+                continue;
             }
-            let (membership, candidate_membership, label) = match &mut compiled {
+            let compiled = match &mut followed.compiled {
                 Some(compiled) => compiled,
-                none => {
-                    let (mut membership, candidates) = match snapshot {
-                        Some(at) => (
-                            crate::index::membership::CatalogMembership::at(self.engine, at),
-                            crate::index::membership::CatalogMembership::candidates_at(
-                                self.engine,
-                                at,
-                            ),
-                        ),
-                        None => (
-                            crate::index::membership::CatalogMembership::current(self.engine),
-                            crate::index::membership::CatalogMembership::candidates(self.engine),
-                        ),
-                    };
-                    // The identity the index's label is bound to; a label
-                    // without one is carried by no node yet.
-                    let label = membership.label_id(&index.label)?;
-                    none.insert((membership, candidates, label))
-                }
+                none => none.insert(self.compile(index, snapshot)?),
             };
             // One budget per page: the cursor the pass carries, then what
             // the page reads and stages, each before the memory is taken.
@@ -529,23 +637,15 @@ impl<'a> Backfill<'a> {
                 start_after.as_ref().map_or(0, Vec::capacity),
             )?;
             txn.charge_writes_to(Some(page_budget));
-            match self.page(
+            let (staged, read, last_key, exhausted) = match self.page(
                 &mut txn,
-                (&current, bound),
-                (&prefix, start_after.as_deref(), size),
-                *label,
-                (membership, candidate_membership),
+                (&followed.definition, followed.bound),
+                (&prefix, start_after.as_deref(), pace.size),
+                compiled.label,
+                (&mut compiled.in_force, &mut compiled.candidate),
             ) {
-                Err(e) if e.budget_stop().is_some() => {
-                    // Nothing of the page is committed; fewer rows may fit.
-                    match size.checked_div(2).filter(|half| *half > 0) {
-                        Some(half) => {
-                            size = half;
-                            continue;
-                        }
-                        None => return Err(e),
-                    }
-                }
+                // Nothing of the page is committed; fewer rows may fit.
+                Err(e) if e.budget_stop().is_some() && pace.shrink() => continue,
                 Err(e) => return Err(e),
                 Ok(Page::Repair(node, value)) => {
                     drop(txn);
@@ -563,70 +663,32 @@ impl<'a> Backfill<'a> {
                     read,
                     last_key,
                     exhausted,
-                }) => {
-                    page_repairs = 0;
-                    // The page's entries hold only if the rows they came from
-                    // are still the rows it read when the page commits.
-                    let unchanged = nodes.condition_unchanged(&mut txn, &read)?;
-                    let committed = if unchanged {
-                        match commit(&mut txn) {
-                            Ok(()) => true,
-                            Err(
-                                CommitError::Conflict(_) | CommitError::RevisionMismatch { .. },
-                            ) => {
-                                // A conflict over the page's nodes, or a new
-                                // version of the definition, is read again;
-                                // a definition that became another index is
-                                // not this build's any more.
-                                if self.bind_definition {
-                                    match store.definition_versioned(index.id)? {
-                                        Some((stored, version))
-                                            if index.same_except_parts(&stored) =>
-                                        {
-                                            // Written anew past the version the
-                                            // page's snapshot showed: the next
-                                            // page's snapshot is to reach it.
-                                            if bound != Some(version) {
-                                                drop(txn);
-                                                self.await_view_past(
-                                                    snapshot,
-                                                    scan,
-                                                    &mut lag_deadline,
-                                                )?;
-                                                continue;
-                                            }
-                                        }
-                                        _ => return Err(BackfillError::Superseded),
-                                    }
-                                }
-                                false
-                            }
-                            Err(e) => return Err(BackfillError::Commit(e)),
-                        }
-                    } else {
-                        false
-                    };
-                    if !committed {
-                        conflicts += 1;
-                        if conflicts > MAX_PAGE_CONFLICTS {
-                            return Err(BackfillError::Contended);
-                        }
-                        continue;
-                    }
-                    indexed += staged;
-                    report(BackfillProgress::Indexed(indexed));
-                    if let (Some(covered), Some(last)) = (self.covered, last_key.as_deref()) {
-                        covered(last);
-                    }
-                    conflicts = 0;
-                    lag_deadline = None;
-                    if exhausted {
-                        return Ok(indexed);
-                    }
-                    start_after = last_key;
-                    size = (size * 2).min(PAGE);
+                }) => (staged, read, last_key, exhausted),
+            };
+            page_repairs = 0;
+            match self.commit_page(&mut txn, (index, followed.bound), &read, commit)? {
+                PageCommit::Landed => {}
+                PageCommit::DefinitionMoved => {
+                    drop(txn);
+                    self.await_view_past(snapshot, scan, &mut lag_deadline)?;
+                    continue;
+                }
+                PageCommit::Refused => {
+                    pace.conflicted()?;
+                    continue;
                 }
             }
+            indexed += staged;
+            report(BackfillProgress::Indexed(indexed));
+            if let (Some(covered), Some(last)) = (self.covered, last_key.as_deref()) {
+                covered(last);
+            }
+            pace.committed();
+            lag_deadline = None;
+            if exhausted {
+                return Ok(indexed);
+            }
+            start_after = last_key;
         }
     }
 
@@ -745,6 +807,42 @@ impl<'a> Backfill<'a> {
             exhausted: page.exhausted,
         })
     }
+}
+
+/// The definition a backfill's pages are built under.
+struct Followed<'i, 'e> {
+    /// The index as taken, then each version of it a change of what a type
+    /// implies writes, its parts with it.
+    definition: std::borrow::Cow<'i, IndexDefinition>,
+    /// The version the pages bind to.
+    bound: Option<u64>,
+    /// Compiled at the snapshot of the page that first read the definition's
+    /// current condition, and kept while that condition stands: the page
+    /// binds to it, so a change put in force after that snapshot moves the
+    /// definition and refuses the page.
+    compiled: Option<Compiled<'e>>,
+}
+
+/// What each type implies, and the label indexed.
+struct Compiled<'e> {
+    /// Under the facts in force.
+    in_force: crate::index::membership::CatalogMembership<'e>,
+    /// Under the candidates.
+    candidate: crate::index::membership::CatalogMembership<'e>,
+    /// The identity the index's label is bound to; a label without one is
+    /// carried by no node yet.
+    label: Option<LabelId>,
+}
+
+/// What the commit of a page came to.
+enum PageCommit {
+    /// Its entries are in the index.
+    Landed,
+    /// A concurrent write refused it: the page is read again.
+    Refused,
+    /// The definition was written anew past the version the page's snapshot
+    /// showed: the next page's snapshot is to reach it.
+    DefinitionMoved,
 }
 
 /// What one page of a backfill came to before it commits.
