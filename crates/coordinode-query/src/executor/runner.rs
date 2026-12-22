@@ -20474,6 +20474,8 @@ fn execute_detach_document(
             })?;
             ctx.close_temporal_version(source_id, current_vf, &mut closing_record, new_valid_from)?;
             ctx.open_temporal_version(source_id, new_valid_from, &new_record)?;
+            // The statistics count stored rows, and a version is one.
+            ctx.stat_node_created(&new_record)?;
             ctx.write_stats.properties_removed += 1;
         } else {
             emit_property_removal(source_id, property_path, field_id_opt, ctx)?;
@@ -21058,6 +21060,8 @@ fn execute_attach_document(
             })?;
             ctx.close_temporal_version(target_id, current_vf, &mut closing_record, new_valid_from)?;
             ctx.open_temporal_version(target_id, new_valid_from, &new_record)?;
+            // The statistics count stored rows, and a version is one.
+            ctx.stat_node_created(&new_record)?;
             ctx.write_stats.properties_set += 1;
         } else {
             emit_attach_set_path(target_id, target_property_path, doc, ctx)?;
