@@ -28,6 +28,23 @@ fn a_registration_off_the_leader_refuses_the_statement_as_not_leader() {
     ));
 }
 
+/// A registration refused because the member leads in a later term refuses
+/// its statement as its commit would be, so the statement runs again in that
+/// term instead of failing.
+#[test]
+fn a_registration_asked_for_before_the_election_refuses_the_statement_for_its_term() {
+    let refused = registration_refusal(ProposalError::LeadershipChanged { term: 5 });
+    assert_eq!(refused, DictionaryError::LeadershipChanged { term: 5 });
+    let refused: coordinode_query::executor::runner::ExecutionError = refused.into();
+    assert!(
+        matches!(
+            refused,
+            coordinode_query::executor::runner::ExecutionError::LeadershipChanged { term: 5 }
+        ),
+        "{refused:?}"
+    );
+}
+
 /// Concurrent first uses of the same names make one proposal between them,
 /// not one each: a registration waits for the one in flight and finds the
 /// names bound. Each extra proposal is a consensus round the writes of a

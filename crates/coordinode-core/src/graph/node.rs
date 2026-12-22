@@ -223,6 +223,16 @@ pub enum IdLeaseError {
         /// The member the group last named leader; `None` during an election.
         leader_id: Option<u64>,
     },
+    /// This member leads in a term later than the one the grant was asked
+    /// for in; nothing was granted. The statement that needed it ran nothing
+    /// and runs again once that term applied here.
+    #[error(
+        "no NodeId lease was granted: this member leads in term {term}, later than the one it was asked for in"
+    )]
+    LeadershipChanged {
+        /// The term this member leads in.
+        term: u64,
+    },
     /// The lease record did not fit the endpoint's hard limit: the statement
     /// that needed it is refused as any write past the limit is. Nothing was
     /// granted.

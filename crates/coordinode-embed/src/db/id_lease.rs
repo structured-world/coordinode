@@ -46,6 +46,7 @@ fn lease_refusal(e: ProposalError) -> IdLeaseError {
         ProposalError::LeadershipLost { .. } | ProposalError::ShuttingDown => {
             IdLeaseError::NotLeader { leader_id: None }
         }
+        ProposalError::LeadershipChanged { term } => IdLeaseError::LeadershipChanged { term },
         ProposalError::CapacityExhausted {
             endpoint_id,
             used_bytes,
@@ -111,8 +112,14 @@ impl LogLeaseReserver {
             .engine
             .pending_commits()
             .obligate(|| self.oracle.next().as_raw());
-        // The proposal below carries the whole grant.
-        held.seal(id);
+        // The proposal below carries the whole grant. A statement holds the
+        // database while it asks, so a leader not ready for its term refuses
+        // it at once and the statement waits for that unlocked; a grant for
+        // no statement waits here.
+        match stop {
+            Some(_) => held.seal_in_term(id, self.engine.pending_commits().applied_term()),
+            None => held.seal(id),
+        }
         let commit_ts = Timestamp::from_raw(commit_ts);
         let token = token.unwrap_or_else(|| {
             let mut token = [0u8; NODE_LEASE_TOKEN_LEN];

@@ -71,6 +71,7 @@ fn registration_refusal(e: ProposalError) -> DictionaryError {
         ProposalError::LeadershipLost { .. } | ProposalError::ShuttingDown => {
             DictionaryError::NotLeader { leader_id: None }
         }
+        ProposalError::LeadershipChanged { term } => DictionaryError::LeadershipChanged { term },
         // Refused as any write past the limit is, and reported the same way.
         ProposalError::CapacityExhausted {
             endpoint_id,
@@ -203,13 +204,24 @@ impl FieldDictionary {
         Ok(published.view.clone())
     }
 
+    /// The term a statement's or a publication's registration is asked for
+    /// in. Its caller holds the database, so a leader not ready for its term
+    /// refuses the registration at once ([`DictionaryError::LeadershipChanged`])
+    /// and the caller waits for that unlocked, or answers a clean conflict.
+    pub(crate) fn asked_in(&self) -> u64 {
+        self.engine.pending_commits().applied_term()
+    }
+
     /// Publish `command`, acting for `principal` when one is named: the
     /// member applying it checks it against the principal's rights there.
+    /// Only a leader in the term `asked_in` publishes it; `None` waits for a
+    /// new leader to be ready instead.
     fn propose(
         &self,
         principal: Option<&coordinode_core::access::PrincipalId>,
         command: MetadataCommand,
         stop: Option<&QueryBudget>,
+        asked_in: Option<u64>,
     ) -> Result<(), DictionaryError> {
         if let Some(stop) = stop {
             stop.check().map_err(DictionaryError::Stopped)?;
@@ -238,7 +250,10 @@ impl FieldDictionary {
             bypass_rate_limiter: false,
         };
         // The proposal carries the whole registration.
-        held.seal(proposal.id);
+        match asked_in {
+            Some(term) => held.seal_in_term(proposal.id, term),
+            None => held.seal(proposal.id),
+        }
         // A registration promises nothing on its own: it is logged ahead of
         // every entry that uses its ids, so the sync those entries wait for
         // covers it, and a crash before that loses it together with them.
@@ -272,7 +287,7 @@ impl FieldRegistrar for FieldDictionary {
         names: &[&str],
         stop: Option<&QueryBudget>,
     ) -> Result<Vec<u32>, DictionaryError> {
-        self.register_acting(None, names, stop)
+        self.register_acting(None, names, stop, None)
     }
 
     fn adopt(&self, bindings: &FieldInterner) -> Result<(), DictionaryError> {
@@ -288,6 +303,7 @@ impl FieldRegistrar for FieldDictionary {
                 MetadataCommand::AdoptFields {
                     bindings: batch.to_vec(),
                 },
+                None,
                 None,
             )?;
         }
@@ -312,12 +328,13 @@ impl FieldDictionary {
     /// Bind the field names `names` needs, acting for `principal` when one
     /// is named: a registration the principal may not make is refused where
     /// the log applies it ([`DictionaryError::AccessRefused`]), and nothing
-    /// is bound.
+    /// is bound. `asked_in` as [`Self::asked_in`] gives it.
     pub(crate) fn register_acting(
         &self,
         principal: Option<&coordinode_core::access::PrincipalId>,
         names: &[&str],
         stop: Option<&QueryBudget>,
+        asked_in: Option<u64>,
     ) -> Result<Vec<u32>, DictionaryError> {
         let mut view = self.view_or_err()?;
         let missing_from = |view: &FieldInterner| {
@@ -343,6 +360,7 @@ impl FieldDictionary {
                         names: batch.iter().map(|n| (*n).to_owned()).collect(),
                     },
                     stop,
+                    asked_in,
                 )?;
             }
             view = self.view_or_err()?;
@@ -384,7 +402,8 @@ impl FieldRegistrar for ActingFields<'_> {
         names: &[&str],
         stop: Option<&QueryBudget>,
     ) -> Result<Vec<u32>, DictionaryError> {
-        self.fields.register_acting(self.principal, names, stop)
+        self.fields
+            .register_acting(self.principal, names, stop, Some(self.fields.asked_in()))
     }
 
     /// A restore's adoption is the host's alone, whoever runs the statement.
@@ -403,7 +422,8 @@ impl coordinode_core::schema::label_id::LabelRegistrar for ActingFields<'_> {
         names: &[&str],
         stop: Option<&QueryBudget>,
     ) -> Result<Vec<coordinode_core::schema::label_id::LabelId>, DictionaryError> {
-        self.fields.bind_labels_acting(self.principal, names, stop)
+        self.fields
+            .bind_labels_acting(self.principal, names, stop, Some(self.fields.asked_in()))
     }
 }
 
@@ -417,7 +437,7 @@ impl coordinode_core::schema::label_id::LabelRegistrar for FieldDictionary {
         names: &[&str],
         stop: Option<&QueryBudget>,
     ) -> Result<Vec<coordinode_core::schema::label_id::LabelId>, DictionaryError> {
-        self.bind_labels_acting(None, names, stop)
+        self.bind_labels_acting(None, names, stop, None)
     }
 }
 
@@ -425,12 +445,13 @@ impl FieldDictionary {
     /// Bind the label identities `names` needs, acting for `principal` when
     /// one is named: a binding the principal may not make is refused where
     /// the log applies it ([`DictionaryError::AccessRefused`]), and nothing
-    /// is bound.
+    /// is bound. `asked_in` as [`Self::asked_in`] gives it.
     pub(crate) fn bind_labels_acting(
         &self,
         principal: Option<&coordinode_core::access::PrincipalId>,
         names: &[&str],
         stop: Option<&QueryBudget>,
+        asked_in: Option<u64>,
     ) -> Result<Vec<coordinode_core::schema::label_id::LabelId>, DictionaryError> {
         use coordinode_modality::{LocalSchemaStore, SchemaStore as _};
         let store = LocalSchemaStore::new(&self.engine);
@@ -475,6 +496,7 @@ impl FieldDictionary {
                         names: batch.iter().map(|n| (*n).to_owned()).collect(),
                     },
                     stop,
+                    asked_in,
                 )?;
                 if batch.iter().try_fold(true, |all, name| {
                     Ok::<_, DictionaryError>(all && bound(&store, name)?.is_some())

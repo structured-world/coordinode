@@ -481,7 +481,7 @@ impl Database {
             // An access refusal stays one: the conversion carries it as the
             // statement's commit would.
             self.fields
-                .bind_labels_acting(principal, batch, None)
+                .bind_labels_acting(principal, batch, None, Some(self.fields.asked_in()))
                 .map_err(|e| DatabaseError::from(ExecutionError::from(e)))?;
         }
         Ok(())

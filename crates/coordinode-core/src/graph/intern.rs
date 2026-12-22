@@ -141,6 +141,16 @@ pub enum DictionaryError {
         /// The member the group last named leader.
         leader_id: Option<u64>,
     },
+    /// This member leads in a term later than the one the bindings were
+    /// asked for in; nothing was published. The statement that needed the
+    /// names ran nothing and runs again once that term applied here.
+    #[error(
+        "field registration refused: this member leads in term {term}, later than the one it was asked for in"
+    )]
+    LeadershipChanged {
+        /// The term this member leads in.
+        term: u64,
+    },
     /// The namespace the bindings were asked for was dropped ahead of them
     /// in the log: nothing was published.
     #[error("field registration failed: {0} was dropped")]

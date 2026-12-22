@@ -27,6 +27,7 @@ use core::iter::Peekable;
 use coordinode_core::graph::types::{Value, VectorConsistencyMode};
 use coordinode_core::txn::read_consistency::ReadConsistencyMode;
 
+use crate::cypher::errors::{ErrorSpan, ParseError};
 use crate::frontend::{FrontendError, ParsedQuery, QueryFrontend, StatementWrites};
 use crate::plan::expr::{BinOp, Expr};
 use crate::plan::{SetItem, ViolationMode};
@@ -147,7 +148,11 @@ fn parse_bounded(text: &str) -> Result<Vec<Statement>, FrontendError> {
     }
     let tokens = Tokenizer::new(&GenericDialect, text)
         .tokenize_with_location()
-        .map_err(|error| FrontendError::Message(format!("SQL tokenize error: {error}")))?;
+        .map_err(|error| {
+            let at = |place: u64| usize::try_from(place).unwrap_or(usize::MAX);
+            let (line, col) = (at(error.location.line), at(error.location.column));
+            syntax_err(format!("SQL tokenize error: {error}"), line, col, text)
+        })?;
     let mut syntax_tokens = 0;
     let mut structural_tokens = 0;
     for token in &tokens {
@@ -182,7 +187,7 @@ fn parse_bounded(text: &str) -> Result<Vec<Statement>, FrontendError> {
         .with_recursion_limit(MAX_PARSER_DEPTH)
         .with_tokens_with_locations(tokens)
         .parse_statements()
-        .map_err(sql_err)
+        .map_err(|error| sql_err(error, text))
 }
 
 /// The deployment's namespace catalog statements, which the SQL grammar
@@ -396,8 +401,28 @@ fn end_of_statement<'a>(words: &mut impl Iterator<Item = &'a Token>) -> Result<(
     }
 }
 
-fn sql_err(e: sqlparser::parser::ParserError) -> FrontendError {
-    FrontendError::Message(format!("SQL parse error: {e}"))
+/// `e`, met parsing `text`. A statement nested past the limit is refused for
+/// its size, not its syntax. The parser names the place only in its message,
+/// so the span is the whole text.
+fn sql_err(e: sqlparser::parser::ParserError, text: &str) -> FrontendError {
+    let message = format!("SQL parse error: {e}");
+    if matches!(e, sqlparser::parser::ParserError::RecursionLimitExceeded) {
+        return FrontendError::Message(message);
+    }
+    syntax_err(message, 1, 1, text)
+}
+
+/// SQL text that does not parse, wrong at `line` and `col` of `text`.
+fn syntax_err(message: String, line: usize, col: usize, text: &str) -> FrontendError {
+    FrontendError::Parse(ParseError::Syntax {
+        message,
+        span: ErrorSpan {
+            start: 0,
+            end: text.len(),
+            line,
+            col,
+        },
+    })
 }
 
 fn unsupported(what: &str) -> FrontendError {

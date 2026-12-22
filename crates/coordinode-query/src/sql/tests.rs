@@ -169,6 +169,46 @@ fn unsupported_statement_is_rejected() {
     assert!(SqlFrontend::new().parse("DROP VIEW v").is_err());
 }
 
+/// Text that is no SQL is a syntax error at both entry points, so a client is
+/// told to correct it. A statement that parses and is not supported, and one
+/// nested past the limit, are not.
+/// Bug prevented: a misspelt word was answered as an internal error.
+#[test]
+fn text_that_does_not_parse_is_a_syntax_error() {
+    let frontend = SqlFrontend::new();
+    let refusals = |sql: &str| {
+        [
+            frontend.parse(sql).map(drop).expect_err("refused"),
+            frontend.fingerprint(sql).map(drop).expect_err("refused"),
+        ]
+    };
+    for sql in ["SELEC 1", "SELECT 1 +"] {
+        for refused in refusals(sql) {
+            assert!(
+                matches!(refused, FrontendError::Parse(ParseError::Syntax { .. })),
+                "{sql}: {refused:?}"
+            );
+        }
+    }
+    for refused in refusals("SELECT id\nFROM t WHERE a = 'open") {
+        let FrontendError::Parse(ParseError::Syntax { span, .. }) = refused else {
+            panic!("an unterminated literal: {refused:?}");
+        };
+        assert_eq!(span.line, 2, "where the literal opens");
+    }
+    let nested = format!("SELECT {}1{} FROM T", "(".repeat(16), ")".repeat(16));
+    for refused in refusals(&nested) {
+        assert!(matches!(refused, FrontendError::Message(_)), "{refused:?}");
+    }
+    let unsupported = frontend
+        .parse("ALTER TABLE Account ADD COLUMN age BIGINT")
+        .map(drop);
+    assert!(
+        matches!(unsupported, Err(FrontendError::Message(_))),
+        "{unsupported:?}"
+    );
+}
+
 #[test]
 fn same_sql_has_stable_fingerprint() {
     let fe = SqlFrontend::new();

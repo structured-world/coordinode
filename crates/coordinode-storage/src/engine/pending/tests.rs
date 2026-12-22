@@ -1115,6 +1115,30 @@ fn a_commit_is_stamped_only_in_the_term_it_was_decided_in() {
     drop(admission);
 }
 
+/// A write that is no commit and was asked for in a term is stamped only in
+/// that term, and holds nothing once its caller is gone.
+/// Bug prevented: a name a statement needed waited for a new leader to be
+/// ready, holding what the statement held.
+#[test]
+fn a_write_asked_for_in_a_term_is_stamped_only_in_it() {
+    let pending = Arc::new(table());
+    let asked = ProposalId::from_raw(9);
+    let (_, held) = unlogged(&pending, 50);
+    held.seal_in_term(asked, 3);
+    assert!(!pending.any_decided_outside(&[asked], 3));
+    assert!(pending.any_decided_outside(&[asked], 4));
+    let later = Leadership { term: 4, node: 1 };
+    assert_eq!(
+        pending.stamp_closed_below_sealing(&mut [asked], Some(later), || 70),
+        None
+    );
+    drop(held);
+    assert!(
+        !pending.any_decided_outside(&[asked], 4),
+        "nothing is kept of a withdrawn write"
+    );
+}
+
 /// The closed bound stops at the lowest timestamp not yet in the log,
 /// admitted or held as unlogged alike, and passes the clock once nothing is.
 #[test]

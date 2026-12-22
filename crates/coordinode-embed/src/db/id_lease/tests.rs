@@ -66,3 +66,20 @@ fn a_grant_lost_with_the_lead_refuses_the_statement_as_not_leader() {
         IdLeaseError::NotLeader { leader_id: Some(3) }
     );
 }
+
+/// A grant refused because the member leads in a later term refuses its
+/// statement as its commit would be, so the statement runs again in that
+/// term instead of failing.
+#[test]
+fn a_grant_asked_for_before_the_election_refuses_the_statement_for_its_term() {
+    let refused = lease_refusal(ProposalError::LeadershipChanged { term: 5 });
+    assert_eq!(refused, IdLeaseError::LeadershipChanged { term: 5 });
+    let refused: coordinode_query::executor::runner::ExecutionError = refused.into();
+    assert!(
+        matches!(
+            refused,
+            coordinode_query::executor::runner::ExecutionError::LeadershipChanged { term: 5 }
+        ),
+        "{refused:?}"
+    );
+}

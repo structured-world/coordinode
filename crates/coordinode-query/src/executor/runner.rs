@@ -549,6 +549,10 @@ impl From<coordinode_core::graph::node::IdLeaseError> for ExecutionError {
             coordinode_core::graph::node::IdLeaseError::NotLeader { leader_id } => {
                 ExecutionError::NotLeader { leader_id }
             }
+            // As the commit would be: the statement runs again in that term.
+            coordinode_core::graph::node::IdLeaseError::LeadershipChanged { term } => {
+                ExecutionError::LeadershipChanged { term }
+            }
             // The statement's own deadline or cancel, met while the grant
             // waited: the answer any other wait of it gives.
             coordinode_core::graph::node::IdLeaseError::Stopped(stop) => {
@@ -579,6 +583,10 @@ impl From<coordinode_core::graph::intern::DictionaryError> for ExecutionError {
             // leader: the statement ran nothing and may be sent again.
             coordinode_core::graph::intern::DictionaryError::NotLeader { leader_id } => {
                 ExecutionError::NotLeader { leader_id }
+            }
+            // As a lease's: the statement runs again in that term.
+            coordinode_core::graph::intern::DictionaryError::LeadershipChanged { term } => {
+                ExecutionError::LeadershipChanged { term }
             }
             // As a lease's: the statement stopped while the registration waited.
             coordinode_core::graph::intern::DictionaryError::Stopped(stop) => {

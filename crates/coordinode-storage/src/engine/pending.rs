@@ -286,8 +286,9 @@ struct SealedProposal {
     appended: Option<Leadership>,
     /// Whether this member applied it.
     applied: bool,
-    /// The term its commit was decided in ([`Admission::seal`]); `None` for a
-    /// proposal carrying no commit, or one decided against nothing.
+    /// The term its commit was decided in ([`Admission::seal`]), or its write
+    /// was asked for in ([`Unlogged::seal_in_term`]); `None` for a proposal
+    /// any leader may append.
     decided_in: Option<u64>,
     /// How many hand-overs of it to the log have no outcome yet
     /// ([`PendingCommits::hand_over`]).
@@ -1502,11 +1503,16 @@ impl PendingCommits {
             .is_some_and(|sealing| sealing.applied || sealing.appended == Some(leading))
     }
 
-    /// Seal the not-yet-logged hold `id` into `proposal`, if it still stands.
-    fn seal(&self, id: u64, proposal: ProposalId) {
+    /// Seal the not-yet-logged hold `id` into `proposal`, if it still stands;
+    /// `decided_in` is the only term it may be appended in, when it has one.
+    fn seal(&self, id: u64, proposal: ProposalId, decided_in: Option<u64>) {
         let mut table = self.inner.lock();
         if table.unlogged.contains_key(&id) {
-            table.seal(id, proposal);
+            let sealing = table.seal(id, proposal);
+            // A hold sealed beside a commit's registration keeps its term.
+            if decided_in.is_some() {
+                sealing.decided_in = decided_in;
+            }
         }
     }
 
@@ -1707,7 +1713,15 @@ impl Unlogged {
     /// [`PendingCommits::stamp_closed_below_sealing`]). Seal only the
     /// proposal that carries the whole write.
     pub fn seal(&self, proposal: ProposalId) {
-        self.pending.seal(self.id, proposal);
+        self.pending.seal(self.id, proposal, None);
+    }
+
+    /// [`Self::seal`] for a write whose caller asked for it in `term`
+    /// ([`PendingCommits::applied_term`]) and runs again in a later one: only
+    /// a leader in that term may append it, and one of another term refuses
+    /// it at once instead of holding the caller until it is ready.
+    pub fn seal_in_term(&self, proposal: ProposalId, term: u64) {
+        self.pending.seal(self.id, proposal, Some(term));
     }
 }
 

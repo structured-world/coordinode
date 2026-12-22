@@ -3737,7 +3737,8 @@ impl<'a> Transaction<'a> {
                 start_ts: Timestamp::ZERO,
                 bypass_rate_limiter: true,
             };
-            held.seal(proposal.id);
+            // Refused in another term as this commit would be.
+            held.seal_in_term(proposal.id, self.opened_in);
             pipeline
                 .propose_with_concern(&proposal, ctx.write_concern)
                 .map_err(proposal_err_to_commit)?;
