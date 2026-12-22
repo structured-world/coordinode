@@ -2880,6 +2880,80 @@ fn varlen_count_distinct_dedups_multipath_targets() {
     );
 }
 
+/// A walk is charged for what it holds and once: a slot for each hop and each
+/// step, whether the pair has one edge or several, and for each edge of
+/// several its slot and what its discriminator allocated.
+#[test]
+fn a_walk_charges_each_edge_it_holds_once() {
+    use coordinode_core::graph::edge::{EdgeProperties, encode_discriminated_edgeprop_key};
+
+    let (_dir, engine, mut interner) = setup_test_graph();
+    insert_edge(&engine, "CITES", 1, 2);
+    let body = EdgeProperties::new().to_msgpack().expect("encode");
+    for fact in [1, 2] {
+        let ends = (NodeId::from_raw(1), NodeId::from_raw(2));
+        let fact = Value::Binary(vec![fact; 16]);
+        let key = encode_discriminated_edgeprop_key("CITES", ends.0, ends.1, &fact).expect("key");
+        engine
+            .put(Partition::EdgeProp, &key, &body)
+            .expect("seed edge");
+    }
+    let allocator = NodeIdAllocator::resume_from(NodeId::from_raw(100));
+    let mut ctx = make_ctx(&engine, &mut interner, &allocator);
+
+    let edge_types = ["CITES".to_string(), "KNOWS".to_string()];
+    let edge_shapes = [
+        EdgeShape::Discriminated(EdgeDiscriminator {
+            column: "fact_id".into(),
+            value_type: PropertyType::Binary,
+        }),
+        EdgeShape::Sole,
+    ];
+    let params = TraverseParams {
+        source: "a",
+        edge_types: &edge_types,
+        direction: Direction::Outgoing,
+        target_variable: "b",
+        target_labels: &[],
+        length: Some(LengthBound {
+            min: Some(1),
+            max: Some(1),
+        }),
+        edge_variable: None,
+        target_filters: &[],
+        edge_filters: &[],
+        edge_shapes: &edge_shapes,
+        temporal_filter: None,
+        path_variable: Some("p"),
+        target_dedup: None,
+    };
+    let budget = Arc::clone(&ctx.budget);
+    let before = budget.memory_used();
+    let mut walk = PathWalk::from_source(1, None, budget.empty_charge(), &budget);
+    walk.step(&params, &mut ctx).expect("step");
+
+    // Two of the one pair, and Alice's two of the other type.
+    assert_eq!(walk.hops.len(), 4);
+    assert_eq!(walk.crossed.edges.len(), 2);
+    let identifiers: usize = walk
+        .crossed
+        .edges
+        .iter()
+        .map(|edge| match edge.discriminator() {
+            Some(Value::Binary(bytes)) => bytes.capacity(),
+            other => panic!("a binary discriminator: {other:?}"),
+        })
+        .sum();
+    let slots = 4 * (core::mem::size_of::<Hop>() + core::mem::size_of::<PathStep>())
+        + 2 * core::mem::size_of::<CrossedEdge>();
+    // The one node expanded is in the map of those. The edges' properties are
+    // not kept: no variable is bound to them.
+    let expected = SET_ENTRY + (slots + identifiers) as u64;
+    assert_eq!(budget.memory_used() - before, expected);
+    drop(walk);
+    assert_eq!(budget.memory_used(), before, "nothing stays charged");
+}
+
 /// A plain `RETURN b` (no DISTINCT, no aggregate) must NOT trigger target
 /// dedup: per-path multiplicity is observable, so a multi-path node appears
 /// once per reaching path. Guards the detector against a false positive.

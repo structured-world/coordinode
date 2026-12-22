@@ -76,6 +76,38 @@ fn an_unlabelled_temporal_target_is_found_over_a_temporal_edge() {
     assert_every_form_finds_the_edge(true);
 }
 
+/// A property map on a variable-length relationship of a temporal type holds
+/// on every hop by some version of it: a first hop none of whose versions has
+/// the value leads nowhere. The last hop gives a row for each version that
+/// has it.
+#[test]
+fn a_filtered_path_needs_a_matching_version_on_every_hop() {
+    let mut db = Database::open_in_memory().expect("open");
+    for statement in [
+        "CREATE EDGE TYPE E TEMPORAL WITH (valid_from: INT, valid_to: INT, w: INT)",
+        "CREATE (:N {n: 's'}), (:N {n: 'l'}), (:N {n: 'r'}), (:N {n: 'z'})",
+        "MATCH (s:N {n: 's'}), (l:N {n: 'l'}) CREATE (s)-[:E {valid_from: 1, w: 1}]->(l)",
+        "MATCH (s:N {n: 's'}), (r:N {n: 'r'}) CREATE (s)-[:E {valid_from: 1, valid_to: 5, w: 1}]->(r)",
+        "MATCH (s:N {n: 's'}), (r:N {n: 'r'}) CREATE (s)-[:E {valid_from: 5, w: 2}]->(r)",
+        "MATCH (l:N {n: 'l'}), (z:N {n: 'z'}) CREATE (l)-[:E {valid_from: 1, w: 2}]->(z)",
+        "MATCH (r:N {n: 'r'}), (z:N {n: 'z'}) CREATE (r)-[:E {valid_from: 1, valid_to: 5, w: 2}]->(z)",
+        "MATCH (r:N {n: 'r'}), (z:N {n: 'z'}) CREATE (r)-[:E {valid_from: 5, w: 2}]->(z)",
+    ] {
+        db.execute_cypher(statement).expect(statement);
+    }
+    for name in ["", "r"] {
+        for hops in ["*2..2", "*1..3"] {
+            // Two versions of the last hop over `r`, and none over `l`.
+            for (w, expected) in [(2, 2), (1, 0)] {
+                let query = format!(
+                    "MATCH (:N {{n: 's'}})-[{name}:E{hops} {{w: {w}}}]->(z:N {{n: 'z'}}) RETURN z.n"
+                );
+                assert_eq!(rows(&mut db, &query), expected, "{query}");
+            }
+        }
+    }
+}
+
 /// A fan-out large enough for the parallel target path finds unlabelled
 /// temporal targets too: the parallel reader hands the targets it finds no
 /// plain record for to the sequential one, which reads their versions.

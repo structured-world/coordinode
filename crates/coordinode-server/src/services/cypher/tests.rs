@@ -3731,6 +3731,40 @@ fn a_path_relationship_identified_by_no_identifier_is_refused() {
             ))
         );
     }
+
+    // What holds other values is refused as itself, not for what it holds:
+    // nothing inside it is converted.
+    use common::property_value::Value as Given;
+    let given = |value| common::PropertyValue { value: Some(value) };
+    // An array of one element that ends before it.
+    let not_a_document = || given(Given::DocumentValue(vec![0x91]));
+    let undecodable = proto_to_value(&not_a_document());
+    assert!(undecodable.is_err(), "{undecodable:?}");
+    let list = common::PropertyList {
+        values: vec![not_a_document()],
+    };
+    let map = common::PropertyMap {
+        entries: [("k".to_string(), not_a_document())].into_iter().collect(),
+    };
+    let vector = common::Vector { values: vec![1.0] };
+    let rows = common::MultiVector {
+        rows: vec![vector.clone()],
+    };
+    for (discriminator, name) in [
+        (not_a_document(), "DOCUMENT"),
+        (given(Given::ListValue(list)), "ARRAY"),
+        (given(Given::MapValue(map)), "MAP"),
+        (given(Given::VectorValue(vector)), "VECTOR"),
+        (given(Given::MultiVectorValue(rows)), "MULTIVECTOR"),
+        (path_over(not_a_document()), "PATH"),
+    ] {
+        assert_eq!(
+            proto_to_value(&path_over(discriminator)),
+            Err(format!(
+                "a path's relationship of type 'LINK' cannot be identified by a {name} value"
+            ))
+        );
+    }
 }
 
 /// A write that reached a follower must come back as a redirect, not as an

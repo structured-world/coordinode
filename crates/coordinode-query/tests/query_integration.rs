@@ -1198,6 +1198,87 @@ fn variable_length_inline_edge_property_filter_applies_to_every_hop() {
     assert!(wrong.is_empty(), "expected B and C only from: {wrong:#?}");
 }
 
+/// An edge without the value ends the walk where it stands: what lies behind
+/// it is not reached, whether its own depth gives rows or not. A map that
+/// reads the node the path ends at is judged by that node, on every hop too.
+#[test]
+fn variable_length_walk_stops_at_the_first_edge_without_the_value() {
+    let fx = test_engine();
+    let engine = &fx.engine;
+    let mut interner = FieldInterner::new();
+    let allocator = NodeIdAllocator::resume_from(NodeId::from_raw(1000));
+
+    // A to C over a closed road first, A to E over open ones.
+    for stmt in [
+        "CREATE (:Stop {name: 'A'}), (:Stop {name: 'B'}), (:Stop {name: 'C', tier: 3}), \
+         (:Stop {name: 'D'}), (:Stop {name: 'E', tier: 4})",
+        "MATCH (a:Stop {name: 'A'}), (b:Stop {name: 'B'}) \
+         CREATE (a)-[:ROAD {open: false, tier: 1}]->(b)",
+        "MATCH (b:Stop {name: 'B'}), (c:Stop {name: 'C'}) \
+         CREATE (b)-[:ROAD {open: true, tier: 3}]->(c)",
+        "MATCH (a:Stop {name: 'A'}), (d:Stop {name: 'D'}) \
+         CREATE (a)-[:ROAD {open: true, tier: 4}]->(d)",
+        "MATCH (d:Stop {name: 'D'}), (e:Stop {name: 'E'}) \
+         CREATE (d)-[:ROAD {open: true, tier: 4}]->(e)",
+    ] {
+        run_cypher_with_alloc(stmt, engine, &mut interner, &allocator);
+    }
+
+    let mut wrong = Vec::new();
+    let mut check = |query: String, expected: &[&str]| {
+        let rows = run_cypher_with_alloc(&query, engine, &mut interner, &allocator);
+        let mut names: Vec<String> = rows
+            .iter()
+            .map(|r| match r.get("name") {
+                Some(Value::String(s)) => s.clone(),
+                other => format!("{other:?}"),
+            })
+            .collect();
+        names.sort();
+        if names != expected {
+            wrong.push(format!("{query} -> {names:?}, not {expected:?}"));
+        }
+    };
+    for name in ["", "r"] {
+        for (hops, expected) in [
+            ("*1..3", &["D", "E"][..]),
+            ("*2..2", &["E"][..]),
+            ("*2..3", &["E"][..]),
+        ] {
+            let walk = |value: &str| {
+                format!(
+                    "MATCH (:Stop {{name: 'A'}})-[{name}:ROAD{hops} {{open: {value}}}]->(t:Stop) \
+                     RETURN t.name AS name"
+                )
+            };
+            check(walk("true"), expected);
+            check(
+                format!("UNWIND [true] AS wanted {}", walk("wanted")),
+                expected,
+            );
+        }
+        // Both roads to E have its tier, and only the last one to C has C's.
+        for (end, expected) in [("E", &["E"][..]), ("C", &[][..])] {
+            check(
+                format!(
+                    "MATCH (z:Stop {{name: '{end}'}}), \
+                     (:Stop {{name: 'A'}})-[{name}:ROAD*2..2 {{tier: z.tier}}]->\
+                     (z:Stop {{name: '{end}'}}) RETURN z.name AS name"
+                ),
+                expected,
+            );
+        }
+    }
+    // The relationship variable is bound to the last edge, read on the way.
+    check(
+        "MATCH (:Stop {name: 'A'})-[r:ROAD*2..2 {open: true}]->(:Stop) \
+         WHERE r.tier = 4 AND type(r) = 'ROAD' RETURN 'last' AS name"
+            .to_string(),
+        &["last"],
+    );
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 // ── Correlated inline property filter (regression) ──────────────────────
 
 #[test]

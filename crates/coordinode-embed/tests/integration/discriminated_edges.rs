@@ -393,6 +393,74 @@ fn paths_over_different_relationships_of_a_pair_are_all_given() {
     assert_eq!(table(&named, &["id"]), [[id(&FIRST)], [id(&SECOND)]]);
 }
 
+/// A property map on a variable-length relationship holds on every
+/// relationship of a path, the ones before the shortest length asked for
+/// included: a path that starts over another relationship of the pair is not
+/// given for its last one, and of two parallel ones only the one that has the
+/// value is walked. A value from outside the pattern is read the same.
+#[test]
+fn a_filtered_path_has_the_value_on_every_relationship() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut db = open(dir.path());
+    cite(&mut db, "a", "b", &FIRST, 1);
+    cite(&mut db, "a", "b", &SECOND, 2);
+    cite(&mut db, "b", "c", &THIRD, 3);
+    let ids = node_ids(&mut db);
+
+    // The paths to `c`, anonymous relationship or named, all or distinct,
+    // with the value as a parameter or as a variable bound before.
+    fn paths(db: &mut Database, filter: &str, fact: &[u8]) -> Vec<Vec<Value>> {
+        let given = [("id", id(fact))];
+        let mut found: Option<Vec<Vec<Value>>> = None;
+        for hops in ["*2..2", "*2..3", "*1..3"] {
+            for name in ["", "r"] {
+                for (outer, filter) in [
+                    ("", filter.to_string()),
+                    ("UNWIND [$id] AS wanted ", filter.replace("$id", "wanted")),
+                ] {
+                    let pattern =
+                        format!("(a:P {{n: 'a'}})-[{name}:CITES{hops} {filter}]->(z:P {{n: 'c'}})");
+                    for distinct in ["", "DISTINCT "] {
+                        let query = format!("{outer}MATCH p = {pattern} RETURN {distinct}p");
+                        let given = table(&run(db, &query, &given), &["p"]);
+                        assert_eq!(
+                            found.get_or_insert_with(|| given.clone()),
+                            &given,
+                            "{query}"
+                        );
+                    }
+                    let query = format!("{outer}MATCH {pattern} RETURN count(*) AS c");
+                    let counted = table(&run(db, &query, &given), &["c"]);
+                    let paths = found.as_ref().map_or(0, Vec::len);
+                    assert_eq!(counted, [[Value::Int(paths as i64)]], "{query}");
+                }
+            }
+        }
+        found.expect("every query ran")
+    }
+
+    let none = Vec::<Vec<Value>>::new();
+    for fact in [&FIRST, &SECOND, &THIRD] {
+        assert_eq!(paths(&mut db, "{fact_id: $id}", fact), none, "{fact:?}");
+    }
+    assert_eq!(paths(&mut db, "{weight: 3}", &THIRD), none);
+
+    cite(&mut db, "b", "c", &FIRST, 1);
+    let over_first = [path(&ids, &["a", "b", "c"], &[&FIRST, &FIRST])];
+    assert_eq!(paths(&mut db, "{fact_id: $id}", &FIRST), over_first);
+    assert_eq!(paths(&mut db, "{weight: 1}", &FIRST), over_first);
+    assert_eq!(
+        paths(&mut db, "{fact_id: $id, weight: 1}", &FIRST),
+        over_first
+    );
+    assert_eq!(paths(&mut db, "{fact_id: $id, weight: 2}", &FIRST), none);
+    assert_eq!(paths(&mut db, "{fact_id: $id}", &THIRD), none);
+
+    // Without the map every combination is a path.
+    let all = "MATCH (:P {n: 'a'})-[:CITES*2..2]->(:P {n: 'c'}) RETURN count(*) AS c";
+    assert_eq!(count(&mut db, all), 4);
+}
+
 /// A path returns to where it started when a relationship leads there, and
 /// is not empty then. It crosses no relationship twice, and may cross another
 /// one of the same pair.

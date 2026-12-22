@@ -174,24 +174,57 @@ pub(crate) fn proto_to_value(pv: &common::PropertyValue) -> Result<Value, String
 ///
 /// A discriminator that is present and is no value a relationship can be
 /// identified by (null, a list, a map, NaN): dropping it would name another
-/// relationship.
+/// relationship. One of a type that never identifies is refused before
+/// anything inside it is converted.
 fn proto_to_path_rel(rel: &common::PathRel) -> Result<PathRel, String> {
-    let discriminator = rel.discriminator.as_ref().map(proto_to_value).transpose()?;
-    if let Some(value) = &discriminator
-        && discriminated_edgeprop_key_len(&rel.edge_type, value).is_none()
-    {
-        return Err(format!(
-            "a path's relationship of type '{}' cannot be identified by a {} value",
-            rel.edge_type,
-            value.type_name()
-        ));
-    }
+    let refused = |type_name: &str| {
+        format!(
+            "a path's relationship of type '{}' cannot be identified by a {type_name} value",
+            rel.edge_type
+        )
+    };
+    let discriminator = match &rel.discriminator {
+        None => None,
+        Some(given) => {
+            if let Some(type_name) = type_that_never_identifies(given) {
+                return Err(refused(type_name));
+            }
+            let value = proto_to_value(given)?;
+            if discriminated_edgeprop_key_len(&rel.edge_type, &value).is_none() {
+                return Err(refused(value.type_name()));
+            }
+            Some(value)
+        }
+    };
     Ok(PathRel {
         edge_type: rel.edge_type.clone(),
         source: rel.source,
         target: rel.target,
         discriminator,
     })
+}
+
+/// The name of `given`'s type when no value of that type identifies a
+/// relationship: null and everything that holds other values.
+fn type_that_never_identifies(given: &common::PropertyValue) -> Option<&'static str> {
+    use common::property_value::Value as Given;
+    match &given.value {
+        None => Some("NULL"),
+        Some(Given::ListValue(_)) => Some("ARRAY"),
+        Some(Given::MapValue(_)) => Some("MAP"),
+        Some(Given::DocumentValue(_)) => Some("DOCUMENT"),
+        Some(Given::VectorValue(_)) => Some("VECTOR"),
+        Some(Given::MultiVectorValue(_)) => Some("MULTIVECTOR"),
+        Some(Given::PathValue(_)) => Some("PATH"),
+        Some(
+            Given::BoolValue(_)
+            | Given::IntValue(_)
+            | Given::FloatValue(_)
+            | Given::StringValue(_)
+            | Given::BytesValue(_)
+            | Given::TimestampValue(_),
+        ) => None,
+    }
 }
 
 /// The MessagePack encoding of `document`.

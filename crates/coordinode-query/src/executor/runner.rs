@@ -7659,8 +7659,13 @@ fn traversed_types<'t>(
 
 /// Remove the columns of the edge bound only to filter it.
 fn drop_anonymous_edge(row: &mut Row) {
+    unbind(row, ANONYMOUS_EDGE_BINDING);
+}
+
+/// Drop the binding `variable` from `row`, its property columns with it.
+fn unbind(row: &mut Row, variable: &str) {
     row.retain(|k, _| {
-        k.strip_prefix(ANONYMOUS_EDGE_BINDING)
+        k.strip_prefix(variable)
             .is_none_or(|rest| !rest.is_empty() && !rest.starts_with('.'))
     });
 }
@@ -9738,6 +9743,20 @@ fn named_value<'a>(
 /// does no more than it did.
 struct TraversalFilters {
     outer: Vec<OuterReads>,
+    /// When each edge filter of a variable-length pattern is judged, in
+    /// pattern order; empty for a pattern of one hop, whose row has all a
+    /// filter can read.
+    edge_stages: Vec<EdgeFilterStage>,
+}
+
+/// When an inline edge filter of a variable-length pattern is judged. It has
+/// to hold on every relationship of a path either way.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EdgeFilterStage {
+    /// Once for each edge the walk reads, before any path goes on over it.
+    Walk,
+    /// With the rows of a path, for it reads the node the path ends at.
+    PathEnd,
 }
 
 /// What one inline traversal filter reads of the outer row.
@@ -9753,8 +9772,30 @@ struct OuterReads {
 
 impl TraversalFilters {
     fn of(params: &TraverseParams<'_>, outer: Option<&Row>) -> Self {
+        let edge_stages = match params.length {
+            None => Vec::new(),
+            Some(_) => {
+                let stage_of = |(_, expr): &(String, crate::plan::expr::Expr)| {
+                    let mut names = Vec::new();
+                    collect_expr_vars(expr, &mut names);
+                    // A name may carry its property: `b.age`.
+                    let reads_end = names
+                        .iter()
+                        .any(|name| name.split('.').next() == Some(params.target_variable));
+                    if reads_end {
+                        EdgeFilterStage::PathEnd
+                    } else {
+                        EdgeFilterStage::Walk
+                    }
+                };
+                params.edge_filters.iter().map(stage_of).collect()
+            }
+        };
         let Some(outer) = outer else {
-            return Self { outer: Vec::new() };
+            return Self {
+                outer: Vec::new(),
+                edge_stages,
+            };
         };
         let reads = params
             .target_filters
@@ -9773,7 +9814,23 @@ impl TraversalFilters {
                 }
             })
             .collect();
-        Self { outer: reads }
+        Self {
+            outer: reads,
+            edge_stages,
+        }
+    }
+
+    /// When edge filter `i` is judged: with the row, unless a walk did.
+    fn edge_stage(&self, i: usize) -> EdgeFilterStage {
+        self.edge_stages
+            .get(i)
+            .copied()
+            .unwrap_or(EdgeFilterStage::PathEnd)
+    }
+
+    /// Whether a variable-length pattern has an edge filter judged at `stage`.
+    fn has_edge_stage(&self, stage: EdgeFilterStage) -> bool {
+        self.edge_stages.contains(&stage)
     }
 
     /// What filter `i` reads of the outer row; nothing outside a correlated
@@ -11153,24 +11210,42 @@ pub(crate) struct Hop {
     pub(crate) target: u64,
     pub(crate) edge_type: usize,
     pub(crate) incoming: bool,
-    /// Which of the pair's edges it crossed, as the index of that edge in the
-    /// traversal's [`CrossedEdges`]. `None` when the pair has one edge of the
-    /// type, or when the traversal does not tell them apart.
+    /// The edge it crossed as the traversal read it, by its index in the
+    /// traversal's [`CrossedEdges`]. `None` when the traversal did not have to
+    /// read it: the pair has one edge of the type and nothing was judged by
+    /// it, or the pair's edges are not told apart.
     instance: Option<u32>,
 }
 
 /// A hop after the node it was walked from.
 type SourcedHop = (u64, Hop);
 
-/// One of several edges of a pair, as a traversal crossed it.
-struct CrossedEdge {
-    discriminator: Value,
-    /// Its encoded properties, empty when no edge variable is bound to it.
-    props: Vec<u8>,
+/// An edge as a traversal read it on the way. Its encoded properties are
+/// empty when it has none or when nothing reads them any more.
+enum CrossedEdge {
+    /// The only one of its type between the pair.
+    Sole { props: Vec<u8> },
+    /// One of several, told apart by the discriminator.
+    Instance {
+        discriminator: Value,
+        props: Vec<u8>,
+    },
+    /// The versions of a temporal edge that hold, by their `valid_from`: a
+    /// row binds one of them.
+    Versions(Vec<(i64, Vec<u8>)>),
 }
 
-/// The edges of discriminated types a traversal has crossed, for the hops
-/// that name them by index.
+impl CrossedEdge {
+    fn discriminator(&self) -> Option<&Value> {
+        match self {
+            Self::Instance { discriminator, .. } => Some(discriminator),
+            Self::Sole { .. } | Self::Versions(_) => None,
+        }
+    }
+}
+
+/// The edges a traversal has read on the way, for the hops that name them by
+/// index.
 struct CrossedEdges<'b> {
     edges: Vec<CrossedEdge>,
     /// Pays for the edges.
@@ -11192,7 +11267,8 @@ impl<'b> CrossedEdges<'b> {
     /// from `src`, stands for: itself, unless its type keeps several edges
     /// between one pair. Those come in the order of their discriminators, and
     /// are kept here, for the hop to name, when they are `told_apart`. `hops`
-    /// pays for what is pushed.
+    /// pays for each of those; for the others, which
+    /// [`TraverseParams::single_edges`] counts, the caller pays at once.
     fn resolve(
         &mut self,
         (src, hop): SourcedHop,
@@ -11217,9 +11293,9 @@ impl<'b> CrossedEdges<'b> {
         );
         let binds_edge = params.edge_variable.is_some();
         ctx.visit_edge_instances(pair, &d.value_type, |discriminator, body| {
-            hops.grow(core::mem::size_of::<SourcedHop>() as u64)?;
+            hops.grow(core::mem::size_of::<Hop>() as u64)?;
             let instance = if told_apart {
-                Some(self.keep(discriminator, if binds_edge { body } else { &[] })?)
+                Some(self.keep_instance(discriminator, if binds_edge { body } else { &[] })?)
             } else {
                 None
             };
@@ -11228,21 +11304,118 @@ impl<'b> CrossedEdges<'b> {
         })
     }
 
-    /// Keep an edge, charged first, and give its index.
-    fn keep(&mut self, discriminator: Value, props: &[u8]) -> Result<u32, ExecutionError> {
-        let index = u32::try_from(self.edges.len()).map_err(|_| {
-            ExecutionError::Unsupported(
-                "a traversal keeps at most 4294967296 discriminated edges at once".into(),
-            )
-        })?;
-        let bytes = (core::mem::size_of::<Vec<u8>>() + props.len()) as u64;
-        let bytes = bytes + discriminator.held_bytes();
-        self.held.grow(bytes)?;
-        self.bytes += bytes;
-        self.edges.push(CrossedEdge {
+    /// [`Self::resolve`] for a pattern with conditions on its relationships:
+    /// `push` gets a hop for each edge that meets `conditions`, and that edge
+    /// is kept here as it was read, so its rows need no second reading. A
+    /// temporal edge meets them by the versions that do.
+    fn resolve_matching(
+        &mut self,
+        (src, hop): SourcedHop,
+        conditions: &mut EdgeConditions<'_>,
+        hops: &mut coordinode_core::budget::MemoryCharge<'_>,
+        ctx: &mut ExecutionContext<'_>,
+        mut push: impl FnMut(Hop),
+    ) -> Result<(), ExecutionError> {
+        use coordinode_modality::{EdgeStore as _, LocalEdgeStore};
+        let params = conditions.params;
+        let Some(edge_type) = params.edge_types.get(hop.edge_type) else {
+            return Ok(());
+        };
+        let hop_bytes = core::mem::size_of::<Hop>() as u64;
+        let (from, to) = hop.endpoints(src);
+        let ends = (NodeId::from_raw(from), NodeId::from_raw(to));
+        let edge = (edge_type.as_str(), ends);
+        let instance = match params.edge_shapes.get(hop.edge_type) {
+            Some(EdgeShape::Discriminated(d)) => {
+                ctx.sync_txn_state();
+                let ctx = &*ctx;
+                return LocalEdgeStore.for_each_discriminated(
+                    &ctx.txn,
+                    edge_type,
+                    ends.0,
+                    ends.1,
+                    &d.value_type,
+                    &ctx.budget,
+                    |discriminator, props| -> Result<_, ExecutionError> {
+                        let identity = Some((d.column.as_str(), &discriminator));
+                        if conditions.hold(edge, props, identity, ctx)? {
+                            hops.grow(hop_bytes)?;
+                            let read_later = conditions.props_read_later;
+                            let props = if read_later { props } else { &[] };
+                            let instance = Some(self.keep_instance(discriminator, props)?);
+                            push(Hop { instance, ..hop });
+                        }
+                        Ok(core::ops::ControlFlow::Continue(()))
+                    },
+                );
+            }
+            Some(EdgeShape::StartIdentified) => {
+                let versions = read_edge_versions(edge_type, ends, params, ctx)?;
+                // All of them, held while they are judged.
+                let _versions = ctx.budget.reserve(edge_versions_bytes(&versions))?;
+                let mut met = Vec::new();
+                for (valid_from, mut props) in versions {
+                    let start = Value::Int(valid_from);
+                    if conditions.hold(edge, &props, Some(("valid_from", &start)), ctx)? {
+                        if !conditions.props_read_later {
+                            props = Vec::new();
+                        }
+                        met.push((valid_from, props));
+                    }
+                }
+                if met.is_empty() {
+                    return Ok(());
+                }
+                self.keep(edge_versions_bytes(&met), || CrossedEdge::Versions(met))?
+            }
+            Some(EdgeShape::Sole) | None => {
+                let mut props = ctx
+                    .mvcc_get_edge_prop_bytes(edge_type, ends.0, ends.1, &EdgeInstance::Sole)?
+                    .unwrap_or_default();
+                if !conditions.hold(edge, &props, None, ctx)? {
+                    return Ok(());
+                }
+                if !conditions.props_read_later {
+                    props = Vec::new();
+                }
+                self.keep(props.len() as u64, || CrossedEdge::Sole { props })?
+            }
+        };
+        hops.grow(hop_bytes)?;
+        push(Hop {
+            instance: Some(instance),
+            ..hop
+        });
+        Ok(())
+    }
+
+    /// Keep one of several edges of a pair, and give its index.
+    fn keep_instance(&mut self, discriminator: Value, props: &[u8]) -> Result<u32, ExecutionError> {
+        // The value itself lies in the edge's slot, which `keep` counts.
+        let allocated = discriminator.held_bytes() - core::mem::size_of::<Value>() as u64;
+        let bytes = allocated + props.len() as u64;
+        self.keep(bytes, || CrossedEdge::Instance {
             discriminator,
             props: props.to_vec(),
-        });
+        })
+    }
+
+    /// Keep an edge that has `bytes` allocated beside its slot, charged with
+    /// the slot before it is made, and give its index.
+    fn keep(
+        &mut self,
+        bytes: u64,
+        edge: impl FnOnce() -> CrossedEdge,
+    ) -> Result<u32, ExecutionError> {
+        let index = u32::try_from(self.edges.len()).map_err(|_| {
+            ExecutionError::Unsupported(
+                "a traversal keeps at most 4294967296 edges it has read at once".into(),
+            )
+        })?;
+        let bytes = core::mem::size_of::<CrossedEdge>() as u64 + bytes;
+        self.held.grow(bytes)?;
+        self.bytes += bytes;
+        self.edges.push(edge());
         Ok(index)
     }
 
@@ -11251,6 +11424,143 @@ impl<'b> CrossedEdges<'b> {
         self.edges.clear();
         self.held.shrink(self.bytes);
         self.bytes = 0;
+    }
+}
+
+/// The conditions a variable-length pattern puts on every relationship of a
+/// path, for the walk from one input row.
+struct EdgeConditions<'a> {
+    params: &'a TraverseParams<'a>,
+    filters: &'a TraversalFilters,
+    /// The variable the edge judged is bound to.
+    variable: &'a str,
+    /// The input row, which the edge judged is bound in.
+    row: Row,
+    /// Whether an edge's properties are read again once it is judged.
+    props_read_later: bool,
+}
+
+impl<'a> EdgeConditions<'a> {
+    /// Those of the pattern for the paths of `input_row`, if it has any.
+    /// `held` pays for its copy.
+    fn of(
+        params: &'a TraverseParams<'a>,
+        filters: &'a TraversalFilters,
+        input_row: &Row,
+        held: &mut coordinode_core::budget::MemoryCharge<'_>,
+    ) -> Result<Option<Self>, ExecutionError> {
+        let Some(variable) = params
+            .edge_variable
+            .filter(|_| !params.edge_filters.is_empty())
+        else {
+            return Ok(None);
+        };
+        held.grow(crate::executor::row::row_held_bytes(input_row))?;
+        Ok(Some(Self {
+            params,
+            filters,
+            variable,
+            row: input_row.clone(),
+            props_read_later: variable != ANONYMOUS_EDGE_BINDING
+                || filters.has_edge_stage(EdgeFilterStage::PathEnd),
+        }))
+    }
+
+    /// Whether a path may go on over `edge`: it meets the conditions that do
+    /// not read the node the path will end at. `identity` is the property
+    /// that only the edge's key holds.
+    fn hold(
+        &mut self,
+        edge: (&str, (NodeId, NodeId)),
+        props: &[u8],
+        identity: Option<(&str, &Value)>,
+        ctx: &ExecutionContext<'_>,
+    ) -> Result<bool, ExecutionError> {
+        // Also when every condition is left to the path's end: an edge whose
+        // properties cannot be decoded is refused here, for binding it later
+        // takes it for one without any.
+        let mut row = core::mem::take(&mut self.row);
+        let stage = EdgeFilterStage::Walk;
+        let holds = self.judge(stage, &mut row, edge, props, identity, ctx);
+        self.row = row;
+        holds
+    }
+
+    /// Whether `edge`, which `hop` crossed, meets the conditions that read
+    /// the node its path ends at, bound in `row`.
+    fn hold_at_path_end(
+        &self,
+        (from, hop): SourcedHop,
+        edge: &CrossedEdge,
+        row: &mut Row,
+        ctx: &ExecutionContext<'_>,
+    ) -> Result<bool, ExecutionError> {
+        let stage = EdgeFilterStage::PathEnd;
+        let edge_type = self.params.edge_types.get(hop.edge_type);
+        let (src, tgt) = hop.endpoints(from);
+        let named = (
+            edge_type.map_or("", String::as_str),
+            (NodeId::from_raw(src), NodeId::from_raw(tgt)),
+        );
+        match edge {
+            CrossedEdge::Sole { props } => self.judge(stage, row, named, props, None, ctx),
+            CrossedEdge::Instance {
+                discriminator,
+                props,
+            } => {
+                let column = self.params.discriminator_column(hop);
+                let identity = column.map(|column| (column, discriminator));
+                self.judge(stage, row, named, props, identity, ctx)
+            }
+            CrossedEdge::Versions(versions) => {
+                for (valid_from, props) in versions {
+                    let start = Value::Int(*valid_from);
+                    let identity = Some(("valid_from", &start));
+                    if self.judge(stage, row, named, props, identity, ctx)? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+        }
+    }
+
+    /// Bind an edge in `row`, in place of the one bound there, and judge the
+    /// conditions of `stage` by it.
+    fn judge(
+        &self,
+        stage: EdgeFilterStage,
+        row: &mut Row,
+        (edge_type, ends): (&str, (NodeId, NodeId)),
+        props: &[u8],
+        identity: Option<(&str, &Value)>,
+        ctx: &ExecutionContext<'_>,
+    ) -> Result<bool, ExecutionError> {
+        let ev = self.variable;
+        unbind(row, ev);
+        insert_edge_type(row, ev, edge_type);
+        insert_edge_endpoints(row, ev, ends);
+        if !props.is_empty() {
+            // Judging an edge that cannot be read as one without properties
+            // would lose its paths silently.
+            let props = decode_edge_props(props).map_err(|e| {
+                ExecutionError::Serialization(format!(
+                    "edge prop {edge_type}/{}/{} decode: {e}",
+                    ends.0.as_raw(),
+                    ends.1.as_raw(),
+                ))
+            })?;
+            for (field_id, value) in props {
+                if let Some(name) = ctx.interner.resolve(field_id) {
+                    row.insert(format!("{ev}.{name}"), value);
+                }
+            }
+        }
+        if let Some((column, value)) = identity {
+            row.insert(format!("{ev}.{column}"), value.clone());
+        }
+        let outer = ctx.correlated_row.as_ref();
+        passes_edge_filters(row, stage, self.params, self.filters, outer, &ctx.budget)
     }
 }
 
@@ -11266,12 +11576,38 @@ struct RowSource<'a> {
 }
 
 impl<'a> RowSource<'a> {
-    /// The edge `hop` names and the property that identifies it.
-    fn crossed_edge(self, hop: Hop) -> Option<(&'a str, &'a CrossedEdge)> {
-        let Some(EdgeShape::Discriminated(d)) = self.params.edge_shapes.get(hop.edge_type) else {
-            return None;
-        };
-        Some((d.column.as_str(), self.crossed.get(hop.instance? as usize)?))
+    /// The edge `hop` names.
+    fn crossed_edge(self, hop: Hop) -> Option<&'a CrossedEdge> {
+        self.crossed.get(hop.instance? as usize)
+    }
+}
+
+impl TraverseParams<'_> {
+    /// The property that tells the edges of a pair apart, for the type `hop`
+    /// crossed, if it keeps several.
+    fn discriminator_column(&self, hop: Hop) -> Option<&str> {
+        match self.edge_shapes.get(hop.edge_type) {
+            Some(EdgeShape::Discriminated(d)) => Some(d.column.as_str()),
+            _ => None,
+        }
+    }
+
+    /// Whether a pair may have several edges of one of the types.
+    fn several_per_pair(&self) -> bool {
+        self.edge_shapes
+            .iter()
+            .any(|shape| matches!(shape, EdgeShape::Discriminated(_)))
+    }
+
+    /// How many of `neighbours` stand for one edge each, their type keeping
+    /// no more between a pair.
+    fn single_edges<'h>(&self, neighbours: impl ExactSizeIterator<Item = &'h Hop>) -> usize {
+        if !self.several_per_pair() {
+            return neighbours.len();
+        }
+        neighbours
+            .filter(|hop| self.discriminator_column(**hop).is_none())
+            .count()
     }
 }
 
@@ -11526,8 +11862,8 @@ fn target_state<'b>(
 
 /// Bind the edge variable `ev` of type `et` in each of `rows`: the type
 /// marker, the edge's stored endpoints and its properties. A temporal edge
-/// pairs every row with every stored version of it; one of several edges of
-/// a pair is the one the hop crossed, read already.
+/// pairs every row with every stored version of it. An edge the traversal
+/// read on the way is bound as it was read then.
 fn bind_edge(
     mut rows: Vec<Row>,
     ev: &str,
@@ -11540,13 +11876,26 @@ fn bind_edge(
     // either way round.
     let (from, to) = trp.hop.endpoints(trp.from);
     let ends = (NodeId::from_raw(from), NodeId::from_raw(to));
-    if let Some(crossed) = trp.source.crossed_edge(trp.hop) {
-        for row in &mut rows {
-            insert_edge_type(row, ev, et);
-            insert_edge_endpoints(row, ev, ends);
-            insert_crossed_edge(row, ev, crossed, ctx.interner);
+    match trp.source.crossed_edge(trp.hop) {
+        Some(CrossedEdge::Versions(versions)) => {
+            return Ok(pair_with_versions(
+                &rows,
+                (ev, et),
+                ends,
+                versions,
+                ctx.interner,
+            ));
         }
-        return Ok(rows);
+        Some(crossed) => {
+            let column = params.discriminator_column(trp.hop);
+            for row in &mut rows {
+                insert_edge_type(row, ev, et);
+                insert_edge_endpoints(row, ev, ends);
+                insert_crossed_edge(row, ev, column, crossed, ctx.interner);
+            }
+            return Ok(rows);
+        }
+        None => {}
     }
     let shape = params.edge_shapes.get(trp.hop.edge_type);
     if shape == Some(&EdgeShape::StartIdentified) {
@@ -11576,34 +11925,61 @@ fn bind_edge_versions(
     params: &TraverseParams<'_>,
     ctx: &mut ExecutionContext<'_>,
 ) -> Result<Vec<Row>, ExecutionError> {
-    // Layer-4 store owns the temporal edgeprop key shape + scan; returns
-    // (valid_from, raw props bytes) so the query layer projects fields (and
-    // keeps the props-decode contract).
-    use coordinode_modality::{EdgeStore as _, LocalEdgeStore};
-    ctx.sync_txn_state();
-    let upper_ms = params.temporal_filter.and_then(|tf| tf.upper_ms);
-    let versions =
-        LocalEdgeStore.scan_versions_raw_tracked(&mut ctx.txn, et, ends.0, ends.1, upper_ms)?;
+    let versions = read_edge_versions(et, ends, params, ctx)?;
     // The pair's edge versions, held while its rows are built.
+    let _versions = ctx.budget.reserve(edge_versions_bytes(&versions))?;
+    Ok(pair_with_versions(
+        rows,
+        (ev, et),
+        ends,
+        &versions,
+        ctx.interner,
+    ))
+}
+
+/// The stored versions of the temporal edge between `ends` that the
+/// traversal's time slice may take: `valid_from` and encoded properties.
+fn read_edge_versions(
+    et: &str,
+    ends: (NodeId, NodeId),
+    params: &TraverseParams<'_>,
+    ctx: &mut ExecutionContext<'_>,
+) -> Result<Vec<(i64, Vec<u8>)>, ExecutionError> {
+    let upper_ms = params.temporal_filter.and_then(|tf| tf.upper_ms);
+    let versions = ctx.mvcc_scan_edge_prop_version_bytes(et, ends.0, ends.1, upper_ms)?;
     ctx.budget.work(versions.len() as u64)?;
-    let _versions = ctx.budget.reserve(
-        versions
-            .iter()
-            .map(|(_, bytes)| (core::mem::size_of::<(i64, Vec<u8>)>() + bytes.len()) as u64)
-            .sum(),
-    )?;
+    Ok(versions)
+}
+
+/// What a list of edge versions holds.
+fn edge_versions_bytes(versions: &[(i64, Vec<u8>)]) -> u64 {
+    versions
+        .iter()
+        .map(|(_, bytes)| (core::mem::size_of::<(i64, Vec<u8>)>() + bytes.len()) as u64)
+        .sum()
+}
+
+/// Each of `rows` with each of `versions` of the temporal edge between `ends`
+/// bound to the variable `ev`.
+fn pair_with_versions(
+    rows: &[Row],
+    (ev, et): (&str, &str),
+    ends: (NodeId, NodeId),
+    versions: &[(i64, Vec<u8>)],
+    interner: &FieldInterner,
+) -> Vec<Row> {
     let mut bound: Vec<Row> = Vec::with_capacity(rows.len() * versions.len());
     for base in rows {
-        for (valid_from, bytes) in &versions {
+        for (valid_from, bytes) in versions {
             let mut row = base.clone();
             insert_edge_type(&mut row, ev, et);
             insert_edge_endpoints(&mut row, ev, ends);
             row.insert(format!("{ev}.valid_from"), Value::Int(*valid_from));
-            insert_encoded_edge_props(&mut row, ev, bytes, ctx.interner);
+            insert_encoded_edge_props(&mut row, ev, bytes, interner);
             bound.push(row);
         }
     }
-    Ok(bound)
+    bound
 }
 
 /// Bind the relationship variable itself, which `count(r)` reads, and its
@@ -11632,20 +12008,34 @@ fn insert_encoded_edge_props(row: &mut Row, ev: &str, bytes: &[u8], interner: &F
     }
 }
 
-/// Bind the properties of one of several edges of a pair, the one that
-/// identifies it, which only its key holds, among them.
+/// Bind the properties of an edge read on the way. Of one of several edges of
+/// a pair, `column` is the one that identifies it, which only its key holds.
 fn insert_crossed_edge(
     row: &mut Row,
     ev: &str,
-    (column, edge): (&str, &CrossedEdge),
+    column: Option<&str>,
+    edge: &CrossedEdge,
     interner: &FieldInterner,
 ) {
-    insert_encoded_edge_props(row, ev, &edge.props, interner);
-    row.insert(format!("{ev}.{column}"), edge.discriminator.clone());
+    match edge {
+        CrossedEdge::Sole { props } => insert_encoded_edge_props(row, ev, props, interner),
+        CrossedEdge::Instance {
+            discriminator,
+            props,
+        } => {
+            insert_encoded_edge_props(row, ev, props, interner);
+            if let Some(column) = column {
+                row.insert(format!("{ev}.{column}"), discriminator.clone());
+            }
+        }
+        // One row cannot bind them all: `pair_with_versions` gives each its
+        // own, and a temporal edge's rows are not built anywhere else.
+        CrossedEdge::Versions(_) => debug_assert!(false, "versions are bound a row each"),
+    }
 }
 
 /// Whether `row` passes the pattern's inline filters on the target and on
-/// the edge.
+/// the edge, those a variable-length walk has judged already left out.
 fn passes_inline_filters(
     row: &mut Row,
     params: &TraverseParams<'_>,
@@ -11659,11 +12049,28 @@ fn passes_inline_filters(
             return Ok(false);
         }
     }
+    let stage = EdgeFilterStage::PathEnd;
+    passes_edge_filters(row, stage, params, filters, outer, budget)
+}
+
+/// Whether the edge bound in `row` passes the pattern's inline edge filters
+/// that are judged at `stage`.
+fn passes_edge_filters(
+    row: &mut Row,
+    stage: EdgeFilterStage,
+    params: &TraverseParams<'_>,
+    filters: &TraversalFilters,
+    outer: Option<&Row>,
+    budget: &coordinode_core::budget::QueryBudget,
+) -> Result<bool, ExecutionError> {
     let Some(ev) = params.edge_variable else {
         return Ok(true);
     };
     let edge_at = params.target_filters.len();
     for (i, (prop, expr)) in params.edge_filters.iter().enumerate() {
+        if filters.edge_stage(i) != stage {
+            continue;
+        }
         let on = (ev, prop.as_str());
         if !traversal_filter_matches(on, expr, filters.reads(edge_at + i), row, outer, budget)? {
             return Ok(false);
@@ -11884,7 +12291,8 @@ impl ParallelTargets<'_> {
         insert_edge_type(row, ev, et);
         insert_edge_endpoints(row, ev, ends);
         if let Some(crossed) = self.source.crossed_edge(hop) {
-            insert_crossed_edge(row, ev, crossed, pctx.interner);
+            let column = params.discriminator_column(hop);
+            insert_crossed_edge(row, ev, column, crossed, pctx.interner);
             return;
         }
         // The same stateless snapshot read as the target's.
@@ -12025,10 +12433,7 @@ fn execute_single_hop_traverse(
     // traversal: what its filters read of it is found once.
     let filters = TraversalFilters::of(params, ctx.correlated_row.as_ref());
     let mut crossed = CrossedEdges::on(&budget);
-    let several_per_pair = params
-        .edge_shapes
-        .iter()
-        .any(|shape| matches!(shape, EdgeShape::Discriminated(_)));
+    let several_per_pair = params.several_per_pair();
     let told_apart = params.edge_variable.is_some() || params.path_variable.is_some();
 
     for row in input_rows {
@@ -12052,12 +12457,17 @@ fn execute_single_hop_traverse(
             // A pattern matches edges, not neighbours: one row for each,
             // whether or not it names the edge.
             crossed.clear();
-            let mut edges = Vec::with_capacity(neighbors.len());
+            let single = params.single_edges(neighbors.iter());
+            let mut edges_held = budget.empty_charge();
+            edges_held.grow((single * core::mem::size_of::<Hop>()) as u64)?;
+            let mut edges = Vec::with_capacity(single);
             for hop in neighbors {
                 let push = |edge| edges.push(edge);
-                crossed.resolve((src, hop), told_apart, params, &mut held, ctx, push)?;
+                crossed.resolve((src, hop), told_apart, params, &mut edges_held, ctx, push)?;
             }
+            // The neighbours are gone, and their charge with them.
             neighbors = edges;
+            held = edges_held;
         }
         let rows = RowSource {
             params,
@@ -12223,8 +12633,8 @@ fn path_rel(
         target,
         discriminator: hop
             .instance
-            .and_then(|i| crossed.get(i as usize))
-            .map(|edge| edge.discriminator.clone()),
+            .and_then(|i| crossed.get(i as usize)?.discriminator())
+            .cloned(),
     }
 }
 
@@ -12377,7 +12787,10 @@ impl VarlenTraversal<'_> {
         ctx: &mut ExecutionContext<'_>,
     ) -> Result<(), ExecutionError> {
         let params = self.params;
-        let mut walk = PathWalk::from_source(origin.0, out.budget);
+        let mut held = out.budget.empty_charge();
+        let conditions = EdgeConditions::of(params, &self.filters, origin.1, &mut held)?;
+        let mut walk = PathWalk::from_source(origin.0, conditions, held, out.budget);
+        let judged_at_end = self.filters.has_edge_stage(EdgeFilterStage::PathEnd);
         let mut emitted = self
             .dedup_targets
             .then(rustc_hash::FxHashSet::<u64>::default);
@@ -12409,7 +12822,46 @@ impl VarlenTraversal<'_> {
             // in `reached` is its path's place in the frontier.
             let first = walk.frontier.start;
             let route = |at: usize| Value::Path(walk.route(first + at, params.edge_types));
+            if judged_at_end {
+                self.keep_rows_judged_at_end(&walk, &reached, origin.1, out, ctx)?;
+                continue;
+            }
             self.keep_rows(&reached, origin.1, &walk.crossed.edges, route, out, ctx)?;
+        }
+        Ok(())
+    }
+
+    /// Keep the rows of the paths of the current depth of `walk`, whose last
+    /// hops are `reached`, for a pattern with a condition on its
+    /// relationships that reads the node a path ends at: it is judged with
+    /// each row, on every hop of the path.
+    fn keep_rows_judged_at_end(
+        &self,
+        walk: &PathWalk<'_>,
+        reached: &[SourcedHop],
+        input_row: &Row,
+        out: &mut KeptRows<'_>,
+        ctx: &mut ExecutionContext<'_>,
+    ) -> Result<(), ExecutionError> {
+        let source = RowSource {
+            params: self.params,
+            filters: &self.filters,
+            crossed: &walk.crossed.edges,
+        };
+        for (place, &hop) in walk.frontier.clone().zip(reached) {
+            let mut kept = Vec::new();
+            for row in rows_of_hop(hop, input_row, source, ctx)? {
+                if walk.earlier_hops_hold(place, &row, ctx)? {
+                    kept.push(row);
+                }
+            }
+            if let (Some(path_variable), false) = (self.params.path_variable, kept.is_empty()) {
+                let path = Value::Path(walk.route(place, self.params.edge_types));
+                for row in &mut kept {
+                    row.insert(path_variable.to_string(), path.clone());
+                }
+            }
+            out.keep(kept)?;
         }
         Ok(())
     }
@@ -12486,12 +12938,22 @@ struct PathWalk<'b> {
     hops: Vec<Hop>,
     /// The edges the hops name.
     crossed: CrossedEdges<'b>,
+    /// What every relationship of a path has to meet. An edge that does not
+    /// is in no node's hops, so no path runs over it at any depth.
+    conditions: Option<EdgeConditions<'b>>,
 }
 
 impl<'b> PathWalk<'b> {
-    fn from_source(source: u64, budget: &'b coordinode_core::budget::QueryBudget) -> Self {
+    /// The empty path at `source`. `held` pays for `conditions` already.
+    fn from_source(
+        source: u64,
+        conditions: Option<EdgeConditions<'b>>,
+        held: coordinode_core::budget::MemoryCharge<'b>,
+        budget: &'b coordinode_core::budget::QueryBudget,
+    ) -> Self {
         Self {
-            held: budget.empty_charge(),
+            held,
+            conditions,
             source,
             steps: Vec::new(),
             frontier: 0..1,
@@ -12545,7 +13007,7 @@ impl<'b> PathWalk<'b> {
     }
 
     /// Read the hops out of the nodes the paths at `places` end at, those not
-    /// read before.
+    /// read before, over the edges that meet the pattern's conditions.
     fn expand_ends(
         &mut self,
         places: core::ops::Range<usize>,
@@ -12568,8 +13030,13 @@ impl<'b> PathWalk<'b> {
         self.held.grow(to_expand.len() as u64 * SET_ENTRY)?;
 
         let expansions = expand_frontier(&to_expand, params, ctx, &mut level)?;
-        self.held
-            .grow((expansions.len() * core::mem::size_of::<Hop>()) as u64)?;
+        if self.conditions.is_none() {
+            // Every hop over a single edge is kept: charged at once. The
+            // others, and under conditions all, are charged as they are kept.
+            let single = params.single_edges(expansions.iter().map(|(_, hop)| hop));
+            self.held
+                .grow((single * core::mem::size_of::<Hop>()) as u64)?;
+        }
         // They come in the order of the nodes.
         let mut expansions = expansions.into_iter().peekable();
         for node in to_expand {
@@ -12577,8 +13044,13 @@ impl<'b> PathWalk<'b> {
             while let Some(found) = expansions.next_if(|(src, _)| *src == node) {
                 let hops = &mut self.hops;
                 let push = |hop| hops.push(hop);
-                self.crossed
-                    .resolve(found, true, params, &mut self.held, ctx, push)?;
+                let (crossed, held) = (&mut self.crossed, &mut self.held);
+                match &mut self.conditions {
+                    None => crossed.resolve(found, true, params, held, ctx, push)?,
+                    Some(conditions) => {
+                        crossed.resolve_matching(found, conditions, held, ctx, push)?;
+                    }
+                }
             }
             self.expanded.insert(node, first..self.hops.len());
         }
@@ -12602,8 +13074,47 @@ impl<'b> PathWalk<'b> {
     }
 
     fn discriminator(&self, hop: Hop) -> Option<&Value> {
-        let edge = self.crossed.edges.get(hop.instance? as usize)?;
-        Some(&edge.discriminator)
+        self.crossed
+            .edges
+            .get(hop.instance? as usize)?
+            .discriminator()
+    }
+
+    /// Whether the relationships before the last of the path at `place` meet
+    /// the conditions that read the node it ends at, which `row` binds. The
+    /// last one is judged with the row.
+    fn earlier_hops_hold(
+        &self,
+        place: usize,
+        row: &Row,
+        ctx: &ExecutionContext<'_>,
+    ) -> Result<bool, ExecutionError> {
+        let step_at = |place: usize| place.checked_sub(1).map(|step| &self.steps[step]);
+        let (Some(conditions), Some(last)) = (&self.conditions, step_at(place)) else {
+            return Ok(true);
+        };
+        let mut place = last.prev;
+        if place == 0 {
+            return Ok(true);
+        }
+        let _judged = ctx
+            .budget
+            .reserve(crate::executor::row::row_held_bytes(row))?;
+        let mut judged = row.clone();
+        while let Some(step) = step_at(place) {
+            place = step.prev;
+            let edge = step
+                .hop
+                .instance
+                .and_then(|i| self.crossed.edges.get(i as usize));
+            let hop = (self.end(place), step.hop);
+            if let Some(edge) = edge
+                && !conditions.hold_at_path_end(hop, edge, &mut judged, ctx)?
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// The last hop of each path of the frontier, after the node it was
