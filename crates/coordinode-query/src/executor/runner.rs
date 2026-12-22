@@ -18685,59 +18685,75 @@ fn execute_delete(
     detach: bool,
     ctx: &mut ExecutionContext<'_>,
 ) -> Result<Vec<Row>, ExecutionError> {
-    // Temporal edge matching produces one row per stored version of the
-    // same `(src, tgt, edge_type)` pair. `DELETE r` removes every version
-    // of the pair in one call, so the second pass would be a no-op on
-    // storage — but would still re-fire BEFORE COMMIT DELETE triggers,
-    // because the pre-snapshot in `delete_single_edge` reads from the
-    // engine snapshot (tombstones in the write buffer don't suppress the
-    // snapshot rows). Dedupe at this layer so each logical edge is
-    // processed exactly once per DELETE statement.
-    let mut deleted_edges: std::collections::HashSet<(String, u64, u64)> =
-        std::collections::HashSet::new();
+    let versions = versions_to_delete(input_rows, variables, ctx)?;
+    let tombstoned = tombstone_versions(&versions, ctx)?;
 
-    // DELETE on temporal nodes is a *positive bitemporal fact* (the XTDB
-    // pattern). Instead of hard-deleting the
-    // stored per-version records, we append a tombstone row at
-    // `valid_from = NOW, valid_to = NULL` carrying `__deleted__: true`
-    // — an explicit assertion that the node ceased to exist at NOW.
-    // History before NOW is preserved and remains queryable. The
-    // current open version (if any — matched row with valid_to IS NULL)
-    // also has its valid_to closed at NOW so a bitemporal scan sees:
-    //
-    //     ─── valid_from = 100, valid_to = NOW ──── (was alive)
-    //     ─── valid_from = NOW, __deleted__ = true ── (tombstone)
-    //
-    // Hard erasure across ALL versions is a separate privileged erase
-    // operation, never a modifier on DELETE: a tombstone is the only
-    // DELETE mode on temporal labels.
-    //
-    // Pre-scan: collect temporal-label node deletions for this DELETE
-    // clause; edge variables (Value::String) take the normal path.
-    let mut temporal_node_deletes: Vec<(usize, String, NodeId, i64, String)> = Vec::new();
+    // Matching a temporal relationship gives a row per stored version, and
+    // `DELETE r` takes every version at once: a second pass would delete
+    // nothing and still fire the DELETE triggers again, which read the
+    // versions from the snapshot.
+    let mut deleted_edges = std::collections::HashSet::new();
+    for (row_idx, row) in input_rows.iter().enumerate() {
+        for variable in variables {
+            // The tombstone is the deletion of a temporal node. Its
+            // relationships stay, DETACH or not: they are part of the
+            // history of the times the node existed at.
+            if tombstoned.contains(&(row_idx, variable.as_str())) {
+                continue;
+            }
+            match row.get(variable) {
+                Some(Value::String(edge_type)) => {
+                    delete_bound_edge(row, variable, edge_type, &mut deleted_edges, ctx)?;
+                }
+                Some(Value::Int(id)) => {
+                    delete_bound_node(NodeId::from_raw(*id as u64), detach, ctx)?;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // DELETE returns the input rows (so downstream RETURN can reference them)
+    Ok(input_rows.to_vec())
+}
+
+/// A version of a temporal node that DELETE matched.
+struct VersionToDelete<'r> {
+    row_idx: usize,
+    variable: &'r str,
+    node_id: NodeId,
+    valid_from: i64,
+}
+
+/// The versions of temporal nodes that `variables` bind in `input_rows`.
+///
+/// Deleting a temporal node is a fact on its timeline, not an erasure: the
+/// matched version ends now and a tombstone row says the node does not exist
+/// from now on, with the history before it kept.
+///
+/// ```text
+/// valid_from = 100, valid_to = NOW        (existed)
+/// valid_from = NOW, __deleted__ = true    (tombstone)
+/// ```
+///
+/// Erasing every version is a separate privileged operation, never a mode of
+/// DELETE.
+fn versions_to_delete<'r>(
+    input_rows: &[Row],
+    variables: &'r [String],
+    ctx: &mut ExecutionContext<'_>,
+) -> Result<Vec<VersionToDelete<'r>>, ExecutionError> {
+    let mut versions = Vec::new();
     for (row_idx, row) in input_rows.iter().enumerate() {
         for var in variables {
-            if !matches!(row.get(var), Some(Value::Int(_))) {
-                continue;
-            }
-            let Some(Value::String(primary)) = row.get(&format!("{var}.__label__")) else {
+            let Some(node_id) = row_node_id(row, var).map(NodeId::from_raw) else {
                 continue;
             };
-            let is_temporal = ctx
-                .load_current_label_schema(primary)
-                .ok()
-                .flatten()
-                .is_some_and(|s| s.temporal);
-            if !is_temporal {
+            let Some(primary) = temporal_type_of_node(row, var, ctx) else {
                 continue;
-            }
-            let node_id = match row.get(var) {
-                Some(Value::Int(id)) => NodeId::from_raw(*id as u64),
-                _ => continue,
             };
-            let current_valid_from = match row.get(&format!("{var}.valid_from")) {
-                Some(Value::Int(ms)) => *ms,
-                Some(Value::Timestamp(ms)) => *ms,
+            let valid_from = match row.get(&format!("{var}.valid_from")) {
+                Some(Value::Int(us) | Value::Timestamp(us)) => *us,
                 _ => {
                     return Err(ExecutionError::Unsupported(format!(
                         "DELETE {var} on temporal label '{primary}': matched row is \
@@ -18745,346 +18761,119 @@ fn execute_delete(
                     )));
                 }
             };
-            temporal_node_deletes.push((
+            versions.push(VersionToDelete {
                 row_idx,
-                var.clone(),
+                variable: var,
                 node_id,
-                current_valid_from,
-                primary.clone(),
-            ));
+                valid_from,
+            });
         }
     }
+    Ok(versions)
+}
 
-    let mut tombstoned_temporal_rows: std::collections::HashSet<(usize, String)> =
-        std::collections::HashSet::new();
-    if !temporal_node_deletes.is_empty() {
-        let now_us = current_hlc_us() as i64;
-        for (row_idx, var, node_id, current_valid_from, _primary) in &temporal_node_deletes {
-            // The tombstone opens at the statement's NOW, as the temporal
-            // SET's new version does.
-            let new_valid_from = if ctx.valid_now > *current_valid_from {
-                ctx.valid_now
-            } else {
-                current_valid_from + 1
-            };
-
-            // Step 1: close the matched open version (if it WAS open —
-            // valid_to absent or NULL). If the matched version was
-            // already closed (a historical version), skip closing — the
-            // tombstone alone marks the deletion event.
-            let Some(mut closing_record) =
-                ctx.mvcc_get_node_temporal(ctx.shard_id, *node_id, *current_valid_from)?
-            else {
-                // Already gone — skip (idempotent).
-                continue;
-            };
-            let [vf_fid, vt_fid, its_fid] = temporal_field_ids(ctx)?;
-            let deleted_fid = ctx.field_id("__deleted__")?;
-            let was_open = !closing_record.props.contains_key(&vt_fid);
-            if was_open {
-                ctx.close_temporal_version(
-                    *node_id,
-                    *current_valid_from,
-                    &mut closing_record,
-                    new_valid_from,
-                )?;
-            }
-
-            // Step 2: write the tombstone row at NOW. Carries the same
-            // labels as the closing record (so downstream MATCH still
-            // sees the row under the right label), no user properties,
-            // `__deleted__: true`, refreshed `__ingestion_ts__`. The
-            // tombstone has `valid_from = NOW`, `valid_to = NULL` —
-            // the deletion is "current" from NOW onward.
-            let mut tombstone = NodeRecord::with_labels(closing_record.labels.clone());
-            tombstone.set(deleted_fid, Value::Bool(true));
-            tombstone.set(vf_fid, Value::Int(new_valid_from));
-            tombstone.set(its_fid, Value::Int(now_us));
-            ctx.mvcc_put_node_temporal(ctx.shard_id, *node_id, new_valid_from, &tombstone)?;
-            ctx.write_stats.nodes_deleted += 1;
-            // The statistics counters track stored ROWS (scan cost), and a
-            // temporal delete ADDS a tombstone row carrying the labels, so
-            // the label counts go up by one row here, not down.
-            ctx.stat_node_created(&tombstone)?;
-
-            tombstoned_temporal_rows.insert((*row_idx, var.clone()));
+/// Delete the temporal nodes `matched` names: the version each row matched
+/// ends now, when it was open, and a tombstone follows it. Returns the row
+/// number and variable of each node that got one; a version that is gone by
+/// now gets none.
+fn tombstone_versions<'r>(
+    matched: &[VersionToDelete<'r>],
+    ctx: &mut ExecutionContext<'_>,
+) -> Result<std::collections::HashSet<(usize, &'r str)>, ExecutionError> {
+    let mut tombstoned = std::collections::HashSet::new();
+    if matched.is_empty() {
+        return Ok(tombstoned);
+    }
+    let now_us = current_hlc_us() as i64;
+    for version in matched {
+        // The tombstone opens at the statement's NOW, as the new version of
+        // a temporal SET does.
+        let deleted_from = if ctx.valid_now > version.valid_from {
+            ctx.valid_now
+        } else {
+            version.valid_from + 1
+        };
+        let Some(mut record) =
+            ctx.mvcc_get_node_temporal(ctx.shard_id, version.node_id, version.valid_from)?
+        else {
+            continue;
+        };
+        let [valid_from, valid_to, ingested] = temporal_field_ids(ctx)?;
+        let deleted = ctx.field_id("__deleted__")?;
+        if !record.props.contains_key(&valid_to) {
+            ctx.close_temporal_version(
+                version.node_id,
+                version.valid_from,
+                &mut record,
+                deleted_from,
+            )?;
         }
+
+        // The labels stay, so a MATCH finds the row under its type; no user
+        // property does.
+        let mut tombstone = NodeRecord::with_labels(record.labels.clone());
+        tombstone.set(deleted, Value::Bool(true));
+        tombstone.set(valid_from, Value::Int(deleted_from));
+        tombstone.set(ingested, Value::Int(now_us));
+        ctx.mvcc_put_node_temporal(ctx.shard_id, version.node_id, deleted_from, &tombstone)?;
+        ctx.write_stats.nodes_deleted += 1;
+        // The statistics count stored rows, and a tombstone is one more.
+        ctx.stat_node_created(&tombstone)?;
+        tombstoned.insert((version.row_idx, version.variable));
+    }
+    Ok(tombstoned)
+}
+
+/// `DELETE variable` of a relationship of `edge_type` that `row` binds, unless
+/// `deleted` has it already; it is added there.
+fn delete_bound_edge<'r>(
+    row: &Row,
+    variable: &str,
+    edge_type: &'r str,
+    deleted: &mut std::collections::HashSet<(&'r str, u64, u64)>,
+    ctx: &mut ExecutionContext<'_>,
+) -> Result<(), ExecutionError> {
+    let (Some(src), Some(tgt)) = (
+        row_node_id(row, &format!("{variable}.__src__")),
+        row_node_id(row, &format!("{variable}.__tgt__")),
+    ) else {
+        return Ok(());
+    };
+    if !deleted.insert((edge_type, src, tgt)) {
+        return Ok(());
+    }
+    delete_single_edge(NodeId::from_raw(src), NodeId::from_raw(tgt), edge_type, ctx)
+}
+
+/// `DELETE` of a node: refused while it has relationships, unless `detach`
+/// deletes them with it.
+fn delete_bound_node(
+    node_id: NodeId,
+    detach: bool,
+    ctx: &mut ExecutionContext<'_>,
+) -> Result<(), ExecutionError> {
+    let lists = incident_lists(node_id, ctx)?;
+    if !detach && !lists.is_empty() {
+        return Err(ExecutionError::Unsupported(format!(
+            "cannot delete node {node_id} because it still has {} \
+             connected edge(s). Use DETACH DELETE to remove edges first",
+            lists.len()
+        )));
     }
 
-    for (row_idx, row) in input_rows.iter().enumerate() {
-        for var in variables {
-            // If this (row, var) was tombstoned above as a temporal-node
-            // positive bitemporal fact, skip the hard-delete path entirely
-            // — the tombstone IS the delete. Edges connected to a temporal
-            // node are intentionally left intact: at past valid times the
-            // node still existed, so its edges are still part of history.
-            // DETACH DELETE on a temporal node does not cascade to them.
-            if tombstoned_temporal_rows.contains(&(row_idx, var.clone())) {
-                continue;
-            }
-            // Edge variable bindings carry the edge type as a String value,
-            // not a node id. DELETE on an edge variable hard-deletes that
-            // logical edge: non-temporal types remove the one edgeprop entry
-            // and clear adj-posting; temporal types remove every version
-            // under the (src, tgt) prefix and clear adj-posting once the
-            // version count drops to zero.
-            if let Some(Value::String(edge_type)) = row.get(var).cloned() {
-                let src_raw = match row.get(&format!("{var}.__src__")) {
-                    Some(Value::Int(n)) => *n as u64,
-                    _ => continue,
-                };
-                let tgt_raw = match row.get(&format!("{var}.__tgt__")) {
-                    Some(Value::Int(n)) => *n as u64,
-                    _ => continue,
-                };
-                if !deleted_edges.insert((edge_type.clone(), src_raw, tgt_raw)) {
-                    continue;
-                }
-                delete_single_edge(
-                    NodeId::from_raw(src_raw),
-                    NodeId::from_raw(tgt_raw),
-                    &edge_type,
-                    ctx,
-                )?;
-                continue;
-            }
-
-            let node_id = match row.get(var) {
-                Some(Value::Int(id)) => NodeId::from_raw(*id as u64),
-                _ => continue,
-            };
-
-            // Check if node has edges (for both DELETE and DETACH DELETE).
-            //
-            // Targeted lookup: for each registered edge type, check the two
-            // canonical adj keys for this node:
-            //   adj:<TYPE>:out:<node_id BE>  — edges where node is the source
-            //   adj:<TYPE>:in:<node_id BE>   — edges where node is the target
-            //
-            // This is O(registered_edge_types × 2) instead of O(all_edges_in_db).
-            // adj_get applies pending merge_adj_adds/removes (RYOW) automatically.
-            let edge_types = ctx.list_edge_types()?;
-            let mut edge_count: u64 = 0;
-            let mut edges_to_delete: Vec<AdjKeyParts> = Vec::new();
-
-            for edge_type in &edge_types {
-                for direction in [AdjDirection::Out, AdjDirection::In] {
-                    let present = match direction {
-                        AdjDirection::Out => ctx.adj_get_fwd(edge_type, node_id)?,
-                        AdjDirection::In => ctx.adj_get_rev(edge_type, node_id)?,
-                    }
-                    .is_some();
-                    if present {
-                        edge_count += 1;
-                        if detach {
-                            edges_to_delete.push(AdjKeyParts {
-                                edge_type: edge_type.clone(),
-                                direction,
-                                node_id,
-                            });
-                        }
-                    }
-                }
-            }
-
-            if !detach && edge_count > 0 {
-                return Err(ExecutionError::Unsupported(format!(
-                    "cannot delete node {} because it still has {edge_count} \
-                     connected edge(s). Use DETACH DELETE to remove edges first",
-                    node_id
-                )));
-            }
-
-            // Delete edges if DETACH:
-            // 1. For each adj: key, read the posting list and issue merge_remove
-            //    on the counterpart key (forward→reverse, reverse→forward)
-            //    so the deleted node's UID is removed from OTHER nodes' posting lists.
-            // 2. Clean up edge properties (edgeprop:) for each edge.
-            // 3. Delete the adj: key itself.
-            //
-            // Cascaded edges fire BEFORE COMMIT DELETE triggers registered on
-            // their edge types — `$before` carries the deleted edge's props
-            // (one firing per temporal version). The trigger probe runs once
-            // per `(edge_type)` and is reused across every (src, tgt) pair on
-            // that key; we snapshot per-pair *before* deletion so the body
-            // reading the same key returns empty (RYOW).
-            for parts in &edges_to_delete {
-                {
-                    // Look up BEFORE COMMIT DELETE triggers for this edge type
-                    // once per adj key. Re-used across every (node, peer) pair
-                    // walked from the posting list.
-                    let edge_target_segment =
-                        coordinode_core::schema::triggers::TriggerTargetSchema::edge_type(
-                            &parts.edge_type,
-                        )
-                        .index_key_segment();
-                    let matched_edge_delete =
-                        ctx.lookup_matching_triggers(&edge_target_segment, "d")?;
-                    let is_temporal = lookup_edge_type_temporal(&parts.edge_type, ctx)?;
-
-                    // Read posting list to find connected nodes
-                    let plist = match parts.direction {
-                        AdjDirection::Out => ctx.adj_get_fwd(&parts.edge_type, parts.node_id)?,
-                        AdjDirection::In => ctx.adj_get_rev(&parts.edge_type, parts.node_id)?,
-                    };
-                    if let Some(plist) = plist {
-                        // Every peer is unhooked; the decoded list is held
-                        // while they are.
-                        let budget = Arc::clone(&ctx.budget);
-                        budget.work(plist.len() as u64)?;
-                        let _plist =
-                            budget.reserve((plist.len() * core::mem::size_of::<u64>()) as u64)?;
-                        for peer_uid in plist.iter() {
-                            let peer_id = NodeId::from_raw(peer_uid);
-                            // adj:TYPE:out:NODE → counterpart adj:TYPE:in:PEER,
-                            // and adj:TYPE:in:NODE → counterpart adj:TYPE:out:PEER.
-                            match parts.direction {
-                                // The node's own list is purged below, so no
-                                // forward removal names this edge.
-                                AdjDirection::Out => {
-                                    ctx.adj_unhook_from_target(&parts.edge_type, node_id, peer_id)
-                                }
-                                AdjDirection::In => ctx.adj_merge_remove_fwd(
-                                    &parts.edge_type,
-                                    peer_id,
-                                    node_id.as_raw(),
-                                ),
-                            };
-
-                            // Clean up edge properties for this edge. Temporal
-                            // edge types keep one edgeprop entry per version
-                            // (keyed on valid_from), so a single-key delete
-                            // would leak N-1 orphan entries. Prefix-scan the
-                            // pair and tombstone every version.
-                            let (ep_src, ep_tgt) = match parts.direction {
-                                AdjDirection::Out => (node_id, peer_id),
-                                AdjDirection::In => (peer_id, node_id),
-                            };
-
-                            // Pre-snapshot edge props for trigger firing (if
-                            // any trigger registered). Captured *before*
-                            // mvcc_delete so the body's RYOW reads see the
-                            // edge as deleted.
-                            let mut edge_delete_snapshots: Vec<
-                                std::collections::BTreeMap<String, Value>,
-                            > = Vec::new();
-                            if !matched_edge_delete.is_empty() {
-                                if is_temporal {
-                                    for (_vf, bytes) in ctx.mvcc_scan_edge_prop_version_bytes(
-                                        &parts.edge_type,
-                                        ep_src,
-                                        ep_tgt,
-                                        None,
-                                    )? {
-                                        edge_delete_snapshots
-                                            .push(decode_edgeprop_into_map(&bytes, ctx));
-                                    }
-                                } else {
-                                    if let Some(bytes) = ctx.mvcc_get_edge_prop_bytes(
-                                        &parts.edge_type,
-                                        ep_src,
-                                        ep_tgt,
-                                        None,
-                                    )? {
-                                        edge_delete_snapshots
-                                            .push(decode_edgeprop_into_map(&bytes, ctx));
-                                    } else {
-                                        edge_delete_snapshots
-                                            .push(std::collections::BTreeMap::new());
-                                    }
-                                }
-                            }
-
-                            if is_temporal {
-                                ctx.mvcc_delete_all_edge_prop_versions(
-                                    &parts.edge_type,
-                                    ep_src,
-                                    ep_tgt,
-                                )?;
-                            } else {
-                                ctx.mvcc_delete_edge_props(&parts.edge_type, ep_src, ep_tgt)?;
-                            }
-
-                            // Fire edge-DELETE triggers per snapshotted version.
-                            if !matched_edge_delete.is_empty() {
-                                for before in &edge_delete_snapshots {
-                                    let trigger_params = trigger_params_for_edge_delete(
-                                        &parts.edge_type,
-                                        ep_src,
-                                        ep_tgt,
-                                        before,
-                                    );
-                                    fire_before_commit_triggers(
-                                        &matched_edge_delete,
-                                        &trigger_params,
-                                        ctx,
-                                    )?;
-                                }
-                            }
-                        }
-                    }
-                }
-
-                ctx.mvcc_purge_adj(&parts.edge_type, parts.node_id, parts.direction)?;
-                ctx.write_stats.edges_deleted += 1;
-            }
-
-            // Delete the node record.
-            // First snapshot the pre-mutation state so we can both clean up
-            // index entries AND build the `$before` map for any BEFORE
-            // COMMIT DELETE trigger that fires on the node's labels.
-            let pre_record = ctx.mvcc_get_node(ctx.shard_id, node_id)?;
-            let pre_snapshot: Option<NodeSnapshot> = match &pre_record {
-                Some(rec) => Some(snapshot_node_record(rec, ctx)?),
-                None => None,
-            };
-
-            // The node's B-tree entries go with it, so its unique values are
-            // free for a new node. Vector and text indexes follow the
-            // committed deletion on their own.
-            if ctx.btree_index_registry.is_some()
-                && let Some(record) = ctx.mvcc_get_node(ctx.shard_id, node_id)?
-            {
-                ctx.index_node_deleted(node_id, &record)?;
-            }
-            if let Some(record) = ctx.mvcc_get_node(ctx.shard_id, node_id)? {
-                ctx.release_table_key(&record)?;
-            }
-            ctx.mvcc_delete_node(ctx.shard_id, node_id)?;
-            ctx.write_stats.nodes_deleted += 1;
-            // Statistics counters: decrement every label the node carried,
-            // its type's implied ones included, as its creation counted
-            // them. A delete of an absent node removes no row, so no
-            // decrement.
-            if let Some(record) = &pre_record {
-                ctx.stat_node_deleted(record)?;
-            }
-
-            // Fire BEFORE COMMIT DELETE triggers on each of the deleted
-            // node's labels. The probe runs AFTER mvcc_delete so the
-            // trigger body's MATCH against the deleted node returns
-            // empty via RYOW — correct semantics: the node is gone for
-            // any read inside the trigger. `$before` carries the
-            // snapshot taken above; `$after` is NULL.
-            if let Some((labels, before_props)) = pre_snapshot {
-                let trigger_params = trigger_params_for_node_delete(node_id, &before_props);
-                for label in &labels {
-                    let target_segment =
-                        coordinode_core::schema::triggers::TriggerTargetSchema::label(
-                            label.clone(),
-                        )
-                        .index_key_segment();
-                    let matched = ctx.lookup_matching_triggers(&target_segment, "d")?;
-                    if !matched.is_empty() {
-                        fire_before_commit_triggers(&matched, &trigger_params, ctx)?;
-                    }
-                }
-            }
+    for parts in &lists {
+        if let Some(peers) = incident_list(parts, ctx)? {
+            // The decoded list is held while every peer in it is unhooked.
+            let budget = Arc::clone(&ctx.budget);
+            budget.work(peers.len() as u64)?;
+            let _held = budget.reserve((peers.len() * core::mem::size_of::<u64>()) as u64)?;
+            detach_peers(parts, &peers, readable_edge_props, ctx)?;
         }
+        ctx.mvcc_purge_adj(&parts.edge_type, node_id, parts.direction)?;
+        ctx.write_stats.edges_deleted += 1;
     }
 
-    // DELETE returns the input rows (so downstream RETURN can reference them)
-    Ok(input_rows.to_vec())
+    delete_node_record(node_id, ctx)
 }
 
 // =====================================================================
@@ -20241,6 +20030,162 @@ fn delete_edgeprop_for_pair(
     Ok(())
 }
 
+/// The adjacency lists `node_id` has: one per relationship type and
+/// direction it has relationships of. Two lookups per registered type,
+/// whatever number of relationships the store holds.
+fn incident_lists(
+    node_id: NodeId,
+    ctx: &mut ExecutionContext<'_>,
+) -> Result<Vec<AdjKeyParts>, ExecutionError> {
+    let mut lists = Vec::new();
+    for edge_type in ctx.list_edge_types()? {
+        let outgoing = ctx.adj_get_fwd(&edge_type, node_id)?.is_some();
+        let incoming = ctx.adj_get_rev(&edge_type, node_id)?.is_some();
+        for (present, direction) in [(outgoing, AdjDirection::Out), (incoming, AdjDirection::In)] {
+            if present {
+                lists.push(AdjKeyParts {
+                    edge_type: edge_type.clone(),
+                    direction,
+                    node_id,
+                });
+            }
+        }
+    }
+    Ok(lists)
+}
+
+/// The peers in the adjacency list `parts` names.
+fn incident_list(
+    parts: &AdjKeyParts,
+    ctx: &ExecutionContext<'_>,
+) -> Result<Option<PostingList>, ExecutionError> {
+    match parts.direction {
+        AdjDirection::Out => ctx.adj_get_fwd(&parts.edge_type, parts.node_id),
+        AdjDirection::In => ctx.adj_get_rev(&parts.edge_type, parts.node_id),
+    }
+}
+
+/// How the properties of one stored relationship version are read, given its
+/// type, source, target and, for a temporal type, start.
+type ReadEdgeProps = fn(
+    (&str, NodeId, NodeId, Option<i64>),
+    &mut ExecutionContext<'_>,
+) -> Result<std::collections::BTreeMap<String, Value>, ExecutionError>;
+
+/// Delete the relationships to `peers`, the list `parts` names, from the
+/// peers' side, with their properties, and fire their BEFORE COMMIT DELETE
+/// triggers: one firing per stored version, with the properties `read_props`
+/// found before the deletion. The list itself is for the caller to purge, so
+/// no removal names the node's own side.
+fn detach_peers(
+    parts: &AdjKeyParts,
+    peers: &PostingList,
+    read_props: ReadEdgeProps,
+    ctx: &mut ExecutionContext<'_>,
+) -> Result<(), ExecutionError> {
+    let edge_type = parts.edge_type.as_str();
+    let node_id = parts.node_id;
+    let target = TriggerTargetSchema::edge_type(edge_type).index_key_segment();
+    let triggers = ctx.lookup_matching_triggers(&target, "d")?;
+    let temporal = lookup_edge_type_temporal(edge_type, ctx)?;
+    for peer in peers.iter().map(NodeId::from_raw) {
+        let (src, tgt) = match parts.direction {
+            AdjDirection::Out => {
+                ctx.adj_unhook_from_target(edge_type, node_id, peer);
+                (node_id, peer)
+            }
+            AdjDirection::In => {
+                ctx.adj_merge_remove_fwd(edge_type, peer, node_id.as_raw());
+                (peer, node_id)
+            }
+        };
+        let versions = if triggers.is_empty() {
+            Vec::new()
+        } else if temporal {
+            edge_versions_props(edge_type, src, tgt, ctx)?
+        } else {
+            vec![read_props((edge_type, src, tgt, None), ctx)?]
+        };
+        delete_edgeprop_for_pair(edge_type, src, tgt, temporal, ctx)?;
+        for before in &versions {
+            let params = trigger_params_for_edge_delete(edge_type, src, tgt, before);
+            fire_before_commit_triggers(&triggers, &params, ctx)?;
+        }
+    }
+    Ok(())
+}
+
+/// The properties of every stored version of a temporal relationship.
+fn edge_versions_props(
+    edge_type: &str,
+    src: NodeId,
+    tgt: NodeId,
+    ctx: &mut ExecutionContext<'_>,
+) -> Result<Vec<std::collections::BTreeMap<String, Value>>, ExecutionError> {
+    let versions = ctx.mvcc_scan_edge_prop_version_bytes(edge_type, src, tgt, None)?;
+    Ok(versions
+        .iter()
+        .map(|(_, stored)| decode_edgeprop_into_map(stored, ctx))
+        .collect())
+}
+
+/// [`named_edge_props`], with none for stored bytes that cannot be decoded.
+fn readable_edge_props(
+    (edge_type, src, tgt, valid_from): (&str, NodeId, NodeId, Option<i64>),
+    ctx: &mut ExecutionContext<'_>,
+) -> Result<std::collections::BTreeMap<String, Value>, ExecutionError> {
+    let stored = ctx.mvcc_get_edge_prop_bytes(edge_type, src, tgt, valid_from)?;
+    Ok(stored
+        .map(|stored| decode_edgeprop_into_map(&stored, ctx))
+        .unwrap_or_default())
+}
+
+/// Delete the record of a node whose relationships are gone, with its index
+/// entries, its table key and its share of the statistics, and fire its
+/// BEFORE COMMIT DELETE triggers. An absent node is counted as deleted and
+/// changes nothing else.
+fn delete_node_record(
+    node_id: NodeId,
+    ctx: &mut ExecutionContext<'_>,
+) -> Result<(), ExecutionError> {
+    let Some(record) = ctx.mvcc_get_node(ctx.shard_id, node_id)? else {
+        ctx.mvcc_delete_node(ctx.shard_id, node_id)?;
+        ctx.write_stats.nodes_deleted += 1;
+        return Ok(());
+    };
+    let before = snapshot_node_record(&record, ctx)?;
+    // The node's B-tree entries go with it, so its unique values are free
+    // for a new node. Vector and text indexes follow the committed deletion
+    // on their own.
+    ctx.index_node_deleted(node_id, &record)?;
+    ctx.release_table_key(&record)?;
+    ctx.mvcc_delete_node(ctx.shard_id, node_id)?;
+    ctx.write_stats.nodes_deleted += 1;
+    // Every label the node carried, its type's implied ones included, as its
+    // creation counted them.
+    ctx.stat_node_deleted(&record)?;
+    fire_node_delete(node_id, &before, ctx)
+}
+
+/// Fire the BEFORE COMMIT DELETE triggers of the labels a deleted node had.
+/// The node is gone by then: a MATCH in a trigger body does not find it, and
+/// `$before` has the properties it had.
+fn fire_node_delete(
+    node_id: NodeId,
+    (labels, props): &NodeSnapshot,
+    ctx: &mut ExecutionContext<'_>,
+) -> Result<(), ExecutionError> {
+    let params = trigger_params_for_node_delete(node_id, props);
+    for label in labels {
+        let target = TriggerTargetSchema::label(label.clone()).index_key_segment();
+        let matched = ctx.lookup_matching_triggers(&target, "d")?;
+        if !matched.is_empty() {
+            fire_before_commit_triggers(&matched, &params, ctx)?;
+        }
+    }
+    Ok(())
+}
+
 /// Hard-delete a node and all of its remaining adjacency entries.
 ///
 /// Called from `execute_merge_nodes` after edge transfer (or directly when
@@ -20253,110 +20198,33 @@ fn detach_delete_node(
     // The node's B-tree entries go before primary storage drops the node, or
     // unique constraints would still reject re-creation with the same value.
     // Vector and text indexes follow the committed deletion on their own.
-    // Snapshot pre-mutation node state once for trigger firing — re-used after
-    // the node is deleted to populate `$before` for the BEFORE COMMIT DELETE
-    // trigger. Mirrors the `execute_delete` / `cascade_delete_source_node`
-    // wiring so that MERGE NODES' source-cleanup fires the same triggers as
-    // DETACH DELETE on the same node.
-    let node_pre_record = ctx.mvcc_get_node(ctx.shard_id, node_id)?;
-    let node_pre_snapshot: Option<NodeSnapshot> = match &node_pre_record {
-        Some(rec) => Some(snapshot_node_record(rec, ctx)?),
+    // What the DELETE triggers see is the node before its relationships went.
+    let record = ctx.mvcc_get_node(ctx.shard_id, node_id)?;
+    let before = match &record {
+        Some(record) => Some(snapshot_node_record(record, ctx)?),
         None => None,
     };
-    if let Some(record) = &node_pre_record {
+    if let Some(record) = &record {
         ctx.index_node_deleted(node_id, record)?;
     }
 
-    let edge_types = ctx.list_edge_types()?;
-    let mut adj_targets: Vec<(String, AdjDirection)> = Vec::new();
-    for edge_type in &edge_types {
-        if ctx.adj_get_fwd(edge_type, node_id)?.is_some() {
-            adj_targets.push((edge_type.clone(), AdjDirection::Out));
-        }
-        if ctx.adj_get_rev(edge_type, node_id)?.is_some() {
-            adj_targets.push((edge_type.clone(), AdjDirection::In));
-        }
-    }
-    for (edge_type, direction) in &adj_targets {
-        let edge_type = edge_type.as_str();
-        let direction = *direction;
-        // Probe edge DELETE triggers once per adj key. Re-used across all
-        // peer pairs walked from the posting list. Mirrors the wiring in
-        // `execute_delete` DETACH branch and `cascade_delete_source_node`.
-        let edge_target_segment =
-            coordinode_core::schema::triggers::TriggerTargetSchema::edge_type(edge_type)
-                .index_key_segment();
-        let matched_edge_delete = ctx.lookup_matching_triggers(&edge_target_segment, "d")?;
-        let plist = match direction {
-            AdjDirection::Out => ctx.adj_get_fwd(edge_type, node_id)?,
-            AdjDirection::In => ctx.adj_get_rev(edge_type, node_id)?,
-        };
-        if let Some(plist) = plist {
+    for parts in &incident_lists(node_id, ctx)? {
+        if let Some(peers) = incident_list(parts, ctx)? {
             // The detach is built on this posting list being the whole set:
             // every peer it names is unhooked and the node's own list is
             // purged. An edge attached while this ran would survive both
             // steps and point at a node that is gone.
             ctx.claim_incident_set_complete(
-                edge_type,
+                &parts.edge_type,
                 node_id,
-                matches!(direction, AdjDirection::Out),
+                matches!(parts.direction, AdjDirection::Out),
             );
-            let temporal = lookup_edge_type_temporal(edge_type, ctx)?;
-            // Every peer is unhooked; the decoded list is held while they are.
             let budget = Arc::clone(&ctx.budget);
-            budget.work(plist.len() as u64)?;
-            let _plist = budget.reserve((plist.len() * core::mem::size_of::<u64>()) as u64)?;
-            for peer_uid in plist.iter() {
-                let peer_id = NodeId::from_raw(peer_uid);
-                match direction {
-                    // The node's own list is purged below.
-                    AdjDirection::Out => ctx.adj_unhook_from_target(edge_type, node_id, peer_id),
-                    AdjDirection::In => {
-                        ctx.adj_merge_remove_fwd(edge_type, peer_id, node_id.as_raw())
-                    }
-                };
-
-                let (ep_src, ep_tgt) = match direction {
-                    AdjDirection::Out => (node_id, peer_id),
-                    AdjDirection::In => (peer_id, node_id),
-                };
-
-                // Pre-snapshot edge prop maps for trigger firing — one per
-                // version for temporal edges, single entry for non-temporal.
-                // Captured before edgeprop deletion so the body's RYOW
-                // reads see the edge as gone.
-                let mut edge_delete_snapshots: Vec<std::collections::BTreeMap<String, Value>> =
-                    Vec::new();
-                if !matched_edge_delete.is_empty() {
-                    if temporal {
-                        for (_vf, bytes) in
-                            ctx.mvcc_scan_edge_prop_version_bytes(edge_type, ep_src, ep_tgt, None)?
-                        {
-                            edge_delete_snapshots.push(decode_edgeprop_into_map(&bytes, ctx));
-                        }
-                    } else if let Some(prop_map) =
-                        ctx.mvcc_get_edge_props(edge_type, ep_src, ep_tgt)?
-                    {
-                        edge_delete_snapshots.push(decode_edgeprop_map_into_named(&prop_map, ctx));
-                    } else {
-                        edge_delete_snapshots.push(std::collections::BTreeMap::new());
-                    }
-                }
-
-                delete_edgeprop_for_pair(edge_type, ep_src, ep_tgt, temporal, ctx)?;
-
-                if !matched_edge_delete.is_empty() {
-                    for before in &edge_delete_snapshots {
-                        let trigger_params =
-                            trigger_params_for_edge_delete(edge_type, ep_src, ep_tgt, before);
-                        fire_before_commit_triggers(&matched_edge_delete, &trigger_params, ctx)?;
-                    }
-                }
-            }
+            budget.work(peers.len() as u64)?;
+            let _held = budget.reserve((peers.len() * core::mem::size_of::<u64>()) as u64)?;
+            detach_peers(parts, &peers, named_edge_props, ctx)?;
         }
-        // MVCC-buffered purge (tombstone + pending-merge clear): rolled
-        // back atomically with the surrounding transaction on any later error.
-        ctx.mvcc_purge_adj(edge_type, node_id, direction)?;
+        ctx.mvcc_purge_adj(&parts.edge_type, node_id, parts.direction)?;
         ctx.write_stats.edges_deleted += 1;
     }
     // Drop the primary node record, and its table key if it is a table row.
@@ -20368,26 +20236,14 @@ fn detach_delete_node(
     // Statistics counters: decrement every label the node carried, its
     // type's implied ones included (no row removed when the node was
     // already absent).
-    if let Some(record) = &node_pre_record {
+    if let Some(record) = &record {
         ctx.stat_node_deleted(record)?;
     }
 
-    // Fire BEFORE COMMIT DELETE triggers on the deleted node's labels —
-    // mirrors `execute_delete` / `cascade_delete_source_node`. Probe runs
-    // AFTER mvcc_delete so the trigger body's MATCH returns empty via RYOW.
-    if let Some((labels, before_props)) = node_pre_snapshot {
-        let trigger_params = trigger_params_for_node_delete(node_id, &before_props);
-        for label in &labels {
-            let target_segment =
-                coordinode_core::schema::triggers::TriggerTargetSchema::label(label.clone())
-                    .index_key_segment();
-            let matched = ctx.lookup_matching_triggers(&target_segment, "d")?;
-            if !matched.is_empty() {
-                fire_before_commit_triggers(&matched, &trigger_params, ctx)?;
-            }
-        }
+    match &before {
+        Some(before) => fire_node_delete(node_id, before, ctx),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 // =====================================================================
@@ -21946,167 +21802,26 @@ fn cascade_delete_source_node(
     on_remaining_fail: bool,
     ctx: &mut ExecutionContext<'_>,
 ) -> Result<(), ExecutionError> {
-    let edge_types = ctx.list_edge_types()?;
-    let mut remaining_edges: Vec<AdjKeyParts> = Vec::new();
-    let mut remaining_count: u64 = 0;
-
-    for et in &edge_types {
-        for direction in [AdjDirection::Out, AdjDirection::In] {
-            let present = match direction {
-                AdjDirection::Out => ctx.adj_get_fwd(et, source_id)?,
-                AdjDirection::In => ctx.adj_get_rev(et, source_id)?,
-            }
-            .is_some();
-            if present {
-                remaining_count += 1;
-                remaining_edges.push(AdjKeyParts {
-                    edge_type: et.clone(),
-                    direction,
-                    node_id: source_id,
-                });
-            }
-        }
-    }
-
-    if on_remaining_fail && remaining_count > 0 {
+    let remaining = incident_lists(source_id, ctx)?;
+    if on_remaining_fail && !remaining.is_empty() {
         return Err(ExecutionError::Unsupported(format!(
             "ATTACH DOCUMENT with ON REMAINING FAIL: source node {source_id} \
-             still has {remaining_count} untransferred edge(s)"
+             still has {} untransferred edge(s)",
+            remaining.len()
         )));
     }
 
-    // Cascade-delete: mirror `execute_delete` DETACH path logic, including
-    // BEFORE COMMIT DELETE trigger firings for each cascaded edge and for
-    // the source node itself. Without this, ATTACH DOCUMENT silently bypasses
-    // any DELETE trigger registered on the source's label or on its connected
-    // edges' types — asymmetric with DETACH DELETE and a real correctness
-    // gap for audit/compliance workloads.
-    for parts in &remaining_edges {
-        {
-            let edge_target_segment =
-                coordinode_core::schema::triggers::TriggerTargetSchema::edge_type(&parts.edge_type)
-                    .index_key_segment();
-            let matched_edge_delete = ctx.lookup_matching_triggers(&edge_target_segment, "d")?;
-            let is_temporal = lookup_edge_type_temporal(&parts.edge_type, ctx)?;
-
-            let plist = match parts.direction {
-                AdjDirection::Out => ctx.adj_get_fwd(&parts.edge_type, parts.node_id)?,
-                AdjDirection::In => ctx.adj_get_rev(&parts.edge_type, parts.node_id)?,
-            };
-            if let Some(plist) = plist {
-                for peer_uid in plist.iter() {
-                    let peer_id = NodeId::from_raw(peer_uid);
-                    match parts.direction {
-                        // The source's own list is purged below.
-                        AdjDirection::Out => {
-                            ctx.adj_unhook_from_target(&parts.edge_type, source_id, peer_id)
-                        }
-                        AdjDirection::In => {
-                            ctx.adj_merge_remove_fwd(&parts.edge_type, peer_id, source_id.as_raw())
-                        }
-                    };
-
-                    let (ep_src, ep_tgt) = match parts.direction {
-                        AdjDirection::Out => (source_id, peer_id),
-                        AdjDirection::In => (peer_id, source_id),
-                    };
-
-                    // Pre-snapshot edge props for trigger firing — same as
-                    // DETACH DELETE: captured before mvcc_delete so the body's
-                    // RYOW reads see the edge as deleted.
-                    let mut edge_delete_snapshots: Vec<std::collections::BTreeMap<String, Value>> =
-                        Vec::new();
-                    if !matched_edge_delete.is_empty() {
-                        if is_temporal {
-                            for (_vf, bytes) in ctx.mvcc_scan_edge_prop_version_bytes(
-                                &parts.edge_type,
-                                ep_src,
-                                ep_tgt,
-                                None,
-                            )? {
-                                edge_delete_snapshots.push(decode_edgeprop_into_map(&bytes, ctx));
-                            }
-                        } else if let Some(prop_map) =
-                            ctx.mvcc_get_edge_props(&parts.edge_type, ep_src, ep_tgt)?
-                        {
-                            edge_delete_snapshots
-                                .push(decode_edgeprop_map_into_named(&prop_map, ctx));
-                        } else {
-                            edge_delete_snapshots.push(std::collections::BTreeMap::new());
-                        }
-                    }
-
-                    if is_temporal {
-                        ctx.mvcc_delete_all_edge_prop_versions(&parts.edge_type, ep_src, ep_tgt)?;
-                    } else {
-                        ctx.mvcc_delete_edge_props(&parts.edge_type, ep_src, ep_tgt)?;
-                    }
-
-                    if !matched_edge_delete.is_empty() {
-                        for before in &edge_delete_snapshots {
-                            let trigger_params = trigger_params_for_edge_delete(
-                                &parts.edge_type,
-                                ep_src,
-                                ep_tgt,
-                                before,
-                            );
-                            fire_before_commit_triggers(
-                                &matched_edge_delete,
-                                &trigger_params,
-                                ctx,
-                            )?;
-                        }
-                    }
-                }
-            }
+    // As DETACH DELETE does, DELETE triggers of the relationships and of the
+    // node included.
+    for parts in &remaining {
+        if let Some(peers) = incident_list(parts, ctx)? {
+            detach_peers(parts, &peers, named_edge_props, ctx)?;
         }
         ctx.mvcc_purge_adj(&parts.edge_type, parts.node_id, parts.direction)?;
         ctx.write_stats.edges_deleted += 1;
     }
 
-    // Delete the node record itself (B-tree / vector indexes left to the
-    // standard delete path; ATTACH DOCUMENT's source is typically a
-    // short-lived node so we keep this tight — cleanup mirrors DETACH DELETE
-    // behaviour in `execute_delete`).
-    // Snapshot the pre-mutation node record once: re-used for both the
-    // BEFORE COMMIT DELETE trigger firing and (where present) index cleanup.
-    let pre_record = ctx.mvcc_get_node(ctx.shard_id, source_id)?;
-    let pre_snapshot: Option<NodeSnapshot> = match &pre_record {
-        Some(rec) => Some(snapshot_node_record(rec, ctx)?),
-        None => None,
-    };
-    if let Some(record) = &pre_record {
-        if ctx.btree_index_registry.is_some() {
-            ctx.index_node_deleted(source_id, record)?;
-        }
-        ctx.release_table_key(record)?;
-    }
-    ctx.mvcc_delete_node(ctx.shard_id, source_id)?;
-    ctx.write_stats.nodes_deleted += 1;
-    // Statistics counters: decrement every label the node carried, its
-    // type's implied ones included (no row removed when the node was
-    // already absent).
-    if let Some(record) = &pre_record {
-        ctx.stat_node_deleted(record)?;
-    }
-
-    // Fire BEFORE COMMIT DELETE triggers on the source node's labels —
-    // mirrors the DETACH DELETE behaviour in `execute_delete`. Probe runs
-    // AFTER mvcc_delete so the trigger body's MATCH against the deleted
-    // node returns empty via RYOW.
-    if let Some((labels, before_props)) = pre_snapshot {
-        let trigger_params = trigger_params_for_node_delete(source_id, &before_props);
-        for label in &labels {
-            let target_segment =
-                coordinode_core::schema::triggers::TriggerTargetSchema::label(label.clone())
-                    .index_key_segment();
-            let matched = ctx.lookup_matching_triggers(&target_segment, "d")?;
-            if !matched.is_empty() {
-                fire_before_commit_triggers(&matched, &trigger_params, ctx)?;
-            }
-        }
-    }
-    Ok(())
+    delete_node_record(source_id, ctx)
 }
 
 /// Build the Schema-partition key for a given edge type name (test fixtures
