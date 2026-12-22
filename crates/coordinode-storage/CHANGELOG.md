@@ -2,6 +2,82 @@
 
 All notable changes to this crate are documented in this file.
 
+## v0.19.0 - 2026-12-22
+
+### Added
+
+- *(query)* serve edges identified by their own property
+
+### Documentation
+
+- *(storage)* describe TableMetrics without a private link
+- *(storage)* say what an edge property delete projects
+
+### Fixed
+
+- *(storage)* remove a failed rebuild's staged copy
+- *(storage)* keep an opening store inside its hard limit
+- *(cdc)* read an instance with an empty discriminator
+- *(storage)* build tests without columnar tables
+- *(storage)* refuse a codec the build lacks
+- *(storage)* drop a namespace's table series with it
+- *(storage)* keep tables of one name in two namespaces apart
+- *(storage)* a lowered target turns every running fill to its reader
+- *(storage)* keep nothing a fill makes after the target dropped
+- *(storage)* free a fill's payload before its shared room goes back
+- *(storage)* take the decoded log's shared room atomically
+
+### Performance
+
+- *(storage)* deliver an oplog entry without copying it
+
+### Refactored
+
+- *(storage)* split the store's open by step
+- *(storage)* name the steps of a log read
+- *(storage)* name the steps of a commit
+- *(storage)* name the uncovered holder search
+- *(storage)* split the change read of units
+- *(storage)* split blob reconciliation
+- *(storage)* read one oplog segment in a step of its own
+- *(storage)* state why formatting a series cannot fail
+- *(storage)* format the owned series' numbers with core::fmt
+- *(storage)* render the table series without copying names
+- *(storage)* apply a property removal or set on its own
+- *(storage)* split a compaction monitor pass into its steps
+- *(storage)* read an edge property delete's key once
+- *(storage)* project a node or edge property delete on its own
+- *(storage)* keep a dropped posting whole instead of copying it
+- *(storage)* plan commit cardinality counts in named steps
+- *(storage)* decide each role and revocation command on its own
+- *(storage)* decode a log entry per budget in functions of its own
+- *(storage)* read what an applied entry changes per followed tree
+- *(storage)* name the decisions of a waiting commit admission
+- name methods instead of wrapping them in closures
+
+### Testing
+
+- *(storage)* size a tight limit by allocated space
+- make two timing-dependent checks deterministic
+- satisfy the lints in two identity tests
+- *(storage)* name the loads and fault chains
+- *(storage)* stop a read inside a selected unit
+- *(storage)* hold a dropped namespace to its tables' series
+- *(storage)* sweep a failed flush through a step of its own
+- *(storage)* create both namesakes before the compaction pile
+- *(storage)* read both tables around a namesake's drop and creation
+- *(storage)* tell each table's effects apart in the isolation tests
+- *(storage)* tables of one name in two namespaces stay apart
+- *(storage)* write the reverse postings whole in the replacement test
+- *(storage)* a fill taking room against a target just dropped
+- *(storage)* a page or selection published after the target dropped
+- *(storage)* two fills at once hold no more than the store's target
+- *(storage)* size the lent entry's reader budget exactly
+- *(storage)* lend an entry whose units outgrow the store's room
+- *(storage)* fix the explicit imports the compiler checked
+- *(storage)* import the tree trait the recovery tests call through
+- name what each split-out test module takes from its parent
+
 ## v0.18.0 - 2026-12-21
 
 ### Added

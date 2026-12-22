@@ -1,5 +1,162 @@
 # Changelog
 
+## v0.19.0 - 2026-12-22
+
+### Added
+
+- *(query)* serve edges identified by their own property
+- *(schema)* identify edges by a BINARY property
+
+### Documentation
+
+- *(query)* describe TargetDedup without a private link
+- *(storage)* describe TableMetrics without a private link
+- *(storage)* say what an edge property delete projects
+
+### Fixed
+
+- *(storage)* keep an opening store inside its hard limit
+- *(server)* run held transactions as their principal
+- *(query)* hold a path's property map on every hop
+- *(cdc)* read an instance with an empty discriminator
+- *(schema)* hold a resolved edge identity to its properties
+- *(query)* group and count relationships by identity
+- *(backup)* refuse an over-long edge key before a restore writes
+- *(embed)* name an empty binary input as empty, not unforced
+- *(embed)* refuse an empty binary input, forced or not
+- *(embed)* refuse a binary dump cut inside an entry length
+- *(embed)* keep the peer's refusal text out of the event message
+- *(query)* count the version a document move opens
+- *(query)* keep an index hit's score as the search gives it
+- *(query)* answer LIMIT 0 through a vector index
+- *(query)* report an overflow of abs and unary minus
+- *(storage)* remove a failed rebuild's staged copy
+- *(storage)* build tests without columnar tables
+- *(storage)* refuse a codec the build lacks
+- *(storage)* drop a namespace's table series with it
+- *(storage)* keep tables of one name in two namespaces apart
+- *(storage)* a lowered target turns every running fill to its reader
+- *(storage)* keep nothing a fill makes after the target dropped
+- *(storage)* free a fill's payload before its shared room goes back
+- *(storage)* take the decoded log's shared room atomically
+
+### Performance
+
+- *(query)* identify grouped edges in the same pass
+- *(query)* hold less while a node is deleted
+- *(query)* ask for a temporal type only when SET ends a version
+- *(query)* keep the index ranking's entries small
+- *(query)* compare a hop's source by id
+- *(query)* take a clause's names without a list
+- *(storage)* deliver an oplog entry without copying it
+
+### Refactored
+
+- *(server)* split the serve function by owner
+- *(server)* a caught-up change stream frees its slot before waiting
+- *(server)* split a change stream's loop into its steps
+- *(server)* apply configured storage overrides through one helper
+- name methods instead of wrapping them in closures
+- *(embed)* split running a plan by step
+- *(embed)* split the vector index worker's round into its steps
+- *(embed)* sync each text index with its label in its own steps
+- *(embed)* stage a schema package's declarations in named steps
+- *(embed)* restore a binary dump entry by entry
+- *(modality)* name the blocks a history relayout fills
+- *(modality)* mark moved assertions while filling their blocks
+- *(modality)* split a node history relayout into its steps
+- *(query)* split DETACH and ATTACH DOCUMENT
+- *(query)* count a version where it is opened
+- *(query)* split MERGE NODES, REDIRECT EDGES and CLONE NODE
+- *(query)* share the detach of a node between its callers
+- *(query)* name the hop with its source
+- *(query)* split SET and REMOVE by what they change
+- *(query)* split node, edge and UPSERT creation
+- *(query)* split the aggregates and path search
+- *(query)* split the ranking operators
+- *(query)* split the traversals and the index scan
+- *(query)* split the operator dispatch by step
+- *(query)* split the plan builder and its views
+- *(query)* one page loop for the TTL reaper
+- *(query)* split the index passes by step
+- *(query)* check bindings through shared helpers
+- *(query)* build each part of a clause in its own function
+- *(query)* write a statement's shape through shared writers
+- *(query)* give each scalar function its own body
+- *(query)* drop the names the explicit imports did not need
+- *(query)* name the AST and plan items each module imports
+- *(raft)* name the steps of apply and log sync
+- *(raft)* replay one log entry's proposals in a function of its own
+- *(raft)* answer a batch's proposals through shared steps
+- *(replicate)* split the registry service loop into its steps
+- *(search)* lex a phrase and a bare run in functions of their own
+- *(session)* name the steps of a command
+- *(storage)* split the store's open by step
+- *(storage)* name the steps of a log read
+- *(storage)* name the steps of a commit
+- *(storage)* name the uncovered holder search
+- *(storage)* split the change read of units
+- *(storage)* split blob reconciliation
+- *(storage)* read one oplog segment in a step of its own
+- *(storage)* state why formatting a series cannot fail
+- *(storage)* format the owned series' numbers with core::fmt
+- *(storage)* render the table series without copying names
+- *(storage)* apply a property removal or set on its own
+- *(storage)* split a compaction monitor pass into its steps
+- *(storage)* read an edge property delete's key once
+- *(storage)* project a node or edge property delete on its own
+- *(storage)* keep a dropped posting whole instead of copying it
+- *(storage)* plan commit cardinality counts in named steps
+- *(storage)* decide each role and revocation command on its own
+- *(storage)* decode a log entry per budget in functions of its own
+- *(storage)* read what an applied entry changes per followed tree
+- *(storage)* name the decisions of a waiting commit admission
+- *(vector)* name the inline rerank distance
+- *(vector)* split the layer passes and k-means
+- *(vector)* name the intrinsics each SIMD kernel uses
+- *(migrate)* tally the journal statistics record by record
+- *(migrate)* read an unsealed segment without a nested match
+
+### Testing
+
+- name what each split-out test module takes from its parent
+- satisfy the lints in two identity tests
+- split long cluster scenarios by step
+- *(integration)* form the client access group through stand helpers
+- make two timing-dependent checks deterministic
+- *(embed)* settle a store before reading unsynced
+- *(embed)* expect a self-loop once undirected
+- *(embed)* compare a refused node's versions whole
+- *(embed)* refuse document moves without a trace
+- *(embed)* count the version a document move opens
+- *(embed)* redirect a self-loop in each direction
+- *(embed)* refuse DELETE of a connected node
+- *(embed)* require the index scan operator itself
+- *(embed)* ask a vector index for no rows
+- *(embed)* read the sequence position right around the restore
+- *(embed)* a forced binary restore of an empty input writes nothing
+- *(embed)* a binary dump cut inside an entry length restores nothing
+- *(query)* cover the magnitude of the least integer
+- *(query)* name the items the fusion and predicate tests import
+- *(raft)* rebuild the deployment tree where the closure ledger lives
+- *(storage)* size a tight limit by allocated space
+- *(storage)* name the loads and fault chains
+- *(storage)* stop a read inside a selected unit
+- *(storage)* hold a dropped namespace to its tables' series
+- *(storage)* sweep a failed flush through a step of its own
+- *(storage)* create both namesakes before the compaction pile
+- *(storage)* read both tables around a namesake's drop and creation
+- *(storage)* tell each table's effects apart in the isolation tests
+- *(storage)* tables of one name in two namespaces stay apart
+- *(storage)* write the reverse postings whole in the replacement test
+- *(storage)* a fill taking room against a target just dropped
+- *(storage)* a page or selection published after the target dropped
+- *(storage)* two fills at once hold no more than the store's target
+- *(storage)* size the lent entry's reader budget exactly
+- *(storage)* lend an entry whose units outgrow the store's room
+- *(storage)* fix the explicit imports the compiler checked
+- *(storage)* import the tree trait the recovery tests call through
+
 ## v0.18.0 - 2026-12-21
 
 ### Added

@@ -2,6 +2,52 @@
 
 All notable changes to this crate are documented in this file.
 
+## v0.19.0 - 2026-12-22
+
+### Added
+
+- *(query)* serve edges identified by their own property
+- *(schema)* identify edges by a BINARY property
+
+### Fixed
+
+- *(storage)* keep an opening store inside its hard limit
+- *(query)* group and count relationships by identity
+- *(query)* hold a path's property map on every hop
+- *(backup)* refuse an over-long edge key before a restore writes
+- *(schema)* hold a resolved edge identity to its properties
+- *(cdc)* read an instance with an empty discriminator
+- *(embed)* name an empty binary input as empty, not unforced
+- *(embed)* refuse an empty binary input, forced or not
+- *(embed)* refuse a binary dump cut inside an entry length
+- *(embed)* keep the peer's refusal text out of the event message
+
+### Refactored
+
+- *(embed)* split running a plan by step
+- *(embed)* split the vector index worker's round into its steps
+- *(embed)* sync each text index with its label in its own steps
+- *(embed)* stage a schema package's declarations in named steps
+- *(embed)* restore a binary dump entry by entry
+- name methods instead of wrapping them in closures
+
+### Testing
+
+- make two timing-dependent checks deterministic
+- *(embed)* settle a store before reading unsynced
+- *(embed)* expect a self-loop once undirected
+- split long cluster scenarios by step
+- *(embed)* compare a refused node's versions whole
+- *(embed)* refuse document moves without a trace
+- *(embed)* count the version a document move opens
+- *(embed)* redirect a self-loop in each direction
+- *(embed)* refuse DELETE of a connected node
+- *(embed)* require the index scan operator itself
+- *(embed)* ask a vector index for no rows
+- *(embed)* read the sequence position right around the restore
+- *(embed)* a forced binary restore of an empty input writes nothing
+- *(embed)* a binary dump cut inside an entry length restores nothing
+
 ## v0.18.0 - 2026-12-21
 
 ### Added

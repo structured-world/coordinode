@@ -2,6 +2,15 @@
 
 All notable changes to this crate are documented in this file.
 
+## v0.19.0 - 2026-12-22
+
+### Refactored
+
+- *(vector)* name the inline rerank distance
+- *(vector)* split the layer passes and k-means
+- *(vector)* name the intrinsics each SIMD kernel uses
+- name methods instead of wrapping them in closures
+
 ## v0.18.0 - 2026-12-21
 
 ### Added

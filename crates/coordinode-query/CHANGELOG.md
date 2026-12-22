@@ -2,6 +2,63 @@
 
 All notable changes to this crate are documented in this file.
 
+## v0.19.0 - 2026-12-22
+
+### Added
+
+- *(query)* serve edges identified by their own property
+
+### Documentation
+
+- *(query)* describe TargetDedup without a private link
+
+### Fixed
+
+- *(query)* group and count relationships by identity
+- *(query)* hold a path's property map on every hop
+- *(query)* count the version a document move opens
+- *(query)* keep an index hit's score as the search gives it
+- *(query)* answer LIMIT 0 through a vector index
+- *(query)* report an overflow of abs and unary minus
+
+### Performance
+
+- *(query)* identify grouped edges in the same pass
+- *(query)* hold less while a node is deleted
+- *(query)* ask for a temporal type only when SET ends a version
+- *(query)* keep the index ranking's entries small
+- *(query)* compare a hop's source by id
+- *(query)* take a clause's names without a list
+
+### Refactored
+
+- *(query)* split DETACH and ATTACH DOCUMENT
+- *(query)* count a version where it is opened
+- *(query)* split MERGE NODES, REDIRECT EDGES and CLONE NODE
+- *(query)* share the detach of a node between its callers
+- *(query)* name the hop with its source
+- *(query)* split SET and REMOVE by what they change
+- *(query)* split node, edge and UPSERT creation
+- *(query)* split the aggregates and path search
+- *(query)* split the ranking operators
+- *(query)* split the traversals and the index scan
+- *(query)* split the operator dispatch by step
+- *(query)* split the plan builder and its views
+- *(query)* one page loop for the TTL reaper
+- *(query)* split the index passes by step
+- *(query)* check bindings through shared helpers
+- *(query)* build each part of a clause in its own function
+- *(query)* write a statement's shape through shared writers
+- *(query)* give each scalar function its own body
+- *(query)* drop the names the explicit imports did not need
+- *(query)* name the AST and plan items each module imports
+- name methods instead of wrapping them in closures
+
+### Testing
+
+- *(query)* cover the magnitude of the least integer
+- *(query)* name the items the fusion and predicate tests import
+
 ## v0.18.0 - 2026-12-21
 
 ### Added

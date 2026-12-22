@@ -2,6 +2,24 @@
 
 All notable changes to this crate are documented in this file.
 
+## v0.19.0 - 2026-12-22
+
+### Added
+
+- *(query)* serve edges identified by their own property
+
+### Fixed
+
+- *(cdc)* read an instance with an empty discriminator
+
+### Refactored
+
+- name methods instead of wrapping them in closures
+
+### Testing
+
+- satisfy the lints in two identity tests
+
 ## v0.18.0 - 2026-12-21
 
 ### Added

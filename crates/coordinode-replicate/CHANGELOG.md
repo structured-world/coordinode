@@ -2,6 +2,16 @@
 
 All notable changes to this crate are documented in this file.
 
+## v0.19.0 - 2026-12-22
+
+### Refactored
+
+- *(replicate)* split the registry service loop into its steps
+
+### Testing
+
+- make two timing-dependent checks deterministic
+
 ## v0.18.0 - 2026-12-21
 
 ### Added
