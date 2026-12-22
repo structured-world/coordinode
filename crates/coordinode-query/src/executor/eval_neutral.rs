@@ -141,20 +141,7 @@ pub fn eval_neutral_in(expr: &Expr, row: &Row, env: &Declared<'_>) -> Result<Val
             }
             Value::Map(map)
         }
-        Expr::MapProjection { base, items } => {
-            let mut map = std::collections::BTreeMap::new();
-            for item in items {
-                match item {
-                    MapProjItem::Property(prop) => {
-                        map.insert(prop.clone(), eval_property(base, prop, row, env)?);
-                    }
-                    MapProjItem::Computed(alias, value_expr) => {
-                        map.insert(alias.clone(), eval_neutral_in(value_expr, row, env)?);
-                    }
-                }
-            }
-            Value::Map(map)
-        }
+        Expr::MapProjection { base, items } => eval_map_projection(base, items, row, env)?,
         Expr::In { item, list } => {
             let val = eval_neutral_in(item, row, env)?;
             let list_val = eval_neutral_in(list, row, env)?;
@@ -175,34 +162,13 @@ pub fn eval_neutral_in(expr: &Expr, row: &Row, env: &Declared<'_>) -> Result<Val
             negated,
         } => {
             let v = eval_neutral_in(operand, row, env)?;
-            let matches = match type_name.to_ascii_uppercase().as_str() {
-                "INTEGER" | "INT" => matches!(v, Value::Int(_)),
-                "FLOAT" => matches!(v, Value::Float(_)),
-                "NUMBER" => matches!(v, Value::Int(_) | Value::Float(_)),
-                "STRING" => matches!(v, Value::String(_)),
-                "BOOLEAN" | "BOOL" => matches!(v, Value::Bool(_)),
-                "NULL" | "NOTHING" => matches!(v, Value::Null),
-                "LIST" => matches!(v, Value::Array(_)),
-                "MAP" => matches!(v, Value::Map(_) | Value::Document(_)),
-                _ => false,
-            };
-            Value::Bool(matches ^ *negated)
+            Value::Bool(is_of_type(&v, type_name) ^ *negated)
         }
         Expr::StringMatch { value, op, pattern } => {
             let s = eval_neutral_in(value, row, env)?;
             let p = eval_neutral_in(pattern, row, env)?;
             match (s.as_str(), p.as_str()) {
-                (Some(s), Some(p)) => {
-                    let result = match op {
-                        StrOp::StartsWith => s.starts_with(p),
-                        StrOp::EndsWith => s.ends_with(p),
-                        StrOp::Contains => s.contains(p),
-                        StrOp::Regex => regex::Regex::new(&format!("^(?:{p})$"))
-                            .map(|re| re.is_match(s))
-                            .unwrap_or(false),
-                    };
-                    Value::Bool(result)
-                }
+                (Some(s), Some(p)) => Value::Bool(string_matches(s, *op, p)),
                 _ => Value::Null,
             }
         }
@@ -211,18 +177,14 @@ pub fn eval_neutral_in(expr: &Expr, row: &Row, env: &Declared<'_>) -> Result<Val
             branches,
             otherwise,
         } => {
-            if let Some(op) = operand {
-                let op_val = eval_neutral_in(op, row, env)?;
-                for (when, then) in branches {
-                    if op_val == eval_neutral_in(when, row, env)? {
-                        return eval_neutral_in(then, row, env);
-                    }
-                }
-            } else {
-                for (when, then) in branches {
-                    if eval_neutral_in(when, row, env)? == Value::Bool(true) {
-                        return eval_neutral_in(then, row, env);
-                    }
+            // Without an operand a branch is taken when it is true.
+            let sought = match operand {
+                Some(op) => eval_neutral_in(op, row, env)?,
+                None => Value::Bool(true),
+            };
+            for (when, then) in branches {
+                if sought == eval_neutral_in(when, row, env)? {
+                    return eval_neutral_in(then, row, env);
                 }
             }
             match otherwise {
@@ -233,39 +195,13 @@ pub fn eval_neutral_in(expr: &Expr, row: &Row, env: &Declared<'_>) -> Result<Val
         Expr::Subscript { base, index } => {
             let b = eval_neutral_in(base, row, env)?;
             let idx = eval_neutral_in(index, row, env)?;
-            match (b, idx) {
-                (Value::Array(arr), Value::Int(i)) => {
-                    let len = arr.len() as i64;
-                    let real_idx = if i < 0 { len + i } else { i };
-                    if real_idx >= 0 && real_idx < len {
-                        arr[real_idx as usize].clone()
-                    } else {
-                        Value::Null
-                    }
-                }
-                (Value::Map(map), Value::String(key)) => {
-                    map.get(&key).cloned().unwrap_or(Value::Null)
-                }
-                _ => Value::Null,
-            }
+            element_at(&b, &idx)
         }
         Expr::Slice { base, start, end } => match eval_neutral_in(base, row, env)? {
             Value::Array(arr) => {
                 let len = arr.len() as i64;
-                let resolve = |bound: &Option<Box<Expr>>, default: i64| -> Result<i64, EvalError> {
-                    Ok(match bound {
-                        Some(e) => match eval_neutral_in(e, row, env)? {
-                            Value::Int(i) => {
-                                let idx = if i < 0 { len + i } else { i };
-                                idx.clamp(0, len)
-                            }
-                            _ => default,
-                        },
-                        None => default,
-                    })
-                };
-                let s = resolve(start, 0)?;
-                let e = resolve(end, len)?;
+                let s = slice_bound(start.as_deref(), 0, len, row, env)?;
+                let e = slice_bound(end.as_deref(), len, len, row, env)?;
                 if s >= e {
                     Value::Array(vec![])
                 } else {
@@ -281,22 +217,7 @@ pub fn eval_neutral_in(expr: &Expr, row: &Row, env: &Declared<'_>) -> Result<Val
             map,
         } => match eval_neutral_in(list, row, env)? {
             Value::Array(items) => {
-                let mut scratch = row.clone();
-                let mut out = Vec::with_capacity(items.len());
-                for item in items {
-                    scratch.insert(var.clone(), item.clone());
-                    let keep = match filter {
-                        Some(p) => matches!(eval_neutral_in(p, &scratch, env)?, Value::Bool(true)),
-                        None => true,
-                    };
-                    if keep {
-                        out.push(match map {
-                            Some(m) => eval_neutral_in(m, &scratch, env)?,
-                            None => item,
-                        });
-                    }
-                }
-                Value::Array(out)
+                eval_comprehension(var, items, filter.as_deref(), map.as_deref(), row, env)?
             }
             _ => Value::Null,
         },
@@ -306,27 +227,7 @@ pub fn eval_neutral_in(expr: &Expr, row: &Row, env: &Declared<'_>) -> Result<Val
             list,
             predicate,
         } => match eval_neutral_in(list, row, env)? {
-            Value::Array(items) => {
-                let total = items.len();
-                let mut scratch = row.clone();
-                let mut true_count = 0usize;
-                for item in items {
-                    scratch.insert(var.clone(), item);
-                    if matches!(
-                        eval_neutral_in(predicate, &scratch, env)?,
-                        Value::Bool(true)
-                    ) {
-                        true_count += 1;
-                    }
-                }
-                let result = match kind {
-                    Quantifier::All => true_count == total,
-                    Quantifier::Any => true_count > 0,
-                    Quantifier::None => true_count == 0,
-                    Quantifier::Single => true_count == 1,
-                };
-                Value::Bool(result)
-            }
+            Value::Array(items) => eval_quantifier(*kind, var, items, predicate, row, env)?,
             _ => Value::Null,
         },
         Expr::Reduce {
@@ -359,6 +260,152 @@ pub fn eval_neutral_in(expr: &Expr, row: &Row, env: &Declared<'_>) -> Result<Val
         Expr::PatternComprehension { .. } => Value::Null,
         Expr::Star => Value::Null,
     })
+}
+
+/// The map `base { .prop, alias: expr }` projects.
+fn eval_map_projection(
+    base: &Expr,
+    items: &[MapProjItem],
+    row: &Row,
+    env: &Declared<'_>,
+) -> Result<Value, EvalError> {
+    let mut map = std::collections::BTreeMap::new();
+    for item in items {
+        match item {
+            MapProjItem::Property(prop) => {
+                map.insert(prop.clone(), eval_property(base, prop, row, env)?);
+            }
+            MapProjItem::Computed(alias, value_expr) => {
+                map.insert(alias.clone(), eval_neutral_in(value_expr, row, env)?);
+            }
+        }
+    }
+    Ok(Value::Map(map))
+}
+
+/// Whether `value` is of the type a statement names, in any case. A name no
+/// type has matches nothing.
+fn is_of_type(value: &Value, type_name: &str) -> bool {
+    match type_name.to_ascii_uppercase().as_str() {
+        "INTEGER" | "INT" => matches!(value, Value::Int(_)),
+        "FLOAT" => matches!(value, Value::Float(_)),
+        "NUMBER" => matches!(value, Value::Int(_) | Value::Float(_)),
+        "STRING" => matches!(value, Value::String(_)),
+        "BOOLEAN" | "BOOL" => matches!(value, Value::Bool(_)),
+        "NULL" | "NOTHING" => matches!(value, Value::Null),
+        "LIST" => matches!(value, Value::Array(_)),
+        "MAP" => matches!(value, Value::Map(_) | Value::Document(_)),
+        _ => false,
+    }
+}
+
+/// Whether `text` matches `pattern` under `op`. A regular expression covers
+/// the whole text, and one that does not parse matches nothing.
+fn string_matches(text: &str, op: StrOp, pattern: &str) -> bool {
+    match op {
+        StrOp::StartsWith => text.starts_with(pattern),
+        StrOp::EndsWith => text.ends_with(pattern),
+        StrOp::Contains => text.contains(pattern),
+        StrOp::Regex => regex::Regex::new(&format!("^(?:{pattern})$"))
+            .map(|re| re.is_match(text))
+            .unwrap_or(false),
+    }
+}
+
+/// `base[index]`: a list's element, counted from the end when `index` is
+/// negative, or a map's entry. NULL when there is none.
+fn element_at(base: &Value, index: &Value) -> Value {
+    match (base, index) {
+        (Value::Array(arr), Value::Int(i)) => {
+            let len = arr.len() as i64;
+            let real_idx = if *i < 0 { len + i } else { *i };
+            if real_idx >= 0 && real_idx < len {
+                arr[real_idx as usize].clone()
+            } else {
+                Value::Null
+            }
+        }
+        (Value::Map(map), Value::String(key)) => map.get(key).cloned().unwrap_or(Value::Null),
+        _ => Value::Null,
+    }
+}
+
+/// Where a slice's `bound` falls in a list of `len`, a negative one counted
+/// from the end; `default` when it is absent or not an integer.
+fn slice_bound(
+    bound: Option<&Expr>,
+    default: i64,
+    len: i64,
+    row: &Row,
+    env: &Declared<'_>,
+) -> Result<i64, EvalError> {
+    let Some(bound) = bound else {
+        return Ok(default);
+    };
+    Ok(match eval_neutral_in(bound, row, env)? {
+        Value::Int(i) => {
+            let idx = if i < 0 { len + i } else { i };
+            idx.clamp(0, len)
+        }
+        _ => default,
+    })
+}
+
+/// `[var IN items WHERE filter | map]`: the items `filter` keeps, each as
+/// `map` makes it.
+fn eval_comprehension(
+    var: &str,
+    items: Vec<Value>,
+    filter: Option<&Expr>,
+    map: Option<&Expr>,
+    row: &Row,
+    env: &Declared<'_>,
+) -> Result<Value, EvalError> {
+    let mut scratch = row.clone();
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        scratch.insert(var.to_owned(), item.clone());
+        let keep = match filter {
+            Some(p) => matches!(eval_neutral_in(p, &scratch, env)?, Value::Bool(true)),
+            None => true,
+        };
+        if keep {
+            out.push(match map {
+                Some(m) => eval_neutral_in(m, &scratch, env)?,
+                None => item,
+            });
+        }
+    }
+    Ok(Value::Array(out))
+}
+
+/// `all/any/none/single(var IN items WHERE predicate)`.
+fn eval_quantifier(
+    kind: Quantifier,
+    var: &str,
+    items: Vec<Value>,
+    predicate: &Expr,
+    row: &Row,
+    env: &Declared<'_>,
+) -> Result<Value, EvalError> {
+    let total = items.len();
+    let mut scratch = row.clone();
+    let mut true_count = 0usize;
+    for item in items {
+        scratch.insert(var.to_owned(), item);
+        if matches!(
+            eval_neutral_in(predicate, &scratch, env)?,
+            Value::Bool(true)
+        ) {
+            true_count += 1;
+        }
+    }
+    Ok(Value::Bool(match kind {
+        Quantifier::All => true_count == total,
+        Quantifier::Any => true_count > 0,
+        Quantifier::None => true_count == 0,
+        Quantifier::Single => true_count == 1,
+    }))
 }
 
 /// Property access `base.key`, mirroring the cypher evaluator: collect the full

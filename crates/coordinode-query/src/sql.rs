@@ -22,6 +22,7 @@ use sqlparser::parser::Parser;
 use sqlparser::tokenizer::{Token, Tokenizer};
 
 use core::fmt::Write;
+use core::iter::Peekable;
 
 use coordinode_core::graph::types::{Value, VectorConsistencyMode};
 use coordinode_core::txn::read_consistency::ReadConsistencyMode;
@@ -202,101 +203,117 @@ fn namespace_statement(text: &str) -> Result<Option<(LogicalOp, String)>, Fronte
         .iter()
         .filter(|t| !matches!(t, Token::Whitespace(_)))
         .peekable();
-    let keyword = |token: Option<&&Token>, word: &str| matches!(token, Some(Token::Word(w)) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case(word));
     let verb = match words.next() {
         Some(Token::Word(w)) if w.quote_style.is_none() => w.value.to_ascii_uppercase(),
         _ => return Ok(None),
     };
+    let object = match verb.as_str() {
+        "SHOW" => "NAMESPACES",
+        "CREATE" | "DROP" | "ALTER" => "NAMESPACE",
+        _ => return Ok(None),
+    };
+    if !is_keyword(words.peek(), object) {
+        return Ok(None);
+    }
+    words.next();
     match verb.as_str() {
-        "SHOW" => {
-            if !keyword(words.peek(), "NAMESPACES") {
-                return Ok(None);
-            }
-            words.next();
+        "CREATE" => create_namespace(&mut words),
+        "DROP" => drop_namespace(&mut words),
+        "ALTER" => alter_namespace(&mut words),
+        _ => {
             end_of_statement(&mut words)?;
-            Ok(Some((
-                LogicalOp::ShowNamespaces,
-                "SHOW NAMESPACES".to_owned(),
-            )))
+            Ok((LogicalOp::ShowNamespaces, "SHOW NAMESPACES".to_owned()))
         }
-        "CREATE" | "DROP" => {
-            if !keyword(words.peek(), "NAMESPACE") {
-                return Ok(None);
-            }
-            words.next();
-            let create = verb == "CREATE";
-            let mut guard = false;
-            if keyword(words.peek(), "IF") {
-                words.next();
-                if create && !keyword(words.next().as_ref(), "NOT") {
-                    return Err(unsupported("CREATE NAMESPACE IF without NOT EXISTS"));
-                }
-                if !keyword(words.next().as_ref(), "EXISTS") {
-                    return Err(unsupported("NAMESPACE IF without EXISTS"));
-                }
-                guard = true;
-            }
-            let name = match words.next() {
-                Some(Token::Word(w)) => w.value.clone(),
-                _ => return Err(unsupported(&format!("{verb} NAMESPACE without a name"))),
-            };
-            let storage = if create && keyword(words.peek(), "WITH") {
-                words.next();
-                storage_settings(&mut words)?
-            } else {
-                coordinode_core::namespace::NamespaceStorage::default()
-            };
-            end_of_statement(&mut words)?;
-            let guard_text = match (create, guard) {
-                (true, true) => "IF NOT EXISTS ",
-                (false, true) => "IF EXISTS ",
-                (_, false) => "",
-            };
-            let canonical = format!(
-                "{verb} NAMESPACE {guard_text}{name}{}",
-                storage_text(" WITH ", &storage)
-            );
-            let op = if create {
-                LogicalOp::CreateNamespace {
-                    name,
-                    if_not_exists: guard,
-                    storage,
-                }
-            } else {
-                LogicalOp::DropNamespace {
-                    name,
-                    if_exists: guard,
-                }
-            };
-            Ok(Some((op, canonical)))
+    }
+    .map(Some)
+}
+
+/// Whether `token` is the unquoted word `word`, in any case.
+fn is_keyword(token: Option<&&Token>, word: &str) -> bool {
+    matches!(token, Some(Token::Word(w)) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case(word))
+}
+
+/// The rest of `CREATE NAMESPACE [IF NOT EXISTS] name [WITH (...)]`, and the
+/// statement as it is spelled.
+fn create_namespace<'a>(
+    words: &mut Peekable<impl Iterator<Item = &'a Token>>,
+) -> Result<(LogicalOp, String), FrontendError> {
+    let if_not_exists = is_keyword(words.peek(), "IF");
+    if if_not_exists {
+        words.next();
+        if !is_keyword(words.next().as_ref(), "NOT") {
+            return Err(unsupported("CREATE NAMESPACE IF without NOT EXISTS"));
         }
-        // ALTER NAMESPACE name SET STORAGE (...); any other ALTER is the
-        // parser's.
-        "ALTER" => {
-            if !keyword(words.peek(), "NAMESPACE") {
-                return Ok(None);
-            }
-            words.next();
-            let name = match words.next() {
-                Some(Token::Word(w)) => w.value.clone(),
-                _ => return Err(unsupported("ALTER NAMESPACE without a name")),
-            };
-            if !keyword(words.next().as_ref(), "SET") || !keyword(words.next().as_ref(), "STORAGE")
-            {
-                return Err(unsupported("ALTER NAMESPACE other than SET STORAGE"));
-            }
-            let change = storage_settings(&mut words)?;
-            end_of_statement(&mut words)?;
-            let canonical = format!(
-                "ALTER NAMESPACE {name} SET STORAGE{}",
-                storage_text(" ", &change)
-            );
-            Ok(Some((
-                LogicalOp::SetNamespaceStorage { name, change },
-                canonical,
-            )))
+        if !is_keyword(words.next().as_ref(), "EXISTS") {
+            return Err(unsupported("NAMESPACE IF without EXISTS"));
         }
-        _ => Ok(None),
+    }
+    let name = namespace_name(words, "CREATE")?;
+    let storage = if is_keyword(words.peek(), "WITH") {
+        words.next();
+        storage_settings(words)?
+    } else {
+        coordinode_core::namespace::NamespaceStorage::default()
+    };
+    end_of_statement(words)?;
+    let guard = if if_not_exists { "IF NOT EXISTS " } else { "" };
+    let canonical = format!(
+        "CREATE NAMESPACE {guard}{name}{}",
+        storage_text(" WITH ", &storage)
+    );
+    let op = LogicalOp::CreateNamespace {
+        name,
+        if_not_exists,
+        storage,
+    };
+    Ok((op, canonical))
+}
+
+/// The rest of `DROP NAMESPACE [IF EXISTS] name`, and the statement as it is
+/// spelled.
+fn drop_namespace<'a>(
+    words: &mut Peekable<impl Iterator<Item = &'a Token>>,
+) -> Result<(LogicalOp, String), FrontendError> {
+    let if_exists = is_keyword(words.peek(), "IF");
+    if if_exists {
+        words.next();
+        if !is_keyword(words.next().as_ref(), "EXISTS") {
+            return Err(unsupported("NAMESPACE IF without EXISTS"));
+        }
+    }
+    let name = namespace_name(words, "DROP")?;
+    end_of_statement(words)?;
+    let guard = if if_exists { "IF EXISTS " } else { "" };
+    let canonical = format!("DROP NAMESPACE {guard}{name}");
+    Ok((LogicalOp::DropNamespace { name, if_exists }, canonical))
+}
+
+/// The rest of `ALTER NAMESPACE name SET STORAGE (...)`, and the statement as
+/// it is spelled.
+fn alter_namespace<'a>(
+    words: &mut Peekable<impl Iterator<Item = &'a Token>>,
+) -> Result<(LogicalOp, String), FrontendError> {
+    let name = namespace_name(words, "ALTER")?;
+    if !is_keyword(words.next().as_ref(), "SET") || !is_keyword(words.next().as_ref(), "STORAGE") {
+        return Err(unsupported("ALTER NAMESPACE other than SET STORAGE"));
+    }
+    let change = storage_settings(words)?;
+    end_of_statement(words)?;
+    let canonical = format!(
+        "ALTER NAMESPACE {name} SET STORAGE{}",
+        storage_text(" ", &change)
+    );
+    Ok((LogicalOp::SetNamespaceStorage { name, change }, canonical))
+}
+
+/// The name a namespace statement of `verb` gives next.
+fn namespace_name<'a>(
+    words: &mut impl Iterator<Item = &'a Token>,
+    verb: &str,
+) -> Result<String, FrontendError> {
+    match words.next() {
+        Some(Token::Word(w)) => Ok(w.value.clone()),
+        _ => Err(unsupported(&format!("{verb} NAMESPACE without a name"))),
     }
 }
 

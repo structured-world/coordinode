@@ -5,7 +5,7 @@
 //! (`dispatch_scalar_function`), and the score-requirement analysis used by
 //! the Project / Sort executor guards.
 
-use coordinode_core::graph::types::Value;
+use coordinode_core::graph::types::{GeoValue, Value};
 use coordinode_vector::hnsw::VectorDomainError;
 
 use super::row::Row;
@@ -503,229 +503,41 @@ fn eval_scalar_function(
             .into_iter()
             .find(|v| !v.is_null())
             .unwrap_or(Value::Null),
-        ScalarFn::ToString => match args.first() {
-            Some(Value::Int(n)) => Value::String(n.to_string()),
-            Some(Value::Float(f)) => Value::String(f.to_string()),
-            Some(Value::Bool(b)) => Value::String(b.to_string()),
-            Some(Value::String(s)) => Value::String(s.clone()),
-            _ => Value::Null,
-        },
-        // size(s) counts Unicode characters, size(list) elements.
-        ScalarFn::Size => match args.first() {
-            Some(Value::String(s)) => Value::Int(s.chars().count() as i64),
-            Some(Value::Array(a)) => Value::Int(a.len() as i64),
-            _ => Value::Null,
-        },
-        // length(p) → number of relationships in a path.
-        ScalarFn::Length => match args.first() {
-            Some(Value::Path(p)) => Value::Int(p.rels.len() as i64),
-            _ => Value::Null,
-        },
-        // nodes(p) → ordered list of node ids along the path.
-        ScalarFn::Nodes => match args.first() {
-            Some(Value::Path(p)) => {
-                Value::Array(p.nodes.iter().map(|n| Value::Int(*n as i64)).collect())
-            }
-            _ => Value::Null,
-        },
-        // relationships(p) → ordered list of relationships, each a map of
-        // {type, source, target}. A first-class relationship value can replace
-        // the map once the path model carries relationship ids and properties.
-        ScalarFn::Relationships => match evaluated.first() {
-            Some(Value::Path(p)) => Value::Array(
-                p.rels
-                    .iter()
-                    .map(|r| {
-                        let mut m: std::collections::BTreeMap<String, Value> =
-                            std::collections::BTreeMap::new();
-                        m.insert("type".to_string(), Value::String(r.edge_type.clone()));
-                        m.insert("source".to_string(), Value::Int(r.source as i64));
-                        m.insert("target".to_string(), Value::Int(r.target as i64));
-                        Value::Map(m)
-                    })
-                    .collect(),
-            ),
-            _ => Value::Null,
-        },
-        ScalarFn::Type => {
-            // type(r) → relationship type string.
-            // The executor stores edge type as `r.__type__` in the row.
-            // Extract the variable name from the first argument, then look up
-            // `<variable>.__type__` in the row.
-            if let Some(var) = first_arg_var {
-                let key = format!("{var}.__type__");
-                row.get(&key).cloned().unwrap_or(Value::Null)
-            } else {
-                Value::Null
-            }
-        }
-        ScalarFn::ElementId => {
-            // elementId(n) → 13-character Crockford base32 string derived
-            // bijectively from the node's u64 NodeId. The variable binds to
-            // Value::Int (the raw NodeId) for node patterns; for edge
-            // patterns it returns NULL (edges are addressed by `(src, tgt)`
-            // pairs in our model, not by a single id).
-            if let Some(var) = first_arg_var {
-                match row.get(var) {
-                    Some(Value::Int(raw)) => {
-                        let node_id = coordinode_core::graph::node::NodeId::from_raw(*raw as u64);
-                        Value::String(node_id.to_element_id())
-                    }
-                    _ => Value::Null,
-                }
-            } else {
-                Value::Null
-            }
-        }
-        ScalarFn::Id => {
-            // id(n) → raw NodeId u64 (deprecated; prefer elementId).
-            // Kept for Neo4j v4 driver compatibility.
-            if let Some(var) = first_arg_var {
-                match row.get(var) {
-                    Some(Value::Int(raw)) => Value::Int(*raw),
-                    _ => Value::Null,
-                }
-            } else {
-                Value::Null
-            }
-        }
-        ScalarFn::Labels => {
-            // labels(n) → every label of the node. The executor binds a
-            // multi-label node's labels as `n.__labels__` and every node's
-            // primary label as `n.__label__`.
-            if let Some(var) = first_arg_var {
-                if let Some(all @ Value::Array(_)) = row.get(&format!("{var}.__labels__")) {
-                    all.clone()
-                } else {
-                    match row.get(&format!("{var}.__label__")) {
-                        Some(Value::String(l)) => Value::Array(vec![Value::String(l.clone())]),
-                        _ => Value::Array(vec![]),
-                    }
-                }
-            } else {
-                Value::Array(vec![])
-            }
-        }
-        // startNode(r) / endNode(r) → the relationship's source / target node id.
-        // Relationship variables bind `<var>.__src__` / `<var>.__tgt__` in the
-        // row (Value::Int node ids); we return the id, matching how `id()`
-        // surfaces nodes as integers in this model.
-        ScalarFn::StartNode => match first_arg_var {
-            Some(var) => row
-                .get(&format!("{var}.__src__"))
-                .cloned()
-                .unwrap_or(Value::Null),
-            _ => Value::Null,
-        },
-        ScalarFn::EndNode => match first_arg_var {
-            Some(var) => row
-                .get(&format!("{var}.__tgt__"))
-                .cloned()
-                .unwrap_or(Value::Null),
-            _ => Value::Null,
-        },
-        // properties(x) → a map of the entity's user properties. Collects the
-        // row's `<var>.<prop>` columns, skipping internal `__…__` markers
-        // (label, type, src/tgt). Returns NULL when the argument is not a bound
-        // variable.
-        ScalarFn::Properties => match first_arg_var {
-            Some(var) => {
-                let prefix = format!("{var}.");
-                let mut map: std::collections::BTreeMap<String, Value> =
-                    std::collections::BTreeMap::new();
-                for (k, v) in row {
-                    if let Some(rest) = k.strip_prefix(&prefix)
-                        && !rest.starts_with("__")
-                    {
-                        map.insert(rest.to_string(), v.clone());
-                    }
-                }
-                Value::Map(map)
-            }
-            _ => Value::Null,
-        },
-        // keys(x) → the property keys of a node / relationship variable, or the
-        // keys of a map value. For a bound variable, collects `<var>.<prop>`
-        // columns (skipping internal `__…__` markers); falls back to the keys
-        // of a map-valued argument.
-        ScalarFn::Keys => {
-            let from_prefix = if let Some(var) = first_arg_var {
-                let prefix = format!("{var}.");
-                let ks: Vec<Value> = row
-                    .keys()
-                    .filter_map(|k| k.strip_prefix(&prefix))
-                    .filter(|rest| !rest.starts_with("__"))
-                    .map(|rest| Value::String(rest.to_string()))
-                    .collect();
-                (!ks.is_empty()).then_some(ks)
-            } else {
-                None
-            };
-            match from_prefix {
-                Some(ks) => Value::Array(ks),
-                None => match evaluated.first() {
-                    Some(Value::Map(m)) => {
-                        Value::Array(m.keys().map(|k| Value::String(k.clone())).collect())
-                    }
-                    _ => Value::Null,
-                },
-            }
-        }
-        // nullIf(v1, v2) → NULL if v1 == v2, otherwise v1.
-        ScalarFn::NullIf => match (evaluated.first(), evaluated.get(1)) {
-            (Some(a), Some(b)) if a == b => Value::Null,
-            (Some(a), _) => a.clone(),
-            _ => Value::Null,
-        },
-        // timestamp() → milliseconds since the Unix epoch (Cypher returns an
-        // integer; `now()` above returns microseconds as a Timestamp value).
-        ScalarFn::Timestamp => Value::Int(
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis() as i64)
-                .unwrap_or(0),
-        ),
+        ScalarFn::ToString => to_string(args.first()),
+        ScalarFn::Size => size(args.first()),
+        ScalarFn::Length => path_length(args.first()),
+        ScalarFn::Nodes => path_nodes(args.first()),
+        ScalarFn::Relationships => path_relationships(args.first()),
+        // type(r) → relationship type string.
+        ScalarFn::Type => variable_column(first_arg_var, "__type__", row),
+        // elementId(n) → 13-character Crockford base32 string derived
+        // bijectively from the node's u64 NodeId; NULL for an edge, which is
+        // addressed by its `(src, tgt)` pair and not by a single id.
+        ScalarFn::ElementId => bound_node_id(first_arg_var, row).map_or(Value::Null, |raw| {
+            let node_id = coordinode_core::graph::node::NodeId::from_raw(raw as u64);
+            Value::String(node_id.to_element_id())
+        }),
+        // id(n) → raw NodeId u64 (deprecated; prefer elementId).
+        // Kept for Neo4j v4 driver compatibility.
+        ScalarFn::Id => bound_node_id(first_arg_var, row).map_or(Value::Null, Value::Int),
+        ScalarFn::Labels => Value::Array(labels(first_arg_var, row)),
+        // startNode(r) / endNode(r) → the relationship's source / target node
+        // id, matching how `id()` surfaces nodes as integers in this model.
+        ScalarFn::StartNode => variable_column(first_arg_var, "__src__", row),
+        ScalarFn::EndNode => variable_column(first_arg_var, "__tgt__", row),
+        ScalarFn::Properties => properties(first_arg_var, row),
+        ScalarFn::Keys => keys(first_arg_var, args.first(), row),
+        ScalarFn::NullIf => null_if(args),
+        // timestamp() → milliseconds since the Unix epoch as an integer, where
+        // now() gives microseconds as a Timestamp value.
+        ScalarFn::Timestamp => Value::Int(since_epoch().as_millis() as i64),
+        ScalarFn::Now => Value::Timestamp(since_epoch().as_micros() as i64),
         // randomUUID() → a random version-4 UUID string.
         ScalarFn::RandomUuid => Value::String(random_uuid_v4()),
         // valueType(v) → the Cypher type name of the value.
-        ScalarFn::ValueType => Value::String(cypher_value_type(evaluated.first())),
-        // temporal_active_at(r, t) → bool
-        // True iff the temporal edge `r` was active at time `t` (epoch
-        // microseconds), i.e. `r.valid_from <= t AND (r.valid_to IS NULL OR
-        // r.valid_to > t)`.
-        ScalarFn::TemporalActiveAt => Value::Bool(
-            match (
-                temporal_bounds(first_arg_var, row),
-                epoch_time(evaluated.get(1)),
-            ) {
-                (Some((vf, vt)), Some(t)) => vf <= t && vt.is_none_or(|to| to > t),
-                _ => false,
-            },
-        ),
-        // temporal_overlaps(r, t_start, t_end) → bool
-        // True iff the temporal edge's validity interval overlaps `[t_start, t_end)`,
-        // i.e. `r.valid_from < t_end AND (r.valid_to IS NULL OR r.valid_to > t_start)`.
-        ScalarFn::TemporalOverlaps => Value::Bool(
-            match (
-                temporal_bounds(first_arg_var, row),
-                epoch_time(evaluated.get(1)),
-                epoch_time(evaluated.get(2)),
-            ) {
-                (Some((vf, vt)), Some(t_start), Some(t_end)) => {
-                    vf < t_end && vt.is_none_or(|to| to > t_start)
-                }
-                _ => false,
-            },
-        ),
-        ScalarFn::Now => {
-            // Return current timestamp in microseconds
-            Value::Timestamp(
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_micros() as i64)
-                    .unwrap_or(0),
-            )
-        }
+        ScalarFn::ValueType => Value::String(cypher_value_type(args.first())),
+        ScalarFn::TemporalActiveAt => Value::Bool(temporal_active_at(first_arg_var, args, row)),
+        ScalarFn::TemporalOverlaps => Value::Bool(temporal_overlaps(first_arg_var, args, row)),
         // vector_distance (L2), vector_similarity (cosine), vector_dot,
         // vector_manhattan (L1): NULL for an argument that is not a vector, a
         // domain error for vectors the metric cannot evaluate (different
@@ -734,23 +546,7 @@ fn eval_scalar_function(
         | ScalarFn::VectorSimilarity
         | ScalarFn::VectorDot
         | ScalarFn::VectorManhattan => pairwise_vector_function(function, args)?,
-        // maxsim_score(doc_tokens, query_tokens) -> MaxSim (ColBERT-style)
-        // late-interaction score. Each argument is a multi-vector matrix
-        // (per-token f32 rows). Returns the sum over query tokens of the
-        // best dot-product against any doc token. Pre-normalise rows to
-        // unit L2 norm if you want cosine semantics. NULL when either side
-        // is not a matrix; a domain error for matrices it cannot score
-        // (empty, rows of different widths, non-finite components).
-        ScalarFn::MaxsimScore => {
-            let doc = coerce_to_multi_vector(evaluated.first());
-            let query = coerce_to_multi_vector(evaluated.get(1));
-            match (doc, query) {
-                (Some(doc), Some(query)) => {
-                    Value::Float(coordinode_vector::metrics::exact::maxsim(&doc, &query)?)
-                }
-                _ => Value::Null,
-            }
-        }
+        ScalarFn::MaxsimScore => maxsim_score(args)?,
         // text_score(field, query) → retrieves pre-computed BM25 score from __text_score__ column.
         // The score is stored by TextFilter executor during WHERE evaluation.
         ScalarFn::TextScore => {
@@ -759,75 +555,7 @@ fn eval_scalar_function(
                 .cloned()
                 .unwrap_or(Value::Float(0.0))
         }
-        // hybrid_score(node, query [, weights]) → opinionated blend of vector + text scores
-        // cached on the row by VectorFilter / TextFilter. Signature position args are
-        // currently unused (node and query are for semantics / future introspection);
-        // the third optional arg is a map of weights:
-        //   {vector: f32, text: f32}  — defaults 0.65 / 0.35
-        // Document-level scoring formula:
-        //   hybrid_score(c, q) = w_vec × vec_similarity(c, q) + w_bm25 × text_score(c, q)
-        // Vector normalization:
-        //   "vector_similarity" (cosine, already [0,1] or [-1,1]) → use raw value
-        //   "vector_distance"   (L2, lower is better)            → `1 - min(raw, 1)`
-        //   "vector_manhattan"  (L1)                             → `1 / (1 + raw)`
-        //   "vector_dot"        (unbounded)                      → use raw value (user-beware)
-        // Degenerate cases:
-        //   only vector cached, no text → returns the normalized vector score
-        //   only text cached, no vector → returns text_score
-        //   neither cached → caller error (caught by Project/Sort guards)
-        ScalarFn::HybridScore => {
-            let mut w_vec = 0.65_f64;
-            let mut w_text = 0.35_f64;
-            if let Some(Value::Map(weights)) = evaluated.get(2) {
-                if let Some(Value::Float(v)) = weights.get("vector") {
-                    w_vec = *v;
-                }
-                if let Some(Value::Float(v)) = weights.get("text") {
-                    w_text = *v;
-                }
-            }
-
-            let text_score = row.get("__text_score__").and_then(|v| {
-                if let Value::Float(f) = v {
-                    Some(*f)
-                } else {
-                    None
-                }
-            });
-            let raw_vec = row.get("__vector_score__").and_then(|v| {
-                if let Value::Float(f) = v {
-                    Some(*f)
-                } else {
-                    None
-                }
-            });
-            let vec_fn = row.get("__vector_function__").and_then(|v| {
-                if let Value::String(s) = v {
-                    Some(s.clone())
-                } else {
-                    None
-                }
-            });
-
-            let normalized_vec = match (raw_vec, vec_fn.as_deref()) {
-                (Some(raw), Some("vector_similarity")) => Some(raw),
-                (Some(raw), Some("vector_distance")) => Some(1.0 - raw.clamp(0.0, 1.0)),
-                (Some(raw), Some("vector_manhattan")) => Some(1.0 / (1.0 + raw)),
-                (Some(raw), Some("vector_dot")) => Some(raw),
-                _ => None,
-            };
-
-            match (normalized_vec, text_score) {
-                (Some(v), Some(t)) => Value::Float(w_vec * v + w_text * t),
-                (Some(v), None) => Value::Float(v),
-                (None, Some(t)) => Value::Float(t),
-                (None, None) => {
-                    // Neither score cached — degenerate. Project/Sort guard should
-                    // have caught this before we got here, but be defensive.
-                    Value::Null
-                }
-            }
-        }
+        ScalarFn::HybridScore => hybrid_score(args.get(2), row),
         // rrf_score([methods…], query) → Reciprocal Rank Fusion score computed
         // by the `RankFuse` planner operator and cached on the row under the
         // `__rrf_score__` column. When invoked here the value is a pure lookup —
@@ -841,228 +569,43 @@ fn eval_scalar_function(
         ScalarFn::DocScore => row.get("__doc_score__").cloned().unwrap_or(Value::Null),
         // text_match(field, query) → boolean. Used in WHERE clause.
         // When used in RETURN, checks if __text_score__ was set by TextFilter.
-        ScalarFn::TextMatch => {
-            if row.contains_key("__text_score__") {
-                Value::Bool(true)
-            } else {
-                Value::Bool(false)
-            }
-        }
+        ScalarFn::TextMatch => Value::Bool(row.contains_key("__text_score__")),
         // encrypted_match(field, token) → boolean. Used in WHERE clause.
         // When used in RETURN, the row has already been filtered by EncryptedFilter,
         // so if the row is present, it matched. Always returns true for surviving rows.
         ScalarFn::EncryptedMatch => Value::Bool(true),
         // Spatial functions
-        ScalarFn::Point => {
-            // point({latitude: X, longitude: Y}) → Geo(Point { lat, lon })
-            // Accepts a map literal with latitude/longitude keys.
-            match evaluated.first() {
-                Some(Value::Map(map)) => {
-                    let lat = map.get("latitude").and_then(|v| match v {
-                        Value::Float(f) => Some(*f),
-                        Value::Int(i) => Some(*i as f64),
-                        _ => None,
-                    });
-                    let lon = map.get("longitude").and_then(|v| match v {
-                        Value::Float(f) => Some(*f),
-                        Value::Int(i) => Some(*i as f64),
-                        _ => None,
-                    });
-                    match (lat, lon) {
-                        (Some(lat), Some(lon)) => {
-                            Value::Geo(coordinode_core::graph::types::GeoValue::Point { lat, lon })
-                        }
-                        _ => Value::Null,
-                    }
-                }
-                _ => Value::Null,
-            }
-        }
-        ScalarFn::PointDistance => {
-            // point.distance(point1, point2) → distance in meters (Haversine)
-            match (evaluated.first(), evaluated.get(1)) {
-                (
-                    Some(Value::Geo(coordinode_core::graph::types::GeoValue::Point {
-                        lat: lat1,
-                        lon: lon1,
-                    })),
-                    Some(Value::Geo(coordinode_core::graph::types::GeoValue::Point {
-                        lat: lat2,
-                        lon: lon2,
-                    })),
-                ) => Value::Float(haversine_distance(*lat1, *lon1, *lat2, *lon2)),
-                _ => Value::Null,
-            }
-        }
+        ScalarFn::Point => point(args.first()),
+        ScalarFn::PointDistance => point_distance(args),
         // List functions. `head` / `last` of an empty list are NULL; `tail` of
         // an empty list is the empty list.
-        ScalarFn::Head => match args.first() {
-            Some(Value::Array(a)) => a.first().cloned().unwrap_or(Value::Null),
-            _ => Value::Null,
-        },
-        ScalarFn::Last => match args.first() {
-            Some(Value::Array(a)) => a.last().cloned().unwrap_or(Value::Null),
-            _ => Value::Null,
-        },
-        ScalarFn::Tail => match args.first() {
-            Some(Value::Array(a)) => Value::Array(a.iter().skip(1).cloned().collect()),
-            _ => Value::Null,
-        },
-        ScalarFn::IsEmpty => match args.first() {
-            Some(Value::Array(a)) => Value::Bool(a.is_empty()),
-            Some(Value::String(s)) => Value::Bool(s.is_empty()),
-            Some(Value::Map(m)) => Value::Bool(m.is_empty()),
-            _ => Value::Null,
-        },
-        // range(start, end [, step]) — inclusive both ends; step defaults to 1.
-        // A zero step has no answer (NULL); stepping past i64 ends the range.
-        ScalarFn::Range => match (arg_int(args.first()), arg_int(args.get(1))) {
-            (Some(start), Some(end)) => match arg_int(args.get(2)).unwrap_or(1) {
-                0 => Value::Null,
-                step => {
-                    let mut out = Vec::new();
-                    let mut i = start;
-                    while (step > 0 && i <= end) || (step < 0 && i >= end) {
-                        out.push(Value::Int(i));
-                        match i.checked_add(step) {
-                            Some(next) => i = next,
-                            None => break,
-                        }
-                    }
-                    Value::Array(out)
-                }
-            },
-            _ => Value::Null,
-        },
+        ScalarFn::Head => list_fn(args, |a| a.first().cloned().unwrap_or(Value::Null)),
+        ScalarFn::Last => list_fn(args, |a| a.last().cloned().unwrap_or(Value::Null)),
+        ScalarFn::Tail => list_fn(args, |a| Value::Array(a.iter().skip(1).cloned().collect())),
+        ScalarFn::IsEmpty => is_empty(args.first()),
+        ScalarFn::Range => range(args),
         // String functions. Any string function applied to NULL returns NULL.
         // Length and index arithmetic counts Unicode scalar values, not bytes,
         // so multi-byte input never splits inside a codepoint.
-        ScalarFn::ToLower => match args.first() {
-            Some(Value::String(s)) => Value::String(s.to_lowercase()),
-            _ => Value::Null,
-        },
-        ScalarFn::ToUpper => match args.first() {
-            Some(Value::String(s)) => Value::String(s.to_uppercase()),
-            _ => Value::Null,
-        },
-        ScalarFn::Trim => match args.first() {
-            Some(Value::String(s)) => Value::String(s.trim().to_string()),
-            _ => Value::Null,
-        },
-        ScalarFn::LTrim => match args.first() {
-            Some(Value::String(s)) => Value::String(s.trim_start().to_string()),
-            _ => Value::Null,
-        },
-        ScalarFn::RTrim => match args.first() {
-            Some(Value::String(s)) => Value::String(s.trim_end().to_string()),
-            _ => Value::Null,
-        },
-        // left(s, len): leftmost `len` Unicode chars. Negative len → NULL
-        // (Neo4j raises; we follow the project's no-panic NULL contract).
-        ScalarFn::Left => match (arg_str(args.first()), arg_int(args.get(1))) {
-            (Some(s), Some(len)) if len >= 0 => {
-                Value::String(s.chars().take(len as usize).collect())
-            }
-            _ => Value::Null,
-        },
-        // right(s, len): rightmost `len` Unicode chars; a len past the end
-        // returns the whole string, hence the clamp at zero chars skipped.
-        ScalarFn::Right => match (arg_str(args.first()), arg_int(args.get(1))) {
-            (Some(s), Some(len)) if len >= 0 => {
-                let total = s.chars().count();
-                let skip = total.saturating_sub(len as usize);
-                Value::String(s.chars().skip(skip).collect())
-            }
-            _ => Value::Null,
-        },
-        // substring(s, start[, len]): 0-indexed start in Unicode chars; omitted
-        // len → to end. Out-of-range start → empty string (Neo4j behaviour).
-        ScalarFn::Substring => match (arg_str(args.first()), arg_int(args.get(1))) {
-            (Some(s), Some(start)) if start >= 0 => {
-                let chars = s.chars().skip(start as usize);
-                match arg_int(args.get(2)) {
-                    Some(len) if len >= 0 => Value::String(chars.take(len as usize).collect()),
-                    Some(_) => Value::Null, // negative length
-                    None => Value::String(chars.collect()),
-                }
-            }
-            _ => Value::Null,
-        },
-        // replace(original, search, replacement): replace every occurrence.
-        ScalarFn::Replace => match (
-            arg_str(args.first()),
-            arg_str(args.get(1)),
-            arg_str(args.get(2)),
-        ) {
-            (Some(s), Some(search), Some(rep)) => Value::String(s.replace(search, rep)),
-            _ => Value::Null,
-        },
-        // reverse(x): reverse a string (by Unicode chars) or a list.
-        ScalarFn::Reverse => match args.first() {
-            Some(Value::String(s)) => Value::String(s.chars().rev().collect()),
-            Some(Value::Array(a)) => Value::Array(a.iter().rev().cloned().collect()),
-            _ => Value::Null,
-        },
-        // split(original, delimiter): returns a list of substrings. The
-        // delimiter may be a single string or a list of strings (split on any).
-        ScalarFn::Split => match (arg_str(args.first()), args.get(1)) {
-            (Some(s), Some(Value::String(delim))) => {
-                Value::Array(split_on(s, std::slice::from_ref(delim)))
-            }
-            (Some(s), Some(Value::Array(delims))) => {
-                let ds: Vec<String> = delims
-                    .iter()
-                    .filter_map(|d| match d {
-                        Value::String(d) => Some(d.clone()),
-                        _ => None,
-                    })
-                    .collect();
-                Value::Array(split_on(s, &ds))
-            }
-            _ => Value::Null,
-        },
-        ScalarFn::CharLength => match args.first() {
-            Some(Value::String(s)) => Value::Int(s.chars().count() as i64),
-            _ => Value::Null,
-        },
-        // toStringOrNull(v): like toString but yields NULL for unconvertible
-        // input instead of raising.
-        ScalarFn::ToStringOrNull => match args.first() {
-            Some(Value::String(s)) => Value::String(s.clone()),
-            Some(Value::Int(n)) => Value::String(n.to_string()),
-            Some(Value::Float(f)) => Value::String(f.to_string()),
-            Some(Value::Bool(b)) => Value::String(b.to_string()),
-            _ => Value::Null,
-        },
-        // toStringList(list): convert each element via toString semantics;
-        // unconvertible elements become NULL entries (Neo4j: toStringOrNull
-        // per element).
-        ScalarFn::ToStringList => match args.first() {
-            Some(Value::Array(items)) => Value::Array(
-                items
-                    .iter()
-                    .map(|v| match v {
-                        Value::String(s) => Value::String(s.clone()),
-                        Value::Int(n) => Value::String(n.to_string()),
-                        Value::Float(f) => Value::String(f.to_string()),
-                        Value::Bool(b) => Value::String(b.to_string()),
-                        _ => Value::Null,
-                    })
-                    .collect(),
-            ),
-            _ => Value::Null,
-        },
-        // normalize(s[, form]): Unicode normalization, default NFC.
-        ScalarFn::Normalize => match args.first() {
-            Some(Value::String(s)) => {
-                let form = match args.get(1) {
-                    Some(Value::String(f)) => f.to_uppercase(),
-                    _ => "NFC".to_string(),
-                };
-                normalize_unicode(s, &form).map_or(Value::Null, Value::String)
-            }
-            _ => Value::Null,
-        },
+        ScalarFn::ToLower => string_fn(args, str::to_lowercase),
+        ScalarFn::ToUpper => string_fn(args, str::to_uppercase),
+        ScalarFn::Trim => string_fn(args, |s| s.trim().to_string()),
+        ScalarFn::LTrim => string_fn(args, |s| s.trim_start().to_string()),
+        ScalarFn::RTrim => string_fn(args, |s| s.trim_end().to_string()),
+        ScalarFn::Left => left(args),
+        ScalarFn::Right => right(args),
+        ScalarFn::Substring => substring(args),
+        ScalarFn::Replace => replace(args),
+        ScalarFn::Reverse => reverse(args.first()),
+        ScalarFn::Split => split(args),
+        ScalarFn::CharLength => {
+            arg_str(args.first()).map_or(Value::Null, |s| Value::Int(s.chars().count() as i64))
+        }
+        // toStringOrNull(v): NULL for what does not convert, which is how
+        // toString answers here too.
+        ScalarFn::ToStringOrNull => to_string(args.first()),
+        ScalarFn::ToStringList => map_list(args.first(), |v| to_string(Some(v))),
+        ScalarFn::Normalize => normalize(args),
         // Math functions. Applied to NULL or a non-numeric value they return
         // NULL. `ceil` / `floor` / `round` / `sqrt` / `exp` / `log` / `log10`
         // return a Float as Neo4j does; `abs` keeps Int vs Float; `sign`
@@ -1070,36 +613,17 @@ fn eval_scalar_function(
         ScalarFn::Pi => Value::Float(std::f64::consts::PI),
         ScalarFn::E => Value::Float(std::f64::consts::E),
         ScalarFn::Rand => Value::Float(rand::random::<f64>()),
-        ScalarFn::Abs => match args.first() {
-            Some(Value::Int(n)) => Value::Int(n.abs()),
-            Some(Value::Float(f)) => Value::Float(f.abs()),
-            _ => Value::Null,
-        },
+        ScalarFn::Abs => abs(args.first()),
         ScalarFn::Ceil => float_fn(args, f64::ceil),
         ScalarFn::Floor => float_fn(args, f64::floor),
         // Round half away from zero (Neo4j default), returning a Float.
         ScalarFn::Round => float_fn(args, f64::round),
-        ScalarFn::Sign => match args.first() {
-            Some(Value::Int(n)) => Value::Int(n.signum()),
-            Some(Value::Float(f)) => Value::Int(if *f > 0.0 {
-                1
-            } else if *f < 0.0 {
-                -1
-            } else {
-                0
-            }),
-            _ => Value::Null,
-        },
+        ScalarFn::Sign => sign(args.first()),
         ScalarFn::Sqrt => float_fn(args, f64::sqrt),
         ScalarFn::Exp => float_fn(args, f64::exp),
         ScalarFn::Log => float_fn(args, f64::ln),
         ScalarFn::Log10 => float_fn(args, f64::log10),
-        ScalarFn::IsNaN => match args.first() {
-            Some(Value::Float(f)) => Value::Bool(f.is_nan()),
-            // Integers are never NaN; a present non-float numeric is `false`.
-            Some(Value::Int(_)) => Value::Bool(false),
-            _ => Value::Null,
-        },
+        ScalarFn::IsNaN => is_nan(args.first()),
         ScalarFn::ToInteger => to_integer(args.first()),
         ScalarFn::ToFloat => to_float(args.first()),
         ScalarFn::ToBoolean => to_boolean(args.first()),
@@ -1156,6 +680,420 @@ fn arg_f64(v: Option<&Value>) -> Option<f64> {
 /// Apply a float function to the first argument; NULL unless it is numeric.
 fn float_fn(args: &[Value], f: impl Fn(f64) -> f64) -> Value {
     arg_f64(args.first()).map_or(Value::Null, |x| Value::Float(f(x)))
+}
+
+/// Apply a string function to the first argument; NULL unless it is a string.
+fn string_fn(args: &[Value], f: impl Fn(&str) -> String) -> Value {
+    arg_str(args.first()).map_or(Value::Null, |s| Value::String(f(s)))
+}
+
+/// Apply a list function to the first argument; NULL unless it is a list.
+fn list_fn(args: &[Value], f: impl Fn(&[Value]) -> Value) -> Value {
+    match args.first() {
+        Some(Value::Array(items)) => f(items),
+        _ => Value::Null,
+    }
+}
+
+/// Time since the Unix epoch; zero for a clock set before it.
+fn since_epoch() -> std::time::Duration {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+}
+
+/// `size(x)`: Unicode characters of a string, elements of a list.
+fn size(v: Option<&Value>) -> Value {
+    match v {
+        Some(Value::String(s)) => Value::Int(s.chars().count() as i64),
+        Some(Value::Array(a)) => Value::Int(a.len() as i64),
+        _ => Value::Null,
+    }
+}
+
+/// `length(p)`: the number of relationships in a path.
+fn path_length(v: Option<&Value>) -> Value {
+    match v {
+        Some(Value::Path(p)) => Value::Int(p.rels.len() as i64),
+        _ => Value::Null,
+    }
+}
+
+/// `nodes(p)`: the node ids along the path, in order.
+fn path_nodes(v: Option<&Value>) -> Value {
+    match v {
+        Some(Value::Path(p)) => {
+            Value::Array(p.nodes.iter().map(|n| Value::Int(*n as i64)).collect())
+        }
+        _ => Value::Null,
+    }
+}
+
+/// `relationships(p)`: the relationships along the path, in order, each a map
+/// of `{type, source, target}`.
+fn path_relationships(v: Option<&Value>) -> Value {
+    let Some(Value::Path(p)) = v else {
+        return Value::Null;
+    };
+    Value::Array(
+        p.rels
+            .iter()
+            .map(|r| {
+                Value::Map(std::collections::BTreeMap::from([
+                    ("type".to_string(), Value::String(r.edge_type.clone())),
+                    ("source".to_string(), Value::Int(r.source as i64)),
+                    ("target".to_string(), Value::Int(r.target as i64)),
+                ]))
+            })
+            .collect(),
+    )
+}
+
+/// The row's column `<var>.<column>`, where the executor binds what it knows
+/// of the entity `var` names; NULL without a variable or the column.
+fn variable_column(var: Option<&str>, column: &str, row: &Row) -> Value {
+    var.and_then(|var| row.get(&format!("{var}.{column}")))
+        .cloned()
+        .unwrap_or(Value::Null)
+}
+
+/// The raw id of the node bound to `var`. A node pattern binds its variable
+/// to the id; a relationship's variable has none.
+fn bound_node_id(var: Option<&str>, row: &Row) -> Option<i64> {
+    arg_int(row.get(var?))
+}
+
+/// `labels(n)`: every label of the node. The executor binds a multi-label
+/// node's labels as `n.__labels__` and every node's primary label as
+/// `n.__label__`.
+fn labels(var: Option<&str>, row: &Row) -> Vec<Value> {
+    let Some(var) = var else {
+        return Vec::new();
+    };
+    if let Some(Value::Array(all)) = row.get(&format!("{var}.__labels__")) {
+        return all.clone();
+    }
+    match row.get(&format!("{var}.__label__")) {
+        Some(Value::String(l)) => vec![Value::String(l.clone())],
+        _ => Vec::new(),
+    }
+}
+
+/// The user properties the row binds for `var`, as `<var>.<prop>` columns,
+/// without the internal `__…__` ones (label, type, src/tgt).
+fn bound_properties<'r>(var: &str, row: &'r Row) -> impl Iterator<Item = (&'r str, &'r Value)> {
+    let prefix = format!("{var}.");
+    row.iter()
+        .filter_map(move |(column, value)| Some((column.strip_prefix(&prefix)?, value)))
+        .filter(|(name, _)| !name.starts_with("__"))
+}
+
+/// `properties(x)`: a map of the entity's user properties; NULL when the
+/// argument is not a variable.
+fn properties(var: Option<&str>, row: &Row) -> Value {
+    var.map_or(Value::Null, |var| {
+        Value::Map(
+            bound_properties(var, row)
+                .map(|(name, value)| (name.to_string(), value.clone()))
+                .collect(),
+        )
+    })
+}
+
+/// `keys(x)`: the property keys of a node or relationship variable, or the
+/// keys of a map `v` when the row binds no property for the variable.
+fn keys(var: Option<&str>, v: Option<&Value>, row: &Row) -> Value {
+    if let Some(var) = var {
+        let bound: Vec<Value> = bound_properties(var, row)
+            .map(|(name, _)| Value::String(name.to_string()))
+            .collect();
+        if !bound.is_empty() {
+            return Value::Array(bound);
+        }
+    }
+    match v {
+        Some(Value::Map(m)) => Value::Array(m.keys().map(|k| Value::String(k.clone())).collect()),
+        _ => Value::Null,
+    }
+}
+
+/// `nullIf(v1, v2)`: NULL if `v1 == v2`, otherwise `v1`.
+fn null_if(args: &[Value]) -> Value {
+    match (args.first(), args.get(1)) {
+        (Some(a), Some(b)) if a == b => Value::Null,
+        (Some(a), _) => a.clone(),
+        _ => Value::Null,
+    }
+}
+
+/// `temporal_active_at(r, t)`: whether the temporal edge bound to `var` was
+/// active at time `t` (epoch microseconds), i.e. `r.valid_from <= t AND
+/// (r.valid_to IS NULL OR r.valid_to > t)`.
+fn temporal_active_at(var: Option<&str>, args: &[Value], row: &Row) -> bool {
+    match (temporal_bounds(var, row), epoch_time(args.get(1))) {
+        (Some((vf, vt)), Some(t)) => vf <= t && vt.is_none_or(|to| to > t),
+        _ => false,
+    }
+}
+
+/// `temporal_overlaps(r, t_start, t_end)`: whether the validity interval of
+/// the temporal edge bound to `var` overlaps `[t_start, t_end)`, i.e.
+/// `r.valid_from < t_end AND (r.valid_to IS NULL OR r.valid_to > t_start)`.
+fn temporal_overlaps(var: Option<&str>, args: &[Value], row: &Row) -> bool {
+    match (
+        temporal_bounds(var, row),
+        epoch_time(args.get(1)),
+        epoch_time(args.get(2)),
+    ) {
+        (Some((vf, vt)), Some(t_start), Some(t_end)) => {
+            vf < t_end && vt.is_none_or(|to| to > t_start)
+        }
+        _ => false,
+    }
+}
+
+/// `maxsim_score(doc_tokens, query_tokens)`: the MaxSim (ColBERT-style)
+/// late-interaction score of two multi-vector matrices (per-token f32 rows),
+/// the sum over query tokens of the best dot-product against any doc token.
+/// Rows pre-normalised to unit L2 norm give cosine semantics. NULL when
+/// either side is not a matrix; a domain error for matrices it cannot score
+/// (empty, rows of different widths, non-finite components).
+fn maxsim_score(args: &[Value]) -> Result<Value, EvalError> {
+    let doc = coerce_to_multi_vector(args.first());
+    let query = coerce_to_multi_vector(args.get(1));
+    let (Some(doc), Some(query)) = (doc, query) else {
+        return Ok(Value::Null);
+    };
+    Ok(Value::Float(coordinode_vector::metrics::exact::maxsim(
+        &doc, &query,
+    )?))
+}
+
+/// The argument as a float, if it is one; an integer is not.
+fn exact_float(v: Option<&Value>) -> Option<f64> {
+    match v {
+        Some(Value::Float(f)) => Some(*f),
+        _ => None,
+    }
+}
+
+/// `hybrid_score(node, query [, weights])`: a blend of the vector and text
+/// scores the filters cached on the row,
+/// `w_vec * vector_score + w_text * text_score`. `weights` is a map
+/// `{vector, text}`, 0.65 and 0.35 unless given. One score alone is the
+/// answer itself; neither is NULL, which the Project / Sort guards refuse
+/// before evaluation.
+fn hybrid_score(weights: Option<&Value>, row: &Row) -> Value {
+    let weight = |name: &str, default: f64| match weights {
+        Some(Value::Map(weights)) => exact_float(weights.get(name)).unwrap_or(default),
+        _ => default,
+    };
+    let text = exact_float(row.get("__text_score__"));
+    match (cached_vector_score(row), text) {
+        (Some(v), Some(t)) => Value::Float(weight("vector", 0.65) * v + weight("text", 0.35) * t),
+        (Some(score), None) | (None, Some(score)) => Value::Float(score),
+        (None, None) => Value::Null,
+    }
+}
+
+/// The vector score cached on the row, turned so that a higher one is
+/// better: cosine similarity and the unbounded dot product as they are, L2 as
+/// `1 - min(raw, 1)`, L1 as `1 / (1 + raw)`.
+fn cached_vector_score(row: &Row) -> Option<f64> {
+    let raw = exact_float(row.get("__vector_score__"))?;
+    match arg_str(row.get("__vector_function__"))? {
+        "vector_similarity" | "vector_dot" => Some(raw),
+        "vector_distance" => Some(1.0 - raw.clamp(0.0, 1.0)),
+        "vector_manhattan" => Some(1.0 / (1.0 + raw)),
+        _ => None,
+    }
+}
+
+/// `point({latitude: X, longitude: Y})`: a geographic point; NULL unless both
+/// are numbers.
+fn point(v: Option<&Value>) -> Value {
+    let Some(Value::Map(map)) = v else {
+        return Value::Null;
+    };
+    match (arg_f64(map.get("latitude")), arg_f64(map.get("longitude"))) {
+        (Some(lat), Some(lon)) => Value::Geo(GeoValue::Point { lat, lon }),
+        _ => Value::Null,
+    }
+}
+
+/// `point.distance(point1, point2)`: the distance in meters (Haversine).
+fn point_distance(args: &[Value]) -> Value {
+    match (args.first(), args.get(1)) {
+        (
+            Some(Value::Geo(GeoValue::Point {
+                lat: lat1,
+                lon: lon1,
+            })),
+            Some(Value::Geo(GeoValue::Point {
+                lat: lat2,
+                lon: lon2,
+            })),
+        ) => Value::Float(haversine_distance(*lat1, *lon1, *lat2, *lon2)),
+        _ => Value::Null,
+    }
+}
+
+/// `isEmpty(x)` of a list, a string or a map.
+fn is_empty(v: Option<&Value>) -> Value {
+    match v {
+        Some(Value::Array(a)) => Value::Bool(a.is_empty()),
+        Some(Value::String(s)) => Value::Bool(s.is_empty()),
+        Some(Value::Map(m)) => Value::Bool(m.is_empty()),
+        _ => Value::Null,
+    }
+}
+
+/// `range(start, end [, step])`: inclusive both ends; step defaults to 1. A
+/// zero step has no answer (NULL); stepping past i64 ends the range.
+fn range(args: &[Value]) -> Value {
+    let (Some(start), Some(end)) = (arg_int(args.first()), arg_int(args.get(1))) else {
+        return Value::Null;
+    };
+    let step = arg_int(args.get(2)).unwrap_or(1);
+    if step == 0 {
+        return Value::Null;
+    }
+    let mut out = Vec::new();
+    let mut i = start;
+    while (step > 0 && i <= end) || (step < 0 && i >= end) {
+        out.push(Value::Int(i));
+        match i.checked_add(step) {
+            Some(next) => i = next,
+            None => break,
+        }
+    }
+    Value::Array(out)
+}
+
+/// `left(s, len)`: leftmost `len` Unicode chars. Negative len → NULL (Neo4j
+/// raises; we follow the project's no-panic NULL contract).
+fn left(args: &[Value]) -> Value {
+    match (arg_str(args.first()), arg_int(args.get(1))) {
+        (Some(s), Some(len)) if len >= 0 => Value::String(s.chars().take(len as usize).collect()),
+        _ => Value::Null,
+    }
+}
+
+/// `right(s, len)`: rightmost `len` Unicode chars; a len past the end returns
+/// the whole string, hence the clamp at zero chars skipped.
+fn right(args: &[Value]) -> Value {
+    match (arg_str(args.first()), arg_int(args.get(1))) {
+        (Some(s), Some(len)) if len >= 0 => {
+            let skip = s.chars().count().saturating_sub(len as usize);
+            Value::String(s.chars().skip(skip).collect())
+        }
+        _ => Value::Null,
+    }
+}
+
+/// `substring(s, start[, len])`: 0-indexed start in Unicode chars; omitted
+/// len → to end. Out-of-range start → empty string (Neo4j behaviour); a
+/// negative start or len → NULL.
+fn substring(args: &[Value]) -> Value {
+    match (arg_str(args.first()), arg_int(args.get(1))) {
+        (Some(s), Some(start)) if start >= 0 => {
+            let chars = s.chars().skip(start as usize);
+            match arg_int(args.get(2)) {
+                Some(len) if len >= 0 => Value::String(chars.take(len as usize).collect()),
+                Some(_) => Value::Null,
+                None => Value::String(chars.collect()),
+            }
+        }
+        _ => Value::Null,
+    }
+}
+
+/// `replace(original, search, replacement)`: replace every occurrence.
+fn replace(args: &[Value]) -> Value {
+    match (
+        arg_str(args.first()),
+        arg_str(args.get(1)),
+        arg_str(args.get(2)),
+    ) {
+        (Some(s), Some(search), Some(rep)) => Value::String(s.replace(search, rep)),
+        _ => Value::Null,
+    }
+}
+
+/// `reverse(x)`: a string (by Unicode chars) or a list, reversed.
+fn reverse(v: Option<&Value>) -> Value {
+    match v {
+        Some(Value::String(s)) => Value::String(s.chars().rev().collect()),
+        Some(Value::Array(a)) => Value::Array(a.iter().rev().cloned().collect()),
+        _ => Value::Null,
+    }
+}
+
+/// `split(original, delimiter)`: the substrings between delimiters, of which
+/// there may be one or a list (split on any).
+fn split(args: &[Value]) -> Value {
+    match (arg_str(args.first()), args.get(1)) {
+        (Some(s), Some(Value::String(delim))) => {
+            Value::Array(split_on(s, std::slice::from_ref(delim)))
+        }
+        (Some(s), Some(Value::Array(delims))) => {
+            let ds: Vec<String> = delims
+                .iter()
+                .filter_map(|d| arg_str(Some(d)).map(str::to_owned))
+                .collect();
+            Value::Array(split_on(s, &ds))
+        }
+        _ => Value::Null,
+    }
+}
+
+/// `normalize(s[, form])`: Unicode normalization, default NFC.
+fn normalize(args: &[Value]) -> Value {
+    let Some(s) = arg_str(args.first()) else {
+        return Value::Null;
+    };
+    let form = arg_str(args.get(1)).map_or_else(|| "NFC".to_string(), str::to_uppercase);
+    normalize_unicode(s, &form).map_or(Value::Null, Value::String)
+}
+
+/// `abs(x)`, keeping Int vs Float.
+fn abs(v: Option<&Value>) -> Value {
+    match v {
+        Some(Value::Int(n)) => Value::Int(n.abs()),
+        Some(Value::Float(f)) => Value::Float(f.abs()),
+        _ => Value::Null,
+    }
+}
+
+/// `sign(x)`: -1, 0 or 1 as an Int.
+fn sign(v: Option<&Value>) -> Value {
+    match v {
+        Some(Value::Int(n)) => Value::Int(n.signum()),
+        Some(Value::Float(f)) if *f > 0.0 => Value::Int(1),
+        Some(Value::Float(f)) if *f < 0.0 => Value::Int(-1),
+        Some(Value::Float(_)) => Value::Int(0),
+        _ => Value::Null,
+    }
+}
+
+/// `isNaN(x)`; an integer never is.
+fn is_nan(v: Option<&Value>) -> Value {
+    match v {
+        Some(Value::Float(f)) => Value::Bool(f.is_nan()),
+        Some(Value::Int(_)) => Value::Bool(false),
+        _ => Value::Null,
+    }
+}
+
+/// `toString` conversion of a scalar. Anything else → NULL.
+fn to_string(v: Option<&Value>) -> Value {
+    match v {
+        Some(Value::String(s)) => Value::String(s.clone()),
+        Some(Value::Int(n)) => Value::String(n.to_string()),
+        Some(Value::Float(f)) => Value::String(f.to_string()),
+        Some(Value::Bool(b)) => Value::String(b.to_string()),
+        _ => Value::Null,
+    }
 }
 
 /// Split `s` on any of `delims`. An empty delimiter set (or all-empty
