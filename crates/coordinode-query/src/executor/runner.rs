@@ -10604,113 +10604,31 @@ fn execute_hnsw_scan(
         return Ok(vectors_only.then(Vec::new));
     };
 
-    use coordinode_modality::NodeStore as _;
-    let nodes = coordinode_modality::LocalNodeStore;
-
     // The commits the index has not folded yet, and the transaction's own
     // writes or (at a named timestamp) the nodes written since, are answered
     // from the store as this statement reads it; the index answers for every
     // other node.
     materialize_own_node_writes(ctx)?;
     let delta = read_delta(registry.delta(ctx.shard_id), ctx)?;
-    let mut candidates: Vec<(u64, NodeRecord)> = Vec::new();
     // The search runs against the statement's budget, and the records of its
     // hits are held, by `held`, until the rows built from them are.
     let budget = Arc::clone(&ctx.budget);
-    let mut held = budget.empty_charge();
-    if delta != IndexDelta::Unknown {
-        let superseded = match &delta {
-            IndexDelta::Nodes(nodes) => nodes.len(),
-            IndexDelta::Unknown => 0,
-        };
-        // A deleted node stays in the graph until a rebuild and a hit of a
-        // node the delta names is answered from the store, so some hits do
-        // not count. Ask for more until k of them do or the index runs out,
-        // instead of answering LIMIT k with fewer rows than exist.
-        // One hit past the k-th shows whether a hit as near as the k-th was
-        // left out; asking for k alone would never settle on the first
-        // search and always search twice.
-        let mut want = k
-            .checked_add(superseded)
-            .and_then(|want| want.checked_add(1))
-            .ok_or_else(|| {
-                ExecutionError::Unsupported(format!("HnswScan({index_name}): k={k} is too large"))
-            })?;
-        // A label without an identity is carried by no node.
-        let label_id = ctx.label_id(label)?;
-        loop {
-            let mut search = coordinode_core::budget::BatchedWork::new(&budget);
-            let Some(hits) = registry.search((label, property), reader, &qv, want, &mut search)?
-            else {
-                // Index disappeared between planning and execution (concurrent
-                // DROP), or it does not hold this statement's interpretation:
-                // the scan answers.
-                return Ok(None);
-            };
-            search.finish()?;
-            // The lists this pass builds over the hits, reserved before any
-            // of them exists: the kept hits, their ids and what is found.
-            // A sum past u64 asks for more than any limit, and is refused.
-            let _lists = budget.reserve(
-                list_bytes::<&coordinode_vector::hnsw::SearchResult>(hits.len())
-                    .checked_add(list_bytes::<NodeId>(hits.len()))
-                    .and_then(|b| b.checked_add(list_bytes::<(u64, f32, NodeRecord)>(hits.len())))
-                    .unwrap_or(u64::MAX),
-            )?;
-            let kept: Vec<_> = hits
-                .iter()
-                .filter(|h| !delta.contains(NodeId::from_raw(h.id)))
-                .collect();
-            let ids: Vec<NodeId> = kept.iter().map(|h| NodeId::from_raw(h.id)).collect();
-            // The kept records, each charged as it is found and held from
-            // then on; the order is the hits', so similarity order stays.
-            let mut found_charge = budget.empty_charge();
-            let mut found = Vec::with_capacity(kept.len());
-            // Hydrated a batch at a time: one batch's records are read, and
-            // charged, before the next is.
-            for (batch_ids, batch_hits) in ids
-                .chunks(CANDIDATE_BATCH)
-                .zip(kept.chunks(CANDIDATE_BATCH))
-            {
-                budget.work(batch_ids.len() as u64)?;
-                // Each record charged before it is decoded; a kept one takes
-                // its share of the batch's charge along, paid once.
-                let (records, mut batch) =
-                    nodes.get_many_charged(&ctx.txn, ctx.shard_id, batch_ids, &budget)?;
-                for (hit, record) in batch_hits.iter().zip(records) {
-                    let Some(record) = record else {
-                        continue;
-                    };
-                    if let Some(label_id) = label_id
-                        && ctx.carries(&record.labels, label_id)?
-                    {
-                        batch.transfer(record.held_bytes(), &mut found_charge)?;
-                        found.push((hit.id, hit.score, record));
-                    }
-                }
-            }
-            // The function orders as the index distance does, but rounding
-            // can give distinct scores one distance (cosine's 1 - s): every
-            // hit as near as the k-th kept one is fetched, so the exact
-            // function decides between them below.
-            let settled =
-                found.len() >= k && hits.last().is_some_and(|last| last.score > found[k - 1].1);
-            if settled || hits.len() < want {
-                // The found records are the candidates now, held by `held`
-                // until the rows built from them are.
-                held = found_charge;
-                held.grow(list_bytes::<(u64, NodeRecord)>(found.len()))?;
-                candidates = found
-                    .into_iter()
-                    .map(|(id, _, record)| (id, record))
-                    .collect();
-                break;
-            }
-            want = want.checked_mul(2).ok_or_else(|| {
-                ExecutionError::Unsupported(format!("HnswScan({index_name}): k={k} is too large"))
-            })?;
-        }
-    }
+    let search = IndexSearch {
+        registry,
+        label,
+        property,
+        reader,
+        query: &qv,
+        k,
+        index_name,
+    };
+    let Some((mut candidates, mut held)) = indexed_candidates(&search, &delta, &budget, ctx)?
+    else {
+        // Index disappeared between planning and execution (concurrent
+        // DROP), or it does not hold this statement's interpretation:
+        // the scan answers.
+        return Ok(None);
+    };
     let field = ctx.interner.lookup(property);
     if !delta.is_empty() {
         candidates.extend(written_vector_nodes(&delta, label, field, ctx)?);
@@ -10750,16 +10668,7 @@ fn execute_hnsw_scan(
     for (id, record, score) in scored {
         let mut row = Row::new();
         row.insert(binding.to_string(), Value::Int(id as i64));
-        for (field_id, value) in &record.props {
-            if let Some(field_name) = ctx.interner.resolve(*field_id) {
-                row.insert(format!("{binding}.{field_name}"), value.clone());
-            }
-        }
-        if let Some(extra) = &record.extra {
-            for (name, value) in extra {
-                row.insert(format!("{binding}.{name}"), value.clone());
-            }
-        }
+        insert_stored_properties(&mut row, binding, &record, ctx.interner);
         let primary_label = insert_label_columns(&mut row, binding, &record, ctx)?;
         inject_computed_properties(&mut row, binding, &primary_label, ctx)?;
 
@@ -10773,6 +10682,166 @@ fn execute_hnsw_scan(
     // The records the rows were built from go now, with their charge.
     drop(held);
     Ok(Some(results))
+}
+
+/// Node records by id, and the charge paying for them.
+type ChargedRecords<'b> = (
+    Vec<(u64, NodeRecord)>,
+    coordinode_core::budget::MemoryCharge<'b>,
+);
+
+/// A top-k search of one vector index.
+struct IndexSearch<'a> {
+    registry: &'a crate::index::VectorIndexRegistry,
+    label: &'a str,
+    property: &'a str,
+    reader: crate::index::vector_registry::Reader<'a>,
+    query: &'a [f32],
+    k: usize,
+    index_name: &'a str,
+}
+
+impl IndexSearch<'_> {
+    fn too_large(&self) -> ExecutionError {
+        ExecutionError::Unsupported(format!(
+            "HnswScan({}): k={} is too large",
+            self.index_name, self.k
+        ))
+    }
+}
+
+/// The nodes the index finds nearest that `delta` leaves to it, at least `k`
+/// of them while it holds as many, with every one as near as the k-th; none
+/// when the delta is unknown. `None` when the index cannot answer this
+/// statement.
+fn indexed_candidates<'b>(
+    search: &IndexSearch<'_>,
+    delta: &IndexDelta,
+    budget: &'b coordinode_core::budget::QueryBudget,
+    ctx: &mut ExecutionContext<'_>,
+) -> Result<Option<ChargedRecords<'b>>, ExecutionError> {
+    let superseded = match delta {
+        IndexDelta::Nodes(nodes) => nodes.len(),
+        IndexDelta::Unknown => return Ok(Some((Vec::new(), budget.empty_charge()))),
+    };
+    let k = search.k;
+    // A deleted node stays in the graph until a rebuild and a hit of a node
+    // the delta names is answered from the store, so some hits do not count.
+    // Ask for more until k of them do or the index runs out, instead of
+    // answering LIMIT k with fewer rows than exist.
+    // One hit past the k-th shows whether a hit as near as the k-th was left
+    // out; asking for k alone would never settle on the first search and
+    // always search twice.
+    let mut want = k
+        .checked_add(superseded)
+        .and_then(|want| want.checked_add(1))
+        .ok_or_else(|| search.too_large())?;
+    // A label without an identity is carried by no node.
+    let label_id = ctx.label_id(search.label)?;
+    loop {
+        let mut work = coordinode_core::budget::BatchedWork::new(budget);
+        let Some(hits) = search.registry.search(
+            (search.label, search.property),
+            search.reader,
+            search.query,
+            want,
+            &mut work,
+        )?
+        else {
+            return Ok(None);
+        };
+        work.finish()?;
+        // The lists this pass builds over the hits, reserved before any of
+        // them exists: the kept hits, their ids and what is found. A sum past
+        // u64 asks for more than any limit, and is refused.
+        let _lists = budget.reserve(
+            list_bytes::<&coordinode_vector::hnsw::SearchResult>(hits.len())
+                .checked_add(list_bytes::<NodeId>(hits.len()))
+                .and_then(|b| b.checked_add(list_bytes::<(u64, f32, NodeRecord)>(hits.len())))
+                .unwrap_or(u64::MAX),
+        )?;
+        let kept: Vec<_> = hits
+            .iter()
+            .filter(|h| !delta.contains(NodeId::from_raw(h.id)))
+            .collect();
+        let mut held = budget.empty_charge();
+        let found = carried_hits(&kept, label_id, budget, &mut held, ctx)?;
+        // The function orders as the index distance does, but rounding can
+        // give distinct scores one distance (cosine's 1 - s): every hit as
+        // near as the k-th kept one is fetched, so the exact function decides
+        // between them.
+        let settled =
+            found.len() >= k && hits.last().is_some_and(|last| last.score > found[k - 1].1);
+        if settled || hits.len() < want {
+            // The found records are the candidates now.
+            held.grow(list_bytes::<(u64, NodeRecord)>(found.len()))?;
+            let candidates = found
+                .into_iter()
+                .map(|(id, _, record)| (id, record))
+                .collect();
+            return Ok(Some((candidates, held)));
+        }
+        want = want.checked_mul(2).ok_or_else(|| search.too_large())?;
+    }
+}
+
+/// The records of the hits that carry `label_id`, with their id and score, in
+/// the hits' order, so similarity order stays; each is charged to `held` as
+/// it is found.
+fn carried_hits<'b>(
+    hits: &[&coordinode_vector::hnsw::SearchResult],
+    label_id: Option<LabelId>,
+    budget: &'b coordinode_core::budget::QueryBudget,
+    held: &mut coordinode_core::budget::MemoryCharge<'b>,
+    ctx: &mut ExecutionContext<'_>,
+) -> Result<Vec<(u64, f32, NodeRecord)>, ExecutionError> {
+    use coordinode_modality::NodeStore as _;
+    let nodes = coordinode_modality::LocalNodeStore;
+    let ids: Vec<NodeId> = hits.iter().map(|h| NodeId::from_raw(h.id)).collect();
+    let mut found = Vec::with_capacity(hits.len());
+    // Hydrated a batch at a time: one batch's records are read, and charged,
+    // before the next is.
+    for (batch_ids, batch_hits) in ids
+        .chunks(CANDIDATE_BATCH)
+        .zip(hits.chunks(CANDIDATE_BATCH))
+    {
+        budget.work(batch_ids.len() as u64)?;
+        // Each record charged before it is decoded; a kept one takes its
+        // share of the batch's charge along, paid once.
+        let (records, mut batch) =
+            nodes.get_many_charged(&ctx.txn, ctx.shard_id, batch_ids, budget)?;
+        for (hit, record) in batch_hits.iter().zip(records) {
+            let Some(record) = record else {
+                continue;
+            };
+            if let Some(label_id) = label_id
+                && ctx.carries(&record.labels, label_id)?
+            {
+                batch.transfer(record.held_bytes(), held)?;
+                found.push((hit.id, hit.score, record));
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// Bind the properties `record` stores as columns of `var`.
+fn insert_stored_properties(
+    row: &mut Row,
+    var: &str,
+    record: &NodeRecord,
+    interner: &FieldInterner,
+) {
+    for (field_id, value) in &record.props {
+        if let Some(field_name) = interner.resolve(*field_id) {
+            row.insert(format!("{var}.{field_name}"), value.clone());
+        }
+    }
+    if let Some(extra) = &record.extra {
+        for (name, value) in extra {
+            row.insert(format!("{var}.{name}"), value.clone());
+        }
+    }
 }
 
 /// Execute the `TextIndexScan` access path: every node the text index of
@@ -11219,50 +11288,18 @@ fn build_target_rows(
     params: &TraverseParams<'_>,
     ctx: &mut ExecutionContext<'_>,
 ) -> Result<Vec<Row>, ExecutionError> {
-    let target_uid = trp.target_uid;
     let target_variable = params.target_variable;
-    let target_labels = params.target_labels;
-    let target_filters = params.target_filters;
-    let edge_variable = params.edge_variable;
-    let edge_type = trp.edge_type;
-
-    let target_id = NodeId::from_raw(target_uid);
-
-    // A temporal target is read as its timeline's state at the instant the
-    // target variable reads at; any other target by a point read. Label
-    // schemas do not change within one query, so the per-row check is cheap.
-    let target_is_temporal = target_labels.iter().any(|lbl| {
-        ctx.load_current_label_schema(lbl)
-            .ok()
-            .flatten()
-            .is_some_and(|s| s.temporal)
-    });
+    let target_id = NodeId::from_raw(trp.target_uid);
 
     // At most one (record, valid_from) pair: the target's state, if any. A
     // temporal target's stays charged while its rows are built.
     let budget = Arc::clone(&ctx.budget);
-    let (target_records, _target): (Vec<(NodeRecord, Option<i64>)>, _) = if target_is_temporal {
-        let (records, charge) = temporal_target_state(ctx, target_id, target_variable, &budget)?;
-        (records, Some(charge))
-    } else {
-        match ctx.mvcc_get_node(ctx.shard_id, target_id)? {
-            Some(rec) => (vec![(rec, None)], None),
-            // No plain row: the target may be a temporal node the pattern
-            // does not name by label, which lives under per-version keys
-            // only. It is read the same way a labelled one is; a dangling
-            // edge finds no version either.
-            None => {
-                let (records, charge) =
-                    temporal_target_state(ctx, target_id, target_variable, &budget)?;
-                (records, Some(charge))
-            }
-        }
-    };
+    let (target_records, _target) = target_state(ctx, target_id, params, &budget)?;
     if target_records.is_empty() {
         return Ok(Vec::new());
     }
     // A target label without an identity is carried by no node.
-    let Some(target_label_ids) = ctx.pattern_label_ids(target_labels)? else {
+    let Some(target_label_ids) = ctx.pattern_label_ids(params.target_labels)? else {
         return Ok(Vec::new());
     };
 
@@ -11276,20 +11313,11 @@ fn build_target_rows(
         }
 
         let mut out_row = trp.input_row.clone();
-        out_row.insert(target_variable.to_string(), Value::Int(target_uid as i64));
-
-        for (field_id, value) in &target_record.props {
-            if let Some(field_name) = ctx.interner.resolve(*field_id) {
-                let col_name = format!("{target_variable}.{field_name}");
-                out_row.insert(col_name, value.clone());
-            }
-        }
-        if let Some(extra) = &target_record.extra {
-            for (name, value) in extra {
-                let col_name = format!("{target_variable}.{name}");
-                out_row.insert(col_name, value.clone());
-            }
-        }
+        out_row.insert(
+            target_variable.to_string(),
+            Value::Int(trp.target_uid as i64),
+        );
+        insert_stored_properties(&mut out_row, target_variable, &target_record, ctx.interner);
 
         let target_label =
             insert_label_columns(&mut out_row, target_variable, &target_record, ctx)?;
@@ -11311,153 +11339,193 @@ fn build_target_rows(
         return Ok(Vec::new());
     }
 
-    // Edge variable bindings: type marker + per-version property fan-out
-    // for temporal edges. For non-temporal types this resolves to a single
-    // optional edgeprop blob. Cartesian-product across `materialised_rows`
-    // so each target version pairs with each edge version.
-    let edge_property_rows: Vec<Row> = if let (Some(ev), Some(et)) = (edge_variable, edge_type) {
-        let source_id_raw = trp.input_row.get(params.source).and_then(|v| {
-            if let Value::Int(id) = v {
-                Some(*id as u64)
-            } else {
-                None
-            }
-        });
-        if let Some(src_raw) = source_id_raw {
-            // The edge under its own orientation, which an undirected hop
-            // finds either way round.
-            let (ep_src, ep_tgt) = if trp.incoming {
-                (target_id, NodeId::from_raw(src_raw))
-            } else {
-                (NodeId::from_raw(src_raw), target_id)
-            };
-
-            if trp.edge_is_temporal {
-                // Layer-4 store owns the temporal edgeprop key shape + scan;
-                // returns (valid_from, raw props bytes) so the query layer
-                // projects fields (and keeps the props-decode contract).
-                use coordinode_modality::{EdgeStore as _, LocalEdgeStore};
-                ctx.sync_txn_state();
-                let upper_ms = params.temporal_filter.and_then(|tf| tf.upper_ms);
-                let versions = LocalEdgeStore.scan_versions_raw_tracked(
-                    &mut ctx.txn,
-                    et,
-                    ep_src,
-                    ep_tgt,
-                    upper_ms,
-                )?;
-                // The pair's edge versions, held while its rows are built.
-                ctx.budget.work(versions.len() as u64)?;
-                let _versions = ctx.budget.reserve(
-                    versions
-                        .iter()
-                        .map(|(_, bytes)| {
-                            (core::mem::size_of::<(i64, Vec<u8>)>() + bytes.len()) as u64
-                        })
-                        .sum(),
-                )?;
-                let mut acc: Vec<Row> =
-                    Vec::with_capacity(materialised_rows.len() * versions.len());
-                if !versions.is_empty() {
-                    for base in &materialised_rows {
-                        for (vf, ep_bytes) in &versions {
-                            let mut version_row = base.clone();
-                            version_row
-                                .insert(format!("{ev}.__type__"), Value::String(et.to_string()));
-                            version_row.insert(ev.to_string(), Value::String(et.to_string()));
-                            version_row.insert(
-                                format!("{ev}.__src__"),
-                                Value::Int(ep_src.as_raw() as i64),
-                            );
-                            version_row.insert(
-                                format!("{ev}.__tgt__"),
-                                Value::Int(ep_tgt.as_raw() as i64),
-                            );
-                            version_row.insert(format!("{ev}.valid_from"), Value::Int(*vf));
-                            if let Ok(prop_map) = decode_edge_props(ep_bytes) {
-                                for (field_id, value) in prop_map {
-                                    if let Some(field_name) = ctx.interner.resolve(field_id) {
-                                        version_row.insert(format!("{ev}.{field_name}"), value);
-                                    }
-                                }
-                            }
-                            acc.push(version_row);
-                        }
-                    }
-                }
-                acc
-            } else {
-                let ep_props_opt = ctx.mvcc_get_edge_props(et, ep_src, ep_tgt)?;
-                let mut acc: Vec<Row> = Vec::with_capacity(materialised_rows.len());
-                for base in materialised_rows {
-                    let mut row = base;
-                    row.insert(format!("{ev}.__type__"), Value::String(et.to_string()));
-                    row.insert(ev.to_string(), Value::String(et.to_string()));
-                    row.insert(format!("{ev}.__src__"), Value::Int(ep_src.as_raw() as i64));
-                    row.insert(format!("{ev}.__tgt__"), Value::Int(ep_tgt.as_raw() as i64));
-                    if let Some(ref prop_map) = ep_props_opt {
-                        for (field_id, value) in prop_map {
-                            if let Some(field_name) = ctx.interner.resolve(*field_id) {
-                                row.insert(format!("{ev}.{field_name}"), value.clone());
-                            }
-                        }
-                    }
-                    acc.push(row);
-                }
-                acc
-            }
-        } else {
-            // No source id binding — emit each materialised row carrying
-            // only the bare edge-type marker.
-            materialised_rows
-                .into_iter()
-                .map(|mut row| {
-                    row.insert(format!("{ev}.__type__"), Value::String(et.to_string()));
-                    row.insert(ev.to_string(), Value::String(et.to_string()));
-                    row
-                })
-                .collect()
-        }
-    } else {
-        materialised_rows
+    let edge_property_rows = match (params.edge_variable, trp.edge_type) {
+        (Some(ev), Some(et)) => bind_edge(materialised_rows, ev, et, trp, params, ctx)?,
+        _ => materialised_rows,
     };
 
     // Apply target / edge inline filters to each candidate row. Filters drop
     // rows individually, so a temporal pair may keep some versions and shed
     // others. Inside a correlated join a filter reads the outer row too.
     let outer = ctx.correlated_row.as_ref();
-    let edge_at = target_filters.len();
     let mut kept: Vec<Row> = Vec::with_capacity(edge_property_rows.len());
-    'each_row: for mut row in edge_property_rows {
-        for (i, (prop_name, filter_expr)) in target_filters.iter().enumerate() {
-            if !traversal_filter_matches(
-                (target_variable, prop_name),
-                filter_expr,
-                trp.filters.reads(i),
-                &mut row,
-                outer,
-                &budget,
-            )? {
-                continue 'each_row;
-            }
+    for mut row in edge_property_rows {
+        if passes_inline_filters(&mut row, params, trp.filters, outer, &budget)? {
+            kept.push(row);
         }
-        if let Some(ev) = edge_variable {
-            for (i, (prop_name, filter_expr)) in params.edge_filters.iter().enumerate() {
-                if !traversal_filter_matches(
-                    (ev, prop_name),
-                    filter_expr,
-                    trp.filters.reads(edge_at + i),
-                    &mut row,
-                    outer,
-                    &budget,
-                )? {
-                    continue 'each_row;
-                }
-            }
-        }
-        kept.push(row);
     }
     Ok(kept)
+}
+
+/// Whether the pattern names a target label declared TEMPORAL.
+fn targets_temporal_label(params: &TraverseParams<'_>, ctx: &mut ExecutionContext<'_>) -> bool {
+    params.target_labels.iter().any(|lbl| {
+        ctx.load_current_label_schema(lbl)
+            .ok()
+            .flatten()
+            .is_some_and(|s| s.temporal)
+    })
+}
+
+/// The target's state as the traversal reads it, if it has one: a temporal
+/// target as its timeline's state at the instant the target variable reads
+/// at, any other by a point read. Label schemas do not change within one
+/// query, so the per-row check is cheap.
+fn target_state<'b>(
+    ctx: &mut ExecutionContext<'_>,
+    target_id: NodeId,
+    params: &TraverseParams<'_>,
+    budget: &'b coordinode_core::budget::QueryBudget,
+) -> Result<ChargedTargets<'b>, ExecutionError> {
+    if !targets_temporal_label(params, ctx)
+        && let Some(record) = ctx.mvcc_get_node(ctx.shard_id, target_id)?
+    {
+        return Ok((vec![(record, None)], budget.empty_charge()));
+    }
+    // No plain row: the target may be a temporal node the pattern does not
+    // name by label, which lives under per-version keys only. It is read the
+    // same way a labelled one is; a dangling edge finds no version either.
+    temporal_target_state(ctx, target_id, params.target_variable, budget)
+}
+
+/// Bind the edge variable `ev` of type `et` in each of `rows`: the type
+/// marker, the edge's stored endpoints and its properties. A temporal edge
+/// pairs every row with every stored version of it.
+fn bind_edge(
+    mut rows: Vec<Row>,
+    ev: &str,
+    et: &str,
+    trp: &TargetRowParams<'_>,
+    params: &TraverseParams<'_>,
+    ctx: &mut ExecutionContext<'_>,
+) -> Result<Vec<Row>, ExecutionError> {
+    let Some(Value::Int(source)) = trp.input_row.get(params.source) else {
+        // No source id binding: each row carries only the bare type marker.
+        for row in &mut rows {
+            insert_edge_type(row, ev, et);
+        }
+        return Ok(rows);
+    };
+    // The edge under its own orientation, which an undirected hop finds
+    // either way round.
+    let (from, target) = (
+        NodeId::from_raw(*source as u64),
+        NodeId::from_raw(trp.target_uid),
+    );
+    let ends = if trp.incoming {
+        (target, from)
+    } else {
+        (from, target)
+    };
+    if trp.edge_is_temporal {
+        return bind_edge_versions(&rows, (ev, et), ends, params, ctx);
+    }
+    let props = ctx
+        .mvcc_get_edge_props(et, ends.0, ends.1)?
+        .unwrap_or_default();
+    for row in &mut rows {
+        insert_edge_type(row, ev, et);
+        insert_edge_endpoints(row, ev, ends);
+        for (field_id, value) in &props {
+            if let Some(field_name) = ctx.interner.resolve(*field_id) {
+                row.insert(format!("{ev}.{field_name}"), value.clone());
+            }
+        }
+    }
+    Ok(rows)
+}
+
+/// Each of `rows` with each stored version of the temporal edge between
+/// `ends` bound to the variable `ev`.
+fn bind_edge_versions(
+    rows: &[Row],
+    (ev, et): (&str, &str),
+    ends: (NodeId, NodeId),
+    params: &TraverseParams<'_>,
+    ctx: &mut ExecutionContext<'_>,
+) -> Result<Vec<Row>, ExecutionError> {
+    // Layer-4 store owns the temporal edgeprop key shape + scan; returns
+    // (valid_from, raw props bytes) so the query layer projects fields (and
+    // keeps the props-decode contract).
+    use coordinode_modality::{EdgeStore as _, LocalEdgeStore};
+    ctx.sync_txn_state();
+    let upper_ms = params.temporal_filter.and_then(|tf| tf.upper_ms);
+    let versions =
+        LocalEdgeStore.scan_versions_raw_tracked(&mut ctx.txn, et, ends.0, ends.1, upper_ms)?;
+    // The pair's edge versions, held while its rows are built.
+    ctx.budget.work(versions.len() as u64)?;
+    let _versions = ctx.budget.reserve(
+        versions
+            .iter()
+            .map(|(_, bytes)| (core::mem::size_of::<(i64, Vec<u8>)>() + bytes.len()) as u64)
+            .sum(),
+    )?;
+    let mut bound: Vec<Row> = Vec::with_capacity(rows.len() * versions.len());
+    for base in rows {
+        for (valid_from, bytes) in &versions {
+            let mut row = base.clone();
+            insert_edge_type(&mut row, ev, et);
+            insert_edge_endpoints(&mut row, ev, ends);
+            row.insert(format!("{ev}.valid_from"), Value::Int(*valid_from));
+            insert_encoded_edge_props(&mut row, ev, bytes, ctx.interner);
+            bound.push(row);
+        }
+    }
+    Ok(bound)
+}
+
+/// Bind the relationship variable itself, which `count(r)` reads, and its
+/// type column.
+fn insert_edge_type(row: &mut Row, ev: &str, et: &str) {
+    row.insert(format!("{ev}.__type__"), Value::String(et.to_string()));
+    row.insert(ev.to_string(), Value::String(et.to_string()));
+}
+
+/// Hidden columns with the edge's stored source and target, for a later SET
+/// or DELETE on it.
+fn insert_edge_endpoints(row: &mut Row, ev: &str, (src, tgt): (NodeId, NodeId)) {
+    row.insert(format!("{ev}.__src__"), Value::Int(src.as_raw() as i64));
+    row.insert(format!("{ev}.__tgt__"), Value::Int(tgt.as_raw() as i64));
+}
+
+/// Bind the properties encoded in `bytes` as columns of the edge variable.
+fn insert_encoded_edge_props(row: &mut Row, ev: &str, bytes: &[u8], interner: &FieldInterner) {
+    let Ok(props) = decode_edge_props(bytes) else {
+        return;
+    };
+    for (field_id, value) in props {
+        if let Some(field_name) = interner.resolve(field_id) {
+            row.insert(format!("{ev}.{field_name}"), value);
+        }
+    }
+}
+
+/// Whether `row` passes the pattern's inline filters on the target and on
+/// the edge.
+fn passes_inline_filters(
+    row: &mut Row,
+    params: &TraverseParams<'_>,
+    filters: &TraversalFilters,
+    outer: Option<&Row>,
+    budget: &coordinode_core::budget::QueryBudget,
+) -> Result<bool, ExecutionError> {
+    for (i, (prop, expr)) in params.target_filters.iter().enumerate() {
+        let on = (params.target_variable, prop.as_str());
+        if !traversal_filter_matches(on, expr, filters.reads(i), row, outer, budget)? {
+            return Ok(false);
+        }
+    }
+    let Some(ev) = params.edge_variable else {
+        return Ok(true);
+    };
+    let edge_at = params.target_filters.len();
+    for (i, (prop, expr)) in params.edge_filters.iter().enumerate() {
+        let on = (ev, prop.as_str());
+        if !traversal_filter_matches(on, expr, filters.reads(edge_at + i), row, outer, budget)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Collected OCC read-set keys from parallel processing, kept per partition
@@ -11514,228 +11582,299 @@ struct ParallelCtx<'a> {
 /// versions only the sequential path reads.
 fn process_targets_parallel(
     neighbors: &[(u64, Hop)],
-    input_row: &Row,
-    params: &TraverseParams<'_>,
-    filters: &TraversalFilters,
-    pctx: &ParallelCtx<'_>,
-    unresolved: &Mutex<Vec<(u64, Hop)>>,
+    targets: &ParallelTargets<'_>,
 ) -> Result<Vec<Row>, ExecutionError> {
-    let target_variable = params.target_variable;
-    let target_labels = params.target_labels;
-    let target_filters = params.target_filters;
-    let edge_variable = params.edge_variable;
-    let source = params.source;
-    let edge_at = target_filters.len();
-
+    let pctx = targets.pctx;
     neighbors
         .par_chunks(pctx.chunk_size.max(1))
         .flat_map_iter(|chunk| {
-            let mut catalog = LabelCatalog::default();
-            // The pattern's target labels by identity, once per chunk.
-            let mut target_ids: Option<Option<smallvec::SmallVec<[LabelId; 4]>>> = None;
+            let mut labels = ChunkLabels::default();
+            // A failed target is yielded as an item rather than swallowed, so
+            // the collect below turns it into the whole call's error; a target
+            // that does not match yields nothing.
             let rows: Vec<_> = chunk
                 .iter()
-                .filter_map(|&(src, hop)| {
-                    let (src_uid, tgt_uid, et_idx) = (&src, &hop.target, &hop.edge_type);
-                    let target_id = NodeId::from_raw(*tgt_uid);
-
-                    // Stateless snapshot read through the Layer-4 store: the
-                    // snapshot seqno (a Copy value) is the shared unit across
-                    // rayon workers, so no &mut Transaction crosses threads. The
-                    // store owns key encoding and hands the key back for OCC.
-                    use coordinode_modality::{LocalNodeStore, NodeStore as _};
-                    let (target_key, target_record) = LocalNodeStore
-                        .read_record_at_snapshot(
-                            pctx.engine,
-                            pctx.mvcc_snapshot,
-                            pctx.shard_id,
-                            target_id,
-                        )
-                        .ok()?;
-                    let Some(mut target_record) = target_record else {
-                        if let Ok(mut guard) = unresolved.lock() {
-                            guard.push((src, hop));
-                        }
-                        return None;
-                    };
-
-                    // Track the node key in the OCC read-set: each worker records
-                    // into the shared accumulator; merged into the statement's
-                    // read-set after the parallel section.
-                    if let Some(ref keys) = pctx.occ_read_keys
-                        && let Ok(mut guard) = keys.node.lock()
-                    {
-                        guard.push(target_key);
-                    }
-
-                    let mut reads = match snapshot_reads(pctx) {
-                        Ok(reads) => reads,
-                        Err(error) => return Some(Err(error)),
-                    };
-                    if target_ids.is_none() {
-                        match catalog.ids(&mut reads, target_labels) {
-                            Ok(ids) => target_ids = Some(ids),
-                            Err(error) => return Some(Err(error)),
-                        }
-                    }
-                    // A target label without an identity is carried by no node.
-                    let wanted = target_ids.as_ref().and_then(Option::as_ref)?;
-                    if let Err(error) = catalog.bind(&mut reads, &target_record.labels) {
-                        return Some(Err(error));
-                    }
-                    if !carries_all(&target_record, wanted, catalog.view.implied()) {
-                        return None;
-                    }
-
-                    let mut out_row = input_row.clone();
-                    // Update source in row so a deeper hop looks its edge
-                    // properties up from the actual source, not the start node.
-                    out_row.insert(source.to_string(), Value::Int(*src_uid as i64));
-                    out_row.insert(target_variable.to_string(), Value::Int(*tgt_uid as i64));
-
-                    // Resolve property names from interner (read-only, thread-safe)
-                    // Move the decoded payloads; draining retains the record's
-                    // labels so metadata keeps its original precedence below.
-                    for (field_id, value) in target_record.props.drain() {
-                        if let Some(field_name) = pctx.interner.resolve(field_id) {
-                            let col_name = format!("{target_variable}.{field_name}");
-                            out_row.insert(col_name, value);
-                        }
-                    }
-                    if let Some(extra) = target_record.extra.take() {
-                        for (name, value) in extra {
-                            let col_name = format!("{target_variable}.{name}");
-                            out_row.insert(col_name, value);
-                        }
-                    }
-
-                    write_label_columns(
-                        &mut out_row,
-                        target_variable,
-                        &target_record,
-                        &catalog.view,
-                    );
-
-                    if let Some(primary) = target_record.primary_label() {
-                        match catalog.schema_of(&mut reads, primary) {
-                            Ok(Some(schema)) => inject_computed_from_schema(
-                                &mut out_row,
-                                target_variable,
-                                schema,
-                                pctx.evaluation_time,
-                            ),
-                            Ok(None) => {}
-                            Err(error) => return Some(Err(error)),
-                        }
-                    }
-
-                    // Edge variable: type + edge properties
-                    let edge_type = params.edge_types.get(*et_idx).map(|s| s.as_str());
-                    if let Some(ev) = edge_variable
-                        && let Some(et) = edge_type
-                    {
-                        out_row.insert(format!("{ev}.__type__"), Value::String(et.to_string()));
-                        // Store the relationship variable itself for count(r) support
-                        out_row.insert(ev.to_string(), Value::String(et.to_string()));
-
-                        {
-                            let (ep_src, ep_tgt) = hop.endpoints(src);
-                            let (ep_src, ep_tgt) =
-                                (NodeId::from_raw(ep_src), NodeId::from_raw(ep_tgt));
-                            // Hidden metadata for downstream SET / DELETE on r.
-                            out_row.insert(
-                                format!("{ev}.__src__"),
-                                Value::Int(ep_src.as_raw() as i64),
-                            );
-                            out_row.insert(
-                                format!("{ev}.__tgt__"),
-                                Value::Int(ep_tgt.as_raw() as i64),
-                            );
-                            // Stateless snapshot read via the Layer-4 store
-                            // (Variant A): shared snapshot seqno, no &mut txn
-                            // across rayon threads; the store returns the key
-                            // for the worker's OCC accumulator.
-                            use coordinode_modality::{EdgeStore as _, LocalEdgeStore};
-                            let (ep_key, ep_bytes) = LocalEdgeStore
-                                .edgeprop_at_snapshot(
-                                    pctx.engine,
-                                    pctx.mvcc_snapshot,
-                                    et,
-                                    ep_src,
-                                    ep_tgt,
-                                )
-                                .unwrap_or((Vec::new(), None));
-                            // Track the EdgeProp key in the OCC read-set.
-                            if let Some(ref keys) = pctx.occ_read_keys
-                                && let Ok(mut guard) = keys.edge_prop.lock()
-                            {
-                                guard.push(ep_key);
-                            }
-                            if let Some(ep_bytes) = ep_bytes
-                                && let Ok(prop_map) = decode_edge_props(&ep_bytes)
-                            {
-                                for (field_id, value) in prop_map {
-                                    if let Some(field_name) = pctx.interner.resolve(field_id) {
-                                        out_row.insert(format!("{ev}.{field_name}"), value);
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    // Apply target inline property filters. A failed evaluation is
-                    // yielded as an item rather than swallowed, so the collect
-                    // below turns it into the whole call's error; `None` keeps its
-                    // one meaning, "this row does not match".
-                    // Inside a correlated join a filter reads the outer row
-                    // too, as the sequential path does.
-                    for (i, (prop_name, filter_expr)) in target_filters.iter().enumerate() {
-                        match traversal_filter_matches(
-                            (target_variable, prop_name),
-                            filter_expr,
-                            filters.reads(i),
-                            &mut out_row,
-                            pctx.correlated_row,
-                            pctx.budget,
-                        ) {
-                            Ok(true) => {}
-                            Ok(false) => return None,
-                            Err(e) => return Some(Err(e)),
-                        }
-                    }
-
-                    // Apply inline edge property filters
-                    if let Some(ev) = edge_variable {
-                        for (i, (prop_name, filter_expr)) in params.edge_filters.iter().enumerate()
-                        {
-                            match traversal_filter_matches(
-                                (ev, prop_name),
-                                filter_expr,
-                                filters.reads(edge_at + i),
-                                &mut out_row,
-                                pctx.correlated_row,
-                                pctx.budget,
-                            ) {
-                                Ok(true) => {}
-                                Ok(false) => return None,
-                                Err(e) => return Some(Err(e)),
-                            }
-                        }
-                    }
-
-                    Some(Ok(out_row))
-                })
+                .filter_map(|&(src, hop)| targets.row(src, hop, &mut labels).transpose())
                 .collect();
             // One merge per chunk, including an absent schema's revision 0.
             // A read-only attempt has no validation cost at commit; a writer
             // must retain exactly the interpretation these rows used.
             let mut reads = pctx.schema_reads.lock();
-            for (label, schema) in catalog.schemas {
+            for (label, schema) in labels.catalog.schemas {
                 reads.insert(label, schema.map_or(0, |schema| schema.schema_revision));
             }
             rows
         })
         .collect()
+}
+
+/// One parallel section's work: the targets of one input row.
+struct ParallelTargets<'a> {
+    input_row: &'a Row,
+    params: &'a TraverseParams<'a>,
+    filters: &'a TraversalFilters,
+    pctx: &'a ParallelCtx<'a>,
+    unresolved: Mutex<Vec<(u64, Hop)>>,
+}
+
+/// The labels one worker has resolved for its chunk of targets.
+#[derive(Default)]
+struct ChunkLabels {
+    catalog: LabelCatalog,
+    /// The pattern's target labels by identity, resolved with the chunk's
+    /// first target; the inner `None` when one of them has no identity.
+    wanted: Option<Option<smallvec::SmallVec<[LabelId; 4]>>>,
+}
+
+impl ParallelTargets<'_> {
+    /// The row of the target `hop` reaches from `src`, or `None` when it does
+    /// not match the pattern or is left to the sequential path.
+    fn row(
+        &self,
+        src: u64,
+        hop: Hop,
+        labels: &mut ChunkLabels,
+    ) -> Result<Option<Row>, ExecutionError> {
+        // Stateless snapshot read through the Layer-4 store: the snapshot
+        // seqno (a Copy value) is the shared unit across rayon workers, so no
+        // &mut Transaction crosses threads. The store owns key encoding and
+        // hands the key back for OCC.
+        use coordinode_modality::{LocalNodeStore, NodeStore as _};
+        let pctx = self.pctx;
+        let read = LocalNodeStore.read_record_at_snapshot(
+            pctx.engine,
+            pctx.mvcc_snapshot,
+            pctx.shard_id,
+            NodeId::from_raw(hop.target),
+        );
+        let Ok((target_key, target_record)) = read else {
+            return Ok(None);
+        };
+        let Some(target_record) = target_record else {
+            if let Ok(mut guard) = self.unresolved.lock() {
+                guard.push((src, hop));
+            }
+            return Ok(None);
+        };
+        // Track the node key in the OCC read-set: each worker records into
+        // the shared accumulator; merged into the statement's read-set after
+        // the parallel section.
+        if let Some(ref keys) = pctx.occ_read_keys
+            && let Ok(mut guard) = keys.node.lock()
+        {
+            guard.push(target_key);
+        }
+
+        let Some(mut row) = self.target_columns(target_record, src, hop, labels)? else {
+            return Ok(None);
+        };
+        self.bind_edge(&mut row, src, hop);
+        // Inside a correlated join a filter reads the outer row too, as the
+        // sequential path does.
+        let passes = passes_inline_filters(
+            &mut row,
+            self.params,
+            self.filters,
+            pctx.correlated_row,
+            pctx.budget,
+        )?;
+        Ok(passes.then_some(row))
+    }
+
+    /// The input row with the target's columns, or `None` when `record` lacks
+    /// one of the pattern's labels.
+    fn target_columns(
+        &self,
+        mut record: NodeRecord,
+        src: u64,
+        hop: Hop,
+        labels: &mut ChunkLabels,
+    ) -> Result<Option<Row>, ExecutionError> {
+        let ChunkLabels { catalog, wanted } = labels;
+        let pctx = self.pctx;
+        let mut reads = snapshot_reads(pctx)?;
+        let wanted = match wanted {
+            Some(ids) => ids,
+            unresolved => unresolved.insert(catalog.ids(&mut reads, self.params.target_labels)?),
+        };
+        // A target label without an identity is carried by no node.
+        let Some(wanted) = wanted else {
+            return Ok(None);
+        };
+        catalog.bind(&mut reads, &record.labels)?;
+        if !carries_all(&record, wanted, catalog.view.implied()) {
+            return Ok(None);
+        }
+
+        let variable = self.params.target_variable;
+        let mut row = self.input_row.clone();
+        // Update source in row so a deeper hop looks its edge properties up
+        // from the actual source, not the start node.
+        row.insert(self.params.source.to_string(), Value::Int(src as i64));
+        row.insert(variable.to_string(), Value::Int(hop.target as i64));
+        // Move the decoded payloads; draining retains the record's labels so
+        // metadata keeps its original precedence below.
+        for (field_id, value) in record.props.drain() {
+            if let Some(field_name) = pctx.interner.resolve(field_id) {
+                row.insert(format!("{variable}.{field_name}"), value);
+            }
+        }
+        for (name, value) in record.extra.take().into_iter().flatten() {
+            row.insert(format!("{variable}.{name}"), value);
+        }
+        write_label_columns(&mut row, variable, &record, &catalog.view);
+        if let Some(primary) = record.primary_label()
+            && let Some(schema) = catalog.schema_of(&mut reads, primary)?
+        {
+            inject_computed_from_schema(&mut row, variable, schema, pctx.evaluation_time);
+        }
+        Ok(Some(row))
+    }
+
+    /// Bind the edge variable, when the pattern has one, to the edge `hop`
+    /// crossed from `src`.
+    fn bind_edge(&self, row: &mut Row, src: u64, hop: Hop) {
+        let (Some(ev), Some(et)) = (
+            self.params.edge_variable,
+            self.params.edge_types.get(hop.edge_type),
+        ) else {
+            return;
+        };
+        let pctx = self.pctx;
+        let (from, to) = hop.endpoints(src);
+        let ends = (NodeId::from_raw(from), NodeId::from_raw(to));
+        insert_edge_type(row, ev, et);
+        insert_edge_endpoints(row, ev, ends);
+        // The same stateless snapshot read as the target's.
+        use coordinode_modality::{EdgeStore as _, LocalEdgeStore};
+        let (key, bytes) = LocalEdgeStore
+            .edgeprop_at_snapshot(pctx.engine, pctx.mvcc_snapshot, et, ends.0, ends.1)
+            .unwrap_or((Vec::new(), None));
+        // Track the EdgeProp key in the OCC read-set.
+        if let Some(ref keys) = pctx.occ_read_keys
+            && let Ok(mut guard) = keys.edge_prop.lock()
+        {
+            guard.push(key);
+        }
+        if let Some(bytes) = bytes {
+            insert_encoded_edge_props(row, ev, &bytes, pctx.interner);
+        }
+    }
+}
+
+/// Whether the rows of `fan_out` targets are built in parallel. The parallel
+/// path bypasses `ExecutionContext` and its prefix scans, so a temporal edge
+/// type or target label, whose versions need them, forces the sequential one,
+/// as does a requested path, whose route is bound exactly.
+fn builds_in_parallel(
+    fan_out: usize,
+    params: &TraverseParams<'_>,
+    ctx: &mut ExecutionContext<'_>,
+) -> bool {
+    let temporal = targets_temporal_label(params, ctx) || params.edge_temporal.iter().any(|t| *t);
+    ctx.adaptive.enabled
+        && !ctx.txn.has_schema_changes()
+        && !temporal
+        && params.path_variable.is_none()
+        && fan_out >= ctx.adaptive.parallel_threshold
+}
+
+/// The rows of `neighbors` built in parallel, and the targets with no plain
+/// record (temporal nodes the pattern does not label, or dangling edges),
+/// which the sequential path reads, versions included.
+fn rows_in_parallel(
+    neighbors: &[(u64, Hop)],
+    row: &Row,
+    params: &TraverseParams<'_>,
+    filters: &TraversalFilters,
+    budget: &coordinode_core::budget::QueryBudget,
+    ctx: &mut ExecutionContext<'_>,
+) -> Result<(Vec<Row>, Vec<(u64, Hop)>), ExecutionError> {
+    let pctx = ParallelCtx {
+        engine: ctx.engine,
+        interner: ctx.interner,
+        shard_id: ctx.shard_id,
+        // The engine-only executor also binds a statement adjacency snapshot
+        // at entry. Use that same view for target records and schema; never
+        // choose a fresh view inside a worker.
+        mvcc_snapshot: ctx.mvcc_snapshot.or(ctx.txn.adj_snapshot()),
+        chunk_size: ctx.adaptive.parallel_chunk_size,
+        evaluation_time: ctx.valid_now,
+        correlated_row: ctx.correlated_row.as_ref(),
+        budget,
+        schema_reads: parking_lot::Mutex::new(HashMap::new()),
+        // Read keys are not collected: the default conflict level validates
+        // writes only, so commit never consults a read set, and filling these
+        // vectors would be per-row work feeding a set nobody reads.
+        occ_read_keys: None,
+    };
+    let targets = ParallelTargets {
+        input_row: row,
+        params,
+        filters,
+        pctx: &pctx,
+        unresolved: Mutex::new(Vec::new()),
+    };
+    let rows = process_targets_parallel(neighbors, &targets)?;
+    let unresolved = targets.unresolved.into_inner().unwrap_or_default();
+    let ParallelCtx {
+        schema_reads,
+        occ_read_keys,
+        ..
+    } = pctx;
+    for (label, revision) in schema_reads.into_inner() {
+        ctx.txn.note_label_schema_read(&label, revision);
+    }
+    // Merge OCC read keys from parallel workers into the Layer-3 scope via the
+    // typed per-partition extends.
+    if let Some(keys) = occ_read_keys
+        && let Some(scope) = ctx.ensure_occ_scope()
+    {
+        if let Ok(mut node) = keys.node.lock() {
+            scope.extend_node_keys(node.drain(..));
+        }
+        if let Ok(mut edge_prop) = keys.edge_prop.lock() {
+            scope.extend_edge_prop_keys(edge_prop.drain(..));
+        }
+    }
+    Ok((rows, unresolved))
+}
+
+/// The rows of the target `hop` reaches from `src`, built sequentially.
+fn rows_of_hop(
+    src: u64,
+    hop: Hop,
+    row: &Row,
+    params: &TraverseParams<'_>,
+    filters: &TraversalFilters,
+    ctx: &mut ExecutionContext<'_>,
+) -> Result<Vec<Row>, ExecutionError> {
+    // Past the first hop the source is an intermediate node, so the edge's
+    // properties are looked up from a row bound to it. A row that binds the
+    // source already is read as it is, without a copy.
+    let rebound;
+    let input_row = match row.get(params.source) {
+        Some(Value::Int(bound)) if *bound as u64 == src => row,
+        _ => {
+            let mut copy = row.clone();
+            copy.insert(params.source.to_string(), Value::Int(src as i64));
+            rebound = copy;
+            &rebound
+        }
+    };
+    let trp = TargetRowParams {
+        input_row,
+        target_uid: hop.target,
+        incoming: hop.incoming,
+        edge_type: params.edge_types.get(hop.edge_type).map(String::as_str),
+        edge_is_temporal: params
+            .edge_temporal
+            .get(hop.edge_type)
+            .copied()
+            .unwrap_or(false),
+        filters,
+    };
+    build_target_rows(&trp, params, ctx)
 }
 
 /// The catalog at the parallel section's snapshot, which every worker reads
@@ -11758,12 +11897,9 @@ fn execute_single_hop_traverse(
     params: &TraverseParams<'_>,
     ctx: &mut ExecutionContext<'_>,
 ) -> Result<Vec<Row>, ExecutionError> {
-    let mut results = Vec::new();
-    let use_parallel = ctx.adaptive.enabled && ctx.adaptive.parallel_threshold > 0;
     // Its own handle: charges taken here outlive the borrows of `ctx` below.
     let budget = Arc::clone(&ctx.budget);
-    // Rows kept stay charged for the rest of the statement.
-    let mut kept = budget.empty_charge();
+    let mut out = KeptRows::on(&budget);
     // The outer row a correlated join lends stays the same for the whole
     // traversal: what its filters read of it is found once.
     let filters = TraversalFilters::of(params, ctx.correlated_row.as_ref());
@@ -11784,154 +11920,116 @@ fn execute_single_hop_traverse(
             &mut held,
         )?;
 
-        // Parallel path doesn't yet support temporal version fan-out (it bypasses
-        // ExecutionContext and prefix scans), so any temporal edge type in the
-        // traversal forces the sequential path. Non-temporal queries keep the
-        // parallel optimization.
-        let has_temporal = params.edge_temporal.iter().any(|t| *t);
-        // Temporal target labels need per-version prefix scans
-        // which the parallel target-materialisation path doesn't speak
-        // yet. Force sequential when any target label is temporal —
-        // mirrors the same gate as temporal edges above.
-        let target_has_temporal = params.target_labels.iter().any(|lbl| {
-            ctx.load_current_label_schema(lbl)
-                .ok()
-                .flatten()
-                .is_some_and(|s| s.temporal)
-        });
-
-        // Switch to parallel when fan-out exceeds threshold. A requested path
-        // projection forces the sequential path so the route is bound exactly.
-        if use_parallel
-            && !ctx.txn.has_schema_changes()
-            && !has_temporal
-            && !target_has_temporal
-            && params.path_variable.is_none()
-            && neighbors.len() >= ctx.adaptive.parallel_threshold
-        {
+        let src = source_id.as_raw();
+        if builds_in_parallel(neighbors.len(), params, ctx) && ctx.adaptive.parallel_threshold > 0 {
             ctx.warnings.push(format!(
                 "adaptive: parallel processing activated for node {} ({} edges, threshold {})",
                 source_id.as_raw(),
                 neighbors.len(),
                 ctx.adaptive.parallel_threshold,
             ));
-            let pctx = ParallelCtx {
-                engine: ctx.engine,
-                interner: ctx.interner,
-                shard_id: ctx.shard_id,
-                // The engine-only executor also binds a statement adjacency
-                // snapshot at entry. Use that same view for target records
-                // and schema; never choose a fresh view inside a worker.
-                mvcc_snapshot: ctx.mvcc_snapshot.or(ctx.txn.adj_snapshot()),
-                chunk_size: ctx.adaptive.parallel_chunk_size,
-                evaluation_time: ctx.valid_now,
-                correlated_row: ctx.correlated_row.as_ref(),
-                budget: &budget,
-                schema_reads: parking_lot::Mutex::new(HashMap::new()),
-                // Read keys are not collected: the default conflict level
-                // validates writes only, so commit never consults a read set.
-                // FOR UPDATE / the serializable level re-enable collection
-                // selectively when they land; until then filling these vectors
-                // was per-row work feeding a set nobody read.
-                occ_read_keys: None,
-            };
-            let src_raw = source_id.as_raw();
-            let with_src: Vec<(u64, Hop)> = neighbors.iter().map(|&hop| (src_raw, hop)).collect();
-            let unresolved = Mutex::new(Vec::new());
-            let parallel_rows =
-                process_targets_parallel(&with_src, row, params, &filters, &pctx, &unresolved)?;
-            for (label, revision) in pctx.schema_reads.lock().iter() {
-                ctx.txn.note_label_schema_read(label, *revision);
-            }
-            // Merge OCC read keys from parallel workers into the Layer-3 scope
-            // via the typed per-partition extends.
-            if let Some(ref keys) = pctx.occ_read_keys
-                && let Some(scope) = ctx.ensure_occ_scope()
-            {
-                if let Ok(mut node) = keys.node.lock() {
-                    scope.extend_node_keys(node.drain(..));
-                }
-                if let Ok(mut ep) = keys.edge_prop.lock() {
-                    scope.extend_edge_prop_keys(ep.drain(..));
-                }
-            }
-            keep_rows(&mut kept, parallel_rows, &mut results)?;
-            // Targets with no plain record (temporal nodes the pattern does
-            // not label, or dangling edges) take the sequential path, which
-            // reads their versions.
-            for (_, hop) in unresolved.into_inner().unwrap_or_default() {
-                let trp = TargetRowParams {
-                    input_row: row,
-                    target_uid: hop.target,
-                    incoming: hop.incoming,
-                    edge_type: params.edge_types.get(hop.edge_type).map(String::as_str),
-                    edge_is_temporal: params
-                        .edge_temporal
-                        .get(hop.edge_type)
-                        .copied()
-                        .unwrap_or(false),
-                    filters: &filters,
-                };
-                let target_rows = build_target_rows(&trp, params, ctx)?;
-                keep_rows(&mut kept, target_rows, &mut results)?;
-            }
+            let with_src: Vec<(u64, Hop)> = neighbors.iter().map(|&hop| (src, hop)).collect();
+            keep_rows_in_parallel(&with_src, row, params, &filters, &mut out, ctx)?;
         } else {
-            // Sequential path for normal fan-out
-            for hop in neighbors {
-                let target_uid = hop.target;
-                let edge_type = params.edge_types.get(hop.edge_type).map(String::as_str);
-                let edge_is_temporal = params
-                    .edge_temporal
-                    .get(hop.edge_type)
-                    .copied()
-                    .unwrap_or(false);
-                let trp = TargetRowParams {
-                    input_row: row,
-                    target_uid,
-                    incoming: hop.incoming,
-                    edge_type,
-                    edge_is_temporal,
-                    filters: &filters,
-                };
-                let mut target_rows = build_target_rows(&trp, params, ctx)?;
-                if let Some(pv) = params.path_variable {
-                    // One-hop named path: source -> target, over the edge as
-                    // it is stored.
-                    let (rel_source, rel_target) = hop.endpoints(source_id.as_raw());
-                    let path = Value::Path(coordinode_core::graph::types::PathValue {
-                        nodes: vec![source_id.as_raw(), target_uid],
-                        rels: vec![coordinode_core::graph::types::PathRel {
-                            edge_type: edge_type.unwrap_or_default().to_string(),
-                            source: rel_source,
-                            target: rel_target,
-                        }],
-                    });
-                    for r in &mut target_rows {
-                        r.insert(pv.to_string(), path.clone());
-                    }
-                }
-                keep_rows(&mut kept, target_rows, &mut results)?;
-            }
+            // One-hop named path: source -> target, over the edge as it is
+            // stored.
+            let route = |src: u64, hop: Hop| {
+                let (rel_source, rel_target) = hop.endpoints(src);
+                let edge_type = params.edge_types.get(hop.edge_type);
+                Value::Path(coordinode_core::graph::types::PathValue {
+                    nodes: vec![src, hop.target],
+                    rels: vec![coordinode_core::graph::types::PathRel {
+                        edge_type: edge_type.cloned().unwrap_or_default(),
+                        source: rel_source,
+                        target: rel_target,
+                    }],
+                })
+            };
+            let hops = neighbors.into_iter().map(|hop| (src, hop));
+            keep_rows_in_sequence(hops, row, route, params, &filters, &mut out, ctx)?;
         }
         drop(held);
     }
 
-    kept.keep_until_query_ends();
-    Ok(results)
+    Ok(out.into_rows())
 }
 
-/// Move `rows` into `results`, charging `kept` for them first.
-fn keep_rows(
-    kept: &mut coordinode_core::budget::MemoryCharge<'_>,
+/// The rows a traversal has built, charged for the rest of the statement.
+struct KeptRows<'b> {
+    budget: &'b coordinode_core::budget::QueryBudget,
+    charge: coordinode_core::budget::MemoryCharge<'b>,
     rows: Vec<Row>,
-    results: &mut Vec<Row>,
+}
+
+impl<'b> KeptRows<'b> {
+    fn on(budget: &'b coordinode_core::budget::QueryBudget) -> Self {
+        Self {
+            budget,
+            charge: budget.empty_charge(),
+            rows: Vec::new(),
+        }
+    }
+
+    /// Add `rows`, charged first.
+    fn keep(
+        &mut self,
+        rows: impl AsRef<[Row]> + IntoIterator<Item = Row>,
+    ) -> Result<(), ExecutionError> {
+        let held = rows
+            .as_ref()
+            .iter()
+            .map(crate::executor::row::row_held_bytes);
+        self.charge.grow(held.sum::<u64>())?;
+        self.rows.extend(rows);
+        Ok(())
+    }
+
+    fn into_rows(self) -> Vec<Row> {
+        self.charge.keep_until_query_ends();
+        self.rows
+    }
+}
+
+/// Keep the rows of `neighbors`, built in parallel; the targets that path
+/// cannot read follow sequentially. It runs only without a path variable, so
+/// no route is bound.
+fn keep_rows_in_parallel(
+    neighbors: &[(u64, Hop)],
+    row: &Row,
+    params: &TraverseParams<'_>,
+    filters: &TraversalFilters,
+    out: &mut KeptRows<'_>,
+    ctx: &mut ExecutionContext<'_>,
 ) -> Result<(), ExecutionError> {
-    kept.grow(
-        rows.iter()
-            .map(crate::executor::row::row_held_bytes)
-            .sum::<u64>(),
-    )?;
-    results.extend(rows);
+    let (rows, unresolved) = rows_in_parallel(neighbors, row, params, filters, out.budget, ctx)?;
+    out.keep(rows)?;
+    for (src, hop) in unresolved {
+        out.keep(rows_of_hop(src, hop, row, params, filters, ctx)?)?;
+    }
+    Ok(())
+}
+
+/// Keep the rows of `neighbors`, built one target at a time, each with its
+/// `route` bound when the pattern names its path.
+fn keep_rows_in_sequence(
+    neighbors: impl IntoIterator<Item = (u64, Hop)>,
+    row: &Row,
+    route: impl Fn(u64, Hop) -> Value,
+    params: &TraverseParams<'_>,
+    filters: &TraversalFilters,
+    out: &mut KeptRows<'_>,
+    ctx: &mut ExecutionContext<'_>,
+) -> Result<(), ExecutionError> {
+    for (src, hop) in neighbors {
+        let mut rows = rows_of_hop(src, hop, row, params, filters, ctx)?;
+        if let Some(path_variable) = params.path_variable {
+            let path = route(src, hop);
+            for row in &mut rows {
+                row.insert(path_variable.to_string(), path.clone());
+            }
+        }
+        out.keep(rows)?;
+    }
     Ok(())
 }
 
@@ -12051,324 +12149,241 @@ fn execute_varlen_traverse(
     let minimal_emit =
         dedup_targets && params.target_labels.is_empty() && params.target_filters.is_empty();
 
-    let mut results = Vec::new();
     // Its own handle: charges taken here outlive the borrows of `ctx` below.
     let budget = Arc::clone(&ctx.budget);
-    // Rows kept stay charged for the rest of the statement.
-    let mut kept = budget.empty_charge();
-    // An entry of a visited set or of the predecessor map: its key and value
-    // with the hash table's slot and control byte.
-    let set_entry = (core::mem::size_of::<(u64, u64, usize)>() + 1) as u64;
-    let pred_entry = (core::mem::size_of::<(u64, Option<(u64, usize)>)>() + 1) as u64;
+    let mut out = KeptRows::on(&budget);
     // The outer row a correlated join lends stays the same for the whole
     // traversal: what its filters read of it is found once.
     let filters = TraversalFilters::of(params, ctx.correlated_row.as_ref());
 
     for row in input_rows {
-        let source_id = match row.get(params.source) {
-            Some(Value::Int(id)) => NodeId::from_raw(*id as u64),
-            _ => continue,
+        let Some(Value::Int(source)) = row.get(params.source) else {
+            continue;
         };
-        // The traversal's visited sets, predecessor map and current frontier,
-        // held for this source's whole traversal.
-        let mut traversal = budget.empty_charge();
+        let source = *source as u64;
+        let mut walk = VarlenWalk::from_source(source, params, dedup_targets, &budget);
         let mut frontier_bytes = 0u64;
-        let mut sets_bytes = 0u64;
-
-        // Edge-level cycle detection: the edge's stored (source, target,
-        // edge_type_idx), whichever end it was walked from. Prevents
-        // traversing the same relationship twice per BFS invocation.
-        // Keys are internal ids (not attacker-controlled), so a fast non-DoS
-        // hasher is the right choice on this hot loop.
-        let mut visited_edges: rustc_hash::FxHashSet<(u64, u64, usize)> =
-            rustc_hash::FxHashSet::default();
-
-        // Nodes already expanded in this traversal. A node is expanded at most
-        // once: re-expanding it (reached again via a different edge at the same
-        // or a later depth) would only re-encounter its already-visited
-        // out-edges, so the emitted rows are identical and the adjacency read
-        // is pure waste. Guarding here removes that waste across every depth.
-        let mut expanded: rustc_hash::FxHashSet<u64> = rustc_hash::FxHashSet::default();
-
-        // Target nodes already emitted as a result row for this source. Only
-        // consulted when `dedup_targets` is set; keeps each reached node to one
-        // emitted row within the [min..max] window.
-        let mut emitted_targets: rustc_hash::FxHashSet<u64> = rustc_hash::FxHashSet::default();
-
-        // Predecessor map for named-path reconstruction: only built when a path
-        // variable is requested. `pred[n] = Some((prev, edge_type_idx))`, the
-        // source's entry is `None`. Records the first (shortest) route to each
-        // reached node.
-        let mut pred: rustc_hash::FxHashMap<u64, Option<(u64, Hop)>> =
-            rustc_hash::FxHashMap::default();
-        if params.path_variable.is_some() {
-            pred.insert(source_id.as_raw(), None);
-        }
-
-        // Adaptive: track total edges processed for divergence detection.
-        let mut edges_processed: usize = 0;
         let mut divergence_detected = false;
-
-        // Expected fan-out per depth (from cost estimation defaults).
-        let expected_per_depth = 50.0_f64; // matches CostDefaults::avg_fan_out
-
         // Frontier: UIDs at the current BFS depth.
-        let mut frontier: Vec<u64> = vec![source_id.as_raw()];
+        let mut frontier: Vec<u64> = vec![source];
 
         for depth in 1..=max_hops {
             if frontier.is_empty() {
                 break;
             }
-
-            let mut next_frontier: Vec<u64> = Vec::new();
             // This depth's expansions, next frontier and emitted neighbours.
-            let mut level = traversal.empty_like();
-            let depth_start_edges = edges_processed;
-
-            // Collect all unique neighbors across the frontier for this depth
-            let mut depth_neighbors: Vec<(u64, Hop)> = Vec::new(); // (src, hop)
-
-            // Expand the whole depth frontier in one step. Each node expands at
-            // most once across the traversal, so filter to the not-yet-expanded
-            // members (in frontier order) and hand them to the frontier-level
-            // expansion seam. The single-shard engine expands locally; the
-            // distributed engine routes each source to its owning shard, which
-            // runs this same expansion and returns its slice (scatter-gather).
-            // The set of expanded nodes and the list to expand grow by at
-            // most the frontier: charged before they do.
-            level.grow(frontier.len() as u64 * (set_entry + core::mem::size_of::<u64>() as u64))?;
-            let to_expand: Vec<u64> = frontier
-                .iter()
-                .copied()
-                .filter(|&src_uid| expanded.insert(src_uid))
-                .collect();
-            let expansions = expand_frontier(&to_expand, params, ctx, &mut level)?;
-
-            // Each expansion may enter the visited set, the next frontier,
-            // the predecessor map, the emitted set and this depth's
-            // neighbours: charged for all of them before any grows.
-            let per_expansion = set_entry
-                + core::mem::size_of::<u64>() as u64
-                + if params.path_variable.is_some() {
-                    pred_entry
-                } else {
-                    0
-                }
-                + if dedup_targets { set_entry } else { 0 }
-                + core::mem::size_of::<(u64, Hop)>() as u64;
-            level.grow(expansions.len() as u64 * per_expansion)?;
-            for (src_uid, hop) in expansions {
-                let tgt_uid = hop.target;
-                let (stored_src, stored_tgt) = hop.endpoints(src_uid);
-                if !visited_edges.insert((stored_src, stored_tgt, hop.edge_type)) {
-                    continue;
-                }
-                edges_processed += 1;
-                next_frontier.push(tgt_uid);
-                if params.path_variable.is_some() {
-                    pred.entry(tgt_uid).or_insert(Some((src_uid, hop)));
-                }
-                if depth >= min_hops && (!dedup_targets || emitted_targets.insert(tgt_uid)) {
-                    depth_neighbors.push((src_uid, hop));
-                }
-            }
-            // The sets and the map outlive this depth: their part of the
-            // charge moves to the traversal's.
-            let lasting = visited_edges.len() as u64 * set_entry
-                + pred.len() as u64 * pred_entry
-                + emitted_targets.len() as u64 * set_entry
-                + expanded.len() as u64 * set_entry;
-            if lasting > sets_bytes {
-                let more = lasting - sets_bytes;
-                traversal.grow(more)?;
-                level.shrink(more);
-                sets_bytes = lasting;
-            }
-
-            // Adaptive check: detect divergence at this depth
-            if ctx.adaptive.enabled && ctx.adaptive.check_interval > 0 && !divergence_detected {
-                let expected = expected_per_depth * depth as f64;
-                let actual = edges_processed as f64;
-                if expected > 0.0 && actual / expected > ctx.adaptive.switch_threshold {
-                    divergence_detected = true;
-                    ctx.warnings.push(format!(
-                        "adaptive: variable-length traversal divergence detected \
-                         at depth {depth}: {edges_processed} edges processed \
-                         (expected ~{:.0}, threshold {:.0}x). \
-                         Switching to parallel processing.",
-                        expected, ctx.adaptive.switch_threshold,
-                    ));
-                }
-            }
-
-            // Per-depth fan-out check
-            let depth_edges = edges_processed - depth_start_edges;
-            let frontier_size = frontier.len();
-            if ctx.adaptive.enabled && frontier_size > 0 && !divergence_detected {
-                let actual_fan_out = depth_edges as f64 / frontier_size as f64;
-                if actual_fan_out > expected_per_depth * ctx.adaptive.switch_threshold {
-                    divergence_detected = true;
-                    ctx.warnings.push(format!(
-                        "adaptive: super-node fan-out at depth {depth}: \
-                         avg {actual_fan_out:.0} edges/node \
-                         (expected ~{expected_per_depth:.0}, threshold {:.0}x). \
-                         Switching to parallel processing.",
-                        ctx.adaptive.switch_threshold,
-                    ));
-                }
+            let mut level = walk.held.empty_like();
+            let edges_before = walk.edges;
+            let (next_frontier, reached) =
+                walk.step(&frontier, depth >= min_hops, params, &mut level, ctx)?;
+            if !divergence_detected {
+                let depth_edges = walk.edges - edges_before;
+                divergence_detected =
+                    warn_on_divergence(depth, walk.edges, depth_edges, frontier.len(), ctx);
             }
 
             // Build result rows: parallel if enough neighbors, sequential otherwise.
-            // Temporal edges and temporal target labels force sequential —
-            // the parallel path doesn't yet know how to fan out across
-            // stored versions on either axis.
-            let has_temporal = params.edge_temporal.iter().any(|t| *t);
-            let target_has_temporal = params.target_labels.iter().any(|lbl| {
-                ctx.load_current_label_schema(lbl)
-                    .ok()
-                    .flatten()
-                    .is_some_and(|s| s.temporal)
-            });
-            let use_parallel = ctx.adaptive.enabled
-                && !ctx.txn.has_schema_changes()
-                && !has_temporal
-                && !target_has_temporal
-                && params.path_variable.is_none()
-                && depth_neighbors.len() >= ctx.adaptive.parallel_threshold;
-
             if minimal_emit {
                 // Bare target binding only: count(DISTINCT target) reads nothing
-                // else. depth_neighbors is already deduped to distinct targets.
-                for &(_src_uid, hop) in &depth_neighbors {
-                    let mut out = row.clone();
-                    out.insert(
+                // else. `reached` is already deduped to distinct targets.
+                for (_, hop) in reached {
+                    let mut bare = row.clone();
+                    bare.insert(
                         params.target_variable.to_string(),
                         Value::Int(hop.target as i64),
                     );
-                    keep_rows(&mut kept, vec![out], &mut results)?;
+                    out.keep([bare])?;
                 }
-            } else if use_parallel {
-                // depth_neighbors already has (src, tgt, et_idx) — pass directly
-                let pctx = ParallelCtx {
-                    engine: ctx.engine,
-                    interner: ctx.interner,
-                    shard_id: ctx.shard_id,
-                    // Both executor modes have already bound the statement
-                    // adjacency view; reuse it for records and schema.
-                    mvcc_snapshot: ctx.mvcc_snapshot.or(ctx.txn.adj_snapshot()),
-                    chunk_size: ctx.adaptive.parallel_chunk_size,
-                    evaluation_time: ctx.valid_now,
-                    correlated_row: ctx.correlated_row.as_ref(),
-                    budget: &budget,
-                    schema_reads: parking_lot::Mutex::new(HashMap::new()),
-                    // See the single-hop site: reads are not conflict-tracked
-                    // at the default level, so nothing collects here either.
-                    occ_read_keys: None,
-                };
-                let unresolved = Mutex::new(Vec::new());
-                let parallel_rows = process_targets_parallel(
-                    &depth_neighbors,
-                    row,
-                    params,
-                    &filters,
-                    &pctx,
-                    &unresolved,
-                )?;
-                for (label, revision) in pctx.schema_reads.lock().iter() {
-                    ctx.txn.note_label_schema_read(label, *revision);
-                }
-                // Merge OCC read keys from parallel workers into the Layer-3
-                // scope via the typed per-partition extends.
-                if let Some(ref keys) = pctx.occ_read_keys
-                    && let Some(scope) = ctx.ensure_occ_scope()
-                {
-                    if let Ok(mut node) = keys.node.lock() {
-                        scope.extend_node_keys(node.drain(..));
-                    }
-                    if let Ok(mut ep) = keys.edge_prop.lock() {
-                        scope.extend_edge_prop_keys(ep.drain(..));
-                    }
-                }
-                keep_rows(&mut kept, parallel_rows, &mut results)?;
-                // As at the single-hop site: targets with no plain record are
-                // read sequentially, versions included. The parallel path runs
-                // only without a path variable, so no route is bound here.
-                for (src_uid, hop) in unresolved.into_inner().unwrap_or_default() {
-                    let mut hop_row = row.clone();
-                    hop_row.insert(params.source.to_string(), Value::Int(src_uid as i64));
-                    let trp = TargetRowParams {
-                        input_row: &hop_row,
-                        target_uid: hop.target,
-                        incoming: hop.incoming,
-                        edge_type: params.edge_types.get(hop.edge_type).map(String::as_str),
-                        edge_is_temporal: params
-                            .edge_temporal
-                            .get(hop.edge_type)
-                            .copied()
-                            .unwrap_or(false),
-                        filters: &filters,
-                    };
-                    let target_rows = build_target_rows(&trp, params, ctx)?;
-                    keep_rows(&mut kept, target_rows, &mut results)?;
-                }
+            } else if builds_in_parallel(reached.len(), params, ctx) {
+                keep_rows_in_parallel(&reached, row, params, &filters, &mut out, ctx)?;
             } else {
-                for &(src_uid, hop) in &depth_neighbors {
-                    let (tgt_uid, et_idx) = (hop.target, hop.edge_type);
-                    // For depth > 1 the source becomes an intermediate node, so
-                    // edge property lookups must rebind it to that node. At depth
-                    // 1 (and any hop whose source is still the original) the row
-                    // already binds `source_id`, so skip the per-edge row clone
-                    // and the source-key allocation entirely on that hot path.
-                    let hop_row;
-                    let input_row: &Row = if src_uid == source_id.as_raw() {
-                        row
-                    } else {
-                        let mut r = row.clone();
-                        r.insert(params.source.to_string(), Value::Int(src_uid as i64));
-                        hop_row = r;
-                        &hop_row
-                    };
-
-                    let edge_type = params.edge_types.get(et_idx).map(String::as_str);
-                    let edge_is_temporal =
-                        params.edge_temporal.get(et_idx).copied().unwrap_or(false);
-                    let trp = TargetRowParams {
-                        input_row,
-                        target_uid: tgt_uid,
-                        incoming: hop.incoming,
-                        edge_type,
-                        edge_is_temporal,
-                        filters: &filters,
-                    };
-                    let mut target_rows = build_target_rows(&trp, params, ctx)?;
-                    if let Some(pv) = params.path_variable {
-                        let path = reconstruct_bfs_path(
-                            source_id.as_raw(),
-                            tgt_uid,
-                            &pred,
-                            params.edge_types,
-                        );
-                        for r in &mut target_rows {
-                            r.insert(pv.to_string(), path.clone());
-                        }
-                    }
-                    keep_rows(&mut kept, target_rows, &mut results)?;
-                }
+                let route = |_, hop: Hop| walk.route(source, hop.target, params.edge_types);
+                keep_rows_in_sequence(reached, row, route, params, &filters, &mut out, ctx)?;
             }
 
             frontier = next_frontier;
             // The next frontier lives on as the frontier, in place of the
             // last; the rest of this depth's memory is gone with its charge.
-            traversal.shrink(frontier_bytes);
+            walk.held.shrink(frontier_bytes);
             frontier_bytes = (frontier.len() * core::mem::size_of::<u64>()) as u64;
-            traversal.grow(frontier_bytes)?;
+            walk.held.grow(frontier_bytes)?;
             drop(level);
         }
-        drop(traversal);
     }
 
-    kept.keep_until_query_ends();
-    Ok(results)
+    Ok(out.into_rows())
+}
+
+/// What an entry of a visited set takes: its key and value with the hash
+/// table's slot and control byte.
+const SET_ENTRY: u64 = (core::mem::size_of::<(u64, u64, usize)>() + 1) as u64;
+/// What an entry of the predecessor map takes, counted as [`SET_ENTRY`] is.
+const PRED_ENTRY: u64 = (core::mem::size_of::<(u64, Option<(u64, usize)>)>() + 1) as u64;
+
+/// The state of one source's variable-length traversal. The keys are internal
+/// ids (not attacker-controlled), so a fast non-DoS hasher is the right choice
+/// on this hot loop.
+struct VarlenWalk<'b> {
+    /// Pays for the sets, the predecessor map and the current frontier for
+    /// this source's whole traversal.
+    held: coordinode_core::budget::MemoryCharge<'b>,
+    /// The part of `held` the sets and the map take.
+    sets_bytes: u64,
+    /// Edge-level cycle detection: the edge's stored (source, target,
+    /// edge_type_idx), whichever end it was walked from. Prevents traversing
+    /// the same relationship twice.
+    visited_edges: rustc_hash::FxHashSet<(u64, u64, usize)>,
+    /// Nodes already expanded. A node is expanded at most once: re-expanding
+    /// it (reached again via a different edge at the same or a later depth)
+    /// would only re-encounter its already-visited out-edges, so the emitted
+    /// rows are identical and the adjacency read is pure waste.
+    expanded: rustc_hash::FxHashSet<u64>,
+    /// Target nodes already emitted, kept only when each is emitted once.
+    emitted: Option<rustc_hash::FxHashSet<u64>>,
+    /// The first (shortest) route to each reached node, kept only when the
+    /// pattern names its path: the node before it and the hop between them,
+    /// `None` for the source.
+    pred: Option<rustc_hash::FxHashMap<u64, Option<(u64, Hop)>>>,
+    /// Edges walked so far.
+    edges: usize,
+}
+
+impl<'b> VarlenWalk<'b> {
+    fn from_source(
+        source: u64,
+        params: &TraverseParams<'_>,
+        dedup_targets: bool,
+        budget: &'b coordinode_core::budget::QueryBudget,
+    ) -> Self {
+        Self {
+            held: budget.empty_charge(),
+            sets_bytes: 0,
+            visited_edges: rustc_hash::FxHashSet::default(),
+            expanded: rustc_hash::FxHashSet::default(),
+            emitted: dedup_targets.then(rustc_hash::FxHashSet::default),
+            pred: params
+                .path_variable
+                .map(|_| core::iter::once((source, None)).collect()),
+            edges: 0,
+        }
+    }
+
+    /// Walk one hop from the whole `frontier`: the next frontier, and the hops
+    /// that `emits` rows, each with its source. `level` pays for what lives
+    /// only as long as this depth.
+    fn step(
+        &mut self,
+        frontier: &[u64],
+        emits: bool,
+        params: &TraverseParams<'_>,
+        level: &mut coordinode_core::budget::MemoryCharge<'b>,
+        ctx: &mut ExecutionContext<'_>,
+    ) -> Result<(Vec<u64>, Vec<(u64, Hop)>), ExecutionError> {
+        // Expand the whole depth frontier in one step. Each node expands at
+        // most once across the traversal, so filter to the not-yet-expanded
+        // members (in frontier order) and hand them to the frontier-level
+        // expansion seam. The single-shard engine expands locally; the
+        // distributed engine routes each source to its owning shard, which
+        // runs this same expansion and returns its slice (scatter-gather).
+        // The set of expanded nodes and the list to expand grow by at most the
+        // frontier: charged before they do.
+        let id = core::mem::size_of::<u64>() as u64;
+        level.grow(frontier.len() as u64 * (SET_ENTRY + id))?;
+        let to_expand: Vec<u64> = frontier
+            .iter()
+            .copied()
+            .filter(|&node| self.expanded.insert(node))
+            .collect();
+        let expansions = expand_frontier(&to_expand, params, ctx, level)?;
+
+        // Each expansion may enter the visited set, the next frontier, the
+        // predecessor map, the emitted set and this depth's neighbours:
+        // charged for all of them before any grows.
+        let per_expansion = SET_ENTRY
+            + id
+            + self.pred.as_ref().map_or(0, |_| PRED_ENTRY)
+            + self.emitted.as_ref().map_or(0, |_| SET_ENTRY)
+            + core::mem::size_of::<(u64, Hop)>() as u64;
+        level.grow(expansions.len() as u64 * per_expansion)?;
+        let mut next_frontier = Vec::new();
+        let mut reached = Vec::new();
+        for (src, hop) in expansions {
+            let (stored_src, stored_tgt) = hop.endpoints(src);
+            if !self
+                .visited_edges
+                .insert((stored_src, stored_tgt, hop.edge_type))
+            {
+                continue;
+            }
+            self.edges += 1;
+            next_frontier.push(hop.target);
+            if let Some(pred) = &mut self.pred {
+                pred.entry(hop.target).or_insert(Some((src, hop)));
+            }
+            if emits && self.emitted.as_mut().is_none_or(|e| e.insert(hop.target)) {
+                reached.push((src, hop));
+            }
+        }
+        // The sets and the map outlive this depth: their part of the charge
+        // moves to the traversal's.
+        let entries = self.visited_edges.len()
+            + self.expanded.len()
+            + self.emitted.as_ref().map_or(0, |e| e.len());
+        let lasting = entries as u64 * SET_ENTRY
+            + self.pred.as_ref().map_or(0, |p| p.len()) as u64 * PRED_ENTRY;
+        if lasting > self.sets_bytes {
+            let more = lasting - self.sets_bytes;
+            self.held.grow(more)?;
+            level.shrink(more);
+            self.sets_bytes = lasting;
+        }
+        Ok((next_frontier, reached))
+    }
+
+    /// The route walked from `source` to `target`; NULL when none is kept.
+    fn route(&self, source: u64, target: u64, edge_types: &[String]) -> Value {
+        self.pred.as_ref().map_or(Value::Null, |pred| {
+            reconstruct_bfs_path(source, target, pred, edge_types)
+        })
+    }
+}
+
+/// Warn when a variable-length traversal has walked far more edges by `depth`
+/// than planned, or fans out far more at it, and say whether it has.
+fn warn_on_divergence(
+    depth: usize,
+    edges: usize,
+    depth_edges: usize,
+    frontier: usize,
+    ctx: &mut ExecutionContext<'_>,
+) -> bool {
+    // Expected fan-out per depth; matches CostDefaults::avg_fan_out.
+    const EXPECTED: f64 = 50.0;
+    if !ctx.adaptive.enabled {
+        return false;
+    }
+    let threshold = ctx.adaptive.switch_threshold;
+    let expected = EXPECTED * depth as f64;
+    if ctx.adaptive.check_interval > 0 && edges as f64 / expected > threshold {
+        ctx.warnings.push(format!(
+            "adaptive: variable-length traversal divergence detected \
+             at depth {depth}: {edges} edges processed \
+             (expected ~{expected:.0}, threshold {threshold:.0}x). \
+             Switching to parallel processing."
+        ));
+        return true;
+    }
+    let fan_out = depth_edges as f64 / frontier as f64;
+    if frontier > 0 && fan_out > EXPECTED * threshold {
+        ctx.warnings.push(format!(
+            "adaptive: super-node fan-out at depth {depth}: \
+             avg {fan_out:.0} edges/node \
+             (expected ~{EXPECTED:.0}, threshold {threshold:.0}x). \
+             Switching to parallel processing."
+        ));
+        return true;
+    }
+    false
 }
 
 /// Parameters for vector score filtering (threshold comparison + optional decay).
