@@ -71,8 +71,9 @@ rustc-hash = { workspace = true }
 # a hard limit, so a write allocates nothing for them.
 smallvec = "1"
 
-# LSM engine: coordinode-lsm-tree from crates.io
-lsm-tree = { workspace = true }
+# LSM engine: coordinode-lsm-tree from crates.io. The engine keeps its trees on
+# disk whatever codecs are built in, so it asks for `std` itself.
+lsm-tree = { workspace = true, features = ["std"] }
 
 # Channels feeding the flush, compaction and namespace-close workers.
 flume = { version = "0.12.0", default-features = false }
