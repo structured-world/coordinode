@@ -18852,16 +18852,19 @@ fn delete_bound_node(
     detach: bool,
     ctx: &mut ExecutionContext<'_>,
 ) -> Result<(), ExecutionError> {
-    let lists = incident_lists(node_id, ctx)?;
-    if !detach && !lists.is_empty() {
-        return Err(ExecutionError::Unsupported(format!(
-            "cannot delete node {node_id} because it still has {} \
-             connected edge(s). Use DETACH DELETE to remove edges first",
-            lists.len()
-        )));
+    if !detach {
+        let mut edge_count = 0u64;
+        visit_incident_lists(node_id, ctx, |_, _| edge_count += 1)?;
+        if edge_count > 0 {
+            return Err(ExecutionError::Unsupported(format!(
+                "cannot delete node {node_id} because it still has {edge_count} \
+                 connected edge(s). Use DETACH DELETE to remove edges first"
+            )));
+        }
+        return delete_node_record(node_id, ctx);
     }
 
-    for parts in &lists {
+    for parts in &incident_lists(node_id, ctx)? {
         if let Some(peers) = incident_list(parts, ctx)? {
             // The decoded list is held while every peer in it is unhooked.
             let budget = Arc::clone(&ctx.budget);
@@ -20030,27 +20033,39 @@ fn delete_edgeprop_for_pair(
     Ok(())
 }
 
-/// The adjacency lists `node_id` has: one per relationship type and
-/// direction it has relationships of. Two lookups per registered type,
-/// whatever number of relationships the store holds.
+/// Call `visit` with the type and direction of each adjacency list `node_id`
+/// has: one per relationship type and direction it has relationships of. Two
+/// lookups per registered type, whatever number of relationships the store
+/// holds.
+fn visit_incident_lists(
+    node_id: NodeId,
+    ctx: &mut ExecutionContext<'_>,
+    mut visit: impl FnMut(&str, AdjDirection),
+) -> Result<(), ExecutionError> {
+    for edge_type in &ctx.list_edge_types()? {
+        if ctx.adj_get_fwd(edge_type, node_id)?.is_some() {
+            visit(edge_type, AdjDirection::Out);
+        }
+        if ctx.adj_get_rev(edge_type, node_id)?.is_some() {
+            visit(edge_type, AdjDirection::In);
+        }
+    }
+    Ok(())
+}
+
+/// The adjacency lists `node_id` has, as [`visit_incident_lists`] finds them.
 fn incident_lists(
     node_id: NodeId,
     ctx: &mut ExecutionContext<'_>,
 ) -> Result<Vec<AdjKeyParts>, ExecutionError> {
     let mut lists = Vec::new();
-    for edge_type in ctx.list_edge_types()? {
-        let outgoing = ctx.adj_get_fwd(&edge_type, node_id)?.is_some();
-        let incoming = ctx.adj_get_rev(&edge_type, node_id)?.is_some();
-        for (present, direction) in [(outgoing, AdjDirection::Out), (incoming, AdjDirection::In)] {
-            if present {
-                lists.push(AdjKeyParts {
-                    edge_type: edge_type.clone(),
-                    direction,
-                    node_id,
-                });
-            }
-        }
-    }
+    visit_incident_lists(node_id, ctx, |edge_type, direction| {
+        lists.push(AdjKeyParts {
+            edge_type: edge_type.to_string(),
+            direction,
+            node_id,
+        });
+    })?;
     Ok(lists)
 }
 
@@ -20123,9 +20138,10 @@ fn edge_versions_props(
     ctx: &mut ExecutionContext<'_>,
 ) -> Result<Vec<std::collections::BTreeMap<String, Value>>, ExecutionError> {
     let versions = ctx.mvcc_scan_edge_prop_version_bytes(edge_type, src, tgt, None)?;
+    // By value: the stored bytes of each go as soon as they are decoded.
     Ok(versions
-        .iter()
-        .map(|(_, stored)| decode_edgeprop_into_map(stored, ctx))
+        .into_iter()
+        .map(|(_, stored)| decode_edgeprop_into_map(&stored, ctx))
         .collect())
 }
 
