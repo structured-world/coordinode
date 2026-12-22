@@ -5563,8 +5563,8 @@ fn upsert_on_match_concurrent_write_is_caught_by_layer3_occ() {
 }
 
 #[test]
-fn mvcc_get_node_either_dispatches_on_temporal_flag() {
-    // The runtime-branching helper must dispatch correctly:
+fn mvcc_put_node_either_dispatches_on_temporal_flag() {
+    // The runtime-branching write must dispatch correctly:
     //   None         → 16-byte non-temporal key
     //   Some(vf)     → 25-byte temporal key
     // Cross-contamination (e.g. non-temporal write read as temporal)
@@ -5601,21 +5601,16 @@ fn mvcc_get_node_either_dispatches_on_temporal_flag() {
         .expect("put t");
 
     // Non-temporal read must surface NT, not T.
-    let read_nt = ctx
-        .mvcc_get_node_either(0, id, None)
-        .expect("read nt")
-        .expect("Some");
+    let read_nt = ctx.mvcc_get_node(0, id).expect("read nt").expect("Some");
     assert_eq!(read_nt.primary_label(), Some(nt_label));
     // Temporal read at vf=5000 surfaces T.
     let read_t = ctx
-        .mvcc_get_node_either(0, id, Some(5000))
+        .mvcc_get_node_temporal(0, id, 5000)
         .expect("read t")
         .expect("Some");
     assert_eq!(read_t.primary_label(), Some(t_label));
     // Temporal read at a vf we did not write to is None.
-    let read_miss = ctx
-        .mvcc_get_node_either(0, id, Some(9999))
-        .expect("read miss");
+    let read_miss = ctx.mvcc_get_node_temporal(0, id, 9999).expect("read miss");
     assert!(read_miss.is_none());
 }
 

@@ -5055,8 +5055,7 @@ impl<'a> ExecutionContext<'a> {
 
     /// MVCC-aware typed edge-property read that branches on a
     /// runtime temporal flag. `Some(vf)` reads the per-version key,
-    /// `None` reads the non-temporal key. Counterpart to
-    /// [`Self::mvcc_get_node_either`] for edges.
+    /// `None` reads the non-temporal key.
     pub fn mvcc_get_edge_props_either(
         &mut self,
         edge_type: &str,
@@ -5270,28 +5269,9 @@ impl<'a> ExecutionContext<'a> {
         }
     }
 
-    /// MVCC-aware typed node read that branches on a runtime
-    /// temporal flag. When `valid_from_ms` is `Some(vf)`, reads the
-    /// per-version row at the 25-byte temporal key; when `None`,
-    /// reads the 16-byte non-temporal key. Used by DETACH / ATTACH
-    /// executor paths where the source label's temporal flag is only
-    /// known at runtime from the bound row.
-    pub fn mvcc_get_node_either(
-        &mut self,
-        shard_id: u16,
-        node_id: NodeId,
-        valid_from_ms: Option<i64>,
-    ) -> Result<Option<NodeRecord>, ExecutionError> {
-        match valid_from_ms {
-            Some(vf) => self.mvcc_get_node_temporal(shard_id, node_id, vf),
-            None => self.mvcc_get_node(shard_id, node_id),
-        }
-    }
-
     /// MVCC-aware typed node write that branches on a runtime
-    /// temporal flag. Symmetric counterpart to
-    /// [`Self::mvcc_get_node_either`] — writes at the temporal key
-    /// when `valid_from_ms = Some(vf)`, otherwise at the non-temporal
+    /// temporal flag: writes at the temporal key when
+    /// `valid_from_ms = Some(vf)`, otherwise at the non-temporal
     /// 16-byte key.
     pub fn mvcc_put_node_either(
         &mut self,
@@ -18544,8 +18524,8 @@ fn stored_node_type(
     }
 }
 
-/// The version of a temporal node a row matched, which a SET or a REMOVE
-/// closes to open the next one.
+/// The version of a temporal node a row matched, which a SET, a REMOVE or a
+/// document move closes to open the next one.
 struct MatchedVersion {
     node_id: NodeId,
     valid_from: i64,
@@ -20248,42 +20228,147 @@ fn execute_detach_document(
         None => None,
     };
 
-    // DETACH DOCUMENT on a temporal source: the source-mutation side
-    // ("remove property from source") routes through the close+open
-    // dance — read source's current per-version record, build a new
-    // version with the property removed via DocDelta (applied in-memory
-    // by `apply_doc_deltas_to_record`), close current at valid_to = NOW.
-    //
-    // TRANSFER EDGES on a temporal source is rejected: the new version
-    // of the source has a different temporal identity than the closed
-    // version, and nothing yet decides which version owns the
-    // transferred edges. Without that decision we'd silently re-point
-    // edges to an ambiguous (node_id, valid_from) pair.
-
-    let mut results: Vec<Row> = Vec::new();
-
+    let detach = DocumentDetach {
+        source_variable,
+        property_path,
+        target_variable,
+        target_labels,
+        edge_type,
+        edge_direction,
+        transfer_types,
+    };
+    let mut results = Vec::with_capacity(input_rows.len());
     for input_row in input_rows {
-        let source_id = match input_row.get(source_variable) {
-            Some(Value::Int(id)) => NodeId::from_raw(*id as u64),
-            _ => {
-                return Err(ExecutionError::Unsupported(format!(
-                    "DETACH DOCUMENT: variable `{source_variable}` is not a bound node"
-                )));
+        results.push(detach.detach_from_row(input_row, ctx)?);
+    }
+    Ok(results)
+}
+
+/// The node a row binds whose document property DETACH DOCUMENT takes or
+/// ATTACH DOCUMENT writes, as the statement reads it.
+enum DocumentHolder {
+    Node {
+        node_id: NodeId,
+        record: NodeRecord,
+    },
+    /// The matched version of a temporal node.
+    Version(MatchedVersion),
+}
+
+impl DocumentHolder {
+    /// The node `node_id`, which `variable` binds in `row`, for `clause` to
+    /// change; `None` when it is not stored.
+    fn read(
+        clause: &str,
+        variable: &str,
+        node_id: NodeId,
+        row: &Row,
+        ctx: &mut ExecutionContext<'_>,
+    ) -> Result<Option<Self>, ExecutionError> {
+        if temporal_type_of_node(row, variable, ctx).is_some() {
+            let matched = MatchedVersion::read(clause, variable, row, ctx)?;
+            return Ok(matched.map(Self::Version));
+        }
+        let record = ctx.mvcc_get_node(ctx.shard_id, node_id)?;
+        Ok(record.map(|record| Self::Node { node_id, record }))
+    }
+
+    fn record(&self) -> &NodeRecord {
+        match self {
+            Self::Node { record, .. } => record,
+            Self::Version(matched) => &matched.record,
+        }
+    }
+
+    /// Apply `delta` to the node: as a merge operand, or, for a temporal
+    /// node, in the version that follows the matched one from the
+    /// statement's NOW.
+    fn change(
+        self,
+        delta: coordinode_core::graph::doc_delta::DocDelta,
+        ctx: &mut ExecutionContext<'_>,
+    ) -> Result<(), ExecutionError> {
+        match self {
+            Self::Node { node_id, .. } => {
+                let operand = delta
+                    .encode()
+                    .map_err(|e| ExecutionError::Serialization(format!("DocDelta encode: {e}")))?;
+                ctx.mvcc_merge_node_delta(ctx.shard_id, node_id, operand)
             }
-        };
+            Self::Version(mut matched) => {
+                let now_us = current_hlc_us() as i64;
+                let mut next = matched.record.clone();
+                coordinode_storage::engine::merge::apply_doc_deltas_to_record(&mut next, &[delta]);
+                matched.succeed(&mut next, now_us, ctx)
+            }
+        }
+    }
+}
 
-        // Detect whether the source label is temporal — affects how we
-        // read the record and how we apply the property removal.
-        let source_is_temporal = match input_row.get(&format!("{source_variable}.__label__")) {
-            Some(Value::String(primary)) => ctx
-                .load_current_label_schema(primary)
-                .ok()
-                .flatten()
-                .is_some_and(|s| s.temporal),
-            _ => false,
-        };
+/// The node `variable` binds in `row`, which `clause` needs.
+fn bound_document_node(clause: &str, variable: &str, row: &Row) -> Result<NodeId, ExecutionError> {
+    row_node_id(row, variable)
+        .map(NodeId::from_raw)
+        .ok_or_else(|| {
+            ExecutionError::Unsupported(format!(
+                "{clause}: variable `{variable}` is not a bound node"
+            ))
+        })
+}
 
-        if source_is_temporal && transfer_types.is_some() {
+/// The source and target of the relationship between the `source` and the
+/// `target` of a document move, which `direction` tells as the source sees it.
+fn document_edge(
+    direction: &crate::plan::EdgeFromSource,
+    source: NodeId,
+    target: NodeId,
+) -> (NodeId, NodeId) {
+    match direction {
+        crate::plan::EdgeFromSource::Outgoing => (source, target),
+        crate::plan::EdgeFromSource::Incoming => (target, source),
+    }
+}
+
+/// A DETACH DOCUMENT clause, the same for every row.
+struct DocumentDetach<'a> {
+    source_variable: &'a str,
+    property_path: &'a [String],
+    target_variable: &'a str,
+    target_labels: &'a [String],
+    edge_type: &'a str,
+    edge_direction: crate::plan::EdgeFromSource,
+    /// The types TRANSFER EDGES names, when it is given.
+    transfer_types: Option<Vec<String>>,
+}
+
+impl DocumentDetach<'_> {
+    /// Move the document of the node `input_row` binds to a node of its own
+    /// and return the row with that node.
+    fn detach_from_row(
+        &self,
+        input_row: &Row,
+        ctx: &mut ExecutionContext<'_>,
+    ) -> Result<Row, ExecutionError> {
+        let Self {
+            source_variable,
+            property_path,
+            target_variable,
+            ..
+        } = *self;
+        let source_id = bound_document_node("DETACH DOCUMENT", source_variable, input_row)?;
+        let source = DocumentHolder::read(
+            "DETACH DOCUMENT",
+            source_variable,
+            source_id,
+            input_row,
+            ctx,
+        )?
+        .ok_or_else(|| {
+            ExecutionError::Unsupported(format!("DETACH DOCUMENT: node {source_id} not found"))
+        })?;
+        // Nothing decides which version of the source, the closed one or the
+        // one that follows it, would own the transferred edges.
+        if matches!(source, DocumentHolder::Version(_)) && self.transfer_types.is_some() {
             return Err(ExecutionError::Unsupported(format!(
                 "DETACH DOCUMENT with TRANSFER EDGES on a temporal source \
                  (var `{source_variable}`) is not yet supported: edges \
@@ -20294,80 +20379,22 @@ fn execute_detach_document(
             )));
         }
 
-        // 1. Read the source node.
-        //
-        // Non-temporal: 16-byte node key — same as before.
-        // Temporal: 25-byte per-version key derived from the row's
-        // `<source>.valid_from` binding. The matched version is the one
-        // we'll close; the property is removed on the new version.
-        let source_valid_from: Option<i64> = if source_is_temporal {
-            match input_row.get(&format!("{source_variable}.valid_from")) {
-                Some(Value::Int(ms)) => Some(*ms),
-                Some(Value::Timestamp(ms)) => Some(*ms),
-                _ => {
-                    return Err(ExecutionError::Unsupported(format!(
-                        "DETACH DOCUMENT on temporal source `{source_variable}`: \
-                         matched row is missing `{source_variable}.valid_from` \
-                         (planner must surface valid_from on every temporal node \
-                         materialised for mutation)"
-                    )));
-                }
-            }
-        } else {
-            None
-        };
-        let Some(record) = ctx.mvcc_get_node_either(ctx.shard_id, source_id, source_valid_from)?
-        else {
-            return Err(ExecutionError::Unsupported(format!(
-                "DETACH DOCUMENT: node {source_id} not found"
-            )));
-        };
+        self.judge_removal(input_row, source.record(), ctx)?;
 
-        // A document taken from below a property changes what stays: the
-        // lists the property declares as unordered members are judged as
-        // the removal leaves them.
-        if property_path.len() > 1
-            && let Some(Value::String(primary)) =
-                input_row.get(&format!("{source_variable}.__label__"))
-        {
-            let schema = ctx.load_current_label_schema(primary)?;
-            if members_touched(schema.as_ref(), property_path).is_some()
-                && let Some((target, sub_path)) =
-                    removal_target(schema.as_ref(), property_path, ctx.interner)
-            {
-                judge_path_write(
-                    schema.as_ref(),
-                    property_path,
-                    &record,
-                    ctx.interner,
-                    &coordinode_core::graph::doc_delta::DocDelta::DeletePath {
-                        target,
-                        path: sub_path,
-                    },
-                )?;
-            }
-        }
+        let (field_id, document) =
+            resolve_document_property(source.record(), property_path, ctx.interner)?;
 
-        // 2. Resolve the property value at `property_path`.
-        let (field_id_opt, doc_value) =
-            resolve_document_property(&record, property_path, ctx.interner)?;
-
-        // 3. Extract the document's top-level (key, Value) pairs for the new node.
-        let props = document_top_level_to_props(&doc_value)?;
-
-        // 4. Allocate the new node ID and build its record. We go through
-        //    `execute_create_node` via literal-expression properties so that
-        //    schema validation / index registries fire identically to a
-        //    hand-written CREATE. Build a minimal single-row input so the
-        //    executor allocates exactly one new node per detach.
-        let literal_props: Vec<(String, crate::plan::expr::Expr)> = props
-            .iter()
-            .map(|(k, v)| (k.clone(), crate::plan::expr::Expr::Literal(v.clone())))
-            .collect();
+        // The new node is created as a hand-written CREATE of the document's
+        // top-level keys would create it: schema, indexes and triggers alike.
+        let literal_props: Vec<(String, crate::plan::expr::Expr)> =
+            document_top_level_to_props(&document)?
+                .into_iter()
+                .map(|(key, value)| (key, crate::plan::expr::Expr::Literal(value)))
+                .collect();
         let create_rows = execute_create_node(
             std::slice::from_ref(input_row),
             Some(target_variable),
-            target_labels,
+            self.target_labels,
             &literal_props,
             ctx,
         )?;
@@ -20385,120 +20412,58 @@ fn execute_detach_document(
             }
         };
 
-        // 5. Create the connecting edge.
-        //
-        //   canonical: `(a:Address)-[:HAS_ADDRESS]->(n)` — a is target, n is source,
-        //   edge flows target → source.
-        let (edge_src, edge_tgt) = match edge_direction {
-            crate::plan::EdgeFromSource::Incoming => (target_id, source_id),
-            crate::plan::EdgeFromSource::Outgoing => (source_id, target_id),
-        };
-        create_single_edge(edge_src, edge_tgt, edge_type, ctx)?;
+        let (edge_src, edge_tgt) = document_edge(&self.edge_direction, source_id, target_id);
+        create_single_edge(edge_src, edge_tgt, self.edge_type, ctx)?;
 
-        // 6. Remove the property from the source node.
-        //
-        // Non-temporal: queue a DocDelta merge operand against the
-        // 16-byte node key (O(1), no read).
-        // Temporal: read the matched per-version record, apply the
-        // DocDelta to the clone in-memory via
-        // `apply_doc_deltas_to_record`, write closing record at the
-        // current temporal key (valid_to = NOW) and the new version at
-        // a fresh temporal key. Preserves history.
-        if source_is_temporal {
-            let Some(current_valid_from) = source_valid_from else {
-                // source_is_temporal implies valid_from was captured
-                // above; unreachable in practice.
-                return Err(ExecutionError::Unsupported(format!(
-                    "DETACH DOCUMENT on temporal source `{source_variable}`: \
-                     internal state missing valid_from"
-                )));
-            };
-            let now_us = current_hlc_us() as i64;
-            // Opens at the statement's NOW, as the temporal SET does.
-            let new_valid_from = if ctx.valid_now > current_valid_from {
-                ctx.valid_now
-            } else {
-                current_valid_from + 1
-            };
-            let mut closing_record = record.clone();
-            let mut new_record = record.clone();
+        source.change(document_removal(property_path, field_id), ctx)?;
+        ctx.write_stats.properties_removed += 1;
 
-            // Build and apply the DocDelta for the property removal,
-            // mirroring `emit_property_removal` but applied in-memory.
-            use coordinode_core::graph::doc_delta::{DocDelta, PathTarget};
-            let delta = if property_path.len() == 1 {
-                match field_id_opt {
-                    Some(fid) => DocDelta::RemoveProperty {
-                        target: PathTarget::PropField(fid),
-                        key: None,
-                    },
-                    None => DocDelta::RemoveProperty {
-                        target: PathTarget::Extra,
-                        key: Some(property_path[0].clone()),
-                    },
-                }
-            } else {
-                match field_id_opt {
-                    Some(fid) => DocDelta::DeletePath {
-                        target: PathTarget::PropField(fid),
-                        path: property_path[1..].to_vec(),
-                    },
-                    None => DocDelta::DeletePath {
-                        target: PathTarget::Extra,
-                        path: property_path.to_vec(),
-                    },
-                }
-            };
-            coordinode_storage::engine::merge::apply_doc_deltas_to_record(
-                &mut new_record,
-                &[delta],
-            );
-
-            // Refresh bitemporal axis fields on the new record (the closing
-            // one gets its valid_to as it is written).
-            let [vf_fid, vt_fid, its_fid] = temporal_field_ids(ctx)?;
-            new_record.set(vf_fid, Value::Int(new_valid_from));
-            new_record.props.remove(&vt_fid);
-            new_record.set(its_fid, Value::Int(now_us));
-
-            // Write close-current at the matched key; open-new at a
-            // fresh per-version key. `source_valid_from` is `Some(_)` on
-            // this temporal branch by construction; surface the bug as
-            // an error rather than an internal panic if that invariant
-            // were ever violated.
-            let current_vf = source_valid_from.ok_or_else(|| {
-                ExecutionError::Unsupported(
-                    "DETACH temporal branch reached with valid_from=None — internal invariant violation"
-                        .into(),
-                )
-            })?;
-            ctx.close_temporal_version(source_id, current_vf, &mut closing_record, new_valid_from)?;
-            ctx.open_temporal_version(source_id, new_valid_from, &new_record)?;
-            ctx.write_stats.properties_removed += 1;
-        } else {
-            emit_property_removal(source_id, property_path, field_id_opt, ctx)?;
-        }
-
-        // 7. Optional TRANSFER EDGES.
-        if let Some(ref types) = transfer_types {
+        if let Some(types) = &self.transfer_types {
             transfer_edges_on_node(source_id, target_id, types, ctx)?;
         }
 
-        // 8. Produce output row: preserve source row bindings, add the new
-        //    target variable (mirroring `execute_create_node`).
-        let mut out = created.clone();
-        // The source variable should still reference the (still-existing) source node.
+        // The row CREATE returned has the source's bindings and the new
+        // node; the source stays bound, without the property it lost.
+        let mut out = created;
         out.insert(
             source_variable.to_string(),
             Value::Int(source_id.as_raw() as i64),
         );
-        // Invalidate the removed property in the row cache.
-        let path_str = property_path.join(".");
-        out.remove(&format!("{source_variable}.{path_str}"));
-        results.push(out);
+        out.remove(&format!("{source_variable}.{}", property_path.join(".")));
+        Ok(out)
     }
 
-    Ok(results)
+    /// Refuse to take a document from below a property when a list the
+    /// property declares as unordered members would then hold one member
+    /// twice. `record` is the source as stored.
+    fn judge_removal(
+        &self,
+        input_row: &Row,
+        record: &NodeRecord,
+        ctx: &mut ExecutionContext<'_>,
+    ) -> Result<(), ExecutionError> {
+        let path = self.property_path;
+        if path.len() < 2 {
+            return Ok(());
+        }
+        let Some(Value::String(primary)) =
+            input_row.get(&format!("{}.__label__", self.source_variable))
+        else {
+            return Ok(());
+        };
+        let schema = ctx.load_current_label_schema(primary)?;
+        if members_touched(schema.as_ref(), path).is_none() {
+            return Ok(());
+        }
+        if let Some((target, sub_path)) = removal_target(schema.as_ref(), path, ctx.interner) {
+            let delta = coordinode_core::graph::doc_delta::DocDelta::DeletePath {
+                target,
+                path: sub_path,
+            };
+            judge_path_write(schema.as_ref(), path, record, ctx.interner, &delta)?;
+        }
+        Ok(())
+    }
 }
 
 /// Resolve a property value on a node record by path.
@@ -20664,48 +20629,33 @@ fn create_single_edge(
     )
 }
 
-/// Emit a `DocDelta::RemoveProperty` (for single-segment paths on an interned
-/// field) or `DocDelta::DeletePath` (for nested paths / extra properties).
-fn emit_property_removal(
-    node_id: NodeId,
+/// The removal of the document at `path` of a node, whose property is stored
+/// under `field_id`, or by its name in the overflow map.
+fn document_removal(
     path: &[String],
-    field_id_opt: Option<u32>,
-    ctx: &mut ExecutionContext<'_>,
-) -> Result<(), ExecutionError> {
+    field_id: Option<u32>,
+) -> coordinode_core::graph::doc_delta::DocDelta {
     use coordinode_core::graph::doc_delta::{DocDelta, PathTarget};
-
-    let delta = if path.len() == 1 {
-        match field_id_opt {
-            Some(fid) => DocDelta::RemoveProperty {
-                target: PathTarget::PropField(fid),
-                key: None,
-            },
-            None => DocDelta::RemoveProperty {
-                target: PathTarget::Extra,
-                key: Some(path[0].clone()),
-            },
-        }
-    } else {
-        // Nested path: an interned prop is addressed below its id; the
-        // overflow map is one document, addressed by the full path.
-        match field_id_opt {
-            Some(fid) => DocDelta::DeletePath {
-                target: PathTarget::PropField(fid),
-                path: path[1..].to_vec(),
-            },
-            None => DocDelta::DeletePath {
-                target: PathTarget::Extra,
-                path: path.to_vec(),
-            },
-        }
-    };
-
-    let operand = delta
-        .encode()
-        .map_err(|e| ExecutionError::Serialization(format!("DocDelta encode: {e}")))?;
-    ctx.mvcc_merge_node_delta(ctx.shard_id, node_id, operand)?;
-    ctx.write_stats.properties_removed += 1;
-    Ok(())
+    match (path, field_id) {
+        ([_], Some(field_id)) => DocDelta::RemoveProperty {
+            target: PathTarget::PropField(field_id),
+            key: None,
+        },
+        ([name], None) => DocDelta::RemoveProperty {
+            target: PathTarget::Extra,
+            key: Some(name.clone()),
+        },
+        // An interned property is addressed below its id; the overflow map
+        // is one document, addressed by the full path.
+        (_, Some(field_id)) => DocDelta::DeletePath {
+            target: PathTarget::PropField(field_id),
+            path: path[1..].to_vec(),
+        },
+        (_, None) => DocDelta::DeletePath {
+            target: PathTarget::Extra,
+            path: path.to_vec(),
+        },
+    }
 }
 
 /// Attempt to extract the edge-type list from a `TRANSFER EDGES WHERE` predicate.
@@ -20878,18 +20828,10 @@ fn execute_attach_document(
         None => None,
     };
 
-    // ATTACH DOCUMENT supports a temporal *target* — the target's
-    // matched per-version record is read via its `<target>.valid_from`
-    // binding and the property added via the close+open dance
-    // (DocDelta::SetPath applied in-memory to the new-version clone).
-    // Temporal *source* is rejected: ATTACH cascade-deletes the source,
-    // which on a temporal label needs the positive-bitemporal-fact
-    // tombstone composition + cross-version edge cleanup.
+    // The statement deletes the source, and deleting a temporal node keeps
+    // its history: nothing here writes the tombstone that takes.
     for row in input_rows {
-        if let Some(Value::String(primary)) = row.get(&format!("{source_variable}.__label__"))
-            && let Ok(Some(s)) = ctx.load_current_label_schema(primary)
-            && s.temporal
-        {
+        if let Some(primary) = temporal_type_of_node(row, source_variable, ctx) {
             return Err(ExecutionError::Unsupported(format!(
                 "ATTACH DOCUMENT on a temporal *source* (var \
                  `{source_variable}`, label '{primary}') is not yet \
@@ -20901,66 +20843,66 @@ fn execute_attach_document(
         }
     }
 
-    let mut results: Vec<Row> = Vec::new();
-
+    let attach = DocumentAttach {
+        source_variable,
+        target_variable,
+        edge_type,
+        edge_direction,
+        target_property_path,
+        transfer_types,
+        on_conflict_replace,
+        on_remaining_fail,
+    };
+    let mut results = Vec::with_capacity(input_rows.len());
     for input_row in input_rows {
-        let source_id = match input_row.get(source_variable) {
-            Some(Value::Int(id)) => NodeId::from_raw(*id as u64),
-            _ => {
-                return Err(ExecutionError::Unsupported(format!(
-                    "ATTACH DOCUMENT: variable `{source_variable}` is not a bound node"
-                )));
-            }
-        };
-        let target_id = match input_row.get(target_variable) {
-            Some(Value::Int(id)) => NodeId::from_raw(*id as u64),
-            _ => {
-                return Err(ExecutionError::Unsupported(format!(
-                    "ATTACH DOCUMENT: variable `{target_variable}` is not a bound node"
-                )));
-            }
-        };
+        results.push(attach.attach_from_row(input_row, ctx)?);
+    }
+    Ok(results)
+}
 
-        // Detect temporal target — affects how we read/write target's
-        // record. Source is always non-temporal at this point (temporal
-        // source was rejected at the pre-scan above).
-        let target_is_temporal = match input_row.get(&format!("{target_variable}.__label__")) {
-            Some(Value::String(primary)) => ctx
-                .load_current_label_schema(primary)
-                .ok()
-                .flatten()
-                .is_some_and(|s| s.temporal),
-            _ => false,
-        };
+/// An ATTACH DOCUMENT clause, the same for every row.
+struct DocumentAttach<'a> {
+    source_variable: &'a str,
+    target_variable: &'a str,
+    edge_type: &'a str,
+    edge_direction: crate::plan::EdgeFromSource,
+    target_property_path: &'a [String],
+    /// The types TRANSFER EDGES names, when it is given.
+    transfer_types: Option<Vec<String>>,
+    on_conflict_replace: bool,
+    on_remaining_fail: bool,
+}
 
-        // --- 1. Conflict check on the target property ---
-        //
-        // Non-temporal target: read the 16-byte node-key record.
-        // Temporal target: read the matched per-version record at the
-        // 25-byte key derived from `<target>.valid_from`.
-        let target_valid_from: Option<i64> = if target_is_temporal {
-            match input_row.get(&format!("{target_variable}.valid_from")) {
-                Some(Value::Int(ms)) => Some(*ms),
-                Some(Value::Timestamp(ms)) => Some(*ms),
-                _ => {
-                    return Err(ExecutionError::Unsupported(format!(
-                        "ATTACH DOCUMENT on temporal target `{target_variable}`: \
-                         matched row is missing `{target_variable}.valid_from`"
-                    )));
-                }
-            }
-        } else {
-            None
-        };
-        let target_record = ctx
-            .mvcc_get_node_either(ctx.shard_id, target_id, target_valid_from)?
-            .ok_or_else(|| {
-                ExecutionError::Unsupported(format!(
-                    "ATTACH DOCUMENT: target node {target_id} not found"
-                ))
-            })?;
-        if !on_conflict_replace
-            && target_property_exists(&target_record, target_property_path, ctx.interner)
+impl DocumentAttach<'_> {
+    /// Move the source node `input_row` binds into a document property of
+    /// the target and return the row without the source.
+    fn attach_from_row(
+        &self,
+        input_row: &Row,
+        ctx: &mut ExecutionContext<'_>,
+    ) -> Result<Row, ExecutionError> {
+        let Self {
+            source_variable,
+            target_variable,
+            target_property_path,
+            ..
+        } = *self;
+        let source_id = bound_document_node("ATTACH DOCUMENT", source_variable, input_row)?;
+        let target_id = bound_document_node("ATTACH DOCUMENT", target_variable, input_row)?;
+        let target = DocumentHolder::read(
+            "ATTACH DOCUMENT",
+            target_variable,
+            target_id,
+            input_row,
+            ctx,
+        )?
+        .ok_or_else(|| {
+            ExecutionError::Unsupported(format!(
+                "ATTACH DOCUMENT: target node {target_id} not found"
+            ))
+        })?;
+        if !self.on_conflict_replace
+            && target_property_exists(target.record(), target_property_path, ctx.interner)
         {
             return Err(ExecutionError::Unsupported(format!(
                 "ATTACH DOCUMENT: property `{}.{}` already exists (use ON CONFLICT REPLACE to overwrite)",
@@ -20969,129 +20911,69 @@ fn execute_attach_document(
             )));
         }
 
-        // --- 2. Read source node (always non-temporal here) ---
         let source_record = ctx.mvcc_get_node(ctx.shard_id, source_id)?.ok_or_else(|| {
             ExecutionError::Unsupported(format!(
                 "ATTACH DOCUMENT: source node {source_id} not found"
             ))
         })?;
 
-        // --- 3. Package source properties as a DOCUMENT ---
-        let doc = source_record_to_document(&source_record, ctx.interner);
-        // The document is written where the path can take it, and the lists
-        // the target property declares as unordered members are judged as
-        // it leaves them.
-        {
-            let schema = match input_row.get(&format!("{target_variable}.__label__")) {
-                Some(Value::String(primary)) => ctx.load_current_label_schema(primary)?,
-                _ => None,
-            };
-            let (target, sub_path) = document_target(schema.as_ref(), target_property_path, ctx)?;
-            judge_path_write(
-                schema.as_ref(),
-                target_property_path,
-                &target_record,
-                ctx.interner,
-                &coordinode_core::graph::doc_delta::DocDelta::SetPath {
-                    target,
-                    path: sub_path,
-                    value: doc.clone(),
-                },
-            )?;
-        }
+        let document = source_record_to_document(&source_record, ctx.interner);
+        self.judge_document(input_row, target.record(), &document, ctx)?;
 
-        // Write the document at `target_property_path` on the target.
-        //
-        // Non-temporal target: queue a `DocDelta::SetPath` merge operand
-        // (O(1) write, no read).
-        // Temporal target: build the same SetPath delta, apply it
-        // in-memory to a clone of the target record, then write
-        // close-current at the matched key (valid_to = NOW) and
-        // open-new at a fresh per-version key. Preserves history.
-        if target_is_temporal {
-            let Some(current_valid_from) = target_valid_from else {
-                return Err(ExecutionError::Unsupported(format!(
-                    "ATTACH DOCUMENT on temporal target `{target_variable}`: \
-                     internal state missing valid_from"
-                )));
-            };
-            let now_us = current_hlc_us() as i64;
-            // Opens at the statement's NOW, as the temporal SET does.
-            let new_valid_from = if ctx.valid_now > current_valid_from {
-                ctx.valid_now
-            } else {
-                current_valid_from + 1
-            };
-            let mut closing_record = target_record.clone();
-            let mut new_record = target_record.clone();
-
-            // Build SetPath delta — same shape `emit_attach_set_path`
-            // produces, but applied in-memory.
-            use coordinode_core::graph::doc_delta::{DocDelta, PathTarget};
-            let first = &target_property_path[0];
-            let field_id = ctx.field_id(first)?;
-            let sub_path = target_property_path[1..].to_vec();
-            let delta = DocDelta::SetPath {
-                target: PathTarget::PropField(field_id),
-                path: sub_path,
-                value: doc,
-            };
-            coordinode_storage::engine::merge::apply_doc_deltas_to_record(
-                &mut new_record,
-                &[delta],
-            );
-
-            let [vf_fid, vt_fid, its_fid] = temporal_field_ids(ctx)?;
-            new_record.set(vf_fid, Value::Int(new_valid_from));
-            new_record.props.remove(&vt_fid);
-            new_record.set(its_fid, Value::Int(now_us));
-
-            // Close-current at matched key + open-new at fresh per-
-            // version key. `target_valid_from` is `Some(_)` on this
-            // temporal branch by construction; surface a bug as an
-            // error rather than panic.
-            let current_vf = target_valid_from.ok_or_else(|| {
-                ExecutionError::Unsupported(
-                    "ATTACH temporal branch reached with valid_from=None — internal invariant violation"
-                        .into(),
-                )
-            })?;
-            ctx.close_temporal_version(target_id, current_vf, &mut closing_record, new_valid_from)?;
-            ctx.open_temporal_version(target_id, new_valid_from, &new_record)?;
-            ctx.write_stats.properties_set += 1;
-        } else {
-            emit_attach_set_path(target_id, target_property_path, doc, ctx)?;
-        }
-
-        // --- 4. Delete the connecting edge (both directions) ---
-        let (edge_src, edge_tgt) = match edge_direction {
-            crate::plan::EdgeFromSource::Outgoing => (source_id, target_id),
-            crate::plan::EdgeFromSource::Incoming => (target_id, source_id),
+        let written = coordinode_core::graph::doc_delta::DocDelta::SetPath {
+            target: coordinode_core::graph::doc_delta::PathTarget::PropField(
+                ctx.field_id(&target_property_path[0])?,
+            ),
+            path: target_property_path[1..].to_vec(),
+            value: document,
         };
-        delete_single_edge(edge_src, edge_tgt, edge_type, ctx)?;
+        target.change(written, ctx)?;
+        ctx.write_stats.properties_set += 1;
 
-        // --- 5. Optional TRANSFER EDGES (before we delete source) ---
-        if let Some(ref types) = transfer_types {
+        let (edge_src, edge_tgt) = document_edge(&self.edge_direction, source_id, target_id);
+        delete_single_edge(edge_src, edge_tgt, self.edge_type, ctx)?;
+
+        // Before the source goes with the relationships it still has.
+        if let Some(types) = &self.transfer_types {
             transfer_edges_on_node(source_id, target_id, types, ctx)?;
         }
+        cascade_delete_source_node(source_id, self.on_remaining_fail, ctx)?;
 
-        // --- 6. Delete the source node (cascade or fail) ---
-        cascade_delete_source_node(source_id, on_remaining_fail, ctx)?;
-
-        // --- 7. Emit output row: preserve bindings, drop stale source row cols ---
+        // The source is gone, and the target's property is not what the row
+        // read.
         let mut out = input_row.clone();
-        // Source is gone — remove its binding so downstream clauses cannot
-        // reference deleted data.
         out.remove(source_variable);
-        // Target is still live; its property bindings may be stale.
         out.remove(&format!(
             "{target_variable}.{}",
             target_property_path.join(".")
         ));
-        results.push(out);
+        Ok(out)
     }
 
-    Ok(results)
+    /// Refuse a `document` the path of the target property cannot take, or
+    /// one that leaves a list the property declares as unordered members
+    /// with one member twice. `record` is the target as stored.
+    fn judge_document(
+        &self,
+        input_row: &Row,
+        record: &NodeRecord,
+        document: &rmpv::Value,
+        ctx: &mut ExecutionContext<'_>,
+    ) -> Result<(), ExecutionError> {
+        let path = self.target_property_path;
+        let schema = match input_row.get(&format!("{}.__label__", self.target_variable)) {
+            Some(Value::String(primary)) => ctx.load_current_label_schema(primary)?,
+            _ => None,
+        };
+        let (target, sub_path) = document_target(schema.as_ref(), path, ctx)?;
+        let delta = coordinode_core::graph::doc_delta::DocDelta::SetPath {
+            target,
+            path: sub_path,
+            value: document.clone(),
+        };
+        judge_path_write(schema.as_ref(), path, record, ctx.interner, &delta)?;
+        Ok(())
+    }
 }
 
 /// Whether property `name` of a node under `schema` is stored by name in the
@@ -21643,35 +21525,6 @@ fn source_record_to_document(record: &NodeRecord, interner: &FieldInterner) -> r
         }
     }
     rmpv::Value::Map(entries)
-}
-
-/// Emit a `DocDelta::SetPath` merge operand placing `doc` at
-/// `target_property_path` on `target_id`.
-fn emit_attach_set_path(
-    target_id: NodeId,
-    path: &[String],
-    doc: rmpv::Value,
-    ctx: &mut ExecutionContext<'_>,
-) -> Result<(), ExecutionError> {
-    use coordinode_core::graph::doc_delta::{DocDelta, PathTarget};
-
-    // First segment → interned field id (matches the write-path used by
-    // `SET n.address.x = y`).
-    let first = &path[0];
-    let field_id = ctx.field_id(first)?;
-    let sub: Vec<String> = path[1..].to_vec();
-
-    let delta = DocDelta::SetPath {
-        target: PathTarget::PropField(field_id),
-        path: sub,
-        value: doc,
-    };
-    let operand = delta
-        .encode()
-        .map_err(|e| ExecutionError::Serialization(format!("DocDelta encode: {e}")))?;
-    ctx.mvcc_merge_node_delta(ctx.shard_id, target_id, operand)?;
-    ctx.write_stats.properties_set += 1;
-    Ok(())
 }
 
 /// Delete one edge `(src → tgt)` of `edge_type`.
