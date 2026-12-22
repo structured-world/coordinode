@@ -864,16 +864,37 @@ fn covered(units: &[UnitChanges]) -> Vec<(u32, u32, u32, Vec<u32>)> {
 
 /// A read whose memory runs out inside a unit hands over a fragment and
 /// stops there; reads continuing from where it stopped deliver the rest in
-/// consecutive ranges, each event once, and the units after it whole.
+/// consecutive ranges, each event once, and the units after it whole. So
+/// for a reader projecting the units itself and for one delivering from the
+/// selection its interest already made of them.
 #[test]
 fn a_read_stops_inside_a_unit_and_continues_there() {
     let units = entry_units(10);
+    let interest = Interest::all();
+    let selections: Vec<UnitSelection> = units
+        .iter()
+        .map(|unit| {
+            select_unit(unit, &interest, &mut Unbounded)
+                .expect("the unit projects")
+                .expect("an unbounded room refuses nothing")
+        })
+        .collect();
+    a_fragmented_read_delivers_every_event_once(&units, |_| None);
+    a_fragmented_read_delivers_every_event_once(&units, |n| Some(&selections[n]));
+}
+
+/// Read `units` within a budget that holds four events of the first, each
+/// unit with the selection `selected` has of it, if any.
+fn a_fragmented_read_delivers_every_event_once<'s>(
+    units: &[ChangeUnit],
+    selected: impl Fn(usize) -> Option<&'s UnitSelection>,
+) {
     let interest = Interest::all();
     let whole = {
         let budget = coordinode_core::budget::QueryBudget::new(1 << 20);
         let mut charge = budget.empty_charge();
         let (whole, stopped) =
-            unit_changes(&units, &interest, at(0, 0), &mut charge, &mut Unencoded).expect("read");
+            unit_changes(units, &interest, at(0, 0), &mut charge, &mut Unencoded).expect("read");
         assert_eq!(stopped, None);
         whole
     };
@@ -891,8 +912,17 @@ fn a_read_stops_inside_a_unit_and_continues_there() {
     for _ in 0..32 {
         let budget = coordinode_core::budget::QueryBudget::new(room);
         let mut charge = budget.empty_charge();
-        let (got, stopped) =
-            unit_changes(&units, &interest, from, &mut charge, &mut Unencoded).expect("read");
+        let (got, stopped) = unit_changes_from(
+            units
+                .iter()
+                .enumerate()
+                .map(|(n, unit)| (unit, selected(n))),
+            &interest,
+            from,
+            &mut charge,
+            &mut Unencoded,
+        )
+        .expect("read");
         pieces.extend(got);
         match stopped {
             Some(next) => from = next,
@@ -901,7 +931,10 @@ fn a_read_stops_inside_a_unit_and_continues_there() {
     }
     assert_eq!(event, 10);
     let shape = covered(&pieces);
-    assert!(shape.len() > 2, "{shape:?}");
+    assert!(
+        shape.iter().filter(|(sub, ..)| *sub == 0).count() > 1,
+        "the first unit is delivered in fragments: {shape:?}"
+    );
     let mut next = 0;
     for (sub, first, through, ordinals) in &shape[..shape.len() - 1] {
         assert_eq!(*sub, 0);

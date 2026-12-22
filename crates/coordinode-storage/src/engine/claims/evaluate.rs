@@ -844,12 +844,12 @@ impl<'e> HolderSearch<'e> {
         // holds it against the taker only where their times meet.
         let held = coordinode_core::index::derive::tuples(&values)
             .map_err(coordinode_core::index::derive::EntryError::from)?;
-        let conflicts = held.iter().any(|t| {
+        let conflicts = held.into_iter().any(|t| {
             self.wanted.get(t.as_slice()).is_some_and(|taker| {
                 *taker != holder
                     && self
                         .taken
-                        .get(&(*taker, t.clone()))
+                        .get(&(*taker, t))
                         .is_none_or(|spans| spans.iter().any(|s| s.overlaps(&held_over)))
             })
         });
