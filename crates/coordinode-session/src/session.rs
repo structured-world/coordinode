@@ -23,7 +23,7 @@ use std::sync::Arc;
 
 use coordinode_core::access::AuthenticatedPrincipal;
 use coordinode_core::graph::types::Value;
-use coordinode_core::txn::command::TransactionId;
+use coordinode_core::txn::command::{ExpectedVersion, TransactionId};
 use parking_lot::Mutex;
 use tokio::sync::{Notify, mpsc, watch};
 
@@ -31,7 +31,8 @@ use coordinode_core::budget::CancelFlag;
 use coordinode_core::txn::operation::OperationDescriptor;
 
 use crate::engine::{
-    BeginStep, CursorEngine, EngineError, InTransaction, StatementCall, TransactionStart,
+    BeginStep, CommitWait, CursorEngine, EngineError, InTransaction, Opening, PreparedStatement,
+    Preparing, QueryCursor, StatementCall, TransactionStart,
 };
 use crate::registry::SessionRegistry;
 use crate::slots::{
@@ -267,23 +268,7 @@ impl Session {
         if let SessionOp::Execute { query, .. } = &op
             && let Some(change) = self.engine.session_setting(query)
         {
-            let change = match change {
-                Ok(change) => change,
-                Err(refused) => {
-                    send_error(out, request_id, refused.0).await;
-                    return;
-                }
-            };
-            self.settings.lock().apply(&change);
-            let opened = SessionEvent::CursorOpen {
-                columns: Vec::new(),
-            };
-            if out.send((request_id, opened)).await.is_ok() {
-                let ended = SessionEvent::CursorEnd {
-                    stats: SessionStats::default(),
-                };
-                let _ = out.send((request_id, ended)).await;
-            }
+            self.set(request_id, change, out).await;
             return;
         }
         match op {
@@ -374,104 +359,19 @@ impl Session {
                     until,
                 };
                 match transaction {
-                    None => self.spawn(out, |engine, _, out| async move {
-                        let request_id = statement.request_id;
-                        let slot = match seated(&engine, &out, claim, until, &statement.cancel.flag)
-                            .await
-                        {
-                            Ok(slot) => slot,
-                            Err(Unseated { failure, kept }) => {
-                                drop(statement);
-                                let last = Some(SessionEvent::Error(failure));
-                                finish(&out, kept, request_id, last).await;
-                                return;
-                            }
-                        };
-                        let last = execute(&engine, statement, None, &out).await;
-                        finish(&out, slot, request_id, last).await;
-                    }),
+                    None => self.run_alone(statement, claim, out),
                     Some(id) => {
-                        // The transaction's first statement carries its begin.
-                        let start = lanes.starts.remove(&id).map(|pending| pending.start);
-                        let lane = lanes.step(id);
-                        self.registry.attach(self.session_id, id);
-                        self.spawn(out, move |engine, _, out| async move {
-                            let request_id = statement.request_id;
-                            // A Cancel or the stream closing ends its wait for
-                            // its turn: it passes its place to the command
-                            // before it, so the ones after it wait for that
-                            // one, and is answered, keeping its claim until
-                            // the answer has room.
-                            let flag = &statement.cancel.flag;
-                            if !cancel_on_close(&out, flag, lane.turn_unless(flag)).await {
-                                drop(statement);
-                                lane.pass();
-                                let cancelled = Failure::new(
-                                    ErrorCode::Cancelled,
-                                    "the statement was cancelled",
-                                );
-                                let last = Some(SessionEvent::Error(cancelled));
-                                finish(&out, claim, request_id, last).await;
-                                return;
-                            }
-                            // Its turn first, then its slot: a slot never sits
-                            // with a command waiting for the one before it.
-                            let slot =
-                                match seated(&engine, &out, claim, until, &statement.cancel.flag)
-                                    .await
-                                {
-                                    Ok(slot) => slot,
-                                    Err(Unseated { failure, kept }) => {
-                                        drop(statement);
-                                        lane.pass();
-                                        let last = Some(SessionEvent::Error(failure));
-                                        finish(&out, kept, request_id, last).await;
-                                        return;
-                                    }
-                                };
-                            let transaction = InTransaction {
-                                id,
-                                start,
-                                for_update,
-                            };
-                            let last =
-                                execute(&engine, statement, Some((&transaction, &lane)), &out)
-                                    .await;
-                            // A statement that ran stays in its transaction
-                            // whether or not its answer gets through: a client
-                            // without it does not continue, and another may.
-                            finish(&out, slot, request_id, last).await;
-                        });
+                        self.run_in_transaction(id, for_update, statement, claim, lanes, out);
                     }
                 }
             }
 
-            // Nothing is sent: the transaction's first command carries the
-            // begin, so opening it costs no call of its own. The session's
-            // settings are taken now: they are the transaction's for its
-            // life. A refused start answers on the command that carried it.
             SessionOp::Begin {
                 transaction,
                 operation,
             } => {
-                let pending = PendingStart {
-                    start: TransactionStart {
-                        settings: self.settings.lock().clone(),
-                        operation,
-                    },
-                    request_id,
-                };
-                self.registry.attach(self.session_id, transaction);
-                // A second begin under an ID whose first was not sent yet:
-                // the first opens it, and this one is refused on its own
-                // request as a start naming an open ID, as when the first
-                // had run.
-                if let Some(earlier) = lanes.starts.insert(transaction, pending) {
-                    self.open_alone(transaction, earlier, lanes, out).await;
-                    if let Some(this) = lanes.starts.remove(&transaction) {
-                        self.open_alone(transaction, this, lanes, out).await;
-                    }
-                }
+                self.begin(request_id, transaction, operation, lanes, out)
+                    .await;
             }
 
             SessionOp::Commit {
@@ -480,134 +380,17 @@ impl Session {
                 expect,
                 overlap_wait,
             } => {
-                let received = std::time::Instant::now();
-                // A transaction whose begin no statement carried opens first,
-                // as a command of its own in this one's lane, with a claim
-                // of its own.
-                let opens = lanes.starts.contains_key(&transaction);
-                let begin = if opens {
-                    let Some(claim) = self.claim(lanes.waits(transaction)) else {
-                        send_error(out, request_id, self.engine.busy()).await;
-                        return;
-                    };
-                    Some(claim)
-                } else {
-                    None
+                let commit = Commit {
+                    request_id,
+                    transaction,
+                    operation,
+                    expect,
+                    overlap_wait,
                 };
-                // Refused before the transaction's order moves: the commit can
-                // be sent again, and runs after the same commands.
-                let Some(claim) = self.claim(opens || lanes.waits(transaction)) else {
-                    drop(begin);
-                    send_error(out, request_id, self.engine.busy()).await;
-                    return;
-                };
-                if let Some(begin) = begin
-                    && let Some(pending) = lanes.starts.remove(&transaction)
-                {
-                    self.open(transaction, pending, begin, lanes, out);
-                }
-                let lane = lanes.step(transaction);
-                let session_id = self.session_id;
-                let settings = self.settings.lock().clone();
-                // A Cancel naming the commit stops it while it waits for a
-                // slot or its turn on its keys, before it is submitted.
-                let cancel = self.cancels.register(request_id);
-                self.spawn(out, move |engine, registry, out| async move {
-                    // Its time counts from its receipt, as a statement's, the
-                    // wait for the command before it included.
-                    let until = engine.statement_deadline(received, &settings);
-                    // A Cancel naming it or its time running out ends its
-                    // wait for its turn: it was never submitted, passes its
-                    // place to the command before it, so the ones after it
-                    // keep their order, and gives its claim back.
-                    // A turn already there is taken: a Cancel arriving with
-                    // it is met by the commit's own checks before submission.
-                    let stopped = tokio::select! {
-                        biased;
-                        () = lane.after_previous() => None,
-                        () = cancel.flag.thrown() => Some(Failure::new(
-                            ErrorCode::Cancelled,
-                            "the commit was cancelled while it waited for its turn; it was not submitted",
-                        )),
-                        () = time_out_at(until) => Some(Failure::new(
-                            ErrorCode::DeadlineExceeded,
-                            "the commit ran out of time waiting for its turn; it was not submitted",
-                        )),
-                    };
-                    if let Some(failure) = stopped {
-                        lane.pass();
-                        drop(cancel);
-                        let last = Some(SessionEvent::Error(failure));
-                        finish(&out, claim, request_id, last).await;
-                        return;
-                    }
-                    let slot = match seated(&engine, &out, claim, until, &cancel.flag).await {
-                        Ok(slot) => slot,
-                        Err(Unseated { failure, kept }) => {
-                            // Not committed: the transaction stays open,
-                            // and the commit can be sent again.
-                            lane.pass();
-                            let last = Some(SessionEvent::Error(failure));
-                            finish(&out, kept, request_id, last).await;
-                            return;
-                        }
-                    };
-                    // The wait on its keys is part of the command: it ends
-                    // with the command's time and a Cancel naming it. The
-                    // stream going away does not stop it: a commit runs to
-                    // its end, and its client resolves it by its operation.
-                    let flag = cancel.flag.clone();
-                    let committed = blocking(move || {
-                        engine.commit_transaction(
-                            transaction,
-                            operation.as_ref(),
-                            &expect,
-                            crate::engine::CommitWait {
-                                overlap: overlap_wait,
-                                until,
-                                cancel: &flag,
-                            },
-                        )
-                    })
-                    .await;
-                    drop(cancel);
-                    lane.release();
-                    registry.detach(session_id, &transaction);
-                    let event = match committed {
-                        Ok(receipt) => SessionEvent::Committed { receipt },
-                        Err(failure) => SessionEvent::Error(failure),
-                    };
-                    finish(&out, slot, request_id, Some(event)).await;
-                });
+                self.commit(commit, lanes, out).await;
             }
-
-            // Silent, as a rollback of a transaction already resolved is: the
-            // client asked to discard, and nothing it can do depends on the
-            // answer.
             SessionOp::Rollback { transaction } => {
-                // A begin no command carried yet opened nothing to discard.
-                if lanes.starts.remove(&transaction).is_some() {
-                    self.registry.detach(self.session_id, &transaction);
-                    return;
-                }
-                // A rollback only ends work: a member busy with other commands
-                // still runs it, in one of the session's slots for that.
-                let Some(ending) = self.slots.take_ending() else {
-                    send_error(out, request_id, self.engine.busy()).await;
-                    return;
-                };
-                let lane = lanes.step(transaction);
-                let session_id = self.session_id;
-                self.spawn(out, move |engine, registry, _| async move {
-                    let _ending = ending;
-                    // After every command sent before it has run, an open
-                    // that has not finished included: it never leaves a
-                    // context it overtook alive.
-                    lane.after_previous().await;
-                    let _ = blocking(move || engine.rollback_transaction(transaction)).await;
-                    lane.release();
-                    registry.detach(session_id, &transaction);
-                });
+                self.rollback(request_id, transaction, lanes, out).await;
             }
 
             // Stops the statement at its next check, which answers it with
@@ -631,6 +414,283 @@ impl Session {
                 let _ = out.send((request_id, event)).await;
             }
         }
+    }
+
+    /// Answer a session SET whose settings the engine read as `change`: they
+    /// are this session's from here, and the answer is the empty result the
+    /// statement has.
+    async fn set(
+        &self,
+        request_id: u64,
+        change: Result<ConnectionSettings, EngineError>,
+        out: &mpsc::Sender<OutEvent>,
+    ) {
+        let change = match change {
+            Ok(change) => change,
+            Err(refused) => {
+                send_error(out, request_id, refused.0).await;
+                return;
+            }
+        };
+        self.settings.lock().apply(&change);
+        let opened = SessionEvent::CursorOpen {
+            columns: Vec::new(),
+        };
+        if out.send((request_id, opened)).await.is_ok() {
+            let ended = SessionEvent::CursorEnd {
+                stats: SessionStats::default(),
+            };
+            let _ = out.send((request_id, ended)).await;
+        }
+    }
+
+    /// Run an autonomous `statement` in the slot `claim` gives.
+    fn run_alone(&self, statement: Statement, claim: Seat, out: &mpsc::Sender<OutEvent>) {
+        self.spawn(out, |engine, _, out| async move {
+            let request_id = statement.request_id;
+            let until = statement.until;
+            let slot = match seated(&engine, &out, claim, until, &statement.cancel.flag).await {
+                Ok(slot) => slot,
+                Err(Unseated { failure, kept }) => {
+                    drop(statement);
+                    let last = Some(SessionEvent::Error(failure));
+                    finish(&out, kept, request_id, last).await;
+                    return;
+                }
+            };
+            let last = execute(&engine, statement, None, &out).await;
+            finish(&out, slot, request_id, last).await;
+        });
+    }
+
+    /// Run `statement` as the next command of transaction `id`, in the slot
+    /// `claim` gives once it has its turn. The transaction's first statement
+    /// carries its begin.
+    fn run_in_transaction(
+        &self,
+        id: TransactionId,
+        for_update: bool,
+        statement: Statement,
+        claim: Seat,
+        lanes: &mut Lanes,
+        out: &mpsc::Sender<OutEvent>,
+    ) {
+        let start = lanes.starts.remove(&id).map(|pending| pending.start);
+        let lane = lanes.step(id);
+        self.registry.attach(self.session_id, id);
+        self.spawn(out, move |engine, _, out| async move {
+            let request_id = statement.request_id;
+            let until = statement.until;
+            // A Cancel or the stream closing ends its wait for its turn: it
+            // passes its place to the command before it, so the ones after it
+            // wait for that one, and is answered, keeping its claim until the
+            // answer has room.
+            let flag = &statement.cancel.flag;
+            if !cancel_on_close(&out, flag, lane.turn_unless(flag)).await {
+                drop(statement);
+                lane.pass();
+                let last = Some(SessionEvent::Error(cancelled()));
+                finish(&out, claim, request_id, last).await;
+                return;
+            }
+            // Its turn first, then its slot: a slot never sits with a command
+            // waiting for the one before it.
+            let slot = match seated(&engine, &out, claim, until, &statement.cancel.flag).await {
+                Ok(slot) => slot,
+                Err(Unseated { failure, kept }) => {
+                    drop(statement);
+                    lane.pass();
+                    let last = Some(SessionEvent::Error(failure));
+                    finish(&out, kept, request_id, last).await;
+                    return;
+                }
+            };
+            let transaction = InTransaction {
+                id,
+                start,
+                for_update,
+            };
+            let last = execute(&engine, statement, Some((&transaction, &lane)), &out).await;
+            // A statement that ran stays in its transaction whether or not
+            // its answer gets through: a client without it does not continue,
+            // and another may.
+            finish(&out, slot, request_id, last).await;
+        });
+    }
+
+    /// Hold the begin of `transaction` until its first command carries it, so
+    /// opening it costs no call of its own. The session's settings are taken
+    /// now: they are the transaction's for its life. A refused start answers
+    /// on the command that carried it.
+    async fn begin(
+        &self,
+        request_id: u64,
+        transaction: TransactionId,
+        operation: Option<OperationDescriptor>,
+        lanes: &mut Lanes,
+        out: &mpsc::Sender<OutEvent>,
+    ) {
+        let pending = PendingStart {
+            start: TransactionStart {
+                settings: self.settings.lock().clone(),
+                operation,
+            },
+            request_id,
+        };
+        self.registry.attach(self.session_id, transaction);
+        // A second begin under an ID whose first was not sent yet: the first
+        // opens it, and this one is refused on its own request as a start
+        // naming an open ID, as when the first had run.
+        if let Some(earlier) = lanes.starts.insert(transaction, pending) {
+            self.open_alone(transaction, earlier, lanes, out).await;
+            if let Some(this) = lanes.starts.remove(&transaction) {
+                self.open_alone(transaction, this, lanes, out).await;
+            }
+        }
+    }
+
+    /// Commit a transaction after the commands sent for it before.
+    async fn commit(&self, commit: Commit, lanes: &mut Lanes, out: &mpsc::Sender<OutEvent>) {
+        let received = std::time::Instant::now();
+        let Commit {
+            request_id,
+            transaction,
+            operation,
+            expect,
+            overlap_wait,
+        } = commit;
+        // A transaction whose begin no statement carried opens first, as a
+        // command of its own in this one's lane, with a claim of its own.
+        let opens = lanes.starts.contains_key(&transaction);
+        let begin = if opens {
+            let Some(claim) = self.claim(lanes.waits(transaction)) else {
+                send_error(out, request_id, self.engine.busy()).await;
+                return;
+            };
+            Some(claim)
+        } else {
+            None
+        };
+        // Refused before the transaction's order moves: the commit can be
+        // sent again, and runs after the same commands.
+        let Some(claim) = self.claim(opens || lanes.waits(transaction)) else {
+            drop(begin);
+            send_error(out, request_id, self.engine.busy()).await;
+            return;
+        };
+        if let Some(begin) = begin
+            && let Some(pending) = lanes.starts.remove(&transaction)
+        {
+            self.open(transaction, pending, begin, lanes, out);
+        }
+        let lane = lanes.step(transaction);
+        let session_id = self.session_id;
+        let settings = self.settings.lock().clone();
+        // A Cancel naming the commit stops it while it waits for a slot or
+        // its turn on its keys, before it is submitted.
+        let cancel = self.cancels.register(request_id);
+        self.spawn(out, move |engine, registry, out| async move {
+            // Its time counts from its receipt, as a statement's, the wait
+            // for the command before it included.
+            let until = engine.statement_deadline(received, &settings);
+            // A Cancel naming it or its time running out ends its wait for
+            // its turn: it was never submitted, passes its place to the
+            // command before it, so the ones after it keep their order, and
+            // gives its claim back.
+            // A turn already there is taken: a Cancel arriving with it is met
+            // by the commit's own checks before submission.
+            let stopped = tokio::select! {
+                biased;
+                () = lane.after_previous() => None,
+                () = cancel.flag.thrown() => Some(Failure::new(
+                    ErrorCode::Cancelled,
+                    "the commit was cancelled while it waited for its turn; it was not submitted",
+                )),
+                () = time_out_at(until) => Some(Failure::new(
+                    ErrorCode::DeadlineExceeded,
+                    "the commit ran out of time waiting for its turn; it was not submitted",
+                )),
+            };
+            if let Some(failure) = stopped {
+                lane.pass();
+                drop(cancel);
+                let last = Some(SessionEvent::Error(failure));
+                finish(&out, claim, request_id, last).await;
+                return;
+            }
+            let slot = match seated(&engine, &out, claim, until, &cancel.flag).await {
+                Ok(slot) => slot,
+                Err(Unseated { failure, kept }) => {
+                    // Not committed: the transaction stays open, and the
+                    // commit can be sent again.
+                    lane.pass();
+                    let last = Some(SessionEvent::Error(failure));
+                    finish(&out, kept, request_id, last).await;
+                    return;
+                }
+            };
+            // The wait on its keys is part of the command: it ends with the
+            // command's time and a Cancel naming it. The stream going away
+            // does not stop it: a commit runs to its end, and its client
+            // resolves it by its operation.
+            let flag = cancel.flag.clone();
+            let committed = blocking(move || {
+                engine.commit_transaction(
+                    transaction,
+                    operation.as_ref(),
+                    &expect,
+                    CommitWait {
+                        overlap: overlap_wait,
+                        until,
+                        cancel: &flag,
+                    },
+                )
+            })
+            .await;
+            drop(cancel);
+            lane.release();
+            registry.detach(session_id, &transaction);
+            let event = match committed {
+                Ok(receipt) => SessionEvent::Committed { receipt },
+                Err(failure) => SessionEvent::Error(failure),
+            };
+            finish(&out, slot, request_id, Some(event)).await;
+        });
+    }
+
+    /// Discard `transaction` after the commands sent for it before. Silent,
+    /// as a rollback of a transaction already resolved is: the client asked
+    /// to discard, and nothing it can do depends on the answer.
+    async fn rollback(
+        &self,
+        request_id: u64,
+        transaction: TransactionId,
+        lanes: &mut Lanes,
+        out: &mpsc::Sender<OutEvent>,
+    ) {
+        // A begin no command carried yet opened nothing to discard.
+        if lanes.starts.remove(&transaction).is_some() {
+            self.registry.detach(self.session_id, &transaction);
+            return;
+        }
+        // A rollback only ends work: a member busy with other commands still
+        // runs it, in one of the session's slots for that.
+        let Some(ending) = self.slots.take_ending() else {
+            send_error(out, request_id, self.engine.busy()).await;
+            return;
+        };
+        let lane = lanes.step(transaction);
+        let session_id = self.session_id;
+        self.spawn(out, move |engine, registry, _| async move {
+            let _ending = ending;
+            // After every command sent before it has run, an open that has
+            // not finished included: it never leaves a context it overtook
+            // alive.
+            lane.after_previous().await;
+            let _ = blocking(move || engine.rollback_transaction(transaction)).await;
+            lane.release();
+            registry.detach(session_id, &transaction);
+        });
     }
 
     /// Open `transaction` with `pending` as a command of its own, in a slot of
@@ -1019,6 +1079,15 @@ async fn cancel_on_close<F: std::future::Future>(
     work.await
 }
 
+/// A commit as its request named it.
+struct Commit {
+    request_id: u64,
+    transaction: TransactionId,
+    operation: Option<OperationDescriptor>,
+    expect: Vec<ExpectedVersion>,
+    overlap_wait: Option<std::time::Duration>,
+}
+
 /// One statement on its way to the engine.
 struct Statement {
     request_id: u64,
@@ -1098,102 +1167,14 @@ async fn execute(
     // Admitted on the runtime first, where waiting holds no thread; then
     // opened on the blocking pool, where a write commits through Raft.
     let preparing = engine.prepare(&mut call);
-    let cancel_flag = cancel.flag.clone();
-    let opening = async {
-        let opened = match (preparing, call) {
-            (Some(preparing), _) => match preparing.await {
-                Ok(prepared) => {
-                    let open = move |prepared: Box<dyn crate::PreparedStatement>| {
-                        let cursor = prepared.open()?;
-                        let columns = cursor.columns();
-                        Ok::<_, EngineError>((cursor, columns))
-                    };
-                    if prepared.opens_in_place() {
-                        // Opened in place on a task of its own; what it
-                        // leaves of itself opens on the blocking pool, once,
-                        // and the runtime goes on while it waits there.
-                        match tokio::spawn(async move { prepared.open_in_place() }).await {
-                            Ok(Ok(crate::Opening::Opened(cursor))) => {
-                                let columns = cursor.columns();
-                                Ok(Ok((cursor, columns)))
-                            }
-                            Ok(Ok(crate::Opening::Rest(rest))) => {
-                                // The rest waits for a thread in its place,
-                                // not in the queued task: cancelled before a
-                                // thread takes it, it is let go at once with
-                                // all it holds, and the task finds nothing.
-                                let place = Arc::new(Mutex::new(Some(rest)));
-                                let taken = Arc::clone(&place);
-                                let mut task = tokio::task::spawn_blocking(move || {
-                                    // Taken out before it runs: the place's
-                                    // lock is not held while it does, so a
-                                    // cancel looking into the place never
-                                    // waits for the rest to end.
-                                    let rest = taken.lock().take();
-                                    rest.map(open)
-                                });
-                                let joined = tokio::select! {
-                                    biased;
-                                    joined = &mut task => joined,
-                                    () = cancel_flag.thrown() => {
-                                        let waiting = place.lock().take();
-                                        if waiting.is_some() {
-                                            drop(waiting);
-                                            return Err(SessionEvent::Error(cancelled()));
-                                        }
-                                        task.await
-                                    }
-                                };
-                                joined.map(|opened| {
-                                    opened.unwrap_or_else(|| Err(EngineError(cancelled())))
-                                })
-                            }
-                            Ok(Err(e)) => Ok(Err(e)),
-                            Err(join) => Err(join),
-                        }
-                    } else {
-                        tokio::task::spawn_blocking(move || open(prepared)).await
-                    }
-                }
-                Err(e) => return Err(SessionEvent::Error(e.0)),
-            },
-            (None, None) => {
-                return Err(SessionEvent::Error(Failure::internal(
-                    "the engine took the statement and admitted nothing",
-                )));
-            }
-            (None, Some(call)) => {
-                let engine = Arc::clone(engine);
-                tokio::task::spawn_blocking(move || {
-                    let cursor = engine.open_cursor(
-                        &call.query,
-                        call.params,
-                        call.transaction.as_ref(),
-                        &call.settings,
-                        call.source.as_deref(),
-                        call.operation.as_ref(),
-                        &call.cancel,
-                        call.until,
-                    )?;
-                    let columns = cursor.columns();
-                    Ok::<_, EngineError>((cursor, columns))
-                })
-                .await
-            }
-        };
-        match opened {
-            Ok(Ok(opened)) => Ok(opened),
-            Ok(Err(e)) => Err(SessionEvent::Error(e.0)),
-            Err(join) => Err(SessionEvent::Error(lost_call(join))),
-        }
-    };
+    let opening = open_statement(engine, preparing, call, &cancel.flag);
     let opened = cancel_on_close(out, &cancel.flag, opening).await;
     if let Some(lane) = lane {
         lane.release();
     }
     let (mut cursor, columns) = match opened {
         Ok(opened) => opened,
-        Err(event) => return Some(event),
+        Err(failure) => return Some(SessionEvent::Error(failure)),
     };
     // Its time and its cancel end an answer still waiting for room when
     // nothing of the statement is lost by it: a read, as its plan said before
@@ -1274,6 +1255,97 @@ async fn execute(
     Some(SessionEvent::CursorEnd {
         stats: cursor.stats(),
     })
+}
+
+/// An open cursor and the columns of its rows.
+type OpenedCursor = (Box<dyn QueryCursor>, Vec<String>);
+
+/// `cursor` with its columns, read where it was opened.
+fn with_columns(cursor: Box<dyn QueryCursor>) -> OpenedCursor {
+    let columns = cursor.columns();
+    (cursor, columns)
+}
+
+/// Open the cursor of a statement the engine is `preparing`, or of `call`
+/// when it left the statement to be opened as it is.
+async fn open_statement(
+    engine: &Arc<dyn CursorEngine>,
+    preparing: Option<Preparing>,
+    call: Option<StatementCall>,
+    cancel: &CancelFlag,
+) -> Result<OpenedCursor, Failure> {
+    let Some(preparing) = preparing else {
+        let Some(call) = call else {
+            return Err(Failure::internal(
+                "the engine took the statement and admitted nothing",
+            ));
+        };
+        let engine = Arc::clone(engine);
+        return blocking(move || {
+            engine
+                .open_cursor(
+                    &call.query,
+                    call.params,
+                    call.transaction.as_ref(),
+                    &call.settings,
+                    call.source.as_deref(),
+                    call.operation.as_ref(),
+                    &call.cancel,
+                    call.until,
+                )
+                .map(with_columns)
+        })
+        .await;
+    };
+    let prepared = preparing.await.map_err(|e| e.0)?;
+    if !prepared.opens_in_place() {
+        return blocking(move || prepared.open().map(with_columns)).await;
+    }
+    // Opened in place on a task of its own; what it leaves of itself opens on
+    // the blocking pool, once, and the runtime goes on while it waits there.
+    match tokio::spawn(async move { prepared.open_in_place() }).await {
+        Ok(Ok(Opening::Opened(cursor))) => Ok(with_columns(cursor)),
+        Ok(Ok(Opening::Rest(rest))) => open_rest(rest, cancel).await,
+        Ok(Err(e)) => Err(e.0),
+        Err(join) => Err(lost_call(join)),
+    }
+}
+
+/// Open on the blocking pool what a statement opened in place left of itself.
+///
+/// The rest waits for a thread in its place, not in the queued task:
+/// cancelled before a thread takes it, it is let go at once with all it
+/// holds, and the task finds nothing.
+async fn open_rest(
+    rest: Box<dyn PreparedStatement>,
+    cancel: &CancelFlag,
+) -> Result<OpenedCursor, Failure> {
+    let place = Arc::new(Mutex::new(Some(rest)));
+    let taken = Arc::clone(&place);
+    let mut task = tokio::task::spawn_blocking(move || {
+        // Taken out before it runs: the place's lock is not held while it
+        // does, so a cancel looking into the place never waits for the rest
+        // to end.
+        let rest = taken.lock().take();
+        rest.map(|rest| rest.open().map(with_columns))
+    });
+    let joined = tokio::select! {
+        biased;
+        joined = &mut task => joined,
+        () = cancel.thrown() => {
+            let waiting = place.lock().take();
+            if waiting.is_some() {
+                drop(waiting);
+                return Err(cancelled());
+            }
+            task.await
+        }
+    };
+    match joined {
+        Ok(Some(opened)) => opened.map_err(|e| e.0),
+        Ok(None) => Err(cancelled()),
+        Err(join) => Err(lost_call(join)),
+    }
 }
 
 /// What ends an answer while it waits for the client: its statement's one
