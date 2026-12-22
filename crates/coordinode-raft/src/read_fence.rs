@@ -506,17 +506,18 @@ impl ReadFence {
     /// Returns `Ok(())` when all checks pass and the read may proceed.
     ///
     /// A linearizable read proves authority (the leader's lease, or a quorum
-    /// round within `timeout`) and then needs the log applied through the
-    /// read point. Both are ready or not ready: they are waited for only when
-    /// the read asked for a wait, until `apply_until`, the end of the read's
-    /// wait fixed by its caller, one budget for the two; with none a read
-    /// missing either is refused at once as [`ReadFenceError::NotReady`].
+    /// round) and then needs the log applied through the read point. Both are
+    /// ready or not ready: they are waited for only when the read asked for a
+    /// wait, until `apply_until`, the end of the read's wait fixed by its
+    /// caller, one budget for the two; with none a read missing either is
+    /// refused at once as [`ReadFenceError::NotReady`]. `timeout` is a bound
+    /// on proving authority besides that wait, for a caller that wants one;
+    /// `None` lets the proof take all of it.
     pub async fn apply(
         &mut self,
         preference: ReadPreference,
         concern: ReadConcern,
-        // Bound on proving authority for a linearizable read.
-        timeout: Duration,
+        timeout: impl Into<Option<Duration>>,
         apply_until: Option<std::time::Instant>,
     ) -> Result<(), ReadFenceError> {
         // A read-only member's consensus is a frozen view: what it believes
@@ -590,7 +591,7 @@ impl ReadFence {
                 if !is_leader {
                     return Err(ReadFenceError::LinearizableRequiresLeader);
                 }
-                let linearizer = self.prove_authority(timeout, apply_until).await?;
+                let linearizer = self.prove_authority(timeout.into(), apply_until).await?;
                 // What proving authority left of the wait, taken now: a zero
                 // wait, or one already spent, only checks what is applied.
                 let left = apply_until.map_or(Duration::ZERO, |until| {
@@ -628,13 +629,13 @@ impl ReadFence {
 
     /// Prove this leader's authority for a linearizable read: by the quorum
     /// acknowledgement its lease still covers, else by a heartbeat round sent
-    /// at once, waited for within `timeout` and no later than `until`, the
-    /// time the request waits for the consensus core included. A leader just
-    /// elected has no acknowledgement yet, however healthy its group. A read
-    /// that waits for nothing sends no round.
+    /// at once, waited for until `until` and within `timeout` when one is
+    /// given, the time the request waits for the consensus core included. A
+    /// leader just elected has no acknowledgement yet, however healthy its
+    /// group. A read that waits for nothing sends no round.
     async fn prove_authority(
         &self,
-        timeout: Duration,
+        timeout: Option<Duration>,
         until: Option<std::time::Instant>,
     ) -> Result<openraft::raft::linearizable_read::Linearizer<TypeConfig>, ReadFenceError> {
         use openraft::error::{LinearizableReadError, RaftError};
@@ -642,26 +643,29 @@ impl ReadFence {
         let left = until.map_or(Duration::ZERO, |until| {
             until.saturating_duration_since(std::time::Instant::now())
         });
-        let unproved = || {
-            if left <= timeout {
-                // The read's own wait ended, or it asked for none.
-                ReadFenceError::NotReady {
-                    missing: "no quorum has confirmed this leader's authority".to_owned(),
-                    waited: !left.is_zero(),
-                }
-            } else {
-                ReadFenceError::LeaseTimeout {
-                    timeout_ms: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
-                }
-            }
+        // The caller's bound, when it ends the proof before the read's wait.
+        let shorter = timeout.filter(|timeout| *timeout < left);
+        let unproved = || match shorter {
+            // The read's own wait ended, or it asked for none.
+            None => ReadFenceError::NotReady {
+                missing: "no quorum has confirmed this leader's authority".to_owned(),
+                waited: !left.is_zero(),
+            },
+            Some(timeout) => ReadFenceError::LeaseTimeout {
+                timeout_ms: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
+            },
         };
-        let wait = left.min(timeout);
+        let wait = shorter.unwrap_or(left);
         let proof = openraft::LinearizerOption::new(None, true).with_wait_timeout(wait);
         // The core counts the wait from when it takes the request up, so the
         // wait is counted here from now. A read that waits for nothing still
         // has to hear from the core, and is bounded only against one that
         // does not answer.
-        let answer_within = if wait.is_zero() { timeout } else { wait };
+        let answer_within = if wait.is_zero() {
+            timeout.unwrap_or(READ_FENCE_TIMEOUT)
+        } else {
+            wait
+        };
         match tokio::time::timeout(answer_within, self.raft.get_read_linearizer(proof)).await {
             Err(_) => Err(unproved()),
             Ok(Ok(linearizer)) => Ok(linearizer),

@@ -56,35 +56,6 @@ fn an_ordinary_reads_wait_ends_at_its_statements_deadline() {
     assert!(ended.cut);
 }
 
-/// Proving a leader's authority is bounded by the read's own wait, however
-/// long: by its deadline, or by nothing shorter than an unlimited wait.
-/// Bug prevented: the fence's 10 s refused a command with 30 s to spend, or
-/// with no limit, before its time. An immediate read, which waits for
-/// nothing, keeps the fence's bound for a core that does not answer.
-#[test]
-fn proving_authority_is_cut_by_no_bound_shorter_than_the_reads_wait() {
-    use coordinode_raft::read_fence::READ_FENCE_TIMEOUT;
-
-    let bound = |readiness, deadline| {
-        authority_bound(WaitEnd::of(readiness, deadline).expect("representable"))
-    };
-    let deadline = Instant::now() + 3 * READ_FENCE_TIMEOUT;
-    let long = bound(Readiness::Await, Some(deadline));
-    assert!(
-        long > 2 * READ_FENCE_TIMEOUT && long <= 3 * READ_FENCE_TIMEOUT,
-        "the deadline is the bound, got {long:?}"
-    );
-    let unlimited = bound(Readiness::Await, None);
-    assert!(
-        unlimited > Duration::from_secs(24 * 60 * 60),
-        "no time limit, got {unlimited:?}"
-    );
-    assert_eq!(
-        bound(Readiness::Immediate, Some(deadline)),
-        READ_FENCE_TIMEOUT
-    );
-}
-
 /// A fence step that would wait forever ends when its operation does: at its
 /// deadline with the deadline's outcome, at its cancel with the cancel's,
 /// and runs to its end when neither comes first.

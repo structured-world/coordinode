@@ -4730,6 +4730,71 @@ async fn a_transaction_opens_with_its_first_statement() {
     assert!(result.is_ok(), "TIMED OUT");
 }
 
+/// A linearizable read on a leader no quorum answers waits for as long as its
+/// statement does: one with a deadline ends at it, as that deadline, and one
+/// without a limit waits on until it is cancelled.
+/// Bug prevented: the fence's own 10 s bound refused both before their time.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_linearizable_read_waits_for_a_quorum_as_long_as_its_statement() {
+    use coordinode_core::budget::BudgetStop;
+    use coordinode_core::txn::command::StatementTimeout;
+    use coordinode_core::txn::read_concern::{ReadConcernLevel, Readiness};
+    use coordinode_raft::read_fence::READ_FENCE_TIMEOUT;
+
+    let result = tokio::time::timeout(TEST_TIMEOUT, async {
+        let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+        let (members, _ports) = group(&dirs, None).await;
+        followers_reach_the_leader(&members).await;
+
+        nemesis::isolate(1, &[2, 3]);
+        // The others elect only once the leader's lease has run out.
+        wait_until("the others elect another leader", || {
+            matches!(members[1].leader(), Some(2 | 3))
+        })
+        .await;
+
+        let read = |deadline, cancel| Statement {
+            requested: Requested {
+                read_concern: Some(ReadConcernLevel::Linearizable),
+                readiness: Readiness::Await,
+                statement_timeout: Some(StatementTimeout::Unlimited),
+                deadline,
+                cancel,
+                ..Requested::default()
+            },
+            ..Statement::new("MATCH (n:Any) RETURN n.k AS k")
+        };
+        let allowed = READ_FENCE_TIMEOUT + Duration::from_secs(1);
+        let asked = Instant::now();
+        let cancel = CancelFlag::new();
+        let limited = members[0].execute(read(Some(asked + allowed), None));
+        let mut unlimited = std::pin::pin!(members[0].execute(read(None, Some(cancel.clone()))));
+        tokio::select! {
+            ended = limited => {
+                assert!(
+                    matches!(ended, Err(DatabaseError::Budget(BudgetStop::Deadline))),
+                    "ended by its deadline, got {ended:?}"
+                );
+                assert!(asked.elapsed() >= allowed, "ended after {:?}", asked.elapsed());
+            }
+            ended = &mut unlimited => panic!("a read without a limit ended: {ended:?}"),
+        }
+        cancel.cancel();
+        let ended = unlimited.await;
+        assert!(
+            matches!(ended, Err(DatabaseError::Budget(BudgetStop::Cancelled))),
+            "ended by its cancellation, got {ended:?}"
+        );
+
+        nemesis::heal();
+        for m in members.into_iter().rev() {
+            m.shutdown().await.unwrap();
+        }
+    })
+    .await;
+    assert!(result.is_ok(), "TIMED OUT");
+}
+
 /// A leader cut off from its group, once the others elected another, takes
 /// nothing more: a write, a transaction's statement and its commit through
 /// it are refused, none applies there, and none reaches the group when the

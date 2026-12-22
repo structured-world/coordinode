@@ -495,9 +495,10 @@ async fn a_linearizable_reads_wait_includes_the_queue_for_the_core() {
         node.raft()
             .external_request(move |_| {
                 // The test waits for this; it ends the hold by its sender,
-                // sent or dropped.
+                // sent or dropped. The worker is handed on for the hold, so
+                // timers fire however few workers the host gives.
                 if busy.send(()).is_ok() {
-                    released.recv().ok();
+                    tokio::task::block_in_place(|| released.recv().ok());
                 }
             })
             .await

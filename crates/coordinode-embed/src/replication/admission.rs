@@ -539,11 +539,11 @@ impl Admitter {
             }
         }
         let mut fence = self.read_fence(node)?;
-        // Proving authority for a linearizable read waits on the group: that
-        // wait, too, lasts no longer than the operation. The log applied
-        // through its read point is waited for only as the read allows.
-        // The fixed end, not a duration: what proving authority spends comes
-        // out of the same budget.
+        // Proving authority for a linearizable read waits on the group, and
+        // then for the log applied through its read point: both only as the
+        // read allows, with no shorter bound of the fence's own. The fixed
+        // end, not a duration: what the proof spends comes out of the same
+        // budget.
         let (apply_until, cut) = (waited.map(|w| w.at), waited.is_some_and(|w| w.cut));
         #[cfg(feature = "stage-timing")]
         let applying = std::time::Instant::now();
@@ -553,7 +553,7 @@ impl Admitter {
             fence.apply(
                 checked.read_preference,
                 fence_concern(checked.read_concern.level),
-                authority_bound(waited),
+                None,
                 apply_until,
             ),
         )
@@ -1106,17 +1106,6 @@ impl WaitEnd {
     fn left(self) -> Duration {
         self.at.saturating_duration_since(Instant::now())
     }
-}
-
-/// How long a read may take to prove this leader's authority: as long as it
-/// waits at all, with no shorter bound of the fence's own. A read that waits
-/// for nothing only asks for the lease; the fence's bound then ends a request
-/// the consensus core does not answer.
-fn authority_bound(waited: Option<WaitEnd>) -> Duration {
-    waited
-        .map(WaitEnd::left)
-        .filter(|left| !left.is_zero())
-        .unwrap_or(coordinode_raft::read_fence::READ_FENCE_TIMEOUT)
 }
 
 /// Wait, holding no thread, until this member may run a write: it leads and
