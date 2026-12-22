@@ -7222,7 +7222,8 @@ impl Deployment {
     ///
     /// # Errors
     ///
-    /// As [`Self::create_namespace`].
+    /// As [`Self::create_namespace`]; [`StorageError::NamespaceRefused`] for
+    /// a codec this build does not carry.
     pub fn create_namespace_with(
         &self,
         name: &str,
@@ -7236,6 +7237,9 @@ impl Deployment {
             .map_err(|e| refused(e.to_string()))?;
         self.refuse_local_catalog_change()
             .map_err(|e| refused(e.to_string()))?;
+        // Before the commit: a namespace whose codec this build cannot write
+        // would stay in the catalog and never open.
+        crate::engine::config::namespace_codecs(&storage).map_err(|e| refused(e.to_string()))?;
         let token = crate::engine::metadata::namespace_token();
         self.commit_command(
             coordinode_core::txn::proposal::MetadataCommand::CreateNamespace {
@@ -7286,14 +7290,17 @@ impl Deployment {
     ///
     /// [`StorageError::NoSuchNamespace`] when no live namespace has the
     /// name; [`StorageError::NamespaceRefused`] on a store holding a group's
-    /// history; a write failure.
+    /// history, or for a codec this build does not carry; a write failure.
     pub fn set_namespace_storage(
         &self,
         name: &str,
         change: coordinode_core::namespace::NamespaceStorage,
     ) -> StorageResult<()> {
         let namespace = self.namespace_id(name)?;
+        // The codecs are checked before the commit: the trees take the change
+        // once the catalog holds it, too late to refuse it.
         self.refuse_local_catalog_change()
+            .and_then(|()| crate::engine::config::namespace_codecs(&change))
             .map_err(|e| StorageError::NamespaceRefused {
                 name: name.to_owned(),
                 reason: e.to_string(),

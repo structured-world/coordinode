@@ -355,6 +355,7 @@ fn open_unpublished(
 /// earlier ones and before its set is published apply to what it writes
 /// next. Bug prevented: the change found no open set, was skipped, and the
 /// set published with the settings read before it.
+#[cfg(feature = "lz4")]
 #[test]
 fn a_storage_change_during_an_open_applies_to_the_published_set() {
     use coordinode_core::namespace::{BlockCodec, NamespaceStorage};
@@ -773,6 +774,7 @@ fn a_held_removal_holds_no_later_drops_trees_open() {
 /// with the new codec. Bug prevented: the two changes each copied the
 /// tree's settings and stored their copy, the later one wiping the other,
 /// so the catalog named a codec the trees no longer wrote with.
+#[cfg(feature = "lz4")]
 #[test]
 fn a_codec_change_and_a_scan_limit_change_at_once_both_stay() {
     use coordinode_core::namespace::{BlockCodec, NamespaceStorage};
@@ -1096,6 +1098,7 @@ fn assert_rows(engine: &StorageEngine, namespace: &str, rows: std::ops::Range<u3
 #[derive(Debug)]
 struct InstalledTable {
     id: lsm_tree::TableId,
+    #[cfg(all(feature = "lz4", feature = "zstd"))]
     level: usize,
     /// The data-block codec the table's own metadata records: the codec is
     /// not repeated per block, a block's header only says it is compressed.
@@ -1127,6 +1130,7 @@ fn node_tables(engine: &StorageEngine) -> Vec<InstalledTable> {
         for table in runs.iter().flat_map(|run| run.iter()) {
             tables.push(InstalledTable {
                 id: table.id(),
+                #[cfg(all(feature = "lz4", feature = "zstd"))]
                 level,
                 codec: table.metadata.data_block_compression,
                 bytes: std::fs::read(table.path.as_path()).expect("table bytes"),
@@ -1137,12 +1141,89 @@ fn node_tables(engine: &StorageEngine) -> Vec<InstalledTable> {
     tables
 }
 
+/// A codec this build does not carry, named for the hot or the cold band, is
+/// refused before anything is committed: a creation leaves no namespace, a
+/// change leaves the settings, and the namespace goes on writing with them
+/// and opens again. Bug prevented: the catalog took the codec first, the
+/// trees only warned, and the namespace no longer opened.
+#[cfg(not(all(feature = "lz4", feature = "zstd")))]
+#[test]
+fn a_codec_the_build_lacks_is_refused_and_changes_nothing() {
+    use coordinode_core::namespace::{BlockCodec, NamespaceStorage};
+    let absent = [
+        #[cfg(not(feature = "lz4"))]
+        BlockCodec::Lz4,
+        #[cfg(not(feature = "zstd"))]
+        BlockCodec::Zstd(3),
+    ];
+    let plain = NamespaceStorage {
+        compression: Some(BlockCodec::None),
+        cold_compression: Some(BlockCodec::None),
+        dictionaries: None,
+    };
+    let dir = TempDir::new().expect("tmp");
+    let config = durable_cfg(&dir);
+    let (deployment, oracle) = open_deployment(&config);
+    let a = deployment
+        .create_namespace_with("a", plain)
+        .expect("create a");
+    let engine = deployment.engine(a).expect("a");
+    write_rows(&engine, &oracle, "a", 0..200);
+
+    for codec in absent {
+        let hot = NamespaceStorage {
+            compression: Some(codec),
+            ..NamespaceStorage::default()
+        };
+        let cold = NamespaceStorage {
+            cold_compression: Some(codec),
+            ..NamespaceStorage::default()
+        };
+        for asked in [hot, cold] {
+            for refusal in [
+                deployment.create_namespace_with("new", asked).map(drop),
+                deployment.set_namespace_storage("a", asked),
+            ] {
+                match refusal {
+                    Err(StorageError::NamespaceRefused { reason, .. }) => {
+                        assert!(reason.contains(&codec.to_string()), "{reason}");
+                    }
+                    other => panic!("{asked:?} was not refused: {other:?}"),
+                }
+            }
+            assert!(matches!(
+                deployment.namespace_id("new"),
+                Err(StorageError::NoSuchNamespace { .. })
+            ));
+            assert_eq!(deployment.namespace_storage("a").expect("settings"), plain);
+        }
+    }
+
+    write_rows(&engine, &oracle, "a", 200..400);
+    let tables = node_tables(&engine);
+    assert!(
+        !tables.is_empty()
+            && tables
+                .iter()
+                .all(|t| t.codec == lsm_tree::CompressionType::None),
+        "{tables:?}"
+    );
+    drop(engine);
+    drop(deployment);
+
+    let (deployment, _) = open_deployment(&config);
+    assert_eq!(deployment.namespace_storage("a").expect("settings"), plain);
+    let engine = deployment.engine_named("a").expect("a opens again");
+    assert_rows(&engine, "a", 0..400);
+}
+
 /// The namespace compression policy on real tables, the hot band: two
 /// namespaces on one endpoint flush with their own codecs; changing one
 /// namespace's codec while its tree is open rewrites nothing, leaves its
 /// installed table under the same identity and bytes, and only its next
 /// flush writes the new codec while the other namespace keeps its own; both
 /// generations read back exactly after a cold reopen.
+#[cfg(all(feature = "lz4", feature = "zstd"))]
 #[test]
 fn a_namespace_codec_change_applies_to_its_next_tables_only() {
     use coordinode_core::namespace::{BlockCodec, NamespaceStorage};
@@ -1285,7 +1366,7 @@ fn a_namespace_codec_change_applies_to_its_next_tables_only() {
 /// whatever its hot codec; a namespace that sets no cold codec takes the
 /// deployment's; and a change naming only the cold codec keeps the hot one
 /// across a reopen, which replays the catalog.
-#[cfg(feature = "zstd")]
+#[cfg(all(feature = "lz4", feature = "zstd"))]
 #[test]
 fn a_cold_level_takes_the_namespaces_own_cold_codec() {
     use coordinode_core::namespace::{BlockCodec, NamespaceStorage};

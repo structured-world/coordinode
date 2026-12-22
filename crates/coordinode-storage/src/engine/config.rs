@@ -486,13 +486,18 @@ impl SyncMethod {
 /// The architecture specifies lz4 for hot levels (L0-L3) and zstd for cold
 /// levels (L4+). The LSM storage supports per-level compression via
 /// `CompressionPolicy`, enabling the hot/cold split natively.
+///
+/// A codec exists only in a build that carries its feature. The default is
+/// lz4, or no compression in a build without it.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum CompressionCodec {
     /// No compression. Not recommended for production.
+    #[cfg_attr(not(feature = "lz4"), default)]
     None,
 
-    /// LZ4 compression — fast decompression (~3 GB/s), moderate ratio.
+    /// LZ4 compression: fast decompression (~3 GB/s), moderate ratio.
     /// Recommended for hot data. Uses `lz4_flex` internally.
+    #[cfg(feature = "lz4")]
     #[default]
     Lz4,
 
@@ -524,11 +529,56 @@ impl CompressionCodec {
     pub(crate) fn to_lsm_tree(self) -> CompressionType {
         match self {
             Self::None => CompressionType::None,
+            #[cfg(feature = "lz4")]
             Self::Lz4 => CompressionType::Lz4,
             #[cfg(feature = "zstd")]
             Self::Zstd(level) => CompressionType::Zstd(level),
         }
     }
+}
+
+/// The codec a namespace names, refused with
+/// [`StorageError::InvalidConfig`](crate::error::StorageError::InvalidConfig)
+/// when this build does not carry it: another one never takes its place.
+impl TryFrom<coordinode_core::namespace::BlockCodec> for CompressionCodec {
+    type Error = crate::error::StorageError;
+
+    fn try_from(own: coordinode_core::namespace::BlockCodec) -> Result<Self, Self::Error> {
+        use coordinode_core::namespace::BlockCodec;
+        match own {
+            BlockCodec::None => Ok(Self::None),
+            #[cfg(feature = "lz4")]
+            BlockCodec::Lz4 => Ok(Self::Lz4),
+            #[cfg(feature = "zstd")]
+            BlockCodec::Zstd(level) => Self::zstd(level),
+            #[cfg(not(all(feature = "lz4", feature = "zstd")))]
+            absent => Err(crate::error::StorageError::InvalidConfig(format!(
+                "this build does not carry the codec {absent}"
+            ))),
+        }
+    }
+}
+
+/// The hot and cold codecs `storage` names itself; `None` for a band that
+/// inherits the deployment's.
+///
+/// # Errors
+///
+/// [`StorageError::InvalidConfig`](crate::error::StorageError::InvalidConfig)
+/// for a codec this build does not carry.
+pub(crate) fn namespace_codecs(
+    storage: &coordinode_core::namespace::NamespaceStorage,
+) -> crate::error::StorageResult<(Option<CompressionCodec>, Option<CompressionCodec>)> {
+    Ok((
+        storage
+            .compression
+            .map(CompressionCodec::try_from)
+            .transpose()?,
+        storage
+            .cold_compression
+            .map(CompressionCodec::try_from)
+            .transpose()?,
+    ))
 }
 
 /// Per-level compression configuration.
@@ -538,13 +588,15 @@ impl CompressionCodec {
 /// cold levels (>= `cold_level_threshold`) use `cold_codec`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CompressionConfig {
-    /// Codec for hot levels (L0 to cold_level_threshold - 1). Default: Lz4.
+    /// Codec for hot levels (L0 to cold_level_threshold - 1). Default: lz4,
+    /// or none in a build without the `lz4` feature.
     pub hot_codec: CompressionCodec,
 
     /// Codec for cold levels (cold_level_threshold and above). Default: zstd at
-    /// level 3, or Lz4 in a build without the `zstd` feature. Cold data is read
-    /// rarely and is most of the bytes on disk, so the ratio wins there; the hot
-    /// levels stay on lz4, where decode speed is what a read pays for.
+    /// level 3, or the hot default in a build without the `zstd` feature. Cold
+    /// data is read rarely and is most of the bytes on disk, so the ratio wins
+    /// there; the hot levels stay on lz4, where decode speed is what a read
+    /// pays for.
     pub cold_codec: CompressionCodec,
 
     /// LSM level at which to switch from hot_codec to cold_codec. Default: 4.
@@ -559,11 +611,11 @@ const DEFAULT_COLD_ZSTD_LEVEL: i32 = 3;
 impl Default for CompressionConfig {
     fn default() -> Self {
         Self {
-            hot_codec: CompressionCodec::Lz4,
+            hot_codec: CompressionCodec::default(),
             #[cfg(feature = "zstd")]
             cold_codec: CompressionCodec::Zstd(DEFAULT_COLD_ZSTD_LEVEL),
             #[cfg(not(feature = "zstd"))]
-            cold_codec: CompressionCodec::Lz4,
+            cold_codec: CompressionCodec::default(),
             cold_level_threshold: 4,
         }
     }
@@ -1540,8 +1592,7 @@ impl StorageConfig {
     ///
     /// # Errors
     ///
-    /// [`StorageError::InvalidConfig`] for a zstd codec in a build without
-    /// zstd.
+    /// [`StorageError::InvalidConfig`] for a codec this build does not carry.
     ///
     /// [`StorageError::InvalidConfig`]: crate::error::StorageError::InvalidConfig
     pub(crate) fn namespace_compression_policy(
@@ -1549,37 +1600,17 @@ impl StorageConfig {
         part: Partition,
         storage: &coordinode_core::namespace::NamespaceStorage,
     ) -> crate::error::StorageResult<lsm_tree::config::CompressionPolicy> {
-        use coordinode_core::namespace::BlockCodec;
-        let codec = |own: BlockCodec| -> crate::error::StorageResult<CompressionCodec> {
-            Ok(match own {
-                BlockCodec::None => CompressionCodec::None,
-                BlockCodec::Lz4 => CompressionCodec::Lz4,
-                #[cfg(feature = "zstd")]
-                BlockCodec::Zstd(level) => CompressionCodec::zstd(level)?,
-                #[cfg(not(feature = "zstd"))]
-                BlockCodec::Zstd(_) => {
-                    return Err(crate::error::StorageError::InvalidConfig(
-                        "this build has no zstd; a namespace codec of zstd cannot apply".into(),
-                    ));
-                }
-            })
-        };
+        let (own_hot, own_cold) = namespace_codecs(storage)?;
         let overridden = self
             .partition_compression
             .as_ref()
             .and_then(|overrides| overrides.iter().find(|&&(p, _)| p == part))
             .map(|&(_, codec)| codec);
-        let hot = match storage.compression {
-            Some(own) => codec(own)?,
-            None => overridden.unwrap_or(self.compression.hot_codec),
-        };
-        let cold = match storage.cold_compression {
-            Some(own) => codec(own)?,
-            None => overridden.unwrap_or(self.compression.cold_codec),
-        };
         Ok(CompressionConfig {
-            hot_codec: hot,
-            cold_codec: cold,
+            hot_codec: own_hot.or(overridden).unwrap_or(self.compression.hot_codec),
+            cold_codec: own_cold
+                .or(overridden)
+                .unwrap_or(self.compression.cold_codec),
             cold_level_threshold: self.compression.cold_level_threshold,
         }
         .to_compression_policy())

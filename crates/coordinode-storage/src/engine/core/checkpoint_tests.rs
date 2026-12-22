@@ -1,3 +1,4 @@
+#[cfg(feature = "columnar")]
 use std::sync::Arc;
 
 use super::{

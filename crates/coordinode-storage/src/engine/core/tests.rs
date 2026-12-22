@@ -755,7 +755,7 @@ fn engine_with_partition_compression_overrides() {
 
 /// The default build carries zstd and uses it where the architecture puts it:
 /// lz4 on the hot levels, zstd from the cold threshold down.
-#[cfg(feature = "zstd")]
+#[cfg(all(feature = "lz4", feature = "zstd"))]
 #[test]
 fn default_compression_is_lz4_hot_and_zstd_cold() {
     use crate::engine::config::{CompressionCodec, CompressionConfig};
@@ -817,7 +817,7 @@ fn zstd_compressed_data_survives_flush_and_reopen() {
 /// table flushed under zstd 22 on every level records zstd 22 for its data
 /// blocks, a partition override records its own codec, and both read back
 /// after a reopen.
-#[cfg(feature = "zstd")]
+#[cfg(all(feature = "lz4", feature = "zstd"))]
 #[test]
 fn configured_codecs_are_written_into_the_tables() {
     use crate::engine::config::{CompressionCodec, CompressionConfig};

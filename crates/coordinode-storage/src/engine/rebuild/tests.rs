@@ -1,5 +1,8 @@
 use std::path::Path;
 
+#[cfg(not(feature = "columnar"))]
+use lsm_tree::AbstractTree as _;
+
 use super::*;
 use crate::engine::config::{Durability, EndpointConfig, Media, StorageConfig, Tier};
 use crate::engine::partition::Partition;

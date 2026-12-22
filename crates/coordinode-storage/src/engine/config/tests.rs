@@ -154,9 +154,15 @@ fn early_writeback_follows_the_medium_of_level_zero() {
     assert!(!inverted.writes_back_early(Some(&routing)));
 }
 
+/// The codec of the hot levels by default: lz4 where the build carries it.
+#[cfg(feature = "lz4")]
+const DEFAULT_HOT: CompressionCodec = CompressionCodec::Lz4;
+#[cfg(not(feature = "lz4"))]
+const DEFAULT_HOT: CompressionCodec = CompressionCodec::None;
+
 #[test]
-fn compression_codec_default_is_lz4() {
-    assert_eq!(CompressionCodec::default(), CompressionCodec::Lz4);
+fn the_default_codec_is_lz4_or_none_without_it() {
+    assert_eq!(CompressionCodec::default(), DEFAULT_HOT);
 }
 
 #[test]
@@ -165,6 +171,7 @@ fn compression_codec_to_lsm_tree_mapping() {
         CompressionCodec::None.to_lsm_tree(),
         CompressionType::None
     ));
+    #[cfg(feature = "lz4")]
     assert!(matches!(
         CompressionCodec::Lz4.to_lsm_tree(),
         CompressionType::Lz4
@@ -176,32 +183,34 @@ fn compression_codec_to_lsm_tree_mapping() {
     ));
 }
 
-/// Hot levels on lz4, cold levels on zstd: the default policy hands the LSM
-/// engine lz4 for levels 0-3 and zstd from level 4 down.
+/// Hot levels on lz4 (uncompressed without it), cold levels on zstd: the
+/// default policy hands the LSM engine the hot codec for levels 0-3 and zstd
+/// from level 4 down.
 #[cfg(feature = "zstd")]
 #[test]
 fn compression_config_defaults() {
     let config = CompressionConfig::default();
-    assert_eq!(config.hot_codec, CompressionCodec::Lz4);
+    assert_eq!(config.hot_codec, DEFAULT_HOT);
     assert_eq!(config.cold_codec, CompressionCodec::Zstd(3));
     assert_eq!(config.cold_level_threshold, 4);
 
     let policy = config.to_compression_policy();
-    assert!(matches!(policy.get(3), Some(CompressionType::Lz4)));
+    assert_eq!(policy.get(3), Some(&DEFAULT_HOT.to_lsm_tree()));
     assert!(matches!(policy.get(4), Some(CompressionType::Zstd(3))));
     assert!(matches!(policy.get(6), Some(CompressionType::Zstd(3))));
 }
 
-/// A build without zstd keeps lz4 on every level.
+/// A build without zstd keeps the hot codec on every level.
 #[cfg(not(feature = "zstd"))]
 #[test]
 fn compression_config_defaults_without_zstd() {
     let config = CompressionConfig::default();
-    assert_eq!(config.hot_codec, CompressionCodec::Lz4);
-    assert_eq!(config.cold_codec, CompressionCodec::Lz4);
+    assert_eq!(config.hot_codec, DEFAULT_HOT);
+    assert_eq!(config.cold_codec, DEFAULT_HOT);
     assert_eq!(config.cold_level_threshold, 4);
 }
 
+#[cfg(feature = "lz4")]
 #[test]
 fn compression_policy_per_level() {
     let config = CompressionConfig {
