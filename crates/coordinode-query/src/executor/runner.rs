@@ -10592,6 +10592,9 @@ fn execute_hnsw_scan(
     // Honour the online-during-build policy exactly like the
     // scan-then-rank path does.
     gate_vector_index_read(indexes, label, property, reader)?;
+    if k == 0 {
+        return Ok(Some(Vec::new()));
+    }
 
     // A query that is not a vector gives every node a NULL key: the order is
     // the scan's, which the index cannot give, or nothing when the query
