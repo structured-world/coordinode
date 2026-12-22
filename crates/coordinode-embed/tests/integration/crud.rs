@@ -2925,6 +2925,63 @@ fn redirect_edges_direction_outgoing_only() {
     assert_eq!(a_in.len(), 1, "incoming edge stayed on a");
 }
 
+/// A self-loop moves by the ends the direction names: both of them for BOTH,
+/// its source for OUTGOING, its target for INCOMING. It stays one
+/// relationship with its property, found from either end.
+#[test]
+fn redirect_edges_moves_the_named_ends_of_a_self_loop() {
+    for (direction, from, to) in [
+        ("BOTH", "b", "b"),
+        ("OUTGOING", "b", "a"),
+        ("INCOMING", "a", "b"),
+    ] {
+        let mut db = open_db();
+        db.execute_cypher("CREATE (a:User {tag: 'a'})").expect("a");
+        db.execute_cypher("CREATE (b:User {tag: 'b'})").expect("b");
+        db.execute_cypher(
+            "MATCH (a:User {tag: 'a'}), (a2:User {tag: 'a'}) CREATE (a)-[:KNOWS {w: 7}]->(a2)",
+        )
+        .expect("self-loop a->a");
+
+        db.execute_cypher(&format!(
+            "MATCH (a:User {{tag: 'a'}}), (b:User {{tag: 'b'}}) \
+             REDIRECT EDGES FROM a TO b DIRECTION {direction}"
+        ))
+        .expect("redirect the self-loop");
+
+        let mut outgoing = Vec::new();
+        let mut incoming = Vec::new();
+        for tag in ["a", "b"] {
+            for (pattern, found) in [
+                ("-[r:KNOWS]->", &mut outgoing),
+                ("<-[r:KNOWS]-", &mut incoming),
+            ] {
+                let rows = db
+                    .execute_cypher(&format!(
+                        "MATCH (n:User {{tag: '{tag}'}}){pattern}(peer:User) \
+                         RETURN peer.tag AS peer, r.w AS w"
+                    ))
+                    .expect("relationships of one node");
+                for row in rows {
+                    found.push((tag, row.get("peer").cloned(), row.get("w").cloned()));
+                }
+            }
+        }
+        let weight = Some(Value::Int(7));
+        let name = |tag: &str| Some(Value::String(tag.into()));
+        assert_eq!(
+            outgoing,
+            [(from, name(to), weight.clone())],
+            "{direction}: read from the source"
+        );
+        assert_eq!(
+            incoming,
+            [(to, name(from), weight)],
+            "{direction}: read from the target"
+        );
+    }
+}
+
 /// The type filter restricts which edge types move: only the named type is
 /// redirected; others stay on the source.
 #[test]
