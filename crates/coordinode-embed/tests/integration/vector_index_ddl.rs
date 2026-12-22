@@ -170,6 +170,20 @@ fn an_index_search_answers_unfolded_writes_from_the_store() {
     );
 }
 
+/// `LIMIT 0` through the index is an empty page, as it is without one: the
+/// index holds a hit here, and none of it is asked for.
+#[test]
+fn an_index_search_for_no_rows_answers_an_empty_page() {
+    let (mut db, _dir) = open_db();
+    db.execute_cypher(r#"CREATE VECTOR INDEX l2_idx ON :Embed(vec) OPTIONS {metric: "l2"}"#)
+        .expect("create l2 index");
+    db.execute_cypher("CREATE (:Embed {name: 'only', vec: [1.0, 0.0, 0.0]})")
+        .expect("create");
+    await_folded(&db);
+    assert_eq!(names(&nearest(&mut db, 1)), ["only"]);
+    assert!(nearest(&mut db, 0).is_empty());
+}
+
 /// A filtered top-k over enough rows to use the index answers the rows of
 /// nodes written since the index's position by their exact distance, not by
 /// what the graph holds for them.
