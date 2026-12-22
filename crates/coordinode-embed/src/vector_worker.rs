@@ -212,6 +212,8 @@ impl Worker {
             let round = self.take_round(first);
             let replaced = round.replaced;
             let last_commit = round.last_commit;
+            #[cfg(any(test, feature = "test-hooks"))]
+            before_fold();
             let covered = self.cover(round, behind);
             // A failed rebuild releases nothing and claims nothing: searches
             // keep answering those nodes from the store until a later round's
@@ -847,6 +849,25 @@ impl Worker {
         // from the store until then.
         self.registry.finish_change((&def.label, property), guard);
         Ok(())
+    }
+}
+
+/// A step a test runs in the worker once it took a round of applied events
+/// and before any of them reaches an index: while it blocks, the graphs stay
+/// as they were and searches answer the round's nodes from the store.
+#[cfg(any(test, feature = "test-hooks"))]
+pub type FoldHook = Box<dyn FnOnce() + Send>;
+
+/// The step [`FoldHook`] names, taken by the next round.
+#[cfg(any(test, feature = "test-hooks"))]
+pub static BEFORE_FOLD: parking_lot::Mutex<Option<FoldHook>> = parking_lot::Mutex::new(None);
+
+#[cfg(any(test, feature = "test-hooks"))]
+fn before_fold() {
+    // Taken out first: the step may block until the test lets it go.
+    let hook = BEFORE_FOLD.lock().take();
+    if let Some(hook) = hook {
+        hook();
     }
 }
 

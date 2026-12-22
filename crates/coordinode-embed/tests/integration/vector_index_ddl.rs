@@ -1477,6 +1477,136 @@ fn vector_search_executes_correctly_after_reopen() {
     }
 }
 
+/// The two nodes nearest to `[1, 0, 0]` by the index's access path: their
+/// ids, in the order answered, with the distance the query computed.
+fn two_nearest_ids(db: &mut Database) -> Vec<(coordinode_core::graph::node::NodeId, f64)> {
+    const QUERY: &str = "MATCH (n:Embed) WITH n, vector_distance(n.vec, [1.0, 0.0, 0.0]) AS d \
+                         ORDER BY d LIMIT 2 RETURN id(n) AS id, d";
+    // The search first, so nothing of this helper comes before it; the plan
+    // it ran by after.
+    let found = db
+        .execute_cypher(QUERY)
+        .expect("search")
+        .into_iter()
+        .map(|row| match (row.get("id"), row.get("d")) {
+            (Some(Value::Int(id)), Some(Value::Float(d))) => (
+                coordinode_core::graph::node::NodeId::from_raw(*id as u64),
+                *d,
+            ),
+            other => panic!("id and distance: {other:?}"),
+        })
+        .collect();
+    let plan = db.explain_cypher(QUERY).expect("explain");
+    assert!(
+        plan.lines()
+            .any(|line| line.trim_start().starts_with("HnswScan(")),
+        "not the index path:\n{plan}"
+    );
+    found
+}
+
+/// The ids the graph of `:Embed(vec)` itself ranks nearest to `[1, 0, 0]`,
+/// without what a search adds from the store.
+fn graph_order(db: &Database) -> Vec<coordinode_core::graph::node::NodeId> {
+    let graph = db
+        .vector_index_registry()
+        .get("Embed", "vec")
+        .expect("the index");
+    let hits = graph.read().expect("graph").search(&[1.0, 0.0, 0.0], 3);
+    hits.iter()
+        .map(|hit| coordinode_core::graph::node::NodeId::from_raw(hit.id))
+        .collect()
+}
+
+/// A vector replaced after a reopen, before anything searched the reopened
+/// index: the node ranks once, by its new distance and under its own id, while
+/// the graph still holds the old vector, once the worker folded the write, and
+/// on the first search after another reopen. Its old distance is 0, so a
+/// search answered from the old vector would put it first.
+#[test]
+fn a_vector_replaced_after_a_reopen_ranks_where_it_is_now() {
+    use coordinode_embed::vector_worker::BEFORE_FOLD;
+    use coordinode_query::index::IndexDelta;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (a, b, c) = {
+        let mut db = Database::open(dir.path()).expect("open");
+        db.execute_cypher(r#"CREATE VECTOR INDEX l2_idx ON :Embed(vec) OPTIONS {metric: "l2"}"#)
+            .expect("create l2 index");
+        // `c` is never among the two nearest: it takes a place only when the
+        // graph lacks one of the others, which is what shows below that the
+        // graph, and no scan, answered.
+        for (name, v) in [
+            ("a", "[1.0, 0.0, 0.0]"),
+            ("b", "[1.0, 1.0, 0.0]"),
+            ("c", "[1.0, 9.0, 0.0]"),
+        ] {
+            db.execute_cypher(&format!("CREATE (:Embed {{name: '{name}', vec: {v}}})"))
+                .expect("create");
+        }
+        (
+            embed_id(&mut db, "a"),
+            embed_id(&mut db, "b"),
+            embed_id(&mut db, "c"),
+        )
+    };
+    // Every component and every distance here is exact in f32 and f64.
+    let expected = [(b, 1.0), (a, 2.0)];
+    // With `a` taken out of the graph alone, the store still holding it, an
+    // index search has only `c` for the second place; a scan would find `a`.
+    let answered_by_the_graph = |db: &mut Database| {
+        db.vector_index_registry()
+            .on_vector_removed("Embed", "vec", a);
+        assert_eq!(two_nearest_ids(db), [(b, 1.0), (c, 9.0)]);
+    };
+
+    {
+        let mut db = Database::open(dir.path()).expect("reopen");
+        // The worker keeps the write out of the graph until `release` goes.
+        let (reached_tx, reached) = std::sync::mpsc::channel::<()>();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        *BEFORE_FOLD.lock() = Some(Box::new(move || {
+            // The test may have failed and gone: then there is nothing to hold.
+            if reached_tx.send(()).is_ok() {
+                // Ends when the test drops `release`: it never sends.
+                assert!(released.recv().is_err());
+            }
+        }));
+        db.execute_cypher("MATCH (n:Embed {name: 'a'}) SET n.vec = [1.0, 0.0, 2.0]")
+            .expect("replace the vector");
+
+        assert_eq!(two_nearest_ids(&mut db), expected, "before the fold");
+        reached
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .expect("the worker takes the write");
+        match db.vector_index_registry().delta(1) {
+            IndexDelta::Nodes(nodes) => {
+                assert!(nodes.contains(&a), "a was folded already: {nodes:?}")
+            }
+            IndexDelta::Unknown => panic!("the search ranked the store, not the index"),
+        }
+        assert_eq!(
+            graph_order(&db),
+            [a, b, c],
+            "the graph holds the old vector"
+        );
+
+        drop(release);
+        await_folded(&db);
+        assert_eq!(
+            graph_order(&db),
+            [b, a, c],
+            "the graph holds the new vector"
+        );
+        assert_eq!(two_nearest_ids(&mut db), expected, "after the fold");
+        answered_by_the_graph(&mut db);
+    }
+
+    let mut db = Database::open(dir.path()).expect("reopen again");
+    assert_eq!(two_nearest_ids(&mut db), expected, "after another reopen");
+    answered_by_the_graph(&mut db);
+}
+
 /// REMOVE a.embedding removes the property from the HNSW index.
 /// The node itself remains but is no longer indexed.
 #[test]
