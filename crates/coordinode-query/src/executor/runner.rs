@@ -16209,7 +16209,7 @@ fn eval_neutral_with_storage(
         }
         PExpr::Unary { op, operand } => {
             let v = eval_neutral_with_storage(operand, row, ctx)?;
-            Ok(eval_unary_op(*op, &v))
+            Ok(eval_unary_op(*op, &v)?)
         }
         PExpr::Binary { left, op, right } => {
             if let Some(value) =

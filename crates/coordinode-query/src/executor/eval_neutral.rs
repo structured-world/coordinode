@@ -115,7 +115,7 @@ pub fn eval_neutral_in(expr: &Expr, row: &Row, env: &Declared<'_>) -> Result<Val
         }
         Expr::Unary { op, operand } => {
             let v = eval_neutral_in(operand, row, env)?;
-            eval_unary_op(*op, &v)
+            eval_unary_op(*op, &v)?
         }
         Expr::Call { name, args, .. } => {
             let evaluated: Vec<Value> = args

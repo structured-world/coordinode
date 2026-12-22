@@ -379,18 +379,22 @@ fn compare_values(left: &Value, right: &Value) -> Option<std::cmp::Ordering> {
 }
 
 /// Evaluate a unary operation.
-pub(crate) fn eval_unary_op(op: UnOp, val: &Value) -> Value {
-    match op {
+///
+/// Returns `Err` only for the negation of the least integer, which has no
+/// 64-bit answer; an operand the operator does not handle yields NULL.
+pub(crate) fn eval_unary_op(op: UnOp, val: &Value) -> Result<Value, EvalError> {
+    let value = match op {
         UnOp::Not => match val {
             Value::Bool(b) => Value::Bool(!b),
             _ => Value::Null,
         },
         UnOp::Neg => match val {
-            Value::Int(n) => Value::Int(-n),
+            Value::Int(n) => Value::Int(checked(n.checked_neg())?),
             Value::Float(f) => Value::Float(-f),
             _ => Value::Null,
         },
-    }
+    };
+    Ok(value)
 }
 
 /// Coerce a Value to Vec<f32> for vector operations.
@@ -613,7 +617,7 @@ fn eval_scalar_function(
         ScalarFn::Pi => Value::Float(std::f64::consts::PI),
         ScalarFn::E => Value::Float(std::f64::consts::E),
         ScalarFn::Rand => Value::Float(rand::random::<f64>()),
-        ScalarFn::Abs => abs(args.first()),
+        ScalarFn::Abs => abs(args.first())?,
         ScalarFn::Ceil => float_fn(args, f64::ceil),
         ScalarFn::Floor => float_fn(args, f64::floor),
         // Round half away from zero (Neo4j default), returning a Float.
@@ -1056,13 +1060,14 @@ fn normalize(args: &[Value]) -> Value {
     normalize_unicode(s, &form).map_or(Value::Null, Value::String)
 }
 
-/// `abs(x)`, keeping Int vs Float.
-fn abs(v: Option<&Value>) -> Value {
-    match v {
-        Some(Value::Int(n)) => Value::Int(n.abs()),
+/// `abs(x)`, keeping Int vs Float. The magnitude of the least integer does
+/// not fit an integer and is an overflow.
+fn abs(v: Option<&Value>) -> Result<Value, EvalError> {
+    Ok(match v {
+        Some(Value::Int(n)) => Value::Int(checked(n.checked_abs())?),
         Some(Value::Float(f)) => Value::Float(f.abs()),
         _ => Value::Null,
-    }
+    })
 }
 
 /// `sign(x)`: -1, 0 or 1 as an Int.
