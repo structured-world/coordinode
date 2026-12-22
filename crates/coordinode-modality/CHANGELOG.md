@@ -2,6 +2,24 @@
 
 All notable changes to this crate are documented in this file.
 
+## v0.19.0 - 2026-12-22
+
+### Added
+
+- *(query)* serve edges identified by their own property
+- *(schema)* identify edges by a BINARY property
+
+### Fixed
+
+- *(schema)* hold a resolved edge identity to its properties
+
+### Refactored
+
+- *(modality)* name the blocks a history relayout fills
+- *(modality)* mark moved assertions while filling their blocks
+- *(modality)* split a node history relayout into its steps
+- name methods instead of wrapping them in closures
+
 ## v0.18.0 - 2026-12-21
 
 ### Added

@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## v0.19.0 - 2026-12-22
+
+### Refactored
+
+- *(migrate)* tally the journal statistics record by record
+- *(migrate)* read an unsealed segment without a nested match
+
 ## v0.18.0 - 2026-12-21
 
 ### Fixed

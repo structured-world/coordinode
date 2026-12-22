@@ -18,11 +18,11 @@ its closure), all released together under one version:
 
 ```toml
 [dependencies]
-coordinode-embed = "0.18"
+coordinode-embed = "0.19"
 # Query parameters and result values are coordinode_core types.
-coordinode-core = "0.18"
+coordinode-core = "0.19"
 # Only for Database::open_with_config (storage endpoints, limits, retention).
-coordinode-storage = "0.18"
+coordinode-storage = "0.19"
 ```
 
 - **Compiler and targets.** Build with current stable Rust. Every release is
@@ -67,7 +67,7 @@ the graph the registry check installed, per toolchain, feature set and target.
 
 ## Quickstart
 
-[`examples/embedded-quickstart`](https://github.com/structured-world/coordinode/tree/v0.18.0/examples/embedded-quickstart)
+[`examples/embedded-quickstart`](https://github.com/structured-world/coordinode/tree/v0.19.0/examples/embedded-quickstart)
 is a complete application: its own `Cargo.toml` with the registry packages
 and a `src/main.rs`. It opens a database on disk, runs parameterized
 statements, commits a two-statement transaction, rolls another back, handles a
@@ -1039,7 +1039,7 @@ repair as above.
 
   ```toml
   [dependencies]
-  coordinode-embed = { version = "0.18", default-features = false }
+  coordinode-embed = { version = "0.19", default-features = false }
   ```
 - **`io-uring`, on by default.** The storage engine opens on one shared
   io_uring ring instead of synchronous `pread`/`pwrite`, on Linux 5.6 and
@@ -1206,8 +1206,8 @@ The same database can run as a member of a replicated group inside your process.
 
 ```toml
 [dependencies]
-coordinode-embed = { version = "0.18", features = ["replication"] }
-coordinode-storage = "0.18"
+coordinode-embed = { version = "0.19", features = ["replication"] }
+coordinode-storage = "0.19"
 ```
 
 ```rust

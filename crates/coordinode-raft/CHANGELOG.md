@@ -2,6 +2,19 @@
 
 All notable changes to this crate are documented in this file.
 
+## v0.19.0 - 2026-12-22
+
+### Refactored
+
+- *(raft)* name the steps of apply and log sync
+- *(raft)* replay one log entry's proposals in a function of its own
+- *(raft)* answer a batch's proposals through shared steps
+- name methods instead of wrapping them in closures
+
+### Testing
+
+- *(raft)* rebuild the deployment tree where the closure ledger lives
+
 ## v0.18.0 - 2026-12-21
 
 ### Added

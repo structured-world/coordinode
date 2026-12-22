@@ -2,6 +2,13 @@
 
 All notable changes to this crate are documented in this file.
 
+## v0.19.0 - 2026-12-22
+
+### Refactored
+
+- *(search)* lex a phrase and a bare run in functions of their own
+- name methods instead of wrapping them in closures
+
 ## v0.18.0 - 2026-12-21
 
 ### Added

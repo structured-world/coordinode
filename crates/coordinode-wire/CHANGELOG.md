@@ -2,6 +2,12 @@
 
 All notable changes to this crate are documented in this file.
 
+## v0.19.0 - 2026-12-22
+
+### Testing
+
+- name what each split-out test module takes from its parent
+
 ## v0.18.0 - 2026-12-21
 
 ### Added
