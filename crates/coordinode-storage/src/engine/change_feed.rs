@@ -2115,6 +2115,22 @@ pub(crate) struct ReadPlace {
     pub(crate) within: Within,
 }
 
+impl ReadPlace {
+    /// The first ordinal of `unit` a read from here receives; `None` for a
+    /// unit before this place inside its entry, read already.
+    fn first_ordinal_in(&self, unit: &ChangeUnit) -> Option<u32> {
+        use core::cmp::Ordering;
+        if unit.position.index != self.entry {
+            return Some(0);
+        }
+        match unit.position.sub.cmp(&self.within.sub) {
+            Ordering::Less => None,
+            Ordering::Equal => Some(self.within.ordinal),
+            Ordering::Greater => Some(0),
+        }
+    }
+}
+
 /// A place inside one journal entry: a unit and an event ordinal of it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Within {
@@ -2821,30 +2837,8 @@ pub(crate) fn unit_changes_from<'u>(
     charge: &mut coordinode_core::budget::MemoryCharge<'_>,
     encoding: &mut impl ChangeEncoding,
 ) -> Result<(Vec<UnitChanges>, Option<ReadPlace>), crate::error::StorageError> {
-    use crate::error::StorageError;
-    let ReadPlace {
-        entry: from_entry,
-        within: from_within,
-    } = from;
     let mut room = BlockCharge::new(charge);
     let mut out: Vec<UnitChanges> = Vec::new();
-    // Where the read stops: nothing kept at all is the budget's refusal.
-    let stop = |room: &mut BlockCharge<'_, '_>,
-                out: Vec<UnitChanges>,
-                place: ReadPlace|
-     -> Result<(Vec<UnitChanges>, Option<ReadPlace>), StorageError> {
-        room.release();
-        if out.is_empty() {
-            return Err(StorageError::Budget(room.refused.take().unwrap_or(
-                coordinode_core::budget::BudgetStop::Memory {
-                    requested: 0,
-                    used: 0,
-                    limit: 0,
-                },
-            )));
-        }
-        Ok((out, Some(place)))
-    };
     for (unit, selection) in units {
         // A unit of another namespace is no part of this reader's feed: it
         // learns neither its events nor that it exists.
@@ -2852,17 +2846,8 @@ pub(crate) fn unit_changes_from<'u>(
         if !follows {
             continue;
         }
-        let first = if unit.position.index == from_entry {
-            if unit.position.sub < from_within.sub {
-                continue;
-            }
-            if unit.position.sub == from_within.sub {
-                from_within.ordinal
-            } else {
-                0
-            }
-        } else {
-            0
+        let Some(first) = from.first_ordinal_in(unit) else {
+            continue;
         };
         let stopped = |ordinal: u32| ReadPlace {
             entry: unit.position.index,
@@ -2875,106 +2860,150 @@ pub(crate) fn unit_changes_from<'u>(
         // before it is read.
         let unit_form = encoding.unit();
         if !grow_within(&mut out, &mut room) || !room.take(unit_form) {
-            return stop(&mut room, out, stopped(first));
+            return stopped_read(room, out, stopped(first));
         }
-        let mut taken: Vec<ChangeEvent> = Vec::new();
-        if let Some(selection) = selection {
-            // The interest's selection of the whole unit, made once: this
-            // reader delivers its events from `first` on, each charged to
-            // its own budget as it is kept.
-            let mut through = selection.projected;
-            for event in selection.events.iter().filter(|e| e.id.ordinal >= first) {
-                let view = event.view();
-                let Some(form) = encoding.event(&view, &mut |bytes| room.take(bytes)) else {
-                    through = event.id.ordinal;
-                    break;
-                };
-                let kept = event_heap_bytes(&view) + form;
-                if !grow_within(&mut taken, &mut room) || !room.take(kept) {
-                    through = event.id.ordinal;
-                    break;
-                }
-                taken.push(event.clone());
-            }
-            if through < selection.projected {
-                if through > first {
-                    out.push(UnitChanges {
-                        position: unit.position,
-                        commit_ts: unit.commit_ts,
-                        events: taken,
-                        projected: selection.projected,
-                        first,
-                        through,
-                    });
-                }
-                return stop(&mut room, out, stopped(through));
-            }
+        let kept = match selection {
+            Some(selection) => keep_selected(selection, first, &mut room, encoding),
+            None => match keep_projected(unit, interest, first, &mut room, encoding) {
+                Ok(kept) => kept,
+                // The unit's working state does not fit beside what the read
+                // keeps: the read stops before the unit.
+                Err(ProjectStop::NoRoom) => return stopped_read(room, out, stopped(first)),
+                Err(ProjectStop::Projection(e)) => return Err(projection_error(e)),
+            },
+        };
+        let KeptEvents {
+            events,
+            projected,
+            through,
+        } = kept;
+        // Short of the unit's end, the read stops inside it.
+        let whole = through == projected;
+        if whole || through > first {
             out.push(UnitChanges {
                 position: unit.position,
                 commit_ts: unit.commit_ts,
-                events: taken,
-                projected: selection.projected,
+                events,
+                projected,
                 first,
                 through,
             });
-            continue;
         }
-        // Events are handed over one at a time from `first` on; those after
-        // the one the budget refuses are only counted.
-        let mut through = first;
-        let mut refused = false;
-        let projected = unit.project_with(first, &mut room, |event, room| {
-            if let Some(delivery) = interest.delivery(&event) {
-                let Some(form) = encoding.event(&event, &mut |bytes| room.take(bytes)) else {
-                    refused = true;
-                    return Take::Enough;
-                };
-                let kept = event_heap_bytes(&event) + form;
-                if !grow_within(&mut taken, room) || !room.take(kept) {
-                    refused = true;
-                    return Take::Enough;
-                }
-                taken.push(owned_event(unit.position, &event, delivery));
-            }
-            through = event.ordinal + 1;
-            Take::More
-        });
-        let projected = match projected {
-            Ok(projected) => projected,
-            // The unit's working state does not fit beside what the read
-            // keeps: the read stops before the unit.
-            Err(ProjectStop::NoRoom) => {
-                drop(taken);
-                return stop(&mut room, out, stopped(first));
-            }
-            Err(ProjectStop::Projection(e)) => return Err(projection_error(e)),
-        };
-        // A projection that stopped handing events over before the unit's
-        // end: the read stops inside it.
-        if refused || through < projected {
-            if through > first {
-                out.push(UnitChanges {
-                    position: unit.position,
-                    commit_ts: unit.commit_ts,
-                    events: taken,
-                    projected,
-                    first,
-                    through,
-                });
-            }
-            return stop(&mut room, out, stopped(through));
+        if !whole {
+            return stopped_read(room, out, stopped(through));
         }
-        out.push(UnitChanges {
-            position: unit.position,
-            commit_ts: unit.commit_ts,
-            events: taken,
-            projected,
-            first,
-            through: projected,
-        });
     }
     room.release();
     Ok((out, None))
+}
+
+/// What a read that `room` stopped at `place` returns: nothing kept at all
+/// is the budget's refusal.
+fn stopped_read(
+    mut room: BlockCharge<'_, '_>,
+    out: Vec<UnitChanges>,
+    place: ReadPlace,
+) -> Result<(Vec<UnitChanges>, Option<ReadPlace>), crate::error::StorageError> {
+    room.release();
+    if out.is_empty() {
+        return Err(crate::error::StorageError::Budget(
+            room.refused
+                .take()
+                .unwrap_or(coordinode_core::budget::BudgetStop::Memory {
+                    requested: 0,
+                    used: 0,
+                    limit: 0,
+                }),
+        ));
+    }
+    Ok((out, Some(place)))
+}
+
+/// The events of one unit a read keeps.
+struct KeptEvents {
+    events: Vec<ChangeEvent>,
+    /// How many events the unit's projection holds, kept or not.
+    projected: u32,
+    /// The ordinal the read got to: `projected` when it reached the unit's
+    /// end, less when its room refused an event.
+    through: u32,
+}
+
+/// The events from `first` on of a unit's `selection`, the whole unit's, made
+/// once for every reader of its interest: each is charged to this reader's
+/// `room` as it is kept.
+fn keep_selected(
+    selection: &UnitSelection,
+    first: u32,
+    room: &mut BlockCharge<'_, '_>,
+    encoding: &mut impl ChangeEncoding,
+) -> KeptEvents {
+    let mut events: Vec<ChangeEvent> = Vec::new();
+    let mut through = selection.projected;
+    for event in selection.events.iter().filter(|e| e.id.ordinal >= first) {
+        if !take_event(&event.view(), &mut events, room, encoding) {
+            through = event.id.ordinal;
+            break;
+        }
+        events.push(event.clone());
+    }
+    KeptEvents {
+        events,
+        projected: selection.projected,
+        through,
+    }
+}
+
+/// The events from `first` on that `interest` takes of `unit`, projected now
+/// and handed over one at a time; those after the one `room` refuses are
+/// only counted.
+///
+/// # Errors
+///
+/// As [`project_within`].
+fn keep_projected(
+    unit: &ChangeUnit,
+    interest: &Interest,
+    first: u32,
+    room: &mut BlockCharge<'_, '_>,
+    encoding: &mut impl ChangeEncoding,
+) -> Result<KeptEvents, ProjectStop> {
+    let mut events: Vec<ChangeEvent> = Vec::new();
+    // One past the last event examined: the projection also stops handing
+    // events over, without a word here, when the room refuses what it needs
+    // to build one.
+    let mut through = first;
+    let projected = unit.project_with(first, room, |event, room| {
+        if let Some(delivery) = interest.delivery(&event) {
+            if !take_event(&event, &mut events, room, encoding) {
+                return Take::Enough;
+            }
+            events.push(owned_event(unit.position, &event, delivery));
+        }
+        through = event.ordinal + 1;
+        Take::More
+    })?;
+    Ok(KeptEvents {
+        events,
+        projected,
+        // A place past the unit's end is its end.
+        through: through.min(projected),
+    })
+}
+
+/// Take from `room` what keeping `event` in `events` needs: the reader's
+/// form of it, its place in the list and its own bytes. `false` when the
+/// room refuses any of them.
+fn take_event(
+    event: &LogicalEvent<'_>,
+    events: &mut Vec<ChangeEvent>,
+    room: &mut BlockCharge<'_, '_>,
+    encoding: &mut impl ChangeEncoding,
+) -> bool {
+    let Some(form) = encoding.event(event, &mut |bytes| room.take(bytes)) else {
+        return false;
+    };
+    grow_within(events, room) && room.take(event_heap_bytes(event) + form)
 }
 
 #[cfg(test)]

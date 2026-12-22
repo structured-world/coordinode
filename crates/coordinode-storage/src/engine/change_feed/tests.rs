@@ -919,6 +919,59 @@ fn a_read_stops_inside_a_unit_and_continues_there() {
     assert_eq!(joined, whole[0].events);
 }
 
+/// Whatever a read's memory runs out on, an event kept, the list of them or
+/// the label lists the projection builds one from, the reads continuing from
+/// where each stopped deliver every event once and in order.
+#[test]
+fn no_event_is_lost_whatever_a_read_stops_on() {
+    let units = entry_units(10);
+    let interest = Interest::all();
+    let every: Vec<(u32, u32)> = (0..10).map(|n| (0, n)).chain([(1, 0)]).collect();
+    let (mut whole, mut split) = (0, 0);
+    // From too little for one event to more than both units need.
+    for room in (0..16 << 10).step_by(8) {
+        let mut from = at(0, 0);
+        let mut got: Vec<(u32, u32)> = Vec::new();
+        let mut reads = 0;
+        let finished = loop {
+            let budget = coordinode_core::budget::QueryBudget::new(room);
+            let mut charge = budget.empty_charge();
+            let read = unit_changes(&units, &interest, from, &mut charge, &mut Unencoded);
+            let (units, stopped) = match read {
+                Ok(read) => read,
+                // Too little to keep anything: refused, not skipped.
+                Err(crate::error::StorageError::Budget(_)) => break false,
+                Err(e) => unreachable!("the units project: {e}"),
+            };
+            reads += 1;
+            got.extend(
+                units
+                    .iter()
+                    .flat_map(|u| &u.events)
+                    .map(|e| (e.id.position.sub, e.id.ordinal)),
+            );
+            match stopped {
+                Some(next) => {
+                    assert_ne!(next, from, "a read of {room} bytes moves on");
+                    from = next;
+                }
+                None => break true,
+            }
+        };
+        if !finished {
+            assert_eq!(got, every[..got.len()], "{room} bytes a read");
+            continue;
+        }
+        assert_eq!(got, every, "{room} bytes a read");
+        if reads == 1 {
+            whole += 1;
+        } else {
+            split += 1;
+        }
+    }
+    assert!(whole > 0 && split > 0, "{whole} whole, {split} split");
+}
+
 /// A reader of one namespace receives the units of that namespace and no
 /// other's: neither their events nor an empty place for them. A reader of
 /// every namespace receives both.
