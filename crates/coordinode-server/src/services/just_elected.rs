@@ -6,10 +6,13 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use coordinode_core::txn::read_concern::ReadConcernLevel;
+use coordinode_embed::replication::admission::Requested;
 use coordinode_embed::replication::ingress::Statement;
 use coordinode_embed::replication::{
     Founding, MemberOptions, PeerTimeouts, Peering, ReplicatedDatabase,
 };
+use coordinode_raft::read_fence::ReadPreference;
 use coordinode_storage::engine::config::{Durability, EndpointConfig, Media, StorageConfig, Tier};
 use coordinode_test_fixtures::{TestPki, alloc_port};
 
@@ -162,12 +165,18 @@ impl JustElected {
     /// `label` on `nodes` nodes.
     pub(crate) async fn close(self, label: &str, nodes: usize) {
         drop(self.held);
-        let query = format!("MATCH (n:{label}) RETURN n");
-        let found = self
-            .former
-            .execute(Statement::new(query))
-            .await
-            .expect("read at the leader");
+        // Every write answered so far bounds the read. An ordinary one may
+        // answer from a complete but older view: it could miss the node a
+        // test wrote, and hide one that must not be there.
+        let read = Statement {
+            requested: Requested {
+                read_concern: Some(ReadConcernLevel::Linearizable),
+                read_preference: Some(ReadPreference::Primary),
+                ..Requested::default()
+            },
+            ..Statement::new(format!("MATCH (n:{label}) RETURN n"))
+        };
+        let found = self.former.execute(read).await.expect("read at the leader");
         assert_eq!(found.value.rows.len(), nodes, "nodes labelled {label}");
         self.elected.shutdown().await.expect("shutdown");
         self.former.shutdown().await.expect("shutdown");
