@@ -420,13 +420,14 @@ async fn each_session_holds_the_principal_its_client_certificate_proves() {
     let refused = open(None)
         .await
         .expect_err("a session without a client certificate");
-    // Refused by the transport, before any service saw the request: no
-    // service status such as an unauthenticated or refused namespace.
+    // Refused by the transport, before any service saw the request. The code
+    // depends on when the closed connection is noticed (a request already
+    // handed to it is cancelled), so what is checked is where the failure
+    // comes from: a status a service answered with has no transport error
+    // behind it, whatever its code.
     assert!(
-        matches!(
-            refused.code(),
-            tonic::Code::Unavailable | tonic::Code::Unknown
-        ),
+        std::error::Error::source(&refused)
+            .is_some_and(|cause| cause.is::<tonic::transport::Error>()),
         "{refused:?}"
     );
 
