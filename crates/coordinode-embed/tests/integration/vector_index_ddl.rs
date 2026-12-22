@@ -755,7 +755,11 @@ fn one_graph_ranks_each_view_by_its_own_rows() {
             .vector_index_registry()
             .get("Embed", "vec")
             .expect("the index");
-        let hits = graph.read().expect("graph").search(&[1.0, 0.0, 0.0], 16);
+        let hits = graph
+            .read()
+            .expect("graph")
+            .search(&[1.0, 0.0, 0.0], 16)
+            .expect("search the graph");
         hits.iter()
             .map(|hit| (hit.id, hit.score.to_bits()))
             .collect::<Vec<_>>()
