@@ -6756,7 +6756,9 @@ fn execute_op(op: &LogicalOp, ctx: &mut ExecutionContext<'_>) -> Result<Vec<Row>
             if ctx.txn.reads_for_update() {
                 protect_yielded_nodes(input, &rows, ctx);
             }
-            execute_aggregate(&rows, group_by, aggregates, &ctx.params, &ctx.budget)
+            let edges = EdgeIdentities::of(&rows, group_by, aggregates, ctx)?;
+            let (params, budget) = (&ctx.params, &ctx.budget);
+            execute_aggregate(&rows, group_by, aggregates, &edges, params, budget)
         }
 
         LogicalOp::Sort { input, items } => {
@@ -16133,11 +16135,109 @@ fn carry_entity_columns(
     Ok(bytes)
 }
 
-/// Execute aggregation: group rows and compute aggregate functions.
-fn execute_aggregate(
+/// What an absent part of an edge's identity is compared as.
+static ABSENT: Value = Value::Null;
+
+/// What tells an edge from the others of its type: source, target and
+/// discriminator.
+const IDENTITY_PARTS: usize = 3;
+
+/// Tells apart the edges an aggregation groups by, or counts once each. The
+/// column of a relationship variable holds the name of its type only: which
+/// edge of the type it is, is in the variable's other columns.
+struct EdgeIdentities<'a> {
+    /// The variables read whole that the rows bind to an edge.
+    variables: Vec<&'a str>,
+    /// Of each type these edges have, the property that tells the edges of a
+    /// pair apart, if a pair has several.
+    types: rustc_hash::FxHashMap<String, Option<String>>,
+}
+
+impl<'a> EdgeIdentities<'a> {
+    /// Those `rows` bind to the variables that `group_by` or a DISTINCT
+    /// aggregate reads whole. Nothing is read when there is none.
+    fn of(
+        rows: &[Row],
+        group_by: &'a [crate::plan::expr::Expr],
+        aggregates: &'a [AggregateItem],
+        ctx: &mut ExecutionContext<'_>,
+    ) -> Result<Self, ExecutionError> {
+        let mut found = Self {
+            variables: Vec::new(),
+            types: rustc_hash::FxHashMap::default(),
+        };
+        let distinct = aggregates.iter().filter(|a| a.distinct).map(|a| &a.arg);
+        for variable in group_by.iter().chain(distinct).filter_map(carried_variable) {
+            if found.variables.contains(&variable) {
+                continue;
+            }
+            let mut binds_edges = false;
+            for row in rows {
+                let Some(edge_type) = bound_edge_type(row, variable) else {
+                    continue;
+                };
+                ctx.budget.work(1)?;
+                binds_edges = true;
+                if found.types.contains_key(edge_type) {
+                    continue;
+                }
+                let column = match edge_type_shape(edge_type, ctx)? {
+                    Ok(EdgeShape::Sole) => None,
+                    Ok(EdgeShape::StartIdentified) => Some("valid_from".to_string()),
+                    Ok(EdgeShape::Discriminated(d)) => Some(d.column),
+                    Err(column) => Some(column),
+                };
+                found.types.insert(edge_type.to_string(), column);
+            }
+            if binds_edges {
+                found.variables.push(variable);
+            }
+        }
+        Ok(found)
+    }
+
+    /// The variable `expr` reads whole, if it is bound to edges.
+    fn variable(&self, expr: &'a crate::plan::expr::Expr) -> Option<&'a str> {
+        carried_variable(expr).filter(|name| self.variables.contains(name))
+    }
+
+    /// What tells the edge `variable` binds in `row` from the others of its
+    /// type: its stored source and target, and its discriminator. Nothing
+    /// but nulls when the row binds no edge there.
+    fn within_type<'r>(&self, row: &'r Row, variable: &str) -> [&'r Value; IDENTITY_PARTS] {
+        let Some(edge_type) = bound_edge_type(row, variable) else {
+            return [&ABSENT; IDENTITY_PARTS];
+        };
+        let part = |name| crate::executor::row::property(row, variable, name).unwrap_or(&ABSENT);
+        let column = self.types.get(edge_type).and_then(Option::as_deref);
+        [
+            part("__src__"),
+            part("__tgt__"),
+            column.map_or(&ABSENT, part),
+        ]
+    }
+}
+
+/// The type of the edge `row` binds to `variable`, if it binds one. An edge's
+/// own column holds a string, which settles most other variables at once.
+fn bound_edge_type<'r>(row: &'r Row, variable: &str) -> Option<&'r str> {
+    let Some(Value::String(_)) = row.get(variable) else {
+        return None;
+    };
+    match crate::executor::row::property(row, variable, "__type__") {
+        Some(Value::String(edge_type)) => Some(edge_type),
+        _ => None,
+    }
+}
+
+/// Execute aggregation: group rows and compute aggregate functions. A group
+/// key that is a relationship is the relationship, not its type: `edges`
+/// tells them apart.
+fn execute_aggregate<'a>(
     rows: &[Row],
-    group_by: &[crate::plan::expr::Expr],
-    aggregates: &[AggregateItem],
+    group_by: &'a [crate::plan::expr::Expr],
+    aggregates: &'a [AggregateItem],
+    edges: &EdgeIdentities<'a>,
     params: &HashMap<String, coordinode_core::graph::types::Value>,
     budget: &coordinode_core::budget::QueryBudget,
 ) -> Result<Vec<Row>, ExecutionError> {
@@ -16163,11 +16263,17 @@ fn execute_aggregate(
         use crate::executor::row::{DistinctIndex, push_charged, values_hash};
         let mut index = DistinctIndex::default();
         index.reserve(rows.len(), &mut held)?;
+        let edge_keys: Vec<&str> = group_by.iter().filter_map(|e| edges.variable(e)).collect();
+        let width = group_by.len() + edge_keys.len() * IDENTITY_PARTS;
         for row in rows {
-            let key: Vec<Value> = group_by
-                .iter()
-                .map(|e| eval_neutral(e, row))
-                .collect::<Result<_, _>>()?;
+            let mut key: Vec<Value> = Vec::with_capacity(width);
+            for expr in group_by {
+                key.push(eval_neutral(expr, row)?);
+            }
+            // Past the values the group is output with: compared only.
+            for variable in &edge_keys {
+                key.extend(edges.within_type(row, variable).into_iter().cloned());
+            }
             let hash = values_hash(&key);
             let (found, asked) = index.find(hash, |at| groups[at].0 == key);
             budget.work(1 + asked)?;
@@ -16221,7 +16327,7 @@ fn execute_aggregate(
             budget.work(group_rows.len() as u64)?;
             let _scratch =
                 budget.reserve((group_rows.len() * core::mem::size_of::<Value>()) as u64)?;
-            let val = compute_aggregate(agg, group_rows, params, budget)?;
+            let val = compute_aggregate(agg, group_rows, edges, params, budget)?;
             let col = agg.alias.clone().unwrap_or_else(|| agg.function.clone());
             out.insert(col, val);
         }
@@ -16259,20 +16365,32 @@ fn execute_aggregate(
 /// Evaluate aggregate argument for all rows, applying DISTINCT dedup if needed.
 /// Returns non-null values only. The list's slots are the caller's reserved
 /// scratch; what the values allocate beyond their slots, and the DISTINCT
-/// index, are charged to `held` before they are kept.
-fn eval_aggregate_values(
-    agg: &AggregateItem,
+/// index, are charged to `held` before they are kept. A relationship is
+/// distinct from another by its identity, which `edges` reads from its row.
+fn eval_aggregate_values<'a>(
+    agg: &'a AggregateItem,
     rows: &[&Row],
+    edges: &EdgeIdentities<'a>,
     budget: &coordinode_core::budget::QueryBudget,
     held: &mut coordinode_core::budget::MemoryCharge<'_>,
 ) -> Result<Vec<Value>, ExecutionError> {
     let slot = core::mem::size_of::<Value>() as u64;
     let mut values: Vec<Value> = Vec::with_capacity(rows.len());
+    let edge = agg.distinct.then(|| edges.variable(&agg.arg)).flatten();
+    // The row each value came from, where telling them apart takes it.
+    let mut bound_in: Vec<&Row> = Vec::new();
+    if edge.is_some() {
+        held.grow(core::mem::size_of_val(rows) as u64)?;
+        bound_in.reserve_exact(rows.len());
+    }
     for r in rows.iter() {
         let v = eval_neutral(&agg.arg, r)?;
         if !v.is_null() {
             held.grow(v.held_bytes() - slot)?;
             values.push(v);
+            if edge.is_some() {
+                bound_in.push(r);
+            }
         }
     }
 
@@ -16284,12 +16402,18 @@ fn eval_aggregate_values(
         index.reserve(values.len(), held)?;
         let mut kept = 0;
         for at in 0..values.len() {
-            let hash = values_hash([&values[at]]);
-            let (found, asked) = index.find(hash, |k| values[k] == values[at]);
+            let identity = |at: usize| edge.map(|edge| edges.within_type(bound_in[at], edge));
+            let this = identity(at);
+            let hash = values_hash(core::iter::once(&values[at]).chain(this.into_iter().flatten()));
+            let (found, asked) =
+                index.find(hash, |k| values[k] == values[at] && identity(k) == this);
             budget.work(asked)?;
             if found.is_none() {
                 index.keep(hash);
                 values.swap(kept, at);
+                if edge.is_some() {
+                    bound_in.swap(kept, at);
+                }
                 kept += 1;
             }
         }
@@ -16300,9 +16424,10 @@ fn eval_aggregate_values(
 }
 
 /// Compute a single aggregate function over a group of rows.
-fn compute_aggregate(
-    agg: &AggregateItem,
+fn compute_aggregate<'a>(
+    agg: &'a AggregateItem,
     rows: &[&Row],
+    edges: &EdgeIdentities<'a>,
     params: &HashMap<String, coordinode_core::graph::types::Value>,
     budget: &coordinode_core::budget::QueryBudget,
 ) -> Result<Value, ExecutionError> {
@@ -16316,7 +16441,7 @@ fn compute_aggregate(
         // count(*) counts every row, DISTINCT or not.
         return Ok(Value::Int(rows.len() as i64));
     }
-    let values = eval_aggregate_values(agg, rows, budget, held)?;
+    let values = eval_aggregate_values(agg, rows, edges, budget, held)?;
     Ok(match function {
         AggregateFn::Count => Value::Int(values.len() as i64),
         AggregateFn::Sum => sum_of(&values),

@@ -618,6 +618,109 @@ fn distinct_ends_are_the_ends_of_all_paths() {
     assert_eq!(ends(&mut db, "c", "1..2", ""), [text("a"), text("b")]);
 }
 
+/// A relationship to group by, or to count once, is that relationship: not
+/// its type, not its pair and not its identifier alone. One matched several
+/// times is still one, and what is carried past the grouping is its own, for
+/// a SET as well. The type taken from it is one value.
+#[test]
+fn relationships_are_grouped_and_counted_by_their_identity() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut db = open(dir.path());
+    cite(&mut db, "a", "b", &FIRST, 1);
+    cite(&mut db, "a", "b", &SECOND, 2);
+    let directed = "MATCH (:P)-[r:CITES]->(:P)";
+    let grouped = "WITH r, count(*) AS n RETURN r.fact_id AS id, n";
+    let counted = "RETURN count(DISTINCT r) AS c";
+
+    assert_eq!(count(&mut db, &format!("{directed} {counted}")), 2);
+    let one = Value::Int(1);
+    assert_eq!(
+        table(
+            &run(&mut db, &format!("{directed} {grouped}"), &[]),
+            &["id", "n"]
+        ),
+        [[id(&FIRST), one.clone()], [id(&SECOND), one]]
+    );
+
+    // The same identifier on another pair, and on this one the other way.
+    cite(&mut db, "b", "c", &FIRST, 3);
+    cite(&mut db, "b", "a", &FIRST, 4);
+    // Each found twice: once more by an UNWIND, or from its other end.
+    for twice in [
+        "UNWIND [1, 2] AS i MATCH (:P)-[r:CITES]->(:P)",
+        "MATCH (:P)-[r:CITES]-(:P)",
+        "MATCH (:P)-[r]-(:P)",
+        "MATCH (:P)-[x:CITES]-(:P) WITH x AS r",
+    ] {
+        assert_eq!(count(&mut db, &format!("{twice} RETURN count(r) AS c")), 8);
+        assert_eq!(count(&mut db, &format!("{twice} {counted}")), 4, "{twice}");
+        let distinct = format!("{twice} WITH DISTINCT r RETURN count(*) AS c");
+        assert_eq!(count(&mut db, &distinct), 4, "{distinct}");
+        let types = format!("{twice} RETURN count(DISTINCT type(r)) AS c");
+        assert_eq!(count(&mut db, &types), 1, "{types}");
+        let by_type = run(
+            &mut db,
+            &format!("{twice} RETURN type(r) AS t, count(*) AS n"),
+            &[],
+        );
+        assert_eq!(
+            table(&by_type, &["t", "n"]),
+            [[text("CITES"), Value::Int(8)]]
+        );
+        for name in ["r", "r AS e"] {
+            let e = name.rsplit(' ').next().unwrap_or(name);
+            let query = format!(
+                "{twice} WITH {name}, count(*) AS n RETURN {e}.fact_id AS id, {e}.weight AS w, n"
+            );
+            let two = Value::Int(2);
+            assert_eq!(
+                table(&run(&mut db, &query, &[]), &["id", "w", "n"]),
+                [
+                    vec![id(&FIRST), Value::Int(1), two.clone()],
+                    vec![id(&FIRST), Value::Int(3), two.clone()],
+                    vec![id(&FIRST), Value::Int(4), two.clone()],
+                    vec![id(&SECOND), Value::Int(2), two],
+                ],
+                "{query}"
+            );
+        }
+    }
+
+    run(
+        &mut db,
+        "MATCH (:P)-[r:CITES]-(:P) WITH r, count(*) AS n SET r.weight = n",
+        &[],
+    );
+    let mut changed = vec![
+        row("a", "b", &FIRST, 2),
+        row("a", "b", &SECOND, 2),
+        row("b", "a", &FIRST, 2),
+        row("b", "c", &FIRST, 2),
+    ];
+    changed.sort_by_key(|row| format!("{row:?}"));
+    assert_eq!(cited(&mut db), changed);
+
+    // A type with one relationship for a pair: one for each pair, and a row
+    // without any is not counted.
+    run(
+        &mut db,
+        "MATCH (a:P {n: 'a'}), (b:P {n: 'b'}), (c:P {n: 'c'}) \
+         CREATE (a)-[:LIKES]->(b), (b)-[:LIKES]->(c)",
+        &[],
+    );
+    let likes = "MATCH (p:P) OPTIONAL MATCH (p)-[r:LIKES]->(:P)";
+    assert_eq!(count(&mut db, &format!("{likes} {counted}")), 2);
+    let groups = run(
+        &mut db,
+        &format!("{likes} WITH r, count(*) AS n RETURN n"),
+        &[],
+    );
+    assert_eq!(
+        table(&groups, &["n"]),
+        [[Value::Int(1)], [Value::Int(1)], [Value::Int(1)]]
+    );
+}
+
 /// Deleting a node with its relationships takes every one of a pair, and
 /// leaves those of its neighbour with others.
 #[test]

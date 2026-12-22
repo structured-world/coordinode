@@ -108,6 +108,43 @@ fn a_filtered_path_needs_a_matching_version_on_every_hop() {
     }
 }
 
+/// Each version of a temporal relationship is one to group by and to count:
+/// two of one pair are two, and one matched twice is one.
+#[test]
+fn versions_are_grouped_and_counted_apart() {
+    let mut db = Database::open_in_memory().expect("open");
+    for statement in [
+        "CREATE EDGE TYPE E TEMPORAL WITH (valid_from: INT, valid_to: INT)",
+        "CREATE (:N {n: 'a'}), (:N {n: 'b'})",
+        "MATCH (a:N {n: 'a'}), (b:N {n: 'b'}) CREATE (a)-[:E {valid_from: 1, valid_to: 5}]->(b)",
+        "MATCH (a:N {n: 'a'}), (b:N {n: 'b'}) CREATE (a)-[:E {valid_from: 5}]->(b)",
+    ] {
+        db.execute_cypher(statement).expect(statement);
+    }
+    let twice = "UNWIND [1, 2] AS i MATCH (:N)-[r:E]->(:N)";
+    let counted = db
+        .execute_cypher(&format!("{twice} RETURN count(DISTINCT r) AS c"))
+        .expect("count");
+    assert_eq!(counted[0].get("c"), Some(&Value::Int(2)));
+    let grouped = db
+        .execute_cypher(&format!(
+            "{twice} WITH r, count(*) AS n RETURN r.valid_from AS start, n ORDER BY start"
+        ))
+        .expect("group");
+    let grouped: Vec<_> = grouped
+        .iter()
+        .map(|row| (row.get("start"), row.get("n")))
+        .collect();
+    let two = Value::Int(2);
+    assert_eq!(
+        grouped,
+        [
+            (Some(&Value::Int(1)), Some(&two)),
+            (Some(&Value::Int(5)), Some(&two)),
+        ]
+    );
+}
+
 /// A fan-out large enough for the parallel target path finds unlabelled
 /// temporal targets too: the parallel reader hands the targets it finds no
 /// plain record for to the sequential one, which reads their versions.
