@@ -4928,7 +4928,8 @@ impl<'a> ExecutionContext<'a> {
     }
 
     /// Write `record` as the new version of temporal node `node_id` that
-    /// starts at `valid_from`, with the version's index entries.
+    /// starts at `valid_from`, with the version's index entries, and count it:
+    /// the statistics count stored rows, and a version is one.
     pub fn open_temporal_version(
         &mut self,
         node_id: NodeId,
@@ -4936,7 +4937,8 @@ impl<'a> ExecutionContext<'a> {
         record: &NodeRecord,
     ) -> Result<(), ExecutionError> {
         self.mvcc_put_node_temporal(self.shard_id, node_id, valid_from, record)?;
-        self.index_node_created(node_id, Some(valid_from), record)
+        self.index_node_created(node_id, Some(valid_from), record)?;
+        self.stat_node_created(record)
     }
 
     /// MVCC-aware typed delete of a temporal node version (tombstone
@@ -18615,9 +18617,7 @@ impl MatchedVersion {
             &mut self.record,
             self.next_from,
         )?;
-        ctx.open_temporal_version(self.node_id, self.next_from, next)?;
-        // The statistics count stored rows, and a version is one.
-        ctx.stat_node_created(next)
+        ctx.open_temporal_version(self.node_id, self.next_from, next)
     }
 }
 
@@ -20474,8 +20474,6 @@ fn execute_detach_document(
             })?;
             ctx.close_temporal_version(source_id, current_vf, &mut closing_record, new_valid_from)?;
             ctx.open_temporal_version(source_id, new_valid_from, &new_record)?;
-            // The statistics count stored rows, and a version is one.
-            ctx.stat_node_created(&new_record)?;
             ctx.write_stats.properties_removed += 1;
         } else {
             emit_property_removal(source_id, property_path, field_id_opt, ctx)?;
@@ -21060,8 +21058,6 @@ fn execute_attach_document(
             })?;
             ctx.close_temporal_version(target_id, current_vf, &mut closing_record, new_valid_from)?;
             ctx.open_temporal_version(target_id, new_valid_from, &new_record)?;
-            // The statistics count stored rows, and a version is one.
-            ctx.stat_node_created(&new_record)?;
             ctx.write_stats.properties_set += 1;
         } else {
             emit_attach_set_path(target_id, target_property_path, doc, ctx)?;
