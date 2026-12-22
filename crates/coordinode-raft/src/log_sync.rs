@@ -137,6 +137,89 @@ struct Queue {
     failed: Option<String>,
 }
 
+/// What the thread took from the [`Queue`] in one turn.
+struct Group {
+    appends: Vec<Append>,
+    /// When each of `appends` was queued, in the same order.
+    #[cfg(feature = "stage-timing")]
+    queued_at: Vec<std::time::Instant>,
+    record: Option<coordinode_storage::engine::core::LocalWrite>,
+    /// The log had failed before the group was taken.
+    failed: bool,
+}
+
+/// Mark the entries in `span`, a group's first and last index, at `stage` of
+/// a slow write's way.
+#[cfg(feature = "stage-timing")]
+fn mark_group(span: Option<(u64, u64)>, stage: &'static str) {
+    if let Some((first, last)) = span {
+        coordinode_storage::stage_timing::trace::range(first, last, stage, 0);
+    }
+}
+
+/// When each phase of an answered group began.
+#[cfg(feature = "stage-timing")]
+struct GroupPhases {
+    /// When each append was queued.
+    queued_at: Vec<std::time::Instant>,
+    recording: std::time::Instant,
+    writing: std::time::Instant,
+    syncing: std::time::Instant,
+    answering: std::time::Instant,
+}
+
+#[cfg(feature = "stage-timing")]
+impl GroupPhases {
+    /// Record each append from queued to answered, now, and log a slow
+    /// group's own phases, linked, at its boundary. `previous` is what this
+    /// returned for the group before: the time of its sync, and when it was
+    /// answered.
+    fn report(
+        &self,
+        previous: Option<(std::time::Duration, std::time::Instant)>,
+    ) -> (std::time::Duration, std::time::Instant) {
+        for &at in &self.queued_at {
+            coordinode_storage::stage_timing::record("raft.log_sync.total", at);
+        }
+        let answered = std::time::Instant::now();
+        let synced_in = self.answering.duration_since(self.syncing);
+        let Some(&oldest) = self.queued_at.iter().min() else {
+            return (synced_in, answered);
+        };
+        if answered.duration_since(oldest) < SLOW_GROUP {
+            return (synced_in, answered);
+        }
+        let ms = |d: std::time::Duration| d.as_secs_f64() * 1e3;
+        let queued = self.recording.duration_since(oldest);
+        // The oldest append's wait split at the previous group's answer:
+        // behind that group, then until this one was taken.
+        let (prev_sync_ms, behind_ms, pickup_ms) = match previous {
+            Some((sync, done)) if done > oldest => (
+                ms(sync),
+                ms(done.duration_since(oldest)),
+                // Taken after the previous group was answered.
+                ms(self.recording.duration_since(done)),
+            ),
+            Some((sync, _)) => (ms(sync), 0.0, ms(queued)),
+            None => (0.0, 0.0, ms(queued)),
+        };
+        tracing::warn!(
+            appends = self.queued_at.len(),
+            total_ms = ms(answered.duration_since(oldest)),
+            queue_ms = ms(queued),
+            prev_sync_ms,
+            behind_ms,
+            pickup_ms,
+            record_ms = ms(self.writing.duration_since(self.recording)),
+            write_ms = ms(self.syncing.duration_since(self.writing)),
+            sync_ms = ms(synced_in),
+            answer_ms = ms(answered.duration_since(self.answering)),
+            "slow raft log group"
+        );
+        (synced_in, answered)
+    }
+}
+
 struct Shared {
     queue: Mutex<Queue>,
     /// Signalled when an append is queued or the log closes.
@@ -289,59 +372,26 @@ impl Shared {
         // tell a wait behind it from a wait for the thread to take the group.
         #[cfg(feature = "stage-timing")]
         let mut previous: Option<(std::time::Duration, std::time::Instant)> = None;
-        loop {
-            // When each taken append was queued, taken with them.
-            #[cfg(feature = "stage-timing")]
-            let queued_at;
-            let (appends, record, failed) = {
-                let mut queue = self.queue.lock();
-                while queue.appends.is_empty() && queue.record.is_none() && !queue.closed {
-                    self.queued.wait(&mut queue);
-                }
-                if queue.appends.is_empty() && queue.record.is_none() {
-                    // Closed, and nothing is left to answer.
-                    self.written_tx.send_replace(Some(u64::MAX));
-                    return;
-                }
-                queue.syncing = true;
+        while let Some(group) = self.take_group() {
+            let Group {
+                appends,
                 #[cfg(feature = "stage-timing")]
-                {
-                    queued_at = std::mem::take(&mut queue.queued_at);
-                }
-                (
-                    std::mem::take(&mut queue.appends),
-                    queue.record.take(),
-                    queue.failed.clone(),
-                )
-            };
+                queued_at,
+                record,
+                failed,
+            } = group;
             // Each append's wait for the thread.
             #[cfg(feature = "stage-timing")]
             for &at in &queued_at {
                 coordinode_storage::stage_timing::record("raft.log_sync.queue", at);
             }
-            // The consensus record goes to its own journal, off the Raft
-            // core: a write there waits out that journal's syncs too.
             #[cfg(feature = "stage-timing")]
             let recording = std::time::Instant::now();
-            #[cfg(feature = "stage-timing")]
-            let recorded = record.is_some();
-            if let Some(record) = record
-                && failed.is_none()
-                && let Err(e) = (self.record_write)(record)
-            {
-                tracing::error!(error = %e, "raft consensus record write failed");
-                let mut queue = self.queue.lock();
-                queue.failed.get_or_insert(e);
-                self.written_tx.send_replace(Some(u64::MAX));
-            }
-            #[cfg(feature = "stage-timing")]
-            if recorded {
-                coordinode_storage::stage_timing::record("raft.log_sync.record", recording);
+            if let Some(record) = record {
+                self.write_record(record, failed);
             }
             if appends.is_empty() {
-                let mut queue = self.queue.lock();
-                queue.syncing = false;
-                self.progress.notify_all();
+                self.finish(&Ok(()));
                 continue;
             }
             let failed = self.queue.lock().failed.clone();
@@ -365,9 +415,7 @@ impl Shared {
                 indexes().min().zip(indexes().max())
             };
             #[cfg(feature = "stage-timing")]
-            if let Some((first, last)) = span {
-                coordinode_storage::stage_timing::trace::range(first, last, "taken", 0);
-            }
+            mark_group(span, "taken");
             let written = match failed {
                 Some(failed) => Err(failed),
                 None => self.write(&appends),
@@ -375,31 +423,17 @@ impl Shared {
             #[cfg(feature = "stage-timing")]
             coordinode_storage::stage_timing::record("raft.log_sync.write", writing);
             if let Ok((_, last)) = &written {
-                // Written to the kernel: a reader of the segments sees them,
-                // and a writer under a volatile `j` is answered now.
-                for append in &appends {
-                    self.notifier.notify_written(&append.proposals);
-                }
-                if let Some(last) = *last {
-                    self.tail.lock().written(last);
-                    self.queue.lock().written = Some(last);
-                    self.progress.notify_all();
-                    self.written_tx.send_replace(Some(last));
-                }
+                self.note_written(&appends, *last);
             }
             let started = std::time::Instant::now();
             #[cfg(feature = "stage-timing")]
-            if let Some((first, last)) = span {
-                coordinode_storage::stage_timing::trace::range(first, last, "written", 0);
-            }
+            mark_group(span, "written");
             let synced = written.and_then(|(handle, _)| match handle {
                 Some(handle) => handle.sync().map_err(|e| e.to_string()),
                 None => Ok(()),
             });
             #[cfg(feature = "stage-timing")]
-            if let Some((first, last)) = span {
-                coordinode_storage::stage_timing::trace::range(first, last, "synced", 0);
-            }
+            mark_group(span, "synced");
             metrics::histogram!("coordinode_raft_log_sync_seconds")
                 .record(started.elapsed().as_secs_f64());
             #[cfg(feature = "stage-timing")]
@@ -408,64 +442,93 @@ impl Shared {
             #[cfg(feature = "stage-timing")]
             {
                 coordinode_storage::stage_timing::record("raft.log_sync.answer", answering);
-                // Each append from queued to answered.
-                for &at in &queued_at {
-                    coordinode_storage::stage_timing::record("raft.log_sync.total", at);
-                }
-                // One slow group's own phases, linked, at its boundary.
-                let answered = std::time::Instant::now();
-                if let Some(&oldest) = queued_at.iter().min()
-                    && answered.duration_since(oldest) >= SLOW_GROUP
-                {
-                    let ms = |d: std::time::Duration| d.as_secs_f64() * 1e3;
-                    // The oldest append's wait split at the previous group's
-                    // answer: behind that group, then until this one was taken.
-                    let (prev_sync_ms, behind_ms, pickup_ms) = match previous {
-                        Some((sync, done)) if done > oldest => (
-                            ms(sync),
-                            ms(done.duration_since(oldest)),
-                            // Taken after the previous group was answered.
-                            ms(recording.duration_since(done)),
-                        ),
-                        Some((sync, _)) => (ms(sync), 0.0, ms(recording.duration_since(oldest))),
-                        None => (0.0, 0.0, ms(recording.duration_since(oldest))),
-                    };
-                    tracing::warn!(
-                        appends = queued_at.len(),
-                        total_ms = ms(answered.duration_since(oldest)),
-                        queue_ms = ms(recording.duration_since(oldest)),
-                        prev_sync_ms,
-                        behind_ms,
-                        pickup_ms,
-                        record_ms = ms(writing.duration_since(recording)),
-                        write_ms = ms(started.duration_since(writing)),
-                        sync_ms = ms(answering.duration_since(started)),
-                        answer_ms = ms(answered.duration_since(answering)),
-                        "slow raft log group"
-                    );
-                }
-                previous = Some((answering.duration_since(started), answered));
+                let phases = GroupPhases {
+                    queued_at,
+                    recording,
+                    writing,
+                    syncing: started,
+                    answering,
+                };
+                previous = Some(phases.report(previous));
             }
-            let mut queue = self.queue.lock();
-            if let Err(e) = &synced
-                && queue.failed.is_none()
-            {
-                tracing::error!(
-                    error = %e,
-                    "raft log write or sync failed; no append is acknowledged from here until the log is reopened"
-                );
-                queue.failed = Some(e.clone());
-                // The segment's tail is unknown: the log stops, so closing it
-                // leaves the tail for the open to recover rather than seal.
-                if let Ok(mut oplog) = self.oplog.lock() {
-                    oplog.stop_after_failed_sync(e);
-                }
-                // Nothing more reaches the segments: release every waiter.
-                self.written_tx.send_replace(Some(u64::MAX));
-            }
-            queue.syncing = false;
-            self.progress.notify_all();
+            self.finish(&synced);
         }
+    }
+
+    /// Wait for work and take all of it, or `None` once the log is closed
+    /// and nothing is left to answer.
+    fn take_group(&self) -> Option<Group> {
+        let mut queue = self.queue.lock();
+        while queue.appends.is_empty() && queue.record.is_none() && !queue.closed {
+            self.queued.wait(&mut queue);
+        }
+        if queue.appends.is_empty() && queue.record.is_none() {
+            self.written_tx.send_replace(Some(u64::MAX));
+            return None;
+        }
+        queue.syncing = true;
+        Some(Group {
+            appends: std::mem::take(&mut queue.appends),
+            #[cfg(feature = "stage-timing")]
+            queued_at: std::mem::take(&mut queue.queued_at),
+            record: queue.record.take(),
+            failed: queue.failed.is_some(),
+        })
+    }
+
+    /// Write the consensus record taken with a group, unless the log had
+    /// `failed` before it. It goes to its own journal, off the Raft core: a
+    /// write there waits out that journal's syncs too.
+    fn write_record(&self, record: coordinode_storage::engine::core::LocalWrite, failed: bool) {
+        #[cfg(feature = "stage-timing")]
+        let recording = std::time::Instant::now();
+        if !failed && let Err(e) = (self.record_write)(record) {
+            tracing::error!(error = %e, "raft consensus record write failed");
+            let mut queue = self.queue.lock();
+            queue.failed.get_or_insert(e);
+            self.written_tx.send_replace(Some(u64::MAX));
+        }
+        #[cfg(feature = "stage-timing")]
+        coordinode_storage::stage_timing::record("raft.log_sync.record", recording);
+    }
+
+    /// `appends` were handed to the kernel, the last at index `last`: a
+    /// reader of the segments sees them, and a writer under a volatile `j`
+    /// is answered now.
+    fn note_written(&self, appends: &[Append], last: Option<u64>) {
+        for append in appends {
+            self.notifier.notify_written(&append.proposals);
+        }
+        if let Some(last) = last {
+            self.tail.lock().written(last);
+            self.queue.lock().written = Some(last);
+            self.progress.notify_all();
+            self.written_tx.send_replace(Some(last));
+        }
+    }
+
+    /// The taken group is answered: a failure of its write or sync stops the
+    /// log, and whoever waits for the thread to be idle is told.
+    fn finish(&self, synced: &Result<(), String>) {
+        let mut queue = self.queue.lock();
+        if let Err(e) = synced
+            && queue.failed.is_none()
+        {
+            tracing::error!(
+                error = %e,
+                "raft log write or sync failed; no append is acknowledged from here until the log is reopened"
+            );
+            queue.failed = Some(e.clone());
+            // The segment's tail is unknown: the log stops, so closing it
+            // leaves the tail for the open to recover rather than seal.
+            if let Ok(mut oplog) = self.oplog.lock() {
+                oplog.stop_after_failed_sync(e);
+            }
+            // Nothing more reaches the segments: release every waiter.
+            self.written_tx.send_replace(Some(u64::MAX));
+        }
+        queue.syncing = false;
+        self.progress.notify_all();
     }
 
     /// Write the entries of `appends` to the segments and hand them to the

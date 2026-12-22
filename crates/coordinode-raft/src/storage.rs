@@ -2898,6 +2898,109 @@ impl CoordinodeStateMachine {
         })
     }
 
+    /// Apply the membership the entry at `log_id` carries, and retire the
+    /// members it removes.
+    fn apply_membership(
+        &self,
+        log_id: openraft::type_config::alias::LogIdOf<TypeConfig>,
+        membership: &Membership,
+    ) -> Result<(), io::Error> {
+        let stored: StoredMembership =
+            openraft::StoredMembership::new(Some(log_id), membership.clone());
+        let previous = self
+            .last_membership
+            .lock()
+            .map_err(|e| io::Error::other(format!("mutex poisoned: {e}")))?
+            .clone();
+        // Before the membership itself: one partition's writes land in order,
+        // so a membership that survives a crash has its retirements beside it.
+        self.retire_removed(
+            previous.membership().nodes().map(|(_, node)| node),
+            membership.nodes().map(|(_, node)| node),
+        )?;
+        self.install_membership(stored)
+    }
+
+    /// Apply the proposals of the entry at `index` in their order, then
+    /// publish the deployment records they changed. What the proposals
+    /// answered is one response for the entry.
+    fn apply_proposals(
+        &self,
+        request: &Request,
+        index: u64,
+        applies: &RaftApplyState,
+    ) -> Result<Response, io::Error> {
+        let mut response = Response::applied(0);
+        let mut records_pair = false;
+        let mut records_deployment = false;
+        for (sub, proposal) in request.proposals.iter().enumerate() {
+            let sub = u32::try_from(sub).map_err(|_| {
+                io::Error::other(format!("entry {index} carries over 2^32 proposals"))
+            })?;
+            let applied = self.apply_proposal_under(proposal, index, sub, applies)?;
+            response.mutations_applied += applied.mutations_applied;
+            response.refused.extend(applied.refused);
+            response.skipped.extend(applied.skipped);
+            self.applied_commit_ts.fetch_max(
+                proposal.commit_ts.as_raw(),
+                core::sync::atomic::Ordering::Release,
+            );
+            records_pair |= proposal.mutations.iter().any(|m| {
+                matches!(
+                    m,
+                    Mutation::Command(MetadataCommand::RecordGroupPair { .. })
+                )
+            });
+            records_deployment |= proposal.mutations.iter().any(|m| {
+                matches!(
+                    m,
+                    Mutation::Command(MetadataCommand::RecordDeployment { .. })
+                )
+            });
+        }
+        if records_pair {
+            self.refresh_group_pair()?;
+        }
+        if records_deployment {
+            self.refresh_deployment()?;
+        }
+        Ok(response)
+    }
+
+    /// Move this node's apply position, `gate` included, to the entry at
+    /// `log_id`, applied in full, and fold the coverage markers into the
+    /// trees' bases once enough of them gathered.
+    fn note_applied(
+        &mut self,
+        gate: &mut GateState,
+        log_id: openraft::type_config::alias::LogIdOf<TypeConfig>,
+    ) -> Result<(), io::Error> {
+        *self
+            .last_applied
+            .lock()
+            .map_err(|e| io::Error::other(format!("mutex poisoned: {e}")))? = Some(log_id);
+        gate.applies.applied(log_id.index);
+        gate.last = Some(log_id);
+        let next = log_id.index + 1;
+        debug_assert!(self.folded <= next, "fold ahead of the applied entry");
+        if next >= self.skip_until {
+            self.replay_skip = None;
+        }
+        if next - self.folded >= RAFT_FOLD_EVERY {
+            let payload =
+                rmp_serde::to_vec(&log_id).map_err(|e| io::Error::other(e.to_string()))?;
+            let applies = &gate.applies;
+            in_place(|| {
+                self.engine
+                    .fold_raft_coverage(self.folded, next, &payload, |part| {
+                        applies.floor(part) >= next
+                    });
+            });
+            self.folded = next;
+        }
+        Ok(())
+    }
+
     /// Record what entry `index` changed in the closed bound and the commit
     /// ceilings of the log, after its proposals: `closed_below` (`0` for
     /// none), every commit stamped below which applied here before it, and
@@ -3086,23 +3189,7 @@ impl RaftStateMachine<TypeConfig> for CoordinodeStateMachine {
             // Membership changes are applied before normal entries (pure metadata,
             // no tree mutations, no crash-consistency concern with ordering).
             if let Some(ref membership) = entry.get_membership() {
-                in_place(|| -> Result<(), io::Error> {
-                    let stored: StoredMembership =
-                        openraft::StoredMembership::new(Some(entry.log_id), membership.clone());
-                    let previous = self
-                        .last_membership
-                        .lock()
-                        .map_err(|e| io::Error::other(format!("mutex poisoned: {e}")))?
-                        .clone();
-                    // Before the membership itself: one partition's writes
-                    // land in order, so a membership that survives a crash
-                    // has its retirements beside it.
-                    self.retire_removed(
-                        previous.membership().nodes().map(|(_, node)| node),
-                        membership.nodes().map(|(_, node)| node),
-                    )?;
-                    self.install_membership(stored)
-                })?;
+                in_place(|| self.apply_membership(entry.log_id, membership))?;
             }
 
             // Each proposal lands with its coverage marker in every tree it
@@ -3115,48 +3202,8 @@ impl RaftStateMachine<TypeConfig> for CoordinodeStateMachine {
                 openraft::entry::EntryPayload::Normal(request) => {
                     // The proposals read the trees they check (unique values,
                     // derived index entries) and write them.
-                    let (total, refused, skipped) = in_place(|| -> Result<_, io::Error> {
-                        let mut total = 0;
-                        let mut refused = Vec::new();
-                        let mut skipped = Vec::new();
-                        let mut records_pair = false;
-                        let mut records_deployment = false;
-                        for (sub, proposal) in request.proposals.iter().enumerate() {
-                            let sub = u32::try_from(sub).map_err(|_| {
-                                io::Error::other(format!(
-                                    "entry {index} carries over 2^32 proposals"
-                                ))
-                            })?;
-                            let r =
-                                self.apply_proposal_under(proposal, index, sub, &gate.applies)?;
-                            total += r.mutations_applied;
-                            refused.extend(r.refused);
-                            skipped.extend(r.skipped);
-                            self.applied_commit_ts.fetch_max(
-                                proposal.commit_ts.as_raw(),
-                                core::sync::atomic::Ordering::Release,
-                            );
-                            records_pair |= proposal.mutations.iter().any(|m| {
-                                matches!(
-                                    m,
-                                    Mutation::Command(MetadataCommand::RecordGroupPair { .. })
-                                )
-                            });
-                            records_deployment |= proposal.mutations.iter().any(|m| {
-                                matches!(
-                                    m,
-                                    Mutation::Command(MetadataCommand::RecordDeployment { .. })
-                                )
-                            });
-                        }
-                        if records_pair {
-                            self.refresh_group_pair()?;
-                        }
-                        if records_deployment {
-                            self.refresh_deployment()?;
-                        }
-                        Ok((total, refused, skipped))
-                    })?;
+                    let response =
+                        in_place(|| self.apply_proposals(request, index, &gate.applies))?;
                     // Applied here: handed over again, such a proposal repeats
                     // its commit, wherever the bound stands by then.
                     self.engine
@@ -3174,39 +3221,12 @@ impl RaftStateMachine<TypeConfig> for CoordinodeStateMachine {
                     in_place(|| {
                         self.apply_closure(request.closed_below, index, sub, &gate.applies)
                     })?;
-                    Response {
-                        mutations_applied: total,
-                        refused,
-                        skipped,
-                    }
+                    response
                 }
                 _ => Response::applied(0),
             };
 
-            *self
-                .last_applied
-                .lock()
-                .map_err(|e| io::Error::other(format!("mutex poisoned: {e}")))? =
-                Some(entry.log_id);
-            gate.applies.applied(index);
-            gate.last = Some(entry.log_id);
-            let next = index + 1;
-            debug_assert!(self.folded <= next, "fold ahead of the applied entry");
-            if next >= self.skip_until {
-                self.replay_skip = None;
-            }
-            if next - self.folded >= RAFT_FOLD_EVERY {
-                let payload = rmp_serde::to_vec(&entry.log_id)
-                    .map_err(|e| io::Error::other(e.to_string()))?;
-                let applies = &gate.applies;
-                in_place(|| {
-                    self.engine
-                        .fold_raft_coverage(self.folded, next, &payload, |part| {
-                            applies.floor(part) >= next
-                        });
-                });
-                self.folded = next;
-            }
+            self.note_applied(gate, entry.log_id)?;
 
             // Broadcast applied watermark (ignore send error — receivers may be dropped)
             let _ = self.applied_tx.send(entry.log_id.index);
