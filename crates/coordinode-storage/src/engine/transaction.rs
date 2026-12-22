@@ -317,6 +317,47 @@ fn proposal_err_to_commit(err: ProposalError) -> CommitError {
     }
 }
 
+/// What a commit answers when its keys were not admitted beside the commits
+/// in flight.
+fn admission_refusal_to_commit(refusal: crate::engine::pending::Refusal) -> CommitError {
+    use crate::engine::pending::Refusal;
+    match refusal {
+        Refusal::Overlap {
+            tree,
+            key,
+            holder_ts,
+        } => CommitError::Conflict(format!(
+            "write conflict: a key in the {:?} partition ({}) is already \
+             being written by a transaction committing at {holder_ts}. \
+             Nothing was applied; retry the whole transaction.",
+            tree.part,
+            crate::error::printable_key(&key)
+        )),
+        Refusal::Reserved { tree, .. } => {
+            let partition = tree.part;
+            CommitError::Conflict(format!(
+                "write conflict: a key in the {partition:?} partition is reserved by a \
+                 commit waiting its turn to commit. Nothing was applied; retry the whole \
+                 transaction, which then runs after it."
+            ))
+        }
+        // The statement's own deadline or cancellation, met while it waited:
+        // what any other wait of it would answer.
+        Refusal::Stopped(stop) => CommitError::Budget(stop),
+        // Not a conflict with anyone in particular: the node is holding more
+        // unfinished commits than it admits, and the answer is the same one
+        // backpressure gives, a retry after a delay rather than an immediate
+        // one that bounces off the same ceiling.
+        Refusal::AtCapacity { limit } => {
+            tracing::warn!(
+                limit,
+                "commit refused: more commits are in flight than this node admits"
+            );
+            CommitError::Backpressure
+        }
+    }
+}
+
 /// How a record built on at an engine condition is rewritten over the value
 /// that moved it ([`Transaction::accept_condition_rebasing`]): given the
 /// value standing at the commit and the attempt's own staged value, the value
@@ -2926,158 +2967,18 @@ impl<'a> Transaction<'a> {
     pub fn commit(&mut self, ctx: &CommitContext<'_>) -> Result<CommitOutcome, CommitError> {
         #[cfg(feature = "stage-timing")]
         let stage_at = std::time::Instant::now();
-        // An operand whose fold cannot succeed is refused here, where the
-        // caller is still listening, rather than acknowledged and then met
-        // again in a compaction that has nowhere to report it.
-        if let Some(key) = &self.counter_overflow {
-            return Err(CommitError::CounterOverflow {
-                key: String::from_utf8_lossy(key).into_owned(),
-            });
-        }
-        // Writes past a refusal were never staged: committing the rest would
-        // apply part of what a statement meant to write.
-        if let Some(stop) = self.budget_refusal {
-            return Err(CommitError::Budget(stop));
-        }
-        // An operation's binding decides its whole unit against the records
-        // of the operation, a catalog change against the catalog: the two are
-        // not decided in one unit.
-        if self.operation.is_some() && !self.catalog_changes.is_empty() {
-            return Err(CommitError::Serialization(
-                "a catalog change does not commit under a client operation".into(),
-            ));
-        }
-        // Likewise work every member would refuse to derive.
-        self.derived
-            .check_fan_out(crate::engine::MAX_DERIVED_EFFECTS)
-            .map_err(|limit| CommitError::IndexFanOut { limit })?;
-
-        // Write-admission gate: under Stop pressure (storage over its
-        // compaction-debt stop threshold) a commit carrying writes is
-        // rejected BEFORE anything is applied, as a retryable error. One
-        // relaxed atomic load; read-only commits are exempt (nothing to
-        // admit), and the Raft apply path never goes through here, so
-        // committed entries are never gated.
-        let has_writes = !self.write_buffer.is_empty()
-            || !self.range_removals.is_empty()
-            || !self.stamped.is_empty()
-            || !self.catalog_changes.is_empty()
-            || self.has_pending_merges();
+        self.refuse_uncommittable()?;
+        let has_writes = self.stages_writes() || !self.catalog_changes.is_empty();
         if has_writes && !self.pressure_exempt {
-            match self.engine.write_pressure() {
-                crate::engine::core::WritePressure::Stop => {
-                    return Err(CommitError::Backpressure);
-                }
-                // Under slowdown a commit waits its turn at the write rate,
-                // so writes slow down in bytes per second well before the
-                // stop threshold sheds them.
-                crate::engine::core::WritePressure::Slowdown => {
-                    let bytes: u64 = self
-                        .write_buffer
-                        .iter()
-                        .map(|((_, key), value)| {
-                            (key.len() + value.as_ref().map_or(0, Vec::len)) as u64
-                        })
-                        .sum();
-                    let delay = self.engine.write_slowdown_delay(bytes);
-                    if !delay.is_zero() {
-                        std::thread::sleep(delay);
-                    }
-                }
-                crate::engine::core::WritePressure::None => {}
-            }
+            self.pass_write_pressure()?;
         }
-
-        // Flush adj merge buffers even in legacy (no MVCC) mode.
-        // Legacy puts write directly to engine, but merge adds are buffered.
-        if self.oracle.is_none() {
-            if self.operation.is_some() {
-                // Its point writes are already applied, unbound.
-                return Err(CommitError::Serialization(
-                    "a client operation binds only a buffered transaction".into(),
-                ));
-            }
-            if !self.catalog_changes.is_empty() {
-                // Its point writes are already applied: nothing is left to
-                // commit the change with in one unit.
-                return Err(CommitError::Serialization(
-                    "a catalog change commits only with a buffered transaction".into(),
-                ));
-            }
-            // No admission without a clock: the conditions are checked
-            // against the state as it stands, as the writes are applied to it.
-            self.check_expected_versions()?;
-            // Its point writes are already applied, so no state before them
-            // is left to count a transition from.
-            if !crate::engine::cardinality::plan(
-                self.engine,
-                &self.merge_adj_ops,
-                &self.write_buffer,
-            )?
-            .is_empty()
-            {
-                return Err(CommitError::InvariantRefused {
-                    reason: "an edge type with kept cardinality counts is written only by a \
-                             transactional commit"
-                        .to_string(),
-                });
-            }
-            let staged = std::mem::take(&mut self.merge_adj_ops);
-            for (key, operand) in encode_staged_adj(&staged) {
-                self.engine.merge(Partition::Adj, key, &operand)?;
-            }
-            for (key, operand) in self.merge_node_deltas.drain(..) {
-                self.engine.merge(Partition::Node, &key, &operand)?;
-            }
-            for (key, delta) in self.merge_counter_deltas.drain().filter(|(_, d)| *d != 0) {
-                self.engine
-                    .merge(Partition::Counter, &key, &encode_counter_delta(delta))?;
-            }
-            // Legacy mode — writes already applied.
-            self.publish_schema_change();
-            return Ok(CommitOutcome {
-                commit_ts: None,
-                applied_index: None,
-            });
-        }
-        // SAFETY: checked is_none() above and returned early.
-        let oracle = match self.oracle {
-            Some(o) => o,
-            None => {
-                return Ok(CommitOutcome {
-                    commit_ts: None,
-                    applied_index: None,
-                });
-            }
+        let Some(oracle) = self.oracle else {
+            return self.commit_without_clock();
         };
-
-        let has_merge_ops = self.has_pending_merges();
-        if self.write_buffer.is_empty()
-            && self.range_removals.is_empty()
-            && self.stamped.is_empty()
-            && self.catalog_changes.is_empty()
-            && !has_merge_ops
-        {
-            // Read-only: nothing to admit or apply, but a condition the
-            // caller stated is still the answer it asked for. Checked against
-            // committed state now, which is where a commit with no writes
-            // takes effect.
-            self.check_expected_versions()?;
-            // So is a read for update: a record read that way and changed
-            // since is a conflict, writes or none.
-            self.check_protected_reads()?;
-            // Its receipt is what its view saw, by the rule a statement's
-            // follows. The view is the snapshot it reads, not `read_ts`,
-            // which names the attempt and can lie past both the view and
-            // every commit; without a pinned snapshot it reads at `read_ts`.
-            // A view at 0 saw nothing, and a receipt of 0 bounds nothing.
-            let view = self.snapshot.unwrap_or(self.read_ts.as_raw());
-            let receipt = self.engine.view_receipt(view).unwrap_or(0);
-            return Ok(CommitOutcome {
-                commit_ts: Some(Timestamp::from_raw(receipt)),
-                applied_index: None,
-            });
+        if !has_writes {
+            return self.commit_read_only();
         }
+        let has_merge_ops = self.has_pending_merges();
         // History becomes visible only in a store whose domain is bound.
         if !self.stamped.is_empty() {
             self.found_history_domain(oracle, ctx)?;
@@ -3127,26 +3028,7 @@ impl<'a> Transaction<'a> {
         // A statement's commit waits no longer than the statement may.
         let stop = self.write_budget.clone();
         let stop = stop.as_deref();
-        let reservation = if self.claims.is_empty() {
-            None
-        } else {
-            let engine: &'a StorageEngine = self.engine;
-            let registry = engine.claim_registry();
-            // A commit that waits for one in flight on its keys waits for one
-            // in flight on its claims too: that commit's effect can already
-            // be visible while its reservation is still held.
-            let reserved = match overlap_until {
-                Some(until) => registry.reserve_attempt_waiting(&self.claims, until, stop),
-                None => registry.reserve_attempt(&self.claims),
-            };
-            Some(reserved.map_err(|refusal| match *refusal {
-                // Its own deadline or cancellation, met while it waited.
-                crate::engine::claims::ClaimRefusal::Stopped(stop) => CommitError::Budget(stop),
-                refusal => CommitError::InvariantRefused {
-                    reason: format!("{refusal:?}"),
-                },
-            })?)
-        };
+        let reservation = self.reserve_conditions(overlap_until, stop)?;
 
         // The scope this commit is about to write, registered together with
         // the timestamp it will land at and held until its writes are there.
@@ -3158,56 +3040,8 @@ impl<'a> Transaction<'a> {
         // the earlier, which is the lost update first-committer-wins exists to
         // prevent. Registering first is what leaves no interval in which a
         // writer sees neither the effect nor the obligation.
-        //
-        // Commutative partitions stay out of the scope for the same reason
-        // they are exempt from validation below: their concurrency story is
-        // the merge operator, and excluding them here would serialise the
-        // super-node writes that path exists to keep parallel.
-        //
-        // A node document delta writes its record as surely as a whole write
-        // does, so its key is in the scope too: two attempts that change one
-        // node, in either form, are competing for it.
-        //
-        // Each key is named with its tree: keys carry no namespace, and the
-        // table is the deployment's, so the same bytes in another
-        // namespace's tree are another key, and a deployment partition's
-        // key is the same one whichever namespace writes it.
-        let namespace = self.engine.namespace();
-        let tree = |part: Partition| crate::engine::scope::TreeId::reached_from(namespace, part);
-        let node_tree = tree(Partition::Node);
-        let mut scope: Vec<crate::engine::pending::TreeKey> = self
-            .write_buffer
-            .keys()
-            .filter(|(part, _)| !part.is_commutative())
-            .map(|(part, key)| (tree(*part), key.clone()))
-            .collect();
-        for (key, _) in &self.merge_node_deltas {
-            if !scope.iter().any(|(t, k)| *t == node_tree && k == key) {
-                scope.push((node_tree, key.clone()));
-            }
-        }
-        // The records this commit is conditioned on but does not write. The
-        // condition is checked against committed state below; registered
-        // here, a commit in flight that writes one of them is refused, or
-        // refuses this one, instead of moving it after the check.
-        // The records read for update are guarded the same way: a commit in
-        // flight that writes one cannot land between their check and this
-        // commit.
-        let mut guards: Vec<crate::engine::pending::TreeKey> = self
-            .expected_versions
-            .iter()
-            .map(|(part, key, _, _)| (tree(*part), key))
-            .filter(|(tree, key)| !scope.iter().any(|(t, k)| t == tree && k == *key))
-            .map(|(tree, key)| (tree, key.clone()))
-            .collect();
-        for (part, key) in self.protected_reads.keys() {
-            let tree = tree(*part);
-            if !scope.iter().any(|(t, k)| *t == tree && k == key)
-                && !guards.iter().any(|(t, k)| *t == tree && k == key)
-            {
-                guards.push((tree, key.clone()));
-            }
-        }
+        let scope = self.written_scope();
+        let guards = self.guarded_records(&scope);
         let pending = self.engine.pending_commits();
         let wait = match overlap_until {
             Some(until) if self.overlap_in_turn => {
@@ -3225,42 +3059,7 @@ impl<'a> Transaction<'a> {
             wait,
             stop,
         );
-        let (commit_ts_raw, admission) = admitted.map_err(|refusal| match refusal {
-            crate::engine::pending::Refusal::Overlap {
-                tree,
-                key,
-                holder_ts,
-            } => CommitError::Conflict(format!(
-                "write conflict: a key in the {:?} partition ({}) is already \
-                     being written by a transaction committing at {holder_ts}. \
-                     Nothing was applied; retry the whole transaction.",
-                tree.part,
-                crate::error::printable_key(&key)
-            )),
-            crate::engine::pending::Refusal::Reserved { tree, .. } => {
-                let partition = tree.part;
-                CommitError::Conflict(format!(
-                    "write conflict: a key in the {partition:?} partition is reserved by a \
-                     commit waiting its turn to commit. Nothing was applied; retry the whole \
-                     transaction, which then runs after it."
-                ))
-            }
-            // The statement's own deadline or cancellation, met while it
-            // waited: what any other wait of it would answer.
-            crate::engine::pending::Refusal::Stopped(stop) => CommitError::Budget(stop),
-            // Not a conflict with anyone in particular: the node is
-            // holding more unfinished commits than it admits, and the
-            // answer is the same one backpressure gives, a retry after a
-            // delay rather than an immediate one that bounces off the
-            // same ceiling.
-            crate::engine::pending::Refusal::AtCapacity { limit } => {
-                tracing::warn!(
-                    limit,
-                    "commit refused: more commits are in flight than this node admits"
-                );
-                CommitError::Backpressure
-            }
-        })?;
+        let (commit_ts_raw, admission) = admitted.map_err(admission_refusal_to_commit)?;
         let commit_ts = Timestamp::from_raw(commit_ts_raw);
 
         // The count changes, taken against the pairs as they stand now that
@@ -3301,59 +3100,7 @@ impl<'a> Transaction<'a> {
         // does below. Checked here, under the admission that guards them.
         self.check_protected_reads()?;
 
-        // First-committer-wins over the WRITE set (seqno probing, write
-        // keys only). Every mainstream engine conflicts on concurrent writes
-        // and never on stale reads at its default level: PostgreSQL and Oracle
-        // row-lock writers, MongoDB conflicts on a concurrently written
-        // document, Dgraph fingerprints mutations. Validating the read set
-        // instead is serializable-strength enforcement and lives behind the
-        // opt-in level and FOR UPDATE, not here — imposed by default it aborts
-        // every read-heavy transaction that raced any writer.
-        //
-        // Commutative partitions are exempt: their concurrency story is the
-        // merge operator, and adding them here would resurrect the super-node
-        // abort storms the merge path exists to prevent. Detects ABA (write +
-        // revert) via lsm-tree seqno inspection, same as the read-set probe
-        // this replaced.
-        // Validated against the view this transaction read, not against the
-        // timestamp it was issued. The two are not the same number: an
-        // attempt's timestamp identifies it and orders it, while its view is
-        // where its values came from, and it is the view that says which
-        // writes it could not have seen. Validating against the higher of the
-        // two would silently forgive every write in between. And the view
-        // starts below its snapshot when commits were still in flight under
-        // it: those land beneath the snapshot after the reads were made.
-        let occ_read_ts = self.validate_from.unwrap_or_else(|| self.read_ts.as_raw());
-        // Records built on as written at a version the check above found
-        // still in place: nothing wrote them past what this attempt read.
-        // Left out of this check only; admission registered them with the
-        // rest of the scope, which holds them until the commit applies.
-        if !self.accepted_writes.is_empty() {
-            scope.retain(|(tree, key)| {
-                !self.accepted_writes.iter().any(|accepted| {
-                    let (part, accepted_key, ..) = &self.expected_versions[accepted.condition];
-                    *part == tree.part && accepted_key == key
-                })
-            });
-        }
-        for (tree, key) in &scope {
-            let part = &tree.part;
-            // Inclusive: a snapshot sees sequence numbers strictly below
-            // itself, so a write landing at exactly that number is one this
-            // transaction could not have seen. The strict comparison missed
-            // precisely the closest concurrent writer, which is the one most
-            // likely to be there.
-            if self
-                .engine
-                .written_since_snapshot(*part, key, occ_read_ts)?
-            {
-                return Err(CommitError::Conflict(format!(
-                    "write conflict: key in {part:?} partition was also written by a \
-                     transaction that committed after start_ts={occ_read_ts}. Nothing \
-                     was applied; retry the whole transaction.",
-                )));
-            }
-        }
+        self.check_written_scope(scope)?;
 
         // Take the buffered point writes; the commit below applies and
         // replicates them.
@@ -3383,69 +3130,14 @@ impl<'a> Transaction<'a> {
         // the engine.
         // One mutation list for both application paths below: proposed
         // through the pipeline, or applied directly at commit_ts.
-        let mut mutations = self.seal_unit(wb);
-        // The principal first: the positions the sealed work names count
-        // after it, in the unit's body.
-        if let Some(actor) = &self.actor {
-            mutations.insert(0, Mutation::Actor(actor.clone()));
-        }
-        // The records keyed by this commit, now that it has its timestamp,
-        // after the sealed work whose record sources name earlier positions,
-        // in a fixed order.
-        let stamp = commit_ts.as_raw().to_be_bytes();
-        let mut stamped: Vec<_> = std::mem::take(&mut self.stamped).into_iter().collect();
-        stamped.sort_unstable_by(|((a, ak), _), ((b, bk), _)| {
-            (a.position(), ak).cmp(&(b.position(), bk))
-        });
-        for ((part, mut key), value) in stamped {
-            key.extend_from_slice(&stamp);
-            mutations.push(Mutation::Put {
-                partition: partition_to_id(part),
-                key,
-                value,
-            });
-        }
-        // What the rows mean to the change feed, after them and before the
-        // binding. Every unit changing application data carries it, empty or
-        // not, so a reader tells a unit sealed under an interpretation from
-        // one sealed before there was any.
-        if changes_application_data(&mutations)
-            || !self.effects.scope_changes.is_empty()
-            || !self.effects.dropped.is_empty()
-        {
-            mutations.push(self.effects.seal());
-        } else {
-            self.effects = EffectContext::default();
-        }
-        // The staged catalog changes, after every position the sealed work
-        // names: decided with the unit's writes where the entry applies.
-        mutations.extend(
-            std::mem::take(&mut self.catalog_changes)
-                .into_iter()
-                .map(Mutation::Command),
-        );
-        // The binding goes last, after the sealed DERIVED work whose record
-        // sources name positions of the list before it.
-        let bind = |mutations: &mut Vec<Mutation>, attempt: u64| {
-            if let Some((op, intent)) = self.operation {
-                mutations.push(Mutation::Operation(
-                    coordinode_core::txn::operation::OperationCommand::Bind(
-                        coordinode_core::txn::operation::OperationBinding {
-                            op,
-                            intent,
-                            attempt,
-                        },
-                    ),
-                ));
-            }
-        };
+        let mut mutations = self.seal_stamped_unit(wb, commit_ts);
 
         let mut applied_index: Option<u64> = None;
         let attempt;
         if let (Some(pipeline), Some(id_gen)) = (ctx.pipeline, ctx.id_gen) {
             let id = id_gen.next();
             attempt = id.as_raw();
-            bind(&mut mutations, attempt);
+            mutations.extend(self.operation_binding(attempt));
             let proposal = RaftProposal {
                 id,
                 mutations,
@@ -3484,7 +3176,7 @@ impl<'a> Transaction<'a> {
             // journal. The commit timestamp is unique to this attempt, so it
             // names it.
             attempt = commit_ts.as_raw();
-            bind(&mut mutations, attempt);
+            mutations.extend(self.operation_binding(attempt));
             if self.engine.has_journal() {
                 self.engine.commit_logged(
                     &mutations,
@@ -3543,11 +3235,348 @@ impl<'a> Transaction<'a> {
         })
     }
 
-    /// The unit this attempt commits, from its drained write buffer `wb` and
-    /// merge buffers: point writes (a DERIVED index's entries left out),
-    /// merge operands in their staged order, dense delete runs coalesced into
-    /// range deletes, and last the sealed DERIVED work, whose record sources
-    /// name positions of this final list.
+    /// Refuse an attempt that no state of the store would let commit.
+    fn refuse_uncommittable(&self) -> Result<(), CommitError> {
+        // An operand whose fold cannot succeed is refused here, where the
+        // caller is still listening, rather than acknowledged and then met
+        // again in a compaction that has nowhere to report it.
+        if let Some(key) = &self.counter_overflow {
+            return Err(CommitError::CounterOverflow {
+                key: String::from_utf8_lossy(key).into_owned(),
+            });
+        }
+        // Writes past a refusal were never staged: committing the rest would
+        // apply part of what a statement meant to write.
+        if let Some(stop) = self.budget_refusal {
+            return Err(CommitError::Budget(stop));
+        }
+        // An operation's binding decides its whole unit against the records
+        // of the operation, a catalog change against the catalog: the two are
+        // not decided in one unit.
+        if self.operation.is_some() && !self.catalog_changes.is_empty() {
+            return Err(CommitError::Serialization(
+                "a catalog change does not commit under a client operation".into(),
+            ));
+        }
+        // Likewise work every member would refuse to derive.
+        self.derived
+            .check_fan_out(crate::engine::MAX_DERIVED_EFFECTS)
+            .map_err(|limit| CommitError::IndexFanOut { limit })
+    }
+
+    /// The write-admission gate: under Stop pressure (storage over its
+    /// compaction-debt stop threshold) a commit carrying writes is rejected
+    /// before anything is applied, as a retryable error. One relaxed atomic
+    /// load; the Raft apply path never goes through here, so committed
+    /// entries are never gated.
+    fn pass_write_pressure(&self) -> Result<(), CommitError> {
+        use crate::engine::core::WritePressure;
+        match self.engine.write_pressure() {
+            WritePressure::Stop => return Err(CommitError::Backpressure),
+            // Under slowdown a commit waits its turn at the write rate, so
+            // writes slow down in bytes per second well before the stop
+            // threshold sheds them.
+            WritePressure::Slowdown => {
+                let bytes: u64 = self
+                    .write_buffer
+                    .iter()
+                    .map(|((_, key), value)| {
+                        (key.len() + value.as_ref().map_or(0, Vec::len)) as u64
+                    })
+                    .sum();
+                let delay = self.engine.write_slowdown_delay(bytes);
+                if !delay.is_zero() {
+                    std::thread::sleep(delay);
+                }
+            }
+            WritePressure::None => {}
+        }
+        Ok(())
+    }
+
+    /// Finish a transaction without a clock: its puts went straight to the
+    /// engine as they were made, its merge operands are applied here.
+    fn commit_without_clock(&mut self) -> Result<CommitOutcome, CommitError> {
+        if self.operation.is_some() {
+            // Its point writes are already applied, unbound.
+            return Err(CommitError::Serialization(
+                "a client operation binds only a buffered transaction".into(),
+            ));
+        }
+        if !self.catalog_changes.is_empty() {
+            // Its point writes are already applied: nothing is left to
+            // commit the change with in one unit.
+            return Err(CommitError::Serialization(
+                "a catalog change commits only with a buffered transaction".into(),
+            ));
+        }
+        // No admission without a clock: the conditions are checked against
+        // the state as it stands, as the writes are applied to it.
+        self.check_expected_versions()?;
+        // Its point writes are already applied, so no state before them is
+        // left to count a transition from.
+        if !crate::engine::cardinality::plan(self.engine, &self.merge_adj_ops, &self.write_buffer)?
+            .is_empty()
+        {
+            return Err(CommitError::InvariantRefused {
+                reason: "an edge type with kept cardinality counts is written only by a \
+                         transactional commit"
+                    .to_string(),
+            });
+        }
+        let staged = std::mem::take(&mut self.merge_adj_ops);
+        for (key, operand) in encode_staged_adj(&staged) {
+            self.engine.merge(Partition::Adj, key, &operand)?;
+        }
+        for (key, operand) in self.merge_node_deltas.drain(..) {
+            self.engine.merge(Partition::Node, &key, &operand)?;
+        }
+        for (key, delta) in self.merge_counter_deltas.drain().filter(|(_, d)| *d != 0) {
+            self.engine
+                .merge(Partition::Counter, &key, &encode_counter_delta(delta))?;
+        }
+        self.publish_schema_change();
+        Ok(CommitOutcome {
+            commit_ts: None,
+            applied_index: None,
+        })
+    }
+
+    /// Finish a transaction that writes nothing: there is nothing to admit
+    /// or apply, but a condition the caller stated is still the answer it
+    /// asked for. Checked against committed state now, which is where a
+    /// commit with no writes takes effect.
+    fn commit_read_only(&mut self) -> Result<CommitOutcome, CommitError> {
+        self.check_expected_versions()?;
+        // So is a read for update: a record read that way and changed since
+        // is a conflict, writes or none.
+        self.check_protected_reads()?;
+        // Its receipt is what its view saw, by the rule a statement's
+        // follows. The view is the snapshot it reads, not `read_ts`, which
+        // names the attempt and can lie past both the view and every commit;
+        // without a pinned snapshot it reads at `read_ts`. A view at 0 saw
+        // nothing, and a receipt of 0 bounds nothing.
+        let view = self.snapshot.unwrap_or(self.read_ts.as_raw());
+        let receipt = self.engine.view_receipt(view).unwrap_or(0);
+        Ok(CommitOutcome {
+            commit_ts: Some(Timestamp::from_raw(receipt)),
+            applied_index: None,
+        })
+    }
+
+    /// Reserve the conditions this attempt declared, held until its writes
+    /// are local state; `None` when it declared none.
+    fn reserve_conditions(
+        &self,
+        overlap_until: Option<std::time::Instant>,
+        stop: Option<&coordinode_core::budget::QueryBudget>,
+    ) -> Result<Option<crate::engine::claims::Reservation<'a>>, CommitError> {
+        if self.claims.is_empty() {
+            return Ok(None);
+        }
+        let engine: &'a StorageEngine = self.engine;
+        let registry = engine.claim_registry();
+        // A commit that waits for one in flight on its keys waits for one in
+        // flight on its claims too: that commit's effect can already be
+        // visible while its reservation is still held.
+        let reserved = match overlap_until {
+            Some(until) => registry.reserve_attempt_waiting(&self.claims, until, stop),
+            None => registry.reserve_attempt(&self.claims),
+        };
+        reserved.map(Some).map_err(|refusal| match *refusal {
+            // Its own deadline or cancellation, met while it waited.
+            crate::engine::claims::ClaimRefusal::Stopped(stop) => CommitError::Budget(stop),
+            refusal => CommitError::InvariantRefused {
+                reason: format!("{refusal:?}"),
+            },
+        })
+    }
+
+    /// The tree `part` is reached in from this transaction's namespace. Keys
+    /// carry no namespace, and the table of commits in flight is the
+    /// deployment's, so the same bytes in another namespace's tree are
+    /// another key, and a deployment partition's key is the same one
+    /// whichever namespace writes it.
+    fn tree_of(&self, part: Partition) -> crate::engine::scope::TreeId {
+        crate::engine::scope::TreeId::reached_from(self.engine.namespace(), part)
+    }
+
+    /// The keys this attempt is about to write, each named with its tree.
+    ///
+    /// Commutative partitions stay out of it for the same reason they are
+    /// exempt from [`Self::check_written_scope`]: their concurrency story is
+    /// the merge operator, and having them here would serialise the
+    /// super-node writes that path exists to keep parallel.
+    ///
+    /// A node document delta writes its record as surely as a whole write
+    /// does, so its key is in the scope too: two attempts that change one
+    /// node, in either form, are competing for it.
+    fn written_scope(&self) -> Vec<crate::engine::pending::TreeKey> {
+        let mut scope: Vec<crate::engine::pending::TreeKey> = self
+            .write_buffer
+            .keys()
+            .filter(|(part, _)| !part.is_commutative())
+            .map(|(part, key)| (self.tree_of(*part), key.clone()))
+            .collect();
+        let node_tree = self.tree_of(Partition::Node);
+        for (key, _) in &self.merge_node_deltas {
+            if !scope.iter().any(|(t, k)| *t == node_tree && k == key) {
+                scope.push((node_tree, key.clone()));
+            }
+        }
+        scope
+    }
+
+    /// The records this commit is conditioned on but does not write, `scope`
+    /// being those it does. The condition is checked against committed state
+    /// under the admission; registered with it, a commit in flight that
+    /// writes one of them is refused, or refuses this one, instead of moving
+    /// it after the check. The records read for update are guarded the same
+    /// way: a commit in flight that writes one cannot land between their
+    /// check and this commit.
+    fn guarded_records(
+        &self,
+        scope: &[crate::engine::pending::TreeKey],
+    ) -> Vec<crate::engine::pending::TreeKey> {
+        let mut guards: Vec<crate::engine::pending::TreeKey> = self
+            .expected_versions
+            .iter()
+            .map(|(part, key, _, _)| (self.tree_of(*part), key))
+            .filter(|(tree, key)| !scope.iter().any(|(t, k)| t == tree && k == *key))
+            .map(|(tree, key)| (tree, key.clone()))
+            .collect();
+        for (part, key) in self.protected_reads.keys() {
+            let tree = self.tree_of(*part);
+            if !scope.iter().any(|(t, k)| *t == tree && k == key)
+                && !guards.iter().any(|(t, k)| *t == tree && k == key)
+            {
+                guards.push((tree, key.clone()));
+            }
+        }
+        guards
+    }
+
+    /// First-committer-wins over the write set, the keys of `scope` (seqno
+    /// probing, write keys only). Every mainstream engine conflicts on
+    /// concurrent writes and never on stale reads at its default level:
+    /// PostgreSQL and Oracle row-lock writers, MongoDB conflicts on a
+    /// concurrently written document, Dgraph fingerprints mutations.
+    /// Validating the read set instead is serializable-strength enforcement
+    /// and lives behind the opt-in level and FOR UPDATE, not here: imposed by
+    /// default it aborts every read-heavy transaction that raced any writer.
+    ///
+    /// Commutative partitions are exempt: their concurrency story is the
+    /// merge operator, and adding them here would resurrect the super-node
+    /// abort storms the merge path exists to prevent. Detects ABA (write +
+    /// revert) via lsm-tree seqno inspection.
+    fn check_written_scope(
+        &self,
+        mut scope: Vec<crate::engine::pending::TreeKey>,
+    ) -> Result<(), CommitError> {
+        // Validated against the view this transaction read, not against the
+        // timestamp it was issued. The two are not the same number: an
+        // attempt's timestamp identifies it and orders it, while its view is
+        // where its values came from, and it is the view that says which
+        // writes it could not have seen. Validating against the higher of the
+        // two would silently forgive every write in between. And the view
+        // starts below its snapshot when commits were still in flight under
+        // it: those land beneath the snapshot after the reads were made.
+        let occ_read_ts = self.validate_from.unwrap_or_else(|| self.read_ts.as_raw());
+        // Records built on as written at a version the condition check found
+        // still in place: nothing wrote them past what this attempt read.
+        // Left out of this check only; admission registered them with the
+        // rest of the scope, which holds them until the commit applies.
+        if !self.accepted_writes.is_empty() {
+            scope.retain(|(tree, key)| {
+                !self.accepted_writes.iter().any(|accepted| {
+                    let (part, accepted_key, ..) = &self.expected_versions[accepted.condition];
+                    *part == tree.part && accepted_key == key
+                })
+            });
+        }
+        for (tree, key) in &scope {
+            let part = &tree.part;
+            // Inclusive: a snapshot sees sequence numbers strictly below
+            // itself, so a write landing at exactly that number is one this
+            // transaction could not have seen. The strict comparison missed
+            // precisely the closest concurrent writer, which is the one most
+            // likely to be there.
+            if self
+                .engine
+                .written_since_snapshot(*part, key, occ_read_ts)?
+            {
+                return Err(CommitError::Conflict(format!(
+                    "write conflict: key in {part:?} partition was also written by a \
+                     transaction that committed after start_ts={occ_read_ts}. Nothing \
+                     was applied; retry the whole transaction.",
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// The unit of [`Self::seal_unit`] with what goes around it once the
+    /// commit has its timestamp, in the order the sealed positions allow. The
+    /// operation's binding ([`Self::operation_binding`]) goes after all of it.
+    fn seal_stamped_unit(&mut self, wb: WriteBuffer, commit_ts: Timestamp) -> Vec<Mutation> {
+        let mut mutations = self.seal_unit(wb);
+        // The principal first: the positions the sealed work names count
+        // after it, in the unit's body.
+        if let Some(actor) = &self.actor {
+            mutations.insert(0, Mutation::Actor(actor.clone()));
+        }
+        // The records keyed by this commit, now that it has its timestamp,
+        // after the sealed work whose record sources name earlier positions,
+        // in a fixed order.
+        let stamp = commit_ts.as_raw().to_be_bytes();
+        let mut stamped: Vec<_> = std::mem::take(&mut self.stamped).into_iter().collect();
+        stamped.sort_unstable_by(|((a, ak), _), ((b, bk), _)| {
+            (a.position(), ak).cmp(&(b.position(), bk))
+        });
+        for ((part, mut key), value) in stamped {
+            key.extend_from_slice(&stamp);
+            mutations.push(Mutation::Put {
+                partition: partition_to_id(part),
+                key,
+                value,
+            });
+        }
+        // What the rows mean to the change feed, after them and before the
+        // binding. Every unit changing application data carries it, empty or
+        // not, so a reader tells a unit sealed under an interpretation from
+        // one sealed before there was any.
+        if changes_application_data(&mutations)
+            || !self.effects.scope_changes.is_empty()
+            || !self.effects.dropped.is_empty()
+        {
+            mutations.push(self.effects.seal());
+        } else {
+            self.effects = EffectContext::default();
+        }
+        // The staged catalog changes, after every position the sealed work
+        // names: decided with the unit's writes where the entry applies.
+        mutations.extend(
+            std::mem::take(&mut self.catalog_changes)
+                .into_iter()
+                .map(Mutation::Command),
+        );
+        mutations
+    }
+
+    /// What binds `attempt` to the client operation this transaction carries
+    /// out, if any. It goes last in the unit, after the sealed DERIVED work
+    /// whose record sources name positions of the list before it.
+    fn operation_binding(&self, attempt: u64) -> Option<Mutation> {
+        use coordinode_core::txn::operation::{OperationBinding, OperationCommand};
+        self.operation.map(|(op, intent)| {
+            Mutation::Operation(OperationCommand::Bind(OperationBinding {
+                op,
+                intent,
+                attempt,
+            }))
+        })
+    }
+
     /// Fold the document deltas of a node this attempt also writes whole
     /// into that write: a delta staged after the node's record was put (a
     /// node created, then SET, in one statement) is applied to the record,
@@ -3665,6 +3694,11 @@ impl<'a> Transaction<'a> {
         Ok(())
     }
 
+    /// The unit this attempt commits, from its drained write buffer `wb` and
+    /// merge buffers: point writes (a DERIVED index's entries left out),
+    /// merge operands in their staged order, dense delete runs coalesced into
+    /// range deletes, and last the sealed DERIVED work, whose record sources
+    /// name positions of this final list.
     fn seal_unit(&mut self, wb: WriteBuffer) -> Vec<Mutation> {
         let derived = std::mem::take(&mut self.derived);
         debug_assert!(
