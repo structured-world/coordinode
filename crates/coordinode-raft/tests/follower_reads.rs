@@ -434,7 +434,8 @@ async fn a_linearizable_read_without_a_lease_asks_the_quorum() {
 
 /// A leader no quorum answers never serves a linearizable read: the read is
 /// refused as not ready when its own wait ends first, and as unconfirmed
-/// leadership when the bound on proving it does.
+/// leadership when the bound on proving it does, in either case once the
+/// shorter of the two has passed.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_linearizable_read_no_quorum_confirms_is_refused() {
     tokio::time::timeout(CLUSTER_TEST_TIMEOUT, async {
@@ -445,16 +446,25 @@ async fn a_linearizable_read_no_quorum_confirms_is_refused() {
 
         let short = Duration::from_millis(200);
         for (bound, wait) in [(READ_FENCE_TIMEOUT, short), (short, READ_FENCE_TIMEOUT)] {
+            let asked = std::time::Instant::now();
             let refused = n1
                 .read_fence()
                 .apply(
                     ReadPreference::Primary,
                     ReadConcern::Linearizable,
                     bound,
-                    Some(std::time::Instant::now() + wait),
+                    Some(asked + wait),
                 )
                 .await
                 .expect_err("no quorum confirms the leader");
+            // Far from both the 200 ms asked for and the 10 s of the other
+            // bound, so neither a loaded host nor the wrong bound is mistaken
+            // for the right one.
+            let took = asked.elapsed();
+            assert!(
+                took >= short / 2 && took < READ_FENCE_TIMEOUT / 3,
+                "refused after {took:?}, the shorter bound is {short:?}"
+            );
             if wait < bound {
                 assert!(
                     matches!(refused, ReadFenceError::NotReady { waited: true, .. }),
@@ -468,6 +478,55 @@ async fn a_linearizable_read_no_quorum_confirms_is_refused() {
             }
         }
         n1.shutdown().await.expect("s1");
+    })
+    .await
+    .expect("the test ends in time");
+}
+
+/// The time a read's request waits for the consensus core to take it up
+/// comes out of the read's own wait: with the core busy, the read is refused
+/// when that wait ends, not when the core gets to it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_linearizable_reads_wait_includes_the_queue_for_the_core() {
+    tokio::time::timeout(CLUSTER_TEST_TIMEOUT, async {
+        let (_dir, node) = bootstrap_leader().await;
+        let (busy, is_busy) = tokio::sync::oneshot::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        node.raft()
+            .external_request(move |_| {
+                // The test waits for this; it ends the hold by its sender,
+                // sent or dropped.
+                if busy.send(()).is_ok() {
+                    released.recv().ok();
+                }
+            })
+            .await
+            .expect("the core takes requests");
+        is_busy.await.expect("the core is held");
+
+        let asked = std::time::Instant::now();
+        let refused = node
+            .read_fence()
+            .apply(
+                ReadPreference::Primary,
+                ReadConcern::Linearizable,
+                READ_FENCE_TIMEOUT,
+                Some(asked + Duration::from_millis(200)),
+            )
+            .await
+            .expect_err("the core has not answered");
+        let took = asked.elapsed();
+        assert!(
+            took < READ_FENCE_TIMEOUT / 3,
+            "refused after {took:?}, the read waits 200 ms"
+        );
+        assert!(
+            matches!(refused, ReadFenceError::NotReady { waited: true, .. }),
+            "its own wait ended, got {refused:?}"
+        );
+
+        drop(release);
+        node.shutdown().await.expect("shutdown");
     })
     .await
     .expect("the test ends in time");
