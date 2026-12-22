@@ -1,5 +1,6 @@
-//! Opening a namespace's set of trees, at the store's open for every
-//! namespace its catalog holds live, and later for one created since.
+//! Opening a store's trees: the deployment's own, then a namespace's set, at
+//! the store's open for every namespace its catalog holds live, and later
+//! for one created since.
 //!
 //! Every tree of every set shares what the open set up: the sequence line,
 //! the block cache, the write buffer, the maintenance budget and the
@@ -22,7 +23,8 @@ use crate::engine::routing::PartitionRouting;
 use crate::engine::scope::{Scope, TreeId};
 use crate::error::{StorageError, StorageResult};
 
-/// What opening a tree of a namespace takes, kept from the store's open.
+/// What opening a tree takes, kept from the store's open for the namespaces
+/// created later.
 pub(crate) struct TreeOpener {
     /// The configuration the store opened with, its filesystem included.
     pub(crate) config: StorageConfig,
@@ -89,6 +91,144 @@ impl TreeTuning {
 }
 
 impl TreeOpener {
+    /// `config` with what every tree of the store shares.
+    fn shared(&self, config: lsm_tree::Config) -> lsm_tree::Config {
+        self.tuning
+            .apply(config)
+            .use_cache(Arc::clone(&self.cache))
+            .write_buffer_budget(Arc::clone(&self.write_buffer))
+            .compaction_rate_limiter(Arc::clone(&self.maintenance))
+            .compaction_capacity(Arc::clone(&self.capacity))
+    }
+
+    /// Open the deployment's own tree of `part`, its levels placed by
+    /// `routing`, or all on the primary endpoint without one, repaired in
+    /// place when its structure is damaged.
+    ///
+    /// # Errors
+    ///
+    /// The tree cannot be opened or repaired.
+    pub(super) fn open_system(
+        &self,
+        part: Partition,
+        routing: Option<&PartitionRouting>,
+    ) -> StorageResult<(lsm_tree::AnyTree, Option<OpenRepair>)> {
+        let id = TreeId::system(part);
+        let (tree, repair) = self
+            .shared(
+                self.config
+                    .to_tree_config_with_routing(id, Arc::clone(&self.seqno), routing),
+            )
+            .open_or_repair(self.repair_policy)?;
+        let repair = repair.map(|report| {
+            tracing::warn!(
+                partition = part.name(),
+                recovered = report.recovered,
+                salvaged = report.salvaged,
+                scope = ?report.wal_replay_scope(),
+                "partition tree structurally repaired at open"
+            );
+            OpenRepair {
+                tree: id,
+                replay_scope: report.wal_replay_scope(),
+                report,
+            }
+        });
+        Ok((tree, repair))
+    }
+
+    /// Load the per-level routing of every partition but the deployment's
+    /// records, or draw it up and persist it on the first open against this
+    /// endpoint set, and open the deployment's other trees into `trees` by
+    /// theirs; a namespace's take the same routing when its set opens.
+    /// Returns where each partition's flushes land: the endpoint of its
+    /// level 0. The Schema trees stay single-tier on the primary endpoint:
+    /// metadata is small and read first.
+    ///
+    /// # Errors
+    ///
+    /// A routing cannot be read or persisted, or a tree cannot be opened or
+    /// repaired.
+    pub(super) fn open_routed(
+        &mut self,
+        records: &lsm_tree::AnyTree,
+        trees: &mut HashMap<Partition, lsm_tree::AnyTree>,
+        repairs: &mut Vec<OpenRepair>,
+    ) -> StorageResult<HashMap<Partition, std::path::PathBuf>> {
+        let mut flush_landing: HashMap<Partition, std::path::PathBuf> = HashMap::new();
+        for part in [Partition::Deployment, Partition::Schema] {
+            flush_landing.insert(part, self.config.data_dir().to_path_buf());
+        }
+        for &part in Partition::all() {
+            if part == Partition::Deployment {
+                continue;
+            }
+            let routing = if part == Partition::Schema {
+                None
+            } else {
+                Some(super::load_or_init_partition_routing(
+                    records,
+                    &self.seqno,
+                    &self.config.endpoints,
+                    part,
+                    self.config.relocated,
+                )?)
+            };
+            if let Some(endpoint) = routing
+                .as_ref()
+                .and_then(|routing| routing.levels.get(&0))
+                .and_then(|id| self.config.endpoints.iter().find(|e| &e.id == id))
+            {
+                flush_landing.insert(part, endpoint.path.clone());
+            }
+            if part.is_deployment() {
+                let (tree, repair) = self.open_system(part, routing.as_ref())?;
+                repairs.extend(repair);
+                trees.insert(part, tree);
+            } else if let Some(routing) = routing {
+                self.routing.insert(part, routing);
+            }
+        }
+        Ok(flush_landing)
+    }
+
+    /// Open every namespace the catalog in `records` holds live, and every
+    /// one whose trees lie on disk: the journal's replay and the proof of
+    /// what the trees cover reach any of them, also while the catalog itself
+    /// is owed a rebuild. What is left of a dropped one goes to `reaper`.
+    ///
+    /// # Errors
+    ///
+    /// The catalog cannot be read, or a namespace's trees cannot be opened
+    /// or repaired.
+    pub(super) fn open_known_namespaces(
+        &self,
+        records: &lsm_tree::AnyTree,
+        reaper: &crate::engine::namespace_reaper::Reaper,
+        repairs: &mut Vec<OpenRepair>,
+    ) -> StorageResult<std::collections::BTreeMap<NamespaceId, SetTrees>> {
+        let (mut to_open, listed_all) = namespaces_on_disk(&self.config.endpoints);
+        for (id, record) in catalog_at(records, self.seqno.get())? {
+            if record.state == NamespaceState::Live {
+                to_open.insert(id);
+            } else if to_open.remove(&id) || !listed_all {
+                // What a dropped namespace's removal left, a crash or an open
+                // file in its way, is never opened and goes behind the open:
+                // nothing reads it again. A drop whose files are already gone
+                // leaves nothing to hand over, unless the listing could not
+                // tell.
+                reaper.remove_once_closed(id, Vec::new());
+            }
+        }
+        let mut sets = std::collections::BTreeMap::new();
+        for id in to_open {
+            let (set, repaired) = self.open_namespace(id, records)?;
+            repairs.extend(repaired);
+            sets.insert(id, set);
+        }
+        Ok(sets)
+    }
+
     /// Open namespace `namespace`'s trees, one per partition a namespace
     /// holds, creating those that do not exist yet, each repaired in place
     /// when its structure is damaged; the repairs come back for the open to
@@ -113,19 +253,14 @@ impl TreeOpener {
         let thresholds = self.config.backpressure.to_thresholds();
         for part in Scope::Namespace(namespace).partitions() {
             let tree_config = self
-                .tuning
-                .apply(self.config.to_tree_config_with_routing(
+                .shared(self.config.to_tree_config_with_routing(
                     TreeId::namespace(namespace, part),
                     Arc::clone(&self.seqno),
                     self.routing.get(&part),
                 ))
                 .data_block_compression_policy(
                     self.config.namespace_compression_policy(part, &storage)?,
-                )
-                .use_cache(Arc::clone(&self.cache))
-                .write_buffer_budget(Arc::clone(&self.write_buffer))
-                .compaction_rate_limiter(Arc::clone(&self.maintenance))
-                .compaction_capacity(Arc::clone(&self.capacity));
+                );
             let (tree, repair) = tree_config.open_or_repair(self.repair_policy)?;
             if let Some(report) = repair {
                 tracing::warn!(

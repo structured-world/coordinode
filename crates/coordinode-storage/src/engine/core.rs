@@ -1279,76 +1279,16 @@ impl Deployment {
             retention_window_to_us(std::time::Duration::from_secs(config.retention_window_secs)),
         );
 
-        // When built with `--features io-uring` on Linux and no explicit
-        // filesystem backend was configured, default every partition tree to a
-        // single shared io_uring ring. Falls back to StdFs if the running
-        // kernel lacks io_uring (pre-5.6 or restricted). An explicit
-        // `StorageConfig::with_fs` always wins. On non-Linux targets or without
-        // the feature this block does not exist and `config` is the argument
-        // unchanged (byte-identical to a build without io-uring).
-        #[cfg(all(target_os = "linux", feature = "io-uring"))]
-        let _io_uring_backing;
-        #[cfg(all(target_os = "linux", feature = "io-uring"))]
-        let config = if config.fs.is_none() {
-            match lsm_tree::fs::IoUringFs::new() {
-                Ok(fs) => {
-                    _io_uring_backing = config
-                        .clone()
-                        .with_fs(Arc::new(fs) as Arc<dyn lsm_tree::fs::Fs>);
-                    &_io_uring_backing
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        error = %e,
-                        "io-uring feature enabled but io_uring is unavailable; using StdFs"
-                    );
-                    config
-                }
-            }
-        } else {
-            config
-        };
-
-        // Every file the trees grow under an endpoint with a hard limit is
-        // charged to its footprint before it is written; the footprints start
-        // with what the endpoints already hold.
+        // The footprints start with what the endpoints already hold.
         let footprints = crate::engine::footprint::Footprints::open(&config.endpoints)
             .map_err(|e| StorageError::Io(format!("measure the endpoints' footprint: {e}")))?;
         // A store that does not fit its limit still opens; what it grows
         // while opening is bounded by the phase, held until this returns.
         let _opening = footprints.open_phase();
-        let _metered;
-        let config = if footprints.is_empty() {
-            config
-        } else {
-            let inner = config
-                .fs
-                .clone()
-                .unwrap_or_else(|| Arc::new(lsm_tree::fs::StdFs));
-            _metered = config
-                .clone()
-                .with_fs(Arc::new(crate::engine::metered_fs::MeteredFs::new(
-                    inner,
-                    footprints.clone(),
-                )) as Arc<dyn lsm_tree::fs::Fs>);
-            &_metered
-        };
-        // Every tree reads through one file system whose blocking reads are
-        // marked, so a statement run in place on an asynchronous worker steps
-        // aside where it would wait on a device.
-        let marked = {
-            let inner = config
-                .fs
-                .clone()
-                .unwrap_or_else(|| Arc::new(lsm_tree::fs::StdFs));
-            config
-                .clone()
-                .with_fs(
-                    Arc::new(crate::engine::blocking_fs::BlockingMarkedFs::new(inner))
-                        as Arc<dyn lsm_tree::fs::Fs>,
-                )
-        };
-        let config = &marked;
+        let config = config
+            .clone()
+            .with_fs(tree_filesystem(config.fs.as_ref(), &footprints));
+        let config = &config;
 
         // Shared block cache across all partition trees.
         let cache = Arc::new(lsm_tree::Cache::with_capacity_bytes(
@@ -1394,36 +1334,33 @@ impl Deployment {
         // One account of the room compactions in progress hold, for every
         // tree: they share the endpoints' volumes, so each reserves against
         // what the others still have to write rather than the same free bytes.
-        let capacity_pool = Arc::new(lsm_tree::CapacityPool::default());
+        let capacity = Arc::new(lsm_tree::CapacityPool::default());
         // One record of the devices' I/O schedulers and one scan read-ahead
         // limit for every tree, also those opened later.
         let tuning = Arc::new(namespace_open::TreeTuning::new(
             config.scan_read_ahead_bytes,
         ));
+        // Each live columnar table's write-pressure series, of every
+        // namespace.
+        let table_metrics = Arc::new(crate::engine::owned_metrics::TableMetrics::default());
+        let mut opener = namespace_open::TreeOpener {
+            config: config.clone(),
+            seqno: Arc::clone(&seqno),
+            cache: Arc::clone(&cache),
+            write_buffer: Arc::clone(&write_buffer),
+            maintenance: Arc::clone(&maintenance),
+            capacity,
+            tuning,
+            repair_policy,
+            // Filled in by pass 2.
+            routing: HashMap::new(),
+            #[cfg(feature = "columnar")]
+            table_metrics: Arc::clone(&table_metrics),
+        };
 
         // Pass 1: the deployment's records (single-tier, no routing).
-        let deployment_config = tuning
-            .apply(config.to_tree_config(TreeId::system(Partition::Deployment), Arc::clone(&seqno)))
-            .use_cache(Arc::clone(&cache))
-            .write_buffer_budget(Arc::clone(&write_buffer))
-            .compaction_rate_limiter(Arc::clone(&maintenance))
-            .compaction_capacity(Arc::clone(&capacity_pool));
         let (deployment_tree, deployment_repair) =
-            deployment_config.open_or_repair(repair_policy)?;
-        let deployment_repair = deployment_repair.map(|report| {
-            tracing::warn!(
-                partition = Partition::Deployment.name(),
-                recovered = report.recovered,
-                salvaged = report.salvaged,
-                scope = ?report.wal_replay_scope(),
-                "partition tree structurally repaired at open"
-            );
-            OpenRepair {
-                tree: TreeId::system(Partition::Deployment),
-                replay_scope: report.wal_replay_scope(),
-                report,
-            }
-        });
+            opener.open_system(Partition::Deployment, None)?;
         trees.insert(Partition::Deployment, deployment_tree.clone());
 
         // Restore seqno from the deployment's records BEFORE reading routing:
@@ -1434,15 +1371,7 @@ impl Deployment {
         // so a clock that restarts behind that compaction would otherwise
         // read below the floor and fail the open. Same seeding as the
         // whole-engine restore below, for the one tree read before it.
-        {
-            use lsm_tree::AbstractTree;
-            if let Some(max) = deployment_tree.get_highest_seqno() {
-                seqno.fetch_max(max + 1);
-            }
-            if let Some(first_servable) = deployment_tree.retention_floor().checked_add(1) {
-                seqno.fetch_max(first_servable);
-            }
-        }
+        raise_seqno_past(&seqno, std::iter::once(&deployment_tree));
         // Nothing reads the deployment's records as an answer until they are
         // proved; a rebuild the tree is owed runs once the journal is read.
         let settled = deployment_bootstrap::Bootstrap {
@@ -1456,10 +1385,7 @@ impl Deployment {
         }
         .settle()?;
         let deployment_verified = settled.verified;
-        let mut deployment_rebuild = settled.rebuild;
-        let mut deployment_rebuilt = false;
         {
-            use lsm_tree::AbstractTree;
             let head = deployment_tree
                 .get(crate::engine::closure_ledger::HEAD_KEY, seqno.get())
                 .map_err(|e| StorageError::Io(format!("schema get closed bound: {e}")))?;
@@ -1476,121 +1402,17 @@ impl Deployment {
             }
         }
 
-        // Pass 2: load/initialise routing for each other partition. The
-        // deployment's other trees open here with `level_routes` wired; a
-        // namespace's take the same routing when its set opens. The node
-        // partition's routing also places the columnar tables' levels.
-        // Where each partition's flushes land: the endpoint of its level 0.
-        // The Schema trees stay on the primary endpoint.
-        let mut flush_landing: HashMap<Partition, std::path::PathBuf> = HashMap::new();
-        for part in [Partition::Deployment, Partition::Schema] {
-            flush_landing.insert(part, config.data_dir().to_path_buf());
-        }
         // Intents live as files of the data directory itself: a store whose
         // directory is not one on disk (a memory filesystem) keeps none.
         let durable_intents = config.data_dir().is_dir();
-        let mut data_routing: HashMap<Partition, PartitionRouting> = HashMap::new();
-        for &part in Partition::all() {
-            if part == Partition::Deployment {
-                continue;
-            }
-            // A namespace's Schema tree stays single-tier, like the
-            // deployment's: metadata is small and read first.
-            let routing = if part == Partition::Schema {
-                None
-            } else {
-                Some(load_or_init_partition_routing(
-                    &deployment_tree,
-                    &seqno,
-                    &config.endpoints,
-                    part,
-                    config.relocated,
-                )?)
-            };
-            if let Some(endpoint) = routing
-                .as_ref()
-                .and_then(|routing| routing.levels.get(&0))
-                .and_then(|id| config.endpoints.iter().find(|e| &e.id == id))
-            {
-                flush_landing.insert(part, endpoint.path.clone());
-            }
-            if !part.is_deployment() {
-                if let Some(routing) = routing {
-                    data_routing.insert(part, routing);
-                }
-                continue;
-            }
-            let tree_config = tuning
-                .apply(config.to_tree_config_with_routing(
-                    TreeId::system(part),
-                    Arc::clone(&seqno),
-                    routing.as_ref(),
-                ))
-                .use_cache(Arc::clone(&cache))
-                .write_buffer_budget(Arc::clone(&write_buffer))
-                .compaction_rate_limiter(Arc::clone(&maintenance))
-                .compaction_capacity(Arc::clone(&capacity_pool));
-            let (tree, repair) = tree_config.open_or_repair(repair_policy)?;
-            if let Some(report) = repair {
-                tracing::warn!(
-                    partition = part.name(),
-                    recovered = report.recovered,
-                    salvaged = report.salvaged,
-                    scope = ?report.wal_replay_scope(),
-                    "partition tree structurally repaired at open"
-                );
-                open_repairs.push(OpenRepair {
-                    tree: TreeId::system(part),
-                    replay_scope: report.wal_replay_scope(),
-                    report,
-                });
-            }
-            trees.insert(part, tree);
-        }
-        // Each live columnar table's write-pressure series, of every
-        // namespace.
-        let table_metrics = Arc::new(crate::engine::owned_metrics::TableMetrics::default());
-        let opener = namespace_open::TreeOpener {
-            config: config.clone(),
-            seqno: Arc::clone(&seqno),
-            cache: Arc::clone(&cache),
-            write_buffer: Arc::clone(&write_buffer),
-            maintenance: Arc::clone(&maintenance),
-            capacity: Arc::clone(&capacity_pool),
-            tuning,
-            repair_policy,
-            routing: data_routing,
-            #[cfg(feature = "columnar")]
-            table_metrics: Arc::clone(&table_metrics),
-        };
-        // Every namespace the catalog holds live, and every one whose trees
-        // lie on disk, opens with the store: the journal's replay and the
-        // proof of what the trees cover below reach any of them, also while
-        // the catalog itself is owed a rebuild.
-        let mut namespace_sets: std::collections::BTreeMap<NamespaceId, SetTrees> =
-            std::collections::BTreeMap::new();
+        // Pass 2: the deployment's other trees, and every partition's routing.
+        let flush_landing = opener.open_routed(&deployment_tree, &mut trees, &mut open_repairs)?;
         let reaper = Arc::new(crate::engine::namespace_reaper::Reaper::start(
             config.endpoints.clone(),
             footprints.clone(),
         )?);
-        let (mut to_open, listed_all) = namespace_open::namespaces_on_disk(&config.endpoints);
-        for (id, record) in namespace_open::catalog_at(&deployment_tree, seqno.get())? {
-            if record.state == coordinode_core::namespace::NamespaceState::Live {
-                to_open.insert(id);
-            } else if to_open.remove(&id) || !listed_all {
-                // What a dropped namespace's removal left, a crash or an open
-                // file in its way, is never opened and goes behind the open:
-                // nothing reads it again. A drop whose files are already gone
-                // leaves nothing to hand over, unless the listing could not
-                // tell.
-                reaper.remove_once_closed(id, Vec::new());
-            }
-        }
-        for id in to_open {
-            let (set, repairs) = opener.open_namespace(id, &deployment_tree)?;
-            open_repairs.extend(repairs);
-            namespace_sets.insert(id, set);
-        }
+        let mut namespace_sets =
+            opener.open_known_namespaces(&deployment_tree, &reaper, &mut open_repairs)?;
 
         // Registrations a consumer registry recorded in an earlier run hold
         // history this engine cannot read the bounds of: their registry
@@ -1616,262 +1438,31 @@ impl Deployment {
         }
 
         // ── Embedded oplog journal: open + crash recovery ────────────────────
-        // Oracle-backed standalone engines journal every proposal to a RETAINED
-        // oplog. Each partition tree records, in-band, which journal indices it
-        // physically holds (`engine::coverage`); on open, entry i is replayed
-        // into partition p iff p's record lacks i, at seqno = entry.ts, with
-        // its marker. A commit's ts is its MVCC version, not its position on
-        // disk: a late-finalized commit can sit in a memtable behind a flushed
-        // newer one, so no seqno comparison can stand in for the record. The
-        // replay precedes the seqno restore below so the restored watermark
-        // covers the replayed entries.
-        //
-        // Columnar tables live outside the partition trees and their registry is
-        // built further below, so columnar ops are collected here and replayed
-        // in a second pass once the registry exists.
-        #[cfg(feature = "columnar")]
-        let mut columnar_replay: Vec<ColumnarReplay> = Vec::new();
-        let oplog = match journal_config {
-            Some(mut jcfg) => match config.select_oplog_endpoint(0) {
-                Ok(endpoint) => {
-                    jcfg.max_segment_bytes = crate::engine::footprint::journal_segment_bytes(
-                        endpoint.hard_limit_bytes,
-                        jcfg.max_segment_bytes,
-                    );
-                    // A store whose history is a group's log is refused
-                    // before its log is opened as a journal: an entry written
-                    // here would never reach the group.
-                    if let Some(evidence) = group_history_evidence(&endpoint.path, &trees)? {
-                        return Err(StorageError::GroupMemberStore {
-                            path: config.data_dir().display().to_string(),
-                            evidence,
-                        });
-                    }
-                    let dir = endpoint.path.join("oplog").join("0");
-                    let mut journal = EmbeddedOplog::open(
-                        &dir,
-                        0,
-                        &jcfg,
-                        Some(Arc::clone(&pending_commits)),
-                        footprints.clone(),
-                    )?;
-                    let entries = journal.read_all()?;
-                    // A rebuild owed already keeps its intent as it is: the
-                    // Schema tree's holds the records the rebuild puts back.
-                    let owed = read_rebuild_intents(config.data_dir())?.trees;
-                    let mut covered: HashMap<TreeId, TreeCoverage> = HashMap::new();
-                    for (&part, tree) in &trees {
-                        note_journal_coverage(
-                            TreeId::system(part),
-                            tree,
-                            &owed,
-                            config.data_dir(),
-                            &mut covered,
-                        )?;
-                    }
-                    for set in namespace_sets.values() {
-                        for (id, tree) in set.iter() {
-                            note_journal_coverage(
-                                id,
-                                tree,
-                                &owed,
-                                config.data_dir(),
-                                &mut covered,
-                            )?;
-                        }
-                    }
-                    // A tree without a coverage record is replayed every entry
-                    // that touches it. No entry's effect can be durable in it:
-                    // an entry's effects land in a tree in one batch with its
-                    // marker, so whatever made them durable made the marker (or
-                    // the base that folded it) durable too, and tables written
-                    // outside the journal carry no entry. The replay is exact
-                    // as long as the journal still holds every entry from the
-                    // first. A purge is preceded by a fold into every tree, so a
-                    // tree with no record behind a purged journal lost it (a
-                    // lost tree, a lost manifest), and part of its history.
-                    // The same holds for any index the journal no longer has:
-                    // a purged prefix or a segment lost from the middle. Every
-                    // tree must cover each such index itself, or the replay
-                    // would skip an entry it never received.
-                    //
-                    // A tree whose rebuild was cut short is left alone: its
-                    // record no longer says what it holds, and the repair that
-                    // follows rebuilds it from the checkpoint and this journal.
-                    let rebuilding = read_rebuild_intents(config.data_dir())?.trees;
-                    if !crate::engine::local_journal::holes_covered(
-                        &entries,
-                        journal.next_index(),
-                        &covered,
-                        |id: TreeId, _| rebuilding.contains(&id),
-                    ) {
-                        return Err(StorageError::CoverageUnprovable {
-                            path: dir.display().to_string(),
-                            entries: entries.len(),
-                        });
-                    }
-                    // An index a tree records as covered is never handed out
-                    // again, even when the segments that held it are gone.
-                    journal.advance_next_index(
-                        covered
-                            .values()
-                            .map(TreeCoverage::next_uncovered)
-                            .max()
-                            .unwrap_or(0),
-                    );
-                    // The deployment records' rebuild, before the replay:
-                    // every entry below this index is applied, as the
-                    // journal and every other tree say, and the rebuilt tree
-                    // holds them all. The replay below leaves the tree to it.
-                    if let Some(rebuild) = deployment_rebuild.take() {
-                        rebuild.run(deployment_bootstrap::RebuildInputs {
-                            config,
-                            records: crate::engine::local_journal::tree_of(
-                                &trees,
-                                Partition::Deployment,
-                            )?,
-                            repair: deployment_repair.as_ref(),
-                            seqno: &seqno,
-                            footprints: &footprints,
-                            repair_policy,
-                            entries: &entries,
-                            next: journal.next_index(),
-                        })?;
-                        deployment_rebuilt = true;
-                    }
-                    let mut replayed = 0usize;
-                    for entry in &entries {
-                        // Group the entry's data ops per tree so each tree
-                        // receives them as one batch at the entry's ts, with
-                        // the entry's marker last. DERIVED work is derived
-                        // first, from the whole entry: the data partition it
-                        // reads may already hold the entry.
-                        let ops = crate::oplog::convert::resolve_entry_ops(&entry.ops)?;
-                        let mut per_tree: HashMap<TreeId, Vec<&OplogOp>> = HashMap::new();
-                        // The namespace the rows after the last marker belong
-                        // to; `Some(None)` for one no longer live, whose rows
-                        // are left out as its apply leaves them out.
-                        let mut namespace: Option<Option<NamespaceId>> = None;
-                        for op in ops.iter() {
-                            if let OplogOp::Namespace { id } = op {
-                                let id = NamespaceId::from_raw(*id);
-                                // A namespace an earlier entry created opens
-                                // now: its record is replayed by then.
-                                if !namespace_sets.contains_key(&id)
-                                    && namespace_open::live_at(
-                                        &deployment_tree,
-                                        id,
-                                        lsm_tree::SeqNo::MAX,
-                                    )?
-                                {
-                                    let (set, repairs) =
-                                        opener.open_namespace(id, &deployment_tree)?;
-                                    open_repairs.extend(repairs);
-                                    for (tree_id, tree) in set.iter() {
-                                        note_journal_coverage(
-                                            tree_id,
-                                            tree,
-                                            &owed,
-                                            config.data_dir(),
-                                            &mut covered,
-                                        )?;
-                                    }
-                                    namespace_sets.insert(id, set);
-                                }
-                                namespace = Some(namespace_sets.contains_key(&id).then_some(id));
-                                continue;
-                            }
-                            #[cfg(feature = "columnar")]
-                            if let OplogOp::ColumnarInsert {
-                                table_id,
-                                key,
-                                value,
-                            } = op
-                            {
-                                // A row of a namespace dropped since is not
-                                // kept, as its apply would not keep it.
-                                if let Some(Some(namespace)) = namespace {
-                                    columnar_replay.push(ColumnarReplay {
-                                        namespace,
-                                        table_id: table_id.clone(),
-                                        key: key.clone(),
-                                        value: value.clone(),
-                                        ts: entry.ts,
-                                        index: entry.index,
-                                    });
-                                }
-                                continue;
-                            }
-                            let Some(part) = op_partition(op) else {
-                                continue;
-                            };
-                            let id = if part.is_deployment() {
-                                TreeId::system(part)
-                            } else {
-                                match namespace {
-                                    Some(Some(ns)) => TreeId::namespace(ns, part),
-                                    // A namespace dropped since: nothing of
-                                    // it is kept.
-                                    Some(None) => continue,
-                                    None => {
-                                        return Err(StorageError::Io(format!(
-                                            "journal entry {} writes the {} partition \
-                                             without naming its namespace",
-                                            entry.index,
-                                            part.name()
-                                        )));
-                                    }
-                                }
-                            };
-                            per_tree.entry(id).or_default().push(op);
-                        }
-                        for (id, ops) in &per_tree {
-                            let (tree, installations) = match id.scope {
-                                Scope::System => (trees.get(&id.part), None),
-                                Scope::Namespace(ns) => {
-                                    let set = namespace_sets.get(&ns);
-                                    (
-                                        set.and_then(|set| set.get(id.part)),
-                                        set.and_then(|set| set.installations_of(id.part)),
-                                    )
-                                }
-                            };
-                            let tree = tree.ok_or_else(|| StorageError::PartitionNotFound {
-                                name: id.name(),
-                            })?;
-                            let skip = rebuilding.contains(id)
-                                || covered.get(id).is_some_and(|c| c.contains(entry.index, 0));
-                            if !skip {
-                                apply_oplog_ops_at(
-                                    id.part,
-                                    tree,
-                                    installations,
-                                    ops,
-                                    entry.ts,
-                                    entry.index,
-                                    Domain::Journal,
-                                )?;
-                                replayed += ops.len();
-                            }
-                        }
-                    }
-                    // Not flushed here: the journal keeps every replayed entry,
-                    // and the markers the replay wrote are what a later crash
-                    // replays them again against, each once.
-                    if replayed > 0 {
-                        tracing::info!(
-                            replayed,
-                            "oplog: replayed un-flushed entries from journal on open"
-                        );
-                    }
-                    Some(journal)
-                }
-                // No oplog-eligible (Durable/Degraded) endpoint — in-memory /
-                // no-persistence config. Durability is best-effort; no journal.
-                Err(_) => None,
-            },
-            None => None,
+        // Before the seqno restore below, so the restored watermark covers the
+        // replayed entries.
+        let replayed = match journal_config {
+            Some(journal_config) => journal_replay::JournalReplay::new(
+                config,
+                &footprints,
+                &trees,
+                &opener,
+                &mut namespace_sets,
+                &mut open_repairs,
+            )?
+            .run(
+                journal_config,
+                &pending_commits,
+                settled.rebuild,
+                deployment_repair.as_ref(),
+            )?,
+            None => journal_replay::Replayed::default(),
         };
+        let journal_replay::Replayed {
+            journal: oplog,
+            deployment_rebuilt,
+            #[cfg(feature = "columnar")]
+                columnar: columnar_rows,
+        } = replayed;
         // A rebuilt deployment tree's repair is met; any other stays owed.
         if let Some(repair) = deployment_repair
             && !deployment_rebuilt
@@ -1880,105 +1471,31 @@ impl Deployment {
         }
 
         // ── Member-local journal: open + crash recovery ─────────────────────
-        // A store whose log is a consensus log keeps this member's own records
-        // in a journal of their own, replayed here, before anything reads them.
-        // A store with its own journal records them there instead; what an
-        // open without a journal left (an offline tool, never a member: those
-        // are refused above) is replayed too, and folded into the trees once
-        // the store is open (`drain_local_journal`).
-        let local_journal = match config.select_oplog_endpoint(0) {
-            Ok(endpoint) => {
-                let dir = crate::engine::local_journal::LocalJournal::dir(&endpoint.path);
-                if oplog.is_none() || dir.exists() {
-                    // The local records' trees: the deployment's and every
-                    // namespace's, each addressed by its own set.
-                    let mut system = SetTrees::new(Scope::System);
-                    for (&part, tree) in &trees {
-                        system.insert(part, tree.clone());
-                    }
-                    let sets: Vec<&SetTrees> = std::iter::once(&system)
-                        .chain(namespace_sets.values())
-                        .collect();
-                    Some(crate::engine::local_journal::LocalJournal::open(
-                        &dir,
-                        &OplogJournalConfig::from(config),
-                        crate::engine::local_journal::Targets::new(&sets),
-                        footprints.clone(),
-                    )?)
-                } else {
-                    None
-                }
-            }
-            // A store kept in memory has nothing to recover its records
-            // from; they live in its trees alone.
-            Err(_) => None,
-        };
-        // Every tree the open holds, for what is read of all of them alike.
-        let every_tree = || {
+        let local_journal = open_local_journal(
+            config,
+            oplog.is_some(),
+            &trees,
+            &namespace_sets,
+            &footprints,
+        )?;
+        // Restore the seqno counter so reads see all data written in a
+        // previous session.
+        raise_seqno_past(
+            &seqno,
             trees.values().chain(
                 namespace_sets
                     .values()
                     .flat_map(|set| set.iter().map(|(_, tree)| tree)),
-            )
-        };
+            ),
+        );
 
-        // Restore seqno counter to (max_persisted_seqno + 1) so reads see all
-        // data written in a previous session. seqno_filter uses strict <, so
-        // `get()` must be > the highest written seqno for those writes to be visible.
-        let max_persisted = every_tree()
-            .filter_map(|t| {
-                use lsm_tree::AbstractTree;
-                t.get_highest_seqno()
-            })
-            .max();
-        if let Some(max) = max_persisted {
-            seqno.fetch_max(max + 1);
-        }
-
-        // The data's highest seqno is not the whole story. A compaction that
-        // collected history records a retention floor and zeroes the seqnos of
-        // the rows it settled, so the highest seqno left in the tables can sit
-        // far below that floor. Reads at or below the floor are refused
-        // (`lsm_tree::Error::SnapshotBelowRetention`), so a counter seeded only
-        // from the data would reopen the engine unable to read itself. Seed
-        // above the floor as well.
-        let max_floor = every_tree()
-            .map(|t| {
-                use lsm_tree::AbstractTree;
-                t.retention_floor()
-            })
-            .max();
-        if let Some(floor) = max_floor {
-            // Checked, not clamped: `SeqNo::MAX` is the read-latest sentinel
-            // and never a real floor, but if it ever appeared there would be
-            // no servable seqno to seed and silently wrapping to 0 would seed
-            // the one value guaranteed to be refused.
-            if let Some(first_servable) = floor.checked_add(1) {
-                seqno.fetch_max(first_servable);
-            }
-        }
-
-        // A replacement cut short before its contents were complete is
-        // dropped, and a retired copy still holding entries is cleared, at
-        // seqnos above everything the store holds.
-        for set in namespace_sets.values() {
-            if let (Some(idx), Some(installations)) = (set.get(Partition::Idx), set.installations())
-            {
-                installations.settle(idx, seqno.next())?;
-            }
-        }
-        // A namespace the catalog marks dropping once its records are whole
-        // (a drop the replay brought back) is not served: its set closes and
-        // its trees go.
-        for (id, record) in namespace_open::catalog_at(&deployment_tree, lsm_tree::SeqNo::MAX)? {
-            if record.state != coordinode_core::namespace::NamespaceState::Live
-                && let Some(set) = namespace_sets.remove(&id)
-            {
-                // Its trees close and its directories go behind the open.
-                table_metrics.drop_namespace(id);
-                set.retire_on_drop(&reaper);
-            }
-        }
+        settle_namespaces(
+            &deployment_tree,
+            &seqno,
+            &mut namespace_sets,
+            &table_metrics,
+            &reaper,
+        )?;
 
         // No coverage base is written at open, and nothing is flushed for one:
         // a tree with no record is replayed exactly from a journal that holds
@@ -2019,27 +1536,7 @@ impl Deployment {
             .clone()
             .or_else(|| local_journal.as_ref().map(|local| Arc::clone(local.log())));
 
-        // Open tiered cache if configured. A layer under a capped endpoint is
-        // reserved first; one that does not fit leaves the cache off, which
-        // costs reads their cache and loses nothing.
-        let tiered_cache = if config.cache.is_enabled() {
-            match reserve_cache_layers(&config.cache, &footprints) {
-                Err(e) => {
-                    tracing::warn!(error = %e, "tiered cache does not fit a hard limit, continuing without");
-                    None
-                }
-                Ok(()) => match TieredCache::open(&config.cache) {
-                    Ok(cache) => Some(cache),
-                    Err(e) => {
-                        release_cache_layers(&config.cache, &footprints);
-                        tracing::warn!(error = %e, "tiered cache failed to open, continuing without");
-                        None
-                    }
-                },
-            }
-        } else {
-            None
-        };
+        let tiered_cache = open_tiered_cache(&config.cache, &footprints);
 
         // Start background flush manager. Its monitor sleeps until the write
         // path's trigger, a finished flush or a memtable's age wakes it; the
@@ -2075,8 +1572,6 @@ impl Deployment {
         };
         #[cfg(not(feature = "columnar"))]
         let table_source = || -> Option<crate::engine::flush::TableSource> { None };
-        #[cfg(not(feature = "columnar"))]
-        let _ = &capacity_pool;
         let flushed_tables = table_source();
         let table_landed = Arc::new(coordinode_core::txn::wake::Wake::default());
         // A consensus binding, read once the engine is built, sets it too.
@@ -2153,20 +1648,7 @@ impl Deployment {
             "storage engine opened"
         );
 
-        // The capacity tracker reports the footprints, which were measured
-        // from the endpoints at open: it starts from them, before the first
-        // scan tick.
-        let capacity_arc = {
-            let tracker = crate::engine::capacity::CapacityTracker::new(&config.endpoints);
-            for footprint in footprints.iter() {
-                if let Some(usage) = tracker.get(footprint.id()) {
-                    usage
-                        .used_bytes
-                        .store(footprint.charged(), std::sync::atomic::Ordering::Release);
-                }
-            }
-            Arc::new(tracker)
-        };
+        let capacity_arc = Arc::new(capacity_at_open(&config.endpoints, &footprints));
 
         // Spawn the background scanner. It samples every partition's
         // footprint on every deployment; the capacity report and cascade
@@ -2218,85 +1700,7 @@ impl Deployment {
         // replay the journalled columnar rows that did not reach an SST — the
         // mirror of the partition replay loop, routed to the table registry.
         #[cfg(feature = "columnar")]
-        {
-            use lsm_tree::AbstractTree;
-            let registries: HashMap<NamespaceId, Arc<crate::columnar::ColumnarTableRegistry>> =
-                sets.namespace_sets()
-                    .iter()
-                    .filter_map(|set| match (set.scope(), set.columnar()) {
-                        (Scope::Namespace(ns), Some(registry)) => Some((ns, Arc::clone(registry))),
-                        _ => None,
-                    })
-                    .collect();
-            for registry in registries.values() {
-                if let Some(max) = registry.max_highest_seqno() {
-                    seqno.fetch_max(max + 1);
-                }
-            }
-            // Each table's own coverage record decides, like a partition's. A
-            // table that is gone was dropped: its rows are not brought back,
-            // and a table created later under the same name starts its record
-            // past every entry journalled before it (`open_columnar_table`).
-            let mut covered: HashMap<(NamespaceId, String), TreeCoverage> = HashMap::new();
-            if let Some(coverage) = &coverage {
-                for (&ns, registry) in &registries {
-                    for table_id in registry.table_ids() {
-                        if let Some(tree) = registry.get(&table_id) {
-                            let c = TreeCoverage::read(&tree, Domain::Journal)?;
-                            // Markers already on disk are folded by the next
-                            // fold.
-                            for index in c.marked_indices() {
-                                coverage.note_table_marker(ns, &table_id, index);
-                            }
-                            covered.insert((ns, table_id), c);
-                        }
-                    }
-                }
-            }
-            let mut touched: std::collections::HashSet<(NamespaceId, String)> =
-                std::collections::HashSet::new();
-            let mut replayed = 0usize;
-            for ColumnarReplay {
-                namespace,
-                table_id,
-                key,
-                value,
-                ts,
-                index,
-            } in columnar_replay
-            {
-                let Some(registry) = registries.get(&namespace) else {
-                    continue;
-                };
-                let table = (namespace, table_id);
-                let (Some(tree), Some(c)) = (registry.get(&table.1), covered.get(&table)) else {
-                    continue;
-                };
-                if !c.contains(index, 0) {
-                    apply_columnar_row(&tree, key, value, ts, Some(index))?;
-                    if let Some(coverage) = &coverage {
-                        coverage.note_table_marker(namespace, &table.1, index);
-                    }
-                    touched.insert(table);
-                    replayed += 1;
-                }
-            }
-            for (namespace, table_id) in &touched {
-                if let Some(tree) = registries
-                    .get(namespace)
-                    .and_then(|registry| registry.get(table_id))
-                {
-                    tree.flush_active_memtable(0)?;
-                    tree.persist_flushes()?;
-                }
-            }
-            if replayed > 0 {
-                tracing::info!(
-                    replayed,
-                    "oplog: replayed un-flushed columnar rows from journal on open"
-                );
-            }
-        }
+        journal_replay::replay_columnar_rows(&sets, &seqno, coverage.as_ref(), columnar_rows)?;
 
         let fs: Arc<dyn lsm_tree::fs::Fs> = config
             .fs
@@ -12151,41 +11555,188 @@ fn republish(turn: &mut namespace_gates::Turn<'_>, set: Arc<SetTrees>) {
     }
 }
 
-/// Add tree `id`'s journal coverage record to `covered`. A tree whose
-/// record is damaged no longer says what it holds: like a rebuild cut
-/// short, it is left out (and so out of the replay) and owed a rebuild from
-/// the latest checkpoint, under an intent written unless `owed` holds one.
-///
-/// # Errors
-///
-/// The record cannot be read for another reason, or the intent cannot be
-/// written.
-fn note_journal_coverage(
-    id: TreeId,
-    tree: &lsm_tree::AnyTree,
-    owed: &[TreeId],
-    data_dir: &Path,
-    covered: &mut HashMap<TreeId, TreeCoverage>,
-) -> StorageResult<()> {
-    match TreeCoverage::read(tree, Domain::Journal) {
-        Ok(record) => {
-            covered.insert(id, record);
-            Ok(())
-        }
-        Err(e) if e.is_data_damage() => {
-            tracing::warn!(
-                tree = %id,
-                error = %e,
-                "a tree's journal coverage record is damaged; the tree is rebuilt from the \
-                 latest checkpoint"
-            );
-            if !owed.contains(&id) {
-                write_rebuild_intent(data_dir, RebuildTarget::Tree(id))?;
-            }
-            Ok(())
-        }
-        Err(e) => Err(e),
+/// The filesystem a store opens its trees on when none is configured: one
+/// io_uring ring for all of them in a Linux build with the `io-uring`
+/// feature, where the running kernel offers it (it does not before 5.6, or
+/// where it is restricted), the plain one otherwise.
+fn default_filesystem() -> Arc<dyn lsm_tree::fs::Fs> {
+    #[cfg(all(target_os = "linux", feature = "io-uring"))]
+    match lsm_tree::fs::IoUringFs::new() {
+        Ok(fs) => return Arc::new(fs),
+        Err(e) => tracing::warn!(
+            error = %e,
+            "io-uring feature enabled but io_uring is unavailable; using StdFs"
+        ),
     }
+    Arc::new(lsm_tree::fs::StdFs)
+}
+
+/// The filesystem every tree of a store opens on: `configured`, or the
+/// default one, with what the trees grow under an endpoint with a hard limit
+/// charged to its footprint before it is written. Its blocking reads are
+/// marked, so a statement run in place on an asynchronous worker steps aside
+/// where it would wait on a device.
+fn tree_filesystem(
+    configured: Option<&Arc<dyn lsm_tree::fs::Fs>>,
+    footprints: &crate::engine::footprint::Footprints,
+) -> Arc<dyn lsm_tree::fs::Fs> {
+    let fs = configured.cloned().unwrap_or_else(default_filesystem);
+    let fs: Arc<dyn lsm_tree::fs::Fs> = if footprints.is_empty() {
+        fs
+    } else {
+        Arc::new(crate::engine::metered_fs::MeteredFs::new(
+            fs,
+            footprints.clone(),
+        ))
+    };
+    Arc::new(crate::engine::blocking_fs::BlockingMarkedFs::new(fs))
+}
+
+/// Raise `seqno` so that reads at it see everything `trees` hold and none of
+/// them refuses it.
+///
+/// A read filters strictly below its seqno, so it has to be above the
+/// highest one written. That is not the whole story: a compaction that
+/// collected history records a retention floor and zeroes the seqnos of the
+/// rows it settled, so the highest seqno left in the tables can sit far
+/// below that floor, and reads at or below the floor are refused
+/// (`lsm_tree::Error::SnapshotBelowRetention`).
+fn raise_seqno_past<'t>(
+    seqno: &lsm_tree::SharedSequenceNumberGenerator,
+    trees: impl Iterator<Item = &'t lsm_tree::AnyTree>,
+) {
+    let mut highest: Option<lsm_tree::SeqNo> = None;
+    let mut floor: Option<lsm_tree::SeqNo> = None;
+    for tree in trees {
+        highest = highest.max(tree.get_highest_seqno());
+        floor = floor.max(Some(tree.retention_floor()));
+    }
+    if let Some(max) = highest {
+        seqno.fetch_max(max + 1);
+    }
+    // Checked, not clamped: `SeqNo::MAX` is the read-latest sentinel and
+    // never a real floor, but if it ever appeared there would be no servable
+    // seqno to seed, and wrapping to 0 would seed the one value guaranteed
+    // to be refused.
+    if let Some(first_servable) = floor.and_then(|floor| floor.checked_add(1)) {
+        seqno.fetch_max(first_servable);
+    }
+}
+
+/// Open and replay the member-local journal of a store at `config`, whose
+/// own journal is open when `journaled`; `None` for a store that has none.
+///
+/// A store whose log is a consensus log keeps this member's own records in a
+/// journal of their own, replayed here, before anything reads them. A store
+/// with its own journal records them there instead; what an open without a
+/// journal left (an offline tool, never a member: those are refused when the
+/// store's own journal opens) is replayed too, and folded into the trees once
+/// the store is open (`drain_local_journal`).
+fn open_local_journal(
+    config: &StorageConfig,
+    journaled: bool,
+    trees: &HashMap<Partition, lsm_tree::AnyTree>,
+    namespace_sets: &std::collections::BTreeMap<NamespaceId, SetTrees>,
+    footprints: &crate::engine::footprint::Footprints,
+) -> StorageResult<Option<crate::engine::local_journal::LocalJournal>> {
+    use crate::engine::local_journal::{LocalJournal, Targets};
+    // A store kept in memory has nothing to recover its records from; they
+    // live in its trees alone.
+    let Ok(endpoint) = config.select_oplog_endpoint(0) else {
+        return Ok(None);
+    };
+    let dir = LocalJournal::dir(&endpoint.path);
+    if journaled && !dir.exists() {
+        return Ok(None);
+    }
+    // The local records' trees: the deployment's and every namespace's, each
+    // addressed by its own set.
+    let mut system = SetTrees::new(Scope::System);
+    for (&part, tree) in trees {
+        system.insert(part, tree.clone());
+    }
+    let sets: Vec<&SetTrees> = std::iter::once(&system)
+        .chain(namespace_sets.values())
+        .collect();
+    LocalJournal::open(
+        &dir,
+        &OplogJournalConfig::from(config),
+        Targets::new(&sets),
+        footprints.clone(),
+    )
+    .map(Some)
+}
+
+/// Settle the namespaces open once every journal is replayed and `seqno` is
+/// above everything the store holds.
+///
+/// A replacement of an index installation cut short before its contents were
+/// complete is dropped, and a retired copy still holding entries is cleared.
+/// A namespace the catalog in `records` marks dropping (a drop the replay
+/// brought back) is not served: its set closes and its trees go.
+fn settle_namespaces(
+    records: &lsm_tree::AnyTree,
+    seqno: &lsm_tree::SharedSequenceNumberGenerator,
+    namespace_sets: &mut std::collections::BTreeMap<NamespaceId, SetTrees>,
+    table_metrics: &crate::engine::owned_metrics::TableMetrics,
+    reaper: &Arc<crate::engine::namespace_reaper::Reaper>,
+) -> StorageResult<()> {
+    for set in namespace_sets.values() {
+        if let (Some(idx), Some(installations)) = (set.get(Partition::Idx), set.installations()) {
+            installations.settle(idx, seqno.next())?;
+        }
+    }
+    for (id, record) in namespace_open::catalog_at(records, lsm_tree::SeqNo::MAX)? {
+        if record.state != coordinode_core::namespace::NamespaceState::Live
+            && let Some(set) = namespace_sets.remove(&id)
+        {
+            // Its trees close and its directories go behind the open.
+            table_metrics.drop_namespace(id);
+            set.retire_on_drop(reaper);
+        }
+    }
+    Ok(())
+}
+
+/// Open the tiered cache `cache` configures. A layer under a capped endpoint
+/// is reserved first; one that does not fit, or does not open, leaves the
+/// cache off, which costs reads their cache and loses nothing.
+fn open_tiered_cache(
+    cache: &crate::cache::config::TieredCacheConfig,
+    footprints: &crate::engine::footprint::Footprints,
+) -> Option<TieredCache> {
+    if !cache.is_enabled() {
+        return None;
+    }
+    if let Err(e) = reserve_cache_layers(cache, footprints) {
+        tracing::warn!(error = %e, "tiered cache does not fit a hard limit, continuing without");
+        return None;
+    }
+    match TieredCache::open(cache) {
+        Ok(cache) => Some(cache),
+        Err(e) => {
+            release_cache_layers(cache, footprints);
+            tracing::warn!(error = %e, "tiered cache failed to open, continuing without");
+            None
+        }
+    }
+}
+
+/// The capacity report of `endpoints`, starting from the footprints, which
+/// were measured from them at the open, before the first scan tick.
+fn capacity_at_open(
+    endpoints: &[EndpointConfig],
+    footprints: &crate::engine::footprint::Footprints,
+) -> crate::engine::capacity::CapacityTracker {
+    let tracker = crate::engine::capacity::CapacityTracker::new(endpoints);
+    for footprint in footprints.iter() {
+        if let Some(usage) = tracker.get(footprint.id()) {
+            usage
+                .used_bytes
+                .store(footprint.charged(), std::sync::atomic::Ordering::Release);
+        }
+    }
+    tracker
 }
 
 /// Publish each partition's footprint: the live version (in-window key
@@ -13905,18 +13456,6 @@ fn barriers_side_by_side<T: Sync>(
     })
 }
 
-/// A journalled `STORAGE COLUMNAR` row, held from the journal read until the
-/// table registry exists to replay it into.
-#[cfg(feature = "columnar")]
-struct ColumnarReplay {
-    namespace: NamespaceId,
-    table_id: String,
-    key: Vec<u8>,
-    value: Vec<u8>,
-    ts: u64,
-    index: u64,
-}
-
 /// Write one `STORAGE COLUMNAR` row at `seqno`, with the coverage marker of
 /// its journal entry `index` in the same lsm batch, so the table tree holds
 /// both or neither. Returns the bytes the write added and the memtable's size
@@ -13938,6 +13477,7 @@ fn apply_columnar_row(
 }
 
 mod deployment_bootstrap;
+mod journal_replay;
 mod namespace_gates;
 pub(crate) mod namespace_open;
 #[cfg(test)]
