@@ -5072,6 +5072,43 @@ impl StorageEngine {
         }
     }
 
+    /// [`Self::apply_repair_op`] for what `op` does inside `ranges`, each
+    /// `[start, end)`: a write of a key in none of them is left out, a range
+    /// delete is clipped to each.
+    fn apply_repair_op_within(
+        &self,
+        partition: Partition,
+        op: &OplogOp,
+        ranges: &[(Vec<u8>, Vec<u8>)],
+    ) -> StorageResult<()> {
+        match op {
+            OplogOp::Insert { key, .. }
+            | OplogOp::Delete { key, .. }
+            | OplogOp::Merge { key, .. } => {
+                if ranges.iter().any(|(start, end)| key >= start && key < end) {
+                    self.apply_repair_op(partition, op)?;
+                }
+                Ok(())
+            }
+            OplogOp::RemoveRange { start, end, .. } => {
+                for (lost_start, lost_end) in ranges {
+                    let s = start.max(lost_start);
+                    let e = end.min(lost_end);
+                    if s < e {
+                        self.remove_range(partition, s, e)?;
+                    }
+                }
+                Ok(())
+            }
+            OplogOp::Noop
+            | OplogOp::RaftEntry { .. }
+            | OplogOp::RaftTruncation { .. }
+            | OplogOp::ColumnarInsert { .. }
+            | OplogOp::Namespace { .. } => Ok(()),
+            OplogOp::Derive { .. } | OplogOp::Unit { .. } => Err(unresolved_unit()),
+        }
+    }
+
     /// Range-scoped WAL-replay-repair: rebuild ONLY the inclusive `[min, max]`
     /// key ranges of `partition` from a checkpoint plus oplog replay, leaving
     /// every SST outside those ranges untouched. Used after a lossy open-time
@@ -5129,12 +5166,6 @@ impl StorageEngine {
                 })
                 .collect(),
         };
-        let in_ranges = |key: &[u8]| {
-            ranges
-                .iter()
-                .any(|(start, end)| key >= &start[..] && key < &end[..])
-        };
-
         // 1. Open the checkpoint read-only and export the base rows inside
         //    each lost range, with the record of which journal entries the
         //    base holds. The checkpoint engine is dropped before the live
@@ -5195,32 +5226,7 @@ impl StorageEngine {
             replayed += 1;
             let ops = crate::oplog::convert::resolve_entry_ops(&entry.ops)?;
             for op in ops_of_tree(&ops, self.namespace(), partition) {
-                match op {
-                    OplogOp::Insert { key, .. }
-                    | OplogOp::Delete { key, .. }
-                    | OplogOp::Merge { key, .. } => {
-                        if in_ranges(key) {
-                            self.apply_repair_op(partition, op)?;
-                        }
-                    }
-                    OplogOp::RemoveRange { start, end, .. } => {
-                        for (lost_start, lost_end) in &ranges {
-                            let s = start.max(lost_start);
-                            let e = end.min(lost_end);
-                            if s < e {
-                                self.remove_range(partition, s, e)?;
-                            }
-                        }
-                    }
-                    OplogOp::Noop
-                    | OplogOp::RaftEntry { .. }
-                    | OplogOp::RaftTruncation { .. }
-                    | OplogOp::ColumnarInsert { .. }
-                    | OplogOp::Namespace { .. } => {}
-                    OplogOp::Derive { .. } | OplogOp::Unit { .. } => {
-                        return Err(unresolved_unit());
-                    }
-                }
+                self.apply_repair_op_within(partition, op, &ranges)?;
             }
         }
         self.finish_rebuild(repair)?;
@@ -6164,8 +6170,6 @@ impl Deployment {
         units: &mut Vec<crate::engine::change_feed::ChangeUnit>,
     ) -> Result<(), EntryOutcome> {
         use crate::oplog::OplogOpRef;
-        use coordinode_core::txn::operation::LogPosition;
-        use coordinode_core::txn::proposal::Mutation;
         let unsupported = |what: &str| {
             EntryOutcome::Failed(StorageError::ChangeFeedUnsupported {
                 reason: format!("entry {} carries {what}", entry.index),
@@ -6187,31 +6191,9 @@ impl Deployment {
                 | OplogOpRef::RaftEntry { .. }
                 | OplogOpRef::Namespace { .. } => continue,
             };
-            let position = LogPosition {
-                index: entry.index,
-                sub,
-            };
-            sub = sub.checked_add(1).ok_or_else(|| {
-                EntryOutcome::Failed(StorageError::Serialization(format!(
-                    "entry {} carries over 2^32 units",
-                    entry.index
-                )))
-            })?;
-            let (unit, expanded) = match coordinode_core::txn::frame::decode_proposal_rows(
-                frame,
-                &pool.decode_limits(),
-            ) {
-                Ok(decoded) => decoded,
-                Err(coordinode_core::txn::frame::FrameError::OverLimit { .. }) => {
-                    return Err(EntryOutcome::NoRoom);
-                }
-                Err(e) => return Err(EntryOutcome::Failed(e.into())),
-            };
-            let held = (unit.mutations.capacity() * core::mem::size_of::<Mutation>()) as u64
-                + expanded as u64;
-            if !pool.retain(held) {
-                return Err(EntryOutcome::NoRoom);
-            }
+            let position = next_unit(entry.index, &mut sub)?;
+            let (unit, expanded) = decode_unit_rows(frame, pool)?;
+            keep_decoded(&unit.mutations, expanded, pool)?;
             // Any unit may have taken no effect: a bound one refused, or a
             // repeat of a proposal applied before.
             let refused = crate::engine::operations::unit_skipped(self, position)
@@ -6219,30 +6201,13 @@ impl Deployment {
             // The unit's namespace, by its marker. A unit naming several
             // would mix their keys in one projection, which names no
             // namespace per event.
-            let mut namespace = None;
-            for m in &unit.mutations {
-                if let Mutation::Namespace(named) = m {
-                    match namespace {
-                        Some(known) if known != *named => {
-                            return Err(unsupported("a unit of several namespaces"));
-                        }
-                        _ => namespace = Some(*named),
-                    }
-                }
-            }
+            let namespace = namespace_named_by(&unit.mutations)
+                .map_err(|SeveralNamespaces| unsupported(SeveralNamespaces::WHAT))?;
             let mut mutations = unit.mutations;
             if refused {
                 mutations.clear();
             }
-            if units.len() == units.capacity() {
-                let more = units.capacity().max(4);
-                if !pool.grow(
-                    (more * core::mem::size_of::<crate::engine::change_feed::ChangeUnit>()) as u64,
-                ) {
-                    return Err(EntryOutcome::NoRoom);
-                }
-                units.reserve_exact(more);
-            }
+            grow_batch(units, pool)?;
             units.push(crate::engine::change_feed::ChangeUnit {
                 position,
                 commit_ts: unit.commit_ts.as_raw(),
@@ -6329,16 +6294,7 @@ impl Deployment {
             &mut Vec<U>,
         ) -> Result<(), EntryOutcome>,
     ) -> StorageResult<(u64, coordinode_core::budget::MemoryCharge<'b>)> {
-        use crate::engine::fixed_cut::EntryPool;
-        use crate::oplog::segment::{FRAME_CURSOR_BUFFER, FrameCursor, Peeked};
-        let mut charge = budget.empty_charge();
-        let mut next = from;
-        let mut taken = 0usize;
-        let stop = || coordinode_core::budget::BudgetStop::Memory {
-            requested: 0,
-            used: budget.memory_used(),
-            limit: budget.memory_limit(),
-        };
+        use crate::oplog::segment::{FRAME_CURSOR_BUFFER, FrameCursor};
         // A segment's read buffer, the one path a search holds, and a point
         // read of the deployment's records deciding a unit's operation
         // binding: a marker of an empty value under a short key.
@@ -6350,14 +6306,23 @@ impl Deployment {
         // Runs are bounded by the tree's levels: far below u64::MAX.
         let reader =
             FRAME_CURSOR_BUFFER as u64 + READER_PATH_ROOM + fixed + per_record_byte * marker;
+        let mut charge = budget.empty_charge();
         charge.grow(reader).map_err(StorageError::Budget)?;
-        'log: while next < until && taken < max_entries {
-            let at = next;
-            let (held_from, holding) = crate::oplog::tailer::segment_holding(dirs, next)?;
+        let mut read = LogRead {
+            budget,
+            charge,
+            reader,
+            next: from,
+            until,
+            taken: 0,
+            max_entries,
+        };
+        while read.wants_more() {
+            let at = read.next;
+            let (held_from, holding) = crate::oplog::tailer::segment_holding(dirs, at)?;
             let Some((_, path)) = holding else {
-                charge.shrink(reader);
                 return Err(StorageError::RetentionLost {
-                    requested: next,
+                    requested: at,
                     first_retained: held_from.unwrap_or(until),
                 });
             };
@@ -6370,103 +6335,17 @@ impl Deployment {
                 // Purged since it was found: whether the entry is gone is
                 // read from the log as it stands now.
                 Err(_) if !path.exists() => continue,
-                Err(e) => {
-                    charge.shrink(reader);
-                    return Err(e);
-                }
+                Err(e) => return Err(e),
             };
-            loop {
-                let (len, index, ops) = match frames.peek()? {
-                    Peeked::End => break,
-                    Peeked::Frame { len, index, ops } => (len, index, ops),
-                };
-                if index < next {
-                    frames.skip();
-                    continue;
-                }
-                if index > next || next >= until || taken >= max_entries {
-                    break;
-                }
-                // The entry's working memory, taken before anything of it is
-                // read: what the budget has left, its payload and its list
-                // of operations out of it first. What is not spent returns.
-                debug_assert!(budget.memory_used() <= budget.memory_limit());
-                // A budget refuses every reservation past its limit.
-                let room = budget.memory_limit() - budget.memory_used();
-                let envelope = ops
-                    .checked_mul(core::mem::size_of::<crate::oplog::OplogOpRef<'_>>() as u64)
-                    .and_then(|bytes| bytes.checked_add(len));
-                let Some(fixed) = envelope.filter(|fixed| *fixed <= room) else {
-                    if taken == 0 {
-                        charge.shrink(reader);
-                        return Err(StorageError::Budget(stop()));
-                    }
-                    break 'log;
-                };
-                if let Err(refused) = charge.grow(room) {
-                    // Taken by another part of the budget meanwhile.
-                    if taken == 0 {
-                        charge.shrink(reader);
-                        return Err(StorageError::Budget(refused));
-                    }
-                    break 'log;
-                }
-                let mut pool = EntryPool::new(room - fixed);
-                let start = units.len();
-                let outcome = match frames.read_payload()? {
-                    Some(payload) => match crate::oplog::OplogEntryRef::decode(&payload) {
-                        Ok(entry) if entry.index == index => units_of(&entry, &mut pool, units),
-                        _ => Err(EntryOutcome::Unreadable),
-                    },
-                    None => Err(EntryOutcome::Unreadable),
-                };
-                match outcome {
-                    Ok(()) => {
-                        // The payload and the operation list are gone; the
-                        // units and the room they grew the batch by stay.
-                        charge.shrink(room - pool.kept());
-                        next = index + 1;
-                        taken += 1;
-                    }
-                    Err(failed) => {
-                        units.truncate(start);
-                        // Only the batch's grown room stays.
-                        charge.shrink(room - pool.grown());
-                        match failed {
-                            EntryOutcome::NoRoom if taken == 0 => {
-                                charge.shrink(reader);
-                                return Err(StorageError::Budget(stop()));
-                            }
-                            EntryOutcome::NoRoom => break 'log,
-                            EntryOutcome::Unreadable => break,
-                            EntryOutcome::Failed(e) => {
-                                charge.shrink(reader);
-                                return Err(e);
-                            }
-                        }
-                    }
-                }
+            if !read.take_segment(&mut frames, units, &mut units_of)? {
+                break;
             }
-            if next == at {
-                charge.shrink(reader);
-                // The segment that should hold the next confirmed entry ends
-                // before it: purged meanwhile, or unreadable.
-                let (first, holding) = crate::oplog::tailer::segment_holding(dirs, next)?;
-                return Err(if holding.is_some() {
-                    StorageError::Io(format!(
-                        "the log holds entry {next}, below its confirmed end {until}, but it \
-                         cannot be read"
-                    ))
-                } else {
-                    StorageError::RetentionLost {
-                        requested: next,
-                        first_retained: first.unwrap_or(until),
-                    }
-                });
+            if read.next == at {
+                return Err(confirmed_entry_missing(dirs, at, until));
             }
         }
-        charge.shrink(reader);
-        Ok((next, charge))
+        read.charge.shrink(reader);
+        Ok((read.next, read.charge))
     }
 }
 
@@ -6801,8 +6680,6 @@ impl Deployment {
         units: &mut Vec<crate::engine::fixed_cut::CutUnit>,
     ) -> Result<(), EntryOutcome> {
         use crate::oplog::OplogOpRef;
-        use coordinode_core::txn::operation::LogPosition;
-        use coordinode_core::txn::proposal::Mutation;
         let scope = &cut.scope;
         let unsupported = |what: &str| {
             EntryOutcome::Failed(StorageError::CutUnsupported {
@@ -6815,90 +6692,28 @@ impl Deployment {
         for op in &entry.ops {
             let frame = match op {
                 OplogOpRef::Unit { frame } => *frame,
-                // A raw data op carries no commit timestamp of its own to
-                // decide against the view by: inside the scope it cannot be
-                // carried, outside it touches nothing handed over.
-                OplogOpRef::Insert { partition, key, .. }
-                | OplogOpRef::Delete { partition, key }
-                | OplogOpRef::Merge { partition, key, .. } => {
-                    match crate::placement::partition_from_wire_tag(*partition) {
-                        Some(p) if p != scope.partition() => continue,
-                        Some(_) if scope.names_other(raw_namespace) => continue,
-                        Some(_) if !scope.holds_key(key) => continue,
-                        _ => return Err(unsupported("a raw row write")),
-                    }
-                }
-                OplogOpRef::RemoveRange {
-                    partition,
-                    start,
-                    end,
-                } => match crate::placement::partition_from_wire_tag(*partition) {
-                    Some(p) if p != scope.partition() => continue,
-                    Some(_) if scope.names_other(raw_namespace) => continue,
-                    Some(_) if !scope.meets_range(start, end) => continue,
-                    _ => return Err(unsupported("a raw range delete")),
-                },
-                // Index entries: a row scope never holds the index partition.
-                // Columnar rows live in their tables' own trees, outside every
-                // partition.
-                OplogOpRef::Derive { .. } | OplogOpRef::ColumnarInsert { .. } => continue,
-                // Framing: a gap fill, a log truncation, and a group log entry's
-                // envelope, which holds its closing bound or a membership
-                // change; its proposals follow it as units.
-                OplogOpRef::Noop
-                | OplogOpRef::RaftTruncation { .. }
-                | OplogOpRef::RaftEntry { .. } => continue,
                 // Names the namespace of the raw ops after it, which carry
                 // none of their own.
                 OplogOpRef::Namespace { id } => {
-                    raw_namespace = Some(coordinode_core::namespace::NamespaceId::from_raw(*id));
+                    raw_namespace = Some(NamespaceId::from_raw(*id));
                     continue;
                 }
+                op => match raw_change_inside(scope, op, raw_namespace) {
+                    Some(change) => return Err(unsupported(change)),
+                    None => continue,
+                },
             };
-            let position = LogPosition {
-                index: entry.index,
-                sub,
-            };
-            sub = sub.checked_add(1).ok_or_else(|| {
-                EntryOutcome::Failed(StorageError::Serialization(format!(
-                    "entry {} carries over 2^32 units",
-                    entry.index
-                )))
-            })?;
+            let position = next_unit(entry.index, &mut sub)?;
             // A reader of rows: the unit's metadata commands and DERIVED work
             // are read to their ends and never built.
-            let (unit, expanded) = match coordinode_core::txn::frame::decode_proposal_rows(
-                frame,
-                &pool.decode_limits(),
-            ) {
-                Ok(decoded) => decoded,
-                Err(coordinode_core::txn::frame::FrameError::OverLimit { .. }) => {
-                    return Err(EntryOutcome::NoRoom);
-                }
-                Err(e) => return Err(EntryOutcome::Failed(e.into())),
-            };
+            let (unit, expanded) = decode_unit_rows(frame, pool)?;
             // A unit of another namespace holds nothing of the scope's.
-            let mut unit_namespace = None;
-            for m in &unit.mutations {
-                if let Mutation::Namespace(named) = m {
-                    match unit_namespace {
-                        Some(known) if known != *named => {
-                            return Err(unsupported("a unit of several namespaces"));
-                        }
-                        _ => unit_namespace = Some(*named),
-                    }
-                }
-            }
-            if !scope.holds_namespace(unit_namespace) {
+            let named = namespace_named_by(&unit.mutations)
+                .map_err(|SeveralNamespaces| unsupported(SeveralNamespaces::WHAT))?;
+            if !scope.holds_namespace(named) {
                 continue;
             }
-            // What the decoded unit holds: its operations, of the capacity
-            // decoded, and the bytes they own. Within the decode bounds.
-            let held = (unit.mutations.capacity() * core::mem::size_of::<Mutation>()) as u64
-                + expanded as u64;
-            if !pool.retain(held) {
-                return Err(EntryOutcome::NoRoom);
-            }
+            keep_decoded(&unit.mutations, expanded, pool)?;
             let commit_ts = unit.commit_ts.as_raw();
             // Any unit may have taken no effect: a bound one refused, or a
             // repeat of a proposal applied before.
@@ -6908,115 +6723,11 @@ impl Deployment {
             if refused {
                 mutations.clear();
             }
-            // The unit's events in the scope, numbered over its whole
-            // projection before the scope chooses its rows below.
-            // Only the events in the scope are built, each kept within the
-            // pool as it is handed over.
-            let mut events: Vec<crate::engine::change_feed::ChangeEvent> = Vec::new();
-            let mut no_room = false;
-            // The ordinal after the last event handed over: short of the
-            // unit's count when its working state ran out of room.
-            let mut through = 0u32;
-            let projection =
-                crate::engine::change_feed::project_within(&mutations, 0, pool, |event, pool| {
-                    use crate::engine::change_feed::Take;
-                    through = event.ordinal + 1;
-                    if !scope.holds_target(&event.target) {
-                        return Take::More;
-                    }
-                    // The list's room and the event's, kept with the unit,
-                    // taken before they are allocated.
-                    if events.len() == events.capacity() {
-                        let slot =
-                            core::mem::size_of::<crate::engine::change_feed::ChangeEvent>() as u64;
-                        let old = events.capacity();
-                        let new = old.max(2) * 2;
-                        if !pool.retain(new as u64 * slot) {
-                            no_room = true;
-                            return Take::Enough;
-                        }
-                        events.reserve_exact(new - events.len());
-                        pool.unretain(old as u64 * slot);
-                    }
-                    if !pool.retain(crate::engine::change_feed::event_heap_bytes(&event)) {
-                        no_room = true;
-                        return Take::Enough;
-                    }
-                    events.push(crate::engine::change_feed::owned_event(
-                        position,
-                        &event,
-                        crate::engine::change_feed::Delivery::Apply,
-                    ));
-                    Take::More
-                });
-            let events = match projection {
-                _ if no_room => return Err(EntryOutcome::NoRoom),
-                Ok(projected) if through < projected => return Err(EntryOutcome::NoRoom),
-                Ok(projected) => Some(crate::engine::fixed_cut::CutEvents { events, projected }),
-                Err(crate::engine::change_feed::ProjectStop::NoRoom) => {
-                    return Err(EntryOutcome::NoRoom);
-                }
-                // Rows without the context their meaning is read by: a
-                // consumer of rows applies them; one of events is told.
-                Err(crate::engine::change_feed::ProjectStop::Projection(_)) => None,
-            };
-            // Kept in place: no second list is built.
-            let mut no_room = false;
-            mutations.retain_mut(|m| match m {
-                Mutation::Put { partition, key, .. }
-                | Mutation::Delete { partition, key }
-                | Mutation::Merge { partition, key, .. } => scope.holds_row(*partition, key),
-                // Only the part inside the scope: the rest deletes rows the
-                // consumer does not hold. Bounds that change are copied once
-                // their room is taken from the pool: a clipped bound can be
-                // longer than the one it replaces.
-                Mutation::RemoveRange {
-                    partition,
-                    start,
-                    end,
-                } => {
-                    if !scope.holds_partition(*partition) {
-                        return false;
-                    }
-                    let Some((lo, hi)) = scope.clip_range(start, end) else {
-                        return false;
-                    };
-                    if (lo, hi) == (start.as_slice(), end.as_slice()) {
-                        return true;
-                    }
-                    if no_room || !pool.retain((lo.len() + hi.len()) as u64) {
-                        no_room = true;
-                        return false;
-                    }
-                    let (lo, hi) = (lo.to_vec(), hi.to_vec());
-                    *start = lo;
-                    *end = hi;
-                    true
-                }
-                // Its effects land in the schema partition, which no row
-                // scope is.
-                Mutation::Command(_) => false,
-                // Index entries, in the index partition.
-                Mutation::Derive(_) => false,
-                // Decides the unit, already read as `refused`.
-                Mutation::Operation(_) | Mutation::Actor(_) => false,
-                // What the rows mean, not a row: a copy of rows applies none.
-                Mutation::Effects(_) => false,
-                // Names the namespace of the rows after it: kept with them.
-                Mutation::Namespace(_) => true,
-            });
-            if no_room {
-                return Err(EntryOutcome::NoRoom);
-            }
-            if units.len() == units.capacity() {
-                let more = units.capacity().max(4);
-                if !pool
-                    .grow((more * core::mem::size_of::<crate::engine::fixed_cut::CutUnit>()) as u64)
-                {
-                    return Err(EntryOutcome::NoRoom);
-                }
-                units.reserve_exact(more);
-            }
+            // Numbered over the unit's whole projection, before the scope
+            // chooses its rows.
+            let events = events_inside(scope, position, &mutations, pool)?;
+            keep_rows_inside(scope, &mut mutations, pool)?;
+            grow_batch(units, pool)?;
             units.push(crate::engine::fixed_cut::CutUnit {
                 position,
                 commit_ts,
@@ -12903,6 +12614,396 @@ pub(crate) enum EntryOutcome {
     Unreadable,
     /// Reading it failed.
     Failed(StorageError),
+}
+
+/// The position of the next unit of entry `index`, `sub` counting them.
+fn next_unit(
+    index: u64,
+    sub: &mut u32,
+) -> Result<coordinode_core::txn::operation::LogPosition, EntryOutcome> {
+    let position = coordinode_core::txn::operation::LogPosition { index, sub: *sub };
+    *sub = sub.checked_add(1).ok_or_else(|| {
+        EntryOutcome::Failed(StorageError::Serialization(format!(
+            "entry {index} carries over 2^32 units"
+        )))
+    })?;
+    Ok(position)
+}
+
+/// The unit in `frame` as a reader of rows decodes it within what is left of
+/// `pool`, and the bytes its operations own.
+fn decode_unit_rows(
+    frame: &[u8],
+    pool: &crate::engine::fixed_cut::EntryPool,
+) -> Result<(coordinode_core::txn::proposal::RaftProposal, usize), EntryOutcome> {
+    use coordinode_core::txn::frame::{FrameError, decode_proposal_rows};
+    decode_proposal_rows(frame, &pool.decode_limits()).map_err(|e| match e {
+        FrameError::OverLimit { .. } => EntryOutcome::NoRoom,
+        e => EntryOutcome::Failed(e.into()),
+    })
+}
+
+/// Keep from `pool` what a decoded unit holds: its operations, of the
+/// capacity decoded, and the `expanded` bytes they own. Within the decode
+/// bounds.
+fn keep_decoded(
+    mutations: &Vec<Mutation>,
+    expanded: usize,
+    pool: &mut crate::engine::fixed_cut::EntryPool,
+) -> Result<(), EntryOutcome> {
+    let held = (mutations.capacity() * core::mem::size_of::<Mutation>()) as u64 + expanded as u64;
+    if pool.retain(held) {
+        Ok(())
+    } else {
+        Err(EntryOutcome::NoRoom)
+    }
+}
+
+/// A unit's markers name more than one namespace.
+struct SeveralNamespaces;
+
+impl SeveralNamespaces {
+    /// What an entry holding such a unit is refused for carrying.
+    const WHAT: &'static str = "a unit of several namespaces";
+}
+
+/// The namespace the markers of a unit's `mutations` name; `None` without
+/// one.
+fn namespace_named_by(mutations: &[Mutation]) -> Result<Option<NamespaceId>, SeveralNamespaces> {
+    let mut namespace = None;
+    for m in mutations {
+        if let Mutation::Namespace(named) = m {
+            match namespace {
+                Some(known) if known != *named => return Err(SeveralNamespaces),
+                _ => namespace = Some(*named),
+            }
+        }
+    }
+    Ok(namespace)
+}
+
+/// Make room in `units` for one more, taken from `pool` before it is
+/// allocated.
+fn grow_batch<U>(
+    units: &mut Vec<U>,
+    pool: &mut crate::engine::fixed_cut::EntryPool,
+) -> Result<(), EntryOutcome> {
+    if units.len() == units.capacity() {
+        let more = units.capacity().max(4);
+        if !pool.grow((more * core::mem::size_of::<U>()) as u64) {
+            return Err(EntryOutcome::NoRoom);
+        }
+        units.reserve_exact(more);
+    }
+    Ok(())
+}
+
+/// What the raw op `op`, of `namespace` as the marker before it names it,
+/// changes inside `scope`; `None` when it changes nothing there. A raw data
+/// op carries no commit timestamp of its own to decide against a cut's view
+/// by: inside the scope it cannot be carried, outside it touches nothing
+/// handed over.
+fn raw_change_inside(
+    scope: &crate::engine::fixed_cut::CutScope,
+    op: &crate::oplog::OplogOpRef<'_>,
+    namespace: Option<NamespaceId>,
+) -> Option<&'static str> {
+    use crate::oplog::OplogOpRef;
+    // Whether the partition of `tag` is the scope's; `None` for one this
+    // build does not know, which may be.
+    let of_scope = |tag: u8| {
+        crate::placement::partition_from_wire_tag(tag)
+            .map(|partition| partition == scope.partition() && !scope.names_other(namespace))
+    };
+    match op {
+        OplogOpRef::Insert { partition, key, .. }
+        | OplogOpRef::Delete { partition, key }
+        | OplogOpRef::Merge { partition, key, .. } => of_scope(*partition)
+            .is_none_or(|of_scope| of_scope && scope.holds_key(key))
+            .then_some("a raw row write"),
+        OplogOpRef::RemoveRange {
+            partition,
+            start,
+            end,
+        } => of_scope(*partition)
+            .is_none_or(|of_scope| of_scope && scope.meets_range(start, end))
+            .then_some("a raw range delete"),
+        // Index entries: a row scope never holds the index partition.
+        // Columnar rows live in their tables' own trees, outside every
+        // partition.
+        OplogOpRef::Derive { .. } | OplogOpRef::ColumnarInsert { .. } => None,
+        // Framing: a gap fill, a log truncation, and a group log entry's
+        // envelope, which holds its closing bound or a membership change;
+        // its proposals follow it as units.
+        OplogOpRef::Noop | OplogOpRef::RaftTruncation { .. } | OplogOpRef::RaftEntry { .. } => None,
+        // Read by the caller: a unit's rows carry their own timestamp, a
+        // marker names what `namespace` is.
+        OplogOpRef::Unit { .. } | OplogOpRef::Namespace { .. } => None,
+    }
+}
+
+/// The events of the unit at `position` inside `scope`, numbered over its
+/// whole projection. Only those are built, each kept within `pool` as it is
+/// handed over. `None` for rows without the context their meaning is read
+/// by: a consumer of rows applies them; one of events is told.
+fn events_inside(
+    scope: &crate::engine::fixed_cut::CutScope,
+    position: coordinode_core::txn::operation::LogPosition,
+    mutations: &[Mutation],
+    pool: &mut crate::engine::fixed_cut::EntryPool,
+) -> Result<Option<crate::engine::fixed_cut::CutEvents>, EntryOutcome> {
+    use crate::engine::change_feed::{
+        Delivery, ProjectStop, Take, event_heap_bytes, owned_event, project_within,
+    };
+    let mut events = Vec::new();
+    let mut no_room = false;
+    // The ordinal after the last event handed over: short of the unit's
+    // count when its working state ran out of room.
+    let mut through = 0u32;
+    let projection = project_within(mutations, 0, pool, |event, pool| {
+        through = event.ordinal + 1;
+        if !scope.holds_target(&event.target) {
+            return Take::More;
+        }
+        // The list's room and the event's, taken before they are allocated.
+        if !keep_event_slot(&mut events, pool) || !pool.retain(event_heap_bytes(&event)) {
+            no_room = true;
+            return Take::Enough;
+        }
+        events.push(owned_event(position, &event, Delivery::Apply));
+        Take::More
+    });
+    match projection {
+        _ if no_room => Err(EntryOutcome::NoRoom),
+        Ok(projected) if through < projected => Err(EntryOutcome::NoRoom),
+        Ok(projected) => Ok(Some(crate::engine::fixed_cut::CutEvents {
+            events,
+            projected,
+        })),
+        Err(ProjectStop::NoRoom) => Err(EntryOutcome::NoRoom),
+        Err(ProjectStop::Projection(_)) => Ok(None),
+    }
+}
+
+/// Make room in `events` for one more, kept from `pool` with the unit that
+/// holds them; `false` when it does not fit. Not
+/// [`grow_within`](crate::engine::change_feed::grow_within): that takes the
+/// memory of working state, which the pool does not count as kept.
+fn keep_event_slot(
+    events: &mut Vec<crate::engine::change_feed::ChangeEvent>,
+    pool: &mut crate::engine::fixed_cut::EntryPool,
+) -> bool {
+    if events.len() < events.capacity() {
+        return true;
+    }
+    let slot = core::mem::size_of::<crate::engine::change_feed::ChangeEvent>() as u64;
+    let old = events.capacity();
+    let new = old.max(2) * 2;
+    if !pool.retain(new as u64 * slot) {
+        return false;
+    }
+    events.reserve_exact(new - events.len());
+    pool.unretain(old as u64 * slot);
+    true
+}
+
+/// Leave in a unit's `mutations` only its rows inside `scope`, in place: no
+/// second list is built.
+fn keep_rows_inside(
+    scope: &crate::engine::fixed_cut::CutScope,
+    mutations: &mut Vec<Mutation>,
+    pool: &mut crate::engine::fixed_cut::EntryPool,
+) -> Result<(), EntryOutcome> {
+    let mut no_room = false;
+    mutations.retain_mut(|m| match m {
+        Mutation::Put { partition, key, .. }
+        | Mutation::Delete { partition, key }
+        | Mutation::Merge { partition, key, .. } => scope.holds_row(*partition, key),
+        // Only the part inside the scope: the rest deletes rows the
+        // consumer does not hold. Bounds that change are copied once their
+        // room is taken from the pool: a clipped bound can be longer than
+        // the one it replaces.
+        Mutation::RemoveRange {
+            partition,
+            start,
+            end,
+        } => {
+            if !scope.holds_partition(*partition) {
+                return false;
+            }
+            let Some((lo, hi)) = scope.clip_range(start, end) else {
+                return false;
+            };
+            if (lo, hi) == (start.as_slice(), end.as_slice()) {
+                return true;
+            }
+            if no_room || !pool.retain((lo.len() + hi.len()) as u64) {
+                no_room = true;
+                return false;
+            }
+            let (lo, hi) = (lo.to_vec(), hi.to_vec());
+            *start = lo;
+            *end = hi;
+            true
+        }
+        // Its effects land in the schema partition, which no row scope is.
+        Mutation::Command(_) => false,
+        // Index entries, in the index partition.
+        Mutation::Derive(_) => false,
+        // Decides the unit, already read as refused or not.
+        Mutation::Operation(_) | Mutation::Actor(_) => false,
+        // What the rows mean, not a row: a copy of rows applies none.
+        Mutation::Effects(_) => false,
+        // Names the namespace of the rows after it: kept with them.
+        Mutation::Namespace(_) => true,
+    });
+    if no_room {
+        Err(EntryOutcome::NoRoom)
+    } else {
+        Ok(())
+    }
+}
+
+/// A read of a log's entries within a budget: where it stands and what it
+/// may still take.
+struct LogRead<'b> {
+    budget: &'b coordinode_core::budget::QueryBudget,
+    /// What the units read so far keep, and `reader`.
+    charge: coordinode_core::budget::MemoryCharge<'b>,
+    /// What the reading itself holds, whatever it reads.
+    reader: u64,
+    /// The next entry to take, and the end of what is confirmed.
+    next: u64,
+    until: u64,
+    taken: usize,
+    max_entries: usize,
+}
+
+impl LogRead<'_> {
+    fn wants_more(&self) -> bool {
+        self.next < self.until && self.taken < self.max_entries
+    }
+
+    /// Take the entries `frames` holds from the next one on, up to the first
+    /// that cannot be read here. `false` when one no longer fits the budget:
+    /// a later read with more room takes it.
+    ///
+    /// # Errors
+    ///
+    /// [`StorageError::Budget`] when the read's first entry does not fit on
+    /// its own; a failure to read the segment or to turn an entry into units.
+    fn take_segment<U>(
+        &mut self,
+        frames: &mut crate::oplog::segment::FrameCursor,
+        units: &mut Vec<U>,
+        units_of: &mut impl FnMut(
+            &crate::oplog::OplogEntryRef<'_>,
+            &mut crate::engine::fixed_cut::EntryPool,
+            &mut Vec<U>,
+        ) -> Result<(), EntryOutcome>,
+    ) -> StorageResult<bool> {
+        use crate::oplog::segment::Peeked;
+        while let Peeked::Frame { len, index, ops } = frames.peek()? {
+            if index < self.next {
+                frames.skip();
+                continue;
+            }
+            if index > self.next || !self.wants_more() {
+                break;
+            }
+            match self.take_entry(frames, len, ops, units, units_of) {
+                Ok(()) => {
+                    self.next = index + 1;
+                    self.taken += 1;
+                }
+                Err(EntryOutcome::NoRoom) if self.taken > 0 => return Ok(false),
+                Err(EntryOutcome::NoRoom) => {
+                    self.charge.shrink(self.reader);
+                    return Err(StorageError::Budget(
+                        coordinode_core::budget::BudgetStop::Memory {
+                            requested: 0,
+                            used: self.budget.memory_used(),
+                            limit: self.budget.memory_limit(),
+                        },
+                    ));
+                }
+                Err(EntryOutcome::Unreadable) => break,
+                Err(EntryOutcome::Failed(e)) => return Err(e),
+            }
+        }
+        Ok(true)
+    }
+
+    /// Read the entry `frames` stands at, the next one, of `len` payload
+    /// bytes and `ops` operations, and append its units to `units`; on a
+    /// failure `units` holds none of it.
+    fn take_entry<U>(
+        &mut self,
+        frames: &mut crate::oplog::segment::FrameCursor,
+        len: u64,
+        ops: u64,
+        units: &mut Vec<U>,
+        units_of: &mut impl FnMut(
+            &crate::oplog::OplogEntryRef<'_>,
+            &mut crate::engine::fixed_cut::EntryPool,
+            &mut Vec<U>,
+        ) -> Result<(), EntryOutcome>,
+    ) -> Result<(), EntryOutcome> {
+        // The entry's working memory, taken before anything of it is read:
+        // what the budget has left, its payload and its list of operations
+        // out of it first. What is not spent returns.
+        debug_assert!(self.budget.memory_used() <= self.budget.memory_limit());
+        // A budget refuses every reservation past its limit.
+        let room = self.budget.memory_limit() - self.budget.memory_used();
+        let envelope = ops
+            .checked_mul(core::mem::size_of::<crate::oplog::OplogOpRef<'_>>() as u64)
+            .and_then(|bytes| bytes.checked_add(len))
+            .filter(|envelope| *envelope <= room)
+            .ok_or(EntryOutcome::NoRoom)?;
+        if let Err(refused) = self.charge.grow(room) {
+            // Taken by another part of the budget meanwhile.
+            return Err(if self.taken == 0 {
+                EntryOutcome::Failed(StorageError::Budget(refused))
+            } else {
+                EntryOutcome::NoRoom
+            });
+        }
+        let mut pool = crate::engine::fixed_cut::EntryPool::new(room - envelope);
+        let start = units.len();
+        let outcome = match frames.read_payload().map_err(EntryOutcome::Failed)? {
+            Some(payload) => match crate::oplog::OplogEntryRef::decode(&payload) {
+                Ok(entry) if entry.index == self.next => units_of(&entry, &mut pool, units),
+                _ => Err(EntryOutcome::Unreadable),
+            },
+            None => Err(EntryOutcome::Unreadable),
+        };
+        if outcome.is_ok() {
+            // The payload and the operation list are gone; the units and
+            // the room they grew the batch by stay.
+            self.charge.shrink(room - pool.kept());
+        } else {
+            units.truncate(start);
+            // Only the batch's grown room stays.
+            self.charge.shrink(room - pool.grown());
+        }
+        outcome
+    }
+}
+
+/// Why the entry `next`, below the confirmed end `until` of the log in
+/// `dirs`, was not read from the segment that should hold it: the segment
+/// ends before it, purged meanwhile, or unreadable.
+fn confirmed_entry_missing(dirs: &[PathBuf], next: u64, until: u64) -> StorageError {
+    match crate::oplog::tailer::segment_holding(dirs, next) {
+        Ok((_, Some(_))) => StorageError::Io(format!(
+            "the log holds entry {next}, below its confirmed end {until}, but it cannot be read"
+        )),
+        Ok((first, None)) => StorageError::RetentionLost {
+            requested: next,
+            first_retained: first.unwrap_or(until),
+        },
+        Err(e) => e,
+    }
 }
 
 /// The path of the segment a continuation read holds while it reads it: no
