@@ -239,16 +239,50 @@ fn run_cypher_with_params(
     interner: &mut FieldInterner,
     params: std::collections::HashMap<String, Value>,
 ) -> Vec<coordinode_query::executor::Row> {
-    use coordinode_query::cypher::parse;
-    use coordinode_query::executor::execute;
-    use coordinode_query::planner::build_logical_plan;
+    try_run_cypher_with_params(query, engine, interner, params)
+        .unwrap_or_else(|e| panic!("execute error: {e}"))
+}
 
+/// [`run_cypher_with_params`], keeping the failure of the execution.
+fn try_run_cypher_with_params(
+    query: &str,
+    engine: &StorageEngine,
+    interner: &mut FieldInterner,
+    params: std::collections::HashMap<String, Value>,
+) -> Result<Vec<coordinode_query::executor::Row>, coordinode_query::executor::ExecutionError> {
     let ast = parse(query).unwrap_or_else(|e| panic!("parse error: {e}"));
     let plan = build_logical_plan(&ast).unwrap_or_else(|e| panic!("plan error: {e}"));
     let allocator = NodeIdAllocator::resume_from(NodeId::from_raw(1000));
     let mut ctx = make_test_ctx(engine, interner, &allocator);
     ctx.params = params;
-    execute(&plan, &mut ctx).unwrap_or_else(|e| panic!("execute error: {e}"))
+    execute(&plan, &mut ctx)
+}
+
+/// `query` answers `i64::MAX` as `v` for `$x = i64::MIN + 1`, whose magnitude
+/// fits, and fails as an integer overflow for `$x = i64::MIN`, whose does
+/// not. The value is a parameter so that no literal of it is parsed.
+fn assert_refuses_the_magnitude_of_the_least_integer(query: &str) {
+    let fx = test_engine();
+    let mut interner = FieldInterner::new();
+    let mut run = |x: i64| {
+        let params = std::collections::HashMap::from([("x".to_string(), Value::Int(x))]);
+        try_run_cypher_with_params(query, &fx.engine, &mut interner, params)
+    };
+
+    let rows = run(i64::MIN + 1).unwrap_or_else(|e| panic!("execute error: {e}"));
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].get("v"), Some(&Value::Int(i64::MAX)));
+
+    let refused = run(i64::MIN);
+    assert!(
+        matches!(
+            refused,
+            Err(coordinode_query::executor::ExecutionError::Arithmetic(
+                coordinode_query::executor::eval::EvalError::LongOverflow
+            ))
+        ),
+        "expected an integer overflow, got {refused:?}"
+    );
 }
 
 /// Build the social graph:
@@ -2013,6 +2047,29 @@ fn query_parameter_in_where_clause() {
     assert!(
         names.contains(&&Value::String("Dave".into())),
         "Dave (age 40) should be in results"
+    );
+}
+
+/// `abs` of the least integer has no integer answer: it fails instead of
+/// answering the negative value it was given.
+#[test]
+fn abs_of_the_least_integer_is_an_overflow() {
+    assert_refuses_the_magnitude_of_the_least_integer("RETURN abs($x) AS v");
+}
+
+/// Neither has its negation.
+#[test]
+fn negating_the_least_integer_is_an_overflow() {
+    assert_refuses_the_magnitude_of_the_least_integer("RETURN -$x AS v");
+}
+
+/// An expression holding a subquery is evaluated by the walk that reaches
+/// storage, which negates on its own. The count is zero, so the operand is
+/// the parameter's value.
+#[test]
+fn negating_the_least_integer_beside_a_subquery_is_an_overflow() {
+    assert_refuses_the_magnitude_of_the_least_integer(
+        "RETURN -($x + COUNT { MATCH (m:Missing) }) AS v",
     );
 }
 
