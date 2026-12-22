@@ -607,6 +607,51 @@ fn run(chain: Chain, reached: &mut BTreeSet<(&'static str, &'static str)>) -> bo
     true
 }
 
+/// Hand `reaches` each operation a write can fail at: every kind, from its
+/// first occurrence to the first one `reaches` answers is never reached.
+fn each_reachable_point(mut reaches: impl FnMut(Point) -> bool) {
+    for op in FAULT_OPS {
+        for nth in 0.. {
+            if !reaches((op, nth)) {
+                break;
+            }
+        }
+    }
+}
+
+/// Run every chain that goes on from `base`, a chain run already that ends
+/// at its first write: each retry of it, and after each the next write
+/// failed at any operation it reaches.
+fn run_continuations(base: Chain, reached: &mut BTreeSet<(&'static str, &'static str)>) {
+    let mut retries = vec![None, Some(None)];
+    each_reachable_point(|point| {
+        let retry = Some(Some(point));
+        let is_reached = run(Chain { retry, ..base }, reached);
+        if is_reached {
+            retries.push(retry);
+        }
+        is_reached
+    });
+    for retry in retries {
+        // The chains ending at the retry already ran above (no retry is
+        // `base` itself), all but the retry that fails nothing.
+        if retry == Some(None) {
+            assert!(run(Chain { retry, ..base }, reached));
+        }
+        each_reachable_point(|point| {
+            let next = Some(point);
+            run(
+                Chain {
+                    retry,
+                    next,
+                    ..base
+                },
+                reached,
+            )
+        });
+    }
+}
+
 /// Every chain of a write failed at any reachable operation, its retry (in
 /// the same process, after a reopen without a power loss, or none) failed at
 /// any reachable operation or not at all, and the next write likewise,
@@ -624,58 +669,23 @@ fn a_crash_after_a_failed_write_and_its_retry_keeps_the_last_success() {
         .into_iter()
         .flat_map(|failure| (1..=3usize).map(move |before| (failure, before)))
     {
-        for reopen in [false, true] {
-            for reopen_again in [false, true] {
-                for op1 in FAULT_OPS {
-                    for k1 in 0.. {
-                        let base = Chain {
-                            failure,
-                            before,
-                            first: (op1, k1),
-                            reopen,
-                            retry: None,
-                            reopen_again,
-                            next: None,
-                        };
-                        if !run(base, &mut reached) {
-                            break;
-                        }
-                        let mut retries = vec![None, Some(None)];
-                        for op2 in FAULT_OPS {
-                            for k2 in 0.. {
-                                let retry = Some(Some((op2, k2)));
-                                if !run(Chain { retry, ..base }, &mut reached) {
-                                    break;
-                                }
-                                retries.push(retry);
-                            }
-                        }
-                        for retry in retries {
-                            // The chains ending at the retry already ran
-                            // above (no retry is `base` itself), all but
-                            // the retry that fails nothing.
-                            if retry == Some(None) {
-                                assert!(run(Chain { retry, ..base }, &mut reached));
-                            }
-                            for op3 in FAULT_OPS {
-                                for k3 in 0.. {
-                                    let next = Some((op3, k3));
-                                    if !run(
-                                        Chain {
-                                            retry,
-                                            next,
-                                            ..base
-                                        },
-                                        &mut reached,
-                                    ) {
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                    }
+        for (reopen, reopen_again) in [(false, false), (false, true), (true, false), (true, true)] {
+            each_reachable_point(|first| {
+                let base = Chain {
+                    failure,
+                    before,
+                    first,
+                    reopen,
+                    retry: None,
+                    reopen_again,
+                    next: None,
+                };
+                let is_reached = run(base, &mut reached);
+                if is_reached {
+                    run_continuations(base, &mut reached);
                 }
-            }
+                is_reached
+            });
         }
     }
     for at in ["first", "retry", "next"] {
