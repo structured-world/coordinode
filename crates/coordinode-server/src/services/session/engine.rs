@@ -23,7 +23,9 @@ use coordinode_core::txn::command::{ExpectedVersion, TransactionId};
 use coordinode_core::txn::operation::OperationDescriptor;
 use coordinode_core::txn::read_concern::Readiness;
 use coordinode_core::txn::transaction::CommitReceipt;
-use coordinode_embed::db::{CommitOptions, SessionSetting, StatementOptions, TransactionOptions};
+use coordinode_embed::db::{
+    CommitOptions, RollbackOptions, SessionSetting, StatementOptions, TransactionOptions,
+};
 use coordinode_embed::{Database, DatabaseError};
 use coordinode_query::advisor::source::{self, SourceContext, grpc_keys};
 use coordinode_query::executor::row::Row;
@@ -376,6 +378,7 @@ impl CursorEngine for DatabaseCursorEngine {
                 deadline,
                 cancel: Some(cancel.clone()),
                 for_update: transaction.for_update,
+                actor: Some(self.actor.clone()),
                 ..StatementOptions::default()
             };
             let rows = self
@@ -693,11 +696,11 @@ impl CursorEngine for DatabaseCursorEngine {
                 transaction,
                 &CommitOptions {
                     operation,
+                    actor: Some(&self.actor),
                     expect,
                     overlap_wait: wait.overlap,
                     deadline: left,
                     cancel: Some(wait.cancel),
-                    ..CommitOptions::default()
                 },
             )
             .map_err(engine_error)
@@ -914,6 +917,7 @@ impl DatabaseCursorEngine {
             .begin_transaction_as(
                 transaction,
                 &TransactionOptions {
+                    actor: Some(self.actor.clone()),
                     read_concern: start.read_concern,
                     write_concern: start.write_concern,
                     timeout_outcome: start.timeout_outcome,
@@ -922,7 +926,6 @@ impl DatabaseCursorEngine {
                     readiness: start.readiness,
                     deadline: until,
                     cancel: cancel.cloned(),
-                    ..TransactionOptions::trusted()
                 },
             )
             .map_err(engine_error)
@@ -944,7 +947,12 @@ impl DatabaseCursorEngine {
         }
         self.database()
             .read()
-            .rollback_transaction(transaction)
+            .rollback_transaction_with(
+                transaction,
+                &RollbackOptions {
+                    actor: Some(&self.actor),
+                },
+            )
             .map_err(engine_error)
     }
 }

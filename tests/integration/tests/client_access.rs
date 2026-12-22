@@ -496,6 +496,32 @@ async fn sw_starts_under_principals_through_the_official_client() {
             .await,
     );
 
+    // The leader holds the transactions its own sessions begin, and they act
+    // for the session's principal too: a reader's commits no write, and one
+    // in a namespace its principal holds no grant in serves nothing. Bug
+    // prevented: a transaction the leader held for its own client ran with
+    // full trust, while the same one entering through a follower was checked.
+    let mut tx = reader_on_leader.begin().await.expect("a transaction");
+    tx.execute("CREATE (:SwEvent {event_id: 'r-2'})")
+        .await
+        .expect("a write buffered in the transaction");
+    assert_access_refused(
+        "the reader commits a transaction",
+        tx.commit(CommitOptions::default()).await,
+    );
+    let mut stranger_on_leader = stand
+        .client(
+            port_of(leader),
+            &[],
+            "archive",
+            Credential::Certificate(&alice),
+        )
+        .await;
+    for statement in ["MATCH (n) RETURN n", "CREATE (:SwEvent {event_id: 'a-1'})"] {
+        let mut tx = stranger_on_leader.begin().await.expect("a transaction");
+        assert_access_refused(statement, tx.execute(statement).await);
+    }
+
     // The leader stops and another takes over.
     let stopped = members[leader_at].take().expect("the leader");
     let survivor = ports[if leader_at == 0 { 1 } else { 0 }];

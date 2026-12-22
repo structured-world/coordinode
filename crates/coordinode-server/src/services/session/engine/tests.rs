@@ -1243,6 +1243,172 @@ async fn a_transaction_continues_on_another_stream_after_the_first_closes() {
     assert_eq!(rows.len(), 2, "the transaction's write and the later one");
 }
 
+/// `database` with one `:Page` node, and a session on it acting as `subject`,
+/// which holds `role` on its namespace, or no right at all.
+fn session_of(
+    subject: &str,
+    role: Option<coordinode_embed::db::NamespaceRole>,
+) -> (Arc<RwLock<Database>>, Driver) {
+    use coordinode_core::txn::command::Principal;
+    use coordinode_embed::db::{AccessChange, GranteeName, PrincipalId};
+
+    let database = seeded_db(1);
+    if let Some(role) = role {
+        let grantee = PrincipalId::new(subject, "idp").expect("a valid principal");
+        database
+            .read()
+            .change_access(
+                &ActingContext::Trusted,
+                AccessChange::Grant {
+                    namespace: "default".into(),
+                    grantee: GranteeName::Principal(grantee),
+                    role,
+                },
+            )
+            .expect("grant");
+    }
+    let engine = DatabaseCursorEngine {
+        executor: StatementExecutor::new(Arc::clone(&database)),
+        actor: ActingContext::Principal(Principal {
+            subject: Arc::from(subject),
+            trust_scope: Arc::from("idp"),
+            namespace: Arc::from("default"),
+        }),
+    };
+    (database, Driver::open(engine))
+}
+
+/// Require `events` to be one access refusal.
+fn assert_access_refused(what: &str, events: &[SessionEvent]) {
+    use tonic_types::StatusExt;
+    let [SessionEvent::Error(failure)] = events else {
+        panic!("{what}: expected one refusal, got {events:?}");
+    };
+    assert_eq!(
+        failure.code,
+        coordinode_session::ErrorCode::PermissionDenied,
+        "{what}: {failure:?}"
+    );
+    let status = tonic::Status::with_details(
+        tonic::Code::PermissionDenied,
+        failure.message.clone(),
+        failure.details.clone().into(),
+    );
+    let info = status
+        .get_details_error_info()
+        .expect("a refusal carries ErrorInfo");
+    assert_eq!(info.reason, "ACCESS_REFUSED", "{what}");
+}
+
+/// The `k` of every `:Page` node, as the host reads it.
+fn pages(database: &RwLock<Database>) -> Vec<Option<Value>> {
+    database
+        .write()
+        .execute_cypher("MATCH (n:Page) RETURN n.k AS k ORDER BY k")
+        .expect("read")
+        .iter()
+        .map(|row| row.get("k").cloned())
+        .collect()
+}
+
+/// A transaction held where its session runs acts for the session's
+/// principal: with no right on the namespace, neither a read nor a write in
+/// it is served. Bug prevented: it ran with the host's full trust, so any
+/// authenticated principal read and wrote any namespace it named.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_transaction_of_a_principal_without_a_right_serves_nothing() {
+    let (database, mut session) = session_of("eve", None);
+    for query in [
+        "MATCH (n:Page) RETURN n.k",
+        "CREATE (n:Page {k: 7}) RETURN id(n) AS id",
+    ] {
+        let transaction = session.begin().await;
+        let answer = session.execute(query, Some(transaction), None).await;
+        assert_access_refused(query, &answer);
+        let committed = session.send(commit(transaction)).await;
+        assert!(
+            matches!(committed.as_slice(), [SessionEvent::Error(_)]),
+            "{query}: {committed:?}"
+        );
+    }
+    assert_eq!(pages(&database), [Some(Value::Int(0))]);
+}
+
+/// A reader's transaction reads, and its commit of a write is refused: the
+/// commit names the principal the transaction was begun for.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_readers_transaction_reads_and_commits_no_write() {
+    let (database, mut session) =
+        session_of("rita", Some(coordinode_embed::db::NamespaceRole::Reader));
+    let transaction = session.begin().await;
+    let read = session
+        .execute("MATCH (n:Page) RETURN n.k", Some(transaction), None)
+        .await;
+    assert_eq!(only_value(&read), Value::Int(0));
+    let wrote = session
+        .execute("CREATE (:Page {k: 7})", Some(transaction), None)
+        .await;
+    assert!(
+        matches!(wrote.last(), Some(SessionEvent::CursorEnd { .. })),
+        "{wrote:?}"
+    );
+    let committed = session.send(commit(transaction)).await;
+    assert_access_refused("the reader's commit", &committed);
+    assert_eq!(pages(&database), [Some(Value::Int(0))]);
+}
+
+/// A writer's transaction commits, and one rolled back has ended: every
+/// command of a transaction acts for the principal that began it. Bug
+/// prevented: a command acting for another found no such transaction, so a
+/// rollback left it open.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_writers_transactions_commit_and_roll_back() {
+    let (database, mut session) =
+        session_of("wanda", Some(coordinode_embed::db::NamespaceRole::Writer));
+    let kept = session.begin().await;
+    let wrote = session
+        .execute("CREATE (:Page {k: 7})", Some(kept), None)
+        .await;
+    assert!(
+        matches!(wrote.last(), Some(SessionEvent::CursorEnd { .. })),
+        "{wrote:?}"
+    );
+    let committed = session.send(commit(kept)).await;
+    assert!(
+        matches!(committed.as_slice(), [SessionEvent::Committed { .. }]),
+        "{committed:?}"
+    );
+
+    let dropped = session.begin().await;
+    let wrote = session
+        .execute("CREATE (:Page {k: 9})", Some(dropped), None)
+        .await;
+    assert!(
+        matches!(wrote.last(), Some(SessionEvent::CursorEnd { .. })),
+        "{wrote:?}"
+    );
+    let id = session.next_id;
+    session.next_id += 1;
+    session
+        .ops
+        .send((
+            id,
+            SessionOp::Rollback {
+                transaction: dropped,
+            },
+        ))
+        .await
+        .expect("send");
+    // A rollback is not answered: a commit after it finds the transaction
+    // ended.
+    let late = session.send(commit(dropped)).await;
+    assert!(
+        matches!(late.as_slice(), [SessionEvent::Error(_)]),
+        "{late:?}"
+    );
+    assert_eq!(pages(&database), [Some(Value::Int(0)), Some(Value::Int(7))]);
+}
+
 /// A transaction's statements pipelined on one stream, without waiting for
 /// answers, run in the order they were sent, and a commit sent with them
 /// commits after all of them.
