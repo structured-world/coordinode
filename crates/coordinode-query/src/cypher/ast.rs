@@ -1118,27 +1118,20 @@ impl Expr {
                     *self = Expr::Literal(value.clone());
                 }
             }
-            Expr::PropertyAccess { expr, .. } => expr.substitute_params(params),
+            Expr::PropertyAccess { expr, .. }
+            | Expr::UnaryOp { expr, .. }
+            | Expr::IsNull { expr, .. }
+            | Expr::IsTyped { expr, .. } => expr.substitute_params(params),
             Expr::BinaryOp { left, right, .. } => {
                 left.substitute_params(params);
                 right.substitute_params(params);
             }
-            Expr::UnaryOp { expr, .. } => expr.substitute_params(params),
-            Expr::FunctionCall { args, .. } => {
-                for arg in args {
-                    arg.substitute_params(params);
-                }
-            }
-            Expr::List(items) => {
+            Expr::FunctionCall { args: items, .. } | Expr::List(items) => {
                 for item in items {
                     item.substitute_params(params);
                 }
             }
-            Expr::MapLiteral(entries) => {
-                for (_, v) in entries {
-                    v.substitute_params(params);
-                }
-            }
+            Expr::MapLiteral(entries) => substitute_in_entries(entries, params),
             Expr::MapProjection { expr, items } => {
                 expr.substitute_params(params);
                 for item in items {
@@ -1151,8 +1144,6 @@ impl Expr {
                 expr.substitute_params(params);
                 list.substitute_params(params);
             }
-            Expr::IsNull { expr, .. } => expr.substitute_params(params),
-            Expr::IsTyped { expr, .. } => expr.substitute_params(params),
             Expr::StringMatch { expr, pattern, .. } => {
                 expr.substitute_params(params);
                 pattern.substitute_params(params);
@@ -1173,30 +1164,15 @@ impl Expr {
                     el.substitute_params(params);
                 }
             }
-            Expr::PatternPredicate(pattern) => {
-                for elem in &mut pattern.elements {
-                    if let PatternElement::Node(node) = elem {
-                        for (_, v) in &mut node.properties {
-                            v.substitute_params(params);
-                        }
-                    } else if let PatternElement::Relationship(rel) = elem {
-                        for (_, v) in &mut rel.properties {
-                            v.substitute_params(params);
-                        }
-                    }
-                }
-            }
+            Expr::PatternPredicate(pattern) => pattern.substitute_params(params),
             Expr::Subscript { expr, index } => {
                 expr.substitute_params(params);
                 index.substitute_params(params);
             }
             Expr::Slice { expr, start, end } => {
                 expr.substitute_params(params);
-                if let Some(s) = start {
-                    s.substitute_params(params);
-                }
-                if let Some(e) = end {
-                    e.substitute_params(params);
+                for bound in [start, end].into_iter().flatten() {
+                    bound.substitute_params(params);
                 }
             }
             Expr::Reduce {
@@ -1214,11 +1190,8 @@ impl Expr {
                 list, pred, map, ..
             } => {
                 list.substitute_params(params);
-                if let Some(p) = pred {
-                    p.substitute_params(params);
-                }
-                if let Some(m) = map {
-                    m.substitute_params(params);
+                for part in [pred, map].into_iter().flatten() {
+                    part.substitute_params(params);
                 }
             }
             Expr::PatternComprehension {
@@ -1226,70 +1199,50 @@ impl Expr {
                 where_clause,
                 map,
             } => {
-                for elem in &mut pattern.elements {
-                    match elem {
-                        PatternElement::Node(node) => {
-                            for (_, v) in &mut node.properties {
-                                v.substitute_params(params);
-                            }
-                        }
-                        PatternElement::Relationship(rel) => {
-                            for (_, v) in &mut rel.properties {
-                                v.substitute_params(params);
-                            }
-                        }
-                    }
-                }
+                pattern.substitute_params(params);
                 if let Some(w) = where_clause {
                     w.substitute_params(params);
                 }
                 map.substitute_params(params);
             }
-            Expr::ExistsSubquery(mc) | Expr::CountSubquery(mc) => {
-                for pattern in &mut mc.patterns {
-                    for elem in &mut pattern.elements {
-                        match elem {
-                            PatternElement::Node(node) => {
-                                for (_, v) in &mut node.properties {
-                                    v.substitute_params(params);
-                                }
-                            }
-                            PatternElement::Relationship(rel) => {
-                                for (_, v) in &mut rel.properties {
-                                    v.substitute_params(params);
-                                }
-                            }
-                        }
-                    }
-                }
-                if let Some(w) = &mut mc.where_clause {
-                    w.substitute_params(params);
-                }
-            }
+            Expr::ExistsSubquery(mc) | Expr::CountSubquery(mc) => mc.substitute_params(params),
             Expr::CollectSubquery { match_clause, expr } => {
-                for pattern in &mut match_clause.patterns {
-                    for elem in &mut pattern.elements {
-                        match elem {
-                            PatternElement::Node(node) => {
-                                for (_, v) in &mut node.properties {
-                                    v.substitute_params(params);
-                                }
-                            }
-                            PatternElement::Relationship(rel) => {
-                                for (_, v) in &mut rel.properties {
-                                    v.substitute_params(params);
-                                }
-                            }
-                        }
-                    }
-                }
-                if let Some(w) = &mut match_clause.where_clause {
-                    w.substitute_params(params);
-                }
+                match_clause.substitute_params(params);
                 expr.substitute_params(params);
             }
             Expr::Literal(_) | Expr::Variable(_) | Expr::Star => {}
         }
+    }
+}
+
+impl Pattern {
+    /// [`Expr::substitute_params`] in the properties the pattern's nodes and
+    /// relationships name.
+    fn substitute_params(&mut self, params: &HashMap<String, Value>) {
+        for element in &mut self.elements {
+            let (PatternElement::Node(NodePattern { properties, .. })
+            | PatternElement::Relationship(RelationshipPattern { properties, .. })) = element;
+            substitute_in_entries(properties, params);
+        }
+    }
+}
+
+impl MatchClause {
+    /// [`Expr::substitute_params`] in the clause's patterns and filter.
+    fn substitute_params(&mut self, params: &HashMap<String, Value>) {
+        for pattern in &mut self.patterns {
+            pattern.substitute_params(params);
+        }
+        if let Some(filter) = &mut self.where_clause {
+            filter.substitute_params(params);
+        }
+    }
+}
+
+/// [`Expr::substitute_params`] in the values of a map's entries.
+fn substitute_in_entries(entries: &mut [(String, Expr)], params: &HashMap<String, Value>) {
+    for (_, value) in entries {
+        value.substitute_params(params);
     }
 }
 

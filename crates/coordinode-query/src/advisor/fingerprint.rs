@@ -7,8 +7,9 @@
 use sha2::{Digest, Sha256};
 
 use crate::cypher::ast::{
-    BinaryOperator, Clause, Direction, Expr, ListPredicateKind, MapProjectionItem, Pattern,
-    PatternElement, Query, RemoveItem, ReturnItem, SetItem, StringOp, UnaryOperator,
+    BinaryOperator, Clause, Direction, EdgePropertyDecl, Expr, ListPredicateKind,
+    MapProjectionItem, NodePattern, Pattern, PatternElement, Query, RelationshipPattern,
+    RemoveItem, ReturnItem, SetItem, StringOp, UnaryOperator,
 };
 
 /// Normalize an AST query into a canonical string with literals replaced by `$`.
@@ -44,12 +45,85 @@ pub fn normalize_and_fingerprint(query: &Query) -> (String, u64) {
 // --- AST → canonical string writers ---
 
 fn write_query(buf: &mut String, query: &Query) {
-    for (i, clause) in query.clauses.iter().enumerate() {
+    write_joined(buf, &query.clauses, " ", write_clause);
+}
+
+/// Each of `items` as `write` writes it, `separator` between them.
+fn write_joined<T>(
+    buf: &mut String,
+    items: &[T],
+    separator: &str,
+    mut write: impl FnMut(&mut String, &T),
+) {
+    for (i, item) in items.iter().enumerate() {
         if i > 0 {
-            buf.push(' ');
+            buf.push_str(separator);
         }
-        write_clause(buf, clause);
+        write(buf, item);
     }
+}
+
+/// `text` when the statement has what it names.
+fn write_if(buf: &mut String, present: bool, text: &str) {
+    if present {
+        buf.push_str(text);
+    }
+}
+
+/// `keyword` and `expr` when the statement has the expression.
+fn write_optional_expr(buf: &mut String, keyword: &str, expr: Option<&Expr>) {
+    if let Some(expr) = expr {
+        buf.push_str(keyword);
+        write_expr(buf, expr);
+    }
+}
+
+/// `variable.a.b` for the path `[a, b]`.
+fn write_path(buf: &mut String, variable: &str, path: &[String]) {
+    buf.push_str(variable);
+    for segment in path {
+        buf.push('.');
+        buf.push_str(segment);
+    }
+}
+
+/// `keyword` and the actions it introduces, when there are any.
+fn write_set_actions(buf: &mut String, keyword: &str, items: &[SetItem]) {
+    if !items.is_empty() {
+        buf.push_str(keyword);
+        write_set_items(buf, items);
+    }
+}
+
+/// `<statement><name>`: a statement that is told apart by the name it gives.
+fn write_named(buf: &mut String, statement: &str, name: &str) {
+    buf.push_str(statement);
+    buf.push_str(name);
+}
+
+/// `<statement><name> ON :<label>(<properties>)`.
+fn write_index(buf: &mut String, statement: &str, name: &str, label: &str, properties: &str) {
+    write_named(buf, statement, name);
+    write_named(buf, " ON :", label);
+    buf.push('(');
+    buf.push_str(properties);
+    buf.push(')');
+}
+
+/// ` WITH (<name>:<type>[ NOT NULL], ...)` of a type that declares
+/// properties.
+fn write_property_declarations(buf: &mut String, properties: &[EdgePropertyDecl]) {
+    if properties.is_empty() {
+        return;
+    }
+    buf.push_str(" WITH (");
+    write_joined(buf, properties, ", ", |buf, p| {
+        buf.push_str(&p.name);
+        buf.push(':');
+        buf.push_str(&p.type_name);
+        write_if(buf, p.not_null, " NOT NULL");
+    });
+    buf.push(')');
 }
 
 fn write_clause(buf: &mut String, clause: &Clause) {
@@ -57,18 +131,12 @@ fn write_clause(buf: &mut String, clause: &Clause) {
         Clause::Match(m) => {
             buf.push_str("MATCH ");
             write_patterns(buf, &m.patterns);
-            if let Some(ref w) = m.where_clause {
-                buf.push_str(" WHERE ");
-                write_expr(buf, w);
-            }
+            write_optional_expr(buf, " WHERE ", m.where_clause.as_ref());
         }
         Clause::OptionalMatch(m) => {
             buf.push_str("OPTIONAL MATCH ");
             write_patterns(buf, &m.patterns);
-            if let Some(ref w) = m.where_clause {
-                buf.push_str(" WHERE ");
-                write_expr(buf, w);
-            }
+            write_optional_expr(buf, " WHERE ", m.where_clause.as_ref());
         }
         Clause::Where(expr) => {
             buf.push_str("WHERE ");
@@ -76,21 +144,14 @@ fn write_clause(buf: &mut String, clause: &Clause) {
         }
         Clause::Return(ret) => {
             buf.push_str("RETURN ");
-            if ret.distinct {
-                buf.push_str("DISTINCT ");
-            }
+            write_if(buf, ret.distinct, "DISTINCT ");
             write_return_items(buf, &ret.items);
         }
         Clause::With(with) => {
             buf.push_str("WITH ");
-            if with.distinct {
-                buf.push_str("DISTINCT ");
-            }
+            write_if(buf, with.distinct, "DISTINCT ");
             write_return_items(buf, &with.items);
-            if let Some(ref w) = with.where_clause {
-                buf.push_str(" WHERE ");
-                write_expr(buf, w);
-            }
+            write_optional_expr(buf, " WHERE ", with.where_clause.as_ref());
         }
         Clause::Unwind(u) => {
             buf.push_str("UNWIND ");
@@ -100,15 +161,10 @@ fn write_clause(buf: &mut String, clause: &Clause) {
         }
         Clause::OrderBy(items) => {
             buf.push_str("ORDER BY ");
-            for (i, item) in items.iter().enumerate() {
-                if i > 0 {
-                    buf.push_str(", ");
-                }
+            write_joined(buf, items, ", ", |buf, item| {
                 write_expr(buf, &item.expr);
-                if !item.ascending {
-                    buf.push_str(" DESC");
-                }
-            }
+                write_if(buf, !item.ascending, " DESC");
+            });
         }
         Clause::Skip(expr) => {
             buf.push_str("SKIP ");
@@ -129,62 +185,34 @@ fn write_clause(buf: &mut String, clause: &Clause) {
         Clause::Merge(m) => {
             buf.push_str("MERGE ");
             write_pattern(buf, &m.pattern);
-            if !m.on_match.is_empty() {
-                buf.push_str(" ON MATCH SET ");
-                write_set_items(buf, &m.on_match);
-            }
-            if !m.on_create.is_empty() {
-                buf.push_str(" ON CREATE SET ");
-                write_set_items(buf, &m.on_create);
-            }
+            write_set_actions(buf, " ON MATCH SET ", &m.on_match);
+            write_set_actions(buf, " ON CREATE SET ", &m.on_create);
         }
         Clause::MergeMany(m) => {
             buf.push_str("MERGE ALL ");
             write_pattern(buf, &m.pattern);
-            if !m.on_match.is_empty() {
-                buf.push_str(" ON MATCH SET ");
-                write_set_items(buf, &m.on_match);
-            }
-            if !m.on_create.is_empty() {
-                buf.push_str(" ON CREATE SET ");
-                write_set_items(buf, &m.on_create);
-            }
+            write_set_actions(buf, " ON MATCH SET ", &m.on_match);
+            write_set_actions(buf, " ON CREATE SET ", &m.on_create);
         }
         Clause::Upsert(u) => {
             buf.push_str("UPSERT ");
             write_pattern(buf, &u.pattern);
-            if !u.on_match.is_empty() {
-                buf.push_str(" ON MATCH SET ");
-                write_set_items(buf, &u.on_match);
-            }
+            write_set_actions(buf, " ON MATCH SET ", &u.on_match);
             if !u.on_create.is_empty() {
                 buf.push_str(" ON CREATE CREATE ");
                 write_patterns(buf, &u.on_create);
             }
         }
         Clause::Delete(d) => {
-            if d.detach {
-                buf.push_str("DETACH ");
-            }
+            write_if(buf, d.detach, "DETACH ");
             buf.push_str("DELETE ");
-            for (i, expr) in d.exprs.iter().enumerate() {
-                if i > 0 {
-                    buf.push_str(", ");
-                }
-                write_expr(buf, expr);
-            }
+            write_joined(buf, &d.exprs, ", ", write_expr);
         }
         Clause::DetachDocument(dd) => {
             buf.push_str("DETACH DOCUMENT ");
-            buf.push_str(&dd.source_variable);
-            for seg in &dd.property_path {
-                buf.push('.');
-                buf.push_str(seg);
-            }
+            write_path(buf, &dd.source_variable, &dd.property_path);
             buf.push_str(" AS ...");
-            if dd.transfer.is_some() {
-                buf.push_str(" TRANSFER EDGES");
-            }
+            write_if(buf, dd.transfer.is_some(), " TRANSFER EDGES");
         }
         Clause::AttachDocument(ad) => {
             buf.push_str("ATTACH (");
@@ -194,45 +222,18 @@ fn write_clause(buf: &mut String, clause: &Clause) {
             buf.push_str("]->(");
             buf.push_str(&ad.target_variable);
             buf.push_str(") INTO ");
-            buf.push_str(&ad.target_property_variable);
-            for seg in &ad.target_property_path {
-                buf.push('.');
-                buf.push_str(seg);
-            }
-            if ad.transfer.is_some() {
-                buf.push_str(" TRANSFER EDGES");
-            }
-            if ad.on_conflict_replace {
-                buf.push_str(" ON CONFLICT REPLACE");
-            }
-            if ad.on_remaining_fail {
-                buf.push_str(" ON REMAINING FAIL");
-            }
+            write_path(buf, &ad.target_property_variable, &ad.target_property_path);
+            write_if(buf, ad.transfer.is_some(), " TRANSFER EDGES");
+            write_if(buf, ad.on_conflict_replace, " ON CONFLICT REPLACE");
+            write_if(buf, ad.on_remaining_fail, " ON REMAINING FAIL");
         }
-        Clause::CreateTrigger(c) => {
-            buf.push_str("CREATE TRIGGER ");
-            buf.push_str(&c.name);
-        }
-        Clause::DropTrigger(c) => {
-            buf.push_str("DROP TRIGGER ");
-            buf.push_str(&c.name);
-        }
-        Clause::ShowTriggers => {
-            buf.push_str("SHOW TRIGGERS");
-        }
-        Clause::ShowSessions => {
-            buf.push_str("SHOW SESSIONS");
-        }
-        Clause::ShowTransactions => {
-            buf.push_str("SHOW TRANSACTIONS");
-        }
-        Clause::ShowChangeStreams => {
-            buf.push_str("SHOW CHANGE STREAMS");
-        }
-        Clause::AlterTrigger(c) => {
-            buf.push_str("ALTER TRIGGER ");
-            buf.push_str(&c.name);
-        }
+        Clause::CreateTrigger(c) => write_named(buf, "CREATE TRIGGER ", &c.name),
+        Clause::DropTrigger(c) => write_named(buf, "DROP TRIGGER ", &c.name),
+        Clause::ShowTriggers => buf.push_str("SHOW TRIGGERS"),
+        Clause::ShowSessions => buf.push_str("SHOW SESSIONS"),
+        Clause::ShowTransactions => buf.push_str("SHOW TRANSACTIONS"),
+        Clause::ShowChangeStreams => buf.push_str("SHOW CHANGE STREAMS"),
+        Clause::AlterTrigger(c) => write_named(buf, "ALTER TRIGGER ", &c.name),
         Clause::MergeNodes(mn) => {
             buf.push_str("MERGE NODES (");
             buf.push_str(&mn.source_a);
@@ -242,12 +243,12 @@ fn write_clause(buf: &mut String, clause: &Clause) {
             buf.push_str(&mn.target);
             // Fingerprint omits conflict/duplicate strategy details — same shape
             // regardless of resolution policy keeps cache hit rates high.
-            if mn.transfer_edges.is_some() {
-                buf.push_str(" TRANSFER EDGES");
-            }
-            if mn.transfer_edge_properties {
-                buf.push_str(" TRANSFER EDGE PROPERTIES");
-            }
+            write_if(buf, mn.transfer_edges.is_some(), " TRANSFER EDGES");
+            write_if(
+                buf,
+                mn.transfer_edge_properties,
+                " TRANSFER EDGE PROPERTIES",
+            );
         }
         Clause::CloneNode(cn) => {
             buf.push_str("CLONE NODE ");
@@ -256,9 +257,7 @@ fn write_clause(buf: &mut String, clause: &Clause) {
             buf.push_str(&cn.target);
             // Fingerprint keeps only the structural shape: WITH EDGES changes the
             // plan (edge cloning), WITH PROPERTIES / SET details do not.
-            if cn.with_edges {
-                buf.push_str(" WITH EDGES");
-            }
+            write_if(buf, cn.with_edges, " WITH EDGES");
         }
         Clause::RetypeNode(rn) => {
             buf.push_str("RETYPE NODE ");
@@ -273,14 +272,12 @@ fn write_clause(buf: &mut String, clause: &Clause) {
             buf.push_str(&re.target);
             // Type filter and direction change the plan shape; concrete type
             // names do not (same cache slot regardless of which types).
-            if re.edge_types.is_some() {
-                buf.push_str(" TYPES");
-            }
-            match re.direction {
-                crate::cypher::ast::RedirectDirection::Both => {}
-                crate::cypher::ast::RedirectDirection::Outgoing => buf.push_str(" OUTGOING"),
-                crate::cypher::ast::RedirectDirection::Incoming => buf.push_str(" INCOMING"),
-            }
+            write_if(buf, re.edge_types.is_some(), " TYPES");
+            buf.push_str(match re.direction {
+                crate::cypher::ast::RedirectDirection::Both => "",
+                crate::cypher::ast::RedirectDirection::Outgoing => " OUTGOING",
+                crate::cypher::ast::RedirectDirection::Incoming => " INCOMING",
+            });
         }
         Clause::Set(items, _violation_mode) => {
             buf.push_str("SET ");
@@ -288,41 +285,13 @@ fn write_clause(buf: &mut String, clause: &Clause) {
         }
         Clause::Remove(items) => {
             buf.push_str("REMOVE ");
-            for (i, item) in items.iter().enumerate() {
-                if i > 0 {
-                    buf.push_str(", ");
-                }
-                match item {
-                    RemoveItem::Property { variable, property } => {
-                        buf.push_str(variable);
-                        buf.push('.');
-                        buf.push_str(property);
-                    }
-                    RemoveItem::PropertyPath { variable, path } => {
-                        buf.push_str(variable);
-                        for seg in path {
-                            buf.push('.');
-                            buf.push_str(seg);
-                        }
-                    }
-                    RemoveItem::Label { variable, label } => {
-                        buf.push_str(variable);
-                        buf.push(':');
-                        buf.push_str(label);
-                    }
-                }
-            }
+            write_joined(buf, items, ", ", write_remove_item);
         }
         Clause::Call(cc) => {
             buf.push_str("CALL ");
             buf.push_str(&cc.procedure);
             buf.push('(');
-            for (i, arg) in cc.args.iter().enumerate() {
-                if i > 0 {
-                    buf.push_str(", ");
-                }
-                write_expr(buf, arg);
-            }
+            write_joined(buf, &cc.args, ", ", write_expr);
             buf.push(')');
         }
         Clause::AlterLabel(ac) => {
@@ -346,45 +315,28 @@ fn write_clause(buf: &mut String, clause: &Clause) {
             buf.push(')');
         }
         Clause::CreateTextIndex(c) => {
-            buf.push_str("CREATE TEXT INDEX ");
-            buf.push_str(&c.name);
-            buf.push_str(" ON :");
-            buf.push_str(&c.label);
-            buf.push('(');
             let props: Vec<&str> = c.fields.iter().map(|f| f.property.as_str()).collect();
-            buf.push_str(&props.join(", "));
-            buf.push(')');
+            write_index(
+                buf,
+                "CREATE TEXT INDEX ",
+                &c.name,
+                &c.label,
+                &props.join(", "),
+            );
         }
-        Clause::DropTextIndex(c) => {
-            buf.push_str("DROP TEXT INDEX ");
-            buf.push_str(&c.name);
-        }
-        Clause::CreateEncryptedIndex(c) => {
-            buf.push_str("CREATE ENCRYPTED INDEX ");
-            buf.push_str(&c.name);
-            buf.push_str(" ON :");
-            buf.push_str(&c.label);
-            buf.push('(');
-            buf.push_str(&c.property);
-            buf.push(')');
-        }
-        Clause::DropEncryptedIndex(c) => {
-            buf.push_str("DROP ENCRYPTED INDEX ");
-            buf.push_str(&c.name);
-        }
+        Clause::DropTextIndex(c) => write_named(buf, "DROP TEXT INDEX ", &c.name),
+        Clause::CreateEncryptedIndex(c) => write_index(
+            buf,
+            "CREATE ENCRYPTED INDEX ",
+            &c.name,
+            &c.label,
+            &c.property,
+        ),
+        Clause::DropEncryptedIndex(c) => write_named(buf, "DROP ENCRYPTED INDEX ", &c.name),
         Clause::CreateIndex(c) => {
-            buf.push_str("CREATE INDEX ");
-            buf.push_str(&c.name);
-            buf.push_str(" ON :");
-            buf.push_str(&c.label);
-            buf.push('(');
-            buf.push_str(&c.property);
-            buf.push(')');
+            write_index(buf, "CREATE INDEX ", &c.name, &c.label, &c.property);
         }
-        Clause::DropIndex(c) => {
-            buf.push_str("DROP INDEX ");
-            buf.push_str(&c.name);
-        }
+        Clause::DropIndex(c) => write_named(buf, "DROP INDEX ", &c.name),
         Clause::CreateConstraint(c) => {
             buf.push_str("CREATE CONSTRAINT FOR :");
             buf.push_str(&c.label);
@@ -393,30 +345,18 @@ fn write_clause(buf: &mut String, clause: &Clause) {
             buf.push_str(") ");
             buf.push_str(&c.kind.to_string());
         }
-        Clause::DropConstraint(c) => {
-            buf.push_str("DROP CONSTRAINT ");
-            buf.push_str(&c.name);
-        }
+        Clause::DropConstraint(c) => write_named(buf, "DROP CONSTRAINT ", &c.name),
         Clause::AlterIndex(c) => {
             buf.push_str("ALTER INDEX ");
             buf.push_str(&c.name);
             buf.push_str(" SET MAINTENANCE");
         }
-        Clause::Reindex(c) => {
-            buf.push_str("REINDEX ");
-            buf.push_str(&c.name);
-        }
+        Clause::Reindex(c) => write_named(buf, "REINDEX ", &c.name),
         Clause::AlterNamespaceIndexDefault(_) => {
             buf.push_str("ALTER NAMESPACE SET INDEX MAINTENANCE");
         }
-        Clause::CreateNamespace(c) => {
-            buf.push_str("CREATE NAMESPACE ");
-            buf.push_str(&c.name);
-        }
-        Clause::DropNamespace(c) => {
-            buf.push_str("DROP NAMESPACE ");
-            buf.push_str(&c.name);
-        }
+        Clause::CreateNamespace(c) => write_named(buf, "CREATE NAMESPACE ", &c.name),
+        Clause::DropNamespace(c) => write_named(buf, "DROP NAMESPACE ", &c.name),
         Clause::SetNamespaceStorage(c) => {
             buf.push_str("ALTER NAMESPACE ");
             buf.push_str(&c.name);
@@ -427,39 +367,13 @@ fn write_clause(buf: &mut String, clause: &Clause) {
         // identities, not part of a query's shape.
         Clause::Access(change) => buf.push_str(access_kind(change)),
         Clause::CreateVectorIndex(c) => {
-            buf.push_str("CREATE VECTOR INDEX ");
-            buf.push_str(&c.name);
-            buf.push_str(" ON :");
-            buf.push_str(&c.label);
-            buf.push('(');
-            buf.push_str(&c.property);
-            buf.push(')');
+            write_index(buf, "CREATE VECTOR INDEX ", &c.name, &c.label, &c.property);
         }
-        Clause::DropVectorIndex(c) => {
-            buf.push_str("DROP VECTOR INDEX ");
-            buf.push_str(&c.name);
-        }
+        Clause::DropVectorIndex(c) => write_named(buf, "DROP VECTOR INDEX ", &c.name),
         Clause::CreateEdgeType(c) => {
-            buf.push_str("CREATE EDGE TYPE ");
-            buf.push_str(&c.name);
-            if c.temporal {
-                buf.push_str(" TEMPORAL");
-            }
-            if !c.properties.is_empty() {
-                buf.push_str(" WITH (");
-                for (i, p) in c.properties.iter().enumerate() {
-                    if i > 0 {
-                        buf.push_str(", ");
-                    }
-                    buf.push_str(&p.name);
-                    buf.push(':');
-                    buf.push_str(&p.type_name);
-                    if p.not_null {
-                        buf.push_str(" NOT NULL");
-                    }
-                }
-                buf.push(')');
-            }
+            write_named(buf, "CREATE EDGE TYPE ", &c.name);
+            write_if(buf, c.temporal, " TEMPORAL");
+            write_property_declarations(buf, &c.properties);
             if let Some(column) = &c.discriminated_by {
                 buf.push_str(" DISCRIMINATED BY (");
                 buf.push_str(column);
@@ -467,83 +381,41 @@ fn write_clause(buf: &mut String, clause: &Clause) {
             }
         }
         Clause::CreateNodeType(c) => {
-            buf.push_str("CREATE NODE TYPE ");
-            buf.push_str(&c.name);
-            if c.temporal {
-                buf.push_str(" TEMPORAL");
-            }
-            if !c.properties.is_empty() {
-                buf.push_str(" WITH (");
-                for (i, p) in c.properties.iter().enumerate() {
-                    if i > 0 {
-                        buf.push_str(", ");
-                    }
-                    buf.push_str(&p.name);
-                    buf.push(':');
-                    buf.push_str(&p.type_name);
-                    if p.not_null {
-                        buf.push_str(" NOT NULL");
-                    }
-                }
-                buf.push(')');
-            }
+            write_named(buf, "CREATE NODE TYPE ", &c.name);
+            write_if(buf, c.temporal, " TEMPORAL");
+            write_property_declarations(buf, &c.properties);
         }
         Clause::CreateTable(c) => {
-            buf.push_str("CREATE TABLE ");
-            buf.push_str(&c.name);
+            write_named(buf, "CREATE TABLE ", &c.name);
             buf.push_str(" (");
-            for (i, col) in c.columns.iter().enumerate() {
-                if i > 0 {
-                    buf.push_str(", ");
-                }
+            write_joined(buf, &c.columns, ", ", |buf, col| {
                 buf.push_str(&col.name);
                 buf.push(' ');
                 buf.push_str(&col.type_name);
-                if col.primary_key {
-                    buf.push_str(" PRIMARY KEY");
-                }
-                if col.not_null {
-                    buf.push_str(" NOT NULL");
-                }
-                if col.unique {
-                    buf.push_str(" UNIQUE");
-                }
-            }
+                write_if(buf, col.primary_key, " PRIMARY KEY");
+                write_if(buf, col.not_null, " NOT NULL");
+                write_if(buf, col.unique, " UNIQUE");
+            });
             buf.push(')');
             buf.push_str(match c.layout {
                 crate::cypher::ast::TableStorageLayout::Columnar => " STORAGE COLUMNAR",
                 crate::cypher::ast::TableStorageLayout::Row => " STORAGE ROW",
             });
         }
-        Clause::DropTable(c) => {
-            buf.push_str("DROP TABLE ");
-            buf.push_str(&c.name);
-        }
+        Clause::DropTable(c) => write_named(buf, "DROP TABLE ", &c.name),
         Clause::Foreach(fc) => {
             buf.push_str("FOREACH (");
             buf.push_str(&fc.variable);
             buf.push_str(" IN ");
             write_expr(buf, &fc.list);
             buf.push_str(" | ");
-            for (i, c) in fc.body.iter().enumerate() {
-                if i > 0 {
-                    buf.push(' ');
-                }
-                write_clause(buf, c);
-            }
+            write_joined(buf, &fc.body, " ", write_clause);
             buf.push(')');
         }
         Clause::CallSubquery(cs) => {
-            if cs.optional {
-                buf.push_str("OPTIONAL ");
-            }
+            write_if(buf, cs.optional, "OPTIONAL ");
             buf.push_str("CALL { ");
-            for (i, c) in cs.body.iter().enumerate() {
-                if i > 0 {
-                    buf.push(' ');
-                }
-                write_clause(buf, c);
-            }
+            write_joined(buf, &cs.body, " ", write_clause);
             buf.push_str(" }");
         }
     }
@@ -563,94 +435,93 @@ fn access_kind(change: &coordinode_core::txn::proposal::AccessChange) -> &'stati
 }
 
 fn write_patterns(buf: &mut String, patterns: &[Pattern]) {
-    for (i, pattern) in patterns.iter().enumerate() {
-        if i > 0 {
-            buf.push_str(", ");
-        }
-        write_pattern(buf, pattern);
-    }
+    write_joined(buf, patterns, ", ", write_pattern);
 }
 
 fn write_pattern(buf: &mut String, pattern: &Pattern) {
     for elem in &pattern.elements {
         match elem {
-            PatternElement::Node(n) => {
-                buf.push('(');
-                if let Some(ref var) = n.variable {
-                    buf.push_str(var);
-                }
-                for label in &n.labels {
-                    buf.push(':');
-                    buf.push_str(label);
-                }
-                if !n.properties.is_empty() {
-                    buf.push_str(" {");
-                    write_prop_map(buf, &n.properties);
-                    buf.push('}');
-                }
-                buf.push(')');
-            }
-            PatternElement::Relationship(r) => {
-                match r.direction {
-                    Direction::Incoming => buf.push_str("<-["),
-                    Direction::Outgoing | Direction::Both => buf.push_str("-["),
-                }
-                if let Some(ref var) = r.variable {
-                    buf.push_str(var);
-                }
-                for (i, rt) in r.rel_types.iter().enumerate() {
-                    if i == 0 {
-                        buf.push(':');
-                    } else {
-                        buf.push('|');
-                    }
-                    buf.push_str(rt);
-                }
-                if let Some(ref lb) = r.length {
-                    buf.push('*');
-                    if let Some(min) = lb.min {
-                        buf.push_str(&min.to_string());
-                    }
-                    buf.push_str("..");
-                    if let Some(max) = lb.max {
-                        buf.push_str(&max.to_string());
-                    }
-                }
-                if !r.properties.is_empty() {
-                    buf.push_str(" {");
-                    write_prop_map(buf, &r.properties);
-                    buf.push('}');
-                }
-                match r.direction {
-                    Direction::Incoming => buf.push_str("]-"),
-                    Direction::Outgoing => buf.push_str("]->"),
-                    Direction::Both => buf.push_str("]-"),
-                }
-            }
+            PatternElement::Node(n) => write_node_pattern(buf, n),
+            PatternElement::Relationship(r) => write_relationship_pattern(buf, r),
         }
+    }
+}
+
+fn write_node_pattern(buf: &mut String, node: &NodePattern) {
+    buf.push('(');
+    buf.push_str(node.variable.as_deref().unwrap_or_default());
+    for label in &node.labels {
+        buf.push(':');
+        buf.push_str(label);
+    }
+    write_pattern_properties(buf, &node.properties);
+    buf.push(')');
+}
+
+fn write_relationship_pattern(buf: &mut String, rel: &RelationshipPattern) {
+    buf.push_str(match rel.direction {
+        Direction::Incoming => "<-[",
+        Direction::Outgoing | Direction::Both => "-[",
+    });
+    buf.push_str(rel.variable.as_deref().unwrap_or_default());
+    write_if(buf, !rel.rel_types.is_empty(), ":");
+    write_joined(buf, &rel.rel_types, "|", |buf, rel_type| {
+        buf.push_str(rel_type);
+    });
+    if let Some(length) = &rel.length {
+        buf.push('*');
+        if let Some(min) = length.min {
+            buf.push_str(&min.to_string());
+        }
+        buf.push_str("..");
+        if let Some(max) = length.max {
+            buf.push_str(&max.to_string());
+        }
+    }
+    write_pattern_properties(buf, &rel.properties);
+    buf.push_str(match rel.direction {
+        Direction::Outgoing => "]->",
+        Direction::Incoming | Direction::Both => "]-",
+    });
+}
+
+/// ` {<key>: <value>, ...}` of a pattern that names properties.
+fn write_pattern_properties(buf: &mut String, properties: &[(String, Expr)]) {
+    if !properties.is_empty() {
+        buf.push_str(" {");
+        write_prop_map(buf, properties);
+        buf.push('}');
     }
 }
 
 fn write_prop_map(buf: &mut String, props: &[(String, Expr)]) {
-    for (i, (key, val)) in props.iter().enumerate() {
-        if i > 0 {
-            buf.push_str(", ");
-        }
+    write_joined(buf, props, ", ", |buf, (key, val)| {
         buf.push_str(key);
         buf.push_str(": ");
         write_expr(buf, val);
-    }
+    });
 }
 
 fn write_return_items(buf: &mut String, items: &[ReturnItem]) {
-    for (i, item) in items.iter().enumerate() {
-        if i > 0 {
-            buf.push_str(", ");
-        }
+    write_joined(buf, items, ", ", |buf, item| {
         write_expr(buf, &item.expr);
-        if let Some(ref alias) = item.alias {
+        if let Some(alias) = &item.alias {
             buf.push_str(" AS ");
             buf.push_str(alias);
+        }
+    });
+}
+
+fn write_remove_item(buf: &mut String, item: &RemoveItem) {
+    match item {
+        RemoveItem::Property { variable, property } => {
+            write_path(buf, variable, core::slice::from_ref(property));
+        }
+        RemoveItem::PropertyPath { variable, path } => write_path(buf, variable, path),
+        RemoveItem::Label { variable, label } => {
+            buf.push_str(variable);
+            buf.push(':');
+            buf.push_str(label);
         }
     }
 }
@@ -666,9 +537,7 @@ fn write_set_items(buf: &mut String, items: &[SetItem]) {
                 property,
                 expr,
             } => {
-                buf.push_str(variable);
-                buf.push('.');
-                buf.push_str(property);
+                write_path(buf, variable, core::slice::from_ref(property));
                 buf.push_str(" = ");
                 write_expr(buf, expr);
             }
@@ -677,11 +546,7 @@ fn write_set_items(buf: &mut String, items: &[SetItem]) {
                 path,
                 expr,
             } => {
-                buf.push_str(variable);
-                for seg in path {
-                    buf.push('.');
-                    buf.push_str(seg);
-                }
+                write_path(buf, variable, path);
                 buf.push_str(" = ");
                 write_expr(buf, expr);
             }
@@ -693,11 +558,7 @@ fn write_set_items(buf: &mut String, items: &[SetItem]) {
             } => {
                 buf.push_str(function);
                 buf.push('(');
-                buf.push_str(variable);
-                for seg in path {
-                    buf.push('.');
-                    buf.push_str(seg);
-                }
+                write_path(buf, variable, path);
                 buf.push_str(", ");
                 write_expr(buf, value_expr);
                 buf.push(')');
@@ -763,37 +624,18 @@ fn write_expr(buf: &mut String, expr: &Expr) {
         } => {
             buf.push_str(name);
             buf.push('(');
-            if *distinct {
-                buf.push_str("DISTINCT ");
-            }
-            for (i, arg) in args.iter().enumerate() {
-                if i > 0 {
-                    buf.push_str(", ");
-                }
-                write_expr(buf, arg);
-            }
+            write_if(buf, *distinct, "DISTINCT ");
+            write_joined(buf, args, ", ", write_expr);
             buf.push(')');
         }
         Expr::List(items) => {
             buf.push('[');
-            for (i, item) in items.iter().enumerate() {
-                if i > 0 {
-                    buf.push_str(", ");
-                }
-                write_expr(buf, item);
-            }
+            write_joined(buf, items, ", ", write_expr);
             buf.push(']');
         }
         Expr::MapLiteral(entries) => {
             buf.push('{');
-            for (i, (key, val)) in entries.iter().enumerate() {
-                if i > 0 {
-                    buf.push_str(", ");
-                }
-                buf.push_str(key);
-                buf.push_str(": ");
-                write_expr(buf, val);
-            }
+            write_prop_map(buf, entries);
             buf.push('}');
         }
         Expr::In { expr, list } => {
@@ -803,11 +645,7 @@ fn write_expr(buf: &mut String, expr: &Expr) {
         }
         Expr::IsNull { expr, negated } => {
             write_expr(buf, expr);
-            if *negated {
-                buf.push_str(" IS NOT NULL");
-            } else {
-                buf.push_str(" IS NULL");
-            }
+            buf.push_str(if *negated { " IS NOT NULL" } else { " IS NULL" });
         }
         Expr::IsTyped {
             expr,
@@ -831,41 +669,30 @@ fn write_expr(buf: &mut String, expr: &Expr) {
             else_clause,
         } => {
             buf.push_str("CASE");
-            if let Some(op) = operand {
-                buf.push(' ');
-                write_expr(buf, op);
-            }
+            write_optional_expr(buf, " ", operand.as_deref());
             for (when, then) in when_clauses {
                 buf.push_str(" WHEN ");
                 write_expr(buf, when);
                 buf.push_str(" THEN ");
                 write_expr(buf, then);
             }
-            if let Some(else_expr) = else_clause {
-                buf.push_str(" ELSE ");
-                write_expr(buf, else_expr);
-            }
+            write_optional_expr(buf, " ELSE ", else_clause.as_deref());
             buf.push_str(" END");
         }
         Expr::MapProjection { expr, items } => {
             write_expr(buf, expr);
             buf.push('{');
-            for (i, item) in items.iter().enumerate() {
-                if i > 0 {
-                    buf.push(',');
+            write_joined(buf, items, ",", |buf, item| match item {
+                MapProjectionItem::Property(p) => {
+                    buf.push('.');
+                    buf.push_str(p);
                 }
-                match item {
-                    MapProjectionItem::Property(p) => {
-                        buf.push('.');
-                        buf.push_str(p);
-                    }
-                    MapProjectionItem::Computed(alias, value) => {
-                        buf.push_str(alias);
-                        buf.push(':');
-                        write_expr(buf, value);
-                    }
+                MapProjectionItem::Computed(alias, value) => {
+                    buf.push_str(alias);
+                    buf.push(':');
+                    write_expr(buf, value);
                 }
-            }
+            });
             buf.push('}');
         }
         Expr::PatternPredicate(_) => {
@@ -880,13 +707,9 @@ fn write_expr(buf: &mut String, expr: &Expr) {
         Expr::Slice { expr, start, end } => {
             write_expr(buf, expr);
             buf.push('[');
-            if let Some(s) = start {
-                write_expr(buf, s);
-            }
+            write_optional_expr(buf, "", start.as_deref());
             buf.push_str("..");
-            if let Some(e) = end {
-                write_expr(buf, e);
-            }
+            write_optional_expr(buf, "", end.as_deref());
             buf.push(']');
         }
         Expr::ExistsSubquery(mc) => {
@@ -914,10 +737,7 @@ fn write_expr(buf: &mut String, expr: &Expr) {
             // Debug (structurally exact), then the WHERE and projection.
             buf.push_str("PCOMP");
             buf.push_str(&format!("{pattern:?}"));
-            if let Some(w) = where_clause {
-                buf.push_str(" WHERE ");
-                write_expr(buf, w);
-            }
+            write_optional_expr(buf, " WHERE ", where_clause.as_deref());
             buf.push_str(" | ");
             write_expr(buf, map);
         }
@@ -931,14 +751,8 @@ fn write_expr(buf: &mut String, expr: &Expr) {
             buf.push_str(var);
             buf.push_str(" IN ");
             write_expr(buf, list);
-            if let Some(p) = pred {
-                buf.push_str(" WHERE ");
-                write_expr(buf, p);
-            }
-            if let Some(m) = map {
-                buf.push_str(" | ");
-                write_expr(buf, m);
-            }
+            write_optional_expr(buf, " WHERE ", pred.as_deref());
+            write_optional_expr(buf, " | ", map.as_deref());
             buf.push(']');
         }
         Expr::ListPredicate {
