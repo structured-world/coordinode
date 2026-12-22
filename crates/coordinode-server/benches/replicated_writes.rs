@@ -22,9 +22,10 @@
 //!   counter  one increment of a shared counter that reads nothing, committed
 //!            on the leader through the pipeline its database uses: a cost
 //!            inside the member, not a client's
-//! Clients are connected before the clock starts and start together. Printed
-//! per run: the latency to the answer, answers per second, refusals, how many
-//! commits were in flight at the last answer, how long after it the leader
+//! Clients are connected before they start, and start together. Printed per
+//! run: the latency to the answer, answers per second from the first client's
+//! start to the last one's end, refusals, how many commits were in flight once
+//! the clients were joined, how long after the last client's end the leader
 //! took to apply them, and applied operations per second over both. Then,
 //! outside the time measured, how many answered operations each member lacks
 //! once it applied a write a majority acknowledged after them. The order the
@@ -482,14 +483,35 @@ enum Operation {
 }
 
 /// What the clients of one run were answered.
-#[derive(Default)]
 struct Answers {
     latencies: Vec<Duration>,
     conflicts: usize,
     errors: usize,
+    /// When the first client began its operations.
+    began: Instant,
+    /// When the last client ended them.
+    ended: Instant,
 }
 
 impl Answers {
+    /// Of a client beginning its operations now.
+    fn beginning() -> Self {
+        let now = Instant::now();
+        Self {
+            latencies: Vec::new(),
+            conflicts: 0,
+            errors: 0,
+            began: now,
+            ended: now,
+        }
+    }
+
+    /// The client ended its operations now.
+    fn ending(mut self) -> Self {
+        self.ended = Instant::now();
+        self
+    }
+
     fn refused(&mut self, conflict: bool, why: &dyn std::fmt::Display) {
         if conflict {
             self.conflicts += 1;
@@ -505,6 +527,8 @@ impl Answers {
         self.latencies.extend(other.latencies);
         self.conflicts += other.conflicts;
         self.errors += other.errors;
+        self.began = self.began.min(other.began);
+        self.ended = self.ended.max(other.ended);
     }
 }
 
@@ -540,8 +564,8 @@ async fn event_client(
     .await
     .expect("connect");
     let query = format!("CREATE (:Event{id} {{kind: $kind}})");
-    let mut answers = Answers::default();
     start.wait().await;
+    let mut answers = Answers::beginning();
     for _ in 0..operations {
         let request = query::ExecuteCypherRequest {
             query: query.clone(),
@@ -555,7 +579,7 @@ async fn event_client(
             Err(status) => answers.refused(status.code() == tonic::Code::Aborted, &status),
         }
     }
-    answers
+    answers.ending()
 }
 
 /// The counter run `id` increments.
@@ -610,7 +634,7 @@ fn counter_client(
     operations: u64,
 ) -> Answers {
     let key = counter_key(id);
-    let mut answers = Answers::default();
+    let mut answers = Answers::beginning();
     for _ in 0..operations {
         let t = Instant::now();
         match member.increment(&key, concern) {
@@ -624,11 +648,11 @@ fn counter_client(
             }
         }
     }
-    answers
+    answers.ending()
 }
 
 /// `clients` clients doing `operations` between them, answered as `concern`
-/// says, and when they started: all at once, each ready.
+/// says: they start all at once, each ready.
 async fn drive(
     leader: &Node,
     port: u16,
@@ -636,10 +660,9 @@ async fn drive(
     concern: WriteConcern,
     id: u64,
     (clients, operations): (u64, u64),
-) -> (Answers, Instant) {
+) -> Answers {
     let each = operations / clients;
-    // The clients and the clock.
-    let start = Arc::new(tokio::sync::Barrier::new(clients as usize + 1));
+    let start = Arc::new(tokio::sync::Barrier::new(clients as usize));
     let tasks: Vec<_> = match operation {
         Operation::Event => (0..clients)
             .map(|_| tokio::spawn(event_client(port, concern, id, each, Arc::clone(&start))))
@@ -659,13 +682,15 @@ async fn drive(
                 .collect()
         }
     };
-    start.wait().await;
-    let started = Instant::now();
-    let mut answers = Answers::default();
+    let mut all: Option<Answers> = None;
     for task in tasks {
-        answers.add(task.await.expect("client"));
+        let answers = task.await.expect("client");
+        match &mut all {
+            Some(all) => all.add(answers),
+            None => all = Some(answers),
+        }
     }
-    (answers, started)
+    all.expect("a run has a client")
 }
 
 /// How long anything here is waited for before the run is given up.
@@ -744,7 +769,7 @@ async fn answers_run(
     // them, which is not what is measured.
     let before = if operation == Operation::Event {
         let majority = WriteConcern::majority();
-        let (declared, _) = drive(leader, port, operation, majority, id, (1, 1)).await;
+        let declared = drive(leader, port, operation, majority, id, (1, 1)).await;
         assert_eq!(declared.latencies.len(), 1, "the label is declared");
         1
     } else {
@@ -753,11 +778,12 @@ async fn answers_run(
     // Nothing of what came before runs into the time measured.
     caught_up(group).await;
 
-    let (mut answers, started) = drive(leader, port, operation, concern, id, load).await;
-    let answered = started.elapsed();
+    let mut answers = drive(leader, port, operation, concern, id, load).await;
+    // Read once every client was joined, which is after the last answer.
     let unapplied = leader.engine.pending_commits().in_flight();
     drained(leader).await;
-    let landed = started.elapsed();
+    let landed = answers.began.elapsed();
+    let answered = answers.ended - answers.began;
 
     caught_up(group).await;
     let count = answers.latencies.len();
@@ -772,7 +798,7 @@ async fn answers_run(
     answers.latencies.sort_unstable();
     println!(
         "{label} {:<7} {name:<11} clients={:>2} answered={count:>5} conflicts={} errors={} \
-         p50={:>9.2?} p99={:>9.2?} answers/s={:>7.0} | in flight at the last answer={unapplied:>4} \
+         p50={:>9.2?} p99={:>9.2?} answers/s={:>7.0} | in flight after the clients joined={unapplied:>4} \
          catch-up={:>9.2?} applied={on_leader:>5} applied/s={:>7.0} missing by member={missing:?}",
         match operation {
             Operation::Event => "event",
