@@ -329,6 +329,63 @@ fn a_temporal_bound_is_never_binary() {
     assert!(!asserts.is_start_identified());
 }
 
+/// A resolved identity is checked against the properties as they are now:
+/// unchanged ones and the start shorthand pass, declared or not, and any
+/// change the identity does not survive is refused.
+#[test]
+fn a_resolved_identity_is_checked_against_the_declaration_as_it_is() {
+    let mut plain = EdgeTypeSchema::new("LIKES");
+    plain.check_identity().expect("single");
+    plain.set_temporal(true);
+    let error = plain.check_identity().expect_err("unresolved");
+    assert!(error.contains("never resolved"), "{error}");
+
+    // The shorthand: no start declared, then a nullable one of its type, then
+    // one of another time type, which an edge's key was not resolved to.
+    plain.resolve_identity(None).expect("shorthand");
+    plain.check_identity().expect("undeclared start");
+    plain.add_property(PropertyDef::new(VALID_FROM, PropertyType::Timestamp));
+    plain.check_identity().expect("nullable start");
+    plain.add_property(PropertyDef::new(VALID_FROM, PropertyType::Int));
+    let error = plain.check_identity().expect_err("another type");
+    assert!(error.contains("another type"), "{error}");
+
+    // No longer temporal, the start is a property like any other.
+    let mut untimed = EdgeTypeSchema::new("WORKS_AT");
+    untimed.set_temporal(true);
+    untimed.resolve_identity(None).expect("shorthand");
+    untimed.set_temporal(false);
+    let error = untimed.check_identity().expect_err("not declared");
+    assert!(error.contains("does not declare"), "{error}");
+
+    let mut asserts = EdgeTypeSchema::new("ASSERTS");
+    asserts.set_temporal(true);
+    asserts.add_property(PropertyDef::new("key", PropertyType::Binary).not_null());
+    asserts.resolve_identity(Some("key")).expect("explicit");
+    asserts.check_identity().expect("unchanged");
+    let resolved = asserts.clone();
+    for (property, why) in [
+        (PropertyDef::new("key", PropertyType::Binary), "NOT NULL"),
+        (
+            PropertyDef::new("key", PropertyType::String).not_null(),
+            "another type",
+        ),
+        (
+            PropertyDef::new("valid_to", PropertyType::Binary),
+            "'valid_to' is a TIMESTAMP",
+        ),
+    ] {
+        let mut changed = resolved.clone();
+        changed.add_property(property);
+        let error = changed.check_identity().expect_err(why);
+        assert!(error.contains(why), "{error}");
+        assert_eq!(changed.discriminator(), resolved.discriminator());
+    }
+    asserts.remove_property("key");
+    let error = asserts.check_identity().expect_err("removed");
+    assert!(error.contains("does not declare"), "{error}");
+}
+
 /// A BINARY discriminator is held to what every discriminator is: declared,
 /// and never null.
 #[test]

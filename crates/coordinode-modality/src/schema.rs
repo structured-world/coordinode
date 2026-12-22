@@ -911,17 +911,11 @@ fn decode_label_name(id: LabelId, bytes: Vec<u8>) -> StoreResult<String> {
     })
 }
 
-/// The stored body of edge type `schema`. A temporal type always resolves
-/// to some discriminator; one without was handed over before
-/// [`EdgeTypeSchema::resolve_identity`] ran, and its writers would have no
+/// The stored body of edge type `schema`. A definition whose identity is
+/// unresolved, or is not what its properties resolve to, gives its writers no
 /// key shape to agree on, so every writer of the definition refuses it here.
 fn edge_type_body(schema: &EdgeTypeSchema) -> StoreResult<Vec<u8>> {
-    if schema.temporal && schema.discriminator().is_none() {
-        return Err(StoreError::Invariant(format!(
-            "edge type '{}' is temporal but its identity was never resolved",
-            schema.name
-        )));
-    }
+    schema.check_identity().map_err(StoreError::Invariant)?;
     schema.to_msgpack().map_err(|e| StoreError::Decode {
         kind: "edge type schema",
         message: format!("encode '{}': {e}", schema.name),

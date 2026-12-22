@@ -877,11 +877,17 @@ fn scan_discriminators_sorted_with_set_adjacency() {
 fn binary_discriminators_are_exact_instances_of_one_pair() {
     let db = open();
     let (a, b) = (NodeId::from_raw(10), NodeId::from_raw(20));
-    let ascending: [&[u8]; 7] = [
+    // Two application identifiers of 16 bytes that differ in the last one.
+    let (mut first, mut second) = ([0x5a_u8; 16], [0x5a_u8; 16]);
+    first[15] = 1;
+    second[15] = 2;
+    let ascending: [&[u8]; 9] = [
         &[],
         &[0],
         &[0, 0],
         &[0x01, b':', b'x'],
+        &first,
+        &second,
         &[0x80, 0, 0, 0, 0, 0, 0, 5],
         &[0xff, 0xfe],
         &[0xff, 0xfe, 0],
@@ -910,7 +916,7 @@ fn binary_discriminators_are_exact_instances_of_one_pair() {
         assert_eq!(props.get(1), Some(&Value::Int(i as i64)), "{bytes:?}");
     }
     // A prefix or an extension of stored values that is not one itself.
-    for absent in [&[0xff_u8][..], &[0, 0, 0], &[0x01, b':']] {
+    for absent in [&[0xff_u8][..], &[0, 0, 0], &[0x01, b':'], &first[..15]] {
         assert!(
             store
                 .get_props_for(&r, "ASSERTS", a, b, &Value::Binary(absent.to_vec()))
@@ -919,17 +925,18 @@ fn binary_discriminators_are_exact_instances_of_one_pair() {
             "{absent:?}"
         );
     }
-    let scanned: Vec<Value> = store
-        .scan_discriminators(&r, "ASSERTS", a, b, &PropertyType::Binary)
-        .unwrap()
-        .into_iter()
-        .map(|(value, _)| value)
-        .collect();
-    let expected: Vec<Value> = ascending
+    let expected: Vec<(Value, EdgeProperties)> = ascending
         .iter()
-        .map(|bytes| Value::Binary(bytes.to_vec()))
+        .enumerate()
+        .map(|(i, bytes)| (Value::Binary(bytes.to_vec()), props_with(1, i as i64)))
         .collect();
-    assert_eq!(scanned, expected);
+    assert_eq!(
+        store
+            .scan_discriminators(&r, "ASSERTS", a, b, &PropertyType::Binary)
+            .unwrap(),
+        expected,
+        "each value with its own body"
+    );
     assert_eq!(store.scan_neighbors_out(&r, "ASSERTS", a).unwrap(), vec![b]);
 }
 

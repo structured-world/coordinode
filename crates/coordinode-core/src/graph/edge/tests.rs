@@ -776,6 +776,41 @@ fn independent_discriminators_with_equal_starts_are_distinct_instances() {
     );
 }
 
+/// A key's length is known without making it, for a value of every kind that
+/// identifies an instance, and the key ends in the value's own encoding; a
+/// value that identifies nothing has neither.
+#[test]
+fn a_discriminated_key_is_as_long_as_measured() {
+    let (a, b) = (NodeId::from_raw(1), NodeId::from_raw(2));
+    for value in [
+        PropertyValue::Int(-1),
+        PropertyValue::Timestamp(1),
+        PropertyValue::Float(-0.0),
+        PropertyValue::Bool(true),
+        PropertyValue::String("context".into()),
+        PropertyValue::Binary(Vec::new()),
+        PropertyValue::Binary(vec![0xff; 16]),
+        PropertyValue::Blob(vec![7; 300]),
+    ] {
+        let key = encode_discriminated_edgeprop_key("ASSERTS", a, b, &value).expect("supported");
+        assert_eq!(
+            discriminated_edgeprop_key_len("ASSERTS", &value),
+            Some(key.len()),
+            "{value:?}"
+        );
+        let mut expected = temporal_edgeprop_pair_prefix("ASSERTS", a, b);
+        expected.extend(encode_discriminator_value(&value).expect("supported"));
+        assert_eq!(key, expected, "{value:?}");
+    }
+    for value in [PropertyValue::Null, PropertyValue::Float(f64::NAN)] {
+        assert_eq!(discriminated_edgeprop_key_len("ASSERTS", &value), None);
+        assert_eq!(
+            encode_discriminated_edgeprop_key("ASSERTS", a, b, &value),
+            None
+        );
+    }
+}
+
 #[test]
 fn unsupported_discriminator_type_is_none() {
     assert!(encode_discriminator_value(&PropertyValue::Null).is_none());

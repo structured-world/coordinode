@@ -241,7 +241,24 @@ pub fn temporal_edgeprop_pair_prefix(
     source_id: NodeId,
     target_id: NodeId,
 ) -> Vec<u8> {
-    let mut key = Vec::with_capacity(9 + edge_type.len() + 1 + 8 + 1 + 8 + 1);
+    encode_edgeprop_instance_key(edge_type, source_id, target_id, &[])
+}
+
+/// The length of the key [`encode_edgeprop_instance_key`] makes for a suffix
+/// of `suffix_len` bytes.
+pub fn edgeprop_instance_key_len(edge_type: &str, suffix_len: usize) -> usize {
+    9 + edge_type.len() + 1 + 8 + 1 + 8 + 1 + suffix_len
+}
+
+/// The key of the instance an already encoded discriminator `suffix`
+/// identifies: `edgeprop:<TYPE>:<src>:<tgt>:<suffix>`, in one allocation.
+pub fn encode_edgeprop_instance_key(
+    edge_type: &str,
+    source_id: NodeId,
+    target_id: NodeId,
+    suffix: &[u8],
+) -> Vec<u8> {
+    let mut key = Vec::with_capacity(edgeprop_instance_key_len(edge_type, suffix.len()));
     key.extend_from_slice(b"edgeprop:");
     key.extend_from_slice(edge_type.as_bytes());
     key.push(b':');
@@ -249,6 +266,7 @@ pub fn temporal_edgeprop_pair_prefix(
     key.push(b':');
     key.extend_from_slice(&target_id.as_raw().to_be_bytes());
     key.push(b':');
+    key.extend_from_slice(suffix);
     key
 }
 
@@ -323,17 +341,42 @@ pub(crate) fn decode_f64_sortable(bytes: [u8; 8]) -> f64 {
 /// NaN, equal to nothing, identifies nothing. Returns `None` for NaN and for
 /// any other (unsupported) `Value`.
 pub fn encode_discriminator_value(value: &PropertyValue) -> Option<Vec<u8>> {
+    discriminator_suffix(value).map(|suffix| suffix.as_bytes().to_vec())
+}
+
+/// The key suffix of a discriminator value: made in place for a value of
+/// fixed width, borrowed from the value for one that is its own bytes.
+enum DiscriminatorSuffix<'v> {
+    Word([u8; 8]),
+    Byte([u8; 1]),
+    Bytes(&'v [u8]),
+}
+
+impl DiscriminatorSuffix<'_> {
+    fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::Word(word) => word,
+            Self::Byte(byte) => byte,
+            Self::Bytes(bytes) => bytes,
+        }
+    }
+}
+
+/// The one encoding of discriminator values, as
+/// [`encode_discriminator_value`] documents it.
+fn discriminator_suffix(value: &PropertyValue) -> Option<DiscriminatorSuffix<'_>> {
     match value {
         PropertyValue::Int(v) | PropertyValue::Timestamp(v) => {
-            Some(encode_valid_from_sortable(*v).to_vec())
+            Some(DiscriminatorSuffix::Word(encode_valid_from_sortable(*v)))
         }
         PropertyValue::Float(f) if f.is_nan() => None,
         // `-0.0 + 0.0` is `+0.0`: one key for the two zeros `=` equates.
-        PropertyValue::Float(f) => Some(encode_f64_sortable(*f + 0.0).to_vec()),
-        PropertyValue::Bool(b) => Some(vec![u8::from(*b)]),
-        PropertyValue::String(s) => Some(s.as_bytes().to_vec()),
-        PropertyValue::Binary(bytes) => Some(bytes.clone()),
-        PropertyValue::Blob(reference) => Some(reference.clone()),
+        PropertyValue::Float(f) => Some(DiscriminatorSuffix::Word(encode_f64_sortable(*f + 0.0))),
+        PropertyValue::Bool(b) => Some(DiscriminatorSuffix::Byte([u8::from(*b)])),
+        PropertyValue::String(s) => Some(DiscriminatorSuffix::Bytes(s.as_bytes())),
+        PropertyValue::Binary(bytes) | PropertyValue::Blob(bytes) => {
+            Some(DiscriminatorSuffix::Bytes(bytes))
+        }
         _ => None,
     }
 }
@@ -381,10 +424,28 @@ pub fn encode_discriminated_edgeprop_key(
     target_id: NodeId,
     discriminator: &PropertyValue,
 ) -> Option<Vec<u8>> {
-    let suffix = encode_discriminator_value(discriminator)?;
-    let mut key = temporal_edgeprop_pair_prefix(edge_type, source_id, target_id);
-    key.extend_from_slice(&suffix);
-    Some(key)
+    let suffix = discriminator_suffix(discriminator)?;
+    Some(encode_edgeprop_instance_key(
+        edge_type,
+        source_id,
+        target_id,
+        suffix.as_bytes(),
+    ))
+}
+
+/// The length of the key [`encode_discriminated_edgeprop_key`] makes, without
+/// making it: a value too long for a key is refused before it is copied.
+///
+/// Returns `None` where the encoding does.
+pub fn discriminated_edgeprop_key_len(
+    edge_type: &str,
+    discriminator: &PropertyValue,
+) -> Option<usize> {
+    let suffix = discriminator_suffix(discriminator)?;
+    Some(edgeprop_instance_key_len(
+        edge_type,
+        suffix.as_bytes().len(),
+    ))
 }
 
 /// Decode a discriminated edge property key into

@@ -617,6 +617,8 @@ fn binary_discriminators_survive_every_format_and_a_reopen() {
         })
         .unwrap();
         let dump = dump_of(&db1, format);
+        let declared = db1.edge_type_schemas().unwrap();
+        assert_eq!(declared.len(), 2, "the source declares both types");
 
         let dir2 = tempfile::tempdir().unwrap();
         {
@@ -629,25 +631,20 @@ fn binary_discriminators_survive_every_format_and_a_reopen() {
             }
             db2.restore(format, &dump, &RestoreOptions::default())
                 .unwrap();
+            assert_eq!(db2.edge_type_schemas().unwrap(), declared, "{format:?}");
         }
         let db2 = Database::open(dir2.path()).unwrap();
+        assert_eq!(
+            db2.edge_type_schemas().unwrap(),
+            declared,
+            "{format:?} after a reopen"
+        );
         for edge_type in ["CITES", "OBSERVES"] {
             assert_eq!(
                 stored(&db2, edge_type, a, b),
                 fact_ids,
                 "{format:?} {edge_type}"
             );
-        }
-        for schema in db2.edge_type_schemas().unwrap() {
-            assert_eq!(
-                schema
-                    .discriminator()
-                    .map(|d| (d.column.as_str(), &d.value_type)),
-                Some(("fact_id", &PropertyType::Binary)),
-                "{format:?} {}",
-                schema.name
-            );
-            assert_eq!(schema.temporal, schema.name == "OBSERVES");
         }
     }
 }

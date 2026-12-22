@@ -243,7 +243,8 @@ impl Database {
     ///
     /// # Errors
     ///
-    /// The definition changes the temporal flag or the discriminator, or the
+    /// The definition changes the temporal flag or the discriminator, its
+    /// properties no longer fit the discriminator it was resolved to, or the
     /// catalog could not be written.
     pub fn create_edge_type_schema(&self, schema: EdgeTypeSchema) -> Result<u64, DatabaseError> {
         let published = self.publish_declarations(
@@ -556,7 +557,8 @@ pub(super) fn check_property_nesting(
 /// Give `schema` its identity when the caller left it unresolved: a
 /// temporal type naming no discriminator is identified by `valid_from`. A
 /// caller declaring a discriminator resolves it with
-/// [`EdgeTypeSchema::resolve_identity`] before handing the schema over.
+/// [`EdgeTypeSchema::resolve_identity`] before handing the schema over; one
+/// whose properties changed since, so that they resolve otherwise, is refused.
 pub(super) fn resolve_edge_identity(schema: &mut EdgeTypeSchema) -> Result<(), DatabaseError> {
     check_property_nesting(&schema.name, &schema.properties)?;
     if let Some(p) = schema.properties.values().find(|p| !p.unordered.is_empty()) {
@@ -567,9 +569,10 @@ pub(super) fn resolve_edge_identity(schema: &mut EdgeTypeSchema) -> Result<(), D
         )));
     }
     if schema.discriminator().is_none() {
-        schema.resolve_identity(None).map_err(refused)?;
+        schema.resolve_identity(None).map_err(refused)
+    } else {
+        schema.check_identity().map_err(refused)
     }
-    Ok(())
 }
 
 /// Whether replacing `current` with `schema` would publish `current` itself:

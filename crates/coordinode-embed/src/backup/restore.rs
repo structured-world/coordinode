@@ -815,14 +815,23 @@ fn restore_node(load: &mut Load<'_, '_>, key: &[u8], value: &[u8]) -> Result<(),
     load.check_node(shard, id)
 }
 
+/// Refuse an edge type of a dump whose resolved identity is not what its
+/// properties resolve to; the survey meets it before anything is written.
+fn check_edge_type(
+    schema: &coordinode_core::schema::definition::EdgeTypeSchema,
+) -> Result<(), RestoreError> {
+    schema.check_identity().map_err(RestoreError::InvalidFormat)
+}
+
 /// A schema record of the dump: the source catalog's bookkeeping is left
 /// out, an index is recreated in the target's catalog, and the rest is
-/// written as it is.
+/// written as it is, an edge type once its identity is checked.
 fn restore_schema_entry(
     load: &mut Load<'_, '_>,
     key: &[u8],
     value: &[u8],
 ) -> Result<(), RestoreError> {
+    use coordinode_core::schema::definition::{EDGE_TYPE_SCHEMA_KEY_PREFIX, EdgeTypeSchema};
     use coordinode_modality::{
         DuplicateRepairRecord, IndexBuildRecord, IndexDefinition, IndexIntegrityRecord, IndexType,
     };
@@ -845,6 +854,13 @@ fn restore_schema_entry(
             load.stats.schema_entries += 1;
         }
         return Ok(());
+    }
+    // An edge type's body, any revision of it; an empty one only marks that
+    // stored edges carry the name.
+    if key.starts_with(EDGE_TYPE_SCHEMA_KEY_PREFIX) && !value.is_empty() {
+        let schema = EdgeTypeSchema::from_msgpack(value)
+            .map_err(|e| RestoreError::Deserialization(format!("edge type: {e}")))?;
+        check_edge_type(&schema)?;
     }
     if load.writes() {
         load.stage(|_, txn| {
@@ -1091,6 +1107,7 @@ fn json_schema(
         }
         "edge_type_schema" => {
             let schema: EdgeTypeSchema = serde_json::from_value(body).map_err(decode_error)?;
+            check_edge_type(&schema)?;
             match schemas.load_edge_type(&schema.name).map_err(storage)? {
                 Some(current) if current == schema => false,
                 Some(_) => return Err(differs("edge type", &schema.name)),

@@ -1176,6 +1176,90 @@ fn one_node_dump() -> Vec<u8> {
     buf
 }
 
+/// An edge type a dump brings is held to its own properties: one whose
+/// resolved discriminator they no longer give is refused in both formats that
+/// carry a schema, forced too, before the node ahead of it is written; the
+/// same dump with the definition as it was resolved is restored whole.
+#[test]
+fn a_restore_refuses_an_edge_type_its_properties_do_not_identify() {
+    use coordinode_core::schema::definition::{
+        EdgeTypeSchema, PropertyDef, PropertyType, encode_edge_type_current_revision_key,
+        encode_edge_type_schema_key,
+    };
+
+    let mut sound = EdgeTypeSchema::new("ASSERTS");
+    sound.set_temporal(true);
+    sound.add_property(PropertyDef::new("fact_id", PropertyType::Binary).not_null());
+    sound.resolve_identity(Some("fact_id")).unwrap();
+    let mut undeclared = sound.clone();
+    undeclared.remove_property("fact_id");
+    let mut retyped = sound.clone();
+    retyped.add_property(PropertyDef::new("fact_id", PropertyType::String).not_null());
+    let mut bounded = sound.clone();
+    bounded.add_property(PropertyDef::new("valid_to", PropertyType::Binary));
+
+    let dump_with = |format: BackupFormat, schema: &EdgeTypeSchema| -> Vec<u8> {
+        if format == BackupFormat::Json {
+            let node = r#"{"type":"node","id":1,"labels":["User"],"properties":{}}"#;
+            let line = serde_json::json!({ "type": "edge_type_schema", "schema": schema });
+            return format!("{node}\n{line}\n").into_bytes();
+        }
+        let mut dump = one_node_dump();
+        dump.extend(encode_dump(&[
+            export::BackupEntry::Schema {
+                key: encode_edge_type_schema_key(&schema.name, schema.schema_revision),
+                value: schema.to_msgpack().unwrap(),
+            },
+            export::BackupEntry::Schema {
+                key: encode_edge_type_current_revision_key(&schema.name),
+                value: schema.schema_revision.to_be_bytes().to_vec(),
+            },
+        ]));
+        dump
+    };
+
+    for format in [BackupFormat::Json, BackupFormat::Binary] {
+        for (schema, why) in [
+            (&undeclared, "does not declare"),
+            (&retyped, "another type"),
+            (&bounded, "'valid_to' is a TIMESTAMP"),
+        ] {
+            for options in [RestoreOptions::default(), forced()] {
+                let dir = tempfile::tempdir().unwrap();
+                let mut db = Database::open(dir.path()).unwrap();
+                let error = db
+                    .restore(format, &dump_with(format, schema), &options)
+                    .unwrap_err();
+                assert!(
+                    matches!(&error, restore::RestoreError::InvalidFormat(m) if m.contains(why)),
+                    "{format:?} {why}: {error:?}"
+                );
+                assert!(!load_recorded(&db), "{format:?} {why}");
+                assert_eq!(node_count(&mut db), 0, "{format:?} {why}");
+                assert!(
+                    db.edge_type_schemas().unwrap().is_empty(),
+                    "{format:?} {why}"
+                );
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Database::open(dir.path()).unwrap();
+        db.restore(
+            format,
+            &dump_with(format, &sound),
+            &RestoreOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(node_count(&mut db), 1, "{format:?}");
+        assert_eq!(
+            db.edge_type_schemas().unwrap(),
+            std::slice::from_ref(&sound),
+            "{format:?}"
+        );
+    }
+}
+
 /// An empty input is no dump: it has no manifest, so it is refused as one
 /// that lacks it, and nothing is written.
 #[test]

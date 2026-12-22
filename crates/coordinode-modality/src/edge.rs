@@ -34,8 +34,9 @@
 
 use coordinode_core::graph::edge::{
     EdgeProperties, MAX_EDGEPROP_KEY_LEN, PostingList, decode_discriminated_edgeprop_key,
-    decode_temporal_edgeprop_key, encode_adj_key_forward, encode_adj_key_reverse,
-    encode_discriminated_edgeprop_key, encode_edge_props, encode_edgeprop_key,
+    decode_temporal_edgeprop_key, discriminated_edgeprop_key_len, edgeprop_instance_key_len,
+    encode_adj_key_forward, encode_adj_key_reverse, encode_discriminated_edgeprop_key,
+    encode_edge_props, encode_edgeprop_instance_key, encode_edgeprop_key,
     encode_temporal_edgeprop_key, temporal_edgeprop_pair_prefix, valid_from_upper_bound_key,
     write_adj_key_forward, write_adj_key_reverse,
 };
@@ -594,17 +595,26 @@ impl LocalEdgeStore {
         }
     }
 
-    /// Refuse an instance `key` of `edge_type` the store cannot hold, before
-    /// anything of its write is staged: the engine admits no longer key.
-    fn check_key_len(edge_type: &str, key: &[u8]) -> StoreResult<()> {
-        if key.len() > MAX_EDGEPROP_KEY_LEN {
+    /// Refuse an instance of `edge_type` whose key would take `len` bytes,
+    /// more than the engine admits, before its value is copied into a key
+    /// and before anything of its write is staged.
+    fn check_key_len(edge_type: &str, len: usize) -> StoreResult<()> {
+        if len > MAX_EDGEPROP_KEY_LEN {
             return Err(StoreError::Invariant(format!(
-                "the key of an instance of edge type {edge_type} takes {} bytes with its \
-                 discriminator, over the {MAX_EDGEPROP_KEY_LEN} a key may take",
-                key.len()
+                "the key of an instance of edge type {edge_type} takes {len} bytes with its \
+                 discriminator, over the {MAX_EDGEPROP_KEY_LEN} a key may take"
             )));
         }
         Ok(())
+    }
+
+    /// The refusal of a discriminator value no instance is identified by. It
+    /// names the value's type, not the value, which may be of any size.
+    fn unsupported_discriminator(edge_type: &str, discriminator: &Value) -> StoreError {
+        StoreError::Invariant(format!(
+            "unsupported discriminator value for edge type {edge_type}: {}",
+            discriminator.type_name()
+        ))
     }
 
     fn encode_props(props: &EdgeProperties) -> StoreResult<Vec<u8>> {
@@ -698,10 +708,11 @@ impl EdgeStore for LocalEdgeStore {
         let key = match suffix {
             None => encode_edgeprop_key(edge_type, src, tgt),
             Some(suffix) => {
-                let mut key = temporal_edgeprop_pair_prefix(edge_type, src, tgt);
-                key.extend_from_slice(suffix);
-                Self::check_key_len(edge_type, &key)?;
-                key
+                Self::check_key_len(
+                    edge_type,
+                    edgeprop_instance_key_len(edge_type, suffix.len()),
+                )?;
+                encode_edgeprop_instance_key(edge_type, src, tgt, suffix)
             }
         };
         let value = Self::encode_props(props)?;
@@ -849,13 +860,12 @@ impl EdgeStore for LocalEdgeStore {
         discriminator: &Value,
         props: &EdgeProperties,
     ) -> StoreResult<()> {
+        let unsupported = || Self::unsupported_discriminator(edge_type, discriminator);
+        let len =
+            discriminated_edgeprop_key_len(edge_type, discriminator).ok_or_else(unsupported)?;
+        Self::check_key_len(edge_type, len)?;
         let ep_key = encode_discriminated_edgeprop_key(edge_type, src, tgt, discriminator)
-            .ok_or_else(|| {
-                StoreError::Invariant(format!(
-                    "unsupported discriminator value for edge type {edge_type}: {discriminator:?}"
-                ))
-            })?;
-        Self::check_key_len(edge_type, &ep_key)?;
+            .ok_or_else(unsupported)?;
         let body = Self::encode_props(props)?;
         Self::claim_endpoints_alive(txn, src, tgt);
         Self::claim_pair(
@@ -879,16 +889,15 @@ impl EdgeStore for LocalEdgeStore {
         tgt: NodeId,
         discriminator: &Value,
     ) -> StoreResult<Option<EdgeProperties>> {
-        let key = encode_discriminated_edgeprop_key(edge_type, src, tgt, discriminator)
-            .ok_or_else(|| {
-                StoreError::Invariant(format!(
-                    "unsupported discriminator value for edge type {edge_type}: {discriminator:?}"
-                ))
-            })?;
+        let unsupported = || Self::unsupported_discriminator(edge_type, discriminator);
+        let len =
+            discriminated_edgeprop_key_len(edge_type, discriminator).ok_or_else(unsupported)?;
         // No stored key is this long, and the engine takes none to look up.
-        if key.len() > MAX_EDGEPROP_KEY_LEN {
+        if len > MAX_EDGEPROP_KEY_LEN {
             return Ok(None);
         }
+        let key = encode_discriminated_edgeprop_key(edge_type, src, tgt, discriminator)
+            .ok_or_else(unsupported)?;
         match txn.read_untracked(Partition::EdgeProp, &key)? {
             Some(bytes) => Self::decode_props(&bytes).map(Some),
             None => Ok(None),

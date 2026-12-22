@@ -1356,6 +1356,45 @@ impl EdgeTypeSchema {
     /// its `valid_from` or `valid_to` with a type other than TIMESTAMP or
     /// INT, whichever property identifies its instances.
     pub fn resolve_identity(&mut self, declared: Option<&str>) -> Result<(), String> {
+        self.discriminator = self.identity(declared)?;
+        Ok(())
+    }
+
+    /// Check that the resolved identity is what the properties as they are
+    /// now resolve to. Properties and the temporal flag can change after
+    /// [`Self::resolve_identity`], and a definition can arrive resolved from
+    /// elsewhere; every path that publishes or imports one checks it.
+    ///
+    /// # Errors
+    ///
+    /// A temporal type was never resolved; its identity does not resolve any
+    /// more, as [`Self::resolve_identity`] reports it; or the discriminator
+    /// is declared with another type than the one it was resolved to.
+    pub fn check_identity(&self) -> Result<(), String> {
+        let name = &self.name;
+        let Some(resolved) = &self.discriminator else {
+            if self.temporal {
+                return Err(format!(
+                    "edge type '{name}' is temporal but its identity was never resolved"
+                ));
+            }
+            return Ok(());
+        };
+        // The start may be left undeclared or nullable: the shorthand.
+        let declared = (!self.is_start_identified()).then_some(resolved.column.as_str());
+        if self.identity(declared)?.as_ref() != Some(resolved) {
+            return Err(format!(
+                "edge type '{name}' is identified by '{}' of type {}, to which its properties now \
+                 give another type",
+                resolved.column, resolved.value_type
+            ));
+        }
+        Ok(())
+    }
+
+    /// The identity the declared properties give when `declared` is named,
+    /// by the rules of [`Self::resolve_identity`].
+    fn identity(&self, declared: Option<&str>) -> Result<Option<EdgeDiscriminator>, String> {
         let name = &self.name;
         if self.temporal {
             // A bound is a TIMESTAMP or an INT of Unix microseconds, the unit
@@ -1375,7 +1414,7 @@ impl EdgeTypeSchema {
                 }
             }
         }
-        let discriminator = match declared {
+        Ok(match declared {
             Some(column) => {
                 let Some(def) = self.properties.get(column) else {
                     return Err(format!(
@@ -1417,9 +1456,7 @@ impl EdgeTypeSchema {
                     .map_or(PropertyType::Timestamp, |def| def.property_type.clone()),
             }),
             None => None,
-        };
-        self.discriminator = discriminator;
-        Ok(())
+        })
     }
 
     /// Add a property definition. Mutates the current snapshot; does not

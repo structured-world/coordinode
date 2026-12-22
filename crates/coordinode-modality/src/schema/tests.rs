@@ -196,7 +196,8 @@ fn edge_type_round_trip() {
 
 /// A temporal edge type whose identity was never resolved is refused at the
 /// store, so no writer finds a published temporal type without a key shape;
-/// once resolved it is stored with its discriminator.
+/// once resolved it is stored with its discriminator, and refused again when
+/// its properties no longer give that one.
 #[test]
 fn a_temporal_edge_type_with_unresolved_identity_is_not_stored() {
     let fx = open_engine();
@@ -218,6 +219,19 @@ fn a_temporal_edge_type_with_unresolved_identity_is_not_stored() {
         .expect("load")
         .expect("Some");
     assert!(loaded.is_start_identified());
+
+    // Resolved, then changed under its identity: the stored one stays.
+    let mut changed = loaded.clone();
+    changed.add_property(PropertyDef::new("valid_from", PropertyType::Int));
+    let refused = store.save_edge_type(&changed).expect_err("another type");
+    assert!(
+        matches!(&refused, StoreError::Invariant(why) if why.contains("another type")),
+        "{refused:?}"
+    );
+    assert_eq!(
+        store.load_edge_type("WORKS_AT").expect("load"),
+        Some(loaded)
+    );
 }
 
 #[test]

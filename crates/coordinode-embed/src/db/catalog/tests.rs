@@ -425,7 +425,8 @@ fn an_edge_type_is_defined_once() {
 /// naming another discriminator, or none, is refused and the published one
 /// stays; a replacement keeping it is accepted. A temporal definition handed
 /// over unresolved is resolved by the catalog to the start-identified
-/// shorthand.
+/// shorthand. One handed over resolved is held to its properties as they are
+/// then, not as they were when it was resolved.
 #[test]
 fn a_replacement_cannot_change_what_identifies_an_edge() {
     let (db, _dir) = open();
@@ -465,4 +466,83 @@ fn a_replacement_cannot_change_what_identifies_an_edge() {
         .find(|s| s.name == "WORKS_AT")
         .expect("defined");
     assert!(works_at.is_start_identified());
+    // The shorthand declares no start and is published again as it is, with
+    // another property too.
+    let mut with_role = works_at.clone();
+    with_role.add_property(PropertyDef::new("role", PropertyType::String));
+    db.create_edge_type_schema(with_role)
+        .expect("the shorthand stands");
+
+    // A definition identified by BINARY is published as declared, and a
+    // property beside its discriminator can change.
+    let mut asserts = EdgeTypeSchema::new("ASSERTS");
+    asserts.set_temporal(true);
+    asserts.add_property(PropertyDef::new("fact_id", PropertyType::Binary).not_null());
+    asserts.add_property(PropertyDef::new("valid_to", PropertyType::Timestamp));
+    asserts.resolve_identity(Some("fact_id")).expect("resolve");
+    db.create_edge_type_schema(asserts).expect("define");
+    let stored = |name: &str| {
+        db.edge_type_schemas()
+            .expect("types")
+            .into_iter()
+            .find(|s| s.name == name)
+            .expect("defined")
+    };
+    let mut noted = stored("ASSERTS");
+    noted.add_property(PropertyDef::new("note", PropertyType::String));
+    db.create_edge_type_schema(noted).expect("same identity");
+    let published = stored("ASSERTS");
+    assert_eq!(
+        published
+            .discriminator()
+            .map(|d| (d.column.as_str(), &d.value_type)),
+        Some(("fact_id", &PropertyType::Binary))
+    );
+
+    // The properties of a resolved definition changed under its identity:
+    // refused, the published definition and its revision as they were.
+    type Change = fn(&mut EdgeTypeSchema);
+    let changes: [(Change, &str); 4] = [
+        (
+            |s| {
+                s.remove_property("fact_id");
+            },
+            "does not declare",
+        ),
+        (
+            |s| s.add_property(PropertyDef::new("fact_id", PropertyType::Binary)),
+            "NOT NULL",
+        ),
+        (
+            |s| s.add_property(PropertyDef::new("fact_id", PropertyType::String).not_null()),
+            "another type",
+        ),
+        (
+            |s| s.add_property(PropertyDef::new("valid_to", PropertyType::Binary)),
+            "'valid_to' is a TIMESTAMP",
+        ),
+    ];
+    for (change, why) in changes {
+        let mut changed = published.clone();
+        change(&mut changed);
+        // A type new to the catalog is held to it as a replacement is.
+        let mut other = changed.clone();
+        other.name = "OTHER".into();
+        for refused in [
+            db.create_edge_type_schema(changed).unwrap_err(),
+            db.define_edge_type(other).unwrap_err(),
+        ] {
+            assert!(
+                matches!(&refused, DatabaseError::CatalogRefused(m) if m.contains(why)),
+                "{why}: {refused:?}"
+            );
+        }
+        assert_eq!(stored("ASSERTS"), published, "{why}");
+        assert!(
+            !db.edge_type_names()
+                .expect("names")
+                .contains(&"OTHER".to_string()),
+            "{why}"
+        );
+    }
 }
