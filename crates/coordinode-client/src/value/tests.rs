@@ -120,9 +120,11 @@ fn a_path_keeps_the_identifier_of_each_relationship() {
             .collect(),
     });
     let sent = to_proto(path.clone());
-    let Some(property_value::Value::PathValue(wire)) = &sent.value else {
-        panic!("not a path on the wire: {sent:?}");
-    };
+    let wire = match &sent.value {
+        Some(property_value::Value::PathValue(wire)) => Some(wire),
+        _ => None,
+    }
+    .expect("a path on the wire");
     assert_eq!(wire.rels[0].discriminator, None);
     assert_eq!(
         wire.rels[1].discriminator,

@@ -1272,14 +1272,21 @@ fn a_commit_depending_on_a_record_changed_since_its_view_is_refused() {
     const READ: &[u8] = b"node:read";
     const WRITTEN: &[u8] = b"node:written";
 
-    // (partition, the other transaction's write of the record, refused)
-    let cases: [(Partition, Option<Option<&[u8]>>, bool); 6] = [
-        (Partition::Node, Some(Some(b"changed")), true),
+    /// What another transaction did to the record since it was read.
+    #[derive(Debug)]
+    enum Change {
+        Written,
+        Deleted,
+    }
+
+    // (partition, the other transaction's change of the record, refused)
+    let cases = [
+        (Partition::Node, Some(Change::Written), true),
         (Partition::Node, None, false),
-        (Partition::EdgeProp, Some(Some(b"changed")), true),
-        (Partition::EdgeProp, Some(None), true),
+        (Partition::EdgeProp, Some(Change::Written), true),
+        (Partition::EdgeProp, Some(Change::Deleted), true),
         (Partition::EdgeProp, None, false),
-        (Partition::Idx, Some(Some(b"changed")), false),
+        (Partition::Idx, Some(Change::Written), false),
     ];
     for (part, change, refused) in cases {
         let case = format!("{part:?} {change:?}");
@@ -1292,11 +1299,11 @@ fn a_commit_depending_on_a_record_changed_since_its_view_is_refused() {
         depends.protect_read(part, READ);
         depends.put(Partition::Node, WRITTEN, b"w").expect("stage");
 
-        if let Some(value) = change {
+        if let Some(change) = change {
             let mut other = mvcc_txn(&engine, &oracle);
-            match value {
-                Some(bytes) => other.put(part, READ, bytes).expect("stage"),
-                None => other.delete(part, READ).expect("stage"),
+            match change {
+                Change::Written => other.put(part, READ, b"changed").expect("stage"),
+                Change::Deleted => other.delete(part, READ).expect("stage"),
             }
             other.commit(&ctx()).expect("the other commits");
         }
