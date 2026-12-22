@@ -8666,7 +8666,12 @@ fn spawn_writes(
     count: usize,
 ) -> Vec<tokio::task::JoinHandle<Written>> {
     let pipeline = Arc::new(leader.node.pipeline());
-    let ids = Arc::new(ProposalIdGenerator::with_base(leader.id << 48));
+    // A fresh base per call: a second call on one leader would repeat the
+    // first one's ids, and the log takes a repeated id for a retry it already
+    // applied.
+    let ids = Arc::new(ProposalIdGenerator::with_base(
+        coordinode_core::txn::proposal::fresh_proposal_id_base(),
+    ));
     (0..count)
         .map(|i| {
             let (ts, held) = leader
@@ -10223,5 +10228,267 @@ async fn a_stream_closed_inside_a_log_read_with_a_purge_asked_does_not_stop_the_
     assert!(
         result.is_ok(),
         "TIMED OUT: a_stream_closed_inside_a_log_read_with_a_purge_asked_does_not_stop_the_leader"
+    );
+}
+
+// ── Commits answered before they apply ──────────────────────────────
+
+/// One attempt at `snapshot` that reads `key`, which must hold `reads` there,
+/// and commits `value` under it as the proposal following `id_base`, answered
+/// as `concern` says.
+fn commit_from(
+    member: &Clocked,
+    snapshot: u64,
+    key: &[u8],
+    (reads, value): (&[u8], &[u8]),
+    concern: coordinode_core::txn::write_concern::WriteConcern,
+    id_base: u64,
+) -> Result<(), coordinode_storage::engine::transaction::CommitError> {
+    use coordinode_storage::engine::transaction::{CommitContext, Transaction};
+    let pipeline = member.node.pipeline();
+    let ids = ProposalIdGenerator::with_base(id_base);
+    let mut txn = Transaction::new(
+        &member.engine,
+        Some(&member.oracle),
+        Timestamp::from_raw(snapshot),
+        Some(snapshot),
+    );
+    assert_eq!(
+        txn.get(Partition::Node, key).expect("read").as_deref(),
+        Some(reads),
+        "the version the attempt builds on"
+    );
+    txn.put(Partition::Node, key, value).expect("stage");
+    txn.commit(&CommitContext {
+        write_concern: &concern,
+        pipeline: Some(&pipeline),
+        id_gen: Some(&ids),
+    })
+    .map(|_| ())
+}
+
+/// Two attempts read one version of a key and write it. The first is
+/// answered while its entry is in the leader's log and not applied: early by
+/// its concern (`w:1`, `j:memory`, `w:0`), or with an unknown outcome by its
+/// own timeout. The second must not replace it with a value computed from
+/// the version both read: it is refused as a conflict, and every member ends
+/// with the first one's value. Once that one applied, a new attempt that read
+/// it commits.
+/// Bug prevented: the first attempt's keys were released with its answer, so
+/// the second validated against a state without that write and overwrote it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_commit_answered_before_it_applies_keeps_its_keys_until_it_does() {
+    use coordinode_core::txn::proposal::fresh_proposal_id_base;
+    use coordinode_core::txn::write_concern::WriteConcern;
+    use coordinode_raft::storage::LogReach;
+    use coordinode_storage::engine::transaction::CommitError;
+
+    let result = tokio::time::timeout(Duration::from_secs(120), async {
+        let dirs: Vec<_> = (0..3)
+            .map(|_| tempfile::tempdir().expect("tempdir"))
+            .collect();
+        let members = clocked_group(&dirs).await;
+        let mut broken = Vec::new();
+        for (name, concern) in [
+            ("w1", WriteConcern::w1()),
+            ("memory", WriteConcern::memory()),
+            ("w0", WriteConcern::w0()),
+            ("timeout", WriteConcern::majority_with_timeout(200)),
+        ] {
+            let key = format!("node:0:answered-early-{name}").into_bytes();
+            let (at, seeded) = propose_through_leader(&members, &key).await;
+            await_closed_past(&members, seeded, "every member holds the seed").await;
+            let leader = &members[at];
+            let snapshot = leader.engine.snapshot();
+            // A snapshot holds what is stamped below it.
+            assert!(snapshot > seeded, "{name}: both attempts read the seed");
+
+            // The next entry stops the applies, so one appended after it is
+            // in the log and not in the trees.
+            let (reached, release) = leader.node.pause_apply_at(leader.node.applied_index() + 1);
+            let blocker = spawn_writes(leader, &format!("0:blocker-{name}"), 1);
+            reached.await.expect("the applies stopped");
+
+            // An answer that does not say the entry is in the log (`w:0`, a
+            // timeout) is followed by waiting for this very proposal there.
+            // The others wait for it themselves, and a proposal has one
+            // waiter.
+            let first_base = fresh_proposal_id_base();
+            let first_id = ProposalIdGenerator::with_base(first_base).next();
+            let appended = matches!(name, "w0" | "timeout").then(|| {
+                leader
+                    .node
+                    .append_notifier()
+                    .subscribe(first_id, LogReach::Durable)
+            });
+            let first = commit_from(
+                leader,
+                snapshot,
+                &key,
+                (b"v", b"first"),
+                concern,
+                first_base,
+            );
+            if name == "timeout" {
+                assert!(
+                    matches!(first, Err(CommitError::OutcomeUnknown(_))),
+                    "{name}: the first attempt's outcome is unknown: {first:?}"
+                );
+            } else {
+                first.expect("the first attempt is answered early");
+            }
+            if let Some(appended) = appended {
+                tokio::time::timeout(Duration::from_secs(5), appended)
+                    .await
+                    .expect("the first write reaches the log")
+                    .expect("its append is reported");
+            }
+            assert_eq!(
+                leader
+                    .engine
+                    .get(Partition::Node, &key)
+                    .expect("read")
+                    .as_deref(),
+                Some(b"v".as_slice()),
+                "{name}: the first write has not applied"
+            );
+
+            let second = commit_from(
+                leader,
+                snapshot,
+                &key,
+                (b"v", b"second"),
+                WriteConcern::w1(),
+                fresh_proposal_id_base(),
+            );
+
+            drop(release);
+            for write in blocker {
+                write.await.expect("join").2.expect("the blocker commits");
+            }
+            let settled = propose_held(
+                &leader.node,
+                &leader.engine,
+                &leader.oracle,
+                format!("node:0:settled-{name}").as_bytes(),
+            );
+            await_closed_past(&members, settled, "every member applies all of it").await;
+            // Every pair is played before anything is judged, so one failing
+            // concern does not hide the others.
+            if !matches!(second, Err(CommitError::Conflict(_))) {
+                broken.push(format!(
+                    "{name}: the second attempt was not refused: {second:?}"
+                ));
+            }
+            for m in &members {
+                let held = m.engine.get(Partition::Node, &key).expect("read");
+                if held.as_deref() != Some(b"first".as_slice()) {
+                    broken.push(format!("{name}: member {} holds {held:?}", m.id));
+                }
+            }
+
+            // Applied, it holds nothing: an attempt that read it goes through.
+            // Only a pair that went as it should leaves `first` to read.
+            await_condition(Duration::from_secs(5), "nothing stays in flight", || {
+                leader.engine.pending_commits().in_flight() == 0
+            })
+            .await;
+            if broken.is_empty() {
+                commit_from(
+                    leader,
+                    leader.engine.snapshot(),
+                    &key,
+                    (b"first", b"third"),
+                    WriteConcern::majority(),
+                    fresh_proposal_id_base(),
+                )
+                .expect("an attempt from the state holding the first write");
+            }
+        }
+        assert!(broken.is_empty(), "{}", broken.join("\n"));
+        for m in members {
+            m.node.shutdown().await.expect("shutdown");
+        }
+    })
+    .await;
+    assert!(
+        result.is_ok(),
+        "TIMED OUT: a_commit_answered_before_it_applies_keeps_its_keys_until_it_does"
+    );
+}
+
+/// A write answered by its leader alone is lost when that leader is cut off
+/// and another one takes over. The old leader holds the write's key while the
+/// entry could still commit, and lets it go once its log gives way to the new
+/// leader's: no registration outlives the entry it stands for.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_leader_lets_go_of_the_keys_of_an_entry_its_log_gave_up() {
+    use coordinode_core::txn::write_concern::WriteConcern;
+
+    let result = tokio::time::timeout(Duration::from_secs(120), async {
+        let dirs: Vec<_> = (0..3)
+            .map(|_| tempfile::tempdir().expect("tempdir"))
+            .collect();
+        let mut members = clocked_group(&dirs).await;
+        let key = b"node:0:given-up".to_vec();
+        let (at, seeded) = propose_through_leader(&members, &key).await;
+        await_closed_past(&members, seeded, "every member holds the seed").await;
+        let old = members.remove(at);
+        let snapshot = old.engine.snapshot();
+        assert!(snapshot > seeded, "the attempt reads the seed");
+
+        let others: Vec<u64> = members.iter().map(|m| m.id).collect();
+        coordinode_raft::cluster::nemesis::isolate(old.id, &others);
+        commit_from(
+            &old,
+            snapshot,
+            &key,
+            (b"v", b"lost"),
+            WriteConcern::w1(),
+            coordinode_core::txn::proposal::fresh_proposal_id_base(),
+        )
+        .expect("answered by the leader's own log");
+        assert_eq!(
+            old.engine.pending_commits().in_flight(),
+            1,
+            "the entry could still commit, so its key stays held"
+        );
+
+        let leader = await_ready_leader(&members).await;
+        let after = propose_held(
+            &members[leader].node,
+            &members[leader].engine,
+            &members[leader].oracle,
+            b"node:0:after",
+        );
+        coordinode_raft::cluster::nemesis::heal();
+        members.push(old);
+        await_closed_past(&members, after, "every member follows the new leader").await;
+        let old = members.last().expect("the old leader");
+        await_condition(
+            Duration::from_secs(10),
+            "the old leader holds nothing of the entry it gave up",
+            || old.engine.pending_commits().in_flight() == 0,
+        )
+        .await;
+        for m in &members {
+            assert_eq!(
+                m.engine
+                    .get(Partition::Node, &key)
+                    .expect("read")
+                    .as_deref(),
+                Some(b"v".as_slice()),
+                "member {} holds the lost write",
+                m.id
+            );
+        }
+        for m in members {
+            m.node.shutdown().await.expect("shutdown");
+        }
+    })
+    .await;
+    assert!(
+        result.is_ok(),
+        "TIMED OUT: a_lost_leader_lets_go_of_the_keys_of_an_entry_its_log_gave_up"
     );
 }
