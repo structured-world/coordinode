@@ -17613,7 +17613,7 @@ fn set_property_item(
         return Ok(None);
     };
     // Any other change of a temporal node made a new version already.
-    if bound_temporal_type(out_row, variable, ctx).is_some() && property == "valid_to" {
+    if property == "valid_to" && temporal_type_of_node(out_row, variable, ctx).is_some() {
         set_version_end((variable, node_id), &val, out_row, ctx)?;
         return Ok(None);
     }
@@ -18495,6 +18495,16 @@ fn bound_temporal_type<'r>(
     ctx: &mut ExecutionContext<'_>,
 ) -> Option<&'r str> {
     row_node_id(row, variable)?;
+    temporal_type_of_node(row, variable, ctx)
+}
+
+/// The type of the node `variable` binds in `row` when it is a temporal one.
+/// The caller knows that `variable` binds a node.
+fn temporal_type_of_node<'r>(
+    row: &'r Row,
+    variable: &str,
+    ctx: &mut ExecutionContext<'_>,
+) -> Option<&'r str> {
     let Some(Value::String(primary)) = row.get(&format!("{variable}.__label__")) else {
         return None;
     };
