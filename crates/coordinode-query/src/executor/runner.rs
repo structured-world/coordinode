@@ -18927,23 +18927,11 @@ fn execute_merge_nodes(
         }
     }
 
-    // Safe-reject for temporal labels: MERGE NODES reads source nodes via
-    // 16-byte `encode_node_key`, mutates the target record, and deletes
-    // the non-survivor via `detach_delete_node` — none of these paths are
-    // temporal-aware. Merging two temporal nodes (whether the intent is
-    // "fold version histories" or "treat all versions as one logical
-    // node") needs a per-version write path.
+    // Nothing below reads or writes the versions of a temporal node: merging
+    // two of them means folding their histories.
     for row in input_rows {
-        for var in [source_a, source_b] {
-            if !matches!(row.get(var), Some(Value::Int(_))) {
-                continue;
-            }
-            let Some(Value::String(primary)) = row.get(&format!("{var}.__label__")) else {
-                continue;
-            };
-            if let Ok(Some(s)) = ctx.load_current_label_schema(primary)
-                && s.temporal
-            {
+        for variable in [source_a, source_b] {
+            if let Some(primary) = bound_temporal_type(row, variable, ctx) {
                 return Err(ExecutionError::Unsupported(format!(
                     "MERGE NODES on temporal label '{primary}' is not yet supported: \
                      merging needs to fold per-version histories."
@@ -18952,239 +18940,218 @@ fn execute_merge_nodes(
         }
     }
 
-    let mut out = Vec::with_capacity(input_rows.len());
-
-    for row in input_rows {
-        let a_id = match row.get(source_a) {
-            Some(Value::Int(id)) => NodeId::from_raw(*id as u64),
-            _ => continue,
-        };
-        let b_id = match row.get(source_b) {
-            Some(Value::Int(id)) => NodeId::from_raw(*id as u64),
-            _ => continue,
-        };
-
-        let (target_id, source_id) = if target == source_a {
-            (a_id, b_id)
+    let merge = NodeMerge {
+        target,
+        source: if target == source_a {
+            source_b
         } else {
-            (b_id, a_id)
+            source_a
+        },
+        conflict,
+        transfer: transfer_edges.map(|_| (duplicate, transfer_edge_properties)),
+    };
+    let mut out = Vec::with_capacity(input_rows.len());
+    for row in input_rows {
+        let (Some(target_id), Some(source_id)) = (
+            row_node_id(row, merge.target),
+            row_node_id(row, merge.source),
+        ) else {
+            continue;
         };
+        let (target_id, source_id) = (NodeId::from_raw(target_id), NodeId::from_raw(source_id));
+        out.push(merge.merge_row(row, target_id, source_id, ctx)?);
+    }
+    Ok(out)
+}
 
-        // Idempotent no-op: same node on both sides (already merged previously).
+/// What MERGE NODES does with the nodes of each row.
+struct NodeMerge<'a> {
+    /// The variable of the node that stays.
+    target: &'a str,
+    /// The variable of the node merged into it.
+    source: &'a str,
+    conflict: &'a crate::plan::MergeNodesConflictStrategy,
+    /// With TRANSFER EDGES: what becomes of a relationship both nodes have
+    /// with one peer, and whether the statement names the properties.
+    transfer: Option<(&'a crate::plan::MergeNodesDuplicateStrategy, bool)>,
+}
+
+impl NodeMerge<'_> {
+    /// Merge the node `source_id` into `target_id` and return `row` with the
+    /// result. A pair merged before, one node now or without its source, is
+    /// left as it is.
+    fn merge_row(
+        &self,
+        row: &Row,
+        target_id: NodeId,
+        source_id: NodeId,
+        ctx: &mut ExecutionContext<'_>,
+    ) -> Result<Row, ExecutionError> {
         if target_id == source_id {
-            out.push(row.clone());
-            continue;
+            return Ok(row.clone());
         }
-
-        // Source missing → no-op (idempotent: already merged in a prior attempt).
-        let Some(source_rec) = ctx.mvcc_get_node(ctx.shard_id, source_id)? else {
-            out.push(row.clone());
-            continue;
+        let Some(source) = ctx.mvcc_get_node(ctx.shard_id, source_id)? else {
+            return Ok(row.clone());
         };
-        // Target missing → hard error (the surviving node must exist).
-        let mut target_rec = ctx.mvcc_get_node(ctx.shard_id, target_id)?.ok_or_else(|| {
+        let before = ctx.mvcc_get_node(ctx.shard_id, target_id)?.ok_or_else(|| {
             ExecutionError::Unsupported(format!("MERGE NODES target node {target_id} not found"))
         })?;
 
-        // Capture target's properties BEFORE merge so we can issue per-property
-        // index notifications afterwards (delete-old / insert-new).
-        let target_props_before = target_rec.props.clone();
-        let target_extra_before: HashMap<String, Value> =
-            target_rec.extra.clone().unwrap_or_default();
-        let (target_label, target_schema) = ctx.record_type(&target_rec)?;
-        let target_labels_before = target_rec.labels.clone();
-
-        merge_node_properties(&mut target_rec, &source_rec, conflict, row, ctx)?;
+        let mut merged = before.clone();
+        let (label, schema) = ctx.record_type(&before)?;
+        merge_node_properties(&mut merged, &source, self.conflict, row, ctx)?;
         // An ON CONFLICT SET of a label leaves the survivor one type label
         // and its own auxiliary ones.
-        if target_rec.labels != target_labels_before {
-            ctx.relabel(&mut target_rec, &target_labels_before, None)?;
-            ctx.note_labels_before(target_id, &target_labels_before)?;
-            ctx.stat_labels_changed(&target_labels_before, &target_rec.labels)?;
+        if merged.labels != before.labels {
+            ctx.relabel(&mut merged, &before.labels, None)?;
+            ctx.note_labels_before(target_id, &before.labels)?;
+            ctx.stat_labels_changed(&before.labels, &merged.labels)?;
+        }
+        if let Some(schema) = &schema {
+            admit_merged_properties(&before, &merged, &label, schema, ctx)?;
         }
 
-        // STRICT / VALIDATED schema enforcement: a merged record may carry
-        // properties that the target's label doesn't accept (source-only
-        // declared props, type mismatches). Reject before mutating storage —
-        // otherwise the merge would commit invalid records that violate the
-        // schema contract.
-        if let Some(schema) = target_schema {
-            for (&field_id, val) in &target_rec.props {
-                let Some(prop_name) = ctx.interner.resolve(field_id) else {
-                    continue;
-                };
-                let prop_name = prop_name.to_string();
-                // Skip properties that already existed on target before the
-                // merge — they were valid then, still valid now.
-                if target_props_before.get(&field_id) == Some(val) {
-                    continue;
-                }
-                match schema.mode {
-                    SchemaMode::Strict => match schema.get_property(&prop_name) {
-                        None => {
-                            return Err(ExecutionError::SchemaViolation(format!(
-                                "MERGE NODES would set unknown property '{prop_name}' \
-                                 on strict label '{target_label}'"
-                            )));
-                        }
-                        Some(def) if def.is_computed() => {
-                            return Err(ExecutionError::SchemaViolation(format!(
-                                "MERGE NODES cannot SET computed property '{prop_name}' \
-                                 on label '{target_label}'"
-                            )));
-                        }
-                        Some(def) => {
-                            validate_one(&prop_name, val, def).map_err(schema_refusal)?;
-                        }
-                    },
-                    SchemaMode::Validated => {
-                        if let Some(def) = schema.get_property(&prop_name) {
-                            if def.is_computed() {
-                                return Err(ExecutionError::SchemaViolation(format!(
-                                    "MERGE NODES cannot SET computed property '{prop_name}' \
-                                     on label '{target_label}'"
-                                )));
-                            }
-                            validate_one(&prop_name, val, def).map_err(schema_refusal)?;
-                        }
-                    }
-                    SchemaMode::Flexible => {
-                        if let Some(def) = schema.get_property(&prop_name) {
-                            validate_members(&prop_name, val, def).map_err(schema_refusal)?;
-                        }
-                    }
-                }
-            }
-            // The overflow `extra` map carries undeclared properties; under
-            // STRICT this slot must be empty. Catch source-only fields that
-            // were merged into the target's extra and bail rather than
-            // committing an out-of-schema record.
-            if matches!(schema.mode, SchemaMode::Strict)
-                && let Some(extra) = &target_rec.extra
-            {
-                for (name, val) in extra {
-                    if target_extra_before.get(name) == Some(val) {
-                        continue;
-                    }
-                    return Err(ExecutionError::SchemaViolation(format!(
-                        "MERGE NODES would set unknown property '{name}' \
-                         on strict label '{target_label}'"
-                    )));
-                }
-            }
+        // The transfer reads the source's adjacency, so it goes before the
+        // deletion. The deletion goes before the target's index changes: the
+        // source would still hold a unique value the target takes over.
+        if let Some((duplicate, with_properties)) = self.transfer {
+            transfer_node_edges(source_id, target_id, duplicate, with_properties, ctx)?;
         }
-
-        // Edge transfer first — needs source's adj entries intact.
-        if transfer_edges.is_some() {
-            transfer_node_edges(
-                source_id,
-                target_id,
-                duplicate,
-                transfer_edge_properties,
-                ctx,
-            )?;
-        }
-
-        // Delete source SECOND, before issuing target's index updates. Unique
-        // B-tree indexes on shared properties would otherwise reject the
-        // target's new value because the source still holds the old key.
         detach_delete_node(source_id, ctx)?;
-
-        // Now safe to register target's merged property changes with the
-        // index registries — any colliding source entries are gone.
         notify_indexes_for_target_change(
             target_id,
-            &target_labels_before,
-            &target_props_before,
-            &target_rec.props,
+            &before.labels,
+            &before.props,
+            &merged.props,
             ctx,
         )?;
         // A label the merge added or removed moves the survivor into or out
         // of that label's indexes, at its merged values.
-        if target_rec.labels != target_labels_before {
-            ctx.index_labels_changed(target_id, None, &target_labels_before, &target_rec)?;
+        if merged.labels != before.labels {
+            ctx.index_labels_changed(target_id, None, &before.labels, &merged)?;
         }
-
-        // Persist merged target record.
-        ctx.mvcc_put_node(ctx.shard_id, target_id, &target_rec)?;
+        ctx.mvcc_put_node(ctx.shard_id, target_id, &merged)?;
         ctx.write_stats.properties_set += 1;
 
-        // Fire BEFORE COMMIT UPDATE triggers on the merged target node's
-        // labels. MERGE NODES logically rewrites the target's prop set —
-        // `$before` is the target's pre-merge property map (resolved via the
-        // interner, plus pre-merge `extra`); `$after` is the post-merge
-        // prop map. Symmetric with SET-driven UPDATE firing.
-        let mut before_props: std::collections::BTreeMap<String, Value> =
-            std::collections::BTreeMap::new();
-        for (&fid, v) in &target_props_before {
-            if let Some(name) = ctx.interner.resolve(fid) {
-                before_props.insert(name.to_string(), v.clone());
-            }
-        }
-        for (name, v) in &target_extra_before {
-            before_props.insert(name.clone(), v.clone());
-        }
-        let (target_labels_now, after_props) = snapshot_node_record(&target_rec, ctx)?;
-        let trigger_params = trigger_params_for_node_update(target_id, &before_props, &after_props);
-        for label in &target_labels_now {
-            let target_segment =
-                coordinode_core::schema::triggers::TriggerTargetSchema::label(label.clone())
-                    .index_key_segment();
-            let matched = ctx.lookup_matching_triggers(&target_segment, "u")?;
-            if !matched.is_empty() {
-                fire_before_commit_triggers(&matched, &trigger_params, ctx)?;
-            }
-        }
-
-        // Refresh the row's pre-bound property columns for the target variable
-        // so downstream RETURN / WITH / WHERE expressions see merged values
-        // without having to re-read storage. Property access in the executor
-        // is row-column-first.
-        let target_var = target;
-        let mut row_with_refresh = row.clone();
-        // Remove all stale columns for the target var first (handles drops via
-        // ON CONFLICT SET — currently impossible, but defensive).
-        let stale_keys: Vec<String> = row_with_refresh
-            .iter()
-            .filter(|(k, _)| k.starts_with(&format!("{target_var}.")))
-            .map(|(k, _)| k.clone())
-            .collect();
-        for k in stale_keys {
-            row_with_refresh.remove(&k);
-        }
-        for (&field_id, value) in &target_rec.props {
-            if let Some(field_name) = ctx.interner.resolve(field_id) {
-                row_with_refresh.insert(format!("{target_var}.{field_name}"), value.clone());
-            }
-        }
-        if let Some(extra) = &target_rec.extra {
-            for (name, value) in extra {
-                row_with_refresh.insert(format!("{target_var}.{name}"), value.clone());
-            }
-        }
-        // Stale columns were all dropped above, so the plain insert suffices.
-        insert_label_columns(&mut row_with_refresh, target_var, &target_rec, ctx)?;
-
-        // The non-surviving variable's columns refer to a deleted node — drop
-        // them so RETURN/WITH/WHERE never resolve them to stale values.
-        let source_var = if target == source_a {
-            source_b
-        } else {
-            source_a
-        };
-        let drop_keys: Vec<String> = row_with_refresh
-            .iter()
-            .filter(|(k, _)| k == &source_var || k.starts_with(&format!("{source_var}.")))
-            .map(|(k, _)| k.clone())
-            .collect();
-        for k in drop_keys {
-            row_with_refresh.remove(&k);
-        }
-
-        out.push(row_with_refresh);
+        fire_merged_update(target_id, &before, &merged, ctx)?;
+        self.merged_row(row, &merged, ctx)
     }
 
-    Ok(out)
+    /// `row` with the columns of the target as `merged` has them, for the
+    /// clauses that follow read the row and not the store, and without those
+    /// of the source, whose node is gone.
+    fn merged_row(
+        &self,
+        row: &Row,
+        merged: &NodeRecord,
+        ctx: &mut ExecutionContext<'_>,
+    ) -> Result<Row, ExecutionError> {
+        let Self { target, source, .. } = *self;
+        let target_columns = format!("{target}.");
+        let source_columns = format!("{source}.");
+        let mut refreshed: Row = row
+            .iter()
+            .filter(|(column, _)| {
+                column.as_str() != source
+                    && !column.starts_with(&target_columns)
+                    && !column.starts_with(&source_columns)
+            })
+            .map(|(column, value)| (column.clone(), value.clone()))
+            .collect();
+        for (&field_id, value) in &merged.props {
+            if let Some(name) = ctx.interner.resolve(field_id) {
+                refreshed.insert(format!("{target}.{name}"), value.clone());
+            }
+        }
+        for (name, value) in merged.extra.iter().flatten() {
+            refreshed.insert(format!("{target}.{name}"), value.clone());
+        }
+        insert_label_columns(&mut refreshed, target, merged, ctx)?;
+        Ok(refreshed)
+    }
+}
+
+/// Refuse a merge that gives a node of the type `label` a property value its
+/// schema does not admit. A value the node had before the merge is not
+/// checked again.
+fn admit_merged_properties(
+    before: &NodeRecord,
+    merged: &NodeRecord,
+    label: &str,
+    schema: &LabelSchema,
+    ctx: &ExecutionContext<'_>,
+) -> Result<(), ExecutionError> {
+    for (field_id, value) in &merged.props {
+        if before.props.get(field_id) == Some(value) {
+            continue;
+        }
+        if let Some(name) = ctx.interner.resolve(*field_id) {
+            admit_merged_property(name, value, label, schema)?;
+        }
+    }
+    // The overflow map has the undeclared properties, and a STRICT type
+    // admits none.
+    if !matches!(schema.mode, SchemaMode::Strict) {
+        return Ok(());
+    }
+    for (name, value) in merged.extra.iter().flatten() {
+        let kept = before.extra.as_ref().and_then(|extra| extra.get(name));
+        if kept != Some(value) {
+            return Err(unknown_merged_property(name, label));
+        }
+    }
+    Ok(())
+}
+
+/// [`admit_merged_properties`] for the one property `name`.
+fn admit_merged_property(
+    name: &str,
+    value: &Value,
+    label: &str,
+    schema: &LabelSchema,
+) -> Result<(), ExecutionError> {
+    match (schema.mode, schema.get_property(name)) {
+        (SchemaMode::Strict, None) => Err(unknown_merged_property(name, label)),
+        (SchemaMode::Validated | SchemaMode::Flexible, None) => Ok(()),
+        (SchemaMode::Flexible, Some(def)) => {
+            validate_members(name, value, def).map_err(schema_refusal)
+        }
+        (SchemaMode::Strict | SchemaMode::Validated, Some(def)) if def.is_computed() => {
+            Err(ExecutionError::SchemaViolation(format!(
+                "MERGE NODES cannot SET computed property '{name}' on label '{label}'"
+            )))
+        }
+        (SchemaMode::Strict | SchemaMode::Validated, Some(def)) => {
+            validate_one(name, value, def).map_err(schema_refusal)
+        }
+    }
+}
+
+fn unknown_merged_property(name: &str, label: &str) -> ExecutionError {
+    ExecutionError::SchemaViolation(format!(
+        "MERGE NODES would set unknown property '{name}' on strict label '{label}'"
+    ))
+}
+
+/// Fire the BEFORE COMMIT UPDATE triggers of the labels the surviving node
+/// has after the merge, with its properties before and after it.
+fn fire_merged_update(
+    node_id: NodeId,
+    before: &NodeRecord,
+    merged: &NodeRecord,
+    ctx: &mut ExecutionContext<'_>,
+) -> Result<(), ExecutionError> {
+    let before_props = named_props(before, ctx);
+    let (labels, after_props) = snapshot_node_record(merged, ctx)?;
+    let params = trigger_params_for_node_update(node_id, &before_props, &after_props);
+    for label in labels {
+        let target = TriggerTargetSchema::label(label).index_key_segment();
+        let matched = ctx.lookup_matching_triggers(&target, "u")?;
+        if !matched.is_empty() {
+            fire_before_commit_triggers(&matched, &params, ctx)?;
+        }
+    }
+    Ok(())
 }
 
 /// CLONE NODE executor: deep-copy a bound node into a fresh node.
@@ -19410,7 +19377,7 @@ fn clone_incident_edges(
 ) -> Result<(), ExecutionError> {
     let edge_types = ctx.list_edge_types()?;
     for et in &edge_types {
-        // Temporal edge types keep one edgeprop entry per `valid_from`; cloning
+        // Temporal edge types keep one edgeprop entry per `valid_from`.
         // Cloning a temporal node's CURRENT incident edges (never the version
         // history) onto the clone requires the cloned edge to be injected into
         // the per-version edgeprop store AND any vector/secondary index on that
@@ -19426,54 +19393,62 @@ fn clone_incident_edges(
             let has_incident =
                 ctx.adj_get_fwd(et, a_id)?.is_some() || ctx.adj_get_rev(et, a_id)?.is_some();
             if has_incident {
-                return Err(match shape {
-                    Err(column) => independently_identified(et, &column),
-                    Ok(_) => ExecutionError::Unsupported(format!(
-                        "CLONE NODE WITH EDGES does not yet clone temporal edge type '{et}' \
-                         (pending bitemporal index-maintenance); the node and its non-temporal \
-                         edges clone normally."
-                    )),
-                });
+                return Err(uncloned_edge_type(et, shape));
             }
             continue;
         }
         // Outgoing edges a→x  ⇒  b→x  (self-loop a→a ⇒ b→b).
-        if let Some(fwd) = ctx.adj_get_fwd(et, a_id)? {
-            let targets: Vec<u64> = fwd.iter().collect();
+        if let Some(targets) = ctx.adj_get_fwd(et, a_id)? {
             let budget = Arc::clone(&ctx.budget);
             let _walked = walked_adjacency(&budget, targets.len())?;
-            for x_uid in targets {
-                let x = NodeId::from_raw(x_uid);
+            for x in targets.iter().map(NodeId::from_raw) {
                 let tgt = if x == a_id { b_id } else { x };
-                let props = ctx.mvcc_get_edge_props(et, a_id, x)?;
-                ctx.adj_merge_add_fwd(et, b_id, tgt.as_raw());
-                ctx.adj_merge_add_rev(et, tgt, b_id.as_raw());
-                if let Some(p) = props {
-                    ctx.mvcc_put_edge_props(et, b_id, tgt, &p)?;
-                }
+                copy_edge(et, (a_id, x), (b_id, tgt), ctx)?;
             }
         }
         // Incoming edges x→a  ⇒  x→b. The self-loop was already cloned by the
         // forward scan, so skip x == a here.
-        if let Some(rev) = ctx.adj_get_rev(et, a_id)? {
-            let sources: Vec<u64> = rev.iter().collect();
+        if let Some(sources) = ctx.adj_get_rev(et, a_id)? {
             let budget = Arc::clone(&ctx.budget);
             let _walked = walked_adjacency(&budget, sources.len())?;
-            for x_uid in sources {
-                let x = NodeId::from_raw(x_uid);
-                if x == a_id {
-                    continue;
-                }
-                let props = ctx.mvcc_get_edge_props(et, x, a_id)?;
-                ctx.adj_merge_add_fwd(et, x, b_id.as_raw());
-                ctx.adj_merge_add_rev(et, b_id, x.as_raw());
-                if let Some(p) = props {
-                    ctx.mvcc_put_edge_props(et, x, b_id, &p)?;
+            for x in sources.iter().map(NodeId::from_raw) {
+                if x != a_id {
+                    copy_edge(et, (x, a_id), (x, b_id), ctx)?;
                 }
             }
         }
     }
     Ok(())
+}
+
+/// The refusal to clone the relationships of a type whose [`edge_type_shape`]
+/// is not that of single ones.
+fn uncloned_edge_type(edge_type: &str, shape: Result<bool, String>) -> ExecutionError {
+    match shape {
+        Err(column) => independently_identified(edge_type, &column),
+        Ok(_) => ExecutionError::Unsupported(format!(
+            "CLONE NODE WITH EDGES does not yet clone temporal edge type '{edge_type}' \
+             (pending bitemporal index-maintenance); the node and its non-temporal \
+             edges clone normally."
+        )),
+    }
+}
+
+/// Create a relationship of `edge_type` between the source and target `new`
+/// with the properties of the one between those of `old`.
+fn copy_edge(
+    edge_type: &str,
+    old: (NodeId, NodeId),
+    new: (NodeId, NodeId),
+    ctx: &mut ExecutionContext<'_>,
+) -> Result<(), ExecutionError> {
+    let props = ctx.mvcc_get_edge_props(edge_type, old.0, old.1)?;
+    ctx.adj_merge_add_fwd(edge_type, new.0, new.1.as_raw());
+    ctx.adj_merge_add_rev(edge_type, new.1, new.0.as_raw());
+    match props {
+        Some(props) => ctx.mvcc_put_edge_props(edge_type, new.0, new.1, &props),
+        None => Ok(()),
+    }
 }
 
 /// A snapshot of one edge type's neighbours of the source node, captured before
@@ -19487,6 +19462,24 @@ struct RedirectSnap {
     temporal: bool,
 }
 
+impl RedirectSnap {
+    /// Make the relationship between the source and target `old` one between
+    /// those of `new`, with its properties.
+    fn repoint(
+        &self,
+        old: (NodeId, NodeId),
+        new: (NodeId, NodeId),
+        ctx: &mut ExecutionContext<'_>,
+    ) -> Result<(), ExecutionError> {
+        let edge_type = &self.edge_type;
+        ctx.adj_merge_remove_fwd(edge_type, old.0, old.1.as_raw());
+        ctx.adj_merge_remove_rev(edge_type, old.1, old.0.as_raw());
+        ctx.adj_merge_add_fwd(edge_type, new.0, new.1.as_raw());
+        ctx.adj_merge_add_rev(edge_type, new.1, new.0.as_raw());
+        ctx.mvcc_move_edge_props_versioned(edge_type, old.0, old.1, new.0, new.1, self.temporal)
+    }
+}
+
 /// REDIRECT EDGES executor: move a bound node's edges onto another bound node.
 ///
 /// Outgoing `a→x` becomes `b→x`, incoming `x→a` becomes `x→b`, via posting-list
@@ -19494,8 +19487,8 @@ struct RedirectSnap {
 /// canonical edge-rewiring helper. The self-loop `a→a` re-points by direction:
 /// `BOTH` ⇒ `b→b` (both endpoints move, processed once), `OUTGOING` ⇒ `b→a`,
 /// `INCOMING` ⇒ `a→b`. Adjacency is a set, so re-pointing onto an edge the
-/// destination already has is naturally idempotent. Temporal edge types are
-/// safe-rejected (per-version re-pointing is a follow-up).
+/// destination already has is naturally idempotent. An edge of a temporal type
+/// moves with every version it has.
 fn execute_redirect_edges(
     input_rows: &[Row],
     source: &str,
@@ -19504,153 +19497,117 @@ fn execute_redirect_edges(
     direction: crate::plan::RedirectDirection,
     ctx: &mut ExecutionContext<'_>,
 ) -> Result<Vec<Row>, ExecutionError> {
-    use crate::plan::RedirectDirection;
-
-    if source == target {
-        // Redirecting a node's edges onto itself changes nothing.
-        return Ok(input_rows.to_vec());
-    }
-    let do_out = matches!(
-        direction,
-        RedirectDirection::Both | RedirectDirection::Outgoing
-    );
-    let do_in = matches!(
-        direction,
-        RedirectDirection::Both | RedirectDirection::Incoming
-    );
-    let both = matches!(direction, RedirectDirection::Both);
-
-    let types: Vec<String> = match edge_types {
-        Some(ts) => ts.to_vec(),
-        None => ctx.list_edge_types()?,
-    };
-
-    let mut out = Vec::with_capacity(input_rows.len());
-    for row in input_rows {
-        let a_id = match row.get(source) {
-            Some(Value::Int(id)) => NodeId::from_raw(*id as u64),
-            _ => {
-                out.push(row.clone());
-                continue;
+    // Redirecting a node's edges onto itself changes nothing.
+    if source != target {
+        let registered;
+        let types: &[String] = match edge_types {
+            Some(named) => named,
+            None => {
+                registered = ctx.list_edge_types()?;
+                &registered
             }
         };
-        let b_id = match row.get(target) {
-            Some(Value::Int(id)) => NodeId::from_raw(*id as u64),
-            _ => {
-                out.push(row.clone());
+        for row in input_rows {
+            let (Some(a), Some(b)) = (row_node_id(row, source), row_node_id(row, target)) else {
+                continue;
+            };
+            if a == b {
                 continue;
             }
-        };
-        if a_id == b_id {
-            out.push(row.clone());
-            continue;
-        }
-
-        // The redirect moves every edge of `a` it finds; an edge attached to
-        // `a` after this read is one it never moved, and the two write
-        // different keys. Without a type filter the promise covers types not
-        // known yet as well, so the claim covers the whole node.
-        if edge_types.is_some() {
-            for et in &types {
-                if do_out {
-                    ctx.claim_incident_set_complete(et, a_id, true);
-                }
-                if do_in {
-                    ctx.claim_incident_set_complete(et, a_id, false);
-                }
-            }
-        } else {
-            ctx.claim_all_incident_sets_complete(a_id);
-        }
-
-        // Snapshot every selected type's neighbours BEFORE mutating, so a later
-        // remove never perturbs a list still being read. The snapshots are
-        // counted and held while the edges move.
-        let budget = Arc::clone(&ctx.budget);
-        let mut snapped = budget.empty_charge();
-        let mut snaps: Vec<RedirectSnap> = Vec::with_capacity(types.len());
-        for et in &types {
-            let out_neighbours: Vec<u64> = if do_out {
-                ctx.adj_get_fwd(et, a_id)?
-                    .map(|p| p.iter().collect())
-                    .unwrap_or_default()
+            let (a_id, b_id) = (NodeId::from_raw(a), NodeId::from_raw(b));
+            // The redirect moves every edge of `a` it finds; an edge attached
+            // to `a` after this read is one it never moved, and the two write
+            // different keys. Without a type filter the promise covers types
+            // not known yet as well, so the claim covers the whole node.
+            if edge_types.is_none() {
+                ctx.claim_all_incident_sets_complete(a_id);
             } else {
-                Vec::new()
-            };
-            let in_neighbours: Vec<u64> = if do_in {
-                ctx.adj_get_rev(et, a_id)?
-                    .map(|p| p.iter().collect())
-                    .unwrap_or_default()
-            } else {
-                Vec::new()
-            };
-            let edges = out_neighbours.len() + in_neighbours.len();
-            budget.work(edges as u64)?;
-            snapped.grow((edges * core::mem::size_of::<u64>()) as u64)?;
-            if !out_neighbours.is_empty() || !in_neighbours.is_empty() {
-                snaps.push(RedirectSnap {
-                    edge_type: et.clone(),
-                    out_neighbours,
-                    in_neighbours,
-                    temporal: lookup_edge_type_temporal(et, ctx)?,
-                });
+                claim_redirected_sets(types, a_id, &direction, ctx);
             }
+            redirect_node_edges(a_id, b_id, types, &direction, ctx)?;
         }
-
-        for snap in &snaps {
-            let et = &snap.edge_type;
-            // Outgoing a→x ⇒ b→x (self-loop ⇒ b→b in BOTH, else b→a).
-            for &x_uid in &snap.out_neighbours {
-                let x = NodeId::from_raw(x_uid);
-                if x == a_id {
-                    let new_tgt = if both { b_id } else { a_id };
-                    ctx.adj_merge_remove_fwd(et, a_id, a_id.as_raw());
-                    ctx.adj_merge_remove_rev(et, a_id, a_id.as_raw());
-                    ctx.adj_merge_add_fwd(et, b_id, new_tgt.as_raw());
-                    ctx.adj_merge_add_rev(et, new_tgt, b_id.as_raw());
-                    ctx.mvcc_move_edge_props_versioned(
-                        et,
-                        a_id,
-                        a_id,
-                        b_id,
-                        new_tgt,
-                        snap.temporal,
-                    )?;
-                } else {
-                    ctx.adj_merge_remove_fwd(et, a_id, x.as_raw());
-                    ctx.adj_merge_remove_rev(et, x, a_id.as_raw());
-                    ctx.adj_merge_add_fwd(et, b_id, x.as_raw());
-                    ctx.adj_merge_add_rev(et, x, b_id.as_raw());
-                    ctx.mvcc_move_edge_props_versioned(et, a_id, x, b_id, x, snap.temporal)?;
-                }
-            }
-            // Incoming x→a ⇒ x→b.
-            for &x_uid in &snap.in_neighbours {
-                let x = NodeId::from_raw(x_uid);
-                if x == a_id {
-                    // Self-loop already handled by the outgoing pass in BOTH.
-                    if both {
-                        continue;
-                    }
-                    // INCOMING-only: a→a ⇒ a→b (target moves, source stays).
-                    ctx.adj_merge_remove_fwd(et, a_id, a_id.as_raw());
-                    ctx.adj_merge_remove_rev(et, a_id, a_id.as_raw());
-                    ctx.adj_merge_add_fwd(et, a_id, b_id.as_raw());
-                    ctx.adj_merge_add_rev(et, b_id, a_id.as_raw());
-                    ctx.mvcc_move_edge_props_versioned(et, a_id, a_id, a_id, b_id, snap.temporal)?;
-                } else {
-                    ctx.adj_merge_remove_fwd(et, x, a_id.as_raw());
-                    ctx.adj_merge_remove_rev(et, a_id, x.as_raw());
-                    ctx.adj_merge_add_fwd(et, x, b_id.as_raw());
-                    ctx.adj_merge_add_rev(et, b_id, x.as_raw());
-                    ctx.mvcc_move_edge_props_versioned(et, x, a_id, x, b_id, snap.temporal)?;
-                }
-            }
-        }
-
-        out.push(row.clone());
     }
-    Ok(out)
+    Ok(input_rows.to_vec())
+}
+
+/// State that the lists of `types` that a redirect in `direction` takes from
+/// `node_id` are the complete ones.
+fn claim_redirected_sets(
+    types: &[String],
+    node_id: NodeId,
+    direction: &crate::plan::RedirectDirection,
+    ctx: &mut ExecutionContext<'_>,
+) {
+    use crate::plan::RedirectDirection as D;
+    for edge_type in types {
+        if matches!(direction, D::Both | D::Outgoing) {
+            ctx.claim_incident_set_complete(edge_type, node_id, true);
+        }
+        if matches!(direction, D::Both | D::Incoming) {
+            ctx.claim_incident_set_complete(edge_type, node_id, false);
+        }
+    }
+}
+
+/// Move the relationships of `types` that `a_id` has in `direction` to
+/// `b_id`.
+fn redirect_node_edges(
+    a_id: NodeId,
+    b_id: NodeId,
+    types: &[String],
+    direction: &crate::plan::RedirectDirection,
+    ctx: &mut ExecutionContext<'_>,
+) -> Result<(), ExecutionError> {
+    use crate::plan::RedirectDirection as D;
+
+    // Every selected type's neighbours are read before the first change, so
+    // no removal perturbs a list still to be read. The snapshots are counted
+    // and held while the edges move.
+    let budget = Arc::clone(&ctx.budget);
+    let mut snapped = budget.empty_charge();
+    let mut snaps: Vec<RedirectSnap> = Vec::with_capacity(types.len());
+    for edge_type in types {
+        let mut out_neighbours = Vec::new();
+        if matches!(direction, D::Both | D::Outgoing)
+            && let Some(peers) = ctx.adj_get_fwd(edge_type, a_id)?
+        {
+            out_neighbours.extend(peers.iter());
+        }
+        let mut in_neighbours = Vec::new();
+        if matches!(direction, D::Both | D::Incoming)
+            && let Some(peers) = ctx.adj_get_rev(edge_type, a_id)?
+        {
+            in_neighbours.extend(peers.iter());
+        }
+        let edges = out_neighbours.len() + in_neighbours.len();
+        budget.work(edges as u64)?;
+        snapped.grow((edges * core::mem::size_of::<u64>()) as u64)?;
+        if edges > 0 {
+            snaps.push(RedirectSnap {
+                edge_type: edge_type.clone(),
+                out_neighbours,
+                in_neighbours,
+                temporal: lookup_edge_type_temporal(edge_type, ctx)?,
+            });
+        }
+    }
+
+    // Both ends of a self-loop move when both directions do, once, with the
+    // outgoing ones. Otherwise only the end that is redirected moves.
+    let both = matches!(direction, D::Both);
+    for snap in &snaps {
+        for x in snap.out_neighbours.iter().copied().map(NodeId::from_raw) {
+            let new_tgt = if both && x == a_id { b_id } else { x };
+            snap.repoint((a_id, x), (b_id, new_tgt), ctx)?;
+        }
+        for x in snap.in_neighbours.iter().copied().map(NodeId::from_raw) {
+            if both && x == a_id {
+                continue;
+            }
+            snap.repoint((x, a_id), (x, b_id), ctx)?;
+        }
+    }
+    Ok(())
 }
 
 /// Merge `source.props` into `target.props` per the chosen conflict strategy.
@@ -19663,48 +19620,24 @@ fn merge_node_properties(
     ctx: &mut ExecutionContext<'_>,
 ) -> Result<(), ExecutionError> {
     use crate::plan::MergeNodesConflictStrategy as S;
+    let extra = source.extra.as_ref();
     match conflict {
         S::KeepFirst => {
-            // Target wins on collision; source fills only missing keys.
-            for (k, v) in &source.props {
-                target.props.entry(*k).or_insert_with(|| v.clone());
-            }
-            if let Some(src_extra) = &source.extra {
-                let tgt_extra = target.extra.get_or_insert_with(HashMap::new);
-                for (k, v) in src_extra {
-                    tgt_extra.entry(k.clone()).or_insert_with(|| v.clone());
-                }
+            fill_missing(&mut target.props, &source.props);
+            if let Some(extra) = extra {
+                fill_missing(target.extra.get_or_insert_with(HashMap::new), extra);
             }
         }
         S::KeepLast => {
-            for (k, v) in &source.props {
-                target.props.insert(*k, v.clone());
-            }
-            if let Some(src_extra) = &source.extra {
-                let tgt_extra = target.extra.get_or_insert_with(HashMap::new);
-                for (k, v) in src_extra {
-                    tgt_extra.insert(k.clone(), v.clone());
-                }
+            replace_with(&mut target.props, &source.props);
+            if let Some(extra) = extra {
+                replace_with(target.extra.get_or_insert_with(HashMap::new), extra);
             }
         }
         S::Coalesce => {
-            // Non-null source fills nulls on target (or missing keys).
-            for (k, v) in &source.props {
-                let existing = target.props.get(k);
-                let target_is_null_or_missing = matches!(existing, None | Some(Value::Null));
-                if target_is_null_or_missing && !matches!(v, Value::Null) {
-                    target.props.insert(*k, v.clone());
-                }
-            }
-            if let Some(src_extra) = &source.extra {
-                let tgt_extra = target.extra.get_or_insert_with(HashMap::new);
-                for (k, v) in src_extra {
-                    let existing = tgt_extra.get(k);
-                    let null_or_missing = matches!(existing, None | Some(Value::Null));
-                    if null_or_missing && !matches!(v, Value::Null) {
-                        tgt_extra.insert(k.clone(), v.clone());
-                    }
-                }
+            fill_nulls(&mut target.props, &source.props);
+            if let Some(extra) = extra {
+                fill_nulls(target.extra.get_or_insert_with(HashMap::new), extra);
             }
         }
         S::SetExpressions(items) => {
@@ -19717,6 +19650,40 @@ fn merge_node_properties(
         }
     }
     Ok(())
+}
+
+/// Add the values of `source` whose keys `target` lacks.
+fn fill_missing<K: Clone + Eq + core::hash::Hash>(
+    target: &mut HashMap<K, Value>,
+    source: &HashMap<K, Value>,
+) {
+    for (key, value) in source {
+        target.entry(key.clone()).or_insert_with(|| value.clone());
+    }
+}
+
+/// Add every value of `source`, over the one `target` has for the key.
+fn replace_with<K: Clone + Eq + core::hash::Hash>(
+    target: &mut HashMap<K, Value>,
+    source: &HashMap<K, Value>,
+) {
+    for (key, value) in source {
+        target.insert(key.clone(), value.clone());
+    }
+}
+
+/// Add the values of `source`, nulls aside, whose keys `target` lacks or has
+/// as null.
+fn fill_nulls<K: Clone + Eq + core::hash::Hash>(
+    target: &mut HashMap<K, Value>,
+    source: &HashMap<K, Value>,
+) {
+    for (key, value) in source {
+        let vacant = matches!(target.get(key), None | Some(Value::Null));
+        if vacant && !matches!(value, Value::Null) {
+            target.insert(key.clone(), value.clone());
+        }
+    }
 }
 
 /// Apply a single `SET` item against an in-memory `NodeRecord` during MERGE NODES.
@@ -19801,157 +19768,120 @@ fn transfer_node_edges(
     transfer_edge_properties: bool,
     ctx: &mut ExecutionContext<'_>,
 ) -> Result<(), ExecutionError> {
-    use crate::plan::MergeNodesDuplicateStrategy as D;
+    // The properties of a relationship always move with it: TRANSFER EDGE
+    // PROPERTIES states what happens anyway.
+    let _ = transfer_edge_properties;
 
-    let edge_types = ctx.list_edge_types()?;
-    for edge_type in &edge_types {
+    for edge_type in &ctx.list_edge_types()? {
         // A type identified by its own discriminator holds no edge a
         // statement wrote, so it is refused only when the node has one.
         let shape = edge_type_shape(edge_type, ctx)?;
         for direction in [AdjDirection::Out, AdjDirection::In] {
-            let Some(plist) = (match direction {
-                AdjDirection::Out => ctx.adj_get_fwd(edge_type, source_id),
-                AdjDirection::In => ctx.adj_get_rev(edge_type, source_id),
-            })?
-            else {
+            let Some(peers) = adjacent(edge_type, source_id, direction, ctx)? else {
                 continue;
             };
             let temporal = shape
                 .as_ref()
                 .map(|t| *t)
                 .map_err(|column| independently_identified(edge_type, column))?;
-
-            // Snapshot peers — iterating the live posting list while issuing
-            // merge_remove on it during the loop would be safe (deferred) but
-            // collecting up-front keeps the loop body simpler.
-            let peers: Vec<u64> = plist.iter().collect();
             let budget = Arc::clone(&ctx.budget);
             let _walked = walked_adjacency(&budget, peers.len())?;
-            let target_plist = match direction {
-                AdjDirection::Out => ctx.adj_get_fwd(edge_type, target_id),
-                AdjDirection::In => ctx.adj_get_rev(edge_type, target_id),
-            }?;
-
-            for peer_uid in peers {
-                let mut peer_id = NodeId::from_raw(peer_uid);
-                // Self-loop b→b becomes target→target.
-                if peer_id == source_id {
-                    peer_id = target_id;
-                }
-
-                let already_on_target = target_plist
-                    .as_ref()
-                    .is_some_and(|p| p.iter().any(|u| u == peer_id.as_raw()));
-
-                // Edge endpoints in the canonical (src, tgt) order used by edgeprop.
-                let (old_src, old_tgt) = match direction {
-                    AdjDirection::Out => (source_id, NodeId::from_raw(peer_uid)),
-                    AdjDirection::In => (NodeId::from_raw(peer_uid), source_id),
-                };
-                let (new_src, new_tgt) = match direction {
-                    AdjDirection::Out => (target_id, peer_id),
-                    AdjDirection::In => (peer_id, target_id),
-                };
-
-                let is_duplicate = already_on_target;
-                let keep_old_edge = matches!(duplicate, D::KeepTarget) && is_duplicate;
-
-                if keep_old_edge {
-                    // Drop the source-side edge entirely (no transfer).
-                    // Remove from source's posting list + counterpart, and
-                    // delete edgeprop for the old endpoints. The source's own
-                    // list is deleted after the loop, naming none of them.
-                    match direction {
-                        AdjDirection::Out => ctx.adj_unhook_from_target(
-                            edge_type,
-                            source_id,
-                            NodeId::from_raw(peer_uid),
-                        ),
-                        AdjDirection::In => ctx.adj_merge_remove_fwd(
-                            edge_type,
-                            NodeId::from_raw(peer_uid),
-                            source_id.as_raw(),
-                        ),
-                    };
-                    delete_edgeprop_for_pair(edge_type, old_src, old_tgt, temporal, ctx)?;
-                    ctx.write_stats.edges_deleted += 1;
-                    continue;
-                }
-
-                // Re-point this edge.
-                // 1. Adjacency rewrite: remove source from posting lists; add target.
-                match direction {
-                    AdjDirection::Out => {
-                        ctx.adj_unhook_from_target(edge_type, source_id, NodeId::from_raw(peer_uid))
-                    }
-                    AdjDirection::In => ctx.adj_merge_remove_fwd(
-                        edge_type,
-                        NodeId::from_raw(peer_uid),
-                        source_id.as_raw(),
-                    ),
-                };
-
-                // For KeepBoth duplicate strategy: add even if duplicate (parallel edge).
-                // For MergeProperties/KeepTarget where edge persists, also add — uniqueness
-                // is enforced by posting list de-dup on the key value.
-                match direction {
-                    AdjDirection::Out => {
-                        ctx.adj_merge_add_rev(edge_type, peer_id, target_id.as_raw())
-                    }
-                    AdjDirection::In => {
-                        ctx.adj_merge_add_fwd(edge_type, peer_id, target_id.as_raw())
-                    }
-                };
-
-                // Target's own posting list also has to learn about the new
-                // peer (otherwise traversals starting from target won't see it
-                // — only inverse traversals would). The source's own posting
-                // list is deleted wholesale after the peer loop completes.
-                match direction {
-                    AdjDirection::Out => {
-                        ctx.adj_merge_add_fwd(edge_type, target_id, peer_id.as_raw())
-                    }
-                    AdjDirection::In => {
-                        ctx.adj_merge_add_rev(edge_type, target_id, peer_id.as_raw())
-                    }
-                };
-
-                // 2. Edge-property transfer. Per spec, edge properties always
-                // move with the edge; `transfer_edge_properties` is a redundant
-                // syntactic ack. The flag is consulted only so future opt-out
-                // policies can be encoded without re-shaping the call site.
-                let _ = transfer_edge_properties;
-                transfer_edgeprop_record(
-                    edge_type,
-                    old_src,
-                    old_tgt,
-                    new_src,
-                    new_tgt,
-                    temporal,
-                    is_duplicate && matches!(duplicate, D::MergeProperties),
-                    ctx,
-                )?;
-                // For non-duplicate transfers, edge count is preserved
-                // (one source-side edge becomes one target-side edge).
-                // For duplicate with MergeProperties, source-side edge is
-                // collapsed onto target → count drops by one.
-                if is_duplicate && matches!(duplicate, D::MergeProperties) {
-                    ctx.write_stats.edges_deleted += 1;
-                }
+            let transfer = EdgeTransfer {
+                edge_type,
+                direction,
+                source_id,
+                target_id,
+                temporal,
+                duplicate,
+                on_target: adjacent(edge_type, target_id, direction, ctx)?,
+            };
+            for peer in peers.iter().map(NodeId::from_raw) {
+                transfer.move_edge(peer, ctx)?;
             }
 
-            // Drop the source-side posting list — every entry was either
-            // re-pointed onto target or dropped per KEEP_TARGET. Goes through
-            // the MVCC buffer so that an error later in the merge (STRICT
-            // schema violation on the next input row, OCC conflict on flush,
-            // etc.) rolls back this drop together with all other writes.
+            // Every entry of the source's own list moved or was dropped. The
+            // deletion is buffered: an error later in the statement takes it
+            // back with the rest.
             match direction {
                 AdjDirection::Out => ctx.mvcc_delete_adj_fwd(edge_type, source_id)?,
                 AdjDirection::In => ctx.mvcc_delete_adj_rev(edge_type, source_id)?,
-            };
+            }
         }
     }
     Ok(())
+}
+
+/// The relationships of one type and direction that MERGE NODES moves from
+/// `source_id` to `target_id`.
+struct EdgeTransfer<'a> {
+    edge_type: &'a str,
+    direction: AdjDirection,
+    source_id: NodeId,
+    target_id: NodeId,
+    temporal: bool,
+    duplicate: &'a crate::plan::MergeNodesDuplicateStrategy,
+    /// The peers the target had before the first of them moved.
+    on_target: Option<PostingList>,
+}
+
+impl EdgeTransfer<'_> {
+    /// Move the relationship with `peer`, or drop it when the target has one
+    /// with that peer already and keeps its own. The source's own list still
+    /// names it: the caller deletes that list whole.
+    fn move_edge(
+        &self,
+        peer: NodeId,
+        ctx: &mut ExecutionContext<'_>,
+    ) -> Result<(), ExecutionError> {
+        use crate::plan::MergeNodesDuplicateStrategy as D;
+        let edge_type = self.edge_type;
+        // A self-loop of the source becomes one of the target.
+        let new_peer = if peer == self.source_id {
+            self.target_id
+        } else {
+            peer
+        };
+        let is_duplicate = self
+            .on_target
+            .as_ref()
+            .is_some_and(|peers| peers.iter().any(|uid| uid == new_peer.as_raw()));
+
+        let ((old_src, old_tgt), (new_src, new_tgt)) = match self.direction {
+            AdjDirection::Out => {
+                ctx.adj_unhook_from_target(edge_type, self.source_id, peer);
+                ((self.source_id, peer), (self.target_id, new_peer))
+            }
+            AdjDirection::In => {
+                ctx.adj_merge_remove_fwd(edge_type, peer, self.source_id.as_raw());
+                ((peer, self.source_id), (new_peer, self.target_id))
+            }
+        };
+        if is_duplicate && matches!(self.duplicate, D::KeepTarget) {
+            delete_edgeprop_for_pair(edge_type, old_src, old_tgt, self.temporal, ctx)?;
+            ctx.write_stats.edges_deleted += 1;
+            return Ok(());
+        }
+
+        // Adding a peer the list has already changes nothing in it.
+        ctx.adj_merge_add_fwd(edge_type, new_src, new_tgt.as_raw());
+        ctx.adj_merge_add_rev(edge_type, new_tgt, new_src.as_raw());
+        let merged = is_duplicate && matches!(self.duplicate, D::MergeProperties);
+        transfer_edgeprop_record(
+            edge_type,
+            old_src,
+            old_tgt,
+            new_src,
+            new_tgt,
+            self.temporal,
+            merged,
+            ctx,
+        )?;
+        // Two relationships became one.
+        if merged {
+            ctx.write_stats.edges_deleted += 1;
+        }
+        Ok(())
+    }
 }
 
 /// Move the edge-property record for an edge from `(old_src, old_tgt)` to `(new_src, new_tgt)`.
@@ -20074,9 +20004,19 @@ fn incident_list(
     parts: &AdjKeyParts,
     ctx: &ExecutionContext<'_>,
 ) -> Result<Option<PostingList>, ExecutionError> {
-    match parts.direction {
-        AdjDirection::Out => ctx.adj_get_fwd(&parts.edge_type, parts.node_id),
-        AdjDirection::In => ctx.adj_get_rev(&parts.edge_type, parts.node_id),
+    adjacent(&parts.edge_type, parts.node_id, parts.direction, ctx)
+}
+
+/// The peers `node_id` has relationships of `edge_type` with in `direction`.
+fn adjacent(
+    edge_type: &str,
+    node_id: NodeId,
+    direction: AdjDirection,
+    ctx: &ExecutionContext<'_>,
+) -> Result<Option<PostingList>, ExecutionError> {
+    match direction {
+        AdjDirection::Out => ctx.adj_get_fwd(edge_type, node_id),
+        AdjDirection::In => ctx.adj_get_rev(edge_type, node_id),
     }
 }
 
@@ -23806,6 +23746,14 @@ fn snapshot_node_record(
     ctx: &mut ExecutionContext<'_>,
 ) -> Result<NodeSnapshot, ExecutionError> {
     let labels = ctx.label_names(&record.labels)?;
+    Ok((labels, named_props(record, ctx)))
+}
+
+/// The properties of `record` by name, the undeclared ones included.
+fn named_props(
+    record: &NodeRecord,
+    ctx: &ExecutionContext<'_>,
+) -> std::collections::BTreeMap<String, Value> {
     let mut props: std::collections::BTreeMap<String, Value> = std::collections::BTreeMap::new();
     for (&field_id, value) in &record.props {
         if let Some(name) = ctx.interner.resolve(field_id) {
@@ -23817,7 +23765,7 @@ fn snapshot_node_record(
             props.insert(name.clone(), value.clone());
         }
     }
-    Ok((labels, props))
+    props
 }
 
 /// A node's stored labels by name and its properties by name, as a trigger
