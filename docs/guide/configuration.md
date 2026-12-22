@@ -882,7 +882,9 @@ namespaces may each hold a table of one name, and each is judged, flushed
 and compacted on its own. A table's series exists exactly while the table
 does: `DROP TABLE` removes it at once, leaving a table of the same name in
 another namespace untouched, and a table created again under the name
-starts a series of its own. The warning logged on a stop names the table and
+starts a series of its own. `DROP NAMESPACE` removes the series of all its
+tables at once, before their files are gone; a namespace closed for being
+idle keeps them. The warning logged on a stop names the table and
 its namespace. Read-only traffic is unaffected, and replicated (Raft) entry
 application is never gated. Changing the thresholds requires a restart.
 

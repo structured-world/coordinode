@@ -220,8 +220,9 @@ pub(crate) struct TableTreeSettings {
     pub(crate) column_encoding: ColumnEncodingPolicy,
     /// The thresholds each table's write-pressure verdict is judged against.
     pub(crate) backpressure: lsm_tree::BackpressureThresholds,
-    /// The tables' write-pressure series: a table's goes with its drop.
-    pub(crate) metrics: Arc<crate::engine::owned_metrics::TableMetrics>,
+    /// The namespace's tables' write-pressure series: a table's goes with its
+    /// drop, all of them with the namespace's.
+    pub(crate) metrics: Arc<crate::engine::owned_metrics::NamespaceTableSeries>,
 }
 
 impl TableTreeSettings {
@@ -565,9 +566,7 @@ impl ColumnarTableRegistry {
                 }
             }
             closing.wait();
-            self.settings
-                .metrics
-                .remove(self.settings.namespace, table_id);
+            self.settings.metrics.remove(table_id);
         }
         for root in &self.settings.roots {
             match self.fs.remove_dir_all(&root.join(table_id)) {

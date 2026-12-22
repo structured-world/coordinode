@@ -418,6 +418,39 @@ fn a_namespace_dropped_while_it_opens_is_not_published_and_its_dirs_go() {
     );
 }
 
+/// An open that read the catalog before the drop and takes its tables' series
+/// after it leaves none behind, whether it reached its publication or failed
+/// before it: no later drop would remove them.
+#[cfg(feature = "columnar")]
+#[test]
+fn an_open_overtaken_by_its_drop_leaves_no_series() {
+    let dir = TempDir::new().expect("tmp");
+    let (deployment, _) = open_deployment(&durable_cfg(&dir));
+    for (name, published) in [("published", true), ("failed", false)] {
+        let id = deployment.create_namespace(name).expect("create");
+        let mut turn = deployment.namespace_turn(id);
+        deployment.drop_namespace(name).expect("drop");
+        let set = open_unpublished(&deployment, &turn, id);
+        assert!(
+            deployment.table_metrics.keeps(id),
+            "{name}: the open took its tables' series"
+        );
+        if published {
+            assert!(matches!(
+                turn.publish(set),
+                Err(StorageError::UnknownNamespace { .. })
+            ));
+        } else {
+            drop(set);
+        }
+        drop(turn);
+        assert!(
+            !deployment.table_metrics.keeps(id),
+            "{name}: the dropped namespace's series stay"
+        );
+    }
+}
+
 /// Write `rounds` flushed rounds of the same keys to `engine`: overlapping
 /// L0 runs its compaction folds together.
 fn pile_up_runs(engine: &StorageEngine, oracle: &TimestampOracle, rounds: u32) {

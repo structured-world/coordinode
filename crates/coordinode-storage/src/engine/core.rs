@@ -1975,6 +1975,7 @@ impl Deployment {
                 && let Some(set) = namespace_sets.remove(&id)
             {
                 // Its trees close and its directories go behind the open.
+                table_metrics.drop_namespace(id);
                 set.retire_on_drop(&reaper);
             }
         }
@@ -8436,9 +8437,10 @@ impl Deployment {
         Ok(())
     }
 
-    /// Retire every open namespace the catalog no longer holds live: what a
-    /// catalog replaced whole (a snapshot of another member installed) leaves
-    /// to settle, since no drop command passed through this store for it.
+    /// Retire every namespace this store holds, open or closed for being
+    /// idle, that the catalog no longer holds live: what a catalog replaced
+    /// whole (a snapshot of another member installed) leaves to settle, since
+    /// no drop command passed through this store for it.
     /// A namespace the new catalog holds and this store has not opened opens
     /// on first use, as any created since the open.
     ///
@@ -8451,7 +8453,7 @@ impl Deployment {
             .into_iter()
             .map(|(id, _)| id)
             .collect();
-        for namespace in self.coordinator.sets().namespace_ids() {
+        for namespace in self.held_namespaces() {
             if !live.contains(&namespace) {
                 self.retire_namespace(namespace);
             }

@@ -493,7 +493,7 @@ fn the_monitor_judges_each_table_into_its_own_verdict_and_one_series() {
     let (trees, _tree, dir) = make_test_trees();
     let seqno: lsm_tree::SharedSequenceNumberGenerator =
         Arc::new(lsm_tree::SequenceNumberCounter::default());
-    let table_metrics = Arc::new(crate::engine::owned_metrics::TableMetrics::default());
+    let table_metrics = crate::engine::owned_metrics::TableMetrics::default();
     let table = |name: &str, runs: u64, alive: bool| {
         let tree = lsm_tree::Config::new_with_generators(
             dir.path().join(name),
@@ -523,7 +523,7 @@ fn the_monitor_judges_each_table_into_its_own_verdict_and_one_series() {
             name,
             &tree,
             Arc::new(std::sync::atomic::AtomicU8::new(0)),
-            Arc::clone(&table_metrics),
+            table_metrics.of_namespace(crate::engine::scope::NamespaceId::from_raw(1)),
         );
         // The registry's own handle; a dropped table's is closed.
         let held = if alive {
@@ -668,7 +668,7 @@ fn a_pass_finding_the_queue_full_still_hands_the_table_over() {
         "trades",
         &table,
         Arc::new(std::sync::atomic::AtomicU8::new(0)),
-        Arc::new(crate::engine::owned_metrics::TableMetrics::default()),
+        Arc::default(),
     );
     // The monitor lists the tables at the start of each pass.
     let passes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -846,7 +846,7 @@ fn tables_of_one_name_are_each_judged_and_compacted() {
     let (trees, _partition, dir) = make_test_trees();
     let seqno: lsm_tree::SharedSequenceNumberGenerator =
         Arc::new(lsm_tree::SequenceNumberCounter::default());
-    let metrics = Arc::new(crate::engine::owned_metrics::TableMetrics::default());
+    let metrics = crate::engine::owned_metrics::TableMetrics::default();
     // `runs` overlapping runs against a stop threshold of two.
     let table = |name: &str, runs: u64| {
         let tree = lsm_tree::Config::new_with_generators(
@@ -886,14 +886,14 @@ fn tables_of_one_name_are_each_judged_and_compacted() {
             "trades",
             &a,
             Arc::clone(&a_pressure),
-            Arc::clone(&metrics),
+            metrics.of_namespace(NamespaceId::from_raw(1)),
         ),
         TableTree::listed(
             NamespaceId::from_raw(2),
             "trades",
             &b,
             Arc::clone(&b_pressure),
-            Arc::clone(&metrics),
+            metrics.of_namespace(NamespaceId::from_raw(2)),
         ),
     ];
 

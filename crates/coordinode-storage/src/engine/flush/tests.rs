@@ -281,21 +281,20 @@ fn a_held_flush_of_one_table_does_not_hold_back_another_of_its_name() {
         table_tree(dir.path(), "a-trades", &seqno),
         table_tree(dir.path(), "b-trades", &seqno),
     );
-    let metrics = Arc::new(crate::engine::owned_metrics::TableMetrics::default());
     let listed = vec![
         TableTree::listed(
             NamespaceId::from_raw(1),
             "trades",
             &a,
             Arc::default(),
-            Arc::clone(&metrics),
+            Arc::default(),
         ),
         TableTree::listed(
             NamespaceId::from_raw(2),
             "trades",
             &b,
             Arc::default(),
-            Arc::clone(&metrics),
+            Arc::default(),
         ),
     ];
     // A's flush waits on its tree's flush lock until the test lets it go.
@@ -334,7 +333,8 @@ fn a_table_created_again_under_its_name_takes_no_state_of_the_old_one() {
         table_tree(dir.path(), "old-trades", &seqno),
         table_tree(dir.path(), "new-trades", &seqno),
     );
-    let metrics = Arc::new(crate::engine::owned_metrics::TableMetrics::default());
+    // Both tables are of one namespace.
+    let metrics: Arc<crate::engine::owned_metrics::NamespaceTableSeries> = Arc::default();
     let listed = Arc::new(parking_lot::Mutex::new(vec![TableTree::listed(
         NamespaceId::from_raw(1),
         "trades",

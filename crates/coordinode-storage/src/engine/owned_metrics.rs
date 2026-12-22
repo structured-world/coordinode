@@ -7,11 +7,24 @@
 //! its subject does.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use crate::engine::scope::NamespaceId;
 
 /// The write-pressure series of each live `STORAGE COLUMNAR` table, by its
 /// namespace and name: two namespaces may each hold a table of one name.
+///
+/// A namespace's series live as long as the namespace, whether its trees are
+/// open or closed for being idle: whatever opens its tables takes the one
+/// [`NamespaceTableSeries`] it has here, and its drop takes that out. A
+/// compaction monitor's pass still holding it then sets series nothing
+/// renders, so none comes back after the drop.
+#[derive(Debug, Default)]
+pub struct TableMetrics {
+    namespaces: parking_lot::Mutex<BTreeMap<NamespaceId, Arc<NamespaceTableSeries>>>,
+}
+
+/// The series of one namespace's tables, by table name.
 ///
 /// A table's series lives exactly as long as the table: the compaction
 /// monitor sets it only while the table's life holds, and `DROP TABLE`
@@ -19,8 +32,8 @@ use crate::engine::scope::NamespaceId;
 /// under its name never leaves a series behind or has one overwritten by the
 /// monitor of the table it replaced.
 #[derive(Debug, Default)]
-pub struct TableMetrics {
-    series: parking_lot::Mutex<BTreeMap<NamespaceId, BTreeMap<String, TableSeries>>>,
+pub(crate) struct NamespaceTableSeries {
+    tables: parking_lot::Mutex<BTreeMap<String, TableSeries>>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -31,12 +44,11 @@ struct TableSeries {
     debt: u64,
 }
 
-impl TableMetrics {
-    /// Record the verdict of `table` of `namespace`. Called under the table's
-    /// life, never after its drop.
-    pub(crate) fn set(&self, namespace: NamespaceId, table: &str, tier: u8, debt: u64) {
-        let mut series = self.series.lock();
-        let tables = series.entry(namespace).or_default();
+impl NamespaceTableSeries {
+    /// Record the verdict of `table`. Called under the table's life, never
+    /// after its drop.
+    pub(crate) fn set(&self, table: &str, tier: u8, debt: u64) {
+        let mut tables = self.tables.lock();
         let entry = TableSeries { tier, debt };
         // The usual case, a table judged before, takes no copy of its name.
         match tables.get_mut(table) {
@@ -47,17 +59,33 @@ impl TableMetrics {
         }
     }
 
-    /// Remove the series of `table` of `namespace`. Called by its drop under
-    /// the life it ends.
+    /// Remove the series of `table`. Called by its drop under the life it
+    /// ends.
     #[cfg(feature = "columnar")]
-    pub(crate) fn remove(&self, namespace: NamespaceId, table: &str) {
-        let mut series = self.series.lock();
-        if let Some(tables) = series.get_mut(&namespace) {
-            tables.remove(table);
-            if tables.is_empty() {
-                series.remove(&namespace);
-            }
-        }
+    pub(crate) fn remove(&self, table: &str) {
+        self.tables.lock().remove(table);
+    }
+}
+
+impl TableMetrics {
+    /// The series of `namespace`'s tables: the ones it has, or none yet for
+    /// a namespace opened for the first time. Taken by an open of its tables,
+    /// whose namespace's drop then finds it here.
+    #[cfg(any(test, feature = "columnar"))]
+    pub(crate) fn of_namespace(&self, namespace: NamespaceId) -> Arc<NamespaceTableSeries> {
+        Arc::clone(self.namespaces.lock().entry(namespace).or_default())
+    }
+
+    /// `namespace` was dropped: none of its tables' series is rendered from
+    /// here on, whatever still sets one.
+    pub(crate) fn drop_namespace(&self, namespace: NamespaceId) {
+        self.namespaces.lock().remove(&namespace);
+    }
+
+    /// Whether `namespace` has its tables' series here, set or not.
+    #[cfg(test)]
+    pub(crate) fn keeps(&self, namespace: NamespaceId) -> bool {
+        self.namespaces.lock().contains_key(&namespace)
     }
 
     /// Append the series in the Prometheus text exposition format: one
@@ -66,13 +94,18 @@ impl TableMetrics {
     /// labelled by its `namespace` id and `table` name. Nothing is written
     /// while no table exists.
     pub fn render(&self, out: &mut String) {
-        let series = self.series.lock();
+        let namespaces = self.namespaces.lock();
+        // Held for both families, so they show one state of the tables.
+        let series: Vec<_> = namespaces
+            .iter()
+            .map(|(namespace, series)| (namespace, series.tables.lock()))
+            .collect();
         // Each table by its namespace and name, borrowed.
         let tables = || {
             series.iter().flat_map(|(namespace, tables)| {
                 tables
                     .iter()
-                    .map(move |(table, s)| (Some(*namespace), table.as_str(), *s))
+                    .map(move |(table, s)| (Some(**namespace), table.as_str(), *s))
             })
         };
         push_family(

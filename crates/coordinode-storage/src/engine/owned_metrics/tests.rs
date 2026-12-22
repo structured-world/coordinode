@@ -11,8 +11,9 @@ fn ns(raw: u64) -> NamespaceId {
 #[test]
 fn a_removed_table_leaves_no_series() {
     let metrics = TableMetrics::default();
-    metrics.set(ns(1), "trades", 2, 4096);
-    metrics.set(ns(1), "orders", 0, 0);
+    let tables = metrics.of_namespace(ns(1));
+    tables.set("trades", 2, 4096);
+    tables.set("orders", 0, 0);
     let mut out = String::new();
     metrics.render(&mut out);
     assert!(out.contains(
@@ -25,13 +26,13 @@ fn a_removed_table_leaves_no_series() {
         "coordinode_storage_table_backpressure_tier{namespace=\"1\",table=\"orders\"} 0\n"
     ));
 
-    metrics.remove(ns(1), "trades");
+    tables.remove("trades");
     let mut out = String::new();
     metrics.render(&mut out);
     assert!(!out.contains("trades"), "{out}");
     assert!(out.contains("table=\"orders\""), "{out}");
 
-    metrics.remove(ns(1), "orders");
+    tables.remove("orders");
     let mut out = String::new();
     metrics.render(&mut out);
     assert!(out.is_empty(), "{out}");
@@ -43,8 +44,8 @@ fn a_removed_table_leaves_no_series() {
 #[test]
 fn tables_of_one_name_in_two_namespaces_have_their_own_series() {
     let metrics = TableMetrics::default();
-    metrics.set(ns(1), "trades", 2, 4096);
-    metrics.set(ns(2), "trades", 0, 7);
+    metrics.of_namespace(ns(1)).set("trades", 2, 4096);
+    metrics.of_namespace(ns(2)).set("trades", 0, 7);
     let mut out = String::new();
     metrics.render(&mut out);
     for line in [
@@ -56,7 +57,7 @@ fn tables_of_one_name_in_two_namespaces_have_their_own_series() {
         assert!(out.contains(line), "{line:?} in {out}");
     }
 
-    metrics.remove(ns(1), "trades");
+    metrics.of_namespace(ns(1)).remove("trades");
     let mut out = String::new();
     metrics.render(&mut out);
     assert!(!out.contains("namespace=\"1\""), "{out}");
@@ -72,8 +73,8 @@ fn tables_of_one_name_in_two_namespaces_have_their_own_series() {
 #[test]
 fn a_table_has_one_sample_per_family() {
     let metrics = TableMetrics::default();
-    metrics.set(ns(1), "trades", 1, 10);
-    metrics.set(ns(1), "trades", 0, 3);
+    metrics.of_namespace(ns(1)).set("trades", 1, 10);
+    metrics.of_namespace(ns(1)).set("trades", 0, 3);
     let mut out = String::new();
     metrics.render(&mut out);
     assert_eq!(
@@ -93,7 +94,9 @@ fn a_table_has_one_sample_per_family() {
 #[test]
 fn the_largest_numbers_render_whole() {
     let metrics = TableMetrics::default();
-    metrics.set(ns(u64::MAX), "trades", 0, u64::MAX);
+    metrics
+        .of_namespace(ns(u64::MAX))
+        .set("trades", 0, u64::MAX);
     let mut out = String::new();
     metrics.render(&mut out);
     assert!(
@@ -108,7 +111,7 @@ fn the_largest_numbers_render_whole() {
 #[test]
 fn a_table_name_is_escaped() {
     let metrics = TableMetrics::default();
-    metrics.set(ns(1), "a\"b\\c\nd", 0, 0);
+    metrics.of_namespace(ns(1)).set("a\"b\\c\nd", 0, 0);
     let mut out = String::new();
     metrics.render(&mut out);
     assert!(

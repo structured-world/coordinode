@@ -242,7 +242,7 @@ impl TreeOpener {
                     self.config.columnar_encoded_from_level,
                 ),
                 backpressure: self.config.backpressure.to_thresholds(),
-                metrics: Arc::clone(&self.table_metrics),
+                metrics: self.table_metrics.of_namespace(namespace),
             },
         )?;
         Ok((Arc::new(registry), repairs))

@@ -152,12 +152,27 @@ impl Deployment {
         None
     }
 
+    /// The namespaces this store holds trees or files of: those whose set is
+    /// open, and those closed for being idle, opening or closing, whose entry
+    /// among the turns stays.
+    pub(super) fn held_namespaces(&self) -> std::collections::BTreeSet<NamespaceId> {
+        let table = self.namespace_gates.table.lock();
+        let mut held: std::collections::BTreeSet<NamespaceId> =
+            table.by_namespace.keys().copied().collect();
+        held.extend(self.coordinator.sets().namespace_ids());
+        held
+    }
+
     /// Take namespace `id`'s set out of the engine and have its directories
     /// removed once nothing works in them, without waiting for it: a turn in
-    /// flight takes the removal over.
+    /// flight takes the removal over. Its tables' series go now.
     pub(super) fn retire_namespace(&self, id: NamespaceId) {
         let closing = {
             let mut table = self.namespace_gates.table.lock();
+            // Under the table: no set of the namespace is published past
+            // this. An open in flight that takes its series again after it
+            // finds the drop noted below and takes them out itself.
+            self.table_metrics.drop_namespace(id);
             if let Some(set) = self.coordinator.sets().remove(id) {
                 drop(table);
                 set.retire_on_drop(&self.reaper);
@@ -242,6 +257,8 @@ impl Turn<'_> {
                     gate.dropped = false;
                     gate.left_files = false;
                     drop(table);
+                    // This open may have taken the series after the drop.
+                    deployment.table_metrics.drop_namespace(self.namespace);
                     set.retire_on_drop(&deployment.reaper);
                     return Err(StorageError::UnknownNamespace {
                         namespace: self.namespace,
@@ -295,6 +312,8 @@ impl Drop for Turn<'_> {
         };
         gates.turn_ended.notify_all();
         if let Some(closing) = removal {
+            // An open that failed may have taken the series after the drop.
+            self.deployment.table_metrics.drop_namespace(self.namespace);
             self.deployment
                 .reaper
                 .remove_once_closed(self.namespace, closing);

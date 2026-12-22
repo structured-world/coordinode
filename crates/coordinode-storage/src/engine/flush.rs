@@ -233,20 +233,21 @@ pub(crate) struct TableTree {
     /// it also tells a table from one created again under its id.
     pub(crate) pressure: Arc<AtomicU8>,
     /// Where the table's write-pressure series is set, while its tree is
-    /// held: its drop removes the series once the tree has closed.
-    pub(crate) metrics: Arc<crate::engine::owned_metrics::TableMetrics>,
+    /// held: its drop removes the series once the tree has closed, and its
+    /// namespace's drop leaves whatever is set here unrendered.
+    pub(crate) metrics: Arc<crate::engine::owned_metrics::NamespaceTableSeries>,
 }
 
 #[cfg(test)]
 impl TableTree {
     /// Table `id` of namespace `namespace` as a registry lists it: its tree
-    /// held weakly, its own verdict and the tables' series.
+    /// held weakly, its own verdict and its namespace's series.
     pub(crate) fn listed(
         namespace: crate::engine::scope::NamespaceId,
         id: &str,
         tree: &lsm_tree::AnyTree,
         pressure: Arc<AtomicU8>,
-        metrics: Arc<crate::engine::owned_metrics::TableMetrics>,
+        metrics: Arc<crate::engine::owned_metrics::NamespaceTableSeries>,
     ) -> Self {
         use lsm_tree::AbstractTree;
         Self {

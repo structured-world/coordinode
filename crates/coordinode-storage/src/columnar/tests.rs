@@ -85,12 +85,12 @@ fn new_registry(base: &std::path::Path) -> ColumnarTableRegistry {
 fn registry_of(
     namespace: u64,
     base: &std::path::Path,
-    metrics: &Arc<crate::engine::owned_metrics::TableMetrics>,
+    metrics: &crate::engine::owned_metrics::TableMetrics,
 ) -> ColumnarTableRegistry {
     let fs: Arc<dyn Fs> = Arc::new(lsm_tree::fs::StdFs);
     let mut settings = settings(vec![base.to_path_buf()], Arc::clone(&fs), SyncMode::Full);
     settings.namespace = crate::engine::scope::NamespaceId::from_raw(namespace);
-    settings.metrics = Arc::clone(metrics);
+    settings.metrics = metrics.of_namespace(settings.namespace);
     let (registry, repairs) = ColumnarTableRegistry::open(fs, settings).unwrap();
     assert!(repairs.is_empty(), "{repairs:?}");
     registry
@@ -99,9 +99,7 @@ fn registry_of(
 /// Publish the verdict of `reg`'s `table` once, as the compaction monitor
 /// does when it judges it.
 fn publish(reg: &ColumnarTableRegistry, table: &str, tier: u8, debt: u64) {
-    reg.settings
-        .metrics
-        .set(reg.settings.namespace, table, tier, debt);
+    reg.settings.metrics.set(table, tier, debt);
 }
 
 /// Dropping a table of one namespace leaves the series of the table of the
@@ -111,7 +109,7 @@ fn publish(reg: &ColumnarTableRegistry, table: &str, tier: u8, debt: u64) {
 #[test]
 fn a_drop_leaves_the_series_of_a_namesake_in_another_namespace() {
     let (a_dir, b_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-    let metrics = Arc::default();
+    let metrics = crate::engine::owned_metrics::TableMetrics::default();
     let b = registry_of(2, b_dir.path(), &metrics);
     drop(b.create_or_open("trades").unwrap());
     publish(&b, "trades", 2, 4096);
@@ -336,10 +334,14 @@ fn labels_of(reg: &ColumnarTableRegistry, table: &str) -> String {
     )
 }
 
-/// The series rendered for `table`, as `(tier, debt)` lines.
-fn series_of(reg: &ColumnarTableRegistry, table: &str) -> Vec<String> {
+/// The series `metrics` renders for `reg`'s `table`, as `(tier, debt)` lines.
+fn series_of(
+    metrics: &crate::engine::owned_metrics::TableMetrics,
+    reg: &ColumnarTableRegistry,
+    table: &str,
+) -> Vec<String> {
     let mut out = String::new();
-    reg.settings.metrics.render(&mut out);
+    metrics.render(&mut out);
     out.lines()
         .filter(|line| line.contains(&labels_of(reg, table)))
         .map(str::to_owned)
@@ -355,13 +357,16 @@ fn series_of(reg: &ColumnarTableRegistry, table: &str) -> Vec<String> {
 #[test]
 fn a_second_drop_of_a_table_never_drops_the_one_created_after() {
     let dir = tempfile::tempdir().unwrap();
-    let reg = Arc::new(new_registry(dir.path()));
+    let metrics = crate::engine::owned_metrics::TableMetrics::default();
+    let reg = Arc::new(registry_of(1, dir.path(), &metrics));
     let held = reg.create_or_open("t").unwrap();
     let old = reg.trees().pop().expect("the table");
-    reg.settings
-        .metrics
-        .set(reg.settings.namespace, "t", 2, 100);
-    assert_eq!(series_of(&reg, "t").len(), 2, "the old table's series");
+    publish(&reg, "t", 2, 100);
+    assert_eq!(
+        series_of(&metrics, &reg, "t").len(),
+        2,
+        "the old table's series"
+    );
 
     let first = {
         let reg = Arc::clone(&reg);
@@ -387,7 +392,7 @@ fn a_second_drop_of_a_table_never_drops_the_one_created_after() {
     first.join().unwrap().unwrap();
     paused.recv().unwrap();
     assert!(
-        series_of(&reg, "t").is_empty(),
+        series_of(&metrics, &reg, "t").is_empty(),
         "the old table's series went with its drop"
     );
 
@@ -396,7 +401,7 @@ fn a_second_drop_of_a_table_never_drops_the_one_created_after() {
     reg.create_or_open("t").unwrap();
     let new = reg.trees().pop().expect("the new table");
     assert!(!Arc::ptr_eq(&new.pressure, &old.pressure));
-    reg.settings.metrics.set(reg.settings.namespace, "t", 0, 7);
+    publish(&reg, "t", 0, 7);
     resume.send(()).unwrap();
     second.join().unwrap().unwrap();
 
@@ -404,7 +409,7 @@ fn a_second_drop_of_a_table_never_drops_the_one_created_after() {
     assert!(new.tree.upgrade().is_some(), "the new table lives");
     assert!(dir.path().join("t").exists(), "its directory is in place");
     assert_eq!(
-        series_of(&reg, "t"),
+        series_of(&metrics, &reg, "t"),
         vec![
             format!(
                 "coordinode_storage_table_backpressure_tier{} 0",

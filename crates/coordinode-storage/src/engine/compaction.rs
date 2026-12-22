@@ -293,7 +293,7 @@ struct MonitoredTable {
     namespace: crate::engine::scope::NamespaceId,
     id: String,
     pressure: Arc<std::sync::atomic::AtomicU8>,
-    metrics: Arc<crate::engine::owned_metrics::TableMetrics>,
+    metrics: Arc<crate::engine::owned_metrics::NamespaceTableSeries>,
 }
 
 /// What the monitor runs with, bundled to keep its signature short.
@@ -444,7 +444,8 @@ impl PressureTally {
         } = monitored;
         // A table being dropped is judged no more. Its series is set while
         // the tree is held, and its drop removes the series once the tree has
-        // closed, so none outlives the table.
+        // closed, so none outlives the table. A dropped namespace's tree may
+        // still be open here: what is set for it is rendered nowhere.
         let (l0, debt, tier) = handle.with_live(|tree| {
             let l0 = tree.l0_run_count();
             let debt = tree.compaction_debt(strategy.as_ref());
@@ -453,14 +454,8 @@ impl PressureTally {
                 lsm_tree::Backpressure::Slowdown { .. } => 1,
                 lsm_tree::Backpressure::Stop => 2,
             };
-            if let Some(MonitoredTable {
-                namespace,
-                id,
-                metrics,
-                ..
-            }) = table
-            {
-                metrics.set(*namespace, id, tier, debt);
+            if let Some(MonitoredTable { id, metrics, .. }) = table {
+                metrics.set(id, tier, debt);
             }
             (l0, debt, tier)
         })?;
