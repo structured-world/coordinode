@@ -75,6 +75,86 @@ fn tokenize_empty_text() {
     assert!(tokens.is_empty());
 }
 
+/// Counts what is reserved and stops past `limit`.
+struct Reserved {
+    bytes: u64,
+    calls: usize,
+    limit: u64,
+}
+
+impl Meter for Reserved {
+    type Stop = u64;
+
+    fn work(&mut self, _units: u64) -> Result<(), u64> {
+        Ok(())
+    }
+
+    fn scratch(&mut self, bytes: u64) -> Result<(), u64> {
+        self.calls += 1;
+        if self.bytes + bytes > self.limit {
+            return Err(bytes);
+        }
+        self.bytes += bytes;
+        Ok(())
+    }
+}
+
+/// Metered tokens are those of the plain call, no less is reserved than they
+/// hold, and far fewer reservations are made than there are tokens.
+#[test]
+fn metered_tokens_are_the_same_and_reserved_by_the_block() {
+    let short = "a bc def ".repeat(2_000);
+    let russian = "Бегущий человек быстро бежал ".repeat(300);
+    let long = "Ⱥ".repeat(10_000);
+    for (text, language) in [
+        (short.as_str(), "none"),
+        (short.as_str(), "english"),
+        (russian.as_str(), "russian"),
+        (russian.as_str(), "auto_detect"),
+        (long.as_str(), "none"),
+        ("", "english"),
+    ] {
+        let mut meter = Reserved {
+            bytes: 0,
+            calls: 0,
+            limit: u64::MAX,
+        };
+        let mut tokens = Tokens::over(Vec::new(), &mut meter);
+        tokens.add(text, language).unwrap();
+        let list = tokens.list;
+        assert_eq!(list, tokenize_text(text, language), "{language}");
+
+        let texts: usize = list.iter().map(|token| token.text.capacity()).sum();
+        let held = texts + list.capacity() * core::mem::size_of::<Token>();
+        assert!(meter.bytes >= held as u64, "{language}: {held} held");
+        assert!(
+            meter.calls <= 30 + list.len() / 10,
+            "{language}: {} reservations for {} tokens",
+            meter.calls,
+            list.len()
+        );
+    }
+}
+
+/// A refused block ends the work there, with the tokens made so far and no
+/// more, in the middle of a text and of several.
+#[test]
+fn tokenizing_stops_at_the_refused_block() {
+    let text = "a bc def ".repeat(2_000);
+    let all = tokenize_text(&text, "none").len();
+    let mut meter = Reserved {
+        bytes: 0,
+        calls: 0,
+        limit: 200 << 10,
+    };
+    let mut tokens = Tokens::over(Vec::new(), &mut meter);
+    tokens.add("one", "none").unwrap();
+    assert!(tokens.add(&text, "none").is_err());
+    let made = tokens.list.len();
+    assert!(made > 1 && made < all, "{made} of {all}");
+    assert!(reserve_detection(1 << 20, &mut meter).is_err());
+}
+
 #[test]
 fn is_known_language_basics() {
     assert!(is_known_language("none"));

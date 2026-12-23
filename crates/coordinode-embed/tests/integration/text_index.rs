@@ -734,7 +734,8 @@ const QUERIES: [&str; 8] = [
 ];
 
 /// Each :Doc's BM25 score for `query`, by name, as `db` answers it (inside
-/// transaction `tx` when given).
+/// transaction `tx` when given). Names are unique, so a second row of one is
+/// a match answered twice and fails the test.
 fn doc_scores(
     db: &mut Database,
     tx: Option<TransactionId>,
@@ -749,19 +750,21 @@ fn doc_scores(
         None => db.execute_cypher(&statement),
     }
     .expect("full-text read");
-    rows.iter()
-        .map(|row| {
-            let name = match row.get("name") {
-                Some(Value::String(s)) => s.clone(),
-                other => panic!("expected a name, got {other:?}"),
-            };
-            let score = match row.get("score") {
-                Some(Value::Float(f)) => *f,
-                other => panic!("expected a score, got {other:?}"),
-            };
-            (name, score)
-        })
-        .collect()
+    let mut scores = std::collections::BTreeMap::new();
+    for row in &rows {
+        let name = match row.get("name") {
+            Some(Value::String(s)) => s.clone(),
+            other => panic!("expected a name, got {other:?}"),
+        };
+        let score = match row.get("score") {
+            Some(Value::Float(f)) => *f,
+            other => panic!("expected a score, got {other:?}"),
+        };
+        if let Some(earlier) = scores.insert(name, score) {
+            panic!("{query} answered a match twice, scored {earlier} and {score}: {rows:?}");
+        }
+    }
+    scores
 }
 
 /// Compare every query's matches and scores in `db` (inside `tx` when given)
@@ -790,6 +793,9 @@ fn assert_answers_as_built_from(
             .execute_cypher(&format!("CREATE (:Doc {{name: '{name}', body: '{body}'}})"))
             .expect("model doc");
     }
+    // The model answers from its index alone, not from the writes the index
+    // has yet to take, or both sides could share a fault of that path.
+    await_folded(&model);
     for query in queries {
         let ours = doc_scores(db, tx, query);
         let expected = doc_scores(&mut model, None, query);
@@ -1069,7 +1075,9 @@ fn a_change_away_from_the_matches_reorders_them_in_its_own_view_only() {
             .expect("search")
             .expect("the index exists");
         let best: Vec<Value> = best.iter().map(|h| Value::Int(h.node_id as i64)).collect();
-        assert_eq!(rows[0].get("id"), best.first());
+        assert_eq!(rows.len(), 1);
+        let frequent = rows[0].get("id").expect("the node's id").clone();
+        assert_eq!(best, [frequent]);
     }
 }
 
@@ -2012,6 +2020,119 @@ fn a_transaction_searches_the_index_at_its_own_snapshot() {
         "a's later text is not in the snapshot"
     );
     db.rollback_transaction(tx).expect("rollback");
+}
+
+/// A commit that lands, and is folded into the index, after a statement chose
+/// its view and before the statement's search takes the index changes
+/// nothing the statement answers: a node rewritten then is found by its text
+/// in the view, and neither its later text nor a node created then is. Bug
+/// prevented: what the index holds past the view was looked up before the
+/// index was held, so the index answered for a state later than the view.
+#[test]
+fn a_commit_folded_while_a_search_begins_stays_out_of_its_view() {
+    use coordinode_query::index::text_registry::BEFORE_SEARCH;
+
+    for (words, expected) in [("rust", vec!["a"]), ("golang", vec![])] {
+        let (mut db, _dir) = open_db();
+        for statement in [
+            "CREATE TEXT INDEX article_body ON :Article(body)",
+            "CREATE (:Article {title: 'a', body: 'rust words'})",
+            "CREATE (:Article {title: 'b', body: 'other words'})",
+        ] {
+            db.execute_cypher(statement).expect("seed");
+        }
+        await_folded(&db);
+        let db = std::sync::Arc::new(db);
+        let writer = std::sync::Arc::clone(&db);
+        *BEFORE_SEARCH.lock() = Some((
+            "body".to_owned(),
+            Box::new(move || {
+                // On a thread of its own, as another client's statements run.
+                std::thread::spawn(move || {
+                    for statement in [
+                        "MATCH (n:Article {title: 'a'}) SET n.body = 'golang words'",
+                        "CREATE (:Article {title: 'late', body: 'rust golang'})",
+                    ] {
+                        writer
+                            .execute_cypher_shared(statement, None, None, None, None)
+                            .expect("write after the view");
+                    }
+                    await_folded(&writer);
+                })
+                .join()
+                .expect("the later commits");
+            }),
+        ));
+        let search = |words: &str| -> Vec<String> {
+            let query = format!(
+                "MATCH (n:Article) WHERE text_match(n.body, '{words}') RETURN n.title AS t"
+            );
+            let found = db
+                .execute_cypher_shared(&query, None, None, None, None)
+                .expect("search");
+            let mut titles: Vec<String> = found
+                .rows
+                .iter()
+                .map(|row| match row.get("t") {
+                    Some(Value::String(t)) => t.clone(),
+                    other => panic!("a title: {other:?}"),
+                })
+                .collect();
+            titles.sort();
+            titles
+        };
+        assert_eq!(search(words), expected, "{words} in the earlier view");
+        assert!(BEFORE_SEARCH.lock().is_none(), "the later commits landed");
+        let later: &[&str] = if words == "rust" {
+            &["late"]
+        } else {
+            &["a", "late"]
+        };
+        assert_eq!(search(words), later, "{words} in a later view");
+    }
+}
+
+/// A view held below a commit in flight leaves out a commit stamped above
+/// that one, though it has landed and the index has folded it. Bug
+/// prevented: how far the index can be past a view was judged by the
+/// complete snapshot, which the commit in flight holds down as well, so the
+/// index was taken to hold nothing later than the view.
+#[test]
+fn a_view_below_a_commit_in_flight_leaves_out_what_the_index_folded_above_it() {
+    let (mut db, _dir) = open_db();
+    db.execute_cypher("CREATE TEXT INDEX article_body ON :Article(body)")
+        .expect("create text index");
+    db.execute_cypher("CREATE (:Article {title: 'a', body: 'rust words'})")
+        .expect("create a");
+    let engine = db.engine_shared();
+    let oracle = engine.oracle().expect("the store's clock");
+    let (_low, in_flight) = engine
+        .pending_commits()
+        .admit_allocated(|| oracle.next().as_raw(), Vec::new(), Vec::new(), None)
+        .expect("admit a commit");
+    db.execute_cypher_shared(
+        "MATCH (n:Article {title: 'a'}) SET n.body = 'golang words'",
+        None,
+        None,
+        None,
+        None,
+    )
+    .expect("a commit above the one in flight");
+    await_folded(&db);
+
+    let count = |words: &str| {
+        let query = format!(
+            "MATCH (n:Article) WHERE text_match(n.body, '{words}') RETURN n.title \
+             /*+ read_consistency('snapshot') */"
+        );
+        db.execute_cypher_shared(&query, None, None, None, None)
+            .expect("search")
+            .rows
+            .len()
+    };
+    assert_eq!((count("rust"), count("golang")), (1, 0), "below it");
+    drop(in_flight);
+    assert_eq!((count("rust"), count("golang")), (0, 1), "once it is gone");
 }
 
 /// Every file under `root`, recursively.

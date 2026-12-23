@@ -145,7 +145,7 @@ impl ClaimRegistry {
                         |reg| {
                             reg.waiters.remove(&wait);
                         },
-                        until,
+                        Some(until),
                         stop,
                     );
                     if timed_out && std::time::Instant::now() >= until {

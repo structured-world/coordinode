@@ -406,6 +406,8 @@ struct StatementRun<'r> {
     session: &'r QuerySession,
     /// The bound a `vector_build_wait` hint named, if any.
     build_wait: Option<Duration>,
+    /// What its text searches take their indexes for together.
+    text_searches: Option<&'r Arc<planner::text_searches::SharedSearches>>,
     /// The causal bound the view must hold; `None` when there is none to
     /// check.
     causal_after_ts: Option<u64>,
@@ -462,6 +464,7 @@ pub struct StatementRest {
     canonical: String,
     fingerprint: u64,
     build_wait: Option<Duration>,
+    text_searches: Option<Arc<planner::text_searches::SharedSearches>>,
     /// The call site the statement is recorded at; `None` when not recorded.
     recorded: Option<Option<SourceContext>>,
     session: QuerySession,
@@ -723,6 +726,8 @@ struct Statement<'q> {
     fingerprint: u64,
     /// The bound a `vector_build_wait` hint named, if any.
     build_wait: Option<Duration>,
+    /// What its text searches take their indexes for together.
+    text_searches: Option<&'q Arc<planner::text_searches::SharedSearches>>,
     /// `plan` is already the plan that runs, its access path chosen.
     optimized: bool,
     /// Where the statement's optimized form is kept when it is a point
@@ -837,6 +842,8 @@ struct CachedPlan {
     vector_build_wait: Option<Duration>,
     /// Whether the statement writes, for routing it before it runs.
     writes: coordinode_query::frontend::StatementWrites,
+    /// What its text searches take their indexes for together.
+    text_searches: Option<Arc<planner::text_searches::SharedSearches>>,
     /// The optimized form, kept when the statement is a point read through
     /// a B-tree index; `None` for a statement that cannot become one.
     point: Option<PointSlot>,
@@ -852,6 +859,7 @@ impl From<coordinode_query::frontend::ParsedQuery> for CachedPlan {
             vector_consistency_hinted: parsed.vector_consistency_hinted,
             vector_build_wait: parsed.vector_build_wait,
             writes: parsed.writes,
+            text_searches: parsed.text_searches,
             point,
         }
     }
@@ -3500,6 +3508,7 @@ impl Database {
             canonical,
             fingerprint,
             build_wait,
+            text_searches,
             recorded,
             session,
             rest,
@@ -3514,6 +3523,7 @@ impl Database {
                 canonical: &canonical,
                 fingerprint,
                 build_wait,
+                text_searches: text_searches.as_ref(),
                 optimized: true,
                 point: None,
             },
@@ -4037,6 +4047,7 @@ impl Database {
                 canonical: &cached.canonical,
                 fingerprint: cached.fingerprint,
                 build_wait: cached.vector_build_wait,
+                text_searches: cached.text_searches.as_ref(),
                 optimized,
                 point: cached.point.as_ref().filter(|_| !optimized),
             },
@@ -4086,6 +4097,7 @@ impl Database {
             canonical,
             fingerprint: fp,
             build_wait: hinted_build_wait,
+            text_searches,
             optimized,
             point,
         } = statement;
@@ -4157,6 +4169,7 @@ impl Database {
             plan: &plan,
             session,
             build_wait: hinted_build_wait,
+            text_searches,
             causal_after_ts,
             reexecutable,
             first_step,
@@ -4178,6 +4191,7 @@ impl Database {
                         canonical: canonical.to_owned(),
                         fingerprint: fp,
                         build_wait: hinted_build_wait,
+                        text_searches: text_searches.cloned(),
                         recorded: recorded.map(|source| source.cloned()),
                         session: session.clone(),
                         rest: *rest,
@@ -4789,6 +4803,9 @@ impl Database {
             schema_label_cache: std::collections::HashMap::new(),
             label_schema_cache: std::collections::HashMap::new(),
             member_cache: Default::default(),
+            text_searches: coordinode_query::executor::text_searches::TextSearches::over(
+                run.text_searches.cloned(),
+            ),
             final_projection: 0,
             index_scopes: Default::default(),
             labels: Default::default(),
@@ -5595,15 +5612,14 @@ impl Database {
         &self.text_index_registry
     }
 
-    /// Search the text index of `(label, property)` as the store stands now:
-    /// the index together with the committed writes it has not folded yet,
-    /// read from the store, and temporal nodes at their state valid now.
-    /// `Ok(None)` when there is no such index.
+    /// Search the text index of `(label, property)`: the index together with
+    /// the committed writes it has not folded yet, read from the store, and
+    /// temporal nodes at their state valid now. `Ok(None)` when there is no
+    /// such index.
     ///
     /// # Errors
     ///
-    /// The field dictionary or the written nodes could not be read, or the
-    /// query not run.
+    /// As [`Self::text_search_properties`].
     pub fn text_search(
         &self,
         label: &str,
@@ -5611,35 +5627,38 @@ impl Database {
         request: coordinode_search::tantivy::multi_lang::TextRequest<'_>,
         matches: coordinode_search::tantivy::pending::Matches,
     ) -> Result<Option<Vec<coordinode_search::tantivy::HighlightedResult>>, DatabaseError> {
-        let interner = self.fields.current()?;
-        // The latest applied state, as the text worker reads it.
-        let read = coordinode_storage::engine::transaction::Transaction::new(
-            &self.engine,
-            None,
-            Timestamp::ZERO,
-            None,
-        );
-        // A search request is a query: it runs under this database's
-        // statement memory limit and timeout like any other.
-        use coordinode_query::index::text_registry::FindError;
-        let budget = self.default_budget();
-        let mut search = coordinode_core::budget::BatchedWork::new(&budget);
-        let carriers = coordinode_query::index::membership::label_carriers(&self.engine, label)
-            .map_err(|e| DatabaseError::Other(e.to_string()))?;
-        let found = self.text_index_registry.find(
-            label,
-            property,
-            carriers.as_ref(),
-            &read,
-            self.shard_id,
-            &interner,
-            coordinode_query::index::IndexDelta::Nodes(Default::default()),
-            coordinode_query::executor::runner::wall_clock_us(),
-            request,
-            matches,
-            &mut search,
-        );
-        let found = found.map_err(|e| match e {
+        let found = self.text_search_properties(label, &[property], request, matches)?;
+        Ok(found.into_iter().next().flatten())
+    }
+
+    /// [`Self::text_search`] in the index of each of `properties`, in their
+    /// order: every one as an ordinary read sees the store now, at one valid
+    /// time and under one budget, a node answered from one record of it in
+    /// all of them, so the answers can be put together into one. How many
+    /// properties are named changes nothing else: on a replicated member a
+    /// search never waits for, nor is cut at, its closed bound.
+    ///
+    /// # Errors
+    ///
+    /// The field dictionary, the catalog or the written nodes could not be
+    /// read, or the query not run; [`DatabaseError::TextIndexNotReady`] when
+    /// one of the indexes cannot answer yet; [`DatabaseError::Budget`] when
+    /// this database's statement limits stopped it.
+    #[allow(clippy::type_complexity)]
+    pub fn text_search_properties<P: AsRef<str>>(
+        &self,
+        label: &str,
+        properties: &[P],
+        request: coordinode_search::tantivy::multi_lang::TextRequest<'_>,
+        matches: coordinode_search::tantivy::pending::Matches,
+    ) -> Result<Vec<Option<Vec<coordinode_search::tantivy::HighlightedResult>>>, DatabaseError>
+    {
+        use coordinode_query::index::IndexDelta;
+        use coordinode_query::index::membership::{CatalogMembership, label_carriers_in};
+        use coordinode_query::index::text_registry::{FindError, TextTarget};
+
+        let unread = |e: coordinode_modality::StoreError| DatabaseError::Other(e.to_string());
+        let failed = |e: FindError| match e {
             FindError::Budget(stop) => DatabaseError::Budget(stop),
             FindError::Failed(reason) => DatabaseError::Other(reason),
             FindError::NotReady {
@@ -5651,7 +5670,63 @@ impl Database {
                 property,
                 reason,
             },
-        })?;
+        };
+        // Held until the transaction pins the view itself.
+        let mut hold = None;
+        let view = self.fresh_pinned_read_ts(&mut hold, false);
+        let read = coordinode_storage::engine::transaction::Transaction::new(
+            &self.engine,
+            Some(&self.oracle),
+            view,
+            Some(view.as_raw()),
+        );
+        let mut catalog = CatalogMembership::at(&self.engine, view.as_raw());
+        let carriers = label_carriers_in(&self.engine, label, &mut catalog).map_err(unread)?;
+        let at = coordinode_query::executor::runner::wall_clock_us();
+        let targets: Vec<TextTarget<'_>> = properties
+            .iter()
+            .map(|property| TextTarget {
+                label,
+                property: property.as_ref(),
+                carriers: carriers.as_ref(),
+                required: true,
+            })
+            .collect();
+        // A search request is a query: it runs under this database's
+        // statement memory limit and timeout like any other.
+        let budget = self.default_budget();
+        let mut search = coordinode_core::budget::BatchedWork::new(&budget);
+        let mut taken = self
+            .text_index_registry
+            .view_of(
+                &targets,
+                (&read, self.shard_id, &[at]),
+                || {
+                    self.fields
+                        .current()
+                        .map_err(|e| FindError::Failed(format!("read the field dictionary: {e}")))
+                },
+                || {
+                    IndexDelta::written_since(&self.engine, self.shard_id, view.as_raw())
+                        .map_err(|e| FindError::Failed(e.to_string()))
+                },
+                &budget,
+                &mut search,
+            )
+            .map_err(failed)?;
+        let found = properties
+            .iter()
+            .map(|property| {
+                taken
+                    .find(
+                        (label, property.as_ref(), at),
+                        request,
+                        matches,
+                        &mut search,
+                    )
+                    .map_err(failed)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         search.finish().map_err(DatabaseError::Budget)?;
         Ok(found)
     }

@@ -118,6 +118,67 @@ impl TestDb {
     }
 }
 
+/// A row is told to come from a commit in flight below the view by its own
+/// key: a node's current row and one version of a temporal node, and neither
+/// another node, another version, nor the current row beside a version.
+#[test]
+fn a_row_of_a_commit_in_flight_is_told_by_node_and_version() {
+    use coordinode_core::txn::proposal::{Mutation, PartitionId};
+    use coordinode_core::txn::write_concern::Journal;
+    use coordinode_storage::engine::config::{
+        Durability, EndpointConfig, Media, StorageConfig, Tier,
+    };
+
+    let dir = tempfile::tempdir().expect("dir");
+    let config = StorageConfig::with_endpoints(vec![EndpointConfig::new(
+        "default",
+        dir.path(),
+        Media::Hdd,
+        Durability::Durable,
+        Tier::Warm,
+    )]);
+    let oracle = Arc::new(TimestampOracle::new());
+    // With a journal, as a commit is applied only once it is logged.
+    let engine = StorageEngine::open_embedded(&config, Arc::clone(&oracle)).expect("open");
+    let (node, versioned) = (NodeId::from_raw(1), NodeId::from_raw(2));
+
+    let (stamped, held) = engine
+        .pending_commits()
+        .admit_direct(|| oracle.next().as_raw());
+    let view = oracle.next();
+    let txn = Transaction::new(&engine, Some(oracle.as_ref()), view, Some(view.as_raw()));
+    let in_flight = |id: NodeId, version: Option<i64>| {
+        LocalNodeStore
+            .written_in_flight(&txn, 0, id, version)
+            .expect("read")
+    };
+    assert!(!in_flight(node, None), "it has not landed");
+    assert!(!in_flight(versioned, Some(100)), "it has not landed");
+
+    let value = rec("V").to_msgpack().expect("encode");
+    let unit = coordinode_storage::engine::scope::store_unit(vec![
+        Mutation::Put {
+            partition: PartitionId::Node,
+            key: encode_node_key(0, node),
+            value: value.clone(),
+        },
+        Mutation::Put {
+            partition: PartitionId::NodeHistory,
+            key: encode_temporal_node_key(0, versioned, 100),
+            value,
+        },
+    ]);
+    engine
+        .commit_logged(&unit, stamped, Journal::Cache)
+        .expect("land");
+    drop(held);
+    assert!(in_flight(node, None));
+    assert!(in_flight(versioned, Some(100)));
+    assert!(!in_flight(versioned, Some(200)), "another version");
+    assert!(!in_flight(versioned, None), "no current row of it");
+    assert!(!in_flight(node, Some(100)), "no version of it");
+}
+
 /// A record whose type label marks it with `marker`, so a test can tell
 /// which write it reads back.
 fn rec(marker: &str) -> NodeRecord {

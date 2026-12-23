@@ -351,7 +351,6 @@ fn modality_count(root: &LogicalOp) -> usize {
     }
 }
 
-/// Direct children of a logical operator for modality-walk recursion.
 /// The first `VectorFilter` push-down decision found in depth-first plan order,
 /// if any. Used to surface the EXPLAIN `push_down` block for a plan.
 pub(crate) fn first_push_down_decision(
@@ -372,7 +371,8 @@ pub(crate) fn first_push_down_decision(
     None
 }
 
-fn op_children(op: &LogicalOp) -> Vec<&LogicalOp> {
+/// Direct children of a logical operator for modality-walk recursion.
+pub(crate) fn op_children(op: &LogicalOp) -> Vec<&LogicalOp> {
     match op {
         LogicalOp::Filter { input, .. }
         | LogicalOp::Project { input, .. }
@@ -2016,6 +2016,7 @@ pub fn apply_text_index_scan_access_path(
     let LogicalOp::TextFilter {
         input,
         text_expr,
+        label,
         query_string,
         language,
     } = op
@@ -2049,6 +2050,7 @@ pub fn apply_text_index_scan_access_path(
     LogicalOp::TextFilter {
         input,
         text_expr,
+        label,
         query_string,
         language,
     }
@@ -2982,11 +2984,13 @@ fn optimize_edge_vector_search(op: LogicalOp) -> LogicalOp {
         LogicalOp::TextFilter {
             input,
             text_expr,
+            label,
             query_string,
             language,
         } => LogicalOp::TextFilter {
             input: Box::new(optimize_edge_vector_search(*input)),
             text_expr,
+            label,
             query_string,
             language,
         },
@@ -4923,9 +4927,12 @@ fn try_extract_text_filter(expr: &Expr, input: LogicalOp) -> Option<LogicalOp> {
         } else {
             None
         };
+        let text_expr = super::lower_expr(&args[0]).ok()?;
+        let label = super::text_searches::proven_label(&input, &text_expr).map(str::to_owned);
         return Some(LogicalOp::TextFilter {
             input: Box::new(input),
-            text_expr: super::lower_expr(&args[0]).ok()?,
+            text_expr,
+            label,
             query_string: query_str.clone(),
             language,
         });

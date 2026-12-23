@@ -34,6 +34,10 @@ pub struct ParsedQuery {
     pub vector_build_wait: Option<core::time::Duration>,
     /// Whether the statement writes, known before it runs.
     pub writes: StatementWrites,
+    /// What it searches as text, when its searches have to agree with each
+    /// other
+    /// ([`shared_text_searches`](crate::planner::text_searches::shared_text_searches)).
+    pub text_searches: Option<std::sync::Arc<crate::planner::text_searches::SharedSearches>>,
 }
 
 /// Whether a statement writes: through one of its own clauses, or through a
@@ -127,7 +131,8 @@ impl QueryFrontend for CypherFrontend {
         if !errors.is_empty() {
             return Err(FrontendError::Semantic(errors));
         }
-        let plan = crate::planner::build_logical_plan(&ast).map_err(FrontendError::Plan)?;
+        let mut plan = crate::planner::build_logical_plan(&ast).map_err(FrontendError::Plan)?;
+        let text_searches = crate::planner::text_searches::shared_text_searches(&mut plan);
         let vector_consistency_hinted = ast
             .hints
             .iter()
@@ -154,6 +159,7 @@ impl QueryFrontend for CypherFrontend {
                 clauses,
                 calls: calls.into_inner(),
             },
+            text_searches,
         })
     }
 

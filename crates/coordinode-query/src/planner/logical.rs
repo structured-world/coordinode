@@ -848,6 +848,9 @@ pub enum LogicalOp {
         input: Box<LogicalOp>,
         /// Expression for the text field (e.g., a.body).
         text_expr: crate::plan::expr::Expr,
+        /// The label the pattern below proves every searched node carries;
+        /// `None` when only the rows tell which index to search.
+        label: Option<String>,
         /// Query string literal.
         query_string: String,
         /// Optional language for query tokenization (3-arg text_match).

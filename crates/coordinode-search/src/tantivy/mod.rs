@@ -11,18 +11,20 @@
 
 mod corpus;
 pub mod multi_lang;
+mod paid;
 pub mod pending;
 mod query_syntax;
+pub mod ranked;
 pub mod scratch_dir;
 pub mod segment_registry;
 pub mod tokenize;
 pub mod validity;
+mod view;
 
 use std::path::Path;
 use std::sync::RwLock;
 
-use tantivy::collector::{FilterCollector, TopDocs};
-use tantivy::query::{BooleanQuery, Occur, QueryParser, TermQuery};
+use tantivy::query::TermQuery;
 use tantivy::schema::{
     Field, IndexRecordOption, NumericOptions, OwnedValue, Schema, TextFieldIndexing, TextOptions,
     document::Value as TantivyValue,
@@ -405,13 +407,20 @@ fn decode_tokens(mut bytes: &[u8]) -> Option<Vec<String>> {
 }
 
 impl Layout {
-    fn new(language: Option<&str>) -> Self {
+    /// The layout of an index in `language`. With `node_id_column` node ids
+    /// are kept in a column beside the documents too, for an index created
+    /// with this very layout; a directory opened as it stands has whatever
+    /// it was created with.
+    fn new(language: Option<&str>, node_id_column: bool) -> Self {
         let tokenizer_name = language
             .map(|l| format!("coordinode_{l}"))
             .unwrap_or_else(|| "default".to_string());
 
         let mut schema_builder = Schema::builder();
-        let node_id_opts = NumericOptions::default().set_indexed().set_stored();
+        let mut node_id_opts = NumericOptions::default().set_indexed().set_stored();
+        if node_id_column {
+            node_id_opts = node_id_opts.set_fast();
+        }
         let node_id_field = schema_builder.add_u64_field("node_id", node_id_opts);
 
         // Configure text field with per-language analyzer
@@ -464,7 +473,7 @@ impl TextIndex {
         heap_size_bytes: usize,
         language: Option<&str>,
     ) -> Result<Self, TextSearchError> {
-        let layout = Layout::new(language);
+        let layout = Layout::new(language, false);
         let index = if dir.join("meta.json").exists() {
             Index::open_in_dir(dir)?
         } else {
@@ -486,7 +495,7 @@ impl TextIndex {
         language: Option<&str>,
         footprints: coordinode_storage::engine::footprint::Footprints,
     ) -> Result<Self, TextSearchError> {
-        let layout = Layout::new(language);
+        let layout = Layout::new(language, true);
         if dir.exists() {
             let cleared = std::fs::remove_dir_all(dir);
             footprints.removed_tree(dir);
@@ -702,55 +711,11 @@ impl TextIndex {
         TextSearchError::CommitUnknown(reason)
     }
 
-    /// The scope field value of a document written in `scope` now.
-    pub(crate) fn scope_tag(&self, scope: Scope) -> u64 {
-        scope.tag(self.epoch)
-    }
-
-    /// The term matching the documents written in `scope` under the change
-    /// the index follows now.
-    fn scope_term(&self, scope: Scope) -> tantivy::Term {
-        tantivy::Term::from_field_u64(self.scope_field, self.scope_tag(scope))
-    }
-
-    /// The tokens a stored document's body was indexed with, one per
-    /// position; `None` for a document written without them.
-    fn stored_tokens(&self, doc: &TantivyDocument) -> Option<Vec<String>> {
-        decode_tokens(doc.get_first(self.tokens_field)?.as_bytes()?)
-    }
-
-    /// The scope a stored document was written in.
-    fn stored_scope(&self, doc: &TantivyDocument) -> Scope {
-        Scope::of_tag(
-            doc.get_first(self.scope_field)
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0),
-            self.epoch,
-        )
-    }
-
-    /// `node_id`'s live document as `searcher` sees it, by its tokens (`None`
-    /// for a body stored as plain text) and its scope; `None` when there is
-    /// none.
-    fn live_tokens(
-        &self,
-        searcher: &tantivy::Searcher,
-        node_id: u64,
-    ) -> Result<Option<LiveDocument>, TextSearchError> {
-        let term = tantivy::Term::from_field_u64(self.node_id_field, node_id);
-        let query = TermQuery::new(term, IndexRecordOption::Basic);
-        let found = searcher.search(&query, &TopDocs::with_limit(1).order_by_score())?;
-        let Some((_, address)) = found.first() else {
-            return Ok(None);
-        };
-        let doc: TantivyDocument = searcher.doc(*address)?;
-        Ok(Some((self.stored_tokens(&doc), self.stored_scope(&doc))))
-    }
-
     /// Count every live document of the committed index, and those of the
     /// scopes apart from the shared one.
     fn recount(&self) -> Result<(corpus::Corpus, Aside), TextSearchError> {
         let searcher = self.searcher()?;
+        let fields = self.read_fields();
         let mut counted = corpus::Corpus::default();
         let mut aside = Aside::default();
         for (ordinal, segment) in searcher.segment_readers().iter().enumerate() {
@@ -760,9 +725,9 @@ impl TextIndex {
             for doc_id in segment.doc_ids_alive() {
                 let doc: TantivyDocument =
                     searcher.doc(tantivy::DocAddress::new(ordinal, doc_id))?;
-                if let Some(tokens) = self.stored_tokens(&doc) {
+                if let Some(tokens) = fields.stored_tokens(&doc) {
                     counted.add(&tokens);
-                    if let Some(scoped) = aside.of_mut(self.stored_scope(&doc)) {
+                    if let Some(scoped) = aside.of_mut(fields.stored_scope(&doc)) {
                         scoped.add(&tokens);
                     }
                 }
@@ -775,7 +740,10 @@ impl TextIndex {
     /// index holds them, ascending.
     fn scope_members(&self, scope: Scope) -> Result<Vec<u64>, TextSearchError> {
         let searcher = self.searcher()?;
-        let query = TermQuery::new(self.scope_term(scope), IndexRecordOption::Basic);
+        let query = TermQuery::new(
+            self.read_fields().scope_term(scope),
+            IndexRecordOption::Basic,
+        );
         let addresses = searcher.search(&query, &tantivy::collector::DocSetCollector)?;
         let mut members = Vec::with_capacity(addresses.len());
         for address in addresses {
@@ -937,102 +905,13 @@ impl TextIndex {
         Ok(())
     }
 
-    /// Build a tantivy Query from a query string, handling `word*` prefix syntax.
-    ///
-    /// tantivy's QueryParser doesn't natively support `word*` wildcard syntax.
-    /// This method detects `word*` patterns and rewrites them to PhrasePrefixQuery,
-    /// combining with regular terms via BooleanQuery when mixed.
+    /// The query of `query_str` over this index (see [`view::parse_query`]).
     fn build_query(
         &self,
         query_str: &str,
         boost: Option<f32>,
     ) -> Result<Box<dyn tantivy::query::Query>, TextSearchError> {
-        self.build_query_inner(query_str, boost, false)
-    }
-
-    fn build_query_fuzzy(
-        &self,
-        query_str: &str,
-        boost: Option<f32>,
-    ) -> Result<Box<dyn tantivy::query::Query>, TextSearchError> {
-        self.build_query_inner(query_str, boost, true)
-    }
-
-    /// A `prefix*` query matching every indexed word that starts with
-    /// `prefix`: the words in `[prefix, next)`, where `next` is the first
-    /// byte string after every word with that prefix.
-    ///
-    /// A phrase-prefix query would stop after a fixed number of words per
-    /// segment, silently dropping matches and letting words written later
-    /// decide which earlier ones survive. The range has no such cutoff: it
-    /// streams the segment's term dictionary over the range and marks the
-    /// matching documents in one bitset of the segment's size, so its memory
-    /// does not grow with the number of words and its work is the postings of
-    /// the matching words. Every match scores the same, as a single-word
-    /// prefix did before.
-    fn prefix_query(&self, prefix: &str) -> tantivy::query::RangeQuery {
-        use std::ops::Bound;
-        let start = tantivy::Term::from_field_text(self.body_field, prefix);
-        let end = match prefix_successor(prefix.as_bytes()) {
-            Some(next) => {
-                let mut end = tantivy::Term::from_field_text(self.body_field, "");
-                end.append_bytes(&next);
-                Bound::Excluded(end)
-            }
-            None => Bound::Unbounded,
-        };
-        tantivy::query::RangeQuery::new(Bound::Included(start), end)
-    }
-
-    fn build_query_inner(
-        &self,
-        query_str: &str,
-        boost: Option<f32>,
-        fuzzy: bool,
-    ) -> Result<Box<dyn tantivy::query::Query>, TextSearchError> {
-        let (prefix_terms, remainder) = extract_prefix_terms(query_str);
-
-        // Case 1: no prefix terms — delegate entirely to QueryParser.
-        if prefix_terms.is_empty() {
-            let mut parser = QueryParser::for_index(&self.index, vec![self.body_field]);
-            if let Some(b) = boost {
-                parser.set_field_boost(self.body_field, b);
-            }
-            if fuzzy {
-                // Enable Levenshtein-1 fuzzy expansion for all terms.
-                // tantivy's QueryParser does NOT support `term~N` syntax — fuzzy
-                // must be enabled via set_field_fuzzy before parsing.
-                parser.set_field_fuzzy(self.body_field, false, 1, true);
-            }
-            let q = parser.parse_query(query_str)?;
-            return Ok(q);
-        }
-
-        // Build prefix sub-queries.
-        let mut subqueries: Vec<(Occur, Box<dyn tantivy::query::Query>)> = Vec::new();
-        for prefix in &prefix_terms {
-            subqueries.push((Occur::Must, Box::new(self.prefix_query(prefix))));
-        }
-
-        // Case 2: only prefix terms, no remainder.
-        let remainder = remainder.trim();
-        if remainder.is_empty() {
-            return Ok(Box::new(BooleanQuery::new(subqueries)));
-        }
-
-        // Case 3: mixed — parse remainder via QueryParser, combine with prefix queries.
-        // Strip leading/trailing boolean operators left over after prefix extraction.
-        let clean = strip_leading_operators(remainder);
-        if !clean.is_empty() {
-            let mut parser = QueryParser::for_index(&self.index, vec![self.body_field]);
-            if let Some(b) = boost {
-                parser.set_field_boost(self.body_field, b);
-            }
-            let remainder_query = parser.parse_query(&clean)?;
-            subqueries.push((Occur::Must, remainder_query));
-        }
-
-        Ok(Box::new(BooleanQuery::new(subqueries)))
+        view::parse_query(&self.index, self.body_field, query_str, boost, false)
     }
 
     /// Search the index for documents matching a query string.
@@ -1052,22 +931,34 @@ impl TextIndex {
         query_str: &str,
         limit: usize,
     ) -> Result<Vec<TextSearchResult>, TextSearchError> {
-        let searcher = self.searcher()?;
         let query = self.build_query(query_str, None)?;
+        self.best(&self.searcher()?, &*query, limit, None)
+    }
 
-        let top_docs = searcher.search(&*query, &TopDocs::with_limit(limit).order_by_score())?;
-
-        let mut results = Vec::with_capacity(top_docs.len());
-        for (score, doc_address) in top_docs {
-            let doc: TantivyDocument = searcher.doc(doc_address)?;
-            if let Some(node_id_val) = doc.get_first(self.node_id_field)
-                && let Some(node_id) = node_id_val.as_u64()
-            {
-                results.push(TextSearchResult { node_id, score });
-            }
-        }
-
-        Ok(results)
+    /// The best `limit` matches of `query` in `searcher`, scored with the
+    /// index's own counts, without the documents born after `born_by`.
+    fn best(
+        &self,
+        searcher: &tantivy::Searcher,
+        query: &dyn tantivy::query::Query,
+        limit: usize,
+        born_by: Option<u64>,
+    ) -> Result<Vec<TextSearchResult>, TextSearchError> {
+        let found = self
+            .read_fields()
+            .ranked_view(searcher, searcher, born_by)
+            .matches(
+                query,
+                Matches::Top(limit),
+                &mut coordinode_core::budget::Unmetered,
+            )?;
+        Ok(found
+            .into_iter()
+            .map(|hit| TextSearchResult {
+                node_id: hit.node_id,
+                score: hit.score,
+            })
+            .collect())
     }
 
     /// Search with per-field boost weights.
@@ -1080,22 +971,8 @@ impl TextIndex {
         limit: usize,
         boost: f32,
     ) -> Result<Vec<TextSearchResult>, TextSearchError> {
-        let searcher = self.searcher()?;
         let query = self.build_query(query_str, Some(boost))?;
-
-        let top_docs = searcher.search(&*query, &TopDocs::with_limit(limit).order_by_score())?;
-
-        let mut results = Vec::with_capacity(top_docs.len());
-        for (score, doc_address) in top_docs {
-            let doc: TantivyDocument = searcher.doc(doc_address)?;
-            if let Some(node_id_val) = doc.get_first(self.node_id_field)
-                && let Some(node_id) = node_id_val.as_u64()
-            {
-                results.push(TextSearchResult { node_id, score });
-            }
-        }
-
-        Ok(results)
+        self.best(&self.searcher()?, &*query, limit, None)
     }
 
     /// Search with highlighted snippets and Levenshtein-1 fuzzy expansion.
@@ -1109,8 +986,8 @@ impl TextIndex {
         query_str: &str,
         limit: usize,
     ) -> Result<Vec<HighlightedResult>, TextSearchError> {
-        let query = self.build_query_fuzzy(query_str, None)?;
-        self.collect(
+        let query = view::parse_query(&self.index, self.body_field, query_str, None, true)?;
+        self.view()?.collect(
             &*query,
             Matches::Top(limit),
             &PendingDocuments::none(),
@@ -1132,22 +1009,24 @@ impl TextIndex {
         let searcher = self.searcher()?;
         let query = self.build_query(query_str, None)?;
 
-        let top_docs = searcher.search(&*query, &TopDocs::with_limit(limit).order_by_score())?;
+        let found = self
+            .read_fields()
+            .ranked_view(&searcher, &searcher, None)
+            .matches(
+                &*query,
+                Matches::Top(limit),
+                &mut coordinode_core::budget::Unmetered,
+            )?;
         let snippet_gen = SnippetGenerator::create(&searcher, &*query, self.body_field)?;
 
-        let mut results = Vec::with_capacity(top_docs.len());
-        for (score, doc_address) in top_docs {
-            let doc: TantivyDocument = searcher.doc(doc_address)?;
-            if let Some(node_id_val) = doc.get_first(self.node_id_field)
-                && let Some(node_id) = node_id_val.as_u64()
-            {
-                let snippet = snippet_gen.snippet_from_doc(&doc);
-                results.push(HighlightedResult {
-                    node_id,
-                    score,
-                    snippet_html: snippet.to_html(),
-                });
-            }
+        let mut results = Vec::with_capacity(found.len());
+        for hit in found {
+            let doc: TantivyDocument = searcher.doc(hit.address)?;
+            results.push(HighlightedResult {
+                node_id: hit.node_id,
+                score: hit.score,
+                snippet_html: snippet_gen.snippet_from_doc(&doc).to_html(),
+            });
         }
 
         Ok(results)
@@ -1344,10 +1223,11 @@ impl TextIndex {
         limit: usize,
         language: &str,
     ) -> Result<Vec<TextSearchResult>, TextSearchError> {
-        let Some(query) = self.language_query(query_str, language)? else {
+        let Some(query) = view::language_query(self.body_field, query_str, language)? else {
             return Ok(Vec::new());
         };
         Ok(self
+            .view()?
             .collect(
                 &*query,
                 Matches::Top(limit),
@@ -1376,10 +1256,11 @@ impl TextIndex {
         query_str: &str,
         language: &str,
     ) -> Result<Vec<TextSearchResult>, TextSearchError> {
-        let Some(query) = self.language_query(query_str, language)? else {
+        let Some(query) = view::language_query(self.body_field, query_str, language)? else {
             return Ok(Vec::new());
         };
         Ok(self
+            .view()?
             .collect(
                 &*query,
                 Matches::All,
@@ -1396,29 +1277,6 @@ impl TextIndex {
             .collect())
     }
 
-    /// The query of a language search: `query_str` in the text query
-    /// language (see the `query_syntax` module), each word and phrase
-    /// analyzed by `language`'s pipeline; `None` when it leaves nothing to
-    /// search for.
-    ///
-    /// # Errors
-    ///
-    /// [`TextSearchError::QuerySyntax`] for a malformed query.
-    fn language_query(
-        &self,
-        query_str: &str,
-        language: &str,
-    ) -> Result<Option<Box<dyn tantivy::query::Query>>, TextSearchError> {
-        let prefix =
-            |stem: &str| -> Box<dyn tantivy::query::Query> { Box::new(self.prefix_query(stem)) };
-        Ok(query_syntax::build(
-            query_str,
-            self.body_field,
-            language,
-            &prefix,
-        )?)
-    }
-
     /// Search with highlighted snippets using language-aware tokenization.
     ///
     /// Unlike `search_with_highlights` (which uses the schema-level `QueryParser`
@@ -1433,10 +1291,10 @@ impl TextIndex {
         limit: usize,
         language: &str,
     ) -> Result<Vec<HighlightedResult>, TextSearchError> {
-        let Some(query) = self.language_query(query_str, language)? else {
+        let Some(query) = view::language_query(self.body_field, query_str, language)? else {
             return Ok(Vec::new());
         };
-        self.collect(
+        self.view()?.collect(
             &*query,
             Matches::Top(limit),
             &PendingDocuments::none(),
@@ -1489,27 +1347,7 @@ impl TextIndex {
             }
         }
         let query = self.build_query(query_str, None)?;
-
-        let inner = TopDocs::with_limit(limit).order_by_score();
-        let filter = FilterCollector::new(
-            COMMIT_TS_FIELD.to_string(),
-            move |ts: u64| ts <= snapshot_ts,
-            inner,
-        );
-
-        let top_docs = searcher.search(&*query, &filter)?;
-
-        let mut results = Vec::with_capacity(top_docs.len());
-        for (score, doc_address) in top_docs {
-            let doc: TantivyDocument = searcher.doc(doc_address)?;
-            if let Some(node_id_val) = doc.get_first(self.node_id_field)
-                && let Some(node_id) = node_id_val.as_u64()
-            {
-                results.push(TextSearchResult { node_id, score });
-            }
-        }
-
-        Ok(results)
+        self.best(&searcher, &*query, limit, Some(snapshot_ts))
     }
 }
 

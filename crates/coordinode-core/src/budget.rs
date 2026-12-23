@@ -263,6 +263,25 @@ impl QueryBudget {
         })
     }
 
+    /// Reserve `bytes` of the query itself, past any [part](Self::part) this
+    /// budget is: for memory one evaluation makes and later ones use, whose
+    /// owner may let go of it before the query ends.
+    ///
+    /// # Errors
+    ///
+    /// [`BudgetStop::Memory`], as [`Self::reserve`].
+    pub fn hold_for_query(self: &Arc<Self>, bytes: u64) -> Result<QueryCharge, BudgetStop> {
+        let mut query = self;
+        while let Some(whole) = &query.whole {
+            query = whole;
+        }
+        query.take(bytes)?;
+        Ok(QueryCharge {
+            query: Arc::clone(query),
+            bytes,
+        })
+    }
+
     /// A charge of no bytes, to grow as memory is kept.
     pub fn empty_charge(&self) -> MemoryCharge<'_> {
         MemoryCharge {
@@ -404,6 +423,12 @@ impl<'b> BatchedWork<'b> {
             pending: 0,
             scratch: budget.empty_charge(),
         }
+    }
+
+    /// The budget this batch charges, for a wait the loop makes: its deadline
+    /// and cancellation end that too.
+    pub fn budget(&self) -> &'b QueryBudget {
+        self.budget
     }
 
     /// Count `units` of work.
@@ -602,6 +627,56 @@ impl Drop for MemoryCharge<'_> {
         if self.bytes > 0 {
             self.budget.give(self.bytes);
         }
+    }
+}
+
+/// Memory reserved from a query with [`QueryBudget::hold_for_query`],
+/// returned when dropped. Owned, so it is kept beside the memory it pays for.
+#[derive(Debug)]
+pub struct QueryCharge {
+    query: Arc<QueryBudget>,
+    bytes: u64,
+}
+
+impl QueryCharge {
+    /// Bytes this charge holds.
+    pub fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    /// An empty charge on the same query, for memory owned apart from this.
+    pub fn empty_like(&self) -> Self {
+        Self {
+            query: Arc::clone(&self.query),
+            bytes: 0,
+        }
+    }
+
+    /// Reserve `bytes` more under this charge, before the growth they pay
+    /// for.
+    ///
+    /// # Errors
+    ///
+    /// [`BudgetStop::Memory`]; the charge keeps what it held.
+    pub fn grow(&mut self, bytes: u64) -> Result<(), BudgetStop> {
+        self.query.take(bytes)?;
+        // Within the limit the query just admitted, so it cannot overflow.
+        self.bytes += bytes;
+        Ok(())
+    }
+
+    /// Return `bytes` of this charge, at most what it holds, once that
+    /// memory is no longer owned.
+    pub fn shrink(&mut self, bytes: u64) {
+        let returned = bytes.min(self.bytes);
+        self.query.give(returned);
+        self.bytes -= returned;
+    }
+}
+
+impl Drop for QueryCharge {
+    fn drop(&mut self) {
+        self.query.give(self.bytes);
     }
 }
 

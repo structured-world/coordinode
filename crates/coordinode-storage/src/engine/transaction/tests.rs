@@ -4,15 +4,19 @@ use coordinode_core::graph::edge::PostingList;
 use std::sync::Arc;
 use tempfile::TempDir;
 
-fn test_engine() -> (Arc<StorageEngine>, Arc<TimestampOracle>, TempDir) {
-    let dir = tempfile::tempdir().unwrap();
-    let config = StorageConfig::with_endpoints(vec![EndpointConfig::new(
+fn durable(dir: &TempDir) -> StorageConfig {
+    StorageConfig::with_endpoints(vec![EndpointConfig::new(
         "default",
         dir.path().to_string_lossy().as_ref(),
         Media::Hdd,
         Durability::Durable,
         Tier::Warm,
-    )]);
+    )])
+}
+
+fn test_engine() -> (Arc<StorageEngine>, Arc<TimestampOracle>, TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let config = durable(&dir);
     let oracle = Arc::new(TimestampOracle::new());
     let engine = Arc::new(StorageEngine::open_with_oracle(&config, oracle.clone()).unwrap());
     (engine, oracle, dir)
@@ -21,6 +25,88 @@ fn test_engine() -> (Arc<StorageEngine>, Arc<TimestampOracle>, TempDir) {
 fn mvcc_txn<'a>(engine: &'a StorageEngine, oracle: &'a TimestampOracle) -> Transaction<'a> {
     let snap = engine.snapshot();
     Transaction::new(engine, Some(oracle), Timestamp::from_raw(snap), Some(snap))
+}
+
+/// What a view shows of a key is from a commit in flight when the view was
+/// taken only once that commit landed below it, and only for the keys it
+/// wrote; a view with nothing in flight below it has none, whatever is
+/// written later.
+#[test]
+fn a_commit_that_was_in_flight_below_the_view_is_told_by_its_keys() {
+    use coordinode_core::txn::proposal::{Mutation, PartitionId};
+
+    let dir = TempDir::new().expect("dir");
+    let oracle = Arc::new(TimestampOracle::new());
+    // With a journal, as a commit is applied only once it is logged.
+    let engine = StorageEngine::open_embedded(&durable(&dir), Arc::clone(&oracle)).expect("open");
+    for key in [b"moved", b"still"] {
+        engine.put(Partition::Node, key, b"1").expect("put");
+    }
+    let whole = mvcc_txn(&engine, &oracle);
+    let pending = engine.pending_commits();
+    let (stamped, held) = pending.admit_direct(|| oracle.next().as_raw());
+    let view = oracle.next();
+    let txn = Transaction::new(&engine, Some(oracle.as_ref()), view, Some(view.as_raw()));
+    let in_flight = |txn: &Transaction<'_>, key: &[u8]| {
+        txn.written_in_flight(Partition::Node, key).expect("read")
+    };
+    assert!(!in_flight(&txn, b"moved"), "it has not landed");
+
+    let unit = crate::engine::scope::store_unit(vec![Mutation::Put {
+        partition: PartitionId::Node,
+        key: b"moved".to_vec(),
+        value: b"2".to_vec(),
+    }]);
+    engine
+        .commit_logged(&unit, stamped, Journal::Cache)
+        .expect("land");
+    drop(held);
+    assert!(in_flight(&txn, b"moved"));
+    assert!(!in_flight(&txn, b"still"), "not a key of that commit");
+    assert!(!in_flight(&whole, b"moved"), "past that view");
+}
+
+/// A batched read hands over each key once, the transaction's own writes and
+/// removals among them, with or without a snapshot, and has charged all it
+/// needs by the first one: a reader that then takes the rest of the limit
+/// refuses nothing. Bug prevented: own writes handed over before the store
+/// was read, whose lists the limit then had no room for.
+#[test]
+fn a_batched_read_charges_nothing_once_it_handed_a_value_over() {
+    use coordinode_core::budget::QueryBudget;
+
+    let (engine, oracle, _dir) = test_engine();
+    for key in [b"a", b"b", b"c"] {
+        engine
+            .put(Partition::Node, key, b"stored")
+            .expect("a stored row");
+    }
+    let snapshot = engine.snapshot();
+    for snapshot in [Some(snapshot), None] {
+        let read_at = Timestamp::from_raw(engine.snapshot());
+        let mut txn = Transaction::new(&engine, Some(&oracle), read_at, snapshot);
+        txn.put(Partition::Node, b"b", b"own").expect("own write");
+        txn.delete(Partition::Node, b"c").expect("own removal");
+
+        let budget = QueryBudget::new(64 << 10);
+        let mut rest = budget.empty_charge();
+        let keys: [&[u8]; 4] = [b"b", b"c", b"a", b"absent"];
+        let mut seen: Vec<(usize, Option<Vec<u8>>)> = Vec::new();
+        txn.multi_read_untracked_each(Partition::Node, &keys, Some(&budget), |slot, value| {
+            rest.grow(budget.memory_limit() - budget.memory_used())?;
+            seen.push((slot, value.map(<[u8]>::to_vec)));
+            Ok::<(), StorageError>(())
+        })
+        .expect("nothing more is asked of the limit");
+        seen.sort();
+        let expected = [
+            (0, Some(b"own".to_vec())),
+            (1, None),
+            (2, Some(b"stored".to_vec())),
+            (3, None),
+        ];
+        assert_eq!(seen, expected, "read at {snapshot:?}");
+    }
 }
 
 /// Two attempts that each satisfy an at-most-one bound alone cannot both

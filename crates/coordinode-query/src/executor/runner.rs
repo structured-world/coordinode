@@ -1661,6 +1661,9 @@ pub struct ExecutionContext<'a> {
     /// compared under.
     pub member_cache: super::members::MemberCache,
 
+    /// The statement's text searches, answered together. Set per statement.
+    pub text_searches: super::text_searches::TextSearches,
+
     /// Where in the plan the projection the statement answers with stands,
     /// zero when it answers with none: that projection keeps no origin
     /// beside its values.
@@ -6212,19 +6215,27 @@ fn run_plan(
     // Substitute query parameters ($name → literal value) before execution.
     // Cloned only when params are present to avoid heap allocation in the common case.
     let plan_owned;
-    let plan = if ctx.params.is_empty() {
+    // So is it when its text searches have to know every instant it names: a
+    // walk of its expressions takes them mutably.
+    let plan = if ctx.params.is_empty() && !ctx.text_searches.names_instants() {
         plan
     } else {
-        check_parameters(&ctx.params)?;
         plan_owned = {
             let mut p = plan.clone();
-            p.substitute_params(&ctx.params);
-            // Re-run the temporal-filter lift pass: it ran once at plan build
-            // time, but parameter expressions weren't literals yet. Now that
-            // substitution turned them into Literal values, push-down is
-            // possible. Idempotent on plans where the lift already happened
-            // (the matched arm requires `temporal_filter.is_none()`).
-            p.root = crate::planner::builder::lift_temporal_filter(p.root);
+            if !ctx.params.is_empty() {
+                check_parameters(&ctx.params)?;
+                p.substitute_params(&ctx.params);
+                // Re-run the temporal-filter lift pass: it ran once at plan
+                // build time, but parameter expressions weren't literals yet.
+                // Now that substitution turned them into Literal values,
+                // push-down is possible. Idempotent on plans where the lift
+                // already happened (the matched arm requires
+                // `temporal_filter.is_none()`).
+                p.root = crate::planner::builder::lift_temporal_filter(p.root);
+            }
+            // The expressions are the elements of argument lists, which stay
+            // where they are when the root is moved.
+            ctx.text_searches.name_instants(&mut p.root, instant_value);
             p
         };
         &plan_owned
@@ -6553,6 +6564,18 @@ fn first_unaccounted_operator(op: &LogicalOp) -> Option<&'static str> {
     }
 }
 
+/// Run `write`, the part of an operator that may write nodes: the text
+/// searches inside it and after it read what it wrote.
+fn while_writing<T>(
+    ctx: &mut ExecutionContext<'_>,
+    write: impl FnOnce(&mut ExecutionContext<'_>) -> Result<T, ExecutionError>,
+) -> Result<T, ExecutionError> {
+    let enclosing = ctx.text_searches.begin_write();
+    let written = write(ctx);
+    ctx.text_searches.end_write(enclosing);
+    written
+}
+
 /// Execute a single logical operator recursively.
 fn execute_op(op: &LogicalOp, ctx: &mut ExecutionContext<'_>) -> Result<Vec<Row>, ExecutionError> {
     // A first step runs only the operators whose work it bounds: an exact
@@ -6575,7 +6598,8 @@ fn execute_op(op: &LogicalOp, ctx: &mut ExecutionContext<'_>) -> Result<Vec<Row>
             let handler = ctx.extensions.and_then(|r| r.get(name)).ok_or_else(|| {
                 ExecutionError::Unsupported(format!("no handler for extension op: {name}"))
             })?;
-            handler.execute(ctx, payload)
+            // What it does is not known here, so it may have written.
+            while_writing(ctx, |ctx| handler.execute(ctx, payload))
         }
 
         LogicalOp::NodeScan {
@@ -6742,7 +6766,7 @@ fn execute_op(op: &LogicalOp, ctx: &mut ExecutionContext<'_>) -> Result<Vec<Row>
             // timelines at; without it `n` is read at the statement's NOW
             // and the predicate could only reject.
             let scope = ctx.temporal_instants.len();
-            named_instants(predicate, &mut ctx.temporal_instants);
+            named_instants(predicate, &ctx.text_searches, &mut ctx.temporal_instants);
             let rows = execute_filter_input(input, predicate, ctx);
             ctx.temporal_instants.truncate(scope);
             keep_matching(rows?, predicate, ctx)
@@ -6910,6 +6934,7 @@ fn execute_op(op: &LogicalOp, ctx: &mut ExecutionContext<'_>) -> Result<Vec<Row>
         LogicalOp::TextFilter {
             input,
             text_expr,
+            label,
             query_string,
             language,
         } => {
@@ -6918,8 +6943,8 @@ fn execute_op(op: &LogicalOp, ctx: &mut ExecutionContext<'_>) -> Result<Vec<Row>
             // Every row is looked up in the matches; the ones kept are
             // charged as they are returned.
             ctx.budget.work(rows.len() as u64)?;
-            let kept =
-                execute_text_filter(&rows, text_expr, query_string, language.as_deref(), ctx)?;
+            let query = (query_string.as_str(), language.as_deref());
+            let kept = execute_text_filter(&rows, (text_expr, label.as_deref()), query, ctx)?;
             charge_returned(ctx, 0, kept)
         }
 
@@ -7270,8 +7295,9 @@ fn execute_op(op: &LogicalOp, ctx: &mut ExecutionContext<'_>) -> Result<Vec<Row>
                 Some(inp) => execute_op(inp, ctx)?,
                 None => vec![Row::new()],
             };
-            let rows =
-                execute_create_node(&input_rows, variable.as_deref(), labels, properties, ctx)?;
+            let rows = while_writing(ctx, |ctx| {
+                execute_create_node(&input_rows, variable.as_deref(), labels, properties, ctx)
+            })?;
             charge_returned(ctx, input_rows.len(), rows)
         }
 
@@ -7285,15 +7311,17 @@ fn execute_op(op: &LogicalOp, ctx: &mut ExecutionContext<'_>) -> Result<Vec<Row>
             properties,
         } => {
             let input_rows = execute_op(input, ctx)?;
-            let rows = execute_create_edge(
-                &input_rows,
-                source,
-                target,
-                edge_type,
-                variable.as_deref(),
-                properties,
-                ctx,
-            )?;
+            let rows = while_writing(ctx, |ctx| {
+                execute_create_edge(
+                    &input_rows,
+                    source,
+                    target,
+                    edge_type,
+                    variable.as_deref(),
+                    properties,
+                    ctx,
+                )
+            })?;
             charge_returned(ctx, input_rows.len(), rows)
         }
 
@@ -7303,13 +7331,15 @@ fn execute_op(op: &LogicalOp, ctx: &mut ExecutionContext<'_>) -> Result<Vec<Row>
             violation_mode,
         } => {
             let input_rows = execute_op(input, ctx)?;
-            let rows = execute_update(&input_rows, items, violation_mode, ctx)?;
+            let rows = while_writing(ctx, |ctx| {
+                execute_update(&input_rows, items, violation_mode, ctx)
+            })?;
             charge_returned(ctx, input_rows.len(), rows)
         }
 
         LogicalOp::RemoveOp { input, items } => {
             let input_rows = execute_op(input, ctx)?;
-            let rows = execute_remove(&input_rows, items, ctx)?;
+            let rows = while_writing(ctx, |ctx| execute_remove(&input_rows, items, ctx))?;
             charge_returned(ctx, input_rows.len(), rows)
         }
 
@@ -7319,7 +7349,9 @@ fn execute_op(op: &LogicalOp, ctx: &mut ExecutionContext<'_>) -> Result<Vec<Row>
             detach,
         } => {
             let input_rows = execute_op(input, ctx)?;
-            let rows = execute_delete(&input_rows, variables, *detach, ctx)?;
+            let rows = while_writing(ctx, |ctx| {
+                execute_delete(&input_rows, variables, *detach, ctx)
+            })?;
             charge_returned(ctx, input_rows.len(), rows)
         }
 
@@ -7329,7 +7361,9 @@ fn execute_op(op: &LogicalOp, ctx: &mut ExecutionContext<'_>) -> Result<Vec<Row>
             on_create,
             multi,
         } => {
-            let rows = execute_merge(pattern, on_match, on_create, *multi, ctx)?;
+            let rows = while_writing(ctx, |ctx| {
+                execute_merge(pattern, on_match, on_create, *multi, ctx)
+            })?;
             charge_returned(ctx, 1, rows)
         }
 
@@ -7338,7 +7372,9 @@ fn execute_op(op: &LogicalOp, ctx: &mut ExecutionContext<'_>) -> Result<Vec<Row>
             on_match,
             on_create_patterns,
         } => {
-            let rows = execute_upsert(pattern, on_match, on_create_patterns, ctx)?;
+            let rows = while_writing(ctx, |ctx| {
+                execute_upsert(pattern, on_match, on_create_patterns, ctx)
+            })?;
             charge_returned(ctx, 1, rows)
         }
 
@@ -7354,17 +7390,19 @@ fn execute_op(op: &LogicalOp, ctx: &mut ExecutionContext<'_>) -> Result<Vec<Row>
             transfer,
         } => {
             let input_rows = execute_op(input, ctx)?;
-            let rows = execute_detach_document(
-                &input_rows,
-                source_variable,
-                property_path,
-                target_variable,
-                target_labels,
-                edge_type,
-                *edge_direction,
-                transfer.as_ref(),
-                ctx,
-            )?;
+            let rows = while_writing(ctx, |ctx| {
+                execute_detach_document(
+                    &input_rows,
+                    source_variable,
+                    property_path,
+                    target_variable,
+                    target_labels,
+                    edge_type,
+                    *edge_direction,
+                    transfer.as_ref(),
+                    ctx,
+                )
+            })?;
             charge_returned(ctx, input_rows.len(), rows)
         }
 
@@ -7380,18 +7418,20 @@ fn execute_op(op: &LogicalOp, ctx: &mut ExecutionContext<'_>) -> Result<Vec<Row>
             on_remaining_fail,
         } => {
             let input_rows = execute_op(input, ctx)?;
-            let rows = execute_attach_document(
-                &input_rows,
-                source_variable,
-                target_variable,
-                edge_type,
-                *edge_direction,
-                target_property_path,
-                transfer.as_ref(),
-                *on_conflict_replace,
-                *on_remaining_fail,
-                ctx,
-            )?;
+            let rows = while_writing(ctx, |ctx| {
+                execute_attach_document(
+                    &input_rows,
+                    source_variable,
+                    target_variable,
+                    edge_type,
+                    *edge_direction,
+                    target_property_path,
+                    transfer.as_ref(),
+                    *on_conflict_replace,
+                    *on_remaining_fail,
+                    ctx,
+                )
+            })?;
             charge_returned(ctx, input_rows.len(), rows)
         }
 
@@ -7406,17 +7446,19 @@ fn execute_op(op: &LogicalOp, ctx: &mut ExecutionContext<'_>) -> Result<Vec<Row>
             transfer_edge_properties,
         } => {
             let input_rows = execute_op(input, ctx)?;
-            let rows = execute_merge_nodes(
-                &input_rows,
-                source_a,
-                source_b,
-                target,
-                conflict,
-                transfer_edges.as_ref(),
-                duplicate,
-                *transfer_edge_properties,
-                ctx,
-            )?;
+            let rows = while_writing(ctx, |ctx| {
+                execute_merge_nodes(
+                    &input_rows,
+                    source_a,
+                    source_b,
+                    target,
+                    conflict,
+                    transfer_edges.as_ref(),
+                    duplicate,
+                    *transfer_edge_properties,
+                    ctx,
+                )
+            })?;
             charge_returned(ctx, input_rows.len(), rows)
         }
 
@@ -7430,16 +7472,18 @@ fn execute_op(op: &LogicalOp, ctx: &mut ExecutionContext<'_>) -> Result<Vec<Row>
             as_of,
         } => {
             let input_rows = execute_op(input, ctx)?;
-            let rows = execute_clone_node(
-                &input_rows,
-                source,
-                target,
-                *with_edges,
-                *with_properties,
-                set_items,
-                as_of.as_ref(),
-                ctx,
-            )?;
+            let rows = while_writing(ctx, |ctx| {
+                execute_clone_node(
+                    &input_rows,
+                    source,
+                    target,
+                    *with_edges,
+                    *with_properties,
+                    set_items,
+                    as_of.as_ref(),
+                    ctx,
+                )
+            })?;
             charge_returned(ctx, input_rows.len(), rows)
         }
 
@@ -7451,14 +7495,16 @@ fn execute_op(op: &LogicalOp, ctx: &mut ExecutionContext<'_>) -> Result<Vec<Row>
             direction,
         } => {
             let input_rows = execute_op(input, ctx)?;
-            let rows = execute_redirect_edges(
-                &input_rows,
-                source,
-                target,
-                edge_types.as_deref(),
-                *direction,
-                ctx,
-            )?;
+            let rows = while_writing(ctx, |ctx| {
+                execute_redirect_edges(
+                    &input_rows,
+                    source,
+                    target,
+                    edge_types.as_deref(),
+                    *direction,
+                    ctx,
+                )
+            })?;
             charge_returned(ctx, input_rows.len(), rows)
         }
 
@@ -7470,8 +7516,9 @@ fn execute_op(op: &LogicalOp, ctx: &mut ExecutionContext<'_>) -> Result<Vec<Row>
             remove_items,
         } => {
             let input_rows = execute_op(input, ctx)?;
-            let rows =
-                execute_retype_node(&input_rows, variable, label, set_items, remove_items, ctx)?;
+            let rows = while_writing(ctx, |ctx| {
+                execute_retype_node(&input_rows, variable, label, set_items, remove_items, ctx)
+            })?;
             charge_returned(ctx, input_rows.len(), rows)
         }
 
@@ -7493,9 +7540,13 @@ fn execute_op(op: &LogicalOp, ctx: &mut ExecutionContext<'_>) -> Result<Vec<Row>
             let _ranks = budget
                 .reserve((cells * core::mem::size_of::<(Option<usize>, f64, u64)>()) as u64)?;
             ctx.hold((rows.len() * 2 * SCORE_COLUMN_BYTES) as u64)?;
+            let proven: Vec<Option<&str>> = methods
+                .iter()
+                .map(|method| crate::planner::text_searches::proven_label(input, method))
+                .collect();
             execute_rank_fuse(
                 rows,
-                methods,
+                (methods, &proven),
                 query_vector.as_ref(),
                 query_text.as_ref(),
                 *shard_overfetch_cap,
@@ -7558,7 +7609,7 @@ fn execute_limit(
             let mut residual = Vec::new();
             usize::try_from(*limit)
                 .ok()
-                .zip(scan_rows_reach(input, &mut residual))
+                .zip(scan_rows_reach(input, &ctx.text_searches, &mut residual))
                 .and_then(|(limit, skipped)| limit.checked_add(skipped))
                 .map(|rows| ScanRowCap { rows, residual })
         }
@@ -8386,28 +8437,32 @@ fn counted_nodes(
 /// the skipped rows are counted among the passing ones either way. `None`
 /// for any other operator, which adds, merges or reorders rows, and for a
 /// filter whose predicate reads storage or names a temporal instant.
-fn scan_rows_reach(op: &LogicalOp, residual: &mut Vec<crate::plan::expr::Expr>) -> Option<usize> {
+fn scan_rows_reach(
+    op: &LogicalOp,
+    searches: &super::text_searches::TextSearches,
+    residual: &mut Vec<crate::plan::expr::Expr>,
+) -> Option<usize> {
     match op {
         LogicalOp::NodeScan { .. } => Some(0),
         LogicalOp::Project {
             input,
             distinct: false,
             ..
-        } => scan_rows_reach(input, residual),
+        } => scan_rows_reach(input, searches, residual),
         LogicalOp::Skip { input, count } => match eval_neutral(count, &Row::new()).ok()? {
             Value::Int(skip) => usize::try_from(skip)
                 .ok()?
-                .checked_add(scan_rows_reach(input, residual)?),
+                .checked_add(scan_rows_reach(input, searches, residual)?),
             _ => None,
         },
         LogicalOp::Filter { input, predicate } => {
             let mut instants = Vec::new();
-            named_instants(predicate, &mut instants);
+            named_instants(predicate, searches, &mut instants);
             if neutral_contains_subplan(predicate) || !instants.is_empty() {
                 return None;
             }
             residual.push(predicate.clone());
-            scan_rows_reach(input, residual)
+            scan_rows_reach(input, searches, residual)
         }
         _ => None,
     }
@@ -9178,26 +9233,25 @@ impl<'s, 'b> NodeScanFold<'s, 'b> {
 /// Append to `out` the instant each `temporal_active_at(n, t)` conjunct of
 /// `predicate` names for node variable `n`, when `t` is a value that does not
 /// depend on the row. A disjunct, or an instant read from the row, names
-/// nothing: the predicate then filters the rows projected at NOW.
-fn named_instants(predicate: &crate::plan::expr::Expr, out: &mut Vec<(String, i64)>) {
-    use crate::plan::expr::{BinOp, Expr};
-    match predicate {
-        Expr::Binary {
-            left,
-            op: BinOp::And,
-            right,
-        } => {
-            named_instants(left, out);
-            named_instants(right, out);
+/// nothing: the predicate then filters the rows projected at NOW. An instant
+/// `searches` learnt has the value it was learnt with.
+fn named_instants(
+    predicate: &crate::plan::expr::Expr,
+    searches: &super::text_searches::TextSearches,
+    out: &mut Vec<(String, i64)>,
+) {
+    crate::planner::text_searches::for_each_instant(predicate, &mut |variable, at| {
+        if let Some(t) = searches.instant(at).or_else(|| instant_value(at)) {
+            out.push((variable.to_owned(), t));
         }
-        Expr::Call { name, args, .. } if name.eq_ignore_ascii_case("temporal_active_at") => {
-            if let [Expr::Variable(v), at] = args.as_slice()
-                && let Ok(Value::Int(t) | Value::Timestamp(t)) = eval_neutral(at, &Row::new())
-            {
-                out.push((v.clone(), t));
-            }
-        }
-        _ => {}
+    });
+}
+
+/// The instant `at` names whatever the row, `None` when it names none.
+fn instant_value(at: &crate::plan::expr::Expr) -> Option<i64> {
+    match eval_neutral(at, &Row::new()) {
+        Ok(Value::Int(t) | Value::Timestamp(t)) => Some(t),
+        _ => None,
     }
 }
 
@@ -10595,20 +10649,19 @@ fn list_bytes<T>(len: usize) -> u64 {
 /// The nodes a read through an index of the current state answers itself,
 /// beyond `pending` (what the index's worker has not folded): on a read at a
 /// named timestamp T, every node written after T, whose state then the index
-/// no longer holds; otherwise the transaction's own uncommitted writes and,
-/// when its snapshot is older than the store's latest (a transaction begun
-/// earlier, or a view chosen below a commit in flight), every node written
-/// since, which the index may hold as it is now rather than as the snapshot
-/// does. Each is evaluated exactly from the store as the statement reads it.
+/// no longer holds; otherwise the transaction's own uncommitted writes and
+/// every node written since its snapshot, which the index may hold as it is
+/// now rather than as the snapshot does. Each is evaluated exactly from the
+/// store as the statement reads it. A commit folded after this call is not
+/// covered: a caller that holds the index against its worker asks under that
+/// hold.
 fn read_delta(
     pending: IndexDelta,
     ctx: &ExecutionContext<'_>,
 ) -> Result<IndexDelta, ExecutionError> {
     if ctx.snapshot_ts.is_none()
         && let Some(view) = ctx.txn.snapshot()
-        && view < ctx.engine.snapshot()
     {
-        // A view at S holds what is stamped below S: written since is from S on.
         return Ok(pending
             .union(IndexDelta::written_since(ctx.engine, ctx.shard_id, view)?)
             .with_nodes(own_written_nodes(ctx)));
@@ -10982,8 +11035,12 @@ fn execute_text_index_scan(
         return Err(text_match_missing_index_error(Some(label), Some(property)));
     };
     materialize_own_node_writes(ctx)?;
-    let matches = text_index_matches(registry, (binding, label, property), query, language, ctx)
-        .map_err(|e| text_search_error("text search error", e))?
+    let context = "text search error";
+    let query = (query, language);
+    let target = (binding, &[label][..], property);
+    let matches = text_index_matches(registry, target, query, context, ctx)?
+        .pop()
+        .flatten()
         // Dropped between planning and execution: refused as TextFilter does.
         .ok_or_else(|| text_match_missing_index_error(Some(label), Some(property)))?;
 
@@ -13945,8 +14002,13 @@ enum RankFuseMethodKind {
     /// Vector property without an HNSW index (e.g. edge vector property).
     /// Always scored via cosine similarity (DESC direction).
     VectorBruteForce,
-    /// Text property backed by `TextIndexRegistry` — BM25 scoring, DESC direction.
-    TextBm25 { label: String, property: String },
+    /// Text property backed by `TextIndexRegistry`: BM25 scoring, DESC
+    /// direction. `label` is the one the plan proves the scored nodes carry;
+    /// without it each row's own label names the index.
+    TextBm25 {
+        label: Option<String>,
+        property: String,
+    },
 }
 
 impl RankFuseMethodKind {
@@ -14011,9 +14073,11 @@ fn row_node_id(row: &Row, variable: &str) -> Option<u64> {
 /// Classify a single RRF method. Queries both registries; if neither matches
 /// and at least one row has `Value::Vector` for the method expression, treat
 /// it as brute-force vector (edge vector property or schemaless vector).
+/// `proven` is the label the plan proves for the method's node.
 /// Returns `Err` with a user-facing message when the method cannot be scored.
 fn resolve_rank_fuse_method(
     method_expr: &crate::plan::expr::Expr,
+    proven: Option<&str>,
     rows: &[Row],
     ctx: &ExecutionContext<'_>,
 ) -> Result<RankFuseMethodKind, ExecutionError> {
@@ -14029,22 +14093,27 @@ fn resolve_rank_fuse_method(
     let label_opt = resolve_label_for_var(rows, &variable);
 
     // Prefer typed registry hits keyed by the variable's label.
-    if let Some(label) = label_opt.as_deref() {
-        if let Some(reg) = ctx.vector_index_registry()
-            && let Some(def) = reg.get_definition(label, &property)
-            && let Some(cfg) = def.vector_config.as_ref()
-        {
-            return Ok(RankFuseMethodKind::VectorHnsw {
-                label: label.to_string(),
-                property,
-                metric: cfg.metric,
-            });
-        }
-        if let Some(reg) = ctx.text_index_registry
-            && reg.has_index(label, &property)
+    if let Some(label) = label_opt.as_deref()
+        && let Some(reg) = ctx.vector_index_registry()
+        && let Some(def) = reg.get_definition(label, &property)
+        && let Some(cfg) = def.vector_config.as_ref()
+    {
+        return Ok(RankFuseMethodKind::VectorHnsw {
+            label: label.to_string(),
+            property,
+            metric: cfg.metric,
+        });
+    }
+    if let Some(reg) = ctx.text_index_registry {
+        let proven = proven.filter(|label| reg.has_index(label, &property));
+        let indexed = |(label, _): &(&str, bool)| reg.has_index(label, &property);
+        if proven.is_some()
+            || labels_bound(rows, &variable, method_expr)?
+                .iter()
+                .any(indexed)
         {
             return Ok(RankFuseMethodKind::TextBm25 {
-                label: label.to_string(),
+                label: proven.map(str::to_owned),
                 property,
             });
         }
@@ -14082,7 +14151,8 @@ fn resolve_rank_fuse_method(
 #[allow(clippy::too_many_arguments)]
 fn execute_rank_fuse(
     rows: Vec<Row>,
-    methods: &[crate::plan::expr::Expr],
+    // Each with the label the plan proves for its node.
+    (methods, proven): (&[crate::plan::expr::Expr], &[Option<&str>]),
     query_vector: Option<&crate::plan::expr::Expr>,
     query_text: Option<&crate::plan::expr::Expr>,
     shard_overfetch_cap: Option<usize>,
@@ -14106,8 +14176,8 @@ fn execute_rank_fuse(
     let mut kinds = Vec::with_capacity(methods.len());
     let mut needs_vec = false;
     let mut needs_text = false;
-    for method in methods {
-        let kind = resolve_rank_fuse_method(method, &rows, ctx)?;
+    for (method, proven) in methods.iter().zip(proven) {
+        let kind = resolve_rank_fuse_method(method, *proven, &rows, ctx)?;
         let is_text = matches!(kind, RankFuseMethodKind::TextBm25 { .. });
         needs_text |= is_text;
         needs_vec |= !is_text;
@@ -14172,8 +14242,7 @@ fn execute_rank_fuse(
                 &rows,
                 method_expr,
                 qt_slice,
-                label,
-                property,
+                (label.as_deref(), property),
                 &variable_for_method(method_expr),
                 ctx,
             )?,
@@ -14309,12 +14378,10 @@ fn score_text_method(
     rows: &[Row],
     method_expr: &crate::plan::expr::Expr,
     query_text: &str,
-    label: &str,
-    property: &str,
+    (proven, property): (Option<&str>, &str),
     variable: &str,
-    ctx: &ExecutionContext<'_>,
+    ctx: &mut ExecutionContext<'_>,
 ) -> Result<Vec<Option<usize>>, ExecutionError> {
-    let _ = method_expr; // kept for symmetry + future column inspection
     let registry = ctx.text_index_registry.ok_or_else(|| {
         ExecutionError::Unsupported(
             "rrf_score(): text method requires a TextIndexRegistry; \
@@ -14322,24 +14389,29 @@ fn score_text_method(
                 .to_string(),
         )
     })?;
-    let scores = text_index_matches(registry, (variable, label, property), query_text, None, ctx)
-        .map_err(|e| text_search_error("rrf_score(): text search error", e))?
-        .ok_or_else(|| {
+    // A node without a text there has no score with or without an index.
+    let missing = |label: &str, holds_text: bool| {
+        holds_text.then(|| {
             ExecutionError::Unsupported(format!(
                 "rrf_score(): text method {variable}.{property} on :{label} requires a \
                  full-text index; create one with `CREATE TEXT INDEX … ON :{label}({property})`"
             ))
-        })?;
+        })
+    };
+    let matches = text_matches_of_rows(
+        registry,
+        (method_expr, variable, proven, property),
+        rows,
+        (query_text, None),
+        ("rrf_score(): text search error", &missing),
+        ctx,
+    )?;
 
     let mut scored: Vec<(usize, f64, u64)> = Vec::with_capacity(rows.len());
     for (i, row) in rows.iter().enumerate() {
-        let Some(nid) = row_node_id(row, variable) else {
-            continue;
-        };
-        let Some(&s) = scores.get(&nid) else {
-            continue;
-        };
-        scored.push((i, s as f64, nid));
+        if let Some((nid, score)) = matches.score(row, variable) {
+            scored.push((i, f64::from(score), nid));
+        }
     }
 
     Ok(assign_competition_ranks(rows.len(), &mut scored, true))
@@ -14363,7 +14435,7 @@ fn compute_raw_method_scores(
     kinds: &[RankFuseMethodKind],
     qv_slice: &[f32],
     qt_slice: &str,
-    ctx: &ExecutionContext<'_>,
+    ctx: &mut ExecutionContext<'_>,
 ) -> Result<Vec<Vec<Option<f64>>>, ExecutionError> {
     let mut out: Vec<Vec<Option<f64>>> = Vec::with_capacity(methods.len());
     for (method_expr, kind) in methods.iter().zip(kinds.iter()) {
@@ -14379,8 +14451,7 @@ fn compute_raw_method_scores(
                 rows,
                 method_expr,
                 qt_slice,
-                label,
-                property,
+                (label.as_deref(), property),
                 &variable,
                 ctx,
             )?,
@@ -14418,40 +14489,38 @@ fn raw_scores_vector_method(
 }
 
 /// Sibling of `score_text_method` returning raw BM25 scores per row.
-#[allow(clippy::too_many_arguments)]
 fn raw_scores_text_method(
     rows: &[Row],
     method_expr: &crate::plan::expr::Expr,
     query_text: &str,
-    label: &str,
-    property: &str,
+    (proven, property): (Option<&str>, &str),
     variable: &str,
-    ctx: &ExecutionContext<'_>,
+    ctx: &mut ExecutionContext<'_>,
 ) -> Result<Vec<Option<f64>>, ExecutionError> {
-    let _ = method_expr;
     let registry = ctx.text_index_registry.ok_or_else(|| {
         ExecutionError::Unsupported(
             "hybrid fusion: text method requires a TextIndexRegistry".to_string(),
         )
     })?;
-    let scores = text_index_matches(registry, (variable, label, property), query_text, None, ctx)
-        .map_err(|e| text_search_error("hybrid fusion: text search", e))?
-        .ok_or_else(|| {
+    let missing = |label: &str, holds_text: bool| {
+        holds_text.then(|| {
             ExecutionError::Unsupported(format!(
                 "hybrid fusion: no text index on :{label}({property})"
             ))
-        })?;
-
-    let mut out: Vec<Option<f64>> = vec![None; rows.len()];
-    for (i, row) in rows.iter().enumerate() {
-        let Some(nid) = row_node_id(row, variable) else {
-            continue;
-        };
-        if let Some(&s) = scores.get(&nid) {
-            out[i] = Some(s as f64);
-        }
-    }
-    Ok(out)
+        })
+    };
+    let matches = text_matches_of_rows(
+        registry,
+        (method_expr, variable, proven, property),
+        rows,
+        (query_text, None),
+        ("hybrid fusion: text search", &missing),
+        ctx,
+    )?;
+    Ok(rows
+        .iter()
+        .map(|row| matches.score(row, variable).map(|(_, s)| f64::from(s)))
+        .collect())
 }
 
 /// Combine per-(method, row) raw scores into a single fused score per row
@@ -14925,62 +14994,281 @@ fn own_written_nodes(ctx: &ExecutionContext<'_>) -> Vec<NodeId> {
         .collect()
 }
 
-/// Every node the text index of `(label, property)` matches for `query`
-/// (tokenized by `language`, the index's default when `None`) with its BM25
-/// score, as this statement reads the store: the writes the index has not
-/// folded, the transaction's own (fold them first with
-/// [`materialize_own_node_writes`]) and at a named timestamp the nodes
-/// written since are evaluated from it. `Ok(None)` when there is no such
-/// index. The search runs against the statement's budget, and the match map
-/// it answers with is held for the rest of the statement.
+/// For each of `labels`, every node the text index of it over `property`
+/// matches for the query (tokenized by the language named, the index's
+/// default when `None`) with its BM25 score, as this statement reads the
+/// store: the writes the index has not folded, the transaction's own (fold
+/// them first with [`materialize_own_node_writes`]) and at a named timestamp
+/// the nodes written since are evaluated from it. `None` for a label without
+/// such an index. The searches run against the statement's budget, and the
+/// match maps they answer with are held for the rest of the statement.
+///
+/// The searches of one call run on indexes taken together from one state of
+/// the store, and so do all the searches of a statement
+/// ([`TextSearches`](super::text_searches::TextSearches)).
 fn text_index_matches(
     registry: &crate::index::TextIndexRegistry,
-    (variable, label, property): (&str, &str, &str),
-    query: &str,
-    language: Option<&str>,
-    ctx: &ExecutionContext<'_>,
-) -> Result<Option<HashMap<u64, f32>>, crate::index::text_registry::FindError> {
-    use crate::index::text_registry::FindError;
+    (variable, labels, property): (&str, &[&str], &str),
+    (query, language): (&str, Option<&str>),
+    context: &str,
+    ctx: &mut ExecutionContext<'_>,
+) -> Result<Vec<Option<HashMap<u64, f32>>>, ExecutionError> {
+    use coordinode_core::budget::BatchedWork;
     use coordinode_search::tantivy::multi_lang::TextRequest;
     use coordinode_search::tantivy::pending::Matches;
 
-    let also = read_delta(IndexDelta::Nodes(Default::default()), ctx)
-        .map_err(|e| FindError::Failed(e.to_string()))?;
-    // The index answers with this statement's interpretation of the label.
-    let carriers = view_carriers(ctx, label).map_err(|e| FindError::Failed(e.to_string()))?;
-    let mut search = coordinode_core::budget::BatchedWork::new(&ctx.budget);
-    let Some(hits) = registry.find(
-        label,
-        property,
-        carriers.as_ref(),
-        &ctx.txn,
-        ctx.shard_id,
-        ctx.interner,
-        also,
-        // A temporal node matches by its state at the instant this variable
-        // reads at, as a scan of the label projects it.
-        ctx.instant_for(variable),
-        TextRequest::Terms {
-            query,
-            language,
-            snippets: false,
-        },
-        Matches::All,
-        &mut search,
-    )?
-    else {
-        return Ok(None);
+    // A temporal node matches by its state at the instant this variable
+    // reads at, as a scan of the label projects it.
+    let at = ctx.instant_for(variable);
+    let mut searches = core::mem::take(&mut ctx.text_searches);
+    let reader: &ExecutionContext<'_> = ctx;
+    let found = searches
+        .view(
+            |searches| {
+                let instants = searches.instants(at, reader.valid_now);
+                let searched = searches.searched_texts();
+                take_text_indexes(registry, (labels, property), searched, &instants, reader)
+                    .map_err(|e| text_search_error(context, e))
+            },
+            |view| read_own_texts(view, context, reader),
+        )
+        .and_then(|view| {
+            let mut work = BatchedWork::new(&reader.budget);
+            let mut found = Vec::with_capacity(labels.len());
+            for label in labels {
+                let request = TextRequest::Terms {
+                    query,
+                    language,
+                    snippets: false,
+                };
+                let hits = view
+                    .find((label, property, at), request, Matches::All, &mut work)
+                    .map_err(|e| text_search_error(context, e))?;
+                let Some(hits) = hits else {
+                    found.push(None);
+                    continue;
+                };
+                reader
+                    .budget
+                    .reserve((hits.len() * core::mem::size_of::<(u64, f32)>() * 2) as u64)?
+                    .keep_until_query_ends();
+                let scores = hits.into_iter().map(|hit| (hit.node_id, hit.score));
+                found.push(Some(scores.collect()));
+            }
+            work.finish()?;
+            Ok(found)
+        });
+    searches.searched();
+    ctx.text_searches = searches;
+    found
+}
+
+/// Read into `view` the nodes the statement's transaction wrote since it was
+/// taken; what others committed stays as it was. `false` when the view has to
+/// be taken anew: outside a transaction's view of the store the writes are
+/// already in it, with everyone's.
+fn read_own_texts(
+    view: &mut crate::index::text_registry::TextView,
+    context: &str,
+    ctx: &ExecutionContext<'_>,
+) -> Result<bool, ExecutionError> {
+    if !ctx.txn.is_mvcc() {
+        return Ok(false);
+    }
+    // A read at a named timestamp does not see the transaction's writes.
+    if ctx.snapshot_ts.is_some() {
+        return Ok(true);
+    }
+    let mut own = own_written_nodes(ctx);
+    own.sort_unstable();
+    own.dedup();
+    let mut work = coordinode_core::budget::BatchedWork::new(&ctx.budget);
+    let whole = view
+        .read_own((&ctx.txn, ctx.shard_id), &own, &*ctx.interner, &mut work)
+        .map_err(|e| text_search_error(context, e))?;
+    work.finish()?;
+    if whole {
+        Ok(true)
+    } else {
+        // The commit check refuses this transaction for the same write.
+        Err(ExecutionError::Conflict(
+            "a node this statement wrote and searches was written by a commit in flight when \
+             its transaction began"
+                .to_owned(),
+        ))
+    }
+}
+
+/// Take the text indexes of `labels` over `property` as this statement reads
+/// the store at `instants`, with every other index it may still search: those
+/// of the pairs in `searched`, and for a search whose label only the rows
+/// tell, or whose label has no index of its own, those of every label over
+/// its property.
+fn take_text_indexes(
+    registry: &crate::index::TextIndexRegistry,
+    (labels, property): (&[&str], &str),
+    searched: &[crate::planner::text_searches::SearchedText],
+    instants: &[i64],
+    ctx: &ExecutionContext<'_>,
+) -> Result<crate::index::text_registry::TextView, crate::index::text_registry::FindError> {
+    use crate::index::text_registry::{FindError, TextTarget};
+
+    let failed = |e: ExecutionError| FindError::Failed(e.to_string());
+    let mut pairs: Vec<(String, &str, bool)> = labels
+        .iter()
+        .map(|label| ((*label).to_owned(), property, true))
+        .collect();
+    for text in searched {
+        let over = text.property.as_str();
+        match &text.label {
+            Some(label) if registry.has_index(label, over) => {
+                pairs.push((label.clone(), over, false));
+            }
+            _ => {
+                let of = registry.labels_indexing(over).into_iter();
+                pairs.extend(of.map(|label| (label, over, false)));
+            }
+        }
+    }
+    pairs.sort_unstable_by(|a, b| (&a.0, a.1, !a.2).cmp(&(&b.0, b.1, !b.2)));
+    pairs.dedup_by(|a, b| (&a.0, a.1) == (&b.0, b.1));
+    // The indexes answer with this statement's interpretation of each label;
+    // the pairs of one label are neighbours.
+    let mut carriers: Vec<(&str, Option<crate::index::membership::LabelCarriers>)> = Vec::new();
+    for (label, _, _) in &pairs {
+        if carriers.last().is_none_or(|(of, _)| of != label) {
+            carriers.push((label, view_carriers(ctx, label).map_err(failed)?));
+        }
+    }
+    let mut targets = Vec::with_capacity(pairs.len());
+    let mut of = carriers.iter().peekable();
+    for (label, property, required) in &pairs {
+        while of.next_if(|(carried, _)| carried != label).is_some() {}
+        targets.push(TextTarget {
+            label,
+            property,
+            carriers: of.peek().and_then(|(_, carriers)| carriers.as_ref()),
+            required: *required,
+        });
+    }
+    let mut work = coordinode_core::budget::BatchedWork::new(&ctx.budget);
+    let view = registry.view_of(
+        &targets,
+        (&ctx.txn, ctx.shard_id, instants),
+        || Ok(&*ctx.interner),
+        || read_delta(IndexDelta::Nodes(Default::default()), ctx).map_err(failed),
+        &ctx.budget,
+        &mut work,
+    )?;
+    work.finish().map_err(FindError::Budget)?;
+    Ok(view)
+}
+
+/// The labels of the nodes `variable` is bound to in `rows`, each once, with
+/// whether `text` is a string in some row of it. A node without a label is
+/// under the empty one.
+fn labels_bound<'r>(
+    rows: &'r [Row],
+    variable: &str,
+    text: &crate::plan::expr::Expr,
+) -> Result<Vec<(&'r str, bool)>, ExecutionError> {
+    let key = format!("{variable}.__label__");
+    let mut labels: Vec<(&'r str, bool)> = Vec::new();
+    for row in rows {
+        if row_node_id(row, variable).is_none() {
+            continue;
+        }
+        let label = row.get(&key).and_then(Value::as_str).unwrap_or_default();
+        let on = match labels.iter().position(|(known, _)| *known == label) {
+            Some(on) => on,
+            None => {
+                labels.push((label, false));
+                labels.len() - 1
+            }
+        };
+        if !labels[on].1 {
+            labels[on].1 = matches!(eval_neutral(text, row)?, Value::String(_));
+        }
+    }
+    Ok(labels)
+}
+
+/// What a text search matched for the nodes of some rows, each node by the
+/// index of its own label.
+struct TextMatches<'r> {
+    /// The key a row has the label under; `None` when one index answers for
+    /// every row.
+    label_key: Option<String>,
+    by_label: Vec<(&'r str, HashMap<u64, f32>)>,
+}
+
+impl TextMatches<'_> {
+    /// The node `variable` is bound to in `row` with its score, if it
+    /// matched.
+    fn score(&self, row: &Row, variable: &str) -> Option<(u64, f32)> {
+        let node = row_node_id(row, variable)?;
+        let scores = match &self.label_key {
+            None => &self.by_label.first()?.1,
+            Some(key) => {
+                let label = row.get(key).and_then(Value::as_str).unwrap_or_default();
+                &self.by_label.iter().find(|(of, _)| *of == label)?.1
+            }
+        };
+        scores.get(&node).map(|score| (node, *score))
+    }
+}
+
+/// The error for rows of a label without a text index, told whether one of
+/// them holds a text there; `None` leaves them unmatched.
+type MissingTextIndex<'m> = dyn Fn(&str, bool) -> Option<ExecutionError> + 'm;
+
+/// Search the text `text`, the property `property` of `variable`, for the
+/// nodes `rows` bind: on the index of `proven`, the label the plan proves for
+/// all of them, when there is one, else on that of each label the rows bring.
+/// `missing` answers for a label without an index. A failed search is
+/// described after `context`.
+fn text_matches_of_rows<'r>(
+    registry: &crate::index::TextIndexRegistry,
+    (text, variable, proven, property): (&crate::plan::expr::Expr, &str, Option<&'r str>, &str),
+    rows: &'r [Row],
+    query: (&str, Option<&str>),
+    (context, missing): (&str, &MissingTextIndex<'_>),
+    ctx: &mut ExecutionContext<'_>,
+) -> Result<TextMatches<'r>, ExecutionError> {
+    let proven = proven.filter(|label| registry.has_index(label, property));
+    let bound = match proven {
+        Some(label) => vec![(label, true)],
+        None => labels_bound(rows, variable, text)?,
     };
-    search.finish().map_err(FindError::Budget)?;
-    ctx.budget
-        .reserve((hits.len() * core::mem::size_of::<(u64, f32)>() * 2) as u64)
-        .map_err(FindError::Budget)?
-        .keep_until_query_ends();
-    Ok(Some(
-        hits.into_iter()
-            .map(|hit| (hit.node_id, hit.score))
-            .collect(),
-    ))
+    let mut labels = Vec::with_capacity(bound.len());
+    for (label, holds_text) in &bound {
+        if registry.has_index(label, property) {
+            labels.push(*label);
+        } else if let Some(e) = missing(label, *holds_text) {
+            return Err(e);
+        }
+    }
+    let mut by_label = Vec::with_capacity(labels.len());
+    // Without a node to look for there is nothing to search.
+    if !labels.is_empty() {
+        let target = (variable, labels.as_slice(), property);
+        let found = text_index_matches(registry, target, query, context, ctx)?;
+        for (label, scores) in labels.into_iter().zip(found) {
+            match scores {
+                Some(scores) => by_label.push((label, scores)),
+                // Dropped since it was asked for.
+                None => {
+                    if let Some(e) = missing(label, true) {
+                        return Err(e);
+                    }
+                }
+            }
+        }
+    }
+    Ok(TextMatches {
+        label_key: (bound.len() > 1).then(|| format!("{variable}.__label__")),
+        by_label,
+    })
 }
 
 /// A text index search's failure as the statement fails with it: the budget
@@ -15024,16 +15312,16 @@ fn direct_text_search_error(
     }
 }
 
-/// TextFilter: search TextIndex for matching documents, filter rows.
+/// TextFilter: search the text index of each row's node for matching
+/// documents, filter rows.
 ///
-/// For each row, evaluates `text_expr` to get the text content of a node field,
-/// then searches the TextIndex for matches. Keeps rows whose node_id appears
-/// in the search results.
+/// `text_expr` names the indexed property and `proven` the label the plan
+/// proves for its node; without one the rows' own labels name the indexes.
+/// Keeps the rows, in their order, whose node is among the matches.
 fn execute_text_filter(
     rows: &[Row],
-    text_expr: &crate::plan::expr::Expr,
-    query_string: &str,
-    language: Option<&str>,
+    (text_expr, proven): (&crate::plan::expr::Expr, Option<&str>),
+    (query_string, language): (&str, Option<&str>),
     ctx: &mut ExecutionContext<'_>,
 ) -> Result<Vec<Row>, ExecutionError> {
     // Empty input — nothing to filter; skip the index lookup entirely so an
@@ -15042,10 +15330,8 @@ fn execute_text_filter(
     if rows.is_empty() {
         return Ok(Vec::new());
     }
-    // Try text_index_registry first (automatic mode), fallback to legacy text_index.
-    // The registry is keyed by (label, property) — extract property from text_expr.
-    // A directly wired index is asked for every match, from one commit:
-    // the predicate is membership, which a top-K cutoff would truncate.
+    // Every match is asked for: the predicate is membership, which a top-K
+    // cutoff would truncate.
     let (variable, property) = match text_expr {
         crate::plan::expr::Expr::Property { base, key } => match base.as_ref() {
             crate::plan::expr::Expr::Variable(var) => (Some(var.as_str()), Some(key.as_str())),
@@ -15053,39 +15339,44 @@ fn execute_text_filter(
         },
         _ => (None, None),
     };
-    // The label the variable carries in the first row, when it is bound.
-    let label = variable
-        .and_then(|var| rows.first()?.get(&format!("{var}.__label__")))
-        .and_then(Value::as_str);
-
-    let matching_scores: HashMap<u64, f32> =
-        match (ctx.text_index_registry, variable, label, property) {
-            // Every match, not a top-K: the predicate is membership. A registry
-            // without an index for (label, property) is an error: the rows are
-            // not silently passed through.
-            (Some(registry), Some(variable), Some(l), Some(p)) => {
-                text_index_matches(registry, (variable, l, p), query_string, language, ctx)
-                    .map_err(|e| text_search_error("text search error", e))?
-                    .ok_or_else(|| text_match_missing_index_error(label, property))?
-            }
-            // No registry, or an expression that does not name (label,
-            // property): the directly wired index answers.
-            _ => ctx
-                .text_index
-                .ok_or_else(|| text_match_missing_index_error(label, property))?
-                .search_all(query_string, language)
-                .map_err(|e| direct_text_search_error((label, property), e))?
-                .into_iter()
-                .map(|hit| (hit.node_id, hit.score))
-                .collect(),
-        };
+    let matches = match (ctx.text_index_registry, variable, property) {
+        // A label of the rows without an index is an error: its rows are not
+        // silently left out.
+        (Some(registry), Some(variable), Some(property)) => {
+            let missing = |label: &str, _| {
+                let label = (!label.is_empty()).then_some(label);
+                Some(text_match_missing_index_error(label, Some(property)))
+            };
+            text_matches_of_rows(
+                registry,
+                (text_expr, variable, proven, property),
+                rows,
+                (query_string, language),
+                ("text search error", &missing),
+                ctx,
+            )?
+        }
+        // No registry, or an expression that names no indexed property: the
+        // directly wired index answers.
+        _ => TextMatches {
+            label_key: None,
+            by_label: vec![(
+                proven.unwrap_or_default(),
+                ctx.text_index
+                    .ok_or_else(|| text_match_missing_index_error(proven, property))?
+                    .search_all(query_string, language)
+                    .map_err(|e| direct_text_search_error((proven, property), e))?
+                    .into_iter()
+                    .map(|hit| (hit.node_id, hit.score))
+                    .collect(),
+            )],
+        },
+    };
 
     // Keep the rows whose variable is a matching node.
     let mut results = Vec::new();
     for row in rows {
-        if let Some(nid) = variable.and_then(|var| row_node_id(row, var))
-            && let Some(&score) = matching_scores.get(&nid)
-        {
+        if let Some((_, score)) = variable.and_then(|var| matches.score(row, var)) {
             let mut out_row = row.clone();
             // Store BM25 score for text_score() access in RETURN clause
             out_row.insert("__text_score__".to_string(), Value::Float(score as f64));
@@ -24893,7 +25184,13 @@ fn execute_trigger_body_inline(
     // both the body and the statement around it are accounted.
     let outer = ctx.unaccounted_operator;
     ctx.unaccounted_operator = first_unaccounted_operator(&plan.root).or(outer);
+    // Its text searches are its own: they come after the write that fired it.
+    let shared = crate::planner::text_searches::shared_text_searches(&mut plan);
+    let mut own = super::text_searches::TextSearches::over(shared);
+    own.name_instants(&mut plan.root, instant_value);
+    let searches = core::mem::replace(&mut ctx.text_searches, own);
     let ran = execute_op(&plan.root, ctx);
+    ctx.text_searches = searches;
     // The body's plan ends here, and with it the places its constants were
     // known by.
     ctx.member_cache.forget();

@@ -120,6 +120,8 @@ coordinode-server = { path = ".", features = ["test-faults"] }
 tempfile = { workspace = true }
 # Failure injection into the text indexes the text service tests drive.
 coordinode-search = { workspace = true, features = ["test-hooks"] }
+# Lands a commit between the searches of one text answer.
+coordinode-query = { workspace = true, features = ["test-hooks"] }
 # Holds concurrent blob uploads between admission and publication.
 coordinode-embed = { workspace = true, features = ["test-hooks"] }
 coordinode-client = { workspace = true }

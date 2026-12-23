@@ -247,6 +247,40 @@ fn changed_keys_since_captures_post_boundary_only() {
     );
 }
 
+/// Asking what changed from a point no write has reached walks nothing, in
+/// memory or once flushed; a write stamped exactly at that point is reported.
+/// Bugs prevented: every such question held the partition's writers off and
+/// walked its whole memtable to find nothing; a bound one too high, which
+/// loses the write at the point itself.
+#[test]
+fn changed_keys_since_a_point_past_every_write_walks_nothing() {
+    use std::sync::atomic::Ordering;
+
+    let (engine, _d) = test_engine();
+    let since = |from: u64| {
+        let before = CHANGE_SCANS.load(Ordering::Relaxed);
+        let keys = engine
+            .changed_keys_since(Partition::Node, from)
+            .expect("changed keys");
+        (keys, CHANGE_SCANS.load(Ordering::Relaxed) - before)
+    };
+    engine
+        .put(Partition::Node, b"node:1:held", b"v0")
+        .expect("put");
+    let highest = engine
+        .tree(Partition::Node)
+        .expect("the tree")
+        .get_highest_seqno()
+        .expect("a write");
+    let held = vec![b"node:1:held".to_vec()];
+    assert_eq!(since(highest + 1), (Vec::new(), 0), "past the write");
+    assert_eq!(since(highest), (held.clone(), 1), "at the write");
+
+    engine.persist().expect("flush");
+    assert_eq!(since(highest + 1), (Vec::new(), 0), "past it, flushed");
+    assert_eq!(since(highest), (held, 1), "at it, flushed");
+}
+
 #[test]
 fn memfs_engine_basic_kv() {
     let engine = test_engine_memfs();
@@ -527,6 +561,34 @@ fn memfs_engine_snapshot_read() {
         .snapshot_get(&snap, Partition::Node, b"node:00:00000001")
         .expect("snapshot get");
     assert_eq!(historical.as_deref(), Some(b"v1".as_slice()));
+}
+
+/// Whether a key was written between two snapshots is told by what the later
+/// one shows: a value or a removal the earlier one does not include counts, a
+/// write past the later one does not, nor does a key neither has.
+#[test]
+fn a_write_between_two_snapshots_is_told_from_one_outside_them() {
+    let engine = test_engine_memfs();
+    let written = |key: &[u8], earlier, view| {
+        engine
+            .written_between(Partition::Node, key, earlier, view)
+            .expect("read")
+    };
+    engine.put(Partition::Node, b"a", b"1").expect("put");
+    let first = engine.next_seqno();
+    engine.put(Partition::Node, b"a", b"2").expect("put");
+    let second = engine.next_seqno();
+    engine.put(Partition::Node, b"b", b"1").expect("put");
+    engine.delete(Partition::Node, b"a").expect("delete");
+    let third = engine.next_seqno();
+
+    assert!(written(b"a", first, second));
+    assert!(!written(b"a", second, second), "nothing in between");
+    assert!(!written(b"b", first, second), "written past the later one");
+    assert!(written(b"b", second, third));
+    assert!(written(b"a", second, third), "removed in between");
+    assert!(!written(b"a", third, third), "removed before both");
+    assert!(!written(b"absent", first, third));
 }
 
 #[test]

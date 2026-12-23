@@ -238,8 +238,13 @@ fn a_cursor_keeps_its_ranking_past_later_changes_of_its_transaction() {
             )
             .expect("open")
     };
-    let change = |query: &str| {
-        assert!(drain(open(query, Some(&transaction)).as_mut(), 8).is_empty());
+    // Each write returns the name of the one row it wrote.
+    let change = |query: &str, name: &str| {
+        assert_eq!(
+            drain(open(query, Some(&transaction)).as_mut(), 8),
+            [[Value::String(name.into())]],
+            "{query}"
+        );
     };
     let nearest = "MATCH (n:Spot) WITH n, vector_distance(n.vec, [1.0, 0.0, 0.0]) AS d \
                    ORDER BY d LIMIT 4 RETURN n.name AS name, d";
@@ -249,7 +254,10 @@ fn a_cursor_keeps_its_ranking_past_later_changes_of_its_transaction() {
             .collect()
     };
 
-    change("CREATE (:Spot {name: 'own', vec: [1.0, 0.5, 0.0]})");
+    change(
+        "CREATE (n:Spot {name: 'own', vec: [1.0, 0.5, 0.0]}) RETURN n.name AS name",
+        "own",
+    );
     let mut cursor = open(nearest, Some(&transaction));
     assert_eq!(cursor.columns(), ["d", "name"]);
     assert_eq!(
@@ -257,9 +265,19 @@ fn a_cursor_keeps_its_ranking_past_later_changes_of_its_transaction() {
         in_columns(&[("own", 0.5)])
     );
 
-    change("CREATE (:Spot {name: 'later', vec: [1.0, 0.25, 0.0]})");
-    change("MATCH (n:Spot {name: 'a'}) SET n.vec = [1.0, 5.0, 0.0]");
-    change("MATCH (n:Spot {name: 'b'}) DELETE n");
+    change(
+        "CREATE (n:Spot {name: 'later', vec: [1.0, 0.25, 0.0]}) RETURN n.name AS name",
+        "later",
+    );
+    change(
+        "MATCH (n:Spot {name: 'a'}) SET n.vec = [1.0, 5.0, 0.0] RETURN n.name AS name",
+        "a",
+    );
+    // The name is taken before the node is gone.
+    change(
+        "MATCH (n:Spot {name: 'b'}) WITH n, n.name AS name DELETE n RETURN name",
+        "b",
+    );
 
     assert_eq!(
         drain(cursor.as_mut(), 1),

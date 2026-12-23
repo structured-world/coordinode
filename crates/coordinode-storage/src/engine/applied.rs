@@ -37,6 +37,10 @@ use parking_lot::RwLock;
 use crate::engine::partition::Partition;
 use crate::engine::scope::{NamespaceId, Scope, TreeId};
 
+mod watch;
+
+pub use watch::AppliedWatch;
+
 /// What happened to a subscribed partition.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AppliedEvent {
@@ -153,6 +157,15 @@ struct Queue {
     /// count their keys as pending; the consumer is handed none of them, nor
     /// any event after the first of them.
     applying: std::collections::BTreeSet<u64>,
+    /// The last event with keys taken out of `events`: a reader whose place
+    /// is before it can no longer learn those keys.
+    keys_gone_through: u64,
+    /// Whom to wake once an applying event is published, by the event and
+    /// the wait's own number: a publication reaches its own waits without
+    /// looking at any other.
+    awaited: std::collections::BTreeMap<(u64, u64), Waker>,
+    /// The number of the last such wait.
+    last_wait: u64,
 }
 
 impl Queue {
@@ -160,6 +173,15 @@ impl Queue {
     /// store: what the consumer may be handed.
     fn published(&self) -> u64 {
         self.applying.first().map_or(self.staged, |first| first - 1)
+    }
+
+    /// Take the oldest event out.
+    fn pop(&mut self) -> Option<AppliedEvent> {
+        let (seq, event) = self.events.pop_front()?;
+        if matches!(&event, AppliedEvent::Keys { keys, .. } if !keys.is_empty()) {
+            self.keys_gone_through = seq;
+        }
+        Some(event)
     }
 }
 
@@ -235,7 +257,7 @@ impl AppliedPosition {
         // Only handed-out events: one still queued is the consumer's to take,
         // and taking it twice costs a repeated fold, never a missed one.
         while queue.taken > 0 && queue.events.front().is_some_and(|(s, _)| *s <= seq) {
-            queue.events.pop_front();
+            queue.pop();
             queue.taken -= 1;
         }
     }
@@ -399,7 +421,7 @@ impl AppliedSubscription {
             if queue.events.front()?.0 > published {
                 return None;
             }
-            return queue.events.pop_front().map(|(_, event)| event);
+            return queue.pop();
         }
         let index = queue.taken;
         let (seq, event) = queue.events.get(index)?;
@@ -717,8 +739,17 @@ fn publish(subscriber: &Subscriber, seq: u64) {
     // Under `queue`, with the events it covers queued or the subscription
     // marked lost, so a reader that sees the number finds one or the other.
     subscriber.delivered.store(published, Ordering::Release);
+    // Those waiting for this event alone; nearly always there are none.
+    let waiting: Vec<Waker> = queue
+        .awaited
+        .extract_if((seq, 0)..=(seq, u64::MAX), |_, _| true)
+        .map(|(_, waker)| waker)
+        .collect();
     drop(queue);
     subscriber.wake.notify();
+    for waker in waiting {
+        waker.wake();
+    }
 }
 
 #[cfg(test)]

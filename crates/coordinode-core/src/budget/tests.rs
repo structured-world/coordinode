@@ -255,6 +255,63 @@ fn a_part_returns_what_it_kept_when_it_ends() {
     assert_eq!(whole.memory_peak(), 95);
 }
 
+/// Memory held for the query from inside a part, itself a part of a part,
+/// stays reserved after the parts end, returns when its owner drops it, and
+/// is refused past the query's limit with nothing left reserved.
+#[test]
+fn memory_held_for_the_query_outlives_the_part_it_was_made_in() {
+    let whole = Arc::new(QueryBudget::new(100));
+    let part = Arc::new(whole.part());
+    let inner = Arc::new(part.part());
+    let held = inner.hold_for_query(60).expect("within");
+    assert_eq!(
+        inner.hold_for_query(50).err(),
+        Some(BudgetStop::Memory {
+            requested: 50,
+            used: 60,
+            limit: 100,
+        })
+    );
+    drop(inner);
+    drop(part);
+    assert_eq!(whole.memory_used(), 60);
+    drop(held);
+    assert_eq!(whole.memory_used(), 0);
+}
+
+/// Memory held for the query grows and shrinks with what it pays for: a
+/// growth past the limit is refused with what was held still held, and only
+/// what is left is returned in the end.
+#[test]
+fn memory_held_for_the_query_grows_and_shrinks() {
+    let whole = Arc::new(QueryBudget::new(100));
+    let mut held = whole.hold_for_query(0).expect("nothing yet");
+    held.grow(70).expect("within");
+    assert_eq!(
+        held.grow(40).err(),
+        Some(BudgetStop::Memory {
+            requested: 40,
+            used: 70,
+            limit: 100,
+        })
+    );
+    assert_eq!(whole.memory_used(), 70);
+    held.shrink(50);
+    assert_eq!(whole.memory_used(), 20);
+    held.grow(80).expect("what was returned is there again");
+    assert_eq!(held.bytes(), 100);
+    let mut apart = held.empty_like();
+    assert_eq!(apart.bytes(), 0);
+    assert!(apart.grow(1).is_err(), "the same query's limit");
+    held.shrink(30);
+    apart.grow(10).expect("within");
+    assert_eq!(whole.memory_used(), 80);
+    drop(apart);
+    assert_eq!(whole.memory_used(), 70, "each returns its own");
+    drop(held);
+    assert_eq!(whole.memory_used(), 0);
+}
+
 /// A batch hands its work to the budget a full batch at a time, checking
 /// then, and the remainder when finished; its scratch is held until it is
 /// dropped.

@@ -13,15 +13,18 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
 
 use std::collections::HashSet;
 
-use coordinode_core::budget::Meter;
+use coordinode_core::budget::{Meter, QueryCharge, Unmetered};
+use tantivy::tokenizer::PreTokenizedString;
 
 use super::corpus::Corpus;
-use super::pending::{Highlight, Matches, PendingDocuments};
+use super::pending::{Highlight, Matches, PendingDocuments, ReadDocuments};
 use super::tokenize;
 use super::validity::{Validities, Validity};
+use super::view::{self, IndexView};
 use super::{Aside, HighlightedResult, Scope, TextIndex, TextSearchError, TextSearchResult};
 
 /// What one write has done so far, so a node it touches twice is counted
@@ -133,7 +136,7 @@ impl MultiLangConfig {
 /// is resolved through a 4-level cascade.
 pub struct MultiLanguageTextIndex {
     inner: TextIndex,
-    config: MultiLangConfig,
+    config: Arc<MultiLangConfig>,
     /// Where the held state of each node with a timeline holds.
     validities: Validities,
 }
@@ -167,7 +170,7 @@ impl MultiLanguageTextIndex {
     fn over(inner: TextIndex, config: MultiLangConfig) -> Self {
         Self {
             inner,
-            config,
+            config: Arc::new(config),
             validities: Validities::default(),
         }
     }
@@ -196,7 +199,7 @@ impl MultiLanguageTextIndex {
             return Ok(());
         }
         self.write(|index, _| {
-            let term = index.inner.scope_term(dropped);
+            let term = index.inner.read_fields().scope_term(dropped);
             index.inner.writer.delete_term(term);
             if let (Some(corpus), Some(gone)) =
                 (index.inner.corpus.as_mut(), index.inner.aside.of(dropped))
@@ -409,7 +412,9 @@ impl MultiLanguageTextIndex {
         } else if batch.cleared || !batch.forgotten.insert(node_id) {
             None
         } else {
-            self.inner.live_tokens(&batch.searcher, node_id)?
+            self.inner
+                .read_fields()
+                .live_tokens(&batch.searcher, node_id)?
         };
         let Some((tokens, scope)) = found else {
             return Ok(false);
@@ -495,7 +500,11 @@ impl MultiLanguageTextIndex {
         properties: &HashMap<String, String>,
         scope: Scope,
     ) -> Result<bool, TextSearchError> {
-        let built = self.document(node_id, properties, scope);
+        let fields = self.inner.read_fields();
+        let built = self
+            .config
+            .body(properties)
+            .map(|body| fields.document(node_id, body, scope));
         let removed = self.forget(batch, node_id)?;
         let Some((doc, tokens)) = built else {
             return Ok(removed);
@@ -511,167 +520,20 @@ impl MultiLanguageTextIndex {
         Ok(true)
     }
 
-    /// `node_id`'s document built from `properties`, each field tokenized by
-    /// the language the cascade resolves, in `scope`, with its tokens; `None`
-    /// when there is no text.
-    fn document(
-        &self,
-        node_id: u64,
-        properties: &HashMap<String, String>,
-        scope: Scope,
-    ) -> Option<(tantivy::TantivyDocument, Vec<String>)> {
-        // Extract the language override from the node properties (level 2)
-        let node_language_override = properties
-            .get(&self.config.language_override_property)
-            .map(|s| s.as_str());
-
-        // Concatenate all indexed fields into a single text,
-        // resolving language per-field for tokenization
-        let mut all_tokens = Vec::new();
-        let mut all_text = String::new();
-        let mut position_offset = 0;
-
-        for (field_name, field_value) in properties {
-            // Skip the language override property itself
-            if field_name == &self.config.language_override_property {
-                continue;
-            }
-
-            // Skip fields not in the analyzer config (if config is non-empty)
-            if !self.config.field_analyzers.is_empty()
-                && !self.config.field_analyzers.contains_key(field_name)
-            {
-                continue;
-            }
-
-            let language = self.resolve_language(field_name, field_value, node_language_override);
-
-            let byte_offset = all_text.len();
-            if !all_text.is_empty() {
-                all_text.push(' ');
-            }
-            all_text.push_str(field_value);
-
-            let mut tokens = tokenize::tokenize_text(field_value, &language);
-            // Adjust offsets and positions for concatenated text
-            let text_start = if byte_offset > 0 {
-                byte_offset + 1 // account for space separator
-            } else {
-                byte_offset
-            };
-            for tok in &mut tokens {
-                tok.offset_from += text_start;
-                tok.offset_to += text_start;
-                tok.position += position_offset;
-            }
-            position_offset += tokens.len();
-            all_tokens.extend(tokens);
-        }
-
-        if all_tokens.is_empty() && all_text.is_empty() {
-            return None;
-        }
-        let token_texts: Vec<String> = all_tokens.iter().map(|t| t.text.clone()).collect();
-
-        let pretokenized = tantivy::tokenizer::PreTokenizedString {
-            text: all_text,
-            tokens: all_tokens,
-        };
-
-        let mut doc = tantivy::TantivyDocument::new();
-        doc.add_field_value(
-            self.inner.node_id_field,
-            &tantivy::schema::OwnedValue::U64(node_id),
-        );
-        doc.add_field_value(
-            self.inner.body_field,
-            &tantivy::schema::OwnedValue::PreTokStr(pretokenized),
-        );
-        // No birth time: this index holds each node's current state as read
-        // from the store, not the version some commit wrote, so the commit
-        // that produced it is not known. A birth-filtered read of it is
-        // refused (see `TextIndex::search_at`).
-        doc.add_field_value(
-            self.inner.tokens_field,
-            &tantivy::schema::OwnedValue::Bytes(super::encode_tokens(&token_texts)),
-        );
-        doc.add_field_value(
-            self.inner.scope_field,
-            &tantivy::schema::OwnedValue::U64(self.inner.scope_tag(scope)),
-        );
-        Some((doc, token_texts))
-    }
-
-    /// What a search reads in place of the index's own documents of the nodes
-    /// written since the index's position: `superseded` lists those nodes
-    /// (`None`: any node may have changed, so the index answers for none), and
-    /// `documents` holds their current text, tokenized as the index would.
-    pub fn pending(
-        &self,
-        superseded: Option<&[u64]>,
-        documents: &[(u64, HashMap<String, String>)],
-    ) -> Result<PendingDocuments, TextSearchError> {
-        let documents = documents
-            .iter()
-            // What the search's own interpretation holds of these nodes:
-            // they are read in its scope, so none is left out again.
-            .filter_map(|(node_id, properties)| self.document(*node_id, properties, Scope::Shared))
-            .collect();
-        self.inner.pending(superseded, documents)
-    }
-
-    /// Run `request` over the index and `pending`, best score first,
-    /// reporting the documents it reads and scores to `meter`, which can
-    /// stop it. The documents of `exclude`, the scope the search's
-    /// interpretation does not hold, are left out before the best matches
-    /// are taken and scored against the rest of the corpus.
+    /// The last commit with its statistics, to search while the index moves
+    /// on: its searches all answer from the documents it holds now, however
+    /// many run and whatever is written meanwhile. Costs a few reference
+    /// counts, whatever the index holds.
     ///
     /// # Errors
     ///
-    /// A malformed query, a failed read, or the stop `meter` returned.
-    pub fn find<M: Meter>(
-        &self,
-        request: TextRequest<'_>,
-        matches: Matches,
-        pending: &PendingDocuments,
-        exclude: Option<Scope>,
-        meter: &mut M,
-    ) -> Result<Vec<HighlightedResult>, TextSearchError>
-    where
-        TextSearchError: From<M::Stop>,
-    {
-        match request {
-            TextRequest::Terms {
-                query,
-                language,
-                snippets,
-            } => {
-                let language = language.unwrap_or(&self.config.default_language);
-                let highlight = if snippets {
-                    Highlight::Query
-                } else {
-                    Highlight::Off
-                };
-                match self.inner.language_query(query, language)? {
-                    Some(query) => self
-                        .inner
-                        .collect(&*query, matches, pending, exclude, highlight, meter),
-                    None => Ok(Vec::new()),
-                }
-            }
-            TextRequest::Fuzzy { query, snippets } => {
-                // A fuzzy query's terms are the typed words, so the snippet
-                // highlights the words it matched instead.
-                let highlight = if snippets {
-                    Highlight::NearWords(query)
-                } else {
-                    Highlight::Off
-                };
-                let query = self.inner.build_query_fuzzy(query, None)?;
-                self.inner
-                    .collect(&*query, matches, pending, exclude, highlight, meter)
-            }
-        }
+    /// [`TextSearchError::ReaderBehind`] and
+    /// [`TextSearchError::CommitUnknown`] while the index cannot answer.
+    pub fn view(&self) -> Result<TextIndexView, TextSearchError> {
+        Ok(TextIndexView {
+            index: self.inner.view()?,
+            config: Arc::clone(&self.config),
+        })
     }
 
     /// Commit the staged changes and make them visible to readers.
@@ -776,6 +638,188 @@ impl MultiLanguageTextIndex {
     pub fn config(&self) -> &MultiLangConfig {
         &self.config
     }
+}
+
+/// One commit of a [`MultiLanguageTextIndex`], taken by
+/// [`MultiLanguageTextIndex::view`]: what several searches answer from
+/// together. It keeps the files of its commit in use until it is dropped.
+pub struct TextIndexView {
+    index: IndexView,
+    config: Arc<MultiLangConfig>,
+}
+
+impl std::fmt::Debug for TextIndexView {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TextIndexView")
+            .field("documents", &self.index.searcher.num_docs())
+            .field("config", &self.config)
+            .finish()
+    }
+}
+
+impl TextIndexView {
+    /// The nodes' `texts` of `property`, tokenized as the index would, for a
+    /// search to read in place of the index's own documents of them
+    /// ([`PendingDocuments`]). They are taken one at a time, each only read.
+    /// `charge`, which holds nothing yet, is raised before each growth of
+    /// what the documents and the making of them take, and keeps what they
+    /// hold for as long as any clone of them is there.
+    ///
+    /// # Errors
+    ///
+    /// [`TextSearchError::Budget`] when `charge` could not be raised, or the
+    /// documents could not be made searchable; nothing stays charged.
+    pub fn documents<T: AsRef<str>>(
+        &self,
+        property: &str,
+        texts: impl Iterator<Item = (u64, T)>,
+        charge: QueryCharge,
+    ) -> Result<ReadDocuments, TextSearchError> {
+        if !self.config.indexes(property) {
+            return Ok(ReadDocuments::default());
+        }
+        // An empty text makes no document.
+        let texts = texts.filter(|(_, text)| !text.as_ref().is_empty());
+        self.index.documents(texts, charge, |text, memory| {
+            let field = core::iter::once((property, text.as_ref()));
+            self.config.body_of(field, None, memory)
+        })
+    }
+
+    /// Run `request` over this view and `pending`, best score first,
+    /// reporting the documents it reads and scores to `meter`, which can
+    /// stop it. The documents of `exclude`, the scope the search's
+    /// interpretation does not hold, are left out before the best matches
+    /// are taken and scored against the rest of the corpus.
+    ///
+    /// # Errors
+    ///
+    /// A malformed query, a failed read, or the stop `meter` returned.
+    pub fn find<M: Meter>(
+        &self,
+        request: TextRequest<'_>,
+        matches: Matches,
+        pending: &PendingDocuments,
+        exclude: Option<Scope>,
+        meter: &mut M,
+    ) -> Result<Vec<HighlightedResult>, TextSearchError>
+    where
+        TextSearchError: From<M::Stop>,
+    {
+        let body = self.index.fields.body;
+        match request {
+            TextRequest::Terms {
+                query,
+                language,
+                snippets,
+            } => {
+                let language = language.unwrap_or(&self.config.default_language);
+                let highlight = if snippets {
+                    Highlight::Query
+                } else {
+                    Highlight::Off
+                };
+                match view::language_query(body, query, language)? {
+                    Some(query) => self
+                        .index
+                        .collect(&*query, matches, pending, exclude, highlight, meter),
+                    None => Ok(Vec::new()),
+                }
+            }
+            TextRequest::Fuzzy { query, snippets } => {
+                // A fuzzy query's terms are the typed words, so the snippet
+                // highlights the words it matched instead.
+                let highlight = if snippets {
+                    Highlight::NearWords(query)
+                } else {
+                    Highlight::Off
+                };
+                let query =
+                    view::parse_query(self.index.searcher.index(), body, query, None, true)?;
+                self.index
+                    .collect(&*query, matches, pending, exclude, highlight, meter)
+            }
+        }
+    }
+}
+
+impl MultiLangConfig {
+    /// The text of a document built from `properties`, each field tokenized
+    /// by the language the cascade resolves; `None` when there is no text.
+    fn body(&self, properties: &HashMap<String, String>) -> Option<PreTokenizedString> {
+        // Extract the language override from the node properties (level 2)
+        let node_language_override = properties
+            .get(&self.language_override_property)
+            .map(|s| s.as_str());
+        let fields = properties.iter().map(|(k, v)| (k.as_str(), v.as_str()));
+        let Ok(body) = self.body_of(fields, node_language_override, &mut Unmetered);
+        body
+    }
+
+    /// [`Self::body`] of `fields`, by name and value, with what it takes
+    /// reserved from `meter` before it is allocated.
+    fn body_of<'f, M: Meter>(
+        &self,
+        fields: impl Iterator<Item = (&'f str, &'f str)>,
+        node_language_override: Option<&str>,
+        meter: &mut M,
+    ) -> Result<Option<PreTokenizedString>, M::Stop> {
+        // Concatenate all indexed fields into a single text,
+        // resolving language per-field for tokenization
+        let mut all_tokens = Vec::new();
+        let mut all_text = String::new();
+
+        for (field_name, field_value) in fields {
+            if !self.indexes(field_name) {
+                continue;
+            }
+
+            let language =
+                self.resolve_language(field_name, field_value, node_language_override, meter)?;
+
+            let byte_offset = all_text.len();
+            let room = byte_offset + 1 + field_value.len();
+            if room > all_text.capacity() {
+                // The buffer it replaces was reserved when it was taken.
+                let room = room.max(2 * all_text.capacity());
+                meter.scratch(room as u64)?;
+                all_text.reserve_exact(room - byte_offset);
+            }
+            if !all_text.is_empty() {
+                all_text.push(' ');
+            }
+            // Where this field starts, past the space.
+            let text_start = all_text.len();
+            all_text.push_str(field_value);
+
+            let earlier = all_tokens.len();
+            let mut tokens = tokenize::Tokens::over(all_tokens, meter);
+            tokens.add(field_value, &language)?;
+            all_tokens = tokens.list;
+            // Adjust offsets and positions for concatenated text
+            for tok in &mut all_tokens[earlier..] {
+                tok.offset_from += text_start;
+                tok.offset_to += text_start;
+                tok.position += earlier;
+            }
+        }
+
+        if all_tokens.is_empty() && all_text.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(PreTokenizedString {
+            text: all_text,
+            tokens: all_tokens,
+        }))
+    }
+
+    /// Whether the property `name` is text of the document: not the one that
+    /// overrides its language, nor one the analyzers, when any are set, leave
+    /// out.
+    fn indexes(&self, name: &str) -> bool {
+        name != self.language_override_property
+            && (self.field_analyzers.is_empty() || self.field_analyzers.contains_key(name))
+    }
 
     /// Resolve language for a field value using the 4-level cascade.
     ///
@@ -784,18 +828,19 @@ impl MultiLanguageTextIndex {
     /// 2. Per-node `_language` property override
     /// 3. Auto-detection via whatlang-rs (when field or override is "auto_detect")
     /// 4. Index-level default language
-    fn resolve_language(
+    fn resolve_language<M: Meter>(
         &self,
         field_name: &str,
         field_value: &str,
         node_language_override: Option<&str>,
-    ) -> String {
+        meter: &mut M,
+    ) -> Result<String, M::Stop> {
         // Level 1: Explicit per-field analyzer; a field set to "auto_detect"
         // falls through to level 2.
-        if let Some(field_lang) = self.config.field_analyzers.get(field_name)
+        if let Some(field_lang) = self.field_analyzers.get(field_name)
             && field_lang != "auto_detect"
         {
-            return field_lang.clone();
+            return Ok(field_lang.clone());
         }
 
         // Level 2: Per-node language override; an override of "auto_detect"
@@ -803,25 +848,27 @@ impl MultiLanguageTextIndex {
         if let Some(override_lang) = node_language_override
             && override_lang != "auto_detect"
         {
-            return override_lang.to_string();
+            return Ok(override_lang.to_string());
         }
 
         // Level 3: Auto-detection (whatlang)
         // Only triggered if field or override explicitly requested "auto_detect",
         // OR if no explicit field analyzer was set
         let should_auto_detect = self
-            .config
             .field_analyzers
             .get(field_name)
             .map(|l| l == "auto_detect")
             .unwrap_or(true); // No explicit field → auto-detect by default
 
-        if should_auto_detect && let Some(detected) = crate::lang::detect_language(field_value) {
-            return detected.name.to_string();
+        if should_auto_detect {
+            tokenize::reserve_detection(field_value.len(), meter)?;
+            if let Some(detected) = crate::lang::detect_language(field_value) {
+                return Ok(detected.name.to_string());
+            }
         }
 
         // Level 4: Index-level default
-        self.config.default_language.clone()
+        Ok(self.default_language.clone())
     }
 }
 

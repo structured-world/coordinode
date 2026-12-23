@@ -1,5 +1,39 @@
 use super::*;
-use coordinode_core::budget::Unmetered;
+use coordinode_core::budget::{BudgetStop, QueryBudget, Unmetered};
+
+/// An empty charge of a query with more memory than any test needs.
+fn ample() -> QueryCharge {
+    Arc::new(QueryBudget::new(1 << 30))
+        .hold_for_query(0)
+        .unwrap()
+}
+
+/// One search of the index as it stands, on a view of its own.
+impl MultiLanguageTextIndex {
+    fn pending(
+        &self,
+        superseded: Option<&[u64]>,
+        documents: &[(u64, HashMap<String, String>)],
+    ) -> Result<PendingDocuments, TextSearchError> {
+        let texts = documents.iter().map(|(id, props)| (*id, &props["body"]));
+        let read = self.view()?.documents("body", texts, ample())?;
+        Ok(PendingDocuments::reading(superseded.map(Arc::from), read))
+    }
+
+    fn find<M: Meter>(
+        &self,
+        request: TextRequest<'_>,
+        matches: Matches,
+        pending: &PendingDocuments,
+        exclude: Option<Scope>,
+        meter: &mut M,
+    ) -> Result<Vec<HighlightedResult>, TextSearchError>
+    where
+        TextSearchError: From<M::Stop>,
+    {
+        self.view()?.find(request, matches, pending, exclude, meter)
+    }
+}
 
 fn props(pairs: &[(&str, &str)]) -> HashMap<String, String> {
     pairs
@@ -765,6 +799,132 @@ fn pending_documents_score_as_the_final_corpus() {
     }
 }
 
+/// Documents replacing others rank as the index holding the final ones would,
+/// wherever the replaced one was: in the index alone (2), in the index and
+/// among those read (1), among those read alone (5); one replaced by nothing
+/// is gone (3). Without the index's own documents the same holds of those
+/// read. Bug prevented: a node counted once as read and again as replaced.
+#[test]
+fn replacing_documents_score_as_the_final_corpus() {
+    let dirs = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let behind = fresh(
+        dirs.0.path(),
+        &[
+            (1, "rust graph"),
+            (2, "rust engine"),
+            (3, "java beans"),
+            (4, "rust java"),
+        ],
+    );
+    let documents = |docs: &[(u64, &str)]| {
+        let view = behind.view().unwrap();
+        view.documents("body", docs.iter().copied(), ample())
+            .unwrap()
+    };
+    let own: Arc<[u64]> = [1, 2, 3, 5].into();
+    let replacement = [(1, "python graph"), (2, "graph graph"), (5, "rust")];
+
+    let read = documents(&[(1, "java scripts"), (5, "java database")]);
+    let some = PendingDocuments::reading(Some([1, 5].into()), read)
+        .replacing(Arc::clone(&own), documents(&replacement));
+    let read = documents(&[(1, "java scripts"), (4, "rust java"), (5, "java database")]);
+    let every = PendingDocuments::reading(None, read).replacing(own, documents(&replacement));
+
+    let mut last = replacement.to_vec();
+    last.push((4, "rust java"));
+    let built = fresh(dirs.1.path(), &last);
+    for query in ["rust", "graph", "python", "java", "scripts", "beans"] {
+        let expected = scores(&built, query, &PendingDocuments::none());
+        assert_same_scores(&scores(&behind, query, &some), &expected);
+        assert_same_scores(&scores(&behind, query, &every), &expected);
+    }
+}
+
+/// The memory documents hold stays charged to the query for as long as any
+/// clone of them is there, and grows with their text. None hold nothing, nor
+/// do empty texts or those of a property the index leaves out: no writer is
+/// made for them, so a query with no memory left has them too.
+#[test]
+fn read_documents_charge_the_memory_they_hold() {
+    let dir = tempfile::tempdir().unwrap();
+    let idx = fresh(dir.path(), &[]);
+    let budget = Arc::new(QueryBudget::new(1 << 30));
+    let held = |body: &str| {
+        let doc = core::iter::once((1, body));
+        let charge = budget.hold_for_query(0).unwrap();
+        let made = idx.view().unwrap().documents("body", doc, charge);
+        let made = made.unwrap();
+        let held = budget.memory_used();
+        let clone = made.clone();
+        drop(made);
+        assert_eq!(budget.memory_used(), held, "a clone holds the same");
+        drop(clone);
+        assert_eq!(budget.memory_used(), 0);
+        held
+    };
+    // Three bytes a word: the counts of the words take more than the text.
+    let words: Vec<String> = (0..100).map(|n| format!("w{n:02}")).collect();
+    let text = words.join(" ");
+    assert_eq!(text.len(), 399);
+    assert!(held("graph") > 0);
+    let entries = (100 * (size_of::<(String, u64)>() + 3)) as u64;
+    assert!(held(&text) > held("graph") + entries);
+
+    let nothing = Arc::new(QueryBudget::new(0));
+    let view = idx.view().unwrap();
+    let empty: [&[(u64, &str)]; 2] = [&[], &[(1, ""), (2, "")]];
+    for texts in empty {
+        let charge = nothing.hold_for_query(0).unwrap();
+        let made = view.documents("body", texts.iter().copied(), charge);
+        made.unwrap();
+    }
+    let charge = nothing.hold_for_query(0).unwrap();
+    let language = core::iter::once((1, "english"));
+    let made = view.documents("_language", language, charge);
+    made.unwrap();
+}
+
+/// Documents that do not fit the query's memory are refused as such,
+/// whichever step of making them needed more, and leave nothing charged; the
+/// charge never passes the limit, and a limit it fits is enough.
+#[test]
+fn read_documents_are_refused_before_they_pass_the_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let idx = fresh(dir.path(), &[]);
+    let docs: Vec<_> = (0..40)
+        .map(|id| {
+            let words: Vec<String> = (0..500).map(|n| format!("w{id}x{n}")).collect();
+            (id, words.join(" "))
+        })
+        .collect();
+    let make = |limit: u64| {
+        let budget = Arc::new(QueryBudget::new(limit));
+        let charge = budget.hold_for_query(0).unwrap();
+        let view = idx.view().unwrap();
+        let texts = docs.iter().map(|(id, text)| (*id, text));
+        let made = view.documents("body", texts, charge);
+        let held = budget.memory_used();
+        assert!(held <= limit);
+        if made.is_err() {
+            assert_eq!(held, 0, "a refusal returns everything");
+        }
+        made
+    };
+    let mut refused = 0;
+    // From where the writer alone is refused.
+    let mut limit = (9 << 20) + (256 << 10);
+    while let Err(e) = make(limit) {
+        assert!(
+            matches!(e, TextSearchError::Budget(BudgetStop::Memory { .. })),
+            "{limit}: {e}"
+        );
+        refused += 1;
+        limit += 512 << 10;
+        assert!(limit < 256 << 20, "never enough");
+    }
+    assert!(refused > 5, "refused at one step only: {refused}");
+}
+
 fn terms(query: &str) -> TextRequest<'_> {
     TextRequest::Terms {
         query,
@@ -930,6 +1090,235 @@ fn matches_bound_the_merged_list() {
     assert_eq!(top.len(), 2);
     assert!(top[0].score >= top[1].score, "best first: {top:?}");
     assert_eq!(found(&idx, "graph", &pending), [1, 2, 3]);
+}
+
+/// Node ids of the three hits [`best_past_a_skippable_block`] tells apart.
+const SHORT: u64 = 1_001;
+const FREQUENT: u64 = 1_002;
+const EARLIER: u64 = 1_003;
+
+/// `tf` times the word searched for, padded to `len` words.
+fn hit(tf: usize, len: usize) -> String {
+    let words = std::iter::repeat_n("hit", tf).chain(std::iter::repeat_n("pad", len - tf));
+    words.collect::<Vec<_>>().join(" ")
+}
+
+/// Node ids with their scores, best first.
+type Scored = Vec<(u64, f32)>;
+
+/// The best match of a corpus whose mean field length is `corpus_mean`, held
+/// by a segment built at `build_mean`, by a search for the best one and by
+/// one for every match.
+///
+/// The segment holds two full postings blocks of the searched word. The first
+/// has [`EARLIER`] (2 hits in 20 words), the second [`SHORT`] (1 in 4) and
+/// [`FREQUENT`] (3 in 32); every other hit scores below these at either mean.
+/// `beside` and `after` are (documents, words in each) without the word, in
+/// that segment and in a second one: they set the means and nothing else.
+fn best_past_a_skippable_block(
+    build_mean: f32,
+    beside: (u64, usize),
+    corpus_mean: f32,
+    after: (u64, usize),
+) -> (Scored, Scored) {
+    /// Documents in a full postings block, the unit a search skips.
+    const BLOCK: u64 = 128;
+    let dir = tempfile::tempdir().unwrap();
+    let config = MultiLangConfig::with_default_language("none");
+    let mut idx = MultiLanguageTextIndex::open_or_create(dir.path(), 15_000_000, config).unwrap();
+    let without = |first: u64, (count, len): (u64, usize)| {
+        (first..first + count).map(move |id| (id, props(&[("body", &hit(0, len))])))
+    };
+    let mut target: Vec<(u64, HashMap<String, String>)> = (0..2 * BLOCK)
+        .map(|at| {
+            let (id, body) = match at {
+                0 => (EARLIER, hit(2, 20)),
+                BLOCK => (SHORT, hit(1, 4)),
+                at if at == BLOCK + 1 => (FREQUENT, hit(3, 32)),
+                at => (at, hit(1, 32)),
+            };
+            (id, props(&[("body", &body)]))
+        })
+        .collect();
+    target.extend(without(10_000, beside));
+    idx.add_nodes_batch(&target).unwrap();
+    idx.add_nodes_batch(&without(20_000, after).collect::<Vec<_>>())
+        .unwrap();
+
+    // The case is about a segment whose mean is not the corpus's.
+    let inner = idx.inner();
+    let searcher = inner.searcher().unwrap();
+    let sizes: Vec<(u64, u64)> = searcher
+        .segment_readers()
+        .iter()
+        .map(|segment| {
+            let postings = segment.inverted_index(inner.body_field).unwrap();
+            (postings.total_num_tokens(), u64::from(segment.max_doc()))
+        })
+        .collect();
+    let mean = |tokens: u64, docs: u64| tokens as f32 / docs as f32;
+    assert_eq!(sizes.len(), 2, "one segment per batch");
+    assert!(sizes.iter().any(|(t, d)| mean(*t, *d) == build_mean));
+    let (tokens, docs) = sizes.iter().fold((0u64, 0u64), |(t, d), (tokens, docs)| {
+        (t + tokens, d + docs)
+    });
+    assert_eq!(mean(tokens, docs), corpus_mean);
+
+    let best = |matches| -> Vec<(u64, f32)> {
+        idx.find(
+            terms("hit"),
+            matches,
+            &PendingDocuments::none(),
+            None,
+            &mut Unmetered,
+        )
+        .unwrap()
+        .into_iter()
+        .take(1)
+        .map(|hit| (hit.node_id, hit.score))
+        .collect()
+    };
+    (best(Matches::Top(1)), best(Matches::All))
+}
+
+/// The hit a block was summed up by when its segment was built is not its
+/// best one once the corpus's documents are longer: a search for the best
+/// match still finds the block's now better hit.
+#[test]
+fn the_best_match_survives_a_corpus_of_longer_documents() {
+    // 1128 documents of 9024 words, then 48 of 1380.
+    let (top, all) = best_past_a_skippable_block(8.0, (872, 1), 64.0, (48, 1380));
+    assert_eq!(all[0].0, FREQUENT);
+    assert_eq!(top, all);
+}
+
+/// The same with the corpus's documents shorter than the segment's.
+#[test]
+fn the_best_match_survives_a_corpus_of_shorter_documents() {
+    // 280 documents of 17920 words, then 2240 of one.
+    let (top, all) = best_past_a_skippable_block(64.0, (24, 407), 8.0, (2240, 1));
+    assert_eq!(all[0].0, SHORT);
+    assert_eq!(top, all);
+}
+
+/// Matches of one score rank by node id, whatever order the index holds them
+/// in, also where the list is cut.
+#[test]
+fn equal_scores_rank_by_node_id_where_the_list_is_cut() {
+    let dir = tempfile::tempdir().unwrap();
+    let idx = fresh(dir.path(), &[(9, "graph"), (3, "graph"), (5, "graph")]);
+    let ids = |matches| -> Vec<u64> {
+        idx.find(
+            terms("graph"),
+            matches,
+            &PendingDocuments::none(),
+            None,
+            &mut Unmetered,
+        )
+        .unwrap()
+        .into_iter()
+        .map(|hit| hit.node_id)
+        .collect()
+    };
+    assert_eq!(ids(Matches::All), [3, 5, 9]);
+    assert_eq!(ids(Matches::Top(2)), [3, 5]);
+}
+
+/// The mean field length alone reorders two matches: the same hits, as many
+/// documents and as many of them matching, asked before and after the other
+/// documents are rewritten to another length. At both means the best match
+/// alone is the head of the whole ranking.
+#[test]
+fn the_mean_length_alone_reorders_the_same_matches() {
+    // (words beside the hits, then other documents, their length before and
+    // after), the best at the first mean and at the second.
+    for (beside, others, before, after, first, second) in [
+        // A mean of 8, then of 64.
+        ((872u64, 1usize), 48u64, 8usize, 1_380usize, SHORT, FREQUENT),
+        // A mean of 64, then of 8.
+        ((24, 407), 2_240, 64, 1, FREQUENT, SHORT),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let config = MultiLangConfig::with_default_language("none");
+        let mut idx = MultiLanguageTextIndex::create_scratch(
+            dir.path(),
+            15_000_000,
+            config,
+            Default::default(),
+        )
+        .unwrap();
+        let without = |from: u64, count: u64, len: usize| -> Vec<(u64, HashMap<String, String>)> {
+            (from..from + count)
+                .map(|id| (id, props(&[("body", &hit(0, len))])))
+                .collect()
+        };
+        let mut hits: Vec<(u64, HashMap<String, String>)> = (0..256)
+            .map(|at| {
+                let (id, body) = match at {
+                    0 => (EARLIER, hit(2, 20)),
+                    128 => (SHORT, hit(1, 4)),
+                    129 => (FREQUENT, hit(3, 32)),
+                    at => (at, hit(1, 32)),
+                };
+                (id, props(&[("body", &body)]))
+            })
+            .collect();
+        hits.extend(without(10_000, beside.0, beside.1));
+        idx.add_nodes_batch(&hits).unwrap();
+
+        let ranked = |idx: &MultiLanguageTextIndex, matches| -> Vec<(u64, f32)> {
+            idx.find(
+                terms("hit"),
+                matches,
+                &PendingDocuments::none(),
+                None,
+                &mut Unmetered,
+            )
+            .unwrap()
+            .into_iter()
+            .map(|hit| (hit.node_id, hit.score))
+            .collect()
+        };
+        for (len, best) in [(before, first), (after, second)] {
+            idx.add_nodes_batch(&without(20_000, others, len)).unwrap();
+            let all = ranked(&idx, Matches::All);
+            assert_eq!(all.len(), 256);
+            assert_eq!(all[0].0, best, "others of {len} words");
+            for n in [1, 2, 3, 100] {
+                assert_eq!(ranked(&idx, Matches::Top(n)), all[..n], "the best {n}");
+            }
+        }
+    }
+}
+
+/// Equal scores rank by node id across the index and the pending documents,
+/// in the whole list and where it is cut on either side.
+#[test]
+fn equal_scores_rank_by_node_id_across_the_pending_documents() {
+    let dir = tempfile::tempdir().unwrap();
+    let idx = fresh(dir.path(), &[(9, "graph"), (3, "graph"), (7, "graph")]);
+    let pending = idx
+        .pending(
+            Some(&[8, 2, 5]),
+            &[
+                (8, props(&[("body", "graph")])),
+                (5, props(&[("body", "graph")])),
+                (2, props(&[("body", "graph")])),
+            ],
+        )
+        .unwrap();
+    let ids = |matches| -> Vec<u64> {
+        idx.find(terms("graph"), matches, &pending, None, &mut Unmetered)
+            .unwrap()
+            .into_iter()
+            .map(|hit| hit.node_id)
+            .collect()
+    };
+    let all = [2, 3, 5, 7, 8, 9];
+    assert_eq!(ids(Matches::All), all);
+    for n in 0..=all.len() {
+        assert_eq!(ids(Matches::Top(n)), all[..n], "the best {n}");
+    }
 }
 
 /// Snippets of a pending document come from its current text.
@@ -1493,6 +1882,60 @@ fn a_read_never_moves_a_lagging_reader() {
         attempts,
         "no read moved the reader"
     );
+}
+
+/// A view answers from the commit it was taken at, however the index is
+/// written after: the documents, their scores and the scope an
+/// interpretation leaves out are that commit's, and so is a second search of
+/// it. Bug prevented: two searches of one statement answering from different
+/// versions of the documents.
+#[test]
+fn a_view_answers_from_its_own_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut idx = fresh(
+        dir.path(),
+        &[(1, "graph graph store"), (2, "graph engine"), (3, "store")],
+    );
+    idx.apply_scoped_changes(&[(4, props(&[("body", "graph")]), Scope::Gained)], &[])
+        .unwrap();
+    let of = |view: &TextIndexView, query: &str, exclude: Option<Scope>| {
+        let mut hits: Vec<(u64, f32)> = view
+            .find(
+                terms(query),
+                Matches::All,
+                &PendingDocuments::none(),
+                exclude,
+                &mut Unmetered,
+            )
+            .unwrap()
+            .into_iter()
+            .map(|hit| (hit.node_id, hit.score))
+            .collect();
+        hits.sort_by_key(|(id, _)| *id);
+        hits
+    };
+    let view = idx.view().unwrap();
+    let before = ["graph", "store", "engine"]
+        .map(|query| [None, Some(Scope::Gained)].map(|exclude| of(&view, query, exclude)));
+    assert_eq!(before[0][0].len(), 3);
+    assert_eq!(before[0][1].len(), 2);
+
+    // A replaced document, a removed one, a new one, and the scope settled.
+    idx.apply_scoped_changes(
+        &[
+            (1, props(&[("body", "hen")]), Scope::Shared),
+            (5, props(&[("body", "graph store engine")]), Scope::Shared),
+        ],
+        &[2],
+    )
+    .unwrap();
+    idx.settle(Scope::Gained).unwrap();
+    let after = ["graph", "store", "engine"]
+        .map(|query| [None, Some(Scope::Gained)].map(|exclude| of(&view, query, exclude)));
+    assert_eq!(after, before, "the view did not move");
+
+    let now = of(&idx.view().unwrap(), "graph", None);
+    assert_eq!(now.iter().map(|(id, _)| *id).collect::<Vec<_>>(), [5]);
 }
 
 /// A document rewritten into another scope leaves its old scope's

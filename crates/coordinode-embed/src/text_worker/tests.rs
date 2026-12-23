@@ -668,7 +668,7 @@ fn a_change_applied_before_it_was_followed_refuses_its_readers_until_followed() 
     use coordinode_core::schema::definition::{LabelSchema, PlacementPolicy};
     use coordinode_modality::{LocalSchemaStore, SchemaStore as _};
     use coordinode_query::index::selection::Held;
-    use coordinode_query::index::text_registry::FindError;
+    use coordinode_query::index::text_registry::{FindError, TextTarget};
     use coordinode_search::tantivy::multi_lang::TextRequest;
     use coordinode_search::tantivy::pending::Matches;
 
@@ -695,26 +695,36 @@ fn a_change_applied_before_it_was_followed_refuses_its_readers_until_followed() 
             coordinode_core::txn::timestamp::Timestamp::ZERO,
             None,
         );
-        let budget = coordinode_core::budget::QueryBudget::new(1 << 30);
+        let budget = std::sync::Arc::new(coordinode_core::budget::QueryBudget::new(1 << 30));
         let mut meter = coordinode_core::budget::BatchedWork::new(&budget);
-        let found = registry.find(
-            "Thing",
-            "title",
-            reader.as_ref(),
-            &read,
-            1,
-            &interner,
-            coordinode_query::index::IndexDelta::Nodes(Default::default()),
-            0,
-            TextRequest::Terms {
-                query: "rust",
-                language: None,
-                snippets: false,
-            },
-            Matches::Top(10),
-            &mut meter,
-        );
-        let _ = searched.send(matches!(found, Err(FindError::NotReady { .. })));
+        let mut taken = registry
+            .view_of(
+                &[TextTarget {
+                    label: "Thing",
+                    property: "title",
+                    carriers: reader.as_ref(),
+                    required: true,
+                }],
+                (&read, 1, &[0]),
+                || Ok(&interner),
+                || {
+                    Ok(coordinode_query::index::IndexDelta::Nodes(
+                        Default::default(),
+                    ))
+                },
+                &budget,
+                &mut meter,
+            )
+            .expect("the other indexes of a view would answer");
+        let request = TextRequest::Terms {
+            query: "rust",
+            language: None,
+            snippets: false,
+        };
+        let found = taken.find(("Thing", "title", 0), request, Matches::Top(10), &mut meter);
+        searched
+            .send(matches!(found, Err(FindError::NotReady { .. })))
+            .expect("the test waits for it");
     }));
     rig.worker.sync_selections().expect("follow");
     assert_eq!(

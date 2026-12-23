@@ -1,4 +1,5 @@
 use super::*;
+use tantivy::collector::TopDocs;
 
 fn temp_index(dir: &Path) -> TextIndex {
     TextIndex::open_or_create(dir, 15_000_000, None).unwrap()

@@ -6,66 +6,99 @@
 //! segment of their current documents, scored with the index's corpus
 //! statistics so the two result sets rank on one scale.
 
-use coordinode_core::budget::Meter;
-use tantivy::collector::TopDocs;
-use tantivy::directory::RamDirectory;
-use tantivy::query::{
-    Bm25StatisticsProvider, BooleanQuery, EnableScoring, Occur, Query, TermSetQuery,
-};
+use std::sync::Arc;
+
+use coordinode_core::budget::{BudgetStop, Meter, QueryCharge};
+use tantivy::query::{Bm25StatisticsProvider, BooleanQuery, Occur, Query, TermSetQuery};
 use tantivy::schema::Field;
 use tantivy::schema::document::Value as _;
 use tantivy::snippet::SnippetGenerator;
+use tantivy::tokenizer::PreTokenizedString;
 use tantivy::{
-    DocAddress, DocId, DocSet as _, IndexBuilder, ReloadPolicy, Score, Searcher, SegmentOrdinal,
-    SingleSegmentIndexWriter, TERMINATED, TantivyDocument, Term,
+    IndexBuilder, IndexSettings, ReloadPolicy, Searcher, SingleSegmentIndexWriter, TantivyDocument,
+    Term,
 };
 
 use super::corpus::{Corpus, CorpusChange};
-use super::{HighlightedResult, Scope, TextIndex, TextSearchError};
+use super::paid::{Building, PaidDirectory, PaidMemory, Preparing};
+use super::ranked::{RankedView, best_first};
+use super::view::{IndexView, ReadFields};
+use super::{HighlightedResult, Scope, TextSearchError};
 
 /// Memory budget of the writer that builds a pending segment. It sizes the
 /// writer's term table only; the arena grows with the documents.
 const PENDING_SEGMENT_BUDGET: usize = 1 << 20;
 
 /// Which of the index's documents a search leaves out.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 enum Superseded {
-    /// None: the index answers for every node.
-    #[default]
-    None,
-    /// The documents of these nodes.
-    Nodes(Vec<u64>),
+    /// The documents of these nodes, sorted.
+    Nodes(Arc<[u64]>),
     /// Every document: the index answers for no node.
     All,
 }
 
-/// The documents a search reads in place of the index's own for the nodes
-/// the index has not caught up with.
+/// Documents read from the store, searched as an index of their own beside
+/// the one they were made for. A clone shares them, and the memory they hold
+/// stays charged to the query until the last is gone.
 #[derive(Clone, Default)]
-pub struct PendingDocuments {
-    superseded: Superseded,
-    /// The current documents of the superseded nodes that have text.
+pub struct ReadDocuments {
     segment: Option<Searcher>,
-    /// What those documents add to the corpus.
+    /// What the documents add to the corpus.
     added: Corpus,
+    /// Last, so the charge outlives what it pays for.
+    memory: Option<PaidMemory>,
 }
 
-impl std::fmt::Debug for PendingDocuments {
+impl std::fmt::Debug for ReadDocuments {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PendingDocuments")
-            .field("superseded", &self.superseded)
+        f.debug_struct("ReadDocuments")
             .field(
                 "documents",
                 &self.segment.as_ref().map(Searcher::num_docs).unwrap_or(0),
             )
+            .field("bytes", &self.memory.as_ref().map_or(0, PaidMemory::bytes))
             .finish()
     }
+}
+
+/// The documents a search reads in place of the index's own, for the nodes
+/// the index does not answer for.
+#[derive(Debug, Clone)]
+pub struct PendingDocuments {
+    superseded: Superseded,
+    /// The documents of the superseded nodes that have text.
+    read: ReadDocuments,
+    /// Nodes whose documents in the index and in `read` are both replaced,
+    /// sorted.
+    replaced: Arc<[u64]>,
+    replacement: ReadDocuments,
 }
 
 impl PendingDocuments {
     /// Nothing pending: the index answers alone.
     pub fn none() -> Self {
-        Self::default()
+        Self::reading(Some(Arc::default()), ReadDocuments::default())
+    }
+
+    /// The index's documents of the nodes `superseded` (sorted; every node
+    /// when `None`) are left out, and `read` is searched beside it.
+    pub fn reading(superseded: Option<Arc<[u64]>>, read: ReadDocuments) -> Self {
+        Self {
+            superseded: superseded.map_or(Superseded::All, Superseded::Nodes),
+            read,
+            replaced: Arc::default(),
+            replacement: ReadDocuments::default(),
+        }
+    }
+
+    /// These with the documents of the nodes `replaced` (sorted), wherever
+    /// they are, left out for `replacement`.
+    #[must_use]
+    pub fn replacing(mut self, replaced: Arc<[u64]>, replacement: ReadDocuments) -> Self {
+        self.replaced = replaced;
+        self.replacement = replacement;
+        self
     }
 }
 
@@ -91,50 +124,69 @@ pub enum Matches {
     All,
 }
 
-impl TextIndex {
-    /// The pending documents of a search: the index's documents of
-    /// `superseded` nodes (every node when `None`) are left out, and
-    /// `documents` (their current documents) are searched beside it.
-    pub(crate) fn pending(
+impl IndexView {
+    /// The nodes' `texts` as documents to search beside this view, `body`
+    /// making the tokenized body of one or saying it has none. They are taken
+    /// one at a time, and `charge`, which holds nothing yet, pays for what
+    /// `body` takes, as it reserves it, and for what each document adds,
+    /// before it is added. Nothing is made or charged for no texts.
+    pub(super) fn documents<T>(
         &self,
-        superseded: Option<&[u64]>,
-        documents: Vec<(TantivyDocument, Vec<String>)>,
-    ) -> Result<PendingDocuments, TextSearchError> {
-        let superseded = match superseded {
-            None => Superseded::All,
-            Some([]) => Superseded::None,
-            Some(nodes) => Superseded::Nodes(nodes.to_vec()),
-        };
-        if documents.is_empty() {
-            return Ok(PendingDocuments {
-                superseded,
-                segment: None,
-                added: Corpus::default(),
-            });
+        texts: impl Iterator<Item = (u64, T)>,
+        charge: QueryCharge,
+        body: impl Fn(&T, &mut Preparing<'_>) -> Result<Option<PreTokenizedString>, BudgetStop>,
+    ) -> Result<ReadDocuments, TextSearchError> {
+        let mut texts = texts.peekable();
+        if texts.peek().is_none() {
+            return Ok(ReadDocuments::default());
         }
-        // The same analyzers, for snippets of the pending documents.
+        let memory = PaidMemory::new(charge);
+        let failure = |e| memory.failure(e);
+        let mut building = Building::begin(&memory)?;
+        let files = PaidDirectory::new(memory.clone());
         let mut writer: SingleSegmentIndexWriter = IndexBuilder::new()
-            .schema(self.schema.clone())
-            .tokenizers(self.index.tokenizers().clone())
-            .single_segment_index_writer(RamDirectory::create(), PENDING_SEGMENT_BUDGET)?;
+            .schema(self.searcher.schema().clone())
+            // The same analyzers, for snippets of these documents.
+            .tokenizers(self.searcher.index().tokenizers().clone())
+            // A segment of a few documents is not worth a thread of its own,
+            // nor the copies of its blocks on their way there.
+            .settings(IndexSettings {
+                docstore_compress_dedicated_thread: false,
+                ..IndexSettings::default()
+            })
+            .single_segment_index_writer(files.clone(), PENDING_SEGMENT_BUDGET)
+            .map_err(failure)?;
         let mut added = Corpus::default();
-        for (document, tokens) in documents {
-            added.add(&tokens);
-            writer.add_document(document)?;
+        for (node_id, text) in texts {
+            let Some(body) = body(&text, &mut building.preparing(writer.mem_usage()))? else {
+                continue;
+            };
+            // The body has a copy of it.
+            drop(text);
+            building.before(writer.mem_usage(), &body)?;
+            // In the search's own scope: what its interpretation holds of
+            // these nodes was read, so none is left out again.
+            let (document, tokens) = self.fields.document(node_id, body, Scope::Shared);
+            let first_held = added.add(&tokens);
+            writer.add_document(document).map_err(failure)?;
+            building.added(writer.mem_usage(), added.df.terms(), first_held);
         }
-        let index = writer.finalize()?;
+        building.before_files(writer.mem_usage(), added.tokens)?;
+        let index = writer.finalize().map_err(failure)?;
         let reader = index
             .reader_builder()
             .reload_policy(ReloadPolicy::Manual)
-            .try_into()?;
-        Ok(PendingDocuments {
-            superseded,
+            .try_into()
+            .map_err(failure)?;
+        building.finish(files.held())?;
+        Ok(ReadDocuments {
             segment: Some(reader.searcher()),
             added,
+            memory: Some(memory),
         })
     }
 
-    /// Run `query` over the index and `pending`, best score first (ties by
+    /// Run `query` over this view and `pending`, best score first (ties by
     /// node id), with snippets highlighting what `highlight` says, reporting
     /// the documents it reads and scores to `meter`, which can stop it. The
     /// index's documents of scope `exclude` are left out of the matches and
@@ -151,7 +203,7 @@ impl TextIndex {
     where
         TextSearchError: From<M::Stop>,
     {
-        let searcher = self.searcher()?;
+        let searcher = &self.searcher;
         // A scope is left out of statistics only the index counts exactly.
         let excluded = match exclude.and_then(|scope| self.aside.of(scope)) {
             Some(_) if self.corpus.is_none() => {
@@ -166,13 +218,27 @@ impl TextIndex {
         // index's live documents, less the excluded scope's, less the
         // superseded ones as this same searcher holds them (those of the
         // excluded scope are out already), plus the pending ones.
+        // Those replaced are taken from wherever they are counted: out of
+        // the index's unless superseded there already, and out of the read.
         let mut removed = Corpus::default();
         if let (Some(_), Superseded::Nodes(nodes)) = (&self.corpus, &pending.superseded) {
-            for node_id in nodes {
+            let replaced = pending
+                .replaced
+                .iter()
+                .filter(|id| nodes.binary_search(id).is_err());
+            for node_id in nodes.iter().chain(replaced) {
                 meter.work(1)?;
-                if let Some((Some(tokens), scope)) = self.live_tokens(&searcher, *node_id)?
+                if let Some((Some(tokens), scope)) = self.fields.live_tokens(searcher, *node_id)?
                     && Some(scope) != exclude.filter(|s| *s != Scope::Shared)
                 {
+                    removed.add(&tokens);
+                }
+            }
+        }
+        if let Some(read) = &pending.read.segment {
+            for node_id in pending.replaced.iter() {
+                meter.work(1)?;
+                if let Some((Some(tokens), _)) = self.fields.live_tokens(read, *node_id)? {
                     removed.add(&tokens);
                 }
             }
@@ -180,13 +246,13 @@ impl TextIndex {
         let base = match (&pending.superseded, &self.corpus) {
             (Superseded::All, _) => Base::Nothing,
             (_, Some(corpus)) => Base::Exact(corpus),
-            (_, None) => Base::Index(&searcher),
+            (_, None) => Base::Index(searcher),
         };
         let statistics = CorpusStatistics {
             base,
-            searcher: &searcher,
-            body: self.body_field,
-            added: &pending.added,
+            searcher,
+            body: self.fields.body,
+            added: [&pending.read.added, &pending.replacement.added],
             removed: &removed,
             excluded: match pending.superseded {
                 // Nothing of the index is counted.
@@ -201,9 +267,24 @@ impl TextIndex {
         let unscored = |query: Box<dyn Query>| -> Box<dyn Query> {
             Box::new(tantivy::query::ConstScoreQuery::new(query, 0.0))
         };
+        let without = |nodes: &[u64]| -> Option<(Occur, Box<dyn Query>)> {
+            let terms = nodes
+                .iter()
+                .map(|id| Term::from_field_u64(self.fields.node_id, *id));
+            (!nodes.is_empty())
+                .then(|| (Occur::MustNot, unscored(Box::new(TermSetQuery::new(terms)))))
+        };
+        let current = |left_out: Vec<(Occur, Box<dyn Query>)>| -> Box<dyn Query> {
+            if left_out.is_empty() {
+                return query.box_clone();
+            }
+            let mut clauses = vec![(Occur::Must, query.box_clone())];
+            clauses.extend(left_out);
+            Box::new(BooleanQuery::new(clauses))
+        };
         let mut left_out: Vec<(Occur, Box<dyn Query>)> = Vec::new();
         if let Some(scope) = exclude.filter(|s| *s != Scope::Shared) {
-            let term = self.scope_term(scope);
+            let term = self.fields.scope_term(scope);
             left_out.push((
                 Occur::MustNot,
                 unscored(Box::new(tantivy::query::TermQuery::new(
@@ -212,27 +293,25 @@ impl TextIndex {
                 ))),
             ));
         }
-        if let Superseded::Nodes(nodes) = &pending.superseded {
-            let terms = nodes
-                .iter()
-                .map(|id| Term::from_field_u64(self.node_id_field, *id));
-            left_out.push((Occur::MustNot, unscored(Box::new(TermSetQuery::new(terms)))));
-        }
         let mut hits = match &pending.superseded {
             Superseded::All => Vec::new(),
-            _ if left_out.is_empty() => {
-                self.hits(&searcher, query, matches, &statistics, highlight, meter)?
-            }
-            _ => {
-                let mut clauses = vec![(Occur::Must, query.box_clone())];
-                clauses.extend(left_out);
-                let current = BooleanQuery::new(clauses);
-                self.hits(&searcher, &current, matches, &statistics, highlight, meter)?
+            Superseded::Nodes(nodes) => {
+                left_out.extend(without(nodes));
+                left_out.extend(without(&pending.replaced));
+                let current = current(left_out);
+                self.hits(searcher, &*current, matches, &statistics, highlight, meter)?
             }
         };
-        if let Some(segment) = &pending.segment {
-            hits.extend(self.hits(segment, query, matches, &statistics, highlight, meter)?);
-            hits.sort_by(|a, b| b.score.total_cmp(&a.score).then(a.node_id.cmp(&b.node_id)));
+        if let Some(read) = &pending.read.segment {
+            let current = current(without(&pending.replaced).into_iter().collect());
+            hits.extend(self.hits(read, &*current, matches, &statistics, highlight, meter)?);
+        }
+        if let Some(own) = &pending.replacement.segment {
+            hits.extend(self.hits(own, query, matches, &statistics, highlight, meter)?);
+        }
+        if pending.read.segment.is_some() || pending.replacement.segment.is_some() {
+            // Each side holds its own best, so the best of all are here.
+            hits.sort_by(|a, b| best_first((a.score, a.node_id), (b.score, b.node_id)));
             if let Matches::Top(n) = matches {
                 hits.truncate(n);
             }
@@ -254,63 +333,63 @@ impl TextIndex {
     where
         TextSearchError: From<M::Stop>,
     {
-        let found = match matches {
-            Matches::Top(0) => return Ok(Vec::new()),
-            // Bounded by `n`, and block-max pruned inside the library.
-            Matches::Top(n) => searcher.search_with_statistics_provider(
-                query,
-                &TopDocs::with_limit(n).order_by_score(),
-                statistics,
-            )?,
-            Matches::All => all_matches(searcher, query, statistics, meter)?,
-        };
-        // A document is read for its node id; it is kept only for the
-        // snippet, whose generation reads it again.
-        let keep_documents = highlight != Highlight::Off;
-        meter.scratch(
-            (found.len() * core::mem::size_of::<(Score, u64, Option<TantivyDocument>)>()) as u64,
-        )?;
-        let mut docs = Vec::with_capacity(found.len());
-        for (score, address) in found {
-            meter.work(1)?;
-            let doc: TantivyDocument = searcher.doc(address)?;
-            if let Some(node_id) = doc.get_first(self.node_id_field).and_then(|v| v.as_u64()) {
-                if keep_documents {
-                    meter.scratch(document_bytes(&doc))?;
-                    docs.push((score, node_id, Some(doc)));
-                } else {
-                    docs.push((score, node_id, None));
-                }
-            }
+        let found = self
+            .fields
+            .ranked_view(searcher, statistics, None)
+            .matches(query, matches, meter)?;
+        meter.scratch((found.len() * core::mem::size_of::<HighlightedResult>()) as u64)?;
+        let mut hits: Vec<HighlightedResult> = found
+            .iter()
+            .map(|hit| HighlightedResult {
+                node_id: hit.node_id,
+                score: hit.score,
+                snippet_html: String::new(),
+            })
+            .collect();
+        if highlight == Highlight::Off {
+            return Ok(hits);
         }
-        let snippet_gen = match highlight {
-            Highlight::Off => None,
-            Highlight::Query => Some(SnippetGenerator::create(searcher, query, self.body_field)?),
+        // Only the matches kept are read, for their snippets.
+        meter.scratch((found.len() * core::mem::size_of::<TantivyDocument>()) as u64)?;
+        let mut docs = Vec::with_capacity(found.len());
+        for hit in &found {
+            meter.work(1)?;
+            let doc: TantivyDocument = searcher.doc(hit.address)?;
+            meter.scratch(document_bytes(&doc))?;
+            docs.push(doc);
+        }
+        let generator = match highlight {
             Highlight::NearWords(text) => {
-                let near = self.near_words(
-                    searcher,
-                    text,
-                    docs.iter().filter_map(|(_, _, doc)| doc.as_ref()),
-                );
-                Some(SnippetGenerator::create(searcher, &near, self.body_field)?)
+                let near = self.fields.near_words(searcher, text, docs.iter());
+                SnippetGenerator::create(searcher, &near, self.fields.body)?
             }
+            _ => SnippetGenerator::create(searcher, query, self.fields.body)?,
         };
-        let mut hits = Vec::with_capacity(docs.len());
-        for (score, node_id, doc) in docs {
-            let snippet_html = match (&snippet_gen, &doc) {
-                (Some(generator), Some(doc)) => {
-                    meter.work(1)?;
-                    generator.snippet_from_doc(doc).to_html()
-                }
-                _ => String::new(),
-            };
-            hits.push(HighlightedResult {
-                node_id,
-                score,
-                snippet_html,
-            });
+        for (hit, doc) in hits.iter_mut().zip(&docs) {
+            meter.work(1)?;
+            hit.snippet_html = generator.snippet_from_doc(doc).to_html();
         }
         Ok(hits)
+    }
+}
+
+impl ReadFields {
+    /// The documents of `searcher`, one of the index's or of its pending
+    /// segments, scored with `statistics`, without those born after
+    /// `born_by`.
+    pub(super) fn ranked_view<'a>(
+        &self,
+        searcher: &'a Searcher,
+        statistics: &'a dyn Bm25StatisticsProvider,
+        born_by: Option<u64>,
+    ) -> RankedView<'a> {
+        RankedView {
+            searcher,
+            statistics,
+            node_id: self.node_id,
+            body: self.body,
+            born_by,
+        }
     }
 
     /// A query of the words in `docs`, as the body's analyzer reads them,
@@ -328,9 +407,9 @@ impl TextIndex {
             .map(str::to_lowercase)
             .collect();
         let mut near = std::collections::BTreeSet::new();
-        if let Ok(mut analyzer) = searcher.index().tokenizer_for_field(self.body_field) {
+        if let Ok(mut analyzer) = searcher.index().tokenizer_for_field(self.body) {
             for doc in docs {
-                for value in doc.get_all(self.body_field) {
+                for value in doc.get_all(self.body) {
                     let Some(body) = value.as_str() else { continue };
                     let mut stream = analyzer.token_stream(body);
                     while let Some(token) = stream.next() {
@@ -344,7 +423,7 @@ impl TextIndex {
         BooleanQuery::new(
             near.into_iter()
                 .map(|word| {
-                    let term = Term::from_field_text(self.body_field, &word);
+                    let term = Term::from_field_text(self.body, &word);
                     let query: Box<dyn Query> = Box::new(tantivy::query::TermQuery::new(
                         term,
                         tantivy::schema::IndexRecordOption::Basic,
@@ -408,13 +487,18 @@ struct CorpusStatistics<'a> {
     /// The index's searcher, for fields other than the body.
     searcher: &'a Searcher,
     body: Field,
-    added: &'a Corpus,
+    /// The documents read and those replacing some of them.
+    added: [&'a Corpus; 2],
     removed: &'a Corpus,
     /// The documents of the scope the search leaves out, counted apart.
     excluded: Option<&'a Corpus>,
 }
 
 impl CorpusStatistics<'_> {
+    fn added(&self, count: impl Fn(&Corpus) -> u64) -> u64 {
+        self.added.into_iter().map(count).sum()
+    }
+
     fn combine(&self, base: u64, added: u64, removed: u64) -> tantivy::Result<u64> {
         CorpusChange::apply(base, added, removed).ok_or_else(|| {
             tantivy::TantivyError::InternalError(
@@ -437,7 +521,8 @@ impl Bm25StatisticsProvider for CorpusStatistics<'_> {
             Base::Nothing => 0,
         };
         let excluded = self.excluded.map_or(0, |c| c.tokens);
-        self.combine(base, self.added.tokens, self.removed.tokens + excluded)
+        let added = self.added(|corpus| corpus.tokens);
+        self.combine(base, added, self.removed.tokens + excluded)
     }
 
     fn total_num_docs(&self) -> tantivy::Result<u64> {
@@ -447,7 +532,8 @@ impl Bm25StatisticsProvider for CorpusStatistics<'_> {
             Base::Nothing => 0,
         };
         let excluded = self.excluded.map_or(0, |c| c.docs);
-        self.combine(base, self.added.docs, self.removed.docs + excluded)
+        let added = self.added(|corpus| corpus.docs);
+        self.combine(base, added, self.removed.docs + excluded)
     }
 
     fn doc_freq(&self, term: &Term) -> tantivy::Result<u64> {
@@ -458,64 +544,15 @@ impl Bm25StatisticsProvider for CorpusStatistics<'_> {
         let Some(text) = value.as_str() else {
             return self.searcher.doc_freq(term);
         };
-        let count = |corpus: &Corpus| corpus.df.get(text).copied().unwrap_or(0);
+        let count = |corpus: &Corpus| corpus.df.count(text);
         let base = match self.base {
             Base::Exact(corpus) => count(corpus),
             Base::Index(searcher) => searcher.doc_freq(term)?,
             Base::Nothing => 0,
         };
         let excluded = self.excluded.map_or(0, count);
-        self.combine(base, count(self.added), count(self.removed) + excluded)
+        self.combine(base, self.added(count), count(self.removed) + excluded)
     }
-}
-
-/// Every match of `query` in `searcher` with its score, best first (ties in
-/// segment and document order), scored with `statistics`.
-///
-/// The segments' scorers are walked here rather than through a collector,
-/// whose callback cannot stop the walk: every document the scorer visits is
-/// reported to `meter`, so a query's deadline or cancellation stops it
-/// inside a segment, and the list of matches is charged as it grows.
-fn all_matches<M: Meter>(
-    searcher: &Searcher,
-    query: &dyn Query,
-    statistics: &dyn Bm25StatisticsProvider,
-    meter: &mut M,
-) -> Result<Vec<(Score, DocAddress)>, TextSearchError>
-where
-    TextSearchError: From<M::Stop>,
-{
-    let weight = query.weight(EnableScoring::enabled_from_statistics_provider(
-        statistics, searcher,
-    ))?;
-    let mut found: Vec<(Score, DocAddress)> = Vec::new();
-    for (ordinal, reader) in searcher.segment_readers().iter().enumerate() {
-        // A scorer over a term range or an automaton (prefix, fuzzy) holds a
-        // bitset of the whole segment while it runs.
-        meter.scratch(u64::from(reader.max_doc()).div_ceil(8))?;
-        let segment = SegmentOrdinal::try_from(ordinal).map_err(|_| {
-            TextSearchError::IndexCorrupted(format!("segment ordinal {ordinal} out of range"))
-        })?;
-        let alive = reader.alive_bitset();
-        let mut scorer = weight.scorer(reader, 1.0)?;
-        let mut doc: DocId = scorer.doc();
-        while doc != TERMINATED {
-            meter.work(1)?;
-            if alive.is_none_or(|alive| alive.is_alive(doc)) {
-                if found.len() == found.capacity() {
-                    // The list doubles; the growth is charged before it is
-                    // made.
-                    let more = found.capacity().max(64);
-                    meter.scratch((more * core::mem::size_of::<(Score, DocAddress)>()) as u64)?;
-                    found.reserve_exact(more);
-                }
-                found.push((scorer.score(), DocAddress::new(segment, doc)));
-            }
-            doc = scorer.advance();
-        }
-    }
-    found.sort_by(|a, b| b.0.total_cmp(&a.0));
-    Ok(found)
 }
 
 /// What a stored document holds, for the scratch a search keeps it in.

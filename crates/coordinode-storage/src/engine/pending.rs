@@ -951,7 +951,7 @@ impl PendingCommits {
                 |table| {
                     table.wakers.remove(&wait);
                 },
-                deadline,
+                Some(deadline),
                 stop,
             );
             #[cfg(test)]

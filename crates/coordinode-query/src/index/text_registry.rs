@@ -8,24 +8,27 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, LockResult, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
-use coordinode_core::budget::{BudgetStop, Meter};
+use coordinode_core::budget::BudgetStop;
 use coordinode_core::graph::intern::FieldInterner;
 use coordinode_core::graph::node::{NodeId, NodeRecord, decode_node_key, decode_temporal_node_key};
-use coordinode_modality::{LocalNodeStore, NodeStore as _};
-use coordinode_search::tantivy::multi_lang::{
-    MultiLangConfig, MultiLanguageTextIndex, TextRequest,
-};
-use coordinode_search::tantivy::pending::Matches;
+use coordinode_modality::{LocalNodeStore, NodeStore as _, StoreError};
+use coordinode_search::tantivy::multi_lang::{MultiLangConfig, MultiLanguageTextIndex};
 use coordinode_search::tantivy::validity::Validity;
-use coordinode_search::tantivy::{HighlightedResult, Scope, TextSearchError, TextSearchResult};
+use coordinode_search::tantivy::{Scope, TextSearchError, TextSearchResult};
 use coordinode_storage::engine::transaction::Transaction;
+use coordinode_storage::error::StorageError;
 
-use super::coverage::{IndexCoverage, IndexDelta};
+use super::coverage::IndexCoverage;
 use super::definition::{IndexDefinition, TextIndexConfig};
 use super::selection::Held;
 use crate::executor::temporal_read::{TimelineFields, state_span};
+
+mod read_memory;
+mod search;
+
+pub use search::{TextTarget, TextView};
 
 /// Key for text index lookup: (label, property).
 type TextIndexKey = (String, String);
@@ -37,14 +40,16 @@ pub type Judged = (
     Option<Option<crate::index::membership::LabelCarriers>>,
 );
 
-/// Why a search of a text index ([`TextIndexRegistry::find`]) did not answer.
+/// Why a search of a text index ([`TextView::find`]) did not answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FindError {
     /// The query's budget stopped it.
     Budget(BudgetStop),
     /// The index cannot answer yet: its reader is behind its last commit
-    /// until the worker maintaining it catches it up, or whether that commit
-    /// landed is unknown until the index is opened again. Nothing older is
+    /// until the worker maintaining it catches it up, whether that commit
+    /// landed is unknown until the index is opened again, it follows a
+    /// change of what a type implies, or it was being built again when a
+    /// statement took the other indexes it searches. Nothing older is
     /// answered meanwhile.
     NotReady {
         /// The indexed label.
@@ -74,6 +79,30 @@ impl core::fmt::Display for FindError {
 
 impl std::error::Error for FindError {}
 
+impl From<BudgetStop> for FindError {
+    fn from(stop: BudgetStop) -> Self {
+        Self::Budget(stop)
+    }
+}
+
+impl From<StoreError> for FindError {
+    fn from(e: StoreError) -> Self {
+        match e {
+            // The query's own budget, whichever layer spent it.
+            StoreError::Budget(stop) | StoreError::Storage(StorageError::Budget(stop)) => {
+                Self::Budget(stop)
+            }
+            other => Self::Failed(format!("read the nodes of a text search: {other}")),
+        }
+    }
+}
+
+impl From<StorageError> for FindError {
+    fn from(e: StorageError) -> Self {
+        StoreError::from(e).into()
+    }
+}
+
 /// One installed text index with the interpretations its documents hold:
 /// both change under one lock, and a step on an index dropped or replaced
 /// since changes that installation alone, never the one registered after.
@@ -86,7 +115,57 @@ struct Installed {
 }
 
 /// Thread-safe handle to one installed text index.
-type TextHandle = Arc<RwLock<Installed>>;
+type TextHandle = Arc<InstalledSlot>;
+
+/// An installed text index under its lock, with what a reader wants to know
+/// before it waits for that lock.
+struct InstalledSlot {
+    installed: RwLock<Installed>,
+    /// How many builds hold the lock, or wait for it, to read the whole
+    /// store under it. Every other holder is brief.
+    rebuilds: core::sync::atomic::AtomicUsize,
+}
+
+impl InstalledSlot {
+    fn new(installed: Installed) -> Self {
+        Self {
+            installed: RwLock::new(installed),
+            rebuilds: core::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    fn read(&self) -> LockResult<RwLockReadGuard<'_, Installed>> {
+        self.installed.read()
+    }
+
+    fn write(&self) -> LockResult<RwLockWriteGuard<'_, Installed>> {
+        self.installed.write()
+    }
+
+    /// Whether a build holds the index, or is about to, for as long as it
+    /// reads the store.
+    fn being_rebuilt(&self) -> bool {
+        self.rebuilds.load(core::sync::atomic::Ordering::Acquire) > 0
+    }
+
+    /// Tell readers of a build until the guard is dropped.
+    fn rebuild(&self) -> Rebuild<'_> {
+        self.rebuilds
+            .fetch_add(1, core::sync::atomic::Ordering::AcqRel);
+        Rebuild(self)
+    }
+}
+
+/// One build under way, see [`InstalledSlot::rebuild`].
+struct Rebuild<'a>(&'a InstalledSlot);
+
+impl Drop for Rebuild<'_> {
+    fn drop(&mut self) {
+        self.0
+            .rebuilds
+            .fetch_sub(1, core::sync::atomic::Ordering::AcqRel);
+    }
+}
 
 /// Registry of active tantivy text indexes.
 ///
@@ -197,7 +276,7 @@ impl<'a> TextSource<'a> {
     }
 
     /// `record`'s text and its scope, when an interpretation holds it.
-    fn text(&self, record: &NodeRecord) -> (Option<String>, Scope) {
+    fn text<'r>(&self, record: &'r NodeRecord) -> (Option<&'r str>, Scope) {
         // The index covers every node carrying its label.
         let Some(scope) = self.scope(record) else {
             return (None, Scope::Shared);
@@ -205,9 +284,22 @@ impl<'a> TextSource<'a> {
         let text = self
             .field_id
             .and_then(|field| record.props.get(&field))
-            .and_then(|value| value.as_str())
-            .map(str::to_string);
+            .and_then(|value| value.as_str());
         (text, scope)
+    }
+
+    /// The text of the node stored as `rows` at valid-time instant `at`, as
+    /// [`Self::at`] has it, where the rows hold it.
+    fn text_at<'r>(&self, rows: &'r NodeRows, at: i64) -> Option<&'r str> {
+        let record = match rows {
+            NodeRows::Plain(record) => record.as_ref(),
+            NodeRows::Timeline(versions) => {
+                let versions = versions.iter().map(|(from, record)| (*from, record));
+                let state = state_span(versions, at, self.timeline).state;
+                state.positive().map(|(_, record)| record)
+            }
+        };
+        record.and_then(|record| self.text(record).0)
     }
 
     /// What the index holds for `node_id`, stored as `rows`, at valid-time
@@ -221,7 +313,7 @@ impl<'a> TextSource<'a> {
                     .map_or((None, Scope::Shared), |r| self.text(r));
                 NodeText {
                     node_id,
-                    text,
+                    text: text.map(str::to_string),
                     validity: Validity::ALWAYS,
                     scope,
                 }
@@ -243,7 +335,7 @@ impl<'a> TextSource<'a> {
                     .map_or((None, Scope::Shared), |(_, r)| self.text(r));
                 NodeText {
                     node_id,
-                    text,
+                    text: text.map(str::to_string),
                     validity: if ours {
                         Validity {
                             from: span.from,
@@ -259,7 +351,9 @@ impl<'a> TextSource<'a> {
     }
 }
 
-/// The rows of `ids` (sorted) as `read` sees them, its own writes included.
+/// The rows of `ids` (sorted) as `read` sees them, its own writes included,
+/// for the worker maintaining the indexes: a query reads them one node at a
+/// time against its budget instead.
 ///
 /// # Errors
 ///
@@ -294,65 +388,58 @@ pub fn read_nodes(
     Ok(out)
 }
 
-/// The visitor of [`NodeGrouper`]: a node and its rows.
-type NodeVisit<'v> = dyn FnMut(NodeId, NodeRows) -> Result<(), String> + 'v;
+/// A temporal node's versions, each with the instant it is valid from.
+type Versions = Vec<(i64, NodeRecord)>;
+
+/// The visitor of [`NodeGrouper`]: what the reader holds for the rows, a node
+/// and its rows.
+type NodeVisit<'v, H, E> = dyn FnMut(&mut H, NodeId, NodeRows) -> Result<(), E> + 'v;
 
 /// Turns the node rows of a shard, in key order, into nodes with their rows:
 /// a temporal node's versions sort together under its id, so they are
-/// gathered and handed over whole when the next node's row comes.
+/// gathered and handed over whole when the next node's row comes. A node is
+/// visited before a row of the next one is decoded, so what a reader holds
+/// for decoded rows, such as their charge, is of one node at a time.
 #[derive(Default)]
 struct NodeGrouper {
-    timeline: Option<(NodeId, Vec<(i64, NodeRecord)>)>,
+    /// A temporal node and its versions read so far.
+    timeline: Option<(NodeId, Versions)>,
 }
 
 impl NodeGrouper {
-    fn push(&mut self, key: &[u8], value: &[u8], visit: &mut NodeVisit<'_>) -> Result<(), String> {
-        let decode = |value: &[u8]| {
-            NodeRecord::from_msgpack(value).map_err(|e| format!("decode a node record: {e}"))
-        };
-        if let Some((_, id, valid_from)) = decode_temporal_node_key(key) {
-            let record = decode(value)?;
-            match &mut self.timeline {
-                Some((of, versions)) if *of == id => versions.push((valid_from, record)),
-                _ => {
-                    if let Some((of, versions)) =
-                        self.timeline.replace((id, vec![(valid_from, record)]))
-                    {
-                        visit(of, NodeRows::Timeline(versions))?;
-                    }
-                }
+    /// Take the next row. `decode` is given the versions the record joins, a
+    /// plain node's none: a reader that charges their list makes the room in
+    /// it there.
+    fn push<H, E>(
+        &mut self,
+        held: &mut H,
+        (key, value): (&[u8], &[u8]),
+        mut decode: impl FnMut(&mut H, &[u8], Option<&mut Versions>) -> Result<NodeRecord, E>,
+        visit: &mut NodeVisit<'_, H, E>,
+    ) -> Result<(), E> {
+        let Some((_, id, valid_from)) = decode_temporal_node_key(key) else {
+            self.flush(held, visit)?;
+            if let Some((_, id)) = decode_node_key(key) {
+                let record = decode(held, value, None)?;
+                visit(held, id, NodeRows::Plain(Some(record)))?;
             }
             return Ok(());
+        };
+        if self.timeline.as_ref().is_some_and(|(node, _)| *node != id) {
+            self.flush(held, visit)?;
         }
-        self.flush(visit)?;
-        if let Some((_, id)) = decode_node_key(key) {
-            visit(id, NodeRows::Plain(Some(decode(value)?)))?;
-        }
+        let (_, versions) = self.timeline.get_or_insert_with(|| (id, Vec::new()));
+        let record = decode(held, value, Some(&mut *versions))?;
+        versions.push((valid_from, record));
         Ok(())
     }
 
-    fn flush(&mut self, visit: &mut NodeVisit<'_>) -> Result<(), String> {
+    fn flush<H, E>(&mut self, held: &mut H, visit: &mut NodeVisit<'_, H, E>) -> Result<(), E> {
         match self.timeline.take() {
-            Some((of, versions)) => visit(of, NodeRows::Timeline(versions)),
+            Some((node, versions)) => visit(held, node, NodeRows::Timeline(versions)),
             None => Ok(()),
         }
     }
-}
-
-/// Every node of `shard_id` with its rows, in id order, as `read` sees them.
-fn for_each_node_read(
-    read: &Transaction<'_>,
-    shard_id: u16,
-    visit: &mut NodeVisit<'_>,
-) -> Result<(), String> {
-    let rows = LocalNodeStore
-        .shard_rows(read, shard_id)
-        .map_err(|e| format!("scan the node rows: {e}"))?;
-    let mut grouper = NodeGrouper::default();
-    for (key, value) in &rows {
-        grouper.push(key, value, visit)?;
-    }
-    grouper.flush(visit)
 }
 
 /// The visitor of [`for_each_rows_batch`]: one batch of nodes with their rows.
@@ -371,7 +458,7 @@ pub fn for_each_rows_batch(
     visit: &mut RowsVisit<'_>,
 ) -> Result<(), String> {
     let mut pending: Vec<(NodeId, NodeRows)> = Vec::with_capacity(batch);
-    for_each_node_latest(engine, shard_id, &mut |id, rows| {
+    for_each_node_latest(engine, shard_id, &mut |(), id, rows| {
         pending.push((id, rows));
         if pending.len() >= batch {
             visit(&pending)?;
@@ -390,13 +477,16 @@ pub fn for_each_rows_batch(
 fn for_each_node_latest(
     engine: &coordinode_storage::engine::core::StorageEngine,
     shard_id: u16,
-    visit: &mut NodeVisit<'_>,
+    visit: &mut NodeVisit<'_, (), String>,
 ) -> Result<(), String> {
+    let decode = |(): &mut (), value: &[u8], _: Option<&mut Versions>| {
+        NodeRecord::from_msgpack(value).map_err(|e| format!("decode a node record: {e}"))
+    };
     let mut grouper = NodeGrouper::default();
     let mut failure = None;
     LocalNodeStore
         .for_each_row_in_shard(engine, shard_id, &mut |key, value| {
-            Ok(match grouper.push(key, value, visit) {
+            Ok(match grouper.push(&mut (), (key, value), decode, visit) {
                 Ok(()) => std::ops::ControlFlow::Continue(()),
                 Err(e) => {
                     failure = Some(e);
@@ -408,7 +498,36 @@ fn for_each_node_latest(
     if let Some(e) = failure {
         return Err(e);
     }
-    grouper.flush(visit)
+    grouper.flush(&mut (), visit)
+}
+
+/// The property whose index a search is about to lock, and the step a test
+/// runs there once: the caller has chosen its view, and what lands now is
+/// after it.
+#[cfg(any(test, feature = "test-hooks"))]
+pub type SearchHook = (String, Box<dyn FnOnce() + Send>);
+
+/// The step [`SearchHook`] names, taken by the next search of its property.
+#[cfg(any(test, feature = "test-hooks"))]
+pub static BEFORE_SEARCH: parking_lot::Mutex<Option<SearchHook>> = parking_lot::Mutex::new(None);
+
+/// The step [`SearchHook`] names, taken by the next search of its property
+/// once it has taken its indexes and chosen the nodes it reads from the
+/// store, before it reads them.
+#[cfg(any(test, feature = "test-hooks"))]
+pub static BEFORE_READ: parking_lot::Mutex<Option<SearchHook>> = parking_lot::Mutex::new(None);
+
+/// Test hook: a step run once when a view that has the property's index is
+/// about to read the nodes its transaction wrote since it was taken.
+#[cfg(any(test, feature = "test-hooks"))]
+pub static BEFORE_OWN_READ: parking_lot::Mutex<Option<SearchHook>> = parking_lot::Mutex::new(None);
+
+#[cfg(any(test, feature = "test-hooks"))]
+fn run_hook(hook: &parking_lot::Mutex<Option<SearchHook>>, property: &str) {
+    let hook = hook.lock().take_if(|(of, _)| of == property);
+    if let Some((_, step)) = hook {
+        step();
+    }
 }
 
 impl TextIndexRegistry {
@@ -487,145 +606,6 @@ impl TextIndexRegistry {
     /// worker maintains them.
     pub fn coverage(&self) -> Option<Arc<IndexCoverage>> {
         self.coverage.read().ok().and_then(|r| r.clone())
-    }
-
-    /// Search the index of `(label, property)` on `shard_id` as `read` sees
-    /// the store at valid-time instant `at`: the index, and in place of its
-    /// documents of the nodes written since its position, of `also` (the
-    /// reading transaction's uncommitted writes, or the nodes written after a
-    /// named read timestamp) and of the nodes whose held state does not hold
-    /// at `at`, their documents as `read` sees them at `at`. `Ok(None)` when
-    /// there is no such index.
-    ///
-    /// The index stays read-locked from choosing those nodes to the end of
-    /// the search, so the documents and statistics it answers with are the
-    /// ones the choice was made against. The nodes read and the documents
-    /// scored are reported to `meter`, which can stop the search.
-    ///
-    /// `carriers` are the label's carriers as `read` sees the catalog: the
-    /// index answers with that interpretation, leaving another's documents
-    /// out, or reads every node itself when it does not hold it (see
-    /// [`crate::index::selection::answer`]).
-    ///
-    /// # Errors
-    ///
-    /// [`FindError::Budget`] when `meter` stopped it, [`FindError::Failed`]
-    /// when the nodes could not be read or the query not run.
-    #[allow(clippy::too_many_arguments)]
-    pub fn find<M: Meter>(
-        &self,
-        label: &str,
-        property: &str,
-        carriers: Option<&crate::index::membership::LabelCarriers>,
-        read: &Transaction<'_>,
-        shard_id: u16,
-        interner: &FieldInterner,
-        also: IndexDelta,
-        at: i64,
-        request: TextRequest<'_>,
-        matches: Matches,
-        meter: &mut M,
-    ) -> Result<Option<Vec<HighlightedResult>>, FindError>
-    where
-        TextSearchError: From<M::Stop>,
-    {
-        use crate::index::selection::{Answer, answer};
-        let Some(handle) = self.get(label, property) else {
-            return Ok(None);
-        };
-        let failed = |e: &dyn std::fmt::Display| {
-            FindError::Failed(format!("text index :{label}({property}): {e}"))
-        };
-        let searched = |e: TextSearchError| match e {
-            TextSearchError::Budget(stop) => FindError::Budget(stop),
-            TextSearchError::ReaderBehind | TextSearchError::CommitUnknown(_) => {
-                FindError::NotReady {
-                    label: label.to_owned(),
-                    property: property.to_owned(),
-                    reason: e.to_string(),
-                }
-            }
-            other => failed(&other),
-        };
-        let installed = handle.read().map_err(|_| failed(&"lock poisoned"))?;
-        // Read under the index's lock, which every change of what it holds
-        // takes too: the documents and the interpretations they hold agree.
-        let index = &installed.index;
-        let (exclude, held) = match answer(carriers, &installed.held) {
-            Answer::Whole => (None, true),
-            Answer::Without(scope) => (Some(scope), true),
-            Answer::Preparing => {
-                return Err(FindError::NotReady {
-                    label: label.to_owned(),
-                    property: property.to_owned(),
-                    reason: "the index is still following a change of what a type implies"
-                        .to_owned(),
-                });
-            }
-            Answer::Unable => (None, false),
-        };
-        let delta = if held {
-            match self.coverage() {
-                Some(coverage) => coverage.delta(shard_id),
-                None => IndexDelta::Nodes(Default::default()),
-            }
-            .union(also)
-            .with_nodes(index.outside(at).into_iter().map(NodeId::from_raw))
-        } else {
-            // The index does not hold this view's interpretation: every node
-            // is read in its place.
-            IndexDelta::Unknown
-        };
-        let source = TextSource::new(interner, carriers, property);
-        let mut texts: Vec<(NodeId, String)> = Vec::new();
-        let superseded = match &delta {
-            IndexDelta::Nodes(nodes) if nodes.is_empty() => Some(Vec::new()),
-            IndexDelta::Nodes(nodes) => {
-                let mut ids: Vec<NodeId> = nodes.iter().copied().collect();
-                ids.sort_unstable();
-                meter
-                    .work(ids.len() as u64)
-                    .map_err(|stop| searched(stop.into()))?;
-                for (id, rows) in read_nodes(read, shard_id, &ids).map_err(|e| failed(&e))? {
-                    if let Some(text) = source.at(id, &rows, at).text {
-                        meter
-                            .scratch(text.len() as u64)
-                            .map_err(|stop| searched(stop.into()))?;
-                        texts.push((id, text));
-                    }
-                }
-                Some(ids.iter().map(|id| id.as_raw()).collect::<Vec<u64>>())
-            }
-            IndexDelta::Unknown => {
-                // Every node of the shard is read; a stop ends the walk and
-                // is reported below.
-                let mut stopped = None;
-                for_each_node_read(read, shard_id, &mut |id, rows| {
-                    if let Err(stop) = meter.work(1) {
-                        stopped = Some(searched(stop.into()));
-                        return Err("stopped by the query budget".to_string());
-                    }
-                    if let Some(text) = source.at(id, &rows, at).text {
-                        if let Err(stop) = meter.scratch(text.len() as u64) {
-                            stopped = Some(searched(stop.into()));
-                            return Err("stopped by the query budget".to_string());
-                        }
-                        texts.push((id, text));
-                    }
-                    Ok(())
-                })
-                .map_err(|e| stopped.take().unwrap_or_else(|| failed(&e)))?;
-                None
-            }
-        };
-        let documents = single_property_documents(property, &texts);
-        let pending = index
-            .pending(superseded.as_deref(), &documents)
-            .map_err(searched)?;
-        index
-            .find(request, matches, &pending, exclude, meter)
-            .map(Some)
-            .map_err(searched)
     }
 
     /// The earliest instant at which some held state of a temporal node
@@ -875,6 +855,8 @@ impl TextIndexRegistry {
         property: &str,
         scan: impl FnOnce() -> Result<(Vec<NodeText>, Held), String>,
     ) -> Result<usize, String> {
+        let handle = self.get(label, property);
+        let _under_way = handle.as_deref().map(InstalledSlot::rebuild);
         let rebuilt = self.with_index_revised(label, property, (None, true), |idx, held| {
             let (scanned, interpretation) = scan().map_err(TextSearchError::IndexCorrupted)?;
             let (documents, _) = split_changes(property, &scanned);
@@ -1002,7 +984,7 @@ impl TextIndexRegistry {
                 revision: self.next_revision(),
             };
             if let Ok(mut indexes) = self.indexes.write() {
-                indexes.insert(key, Arc::new(RwLock::new(installed)));
+                indexes.insert(key, Arc::new(InstalledSlot::new(installed)));
             }
         }
 
@@ -1169,7 +1151,7 @@ fn stored_texts_with(
     at: i64,
 ) -> Result<Vec<NodeText>, String> {
     let mut texts = Vec::new();
-    for_each_node_latest(engine, shard_id, &mut |id, rows| {
+    for_each_node_latest(engine, shard_id, &mut |(), id, rows| {
         let held = source.at(id, &rows, at);
         if held.text.is_some() || held.validity != Validity::ALWAYS {
             texts.push(held);
@@ -1203,22 +1185,6 @@ fn split_changes(property: &str, changes: &[NodeText]) -> DocumentChanges {
     (upserts, removals)
 }
 
-/// `(node, text)` pairs as the per-node property maps the index takes, so
-/// each is tokenized by the property's analyzer.
-fn single_property_documents(
-    property: &str,
-    texts: &[(NodeId, String)],
-) -> Vec<(u64, HashMap<String, String>)> {
-    texts
-        .iter()
-        .map(|(id, text)| {
-            let mut props = HashMap::with_capacity(1);
-            props.insert(property.to_string(), text.clone());
-            (id.as_raw(), props)
-        })
-        .collect()
-}
-
 impl Default for TextIndexRegistry {
     fn default() -> Self {
         Self::new(std::env::temp_dir().join("coordinode_text_indexes"))
@@ -1226,5 +1192,5 @@ impl Default for TextIndexRegistry {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests;

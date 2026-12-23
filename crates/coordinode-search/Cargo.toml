@@ -26,6 +26,7 @@ coordinode-core = { workspace = true }
 coordinode-storage = { workspace = true }
 tantivy = { workspace = true }
 frostem = { workspace = true }
+parking_lot = { workspace = true }
 whatlang = { workspace = true }
 serde = { workspace = true }
 thiserror = { workspace = true }
@@ -46,6 +47,9 @@ coordinode-workspace-hack = { version = "0.1", path = "../coordinode-workspace-h
 
 [dev-dependencies]
 tempfile = { workspace = true }
+# Compares what making documents allocates with what it is charged.
+coordinode-test-fixtures = { workspace = true }
+tracking-allocator = { version = "0.4", default-features = false }
 
 [lints]
 workspace = true

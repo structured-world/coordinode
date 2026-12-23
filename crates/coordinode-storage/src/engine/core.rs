@@ -77,6 +77,11 @@ impl lsm_tree::SequenceNumberGenerator for OracleSeqnoGenerator {
     }
 }
 
+/// How many times [`StorageEngine::changed_keys_since`] walked a partition
+/// rather than answer from its highest write.
+#[cfg(any(test, feature = "test-faults"))]
+pub static CHANGE_SCANS: AtomicU64 = AtomicU64::new(0);
+
 /// A test hook run with a partition once a checkpoint has pinned its tree.
 #[cfg(test)]
 pub(crate) type TreePinnedHook = Box<dyn FnMut(Partition) + Send>;
@@ -9961,12 +9966,28 @@ impl StorageEngine {
     /// posting list, counter delta) is captured as its resolved state, not raw
     /// operands. Dispatches over `AnyTree`: KV-separated (blob) partitions use
     /// the blob scan path that resolves indirected values.
+    ///
+    /// A partition whose highest write is below `since_seqno` is answered
+    /// from that bound alone: the scan holds its writers off and walks the
+    /// whole active memtable before it filters. The bound rises once a write
+    /// is wholly in, so one still landing during the call may be left out,
+    /// as it is when it starts to land just after.
     pub fn changed_keys_since(
         &self,
         part: Partition,
         since_seqno: u64,
     ) -> StorageResult<Vec<Vec<u8>>> {
         use lsm_tree::{AnyTree, ScanSinceEvent};
+
+        if self
+            .tree(part)?
+            .get_highest_seqno()
+            .is_none_or(|highest| highest < since_seqno)
+        {
+            return Ok(Vec::new());
+        }
+        #[cfg(any(test, feature = "test-faults"))]
+        CHANGE_SCANS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
         // The index tree's keys go back in the form callers address them.
         let bindings = match part {
@@ -11292,17 +11313,32 @@ impl StorageEngine {
         key: &[u8],
         snapshot: lsm_tree::SeqNo,
     ) -> StorageResult<bool> {
+        self.written_between(part, key, snapshot, lsm_tree::SeqNo::MAX)
+    }
+
+    /// Whether what the snapshot `view` shows under `key` was written by
+    /// anything the snapshot `earlier` does not include, a deletion too.
+    ///
+    /// # Errors
+    ///
+    /// The store could not be read.
+    pub fn written_between(
+        &self,
+        part: Partition,
+        key: &[u8],
+        earlier: lsm_tree::SeqNo,
+        view: lsm_tree::SeqNo,
+    ) -> StorageResult<bool> {
         let tree = self.tree(part)?;
         let mut buf = Vec::new();
         let Some(stored) = self.stored_key(part, key, &mut buf) else {
             return Ok(false);
         };
-        match tree.get_internal_entry(stored, lsm_tree::SeqNo::MAX)? {
-            Some(e) if e.key.seqno >= snapshot => Ok(true),
-            Some(_) => Ok(false),
-            // Nothing live now: it was taken away since the view if the view
-            // could still see it.
-            None => Ok(self.snapshot_get(&snapshot, part, key)?.is_some()),
+        match tree.get_internal_entry(stored, view)? {
+            Some(e) => Ok(e.key.seqno >= earlier),
+            // Nothing live there: it was taken away since the earlier
+            // snapshot if that one could still see it.
+            None => Ok(self.snapshot_get(&earlier, part, key)?.is_some()),
         }
     }
 

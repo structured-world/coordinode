@@ -507,6 +507,7 @@ impl Database {
                 canonical: &canonical,
                 fingerprint,
                 build_wait: None,
+                text_searches: None,
                 optimized: false,
                 point: None,
             },

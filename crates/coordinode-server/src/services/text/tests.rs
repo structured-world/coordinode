@@ -280,6 +280,131 @@ async fn text_search_respects_limit() {
     );
 }
 
+/// Matches of one score are answered by node id, and a limited answer is the
+/// head of the whole one, over one property and over two, where a node counts
+/// with the better of its scores. More than twenty matches are equal, so the
+/// cut falls inside them on the index's side too. Bug prevented: which of the
+/// equal matches came back, and in what order, changed from call to call.
+#[tokio::test]
+async fn text_search_answers_equal_scores_by_node_id() {
+    use coordinode_query::index::TextIndexConfig;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut database = Database::open(dir.path()).expect("open database");
+    for property in ["title", "body"] {
+        database
+            .create_text_index(
+                format!("idx_{property}"),
+                "Post",
+                property,
+                TextIndexConfig::default(),
+            )
+            .expect("create text index");
+    }
+    for i in 0..60 {
+        // Each word in one property of every post, in turn, so both
+        // properties hold thirty equal matches of equal corpora.
+        let (title, body) = if i % 2 == 0 {
+            ("fox", "hen")
+        } else {
+            ("hen", "fox")
+        };
+        database
+            .execute_cypher(&format!(
+                "CREATE (:Post {{title: '{title}', body: '{body}'}})"
+            ))
+            .expect("create post");
+    }
+    let svc = TextServiceImpl::new(Arc::new(RwLock::new(database)));
+    let search = async |limit| -> Vec<(u64, f32)> {
+        svc.text_search(Request::new(crate::proto::query::TextSearchRequest {
+            label: "Post".to_string(),
+            query: "fox".to_string(),
+            limit,
+            fuzzy: false,
+            language: "".to_string(),
+        }))
+        .await
+        .expect("text search")
+        .into_inner()
+        .results
+        .iter()
+        .map(|r| (r.node_id, r.score))
+        .collect()
+    };
+
+    let all = search(100).await;
+    assert_eq!(all.len(), 60);
+    assert!(all.iter().all(|(_, score)| *score == all[0].1), "{all:?}");
+    assert!(all.is_sorted_by_key(|(id, _)| *id), "{all:?}");
+    for limit in [1, 2, 25, 59] {
+        assert_eq!(search(limit).await, all[..limit as usize], "limit {limit}");
+    }
+}
+
+/// One answer over several properties is of one state: a word moved by one
+/// commit from the property searched last to the one searched first, between
+/// the two searches, is found, as it is before the commit and after it. Bug
+/// prevented: each property was read as it stood when its turn came, so the
+/// node was in neither list and left out of the answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_word_moved_between_properties_during_a_search_is_still_found() {
+    use coordinode_query::index::TextIndexConfig;
+    use coordinode_query::index::text_registry::BEFORE_SEARCH;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut database = Database::open(dir.path()).expect("open database");
+    for property in ["title", "body"] {
+        database
+            .create_text_index(
+                format!("idx_{property}"),
+                "Post",
+                property,
+                TextIndexConfig::default(),
+            )
+            .expect("create text index");
+    }
+    // The indexes are taken in the order of their names.
+    let (first, last) = ("body", "title");
+    database
+        .execute_cypher(&format!(
+            "CREATE (:Post {{key: 1, {first}: 'hen', {last}: 'fox'}})"
+        ))
+        .expect("create post");
+    let svc = TextServiceImpl::new(Arc::new(RwLock::new(database)));
+    let search = async || {
+        svc.text_search(Request::new(crate::proto::query::TextSearchRequest {
+            label: "Post".to_string(),
+            query: "fox".to_string(),
+            limit: 10,
+            fuzzy: false,
+            language: "".to_string(),
+        }))
+        .await
+        .expect("text search")
+        .into_inner()
+        .results
+        .len()
+    };
+    assert_eq!(search().await, 1, "before the commit");
+
+    let writer = Arc::clone(svc.database());
+    let moved = format!("MATCH (p:Post {{key: 1}}) SET p.{first} = 'fox', p.{last} = 'hen'");
+    *BEFORE_SEARCH.lock() = Some((
+        last.to_owned(),
+        Box::new(move || {
+            // Shared again on the search's own thread: nobody waits to write.
+            writer
+                .read()
+                .execute_cypher_shared(&moved, None, None, None, None)
+                .expect("move the word");
+        }),
+    ));
+    assert_eq!(search().await, 1, "while the commit lands");
+    assert!(BEFORE_SEARCH.lock().is_none(), "the commit landed");
+    assert_eq!(search().await, 1, "after the commit");
+}
+
 /// text_search: explicit language routes to Path C (language-specific stemming).
 ///
 /// Path C uses `search_with_language` which tokenizes the query with the same

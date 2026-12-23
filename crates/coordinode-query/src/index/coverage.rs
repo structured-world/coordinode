@@ -7,9 +7,10 @@
 //! the worker's unfolded writes and evaluates the nodes those writes touched
 //! exactly, from the store at its own snapshot.
 
+use coordinode_core::budget::{BudgetStop, QueryBudget};
 use coordinode_core::graph::node::NodeId;
 use coordinode_modality::StoreError;
-use coordinode_storage::engine::applied::{AppliedPosition, PendingKeys};
+use coordinode_storage::engine::applied::{AppliedPosition, AppliedWatch, PendingKeys};
 use coordinode_storage::engine::core::StorageEngine;
 use rustc_hash::FxHashSet;
 
@@ -55,9 +56,16 @@ impl IndexDelta {
 
     /// The nodes of `shard_id` written at or after storage seqno `since`: for
     /// a read at timestamp T (`since` = T + 1), the nodes whose state then an
-    /// index of the current state does not hold. The store keeps every
-    /// version a readable snapshot can see, so the set is complete for any
-    /// readable T.
+    /// index of the current state does not hold; for a view at storage
+    /// snapshot S, which holds what is stamped below S, `since` is S. The
+    /// store keeps every version a readable snapshot can see, so the set is
+    /// complete for any readable T.
+    ///
+    /// Asked while an index is held against its maintainer, after its
+    /// [`IndexCoverage::delta`], the two name every node the index may hold
+    /// as it became past the view: an entry still landing is in the coverage,
+    /// one released from it is wholly in the store. Costs no walk of the
+    /// store when nothing was written from `since` on.
     ///
     /// # Errors
     ///
@@ -106,17 +114,61 @@ impl IndexCoverage {
     /// The nodes of `shard_id` written by entries applied before this call
     /// that the indexes may not hold yet.
     pub fn delta(&self, shard_id: u16) -> IndexDelta {
-        match self.applied.pending() {
-            PendingKeys::Unknown => IndexDelta::Unknown,
-            PendingKeys::Known(events) => IndexDelta::Nodes(
-                events
-                    .iter()
-                    .flat_map(|keys| keys.iter())
-                    .filter_map(|key| coordinode_core::graph::node::decode_written_node(key))
-                    .filter(|(shard, _)| *shard == shard_id)
-                    .map(|(_, id)| id)
-                    .collect(),
-            ),
+        nodes_of(self.applied.pending(), shard_id)
+    }
+
+    /// Follow the entries that land under the view at storage snapshot
+    /// `below` from now on, those landing at this moment included.
+    pub(crate) fn watch(&self, shard_id: u16, below: u64) -> ViewWatch {
+        ViewWatch {
+            landing: self.applied.watch(below),
+            shard_id,
         }
+    }
+}
+
+/// The nodes of `shard_id` the entries behind `keys` wrote.
+fn nodes_of(keys: PendingKeys, shard_id: u16) -> IndexDelta {
+    match keys {
+        PendingKeys::Unknown => IndexDelta::Unknown,
+        PendingKeys::Known(events) => IndexDelta::Nodes(
+            events
+                .iter()
+                .flat_map(|keys| keys.iter())
+                .filter_map(|key| coordinode_core::graph::node::decode_written_node(key))
+                .filter(|(shard, _)| *shard == shard_id)
+                .map(|(_, id)| id)
+                .collect(),
+        ),
+    }
+}
+
+/// The nodes that change under one search's view while the search runs.
+///
+/// Entries land out of the order of their timestamps, so a view fixed by a
+/// timestamp does not alone fix what is read at it: a commit stamped below
+/// it can land between two reads of one search. The search reads the nodes
+/// of such commits again instead of holding any of them off.
+#[derive(Debug)]
+pub(crate) struct ViewWatch {
+    landing: AppliedWatch,
+    shard_id: u16,
+}
+
+impl ViewWatch {
+    /// The nodes of the commits that began to land since the last report,
+    /// without waiting; such a commit may be there in part. Unknown when the
+    /// feed no longer holds all of them.
+    pub(crate) fn landed(&mut self) -> IndexDelta {
+        nodes_of(self.landing.landed(), self.shard_id)
+    }
+
+    /// Wait until every commit reported so far is there whole.
+    ///
+    /// # Errors
+    ///
+    /// The stop of `budget`.
+    pub(crate) fn settle(&mut self, budget: &QueryBudget) -> Result<(), BudgetStop> {
+        self.landing.settle(budget)
     }
 }

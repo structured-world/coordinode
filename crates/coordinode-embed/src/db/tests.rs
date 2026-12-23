@@ -3797,6 +3797,745 @@ fn a_member_with_no_closed_bound_answers_no_aligned_read() {
     assert_eq!(current.rows.len(), 1);
 }
 
+/// A store with one post, 'fox' in its title and 'hen' in its body, both
+/// indexed and folded, and the post's id.
+fn indexed_post() -> (Database, tempfile::TempDir, u64) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut db = Database::open(dir.path()).expect("open");
+    for statement in [
+        "CREATE TEXT INDEX post_title ON :Post(title)",
+        "CREATE TEXT INDEX post_body ON :Post(body)",
+        "CREATE (:Post {title: 'fox', body: 'hen'})",
+    ] {
+        db.execute_cypher(statement).expect(statement);
+    }
+    let rows = db
+        .execute_cypher("MATCH (p:Post) RETURN id(p) AS id")
+        .expect("id");
+    let id = match rows[0].get("id") {
+        Some(coordinode_core::graph::types::Value::Int(id)) => u64::try_from(*id).expect("id"),
+        other => panic!("expected an id, got {other:?}"),
+    };
+    let coverage = db
+        .text_index_registry()
+        .coverage()
+        .expect("a worker maintains the text indexes");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !coverage.delta(db.shard_id).is_empty() {
+        assert!(Instant::now() < deadline, "the post was never folded");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    (db, dir, id)
+}
+
+/// The posts each of `properties` answers `word` with.
+fn posts_with(db: &Database, properties: &[&str], word: &str) -> Vec<Vec<u64>> {
+    use coordinode_search::tantivy::multi_lang::TextRequest;
+    use coordinode_search::tantivy::pending::Matches;
+
+    db.text_search_properties(
+        "Post",
+        properties,
+        TextRequest::Terms {
+            query: word,
+            language: None,
+            snippets: false,
+        },
+        Matches::Top(10),
+    )
+    .expect("text search")
+    .into_iter()
+    .map(|hits| {
+        hits.expect("an index")
+            .iter()
+            .map(|hit| hit.node_id)
+            .collect()
+    })
+    .collect()
+}
+
+/// Properties of a post, each with the word written into it.
+type Words<'a> = &'a [(&'a str, &'a str)];
+
+/// One commit writing `words` into the properties of each post named, stamped
+/// now and applied when the step returned is taken: below the view of a
+/// search begun in between.
+fn late_commit(db: &Database, posts: &[(u64, Words<'_>)]) -> Box<dyn FnOnce() + Send> {
+    use coordinode_core::graph::node::{NodeId, encode_node_key};
+    use coordinode_core::txn::proposal::PartitionId;
+
+    let rows = posts
+        .iter()
+        .map(|(id, words)| {
+            let key = encode_node_key(db.shard_id, NodeId::from_raw(*id));
+            (key, *words)
+        })
+        .collect();
+    late_commit_of_rows(db, (Partition::Node, PartitionId::Node), rows)
+}
+
+/// [`late_commit`] of the node rows stored under the keys given.
+fn late_commit_of_rows(
+    db: &Database,
+    (tree, partition): (Partition, coordinode_core::txn::proposal::PartitionId),
+    rows: Vec<(Vec<u8>, Words<'_>)>,
+) -> Box<dyn FnOnce() + Send> {
+    use coordinode_core::graph::node::NodeRecord;
+    use coordinode_core::graph::types::Value;
+    use coordinode_core::txn::proposal::Mutation;
+    use coordinode_core::txn::write_concern::Journal;
+
+    let engine = db.engine_shared();
+    let names = db.fields.current().expect("fields");
+    let writes: Vec<Mutation> = rows
+        .into_iter()
+        .map(|(key, words)| {
+            let stored = engine.get(tree, &key).expect("read").expect("the node");
+            let mut record = NodeRecord::from_msgpack(&stored).expect("decode");
+            for (property, word) in words {
+                let field = names.lookup(property).expect("a known field");
+                record.set(field, Value::String((*word).into()));
+            }
+            Mutation::Put {
+                partition,
+                key,
+                value: record.to_msgpack().expect("encode"),
+            }
+        })
+        .collect();
+    let unit = coordinode_storage::engine::scope::store_unit(writes);
+    let low = db.oracle.next().as_raw();
+    Box::new(move || {
+        engine
+            .commit_logged(&unit, low, Journal::Cache)
+            .expect("the commit lands during the search");
+    })
+}
+
+/// A statement matching one word in two properties never keeps a post that
+/// held it in one of them at every moment: a commit stamped below the
+/// statement's view moves the word across while its searches are taken,
+/// before either index and in both directions. Bug prevented: each text
+/// predicate searched when its rows came to it, so the first answered from
+/// before the commit and the second from after it, and the statement returned
+/// a version of the post that never was.
+#[test]
+fn a_statement_matching_two_properties_answers_from_one_version_of_a_post() {
+    use coordinode_query::index::text_registry::BEFORE_SEARCH;
+
+    let (db, _dir, id) = indexed_post();
+    let to_body: &[(&str, &str)] = &[("title", "hen"), ("body", "fox")];
+    let to_title: &[(&str, &str)] = &[("title", "fox"), ("body", "hen")];
+    for (hooked, words) in [
+        ("body", to_body),
+        ("title", to_title),
+        ("title", to_body),
+        ("body", to_title),
+    ] {
+        *BEFORE_SEARCH.lock() = Some((hooked.to_owned(), late_commit(&db, &[(id, words)])));
+        let found = db
+            .execute_cypher_shared(
+                "MATCH (p:Post) WHERE text_match(p.title, 'fox') AND text_match(p.body, 'fox') \
+                 RETURN id(p) AS id",
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("search");
+        assert!(
+            BEFORE_SEARCH.lock().is_none(),
+            "the commit landed before {hooked}"
+        );
+        assert!(
+            found.rows.is_empty(),
+            "moved by {words:?} before {hooked}: {:?}",
+            found.rows
+        );
+        // The word is where the commit put it, and only there.
+        let (title, body) = if words == to_body {
+            (vec![], vec![id])
+        } else {
+            (vec![id], vec![])
+        };
+        assert_eq!(posts_with(&db, &["title", "body"], "fox"), [title, body]);
+    }
+}
+
+/// What [`ids_of`] gives for an empty answer.
+const NO_IDS: [u64; 0] = [];
+
+/// Run `statement`, which returns ids as `id`, and return them.
+fn ids_of(db: &Database, statement: &str) -> Result<Vec<u64>, DatabaseError> {
+    use coordinode_core::graph::types::Value;
+
+    let found = db.execute_cypher_shared(statement, None, None, None, None)?;
+    Ok(found
+        .rows
+        .iter()
+        .map(|row| match row.get("id") {
+            Some(Value::Int(id)) => u64::try_from(*id).expect("id"),
+            other => panic!("expected an id, got {other:?}"),
+        })
+        .collect())
+}
+
+/// Wait until the text worker folded everything written so far.
+fn wait_folded(db: &Database) {
+    let coverage = db.text_index_registry().coverage().expect("a worker");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !coverage.delta(db.shard_id).is_empty() {
+        assert!(Instant::now() < deadline, "never folded");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// A statement that writes still chooses what it writes from one version of a
+/// post: a commit moving the word between its two properties while it
+/// searches leaves nothing to write, and a read afterwards finds no mark.
+/// Bug prevented: a statement with a write anywhere in it searched each
+/// property on its own and marked a post that never matched.
+#[test]
+fn a_write_marks_no_post_that_matched_in_no_version() {
+    use coordinode_query::index::text_registry::BEFORE_SEARCH;
+
+    let (db, _dir, id) = indexed_post();
+    let to_body: &[(&str, &str)] = &[("title", "hen"), ("body", "fox")];
+    let to_title: &[(&str, &str)] = &[("title", "fox"), ("body", "hen")];
+    for (hooked, words) in [("body", to_body), ("title", to_title)] {
+        *BEFORE_SEARCH.lock() = Some((hooked.to_owned(), late_commit(&db, &[(id, words)])));
+        let marked = ids_of(
+            &db,
+            "MATCH (p:Post) WHERE text_match(p.title, 'fox') AND text_match(p.body, 'fox') \
+             SET p.seen = 1 RETURN id(p) AS id",
+        );
+        assert!(BEFORE_SEARCH.lock().is_none(), "the commit landed");
+        assert_eq!(marked.expect("write"), NO_IDS, "moved before {hooked}");
+        assert_eq!(
+            ids_of(&db, "MATCH (p:Post) WHERE p.seen = 1 RETURN id(p) AS id").expect("read"),
+            NO_IDS,
+            "nothing is marked"
+        );
+    }
+}
+
+/// A search after the statement's own write finds the word written and no
+/// longer the one it replaced, though the searches before the write shared
+/// their indexes. Bug prevented: indexes kept past the write, which hold
+/// neither.
+#[test]
+fn a_search_after_an_own_write_sees_it() {
+    let (db, _dir, id) = indexed_post();
+    let after = |word: &str| {
+        format!(
+            "MATCH (p:Post) WHERE text_match(p.title, 'fox') AND text_match(p.body, 'hen') \
+             SET p.title = 'owl' WITH p \
+             MATCH (q:Post) WHERE text_match(q.title, '{word}') RETURN id(q) AS id"
+        )
+    };
+    let gone = ids_of(&db, &after("fox")).expect("the word replaced");
+    assert_eq!(gone, NO_IDS);
+    db.execute_cypher_shared("MATCH (p:Post) SET p.title = 'fox'", None, None, None, None)
+        .expect("put it back");
+    assert_eq!(ids_of(&db, &after("owl")).expect("the word written"), [id]);
+}
+
+/// The branches of a union answer from one state though each calls another
+/// label's nodes by the same name: a word moved from a post to a page by one
+/// commit is found in exactly one branch. Bug prevented: branches searched
+/// one after another found it in both or in neither, and a label remembered
+/// for the name in one branch was searched in the other.
+#[test]
+fn union_branches_with_one_variable_name_answer_from_one_state() {
+    use coordinode_query::index::text_registry::BEFORE_SEARCH;
+
+    let (mut db, _dir, post) = indexed_post();
+    for statement in [
+        "CREATE TEXT INDEX page_body ON :Page(body)",
+        "CREATE (:Page {body: 'owl'})",
+    ] {
+        db.execute_cypher(statement).expect(statement);
+    }
+    wait_folded(&db);
+    let page = ids_of(&db, "MATCH (p:Page) RETURN id(p) AS id").expect("the page")[0];
+    let to_page: &[(u64, &[(&str, &str)])] =
+        &[(post, &[("title", "owl")]), (page, &[("body", "fox")])];
+    let to_post: &[(u64, &[(&str, &str)])] =
+        &[(post, &[("title", "fox")]), (page, &[("body", "owl")])];
+    for (hooked, moves, holder) in [("body", to_page, page), ("title", to_post, post)] {
+        *BEFORE_SEARCH.lock() = Some((hooked.to_owned(), late_commit(&db, moves)));
+        let found = ids_of(
+            &db,
+            "MATCH (p:Post) WHERE text_match(p.title, 'fox') RETURN id(p) AS id \
+             UNION ALL \
+             MATCH (p:Page) WHERE text_match(p.body, 'fox') RETURN id(p) AS id",
+        );
+        assert!(BEFORE_SEARCH.lock().is_none(), "the commit landed");
+        assert_eq!(found.expect("search"), [holder], "moved before {hooked}");
+    }
+}
+
+/// Two searches of a variable whose pattern names no label answer from one
+/// version of a post too: the label its rows bring chooses the index.
+#[test]
+fn searches_of_a_variable_without_a_label_answer_from_one_version() {
+    use coordinode_query::index::text_registry::BEFORE_SEARCH;
+
+    let (db, _dir, id) = indexed_post();
+    let moved = late_commit(&db, &[(id, &[("title", "hen"), ("body", "fox")])]);
+    *BEFORE_SEARCH.lock() = Some(("body".to_owned(), moved));
+    let found = ids_of(
+        &db,
+        "MATCH (p) WHERE text_match(p.title, 'fox') AND text_match(p.body, 'fox') \
+         RETURN id(p) AS id",
+    );
+    assert!(BEFORE_SEARCH.lock().is_none(), "the commit landed");
+    assert_eq!(found.expect("search"), NO_IDS);
+}
+
+/// A search no row comes to is not run: a word every post holds, whose
+/// matches alone pass the statement's memory limit, costs nothing behind a
+/// predicate that matches no post. Bug prevented: every search of the plan
+/// ran with the first one, and a statement with an empty answer ran out of
+/// memory.
+#[test]
+fn a_search_no_row_comes_to_is_not_run() {
+    let (mut db, _dir, _) = indexed_post();
+    db.execute_cypher("UNWIND range(1, 1000) AS i CREATE (:Post {title: 'owl', body: 'common'})")
+        .expect("seed");
+    wait_folded(&db);
+    // Under 50 bytes a post, less than its match takes.
+    db.set_query_memory_limit(48 * 1024).expect("a limit");
+
+    let alone = ids_of(
+        &db,
+        "MATCH (p:Post) WHERE text_match(p.body, 'common') RETURN id(p) AS id",
+    );
+    assert!(
+        matches!(alone, Err(DatabaseError::Budget(_))),
+        "the common word alone passes the limit: {alone:?}"
+    );
+    let behind = ids_of(
+        &db,
+        "MATCH (p:Post) WHERE text_match(p.title, 'absent') AND text_match(p.body, 'common') \
+         RETURN id(p) AS id",
+    );
+    assert_eq!(behind.expect("nothing to search for"), NO_IDS);
+}
+
+/// A pattern without a label brings nodes of several, each searched in the
+/// index of its own label, whichever was created first. A label among them
+/// without an index fails the search, naming it. Bug prevented: the label of
+/// the first row chose one index for all, so the matches of every other
+/// label were lost.
+#[test]
+fn rows_of_two_labels_are_each_searched_in_their_own_index() {
+    let text = |label: &str| format!("CREATE (:{label} {{title: 'fox', body: 'hen'}})");
+    for order in [["Post", "Page"], ["Page", "Post"]] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut db = Database::open(dir.path()).expect("open");
+        for label in ["Post", "Page"] {
+            for property in ["title", "body"] {
+                let index = format!("{label}_{property}").to_lowercase();
+                db.execute_cypher(&format!(
+                    "CREATE TEXT INDEX {index} ON :{label}({property})"
+                ))
+                .expect("index");
+            }
+        }
+        for label in order {
+            db.execute_cypher(&text(label)).expect("matching");
+            db.execute_cypher(&format!("CREATE (:{label} {{title: 'owl', body: 'fox'}})"))
+                .expect("not matching");
+        }
+        let mut expected = Vec::new();
+        for label in order {
+            let of = format!("MATCH (p:{label}) WHERE p.title = 'fox' RETURN id(p) AS id");
+            expected.extend(ids_of(&db, &of).expect("read"));
+        }
+        expected.sort_unstable();
+        assert_eq!(expected.len(), 2);
+
+        let both = "MATCH (p) WHERE text_match(p.title, 'fox') AND text_match(p.body, 'hen') \
+                    RETURN id(p) AS id";
+        let mut found = ids_of(&db, both).expect("search");
+        found.sort_unstable();
+        assert_eq!(found, expected, "created as {order:?}");
+
+        db.execute_cypher(&text("Note")).expect("a third label");
+        let missing = ids_of(&db, both).expect_err("no index of it").to_string();
+        assert!(missing.contains("(:Note, title)"), "{missing}");
+    }
+}
+
+/// A fused score ranks the text matches of every label among the rows, each
+/// by its own index, and a label whose rows hold a text no index covers is
+/// refused rather than ranked last. Bug prevented: as above, for ranks.
+#[test]
+fn a_fused_score_ranks_the_matches_of_every_label() {
+    use coordinode_core::graph::types::Value;
+
+    let (mut db, _dir, post) = indexed_post();
+    for statement in [
+        "CREATE TEXT INDEX page_body ON :Page(body)",
+        "CREATE (:Page {body: 'hen'})",
+        "CREATE (:Post {body: 'owl'})",
+    ] {
+        db.execute_cypher(statement).expect(statement);
+    }
+    let page = ids_of(&db, "MATCH (p:Page) RETURN id(p) AS id").expect("the page")[0];
+    let ranked = "MATCH (d) RETURN id(d) AS id, rrf_score([d.body], {text: 'hen'}) AS s";
+    let rows = db.execute_cypher(ranked).expect("rank");
+    assert_eq!(rows.len(), 3);
+    let score = |row: &Row| match row.get("s") {
+        Some(Value::Float(score)) => *score,
+        other => panic!("expected a score, got {other:?}"),
+    };
+    let (matching, other): (Vec<&Row>, Vec<&Row>) = rows.iter().partition(|row| {
+        [post, page]
+            .map(|id| Value::Int(id as i64))
+            .contains(&row["id"])
+    });
+    assert_eq!((matching.len(), other.len()), (2, 1));
+    for row in matching {
+        assert!(score(row) > score(other[0]), "{rows:?}");
+    }
+
+    db.execute_cypher("CREATE (:Note {body: 'hen'})")
+        .expect("a third label");
+    let missing = db.execute_cypher(ranked).expect_err("no index of it");
+    assert!(missing.to_string().contains(":Note(body)"), "{missing}");
+}
+
+/// A statement that names its label pays nothing for an index of another
+/// label over the same property, though that index cannot answer and every
+/// node would be read in place of it. Bug prevented: both indexes were
+/// taken for the property's name alone, and the statement read, and was
+/// charged for, the texts of a label it never asked for.
+#[test]
+fn an_index_that_cannot_answer_costs_a_statement_of_another_label_nothing() {
+    use coordinode_query::index::{GenerationId, IndexDescriptor, IndexId, TextIndexConfig};
+
+    let (mut db, _dir, post) = indexed_post();
+    db.execute_cypher(
+        "UNWIND range(1, 3000) AS i CREATE (:Page {body: 'hen among many other words of a page'})",
+    )
+    .expect("pages");
+    wait_folded(&db);
+    // Installed and never built, so it cannot tell what it holds.
+    let config = TextIndexConfig {
+        fields: Default::default(),
+        default_language: "english".to_owned(),
+        language_override_property: "_language".to_owned(),
+    };
+    let unbuilt = IndexDescriptor::text("page_body", "Page", vec!["body".to_owned()], config)
+        .bind(IndexId::from_raw(1 << 20), GenerationId::from_raw(1 << 20));
+    db.text_index_registry().register(unbuilt).expect("install");
+    db.set_query_memory_limit(100 * 1024).expect("a limit");
+
+    let pages = ids_of(
+        &db,
+        "MATCH (p:Page) WHERE text_match(p.body, 'hen') RETURN id(p) AS id",
+    );
+    assert!(
+        matches!(pages, Err(DatabaseError::Budget(_))),
+        "the pages' texts alone pass the limit: {pages:?}"
+    );
+    let posts = ids_of(
+        &db,
+        "MATCH (p:Post) WHERE text_match(p.title, 'fox') AND text_match(p.body, 'hen') \
+         RETURN id(p) AS id",
+    );
+    assert_eq!(posts.expect("only the posts' indexes"), [post]);
+}
+
+/// Writing another post between two searches reads that post alone again:
+/// a commit moving the word across the first one meanwhile, below the
+/// statement's view, is in neither search. Bug prevented: the write had
+/// every index taken anew, and the statement joined two versions of a post
+/// it never wrote.
+#[test]
+fn a_write_between_two_searches_keeps_what_others_committed_in_one_version() {
+    use coordinode_query::index::text_registry::BEFORE_OWN_READ;
+
+    let (mut db, _dir, id) = indexed_post();
+    db.execute_cypher("CREATE (:Post {title: 'owl', body: 'cat', kind: 'other'})")
+        .expect("the other post");
+    wait_folded(&db);
+    let then = |predicate: &str| {
+        format!(
+            "MATCH (a:Post) WHERE text_match(a.title, 'fox') \
+             MATCH (b:Post {{kind: 'other'}}) SET b.seen = 1 WITH a, b \
+             MATCH (q:Post) WHERE {predicate} RETURN id(q) AS id"
+        )
+    };
+    let there: &[(&str, &str)] = &[("title", "hen"), ("body", "fox")];
+    let back: &[(&str, &str)] = &[("title", "fox"), ("body", "hen")];
+    for (predicate, expected) in [
+        ("text_match(q.body, 'fox')", vec![]),
+        ("text_match(q.body, 'hen')", vec![id]),
+    ] {
+        *BEFORE_OWN_READ.lock() = Some(("body".to_owned(), late_commit(&db, &[(id, there)])));
+        let found = ids_of(&db, &then(predicate));
+        assert!(BEFORE_OWN_READ.lock().is_none(), "the commit landed");
+        assert_eq!(found.expect("search"), expected, "{predicate}");
+        assert_eq!(
+            posts_with(&db, &["title", "body"], "fox"),
+            [vec![], vec![id]],
+            "a later search has it"
+        );
+        late_commit(&db, &[(id, back)])();
+    }
+}
+
+/// Every write a statement makes is in its next search, whatever ran it: the
+/// last of two to one node, one in a loop over a list, one in a subquery
+/// between two searches of its own, and one of a trigger the statement
+/// fired. Bug prevented: indexes brought up to date once, or only after the
+/// operators that write at the statement's own level.
+#[test]
+fn a_search_sees_the_last_write_wherever_it_was_made() {
+    let (mut db, _dir, id) = indexed_post();
+    let first = "MATCH (p:Post) WHERE text_match(p.title, 'fox')";
+    let last = "MATCH (q:Post) WHERE text_match(q.title, 'elk') RETURN id(q) AS id";
+    let stale = "MATCH (q:Post) WHERE text_match(q.title, 'owl') RETURN id(q) AS id";
+    let writes = [
+        "SET p.title = 'owl' SET p.title = 'elk' WITH p",
+        "SET p.title = 'owl' WITH p MATCH (r:Post) WHERE text_match(r.title, 'owl') \
+         SET r.title = 'elk' WITH p",
+        "FOREACH (word IN ['owl', 'elk'] | SET p.title = word) WITH p",
+        "CALL { WITH p MATCH (r:Post) WHERE text_match(r.title, 'fox') SET r.title = 'elk' \
+         RETURN r } WITH p",
+    ];
+    for write in writes {
+        for (search, expected) in [(last, vec![id]), (stale, vec![])] {
+            let statement = format!("{first} {write} {search}");
+            let found = ids_of(&db, &statement);
+            assert_eq!(found.expect(&statement), expected, "{statement}");
+            db.execute_cypher("MATCH (p:Post) SET p.title = 'fox'")
+                .expect("put it back");
+        }
+    }
+
+    db.execute_cypher(
+        "CREATE TRIGGER t ON :Post UPDATE BEFORE COMMIT EXECUTE CREATE (e:Post {title: 'elk'})",
+    )
+    .expect("trigger");
+    let fired = ids_of(&db, &format!("{first} SET p.seen = 1 WITH p {last}"));
+    let fired = fired.expect("search after the trigger");
+    assert_eq!(fired.len(), 1, "the post the trigger made: {fired:?}");
+    assert_ne!(fired[0], id);
+}
+
+/// Searches at two valid-time instants read one state of the store: a commit
+/// swapping the words of a past and a present employee between them, below
+/// the statement's view, is in neither. Bug prevented: the indexes were
+/// taken once for each instant, and the second had the commit.
+#[test]
+fn searches_at_two_instants_answer_from_one_state_of_the_store() {
+    use coordinode_core::graph::node::{NodeId, encode_temporal_node_key};
+    use coordinode_core::txn::proposal::PartitionId;
+    use coordinode_query::index::text_registry::BEFORE_OWN_READ;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut db = Database::open(dir.path()).expect("open");
+    for statement in [
+        "CREATE NODE TYPE Emp TEMPORAL WITH (name: STRING, bio: STRING, valid_from: INT, \
+         valid_to: INT)",
+        "CREATE TEXT INDEX emp_bio ON :Emp(bio)",
+        "CREATE (:Emp {name: 'past', bio: 'fox', valid_from: 100, valid_to: 200})",
+        "CREATE (:Emp {name: 'later', bio: 'hen', valid_from: 200})",
+        "CREATE (:Mark)",
+    ] {
+        db.execute_cypher(statement).expect(statement);
+    }
+    wait_folded(&db);
+    let at = |at: i64, name: &str| {
+        let of = format!(
+            "MATCH (e:Emp) WHERE temporal_active_at(e, {at}) AND e.name = '{name}' \
+             RETURN id(e) AS id"
+        );
+        ids_of(&db, &of).expect("an employee")[0]
+    };
+    let (past, later) = (at(150, "past"), at(250, "later"));
+    let swap = |past_word: &'static str, later_word: &'static str| {
+        let key = |id, from| encode_temporal_node_key(db.shard_id, NodeId::from_raw(id), from);
+        let words = [[("bio", past_word)], [("bio", later_word)]];
+        late_commit_of_rows(
+            &db,
+            (Partition::NodeHistory, PartitionId::NodeHistory),
+            vec![
+                (key(past, 100), words[0].as_slice()),
+                (key(later, 200), words[1].as_slice()),
+            ],
+        )
+    };
+    let searches = |word: &str| {
+        format!(
+            "MATCH (a:Emp) WHERE temporal_active_at(a, 150) AND text_match(a.bio, 'fox') \
+             MATCH (m:Mark) SET m.seen = 1 WITH a, m \
+             MATCH (b:Emp) WHERE temporal_active_at(b, 250) AND text_match(b.bio, '{word}') \
+             RETURN id(b) AS id"
+        )
+    };
+    for (word, expected) in [("fox", vec![]), ("hen", vec![later])] {
+        *BEFORE_OWN_READ.lock() = Some(("bio".to_owned(), swap("hen", "fox")));
+        let found = ids_of(&db, &searches(word));
+        assert!(BEFORE_OWN_READ.lock().is_none(), "the commit landed");
+        assert_eq!(found.expect("search"), expected, "{word}");
+        swap("fox", "hen")();
+    }
+}
+
+/// One post is read from the store, written since the index's position, and
+/// another is answered by the index, which holds it. One commit stamped below
+/// the search's view moves the only 'fox' between the two after the search
+/// has chosen the nodes it reads: exactly the post the commit gave it to is
+/// found. Bug prevented: the move seen on the post read from the store and
+/// not on the one the index answers for found both posts, or neither.
+#[test]
+fn a_word_moved_between_a_read_post_and_an_indexed_one_is_found_in_exactly_one() {
+    use coordinode_query::index::IndexCoverage;
+    use coordinode_query::index::text_registry::BEFORE_READ;
+
+    // Whether the commit gives the word to the post read from the store.
+    for to_read in [true, false] {
+        let (mut db, _dir, read) = indexed_post();
+        db.execute_cypher("CREATE (:Post {title: 'owl', body: 'other'})")
+            .expect("the other post");
+        let rows = db
+            .execute_cypher("MATCH (p:Post) WHERE p.body = 'other' RETURN id(p) AS id")
+            .expect("id");
+        let Some(coordinode_core::graph::types::Value::Int(indexed)) = rows[0].get("id") else {
+            panic!("expected an id in {rows:?}");
+        };
+        let indexed = u64::try_from(*indexed).expect("id");
+        let (read_word, indexed_word) = if to_read {
+            ("owl", "fox")
+        } else {
+            ("fox", "owl")
+        };
+        late_commit(&db, &[(indexed, &[("title", indexed_word)])])();
+
+        let registry = db.text_index_registry();
+        let worker = registry.coverage().expect("the worker's coverage");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !worker.delta(db.shard_id).is_empty() {
+            assert!(Instant::now() < deadline, "the posts were never folded");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // From here on nothing is released, so what is written next stays
+        // among the nodes a search reads from the store.
+        let held = db.engine().subscribe_applied_retained(Partition::Node, 64);
+        registry.set_coverage(Arc::new(IndexCoverage::new(held.position())));
+        late_commit(&db, &[(read, &[("title", read_word)])])();
+
+        let moved = late_commit(
+            &db,
+            &[
+                (read, &[("title", indexed_word)]),
+                (indexed, &[("title", read_word)]),
+            ],
+        );
+        *BEFORE_READ.lock() = Some(("title".to_owned(), moved));
+        let found = posts_with(&db, &["title"], "fox");
+        assert!(BEFORE_READ.lock().is_none(), "the commit landed");
+        let holder = if to_read { read } else { indexed };
+        assert_eq!(found, [vec![holder]], "given to the read post: {to_read}");
+        drop(held);
+    }
+}
+
+/// On a replicated member that knows no closed bound yet, a word already
+/// visible is found by a search of one property and stays found when a second
+/// one is searched with it; a read that asks for a snapshot is still refused.
+/// Bug prevented: a search of several properties was held to the closed
+/// bound, so naming one more property refused it or answered an older state.
+#[test]
+fn a_second_property_changes_no_text_answer_on_a_member_with_no_closed_bound() {
+    let (db, _dir, id) = indexed_post();
+    db.engine().register_raft_fence(Arc::new(LogApplied));
+    assert_eq!(db.engine().closure_frontier(), 0, "no closed bound yet");
+
+    assert_eq!(posts_with(&db, &["title"], "fox"), [vec![id]]);
+    assert_eq!(
+        posts_with(&db, &["title", "body"], "fox"),
+        [vec![id], vec![]]
+    );
+    // In the order asked for, and as often.
+    assert_eq!(
+        posts_with(&db, &["title", "body", "title"], "fox"),
+        [vec![id], vec![], vec![id]]
+    );
+    let aligned = db.execute_cypher_shared(
+        "MATCH (p:Post) WHERE text_match(p.title, 'fox') RETURN p \
+         /*+ read_consistency('snapshot') */",
+        None,
+        None,
+        None,
+        None,
+    );
+    assert!(
+        matches!(aligned, Err(DatabaseError::ReadNotReady { .. })),
+        "{aligned:?}"
+    );
+}
+
+/// A commit stamped below a search's view and applied while the search takes
+/// its indexes, as a log hands a member entries out of stamp order, moves a
+/// word between the two properties: the post is found by the word in exactly
+/// one of them. The commit lands though the search holds an index already.
+/// Bug prevented: one view for both properties left such a commit out of the
+/// first answer and in the second, so the post was in neither.
+#[test]
+fn a_commit_below_the_view_applied_between_two_properties_is_in_both_or_neither() {
+    use coordinode_query::index::text_registry::BEFORE_SEARCH;
+
+    let (db, _dir, id) = indexed_post();
+    let moved = late_commit(&db, &[(id, &[("title", "hen"), ("body", "fox")])]);
+    *BEFORE_SEARCH.lock() = Some(("title".to_owned(), moved));
+
+    assert_eq!(
+        posts_with(&db, &["body", "title"], "fox"),
+        [vec![id], vec![]],
+        "while the commit lands"
+    );
+    assert!(BEFORE_SEARCH.lock().is_none(), "the commit landed");
+    assert_eq!(
+        posts_with(&db, &["body", "title"], "fox"),
+        [vec![id], vec![]],
+        "after it"
+    );
+}
+
+/// A search of indexes that hold every commit walks no store for what came
+/// after its view, through the search call and through a statement. Bug
+/// prevented: every search held the node writers off and walked the whole
+/// active memtable to learn that nothing had been written.
+#[test]
+fn a_search_of_folded_text_indexes_walks_no_store() {
+    use coordinode_storage::engine::core::CHANGE_SCANS;
+    use std::sync::atomic::Ordering;
+
+    let (db, _dir, id) = indexed_post();
+    let before = CHANGE_SCANS.load(Ordering::Relaxed);
+    assert_eq!(
+        posts_with(&db, &["title", "body"], "hen"),
+        [vec![], vec![id]]
+    );
+    let found = db
+        .execute_cypher_shared(
+            "MATCH (p:Post) WHERE text_match(p.title, 'fox') RETURN p",
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("search");
+    assert_eq!(found.rows.len(), 1);
+    assert_eq!(CHANGE_SCANS.load(Ordering::Relaxed), before);
+}
+
 /// Standalone, an aligned read is taken below every commit still in flight:
 /// a later commit already applied is left out with the earlier one rather
 /// than read beside the hole the earlier one leaves. Once the earlier commit

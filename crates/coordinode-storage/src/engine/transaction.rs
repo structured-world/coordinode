@@ -1511,6 +1511,24 @@ impl<'a> Transaction<'a> {
             .or_insert(from);
     }
 
+    /// Whether what this transaction's view shows under `key` of `part` is
+    /// from a commit that was still in flight when the view was taken: two
+    /// reads of it may have seen the key before that commit landed and after.
+    /// A transaction that writes `key` too is refused at its commit then.
+    ///
+    /// # Errors
+    ///
+    /// The store could not be read.
+    pub fn written_in_flight(&self, part: Partition, key: &[u8]) -> StorageResult<bool> {
+        match (self.validate_from, self.snapshot) {
+            (Some(from), Some(view)) if from < view => {
+                self.engine.written_between(part, key, from, view)
+            }
+            // Nothing was in flight below the view, or there is none.
+            _ => Ok(false),
+        }
+    }
+
     /// The value of `key` in `part` as this transaction sees it, handed to
     /// `read` where it is held instead of copied out: a value this
     /// transaction wrote (`None` for one it deleted), else the snapshot's,
@@ -1857,8 +1875,7 @@ impl<'a> Transaction<'a> {
             if probe_len > 0 {
                 probe.1.clear();
                 probe.1.extend_from_slice(key);
-                if let Some(buffered) = self.write_buffer.get(&probe) {
-                    each(i, buffered.as_deref())?;
+                if self.write_buffer.contains_key(&probe) {
                     continue;
                 }
             }
@@ -1866,24 +1883,40 @@ impl<'a> Transaction<'a> {
             miss_keys.push(key);
         }
 
-        if miss_keys.is_empty() {
-            return Ok(());
+        if !miss_keys.is_empty() {
+            let mut read = |n: usize, value: Option<crate::engine::core::StoredValue<'_>>| {
+                each(
+                    miss_idx[n],
+                    value.map(crate::engine::core::StoredValue::as_bytes),
+                )
+            };
+            match self.snapshot {
+                Some(snap) => self
+                    .engine
+                    .snapshot_multi_get_each(&snap, part, &miss_keys, budget, &mut read),
+                None => self
+                    .engine
+                    .multi_get_each(part, &miss_keys, budget, &mut read),
+            }?;
         }
 
-        let mut read = |n: usize, value: Option<crate::engine::core::StoredValue<'_>>| {
-            each(
-                miss_idx[n],
-                value.map(crate::engine::core::StoredValue::as_bytes),
-            )
-        };
-        match self.snapshot {
-            Some(snap) => self
-                .engine
-                .snapshot_multi_get_each(&snap, part, &miss_keys, budget, &mut read),
-            None => self
-                .engine
-                .multi_get_each(part, &miss_keys, budget, &mut read),
+        // Own writes last: the read above charged all it takes before `each`
+        // was first called, so nothing `each` holds can crowd it out.
+        if miss_idx.len() == keys.len() {
+            return Ok(());
         }
+        let mut stored = miss_idx.iter().copied().peekable();
+        for (i, key) in keys.iter().enumerate() {
+            if stored.next_if_eq(&i).is_some() {
+                continue;
+            }
+            probe.1.clear();
+            probe.1.extend_from_slice(key);
+            if let Some(buffered) = self.write_buffer.get(&probe) {
+                each(i, buffered.as_deref())?;
+            }
+        }
+        Ok(())
     }
 
     /// Untracked prefix scan over a partition: snapshot-aware (reads through
@@ -4022,6 +4055,35 @@ impl<'a> Transaction<'a> {
     where
         E: From<StorageError> + From<coordinode_core::budget::BudgetStop>,
     {
+        self.prefix_for_each_merged_uncharged(
+            parts,
+            prefix,
+            |units| budget.work(units),
+            |key, value| {
+                let _row = budget.reserve(row_bytes(key, value))?;
+                visit(key, value)
+            },
+        )
+    }
+
+    /// [`Self::prefix_for_each_merged`] for a reader that charges the rows
+    /// itself: nothing is reserved for a row, so `visit` pays for its bytes
+    /// first, from memory it reserved for many. `work` is told of each row
+    /// read, and stops the scan with what it fails with.
+    ///
+    /// # Errors
+    ///
+    /// A storage failure, or the first error of `work` or `visit`.
+    pub fn prefix_for_each_merged_uncharged<E>(
+        &self,
+        parts: &[Partition],
+        prefix: &[u8],
+        mut work: impl FnMut(u64) -> Result<(), coordinode_core::budget::BudgetStop>,
+        mut visit: impl FnMut(&[u8], &[u8]) -> Result<(), E>,
+    ) -> Result<(), E>
+    where
+        E: From<StorageError> + From<coordinode_core::budget::BudgetStop>,
+    {
         let mut sources = Vec::with_capacity(parts.len());
         for &part in parts {
             let stored = match self.snapshot {
@@ -4040,7 +4102,7 @@ impl<'a> Transaction<'a> {
             let mut next: Option<usize> = None;
             for at in 0..sources.len() {
                 if sources[at].head.is_none() {
-                    sources[at].head = sources[at].advance(budget)?;
+                    sources[at].head = sources[at].advance(&mut work)?;
                 }
                 let Some(row) = &sources[at].head else {
                     continue;
@@ -4060,8 +4122,7 @@ impl<'a> Transaction<'a> {
             let Some(row) = sources[at].head.take() else {
                 return Ok(());
             };
-            budget.work(1)?;
-            let _row = budget.reserve(row_bytes(row.key(), row.value()))?;
+            work(1)?;
             visit(row.key(), row.value())?;
         }
     }
@@ -4360,7 +4421,7 @@ impl<'s> MergeSource<'s> {
     /// replaces the stored row of its key, and an own removal hides it.
     fn advance(
         &mut self,
-        budget: &coordinode_core::budget::QueryBudget,
+        work: &mut impl FnMut(u64) -> Result<(), coordinode_core::budget::BudgetStop>,
     ) -> StorageResult<Option<MergeRow<'s>>> {
         let Self {
             stored,
@@ -4380,7 +4441,7 @@ impl<'s> MergeSource<'s> {
                 for (own_key, own_value) in own.by_ref() {
                     match own_value {
                         Some(own_value) => return Ok(Some(MergeRow::Own(own_key, own_value))),
-                        None => budget.work(1)?,
+                        None => work(1)?,
                     }
                 }
                 return Ok(None);
@@ -4402,7 +4463,7 @@ impl<'s> MergeSource<'s> {
                 Some((own_key, Some(own_value))) => {
                     return Ok(Some(MergeRow::Own(own_key, own_value)));
                 }
-                Some((_, None)) => budget.work(1)?,
+                Some((_, None)) => work(1)?,
                 None => {
                     let Some((key, value)) = pending.take() else {
                         continue;

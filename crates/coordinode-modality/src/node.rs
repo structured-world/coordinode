@@ -511,9 +511,21 @@ pub trait NodeStore {
         visit: &mut RowVisitor<'_>,
     ) -> StoreResult<()>;
 
-    /// Every node row of `shard_id` in key order, raw, as `txn` sees them:
-    /// its snapshot with its own buffered writes over it. Untracked.
-    fn shard_rows(&self, txn: &Transaction, shard_id: u16) -> StoreResult<Vec<(Vec<u8>, Vec<u8>)>>;
+    /// Whether what `txn` sees of one row of `node_id` comes from a commit
+    /// still in flight when its view was taken: the version valid from
+    /// `version`, or the node's own row when `None`
+    /// (see [`Transaction::written_in_flight`]).
+    ///
+    /// # Errors
+    ///
+    /// The store could not be read.
+    fn written_in_flight(
+        &self,
+        txn: &Transaction,
+        shard_id: u16,
+        node_id: NodeId,
+        version: Option<i64>,
+    ) -> StoreResult<bool>;
 
     /// Iterate every non-temporal node record in a shard, latest
     /// visible seqno. Yields `(NodeId, NodeRecord)` pairs in key
@@ -763,28 +775,68 @@ impl LocalNodeStore {
         bytes: &[u8],
         charge: &mut coordinode_core::budget::MemoryCharge<'_>,
     ) -> StoreResult<NodeRecord> {
+        let before = charge.bytes();
+        let decoded = Self::decode_record_reserving(bytes, |bound| charge.grow(bound));
+        let held = decoded.as_ref().map_or(0, |(_, held)| *held);
+        charge.shrink(charge.bytes() - before - held);
+        decoded.map(|(record, _)| record)
+    }
+
+    /// Decode the stored record `bytes` once `reserve` has taken its decode's
+    /// bound, and return it with what it holds of that past its own struct,
+    /// never more: the rest of the bound is the caller's to let go of, all of
+    /// it when this fails. For a reader that decodes many under one charge;
+    /// [`Self::decode_record_charged`] is this under a charge asked each time.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::decode_record_charged`], the refusal being `reserve`'s.
+    pub fn decode_record_reserving(
+        bytes: &[u8],
+        reserve: impl FnOnce(u64) -> Result<(), coordinode_core::budget::BudgetStop>,
+    ) -> StoreResult<(NodeRecord, u64)> {
         let bound = NodeRecord::decode_bound(bytes).map_err(|e| StoreError::Decode {
             kind: "node record",
             message: format!("{e}"),
         })?;
-        // A bound past u64 asks for more than any limit.
-        let bound = u64::try_from(bound).unwrap_or(u64::MAX);
-        charge.grow(bound)?;
-        let record = match Self::decode_record(bytes) {
-            Ok(record) => record,
-            Err(e) => {
-                charge.shrink(bound);
-                return Err(e);
-            }
-        };
+        let bound = bound as u64;
+        reserve(bound)?;
+        let record = Self::decode_record(bytes)?;
         let held = record.held_bytes() - core::mem::size_of::<NodeRecord>() as u64;
-        let Some(spare) = bound.checked_sub(held) else {
+        if held > bound {
             return Err(StoreError::Invariant(format!(
                 "a node record holds {held} bytes past its decode bound of {bound}"
             )));
-        };
-        charge.shrink(spare);
-        Ok(record)
+        }
+        Ok((record, held))
+    }
+
+    /// Hand the node rows under `prefix` as `txn` sees them, its own writes
+    /// included, to `visit` in key order, as [`NodeStore::prefix_for_each`]
+    /// does, for a reader that charges the rows itself (see
+    /// [`Transaction::prefix_for_each_merged_uncharged`]).
+    ///
+    /// # Errors
+    ///
+    /// A storage failure, or the first error of `work` or `visit`.
+    pub fn prefix_for_each_uncharged<E>(
+        txn: &Transaction,
+        prefix: &[u8],
+        work: impl FnMut(u64) -> Result<(), coordinode_core::budget::BudgetStop>,
+        mut visit: impl FnMut(&[u8], &[u8]) -> Result<(), E>,
+    ) -> Result<(), E>
+    where
+        E: From<coordinode_storage::error::StorageError>
+            + From<coordinode_core::budget::BudgetStop>,
+    {
+        let parts = row_partitions(prefix);
+        txn.prefix_for_each_merged_uncharged(parts, prefix, work, |key, value| {
+            // A copy of a temporal node's state is no node row.
+            if is_node_copy(value) {
+                return Ok(());
+            }
+            visit(key, value)
+        })
     }
 
     /// Visit every node record of shard `shard_id` at the latest committed
@@ -822,18 +874,29 @@ impl LocalNodeStore {
         Ok(())
     }
 
-    /// Read the records of `node_ids` in one batch, handing `each` the
-    /// stored bytes of each id that has a record, with the id's index, where
-    /// the store holds them: never copied, decoded by `each`. Under
-    /// `budget`, the keys and what the read keeps aside for them are charged
-    /// before they exist and held until it returns. Stops at the first error.
-    fn read_many(
+    /// Read the records of `node_ids` in one batch, handing `each` the index
+    /// of every id with its stored bytes where the store holds them, never
+    /// copied, or `None` for one without a record of its own: once per id, in
+    /// no promised order. A reader that needs one record at a time decodes
+    /// and lets go of each there. Under `budget`, the keys and what the read
+    /// keeps aside for them are charged before they exist and held until it
+    /// returns; a record is for `each` to charge before it decodes it, with
+    /// [`Self::decode_record_charged`].
+    ///
+    /// # Errors
+    ///
+    /// A storage failure, the budget's refusal, or the first error of `each`.
+    pub fn for_each_stored_of<E>(
         txn: &Transaction,
         shard_id: u16,
         node_ids: &[NodeId],
         budget: Option<&coordinode_core::budget::QueryBudget>,
-        mut each: impl FnMut(usize, &[u8]) -> StoreResult<()>,
-    ) -> StoreResult<()> {
+        mut each: impl FnMut(usize, Option<&[u8]>) -> Result<(), E>,
+    ) -> Result<(), E>
+    where
+        E: From<coordinode_storage::error::StorageError>
+            + From<coordinode_core::budget::BudgetStop>,
+    {
         use coordinode_core::graph::node::{NODE_KEY_LEN, push_node_key};
         let _keys = match budget {
             Some(budget) => Some(
@@ -864,11 +927,8 @@ impl LocalNodeStore {
             Partition::Node,
             &key_refs,
             budget,
-            |slot, value| match value {
-                // A copy of a temporal node's state is no node record.
-                Some(bytes) if !is_node_copy(bytes) => each(slot, bytes),
-                _ => Ok(()),
-            },
+            // A copy of a temporal node's state is no node record.
+            |slot, value| each(slot, Self::ordinary(value)),
         )
     }
 
@@ -1358,9 +1418,9 @@ impl NodeStore for LocalNodeStore {
         node_ids: &[NodeId],
     ) -> StoreResult<Vec<Option<NodeRecord>>> {
         let mut records = no_records(node_ids.len());
-        Self::read_many(txn, shard_id, node_ids, None, |slot, bytes| {
-            records[slot] = Some(Self::decode_record(bytes)?);
-            Ok(())
+        Self::for_each_stored_of(txn, shard_id, node_ids, None, |slot, bytes| {
+            records[slot] = bytes.map(Self::decode_record).transpose()?;
+            Ok::<(), StoreError>(())
         })?;
         Ok(records)
     }
@@ -1385,9 +1445,11 @@ impl NodeStore for LocalNodeStore {
         let mut records = no_records(node_ids.len());
         // Each record's struct sits in the list charged above; its heap is
         // charged before it is decoded.
-        Self::read_many(txn, shard_id, node_ids, Some(budget), |slot, bytes| {
-            records[slot] = Some(Self::decode_record_charged(bytes, &mut charge)?);
-            Ok(())
+        Self::for_each_stored_of(txn, shard_id, node_ids, Some(budget), |slot, bytes| {
+            if let Some(bytes) = bytes {
+                records[slot] = Some(Self::decode_record_charged(bytes, &mut charge)?);
+            }
+            Ok::<(), StoreError>(())
         })?;
         Ok((records, charge))
     }
@@ -1895,14 +1957,20 @@ impl NodeStore for LocalNodeStore {
         Ok(())
     }
 
-    fn shard_rows(&self, txn: &Transaction, shard_id: u16) -> StoreResult<Vec<(Vec<u8>, Vec<u8>)>> {
-        let prefix = self.shard_scan_prefix(shard_id);
-        let mut rows = merge_rows(
-            txn.prefix_scan(Partition::Node, &prefix)?,
-            txn.prefix_scan(Partition::NodeHistory, &prefix)?,
-        );
-        rows.retain(|(_, value)| !is_node_copy(value));
-        Ok(rows)
+    fn written_in_flight(
+        &self,
+        txn: &Transaction,
+        shard_id: u16,
+        node_id: NodeId,
+        version: Option<i64>,
+    ) -> StoreResult<bool> {
+        Ok(match version {
+            None => txn.written_in_flight(Partition::Node, &encode_node_key(shard_id, node_id))?,
+            Some(from) => txn.written_in_flight(
+                Partition::NodeHistory,
+                &encode_temporal_node_key(shard_id, node_id, from),
+            )?,
+        })
     }
 
     fn for_each_in_shard(

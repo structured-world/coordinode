@@ -1094,11 +1094,13 @@ dependencies = [
  "aes-gcm",
  "coordinode-core",
  "coordinode-storage",
+ "coordinode-test-fixtures",
  "coordinode-workspace-hack",
  "frostem 3.20261221.0",
  "hmac",
  "jieba-rs",
  "lindera",
+ "parking_lot 0.13.0",
  "rand 0.10.5",
  "serde",
  "sha2 0.11.3",
@@ -1107,6 +1109,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tracing",
+ "tracking-allocator",
  "whatlang",
 ]
 

@@ -12,6 +12,7 @@
 //! This service operates on the local node's index only — correct for CE.
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::sync::Arc;
 
 // no-std: spin::RwLock (drop-in).
@@ -20,8 +21,10 @@ use parking_lot::RwLock;
 use tonic::{Request, Response, Status};
 
 use coordinode_embed::Database;
+use coordinode_search::tantivy::HighlightedResult;
 use coordinode_search::tantivy::multi_lang::TextRequest;
 use coordinode_search::tantivy::pending::Matches;
+use coordinode_search::tantivy::ranked::best_first;
 
 use crate::proto::query;
 
@@ -128,14 +131,12 @@ impl TextServiceImpl {
         }
 
         let effective_query = prepare_query(&req.query, req.fuzzy);
-        // Over-fetch per property so the final merge can still produce `limit` items
-        // even if some properties contain overlapping node IDs.
-        let per_property_limit = (limit * 2).max(20);
 
-        // node_id → best BM25 score across all searched properties.
-        let mut node_scores: HashMap<u64, f32> = HashMap::new();
-        // node_id → HTML snippet from the property with the highest score.
-        let mut node_snippets: HashMap<u64, String> = HashMap::new();
+        // node_id → its best match across the searched properties. `limit`
+        // of each property are enough: a node missing from the list of the
+        // property it scores best in has `limit` nodes before it there, and
+        // those rank before it in the merged list as well.
+        let mut best: HashMap<u64, HighlightedResult> = HashMap::new();
 
         // Search path selection:
         //
@@ -168,43 +169,43 @@ impl TextServiceImpl {
             }
         };
 
-        for property in &indexed_properties {
-            // The index together with the committed writes it has not folded
-            // yet, which are read from the store: nothing waits on the index.
-            let results = match db.text_search(
+        // Each index together with the committed writes it has not folded yet,
+        // which are read from the store: nothing waits on the index. A node is
+        // read once for all of them, so one whose word moves from one property
+        // to another meanwhile is in the answer as one record of it stands.
+        let found = db
+            .text_search_properties(
                 &req.label,
-                property,
+                &indexed_properties,
                 request,
-                Matches::Top(per_property_limit),
-            ) {
-                Ok(Some(results)) => results,
-                Ok(None) => continue,
-                // One mapping for every service: an index not ready is a
-                // transient refusal with its reason and retry advice.
-                Err(e) => return Err(super::cypher::db_error_to_status(e)),
-            };
-            for r in results {
-                let current = node_scores.entry(r.node_id).or_insert(0.0_f32);
-                if r.score > *current {
-                    *current = r.score;
-                    if !r.snippet_html.is_empty() {
-                        node_snippets.insert(r.node_id, r.snippet_html);
-                    }
+                Matches::Top(limit),
+            )
+            // One mapping for every service: an index not ready is a
+            // transient refusal with its reason and retry advice.
+            .map_err(super::cypher::db_error_to_status)?;
+        // A property whose index was dropped meanwhile answers with nothing.
+        for r in found.into_iter().flatten().flatten() {
+            match best.entry(r.node_id) {
+                Entry::Occupied(mut held) if r.score > held.get().score => {
+                    held.insert(r);
+                }
+                Entry::Occupied(_) => {}
+                Entry::Vacant(free) => {
+                    free.insert(r);
                 }
             }
         }
 
-        // Sort by score descending; take top `limit`.
-        let mut results: Vec<(u64, f32)> = node_scores.into_iter().collect();
-        results.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        let mut results: Vec<HighlightedResult> = best.into_values().collect();
+        results.sort_by(|a, b| best_first((a.score, a.node_id), (b.score, b.node_id)));
         results.truncate(limit);
 
         let proto_results = results
             .into_iter()
-            .map(|(node_id, score)| query::TextResult {
-                node_id,
-                score,
-                snippet: node_snippets.remove(&node_id).unwrap_or_default(),
+            .map(|r| query::TextResult {
+                node_id: r.node_id,
+                score: r.score,
+                snippet: r.snippet_html,
             })
             .collect();
 

@@ -31,23 +31,23 @@ std::thread_local! {
 
 /// Release `guard` and park this thread until `register`'s waker is woken (by
 /// whoever changes what the caller waits for, under the same lock), `stop`'s
-/// command is cancelled, or `until` or the command's own deadline passes;
-/// then take the lock again and `unregister`. Returns whether the wait's
-/// end came. The waker is registered and the cancellation looked at before
-/// the lock is released, and a wake landing before the park is kept by the
-/// park token, so none is lost; a spurious return is answered by the
-/// caller's loop looking again.
+/// command is cancelled, or `until`, when the wait has an end of its own, or
+/// the command's deadline passes; then take the lock again and `unregister`.
+/// Returns whether that end came. The waker is registered and the
+/// cancellation looked at before the lock is released, and a wake landing
+/// before the park is kept by the park token, so none is lost; a spurious
+/// return is answered by the caller's loop looking again.
 pub(crate) fn park<T>(
     guard: &mut MutexGuard<'_, T>,
     register: impl FnOnce(&mut T, Waker),
     unregister: impl FnOnce(&mut T),
-    until: Instant,
+    until: Option<Instant>,
     stop: Option<&QueryBudget>,
 ) -> bool {
-    let wake = stop
+    let deadline = stop
         .and_then(QueryBudget::time_left_nanos)
-        .and_then(|left| Instant::now().checked_add(Duration::from_nanos(left)))
-        .map_or(until, |deadline| deadline.min(until));
+        .and_then(|left| Instant::now().checked_add(Duration::from_nanos(left)));
+    let wake = deadline.into_iter().chain(until).min();
     let waker = Waker::from(Arc::new(ThreadWaker(std::thread::current())));
     register(guard, waker.clone());
     let cancelled = stop.is_some_and(|stop| {
@@ -56,15 +56,17 @@ pub(crate) fn park<T>(
             .poll(&mut Context::from_waker(&waker))
             .is_ready()
     });
-    if !cancelled
-        && let Some(left) = wake
-            .checked_duration_since(Instant::now())
-            .filter(|left| !left.is_zero())
-    {
+    let over = || wake.is_some_and(|wake| Instant::now() >= wake);
+    if !cancelled && !over() {
         #[cfg(test)]
         PARKS.with(|parks| parks.set(parks.get() + 1));
-        MutexGuard::unlocked(guard, || std::thread::park_timeout(left));
+        MutexGuard::unlocked(guard, || match wake {
+            Some(wake) => {
+                std::thread::park_timeout(wake.saturating_duration_since(Instant::now()));
+            }
+            None => std::thread::park(),
+        });
     }
     unregister(guard);
-    Instant::now() >= wake
+    over()
 }

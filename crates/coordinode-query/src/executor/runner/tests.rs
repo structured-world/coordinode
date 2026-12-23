@@ -539,6 +539,7 @@ fn make_ctx<'a>(
         schema_label_cache: std::collections::HashMap::new(),
         label_schema_cache: std::collections::HashMap::new(),
         member_cache: Default::default(),
+        text_searches: Default::default(),
         final_projection: 0,
         index_scopes: Default::default(),
         labels: Default::default(),

@@ -7,6 +7,7 @@
 //! - **Write path**: build `PreTokenizedString` for per-document language
 //! - **Search path**: tokenize query with a specific language
 
+use coordinode_core::budget::{Meter, Unmetered};
 use tantivy::tokenizer::{SimpleTokenizer, Token, TokenStream, Tokenizer};
 
 use crate::stem;
@@ -22,22 +23,182 @@ use crate::stem;
 /// - Snowball names (`"english"`, `"russian"`, etc.) → whitespace + lowercase + stemmer
 /// - Unknown → whitespace + lowercase (same as "none")
 pub fn tokenize_text(text: &str, language: &str) -> Vec<Token> {
-    match language {
-        "none" => tokenize_simple(text),
-        "auto_detect" => tokenize_auto_detect(text),
-        #[cfg(feature = "cjk-zh")]
-        "chinese_jieba" => tokenize_cjk_chinese(text),
-        #[cfg(feature = "cjk-ja")]
-        "japanese_lindera" => tokenize_cjk_japanese(text),
-        #[cfg(feature = "cjk-ko")]
-        "korean_lindera" => tokenize_cjk_korean(text),
-        lang => {
-            if let Some(algorithm) = stem::algorithm_for_language(lang) {
-                tokenize_stemmed(text, algorithm)
-            } else {
-                tokenize_simple(text)
+    let mut meter = Unmetered;
+    let mut tokens = Tokens::over(Vec::new(), &mut meter);
+    let Ok(()) = tokens.add(text, language);
+    tokens.list
+}
+
+/// Reserve what detecting the language of a text of `len` bytes takes: a
+/// lowercase copy, at most half longer in a buffer that doubles, and a map of
+/// its distinct trigrams, no more than it has characters. A slot of the map
+/// is 17 bytes, at most 16 slots for 7 trigrams, and a list of 16 bytes for
+/// each or the map half its size stands beside it.
+pub(super) fn reserve_detection<M: Meter>(len: usize, meter: &mut M) -> Result<(), M::Stop> {
+    meter.scratch(64 * len as u64)
+}
+
+/// The tokens of one or several texts, gathered. What they take is reserved
+/// from `meter` before it is allocated, a block at a time.
+pub(super) struct Tokens<'m, M: Meter> {
+    pub(super) list: Vec<Token>,
+    meter: &'m mut M,
+    /// Bytes reserved for the tokens' texts and not taken yet.
+    ahead: usize,
+    /// The longest token so far.
+    longest: usize,
+}
+
+impl<'m, M: Meter> Tokens<'m, M> {
+    /// The least reserved at a time for the tokens' texts.
+    const TEXT_BLOCK: usize = 4 << 10;
+    /// Room of the list at first, as a list of tokens takes it.
+    const FIRST: usize = 4;
+
+    /// Tokens to add to those of `list`.
+    pub(super) fn over(list: Vec<Token>, meter: &'m mut M) -> Self {
+        Self {
+            list,
+            meter,
+            ahead: 0,
+            longest: 0,
+        }
+    }
+
+    /// Add the tokens of `text` by the pipeline of `language`, as
+    /// [`tokenize_text`] makes them.
+    pub(super) fn add(&mut self, text: &str, language: &str) -> Result<(), M::Stop> {
+        match language {
+            "none" => self.words(text, None),
+            "auto_detect" => {
+                reserve_detection(text.len(), self.meter)?;
+                match crate::lang::detect_language(text) {
+                    Some(detected) => self.add(text, detected.name),
+                    None => self.words(text, None),
+                }
+            }
+            #[cfg(feature = "cjk-zh")]
+            "chinese_jieba" => {
+                // Three segments a character at most, each in two lists that
+                // double, 72 bytes together, and the segmenter's path.
+                self.meter.scratch(256 * text.len() as u64)?;
+                self.segments(
+                    text,
+                    crate::cjk::CjkDictConfig::from_env().chinese_tokenizer(),
+                )
+            }
+            #[cfg(feature = "cjk-ja")]
+            "japanese_lindera" => {
+                self.meter.scratch(Self::LATTICE * text.len() as u64)?;
+                self.segments(
+                    text,
+                    crate::cjk::CjkDictConfig::from_env().japanese_tokenizer(),
+                )
+            }
+            #[cfg(feature = "cjk-ko")]
+            "korean_lindera" => {
+                self.meter.scratch(Self::LATTICE * text.len() as u64)?;
+                self.segments(
+                    text,
+                    crate::cjk::CjkDictConfig::from_env().korean_tokenizer(),
+                )
+            }
+            lang => self.words(text, stem::algorithm_for_language(lang)),
+        }
+    }
+
+    /// What the morphological analyzer takes for a character, reserved for
+    /// each byte: room for 16 edges of its lattice, which most positions do
+    /// not fill, and the segments made of them.
+    #[cfg(any(feature = "cjk-ja", feature = "cjk-ko"))]
+    const LATTICE: u64 = 1 << 10;
+
+    /// Add the words of `text`, lowercased and stemmed by `algorithm`.
+    ///
+    /// Uses the same tokenizer as tantivy's QueryParser to ensure consistency
+    /// between index-time and query-time tokenization. SimpleTokenizer splits
+    /// on non-alphanumeric boundaries (not just whitespace), so "ERR_TIMEOUT"
+    /// becomes ["err", "timeout"].
+    fn words(&mut self, text: &str, algorithm: Option<frostem::Algorithm>) -> Result<(), M::Stop> {
+        let mut tokenizer = SimpleTokenizer::default();
+        let stemmer = algorithm.map(frostem::Stemmer::new);
+        self.gather(text.len(), tokenizer.token_stream(text), stemmer.as_ref())
+    }
+
+    /// Add the segments a dictionary finds in `text`, or its words when the
+    /// dictionary could not be loaded. Lowercased too, for mixed CJK and
+    /// ASCII.
+    #[cfg(any(feature = "cjk-zh", feature = "cjk-ja", feature = "cjk-ko"))]
+    fn segments<T: Tokenizer, E: std::fmt::Display>(
+        &mut self,
+        text: &str,
+        tokenizer: Result<T, E>,
+    ) -> Result<(), M::Stop> {
+        match tokenizer {
+            Ok(mut tokenizer) => self.gather(text.len(), tokenizer.token_stream(text), None),
+            Err(e) => {
+                tracing::error!("failed to create a CJK tokenizer: {e}");
+                self.words(text, None)
             }
         }
+    }
+
+    /// Add every token of `stream`, which reads a text of `len` bytes.
+    fn gather(
+        &mut self,
+        len: usize,
+        mut stream: impl TokenStream,
+        stemmer: Option<&frostem::Stemmer>,
+    ) -> Result<(), M::Stop> {
+        // The stream copies each token into one buffer, which is no longer
+        // than the text: that buffer doubled, beside the one it replaces.
+        self.meter.scratch(3 * len as u64)?;
+        while stream.advance() {
+            let t = stream.token();
+            self.reserve_token(t.text.len())?;
+            let lowered = t.text.to_lowercase();
+            let text = match stemmer {
+                Some(stemmer) => stemmer.stem(&lowered).into_owned(),
+                None => lowered,
+            };
+            self.list.push(Token {
+                offset_from: t.offset_from,
+                offset_to: t.offset_to,
+                position: t.position,
+                position_length: t.position_length,
+                text,
+            });
+        }
+        Ok(())
+    }
+
+    /// Reserve what a token of `len` bytes takes: its slot in the list, and
+    /// its text. Lowercase it is at most half longer, in a buffer that
+    /// doubles; a stem is no longer than its word but for a few bytes.
+    fn reserve_token(&mut self, len: usize) -> Result<(), M::Stop> {
+        const FEW: usize = 32;
+        // The lowercase word is let go once its stem is made of it, so that
+        // of the longest token covers every one.
+        let mut text = 3 * len + FEW;
+        if len > self.longest {
+            text += 6 * (len - self.longest);
+            self.longest = len;
+        }
+        if text > self.ahead {
+            let block = text.max(Self::TEXT_BLOCK);
+            self.meter.scratch(block as u64)?;
+            self.ahead += block;
+        }
+        self.ahead -= text;
+        if self.list.len() == self.list.capacity() {
+            let room = (2 * self.list.capacity()).max(Self::FIRST);
+            // The old lists were reserved each as it was taken, so the one
+            // moved from is covered beside the new.
+            self.meter
+                .scratch((room * core::mem::size_of::<Token>()) as u64)?;
+            self.list.reserve_exact(room - self.list.len());
+        }
+        Ok(())
     }
 }
 
@@ -56,151 +217,6 @@ pub fn is_known_language(lang: &str) -> bool {
         "korean_lindera" => true,
         other => stem::algorithm_for_language(other).is_some(),
     }
-}
-
-/// Simple tokenization using tantivy's SimpleTokenizer + lowercase, no stemming.
-///
-/// Uses the same tokenizer as tantivy's QueryParser to ensure consistency
-/// between index-time and query-time tokenization. SimpleTokenizer splits
-/// on non-alphanumeric boundaries (not just whitespace), so "ERR_TIMEOUT"
-/// becomes ["err", "timeout"].
-fn tokenize_simple(text: &str) -> Vec<Token> {
-    run_tantivy_tokenizer(text, None)
-}
-
-/// Stemmed tokenization using tantivy's SimpleTokenizer + lowercase + Snowball.
-fn tokenize_stemmed(text: &str, algorithm: frostem::Algorithm) -> Vec<Token> {
-    run_tantivy_tokenizer(text, Some(algorithm))
-}
-
-/// Run tantivy's SimpleTokenizer, lowercase, and optional stemming.
-///
-/// This ensures that tokens produced for PreTokenizedString exactly match
-/// what tantivy's QueryParser would produce, preventing index/query mismatch.
-fn run_tantivy_tokenizer(text: &str, stemmer_algo: Option<frostem::Algorithm>) -> Vec<Token> {
-    let mut tokenizer = SimpleTokenizer::default();
-    let mut stream = tokenizer.token_stream(text);
-    let stemmer = stemmer_algo.map(frostem::Stemmer::new);
-    let mut tokens = Vec::new();
-
-    while stream.advance() {
-        let t = stream.token();
-        let lowered = t.text.to_lowercase();
-        let final_text = if let Some(ref s) = stemmer {
-            s.stem(&lowered).into_owned()
-        } else {
-            lowered
-        };
-        tokens.push(Token {
-            offset_from: t.offset_from,
-            offset_to: t.offset_to,
-            position: t.position,
-            position_length: t.position_length,
-            text: final_text,
-        });
-    }
-
-    tokens
-}
-
-/// Auto-detect language via whatlang, then tokenize with detected language.
-/// Falls back to simple tokenization if detection fails.
-fn tokenize_auto_detect(text: &str) -> Vec<Token> {
-    if let Some(detected) = crate::lang::detect_language(text) {
-        tokenize_text(text, detected.name)
-    } else {
-        tokenize_simple(text)
-    }
-}
-
-// -- CJK tokenization via dictionary segmenters --
-
-#[cfg(feature = "cjk-zh")]
-fn tokenize_cjk_chinese(text: &str) -> Vec<Token> {
-    use crate::cjk::CjkDictConfig;
-    use tantivy::tokenizer::{TokenStream, Tokenizer};
-
-    let mut tok = match CjkDictConfig::from_env().chinese_tokenizer() {
-        Ok(t) => t,
-        Err(e) => {
-            tracing::error!("failed to create Chinese tokenizer: {e}");
-            return tokenize_simple(text);
-        }
-    };
-    let mut stream = tok.token_stream(text);
-    let mut tokens = Vec::new();
-
-    while stream.advance() {
-        let t = stream.token();
-        tokens.push(Token {
-            offset_from: t.offset_from,
-            offset_to: t.offset_to,
-            position: t.position,
-            position_length: t.position_length,
-            // CJK: lowercase for consistency (handles mixed CJK + ASCII)
-            text: t.text.to_lowercase(),
-        });
-    }
-
-    tokens
-}
-
-#[cfg(feature = "cjk-ja")]
-fn tokenize_cjk_japanese(text: &str) -> Vec<Token> {
-    use tantivy::tokenizer::{TokenStream, Tokenizer};
-
-    let cjk_config = crate::cjk::CjkDictConfig::from_env();
-    let mut tok = match cjk_config.japanese_tokenizer() {
-        Ok(t) => t,
-        Err(e) => {
-            tracing::error!("failed to create Japanese tokenizer: {e}");
-            return tokenize_simple(text);
-        }
-    };
-    let mut stream = tok.token_stream(text);
-    let mut tokens = Vec::new();
-
-    while stream.advance() {
-        let t = stream.token();
-        tokens.push(Token {
-            offset_from: t.offset_from,
-            offset_to: t.offset_to,
-            position: t.position,
-            position_length: t.position_length,
-            text: t.text.to_lowercase(),
-        });
-    }
-
-    tokens
-}
-
-#[cfg(feature = "cjk-ko")]
-fn tokenize_cjk_korean(text: &str) -> Vec<Token> {
-    use tantivy::tokenizer::{TokenStream, Tokenizer};
-
-    let cjk_config = crate::cjk::CjkDictConfig::from_env();
-    let mut tok = match cjk_config.korean_tokenizer() {
-        Ok(t) => t,
-        Err(e) => {
-            tracing::error!("failed to create Korean tokenizer: {e}");
-            return tokenize_simple(text);
-        }
-    };
-    let mut stream = tok.token_stream(text);
-    let mut tokens = Vec::new();
-
-    while stream.advance() {
-        let t = stream.token();
-        tokens.push(Token {
-            offset_from: t.offset_from,
-            offset_to: t.offset_to,
-            position: t.position,
-            position_length: t.position_length,
-            text: t.text.to_lowercase(),
-        });
-    }
-
-    tokens
 }
 
 #[cfg(test)]

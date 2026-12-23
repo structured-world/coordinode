@@ -8,6 +8,7 @@ pub mod builder;
 pub mod expr_lower;
 pub mod logical;
 pub mod push_down;
+pub mod text_searches;
 
 pub use builder::{
     PlanError, PointEquality, annotate_vector_top_k, answers_point_lookup,

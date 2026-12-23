@@ -78,6 +78,7 @@ impl QueryFrontend for SqlFrontend {
                 fingerprint,
                 vector_consistency_hinted: false,
                 vector_build_wait: None,
+                text_searches: None,
             });
         }
         let statements = parse_bounded(text)?;
@@ -109,6 +110,8 @@ impl QueryFrontend for SqlFrontend {
                 clauses: !matches!(statement, Statement::Query(_)),
                 calls: Vec::new(),
             },
+            // SQL here has no text search.
+            text_searches: None,
         })
     }
 

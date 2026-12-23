@@ -68,7 +68,7 @@ fn fuse_raw_scores_convex_combination_weighted_sum() {
     let kinds = vec![
         RankFuseMethodKind::VectorBruteForce,
         RankFuseMethodKind::TextBm25 {
-            label: "Doc".into(),
+            label: Some("Doc".into()),
             property: "body".into(),
         },
     ];
