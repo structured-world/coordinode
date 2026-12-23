@@ -306,6 +306,15 @@ impl MeteredFile {
             .or_else(|| crate::engine::footprint::allocated_at(&self.path))
     }
 
+    /// The refusal `e` of growth `operation` asked for, with the operation and
+    /// the file named. The name alone: the error reaches clients, where the
+    /// store lies does not.
+    #[cold]
+    fn refused(&self, operation: &str, e: &std::io::Error) -> std::io::Error {
+        let name = self.path.file_name().unwrap_or_default().display();
+        std::io::Error::new(e.kind(), format!("{operation} {name}: {e}"))
+    }
+
     /// Bring the charge to what the file system allocated: the allowance
     /// charged ahead of the writer is given back, an allocation past it kept.
     fn settle(&self) {
@@ -338,7 +347,9 @@ impl std::io::Write for MeteredFile {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         let start = if self.append { self.len } else { self.pos };
         // A write lands within the file's addressable range: no overflow.
-        self.charge.grow_appending(start + buf.len() as u64)?;
+        self.charge
+            .grow_appending(start + buf.len() as u64)
+            .map_err(|e| self.refused("write to", &e))?;
         let n = self.inner.write(buf)?;
         let end = start + n as u64;
         self.pos = end;
@@ -398,7 +409,9 @@ impl FsFile for MeteredFile {
     }
 
     fn set_len(&self, size: u64) -> io::Result<()> {
-        self.charge.grow_to(size).map_err(storage_full)?;
+        self.charge
+            .grow_to(size)
+            .map_err(|e| storage_full(self.refused("set_len of", &e)))?;
         self.inner.set_len(size)?;
         self.charge.truncate_to(size);
         self.settle();

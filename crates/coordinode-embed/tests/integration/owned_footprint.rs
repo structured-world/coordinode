@@ -161,7 +161,8 @@ fn payload(seed: u64) -> String {
     out
 }
 
-fn assert_within(root: &Path, at: &str) {
+/// Returns what [`owned_bytes`] measured.
+fn assert_within(root: &Path, at: &str) -> (u64, u64) {
     let (allocated, logical) = owned_bytes(root);
     if allocated > LIMIT {
         let first = overallocated(root);
@@ -174,6 +175,7 @@ fn assert_within(root: &Path, at: &str) {
             owned_bytes(root)
         );
     }
+    (allocated, logical)
 }
 
 /// The files the file system allocated more to than their length rounded to
@@ -199,9 +201,11 @@ fn overallocated(root: &Path) -> Vec<(std::path::PathBuf, u64, u64)> {
 }
 
 /// Every file under `root` with its length and what the file system
-/// allocated to it, the largest first: what holds the room of a full store.
+/// allocated to it, the largest first, a file of several names under the
+/// first met: what holds the room of a full store.
 fn files_by_allocation(root: &Path) -> Vec<(std::path::PathBuf, u64, u64)> {
     let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     let mut pending = vec![root.to_path_buf()];
     while let Some(dir) = pending.pop() {
         // A directory or file the background work removed meanwhile holds
@@ -213,7 +217,7 @@ fn files_by_allocation(root: &Path) -> Vec<(std::path::PathBuf, u64, u64)> {
             let Ok(meta) = entry.metadata() else { continue };
             if meta.is_dir() {
                 pending.push(entry.path());
-            } else if meta.is_file() {
+            } else if meta.is_file() && seen.insert(file_id(&entry.path(), &meta)) {
                 out.push((entry.path(), meta.len(), allocated_of(&meta)));
             }
         }
@@ -356,19 +360,23 @@ fn concurrent_writers_cannot_overcommit_the_cap() {
             });
         }
     });
-    assert_within(dir.path(), "after the race");
+    let raced = assert_within(dir.path(), "after the race");
     let accepted = accepted.into_inner();
     assert!(accepted > 0, "no writer got in");
-    let running = files_by_allocation(dir.path());
     drop(db);
-    assert_within(dir.path(), "close");
-    let closed = files_by_allocation(dir.path());
+    let closed = assert_within(dir.path(), "close");
     let mut db = Database::open_with_config(capped(dir.path())).unwrap_or_else(|e| {
+        let measured = if cfg!(unix) {
+            "blocks the file system reports"
+        } else {
+            "lengths rounded up to 4096, no block count is reported"
+        };
         panic!(
             "the closed store does not open: {e:?}\n\
-             files (path, length, allocated) before the close: {running:#?}\n\
-             after the close: {closed:#?}\n\
-             after the failed open: {:#?}",
+             (allocated, length) after the race: {raced:?}, after the close: {closed:?}, \
+             after the failed open: {:?}; allocated is {measured}\n\
+             files (path, length, allocated) after the failed open: {:#?}",
+            owned_bytes(dir.path()),
             files_by_allocation(dir.path())
         )
     });

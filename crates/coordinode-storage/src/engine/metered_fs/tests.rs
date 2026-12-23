@@ -26,7 +26,8 @@ fn create(fs: &MeteredFs, path: &Path) -> Box<dyn FsFile> {
 
 /// A write that would pass the limit, with the space the file system may
 /// allocate ahead of it, is refused before it reaches the disk: the file
-/// keeps what was written before it, and the limit holds. Once the handle
+/// keeps what was written before it, and the limit holds. The refusal names
+/// the operation and the file, not where the store lies. Once the handle
 /// closes the charge is what the file system allocated.
 #[test]
 fn a_write_past_the_limit_never_reaches_the_disk() {
@@ -40,6 +41,12 @@ fn a_write_past_the_limit_never_reaches_the_disk() {
     assert!(charged(&fs) <= 25 * UNIT + ahead);
     let refused = file.write_all(&vec![2u8; 2 * UNIT as usize]).unwrap_err();
     assert_eq!(refused.kind(), std::io::ErrorKind::StorageFull);
+    let refused = refused.to_string();
+    assert!(refused.starts_with("write to table: "), "{refused}");
+    assert!(
+        !refused.contains(&dir.path().display().to_string()),
+        "{refused}"
+    );
     drop(file);
     assert_eq!(std::fs::metadata(&path).unwrap().len(), 25 * UNIT);
     assert_eq!(
@@ -144,7 +151,10 @@ fn set_len_growth_is_charged_and_refused_past_the_limit() {
         after,
         crate::engine::footprint::allocated_at(&path).unwrap()
     );
-    assert!(file.set_len(9 * UNIT).is_err());
+    let refused = file.set_len(9 * UNIT).unwrap_err();
+    assert_eq!(refused.kind(), lsm_tree::io::ErrorKind::StorageFull);
+    let refused = refused.to_string();
+    assert!(refused.contains("set_len of a: "), "{refused}");
     assert_eq!(std::fs::metadata(&path).unwrap().len(), 6 * UNIT);
     file.set_len(UNIT).unwrap();
     assert!(charged(&fs) <= UNIT);
