@@ -4,11 +4,12 @@ use std::time::Duration;
 
 use coordinode_core::txn::proposal::{Mutation, PartitionId};
 use coordinode_core::txn::timestamp::TimestampOracle;
+use coordinode_storage::engine::applied::AppliedEvent;
 use coordinode_storage::engine::config::{Durability, EndpointConfig, Media, StorageConfig, Tier};
 use coordinode_storage::engine::core::StorageEngine;
 use coordinode_storage::engine::partition::Partition;
 
-use super::CatalogWatch;
+use super::{CatalogWatch, QUEUE, Wakes};
 
 /// How long a wake-up that must not come is given to come.
 const QUIET: Duration = Duration::from_millis(300);
@@ -112,6 +113,33 @@ fn a_worker_is_woken_when_its_view_holds_the_change() {
     drop(views);
     stop.stop();
     sleeper.join().expect("the sleeper ends");
+}
+
+/// Schema changes that never pause are taken a portion at a time: taken until
+/// none is left, they would keep the watch from the wake-up it already owes
+/// and from its stop. The first change stays the one owed.
+#[test]
+fn changes_without_a_pause_are_taken_a_portion_at_a_time() {
+    let change = |commit_ts: u64| AppliedEvent::Keys {
+        seq: commit_ts,
+        index: 0,
+        commit_ts,
+        keys: Arc::from([b"schema:label:Busy".to_vec()]),
+    };
+    let mut taken = 1;
+    let mut wakes = Wakes::default();
+    wakes.take_portion(
+        change(1),
+        || {
+            taken += 1;
+            assert!(taken <= QUEUE as u64, "took more than a portion");
+            Some(change(taken))
+        },
+        || 0,
+    );
+    assert_eq!(taken, QUEUE as u64, "a portion is taken whole");
+    assert_eq!(wakes.owed, Some(1), "the first change is still owed");
+    assert_eq!(wakes.later, Some(QUEUE as u64));
 }
 
 /// Closing the store does not wait for a commit the watch waits out.

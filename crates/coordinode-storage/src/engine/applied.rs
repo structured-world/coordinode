@@ -309,6 +309,12 @@ impl AppliedStop {
         self.0.stopped.store(true, Ordering::Release);
         self.0.wake.interrupt();
     }
+
+    /// Whether [`Self::stop`] was called. A wait hands out a queued event
+    /// first, so a consumer whose events keep coming asks this between them.
+    pub fn is_stopped(&self) -> bool {
+        self.0.stopped.load(Ordering::Acquire)
+    }
 }
 
 /// Wakes the consumer of one subscription from another thread for work its
