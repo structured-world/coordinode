@@ -15338,41 +15338,40 @@ fn take_text_indexes(
     use crate::index::text_registry::{FindError, TextTarget};
 
     let failed = |e: ExecutionError| FindError::Failed(e.to_string());
-    let mut pairs: Vec<(String, &str, bool)> = labels
+    let mut pairs: Vec<(String, &str)> = labels
         .iter()
-        .map(|label| ((*label).to_owned(), property, true))
+        .map(|label| ((*label).to_owned(), property))
         .collect();
     for text in searched {
         let over = text.property.as_str();
         match &text.label {
             Some(label) if registry.has_index(label, over) => {
-                pairs.push((label.clone(), over, false));
+                pairs.push((label.clone(), over));
             }
             _ => {
                 let of = registry.labels_indexing(over).into_iter();
-                pairs.extend(of.map(|label| (label, over, false)));
+                pairs.extend(of.map(|label| (label, over)));
             }
         }
     }
-    pairs.sort_unstable_by(|a, b| (&a.0, a.1, !a.2).cmp(&(&b.0, b.1, !b.2)));
-    pairs.dedup_by(|a, b| (&a.0, a.1) == (&b.0, b.1));
+    pairs.sort_unstable();
+    pairs.dedup();
     // The indexes answer with this statement's interpretation of each label;
     // the pairs of one label are neighbours.
     let mut carriers: Vec<(&str, Option<crate::index::membership::LabelCarriers>)> = Vec::new();
-    for (label, _, _) in &pairs {
+    for (label, _) in &pairs {
         if carriers.last().is_none_or(|(of, _)| of != label) {
             carriers.push((label, view_carriers(ctx, label).map_err(failed)?));
         }
     }
     let mut targets = Vec::with_capacity(pairs.len());
     let mut of = carriers.iter().peekable();
-    for (label, property, required) in &pairs {
+    for (label, property) in &pairs {
         while of.next_if(|(carried, _)| carried != label).is_some() {}
         targets.push(TextTarget {
             label,
             property,
             carriers: of.peek().and_then(|(_, carriers)| carriers.as_ref()),
-            required: *required,
         });
     }
     let mut work = coordinode_core::budget::BatchedWork::new(&ctx.budget);

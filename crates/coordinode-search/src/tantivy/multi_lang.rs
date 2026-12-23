@@ -23,7 +23,6 @@ use tantivy::tokenizer::PreTokenizedString;
 use super::corpus::Corpus;
 use super::pending::{Highlight, Matches, PendingDocuments, ReadDocuments};
 use super::tokenize;
-use super::validity::{Validities, Validity};
 use super::view::{self, IndexView};
 use super::{Aside, HighlightedResult, Scope, TextIndex, TextSearchError, TextSearchResult};
 
@@ -137,8 +136,6 @@ impl MultiLangConfig {
 pub struct MultiLanguageTextIndex {
     inner: TextIndex,
     config: Arc<MultiLangConfig>,
-    /// Where the held state of each node with a timeline holds.
-    validities: Validities,
 }
 
 impl MultiLanguageTextIndex {
@@ -171,7 +168,6 @@ impl MultiLanguageTextIndex {
         Self {
             inner,
             config: Arc::new(config),
-            validities: Validities::default(),
         }
     }
 
@@ -222,29 +218,6 @@ impl MultiLanguageTextIndex {
     /// A failed read of the index.
     pub fn scope_members(&self, scope: Scope) -> Result<Vec<u64>, TextSearchError> {
         self.inner.scope_members(scope)
-    }
-
-    /// Record that the state held for `node_id` (its document, or the lack
-    /// of one) holds over `validity` of valid time; [`Validity::ALWAYS`] for
-    /// a node without a timeline. Set it with every change of the node.
-    pub fn set_validity(&mut self, node_id: u64, validity: Validity) {
-        self.validities.set(node_id, validity);
-    }
-
-    /// Forget every recorded validity, as for an index replaced whole.
-    pub fn clear_validities(&mut self) {
-        self.validities.clear();
-    }
-
-    /// The nodes whose held state does not hold at instant `at`: a search
-    /// at `at` reads them from their timelines instead.
-    pub fn outside(&self, at: i64) -> Vec<u64> {
-        self.validities.outside(at)
-    }
-
-    /// The earliest instant at which some node's held state stops holding.
-    pub fn first_end(&self) -> Option<i64> {
-        self.validities.first_end()
     }
 
     /// Create an empty index at `dir`, replacing whatever it held, with files
@@ -642,7 +615,9 @@ impl MultiLanguageTextIndex {
 
 /// One commit of a [`MultiLanguageTextIndex`], taken by
 /// [`MultiLanguageTextIndex::view`]: what several searches answer from
-/// together. It keeps the files of its commit in use until it is dropped.
+/// together. It keeps the files of its commit in use until it is dropped. A
+/// clone is of the same commit and costs a few reference counts.
+#[derive(Clone)]
 pub struct TextIndexView {
     index: IndexView,
     config: Arc<MultiLangConfig>,

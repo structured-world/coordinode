@@ -101,6 +101,7 @@ impl ReadFields {
 /// One commit of a [`TextIndex`] with its statistics. Costs a few reference
 /// counts whatever the index holds, and keeps the files of its commit in use
 /// until it is dropped.
+#[derive(Clone)]
 pub(crate) struct IndexView {
     pub(crate) searcher: Searcher,
     pub(crate) fields: ReadFields,

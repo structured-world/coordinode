@@ -703,7 +703,6 @@ fn a_change_applied_before_it_was_followed_refuses_its_readers_until_followed() 
                     label: "Thing",
                     property: "title",
                     carriers: reader.as_ref(),
-                    required: true,
                 }],
                 (&read, 1, &[0]),
                 || Ok(&interner),

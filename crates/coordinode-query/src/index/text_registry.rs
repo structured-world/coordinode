@@ -8,14 +8,16 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LockResult, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, Mutex, RwLock};
 
 use coordinode_core::budget::BudgetStop;
 use coordinode_core::graph::intern::FieldInterner;
 use coordinode_core::graph::node::{NodeId, NodeRecord, decode_node_key, decode_temporal_node_key};
 use coordinode_modality::{LocalNodeStore, NodeStore as _, StoreError};
-use coordinode_search::tantivy::multi_lang::{MultiLangConfig, MultiLanguageTextIndex};
-use coordinode_search::tantivy::validity::Validity;
+use coordinode_search::tantivy::multi_lang::{
+    MultiLangConfig, MultiLanguageTextIndex, TextIndexView,
+};
+use coordinode_search::tantivy::validity::{Validities, Validity};
 use coordinode_search::tantivy::{Scope, TextSearchError, TextSearchResult};
 use coordinode_storage::engine::transaction::Transaction;
 use coordinode_storage::error::StorageError;
@@ -47,10 +49,8 @@ pub enum FindError {
     Budget(BudgetStop),
     /// The index cannot answer yet: its reader is behind its last commit
     /// until the worker maintaining it catches it up, whether that commit
-    /// landed is unknown until the index is opened again, it follows a
-    /// change of what a type implies, or it was being built again when a
-    /// statement took the other indexes it searches. Nothing older is
-    /// answered meanwhile.
+    /// landed is unknown until the index is opened again, or it follows a
+    /// change of what a type implies. Nothing older is answered meanwhile.
     NotReady {
         /// The indexed label.
         label: String,
@@ -107,63 +107,64 @@ impl From<StorageError> for FindError {
 /// both change under one lock, and a step on an index dropped or replaced
 /// since changes that installation alone, never the one registered after.
 struct Installed {
-    index: MultiLanguageTextIndex,
+    documents: Documents,
+    /// Where the held state of each node with a timeline holds.
+    validities: Validities,
     held: Held,
     /// Moves whenever `held` changes or the documents are replaced; drawn
     /// from the registry's sequence, so no two installations share one.
     revision: u64,
 }
 
+/// What searches of an installed index answer from.
+enum Documents {
+    /// The index, as its last commit left it.
+    Index(Box<MultiLanguageTextIndex>),
+    /// Its last commit, or why that does not answer, while a rebuild works on
+    /// the index itself. A rebuild that panicked never puts the index back:
+    /// that commit goes on answering, and no write is taken any more.
+    Rebuilding(Result<TextIndexView, FindError>),
+}
+
 /// Thread-safe handle to one installed text index.
 type TextHandle = Arc<InstalledSlot>;
 
-/// An installed text index under its lock, with what a reader wants to know
-/// before it waits for that lock.
+/// An installed text index under its locks.
 struct InstalledSlot {
+    /// Held through every change of the index, a rebuild's reading of the
+    /// whole store included, so changes follow one another. Taken before
+    /// `installed`, and by no reader.
+    changing: Mutex<()>,
+    /// Never held through a rebuild: what is there answers until it ends.
     installed: RwLock<Installed>,
-    /// How many builds hold the lock, or wait for it, to read the whole
-    /// store under it. Every other holder is brief.
-    rebuilds: core::sync::atomic::AtomicUsize,
 }
 
-impl InstalledSlot {
-    fn new(installed: Installed) -> Self {
-        Self {
-            installed: RwLock::new(installed),
-            rebuilds: core::sync::atomic::AtomicUsize::new(0),
+/// The index of `(label, property)` cannot be locked.
+fn poisoned((label, property): (&str, &str)) -> String {
+    format!("text index :{label}({property}): lock poisoned")
+}
+
+impl Installed {
+    /// The last commit, to search while the index moves on.
+    ///
+    /// # Errors
+    ///
+    /// Why it does not answer, as the search of `(label, property)` fails.
+    fn view(&self, of: (&str, &str)) -> Result<TextIndexView, FindError> {
+        match &self.documents {
+            Documents::Index(index) => index.view().map_err(|e| search::index_error(of, e)),
+            Documents::Rebuilding(last) => last.clone(),
         }
     }
 
-    fn read(&self) -> LockResult<RwLockReadGuard<'_, Installed>> {
-        self.installed.read()
-    }
-
-    fn write(&self) -> LockResult<RwLockWriteGuard<'_, Installed>> {
-        self.installed.write()
-    }
-
-    /// Whether a build holds the index, or is about to, for as long as it
-    /// reads the store.
-    fn being_rebuilt(&self) -> bool {
-        self.rebuilds.load(core::sync::atomic::Ordering::Acquire) > 0
-    }
-
-    /// Tell readers of a build until the guard is dropped.
-    fn rebuild(&self) -> Rebuild<'_> {
-        self.rebuilds
-            .fetch_add(1, core::sync::atomic::Ordering::AcqRel);
-        Rebuild(self)
-    }
-}
-
-/// One build under way, see [`InstalledSlot::rebuild`].
-struct Rebuild<'a>(&'a InstalledSlot);
-
-impl Drop for Rebuild<'_> {
-    fn drop(&mut self) {
-        self.0
-            .rebuilds
-            .fetch_sub(1, core::sync::atomic::Ordering::AcqRel);
+    /// Take the index of `of` out to rebuild it, its last commit answering in
+    /// its place; `None` when a rebuild never put it back.
+    fn take_out(&mut self, of: (&str, &str)) -> Option<Box<MultiLanguageTextIndex>> {
+        let last = Documents::Rebuilding(self.view(of));
+        match core::mem::replace(&mut self.documents, last) {
+            Documents::Index(index) => Some(index),
+            Documents::Rebuilding(_) => None,
+        }
     }
 }
 
@@ -615,7 +616,7 @@ impl TextIndexRegistry {
         let indexes = self.indexes.read().ok()?;
         indexes
             .values()
-            .filter_map(|handle| handle.read().ok()?.index.first_end())
+            .filter_map(|handle| handle.installed.read().ok()?.validities.first_end())
             .min()
     }
 
@@ -625,8 +626,14 @@ impl TextIndexRegistry {
         self.indexes.read().is_ok_and(|indexes| {
             indexes.values().any(|handle| {
                 handle
+                    .installed
                     .read()
-                    .is_ok_and(|installed| installed.index.inner().reader_behind())
+                    .is_ok_and(|installed| match &installed.documents {
+                        Documents::Index(index) => index.inner().reader_behind(),
+                        // Looked at again once the rebuild ended, which moves
+                        // the reader itself.
+                        Documents::Rebuilding(last) => last.is_err(),
+                    })
             })
         })
     }
@@ -640,13 +647,18 @@ impl TextIndexRegistry {
         };
         let mut all = true;
         for ((label, property), handle) in indexes.iter() {
-            let Ok(installed) = handle.read() else {
+            let Ok(installed) = handle.installed.read() else {
                 all = false;
                 continue;
             };
-            if let Err(e) = installed.index.catch_up() {
-                tracing::warn!(label, property, error = %e, "text index reader still behind its last commit");
-                all = false;
+            match &installed.documents {
+                Documents::Index(index) => {
+                    if let Err(e) = index.catch_up() {
+                        tracing::warn!(label, property, error = %e, "text index reader still behind its last commit");
+                        all = false;
+                    }
+                }
+                Documents::Rebuilding(last) => all &= last.is_ok(),
             }
         }
         all
@@ -656,7 +668,7 @@ impl TextIndexRegistry {
     /// not hold at `at`.
     pub fn outside(&self, label: &str, property: &str, at: i64) -> Vec<NodeId> {
         self.get(label, property)
-            .and_then(|handle| Some(handle.read().ok()?.index.outside(at)))
+            .and_then(|handle| Some(handle.installed.read().ok()?.validities.outside(at)))
             .unwrap_or_default()
             .into_iter()
             .map(NodeId::from_raw)
@@ -673,20 +685,15 @@ impl TextIndexRegistry {
         property: &str,
         changes: &[NodeText],
     ) -> Result<(), String> {
-        let Some(handle) = self.get(label, property) else {
-            return Ok(());
-        };
         let (upserts, removals) = split_changes(property, changes);
-        let mut installed = handle
-            .write()
-            .map_err(|_| format!("text index :{label}({property}) lock poisoned"))?;
-        let idx = &mut installed.index;
-        idx.apply_scoped_changes(&upserts, &removals)
-            .map_err(|e| format!("text index :{label}({property}): {e}"))?;
-        for change in changes {
-            idx.set_validity(change.node_id.as_raw(), change.validity);
-        }
-        Ok(())
+        self.change_index((label, property), (None, false), |index, _, validities| {
+            index.apply_scoped_changes(&upserts, &removals)?;
+            for change in changes {
+                validities.set(change.node_id.as_raw(), change.validity);
+            }
+            Ok(())
+        })
+        .map(drop)
     }
 
     /// Write the documents of the nodes `rows` (at valid-time instant `at`)
@@ -711,7 +718,8 @@ impl TextIndexRegistry {
         guard: Option<u64>,
         choose: impl FnOnce(&Held) -> Option<Judged>,
     ) -> Result<bool, String> {
-        let wrote = self.with_index_at(label, property, guard, |index, held| {
+        let guard = (guard, false);
+        let wrote = self.change_index((label, property), guard, |index, held, validities| {
             let Some((carriers, candidate)) = choose(held) else {
                 return Ok(false);
             };
@@ -726,7 +734,7 @@ impl TextIndexRegistry {
             let (upserts, removals) = split_changes(property, &changes);
             index.apply_scoped_changes(&upserts, &removals)?;
             for change in &changes {
-                index.set_validity(change.node_id.as_raw(), change.validity);
+                validities.set(change.node_id.as_raw(), change.validity);
             }
             Ok(true)
         })?;
@@ -750,27 +758,31 @@ impl TextIndexRegistry {
         guard: u64,
         settled: Held,
     ) -> Result<bool, String> {
-        let done =
-            self.with_index_revised(label, property, (Some(guard), true), |index, held| {
-                index.settle(dropped)?;
-                *held = settled;
-                Ok(())
-            })?;
+        let guard = (Some(guard), true);
+        let done = self.change_index((label, property), guard, |index, held, _| {
+            index.settle(dropped)?;
+            *held = settled;
+            Ok(())
+        })?;
         Ok(done.is_some())
     }
 
     /// The interpretations the documents of the index of `(label, property)`
-    /// hold; `None` when there is no such index.
+    /// hold as searches find them; `None` when there is no such index.
     pub fn held(&self, label: &str, property: &str) -> Option<Held> {
-        self.held_at(label, property).map(|(held, _)| held)
+        let handle = self.get(label, property)?;
+        let installed = handle.installed.read().ok()?;
+        Some(installed.held.clone())
     }
 
-    /// [`Self::held`] with its revision, which moves whenever the
-    /// interpretations change: a step bound to one revision is refused once
-    /// another changed them, even back to equal ones.
+    /// [`Self::held`] with its revision, to decide a change of them by: a
+    /// step bound to one revision is refused once another changed them, even
+    /// back to equal ones. Waits for a rebuild under way, which leaves other
+    /// ones: decided by those before it, a second rebuild would follow.
     pub fn held_at(&self, label: &str, property: &str) -> Option<(Held, u64)> {
         let handle = self.get(label, property)?;
-        let installed = handle.read().ok()?;
+        let _changing = handle.changing.lock().ok()?;
+        let installed = handle.installed.read().ok()?;
         Some((installed.held.clone(), installed.revision))
     }
 
@@ -800,39 +812,49 @@ impl TextIndexRegistry {
         guard: Option<u64>,
         step: impl FnOnce(&mut MultiLanguageTextIndex, &mut Held) -> Result<T, TextSearchError>,
     ) -> Result<Option<(T, u64)>, String> {
-        self.with_index_revised(label, property, (guard, false), step)
+        self.change_index((label, property), (guard, false), |index, held, _| {
+            step(index, held)
+        })
     }
 
-    /// [`Self::with_index_at`], moving the revision on even when the
-    /// interpretations end equal when `rewrites` is set: a step that
-    /// replaces the documents wholesale, after which no step bound to the
+    /// [`Self::with_index_at`] with the intervals the nodes' states hold
+    /// over, moving the revision on even when the interpretations end equal
+    /// when `rewrites` is set: a step after which no step bound to the
     /// documents before may run.
-    fn with_index_revised<T>(
+    fn change_index<T>(
         &self,
-        label: &str,
-        property: &str,
+        (label, property): (&str, &str),
         (guard, rewrites): (Option<u64>, bool),
-        step: impl FnOnce(&mut MultiLanguageTextIndex, &mut Held) -> Result<T, TextSearchError>,
+        step: impl FnOnce(
+            &mut MultiLanguageTextIndex,
+            &mut Held,
+            &mut Validities,
+        ) -> Result<T, TextSearchError>,
     ) -> Result<Option<(T, u64)>, String> {
         let Some(handle) = self.get(label, property) else {
             return Ok(None);
         };
-        let failed =
-            |what: &dyn std::fmt::Display| format!("text index :{label}({property}): {what}");
-        let mut installed = handle.write().map_err(|_| failed(&"lock poisoned"))?;
+        let poisoned = || poisoned((label, property));
+        let _changing = handle.changing.lock().map_err(|_| poisoned())?;
+        let mut installed = handle.installed.write().map_err(|_| poisoned())?;
         if guard.is_some_and(|guard| guard != installed.revision) {
             return Ok(None);
         }
         // What the installation holds changes with its documents, under its
         // lock: a step on one dropped or replaced meanwhile changes only it.
         let Installed {
-            index,
+            documents: Documents::Index(index),
+            validities,
             held,
             revision,
-        } = &mut *installed;
+        } = &mut *installed
+        else {
+            return Err(poisoned());
+        };
         // Changed on a copy: a failed step leaves what it holds as it was.
         let mut after = held.clone();
-        let outcome = step(index, &mut after).map_err(|e| failed(&e))?;
+        let outcome = step(index, &mut after, validities)
+            .map_err(|e| format!("text index :{label}({property}): {e}"))?;
         if after != *held || rewrites {
             *held = after;
             *revision = self.next_revision();
@@ -845,30 +867,54 @@ impl TextIndexRegistry {
     /// texts as the store holds them under the interpretations it returns
     /// with them; how many documents it then holds.
     ///
-    /// The index stays locked from before the scan until the rebuilt
-    /// contents are committed, so a change folded in meanwhile lands after
-    /// the rebuild rather than under it: the scan reads every commit applied
-    /// before it started, and the worker folds every one after.
+    /// Changes of the index wait from before the scan until the rebuilt
+    /// contents are committed, so one folded in meanwhile lands after the
+    /// rebuild rather than under it: the scan reads every commit applied
+    /// before it started, and the worker folds every one after. Searches do
+    /// not wait: they answer from the last commit before the rebuild, with
+    /// the interpretations and intervals of its documents, until all of it is
+    /// replaced in one step. A failed rebuild leaves the index as it was,
+    /// unless whether its commit landed is unknown: searches refuse it then.
+    ///
+    /// # Errors
+    ///
+    /// The scan or a write failed.
     pub fn rebuild_index(
         &self,
         label: &str,
         property: &str,
         scan: impl FnOnce() -> Result<(Vec<NodeText>, Held), String>,
     ) -> Result<usize, String> {
-        let handle = self.get(label, property);
-        let _under_way = handle.as_deref().map(InstalledSlot::rebuild);
-        let rebuilt = self.with_index_revised(label, property, (None, true), |idx, held| {
-            let (scanned, interpretation) = scan().map_err(TextSearchError::IndexCorrupted)?;
-            let (documents, _) = split_changes(property, &scanned);
-            idx.replace_all_scoped(&documents)?;
-            idx.clear_validities();
-            for node in &scanned {
-                idx.set_validity(node.node_id.as_raw(), node.validity);
-            }
-            *held = interpretation;
-            Ok(documents.len())
-        })?;
-        Ok(rebuilt.map_or(0, |(documents, _)| documents))
+        let of = (label, property);
+        let Some(handle) = self.get(label, property) else {
+            return Ok(0);
+        };
+        let _changing = handle.changing.lock().map_err(|_| poisoned(of))?;
+        let installed = || handle.installed.write().map_err(|_| poisoned(of));
+        let mut index = installed()?.take_out(of).ok_or_else(|| poisoned(of))?;
+        let rebuilt =
+            scan()
+                .map_err(TextSearchError::IndexCorrupted)
+                .and_then(|(scanned, held)| {
+                    let (documents, _) = split_changes(property, &scanned);
+                    index.replace_all_scoped(&documents)?;
+                    let mut validities = Validities::default();
+                    for node in &scanned {
+                        validities.set(node.node_id.as_raw(), node.validity);
+                    }
+                    Ok((documents.len(), validities, held))
+                });
+        let mut installed = installed()?;
+        // What is replaced is dropped once searches can go on.
+        let _last = core::mem::replace(&mut installed.documents, Documents::Index(index));
+        let (documents, validities, held) =
+            rebuilt.map_err(|e| format!("text index :{label}({property}): {e}"))?;
+        let _before = core::mem::replace(&mut installed.validities, validities);
+        installed.held = held;
+        installed.revision = self.next_revision();
+        drop(installed);
+        self.held_changes.changed();
+        Ok(documents)
     }
 
     /// Convert a `TextIndexConfig` to `MultiLangConfig`.
@@ -979,12 +1025,17 @@ impl TextIndexRegistry {
             // revision no other installation had: a step bound to a dropped
             // one is refused rather than mistaken for one on this.
             let installed = Installed {
-                index: text_index,
+                documents: Documents::Index(Box::new(text_index)),
+                validities: Validities::default(),
                 held: Held::default(),
                 revision: self.next_revision(),
             };
             if let Ok(mut indexes) = self.indexes.write() {
-                indexes.insert(key, Arc::new(InstalledSlot::new(installed)));
+                let slot = InstalledSlot {
+                    changing: Mutex::new(()),
+                    installed: RwLock::new(installed),
+                };
+                indexes.insert(key, Arc::new(slot));
             }
         }
 
@@ -1060,28 +1111,27 @@ impl TextIndexRegistry {
     /// per-node override, auto-detect, or default). This ensures tokens
     /// match the query-time tokenization in `search()`/`search_with_language()`.
     pub fn on_text_written(&self, label: &str, node_id: NodeId, property: &str, text: &str) {
-        if let Some(handle) = self.get(label, property)
-            && let Ok(mut installed) = handle.write()
-        {
-            let mut props = HashMap::new();
-            props.insert(property.to_string(), text.to_string());
-            if let Err(e) = installed.index.add_node(node_id.as_raw(), &props) {
-                tracing::warn!(
-                    label,
-                    property,
-                    node_id = node_id.as_raw(),
-                    "failed to index text: {e}"
-                );
-            }
+        let mut props = HashMap::new();
+        props.insert(property.to_string(), text.to_string());
+        let written = self.with_index(label, property, |index, _| {
+            index.add_node(node_id.as_raw(), &props)
+        });
+        if let Err(e) = written {
+            tracing::warn!(
+                label,
+                property,
+                node_id = node_id.as_raw(),
+                "failed to index text: {e}"
+            );
         }
     }
 
     /// Remove a document from applicable text indexes.
     pub fn on_text_deleted(&self, label: &str, node_id: NodeId, property: &str) {
-        if let Some(handle) = self.get(label, property)
-            && let Ok(mut installed) = handle.write()
-            && let Err(e) = installed.index.delete_document(node_id.as_raw())
-        {
+        let deleted = self.with_index(label, property, |index, _| {
+            index.delete_document(node_id.as_raw())
+        });
+        if let Err(e) = deleted {
             tracing::warn!(
                 label,
                 property,
@@ -1091,7 +1141,9 @@ impl TextIndexRegistry {
         }
     }
 
-    /// Search the text index for a (label, property) pair.
+    /// Search the last commit of the text index for a (label, property) pair,
+    /// the one before its rebuild while that runs; `None` when there is no
+    /// such index or it does not answer.
     pub fn search(
         &self,
         label: &str,
@@ -1099,9 +1151,31 @@ impl TextIndexRegistry {
         query: &str,
         limit: usize,
     ) -> Option<Vec<TextSearchResult>> {
+        use coordinode_search::tantivy::multi_lang::TextRequest;
+        use coordinode_search::tantivy::pending::{Matches, PendingDocuments};
+
         let handle = self.get(label, property)?;
-        let installed = handle.read().ok()?;
-        installed.index.search(query, limit).ok()
+        // The lock is let go before the search runs.
+        let view = handle.installed.read().ok()?.view((label, property)).ok()?;
+        let request = TextRequest::Terms {
+            query,
+            language: None,
+            snippets: false,
+        };
+        let hits = view
+            .find(
+                request,
+                Matches::Top(limit),
+                &PendingDocuments::none(),
+                None,
+                &mut coordinode_core::budget::Unmetered,
+            )
+            .ok()?;
+        let found = hits.into_iter().map(|hit| TextSearchResult {
+            node_id: hit.node_id,
+            score: hit.score,
+        });
+        Some(found.collect())
     }
 
     /// Get the base directory.

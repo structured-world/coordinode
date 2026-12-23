@@ -32,10 +32,6 @@ pub struct TextTarget<'a> {
     /// every node is read in place of this index when it does not hold it
     /// (see [`answer`]).
     pub carriers: Option<&'a LabelCarriers>,
-    /// Whether the reader searches this index for certain, and so waits
-    /// while it is being built again. One it only may search is left out of
-    /// the view then, and a search of it fails as not ready.
-    pub required: bool,
 }
 
 /// Several text indexes with the documents read in place of theirs, all from
@@ -354,7 +350,7 @@ impl TextTarget<'_> {
 }
 
 /// A failure of the index of `(label, property)` as its search fails with it.
-fn index_error((label, property): (&str, &str), e: TextSearchError) -> FindError {
+pub(super) fn index_error((label, property): (&str, &str), e: TextSearchError) -> FindError {
     match e {
         TextSearchError::Budget(stop) => FindError::Budget(stop),
         TextSearchError::ReaderBehind | TextSearchError::CommitUnknown(_) => FindError::NotReady {
@@ -552,7 +548,9 @@ impl TextIndexRegistry {
     /// nodes they do not answer for are chosen, once for all of them, `also`
     /// asked under the same locks: a commit folded before is among the nodes
     /// `also` names. They are let go before anything is read or searched: a
-    /// commit folded after that is not in what was taken.
+    /// commit folded after that is not in what was taken. One being rebuilt
+    /// is taken as its last commit before that, without waiting: what was
+    /// written since is not folded either, and is read from the store.
     ///
     /// The view of `read` alone does not fix what those nodes hold, since a
     /// commit stamped below it may land while they are read. Such commits
@@ -617,25 +615,12 @@ impl TextIndexRegistry {
         // taking them in different orders, or one taking an index twice,
         // would wait on each other through a writer queued between them.
         let mut order: Vec<&TextTarget<'_>> = targets.iter().collect();
-        order.sort_unstable_by_key(|target| (target.label, target.property, !target.required));
+        order.sort_unstable_by_key(|target| (target.label, target.property));
         order.dedup_by_key(|target| (target.label, target.property));
         let installed: Vec<(&TextTarget<'_>, TextHandle)> = order
             .into_iter()
             .filter_map(|target| Some((target, self.get(target.label, target.property)?)))
             .collect();
-        let poisoned = |target: &TextTarget<'_>| {
-            FindError::Failed(format!(
-                "text index :{}({}): lock poisoned",
-                target.label, target.property
-            ))
-        };
-        // A build holds its index for as long as it reads the store: it is
-        // waited for before the others are held.
-        for (target, handle) in &installed {
-            if target.required && handle.being_rebuilt() {
-                drop(handle.read().map_err(|_| poisoned(target))?);
-            }
-        }
 
         let mut indexes = Vec::with_capacity(installed.len());
         let mut parts: Vec<Part<'_>> = Vec::with_capacity(installed.len());
@@ -644,12 +629,11 @@ impl TextIndexRegistry {
         for (target, handle) in &installed {
             #[cfg(any(test, feature = "test-hooks"))]
             super::run_hook(&super::BEFORE_SEARCH, target.property);
-            if !target.required && handle.being_rebuilt() {
-                let reason = "the index is being built again";
-                indexes.push(target.taken(Err(target.not_ready(reason))));
-                continue;
-            }
-            let held = handle.read().map_err(|_| poisoned(target))?;
+            let of = (target.label, target.property);
+            let held = handle
+                .installed
+                .read()
+                .map_err(|_| FindError::Failed(super::poisoned(of)))?;
             // Read under the index's lock, which every change of what it
             // holds takes too: the documents and the interpretations they
             // hold agree.
@@ -663,17 +647,16 @@ impl TextIndexRegistry {
                 }
                 Answer::Unable => (None, true),
             };
-            let view = match held.index.view() {
+            let view = match held.view(of) {
                 Ok(view) => view,
                 Err(e) => {
-                    let e = index_error((target.label, target.property), e);
                     indexes.push(target.taken(Err(e)));
                     continue;
                 }
             };
             if !every {
                 for at in instants {
-                    outside.extend(held.index.outside(*at));
+                    outside.extend(held.validities.outside(*at));
                 }
             }
             locked.push(held);

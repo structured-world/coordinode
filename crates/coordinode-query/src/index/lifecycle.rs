@@ -543,10 +543,10 @@ impl BuildIndex {
 }
 
 /// The build of a full-text index over `properties` of `label`: each
-/// property's index is filled from the texts the member stores, holding the
-/// index while it scans, so a commit after the scan starts reaches it
-/// through the text worker and lands after the backfill rather than under
-/// it. Returns how many distinct nodes it indexed.
+/// property's index is filled from the texts the member stores, its other
+/// changes held back from before the scan, so a commit after the scan starts
+/// reaches it through the text worker and lands after the backfill rather
+/// than under it. Returns how many distinct nodes it indexed.
 pub fn text_build(label: String, properties: Vec<String>) -> LocalBuild {
     Box::new(move |env: &dyn BuildEnvironment| {
         let registry = env

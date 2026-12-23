@@ -37,15 +37,17 @@ impl Validity {
 /// The bounded intervals of the nodes an index holds, searchable by bound.
 /// A node held for every instant has no entry.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct Validities {
+pub struct Validities {
     by_node: HashMap<u64, Validity>,
     starts: BTreeSet<(i64, u64)>,
     ends: BTreeSet<(i64, u64)>,
 }
 
 impl Validities {
-    /// Record that `node_id`'s indexed state holds over `validity`.
-    pub(crate) fn set(&mut self, node_id: u64, validity: Validity) {
+    /// Record that `node_id`'s indexed state (its document, or the lack of
+    /// one) holds over `validity`; [`Validity::ALWAYS`] for a node without a
+    /// timeline. Set it with every change of the node.
+    pub fn set(&mut self, node_id: u64, validity: Validity) {
         if let Some(old) = self.by_node.remove(&node_id) {
             if let Some(from) = old.from {
                 self.starts.remove(&(from, node_id));
@@ -66,14 +68,9 @@ impl Validities {
         self.by_node.insert(node_id, validity);
     }
 
-    /// Forget every node.
-    pub(crate) fn clear(&mut self) {
-        *self = Self::default();
-    }
-
     /// The nodes whose indexed state does not hold at `at`, in ascending id
-    /// order.
-    pub(crate) fn outside(&self, at: i64) -> Vec<u64> {
+    /// order: a search at `at` reads them from their timelines instead.
+    pub fn outside(&self, at: i64) -> Vec<u64> {
         let ended = self.ends.range(..=(at, u64::MAX)).map(|(_, node)| *node);
         let not_begun = self
             .starts
@@ -87,7 +84,7 @@ impl Validities {
 
     /// The earliest instant at which some node's indexed state stops
     /// holding.
-    pub(crate) fn first_end(&self) -> Option<i64> {
+    pub fn first_end(&self) -> Option<i64> {
         self.ends.first().map(|(until, _)| *until)
     }
 }

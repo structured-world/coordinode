@@ -72,21 +72,19 @@ fn labels_indexing_names_every_label_with_an_index_of_the_property() {
     assert!(reg.labels_indexing("absent").is_empty());
 }
 
-/// While another label's index is being built again, holding its lock, a
-/// reader that only may search it takes the others and answers from them; a
-/// search of that one then fails as not ready, naming it, and one of an index
-/// never installed finds none. Bug prevented: a statement waited for the
-/// whole build of an index it never came to search.
-#[test]
-fn an_index_being_rebuilt_holds_up_no_reader_that_only_may_search_it() {
-    use coordinode_search::tantivy::multi_lang::TextRequest;
-    use coordinode_search::tantivy::pending::Matches;
+/// An empty store and a registry over `dir` with a text index of the body of
+/// posts, holding node 1, and one of pages, holding node 2.
+fn posts_and_pages(
+    dir: &TempDir,
+) -> (
+    coordinode_storage::engine::core::StorageEngine,
+    TextIndexRegistry,
+) {
     use coordinode_storage::engine::config::{
         Durability, EndpointConfig, Media, StorageConfig, Tier,
     };
     use coordinode_storage::engine::core::StorageEngine;
 
-    let dir = TempDir::new().unwrap();
     let engine = StorageEngine::open(&StorageConfig::with_endpoints(vec![EndpointConfig::new(
         "default",
         dir.path().join("data"),
@@ -102,69 +100,263 @@ fn an_index_being_rebuilt_holds_up_no_reader_that_only_may_search_it() {
             .unwrap();
         reg.on_text_written(label, NodeId::from_raw(raw), "body", "fox");
         // Built for a label no type implies, as the reader below sees it.
-        reg.get(label, "body").unwrap().write().unwrap().held = Held::built(None);
+        body_holds(&reg, label, Held::built(None));
     }
+    (engine, reg)
+}
 
-    let page = reg.get("Page", "body").unwrap();
-    let under_way = page.rebuild();
-    let held = page.write().unwrap();
+/// Have the index of the body of `label` hold the interpretations `held`.
+fn body_holds(reg: &TextIndexRegistry, label: &str, held: Held) {
+    let set = reg.with_index(label, "body", |_, holds| {
+        *holds = held;
+        Ok(())
+    });
+    assert_eq!(set, Ok(Some(())));
+}
 
-    let read = Transaction::new(
-        &engine,
-        None,
-        coordinode_core::txn::timestamp::Timestamp::ZERO,
-        None,
-    );
-    let budget = Arc::new(coordinode_core::budget::QueryBudget::new(1 << 30));
-    let mut meter = coordinode_core::budget::BatchedWork::new(&budget);
-    let target = |label, required| TextTarget {
-        label,
-        property: "body",
-        carriers: None,
-        required,
-    };
-    let mut view = reg
-        .view_of(
-            &[target("Post", true), target("Page", false)],
-            (&read, 1, &[0]),
-            || Ok(FieldInterner::new()),
-            || Ok(IndexDelta::Nodes(Default::default())),
-            &budget,
-            &mut meter,
-        )
-        .unwrap();
-    let mut find = |label| {
-        let request = TextRequest::Terms {
-            query: "fox",
-            language: None,
-            snippets: false,
-        };
-        view.find((label, "body", 0), request, Matches::All, &mut meter)
-            .map(|hits| hits.map(|hits| hits.iter().map(|hit| hit.node_id).collect::<Vec<_>>()))
-    };
-    assert_eq!(find("Post"), Ok(Some(vec![1])));
-    let rebuilt = find("Page");
-    assert!(
-        matches!(&rebuilt, Err(FindError::NotReady { label, property, .. })
-            if label == "Page" && property == "body"),
-        "{rebuilt:?}"
-    );
-    assert_eq!(find("Absent"), Ok(None));
-    // An instant the view was not taken for has no answer, not another's.
+/// The nodes `view` finds for `word` in the body of `label` at instant `at`.
+fn found_in(
+    view: &mut TextView,
+    (label, at): (&str, i64),
+    word: &str,
+) -> Result<Option<Vec<u64>>, FindError> {
+    use coordinode_search::tantivy::multi_lang::TextRequest;
+    use coordinode_search::tantivy::pending::Matches;
+
     let request = TextRequest::Terms {
-        query: "fox",
+        query: word,
         language: None,
         snippets: false,
     };
-    let elsewhen = view.find(("Post", "body", 1), request, Matches::All, &mut meter);
-    assert!(
-        matches!(&elsewhen, Err(FindError::Failed(reason)) if reason.contains("valid time 1")),
-        "{elsewhen:?}"
-    );
+    let budget = coordinode_core::budget::QueryBudget::new(1 << 30);
+    let mut meter = coordinode_core::budget::BatchedWork::new(&budget);
+    let hits = view.find((label, "body", at), request, Matches::All, &mut meter)?;
+    Ok(hits.map(|hits| {
+        let mut ids: Vec<u64> = hits.iter().map(|hit| hit.node_id).collect();
+        ids.sort_unstable();
+        ids
+    }))
+}
 
-    drop(held);
-    drop(under_way);
-    assert!(!page.being_rebuilt(), "told of until it ended");
+/// A view of the bodies of posts and pages at instant `at` of `engine`, whose
+/// store holds no node.
+fn view_of_both(
+    engine: &coordinode_storage::engine::core::StorageEngine,
+    reg: &TextIndexRegistry,
+    at: i64,
+) -> TextView {
+    let zero = coordinode_core::txn::timestamp::Timestamp::ZERO;
+    let read = Transaction::new(engine, None, zero, None);
+    let budget = Arc::new(coordinode_core::budget::QueryBudget::new(1 << 30));
+    let targets = ["Post", "Page"].map(|label| TextTarget {
+        label,
+        property: "body",
+        carriers: None,
+    });
+    reg.view_of(
+        &targets,
+        (&read, 1, &[at]),
+        || Ok(FieldInterner::new()),
+        || Ok(IndexDelta::Nodes(Default::default())),
+        &budget,
+        &mut coordinode_core::budget::BatchedWork::new(&budget),
+    )
+    .unwrap()
+}
+
+/// The text `text` of page `id`, held over `validity`.
+fn page_text(id: u64, text: &str, validity: Validity) -> NodeText {
+    NodeText {
+        node_id: NodeId::from_raw(id),
+        text: Some(text.to_owned()),
+        validity,
+        scope: Scope::Shared,
+    }
+}
+
+/// While an index is being rebuilt, a view taken of it answers from its last
+/// commit before that, with the intervals of those documents, and goes on so
+/// once the rebuild ended; a view taken after has the new contents. A change
+/// folded meanwhile is in the index after the rebuild. Bugs prevented: a
+/// reader waited for the whole rebuild, or was refused; a fold landing under
+/// the rebuild was lost.
+#[test]
+fn an_index_being_rebuilt_answers_from_its_last_commit() {
+    let dir = TempDir::new().unwrap();
+    let (engine, reg) = posts_and_pages(&dir);
+    let ended = Validity {
+        from: None,
+        until: Some(10),
+    };
+    reg.apply_changes("Page", "body", &[page_text(4, "fox", ended)])
+        .unwrap();
+
+    let mut before = None;
+    std::thread::scope(|threads| {
+        let rebuilt = reg.rebuild_index("Page", "body", || {
+            // It ends only once this returned, so a wait for it never ends.
+            let mut view = view_of_both(&engine, &reg, 0);
+            assert_eq!(found_in(&mut view, ("Post", 0), "fox"), Ok(Some(vec![1])));
+            assert_eq!(
+                found_in(&mut view, ("Page", 0), "fox"),
+                Ok(Some(vec![2, 4]))
+            );
+            assert_eq!(found_in(&mut view, ("Absent", 0), "fox"), Ok(None));
+            // So does a search of the one index as it stands.
+            let alone = reg.search("Page", "body", "fox", 10).expect("an index");
+            let mut alone: Vec<u64> = alone.iter().map(|hit| hit.node_id).collect();
+            alone.sort_unstable();
+            assert_eq!(alone, [2, 4]);
+            // An instant the view was not taken for has no answer, not
+            // another's.
+            let elsewhen = found_in(&mut view, ("Post", 1), "fox");
+            assert!(
+                matches!(&elsewhen, Err(FindError::Failed(e)) if e.contains("valid time 1")),
+                "{elsewhen:?}"
+            );
+            // The state of node 4 has ended by then: it is read from the
+            // store, which holds none.
+            let mut later = view_of_both(&engine, &reg, 20);
+            assert_eq!(found_in(&mut later, ("Page", 20), "fox"), Ok(Some(vec![2])));
+            before = Some(view);
+
+            threads.spawn(|| {
+                reg.apply_changes("Page", "body", &[page_text(3, "fox", Validity::ALWAYS)])
+                    .unwrap();
+            });
+            Ok((
+                vec![page_text(2, "hen", Validity::ALWAYS)],
+                Held::built(None),
+            ))
+        });
+        assert_eq!(rebuilt, Ok(1));
+    });
+
+    let mut before = before.expect("taken during the rebuild");
+    assert_eq!(
+        found_in(&mut before, ("Page", 0), "fox"),
+        Ok(Some(vec![2, 4]))
+    );
+    let mut after = view_of_both(&engine, &reg, 20);
+    assert_eq!(found_in(&mut after, ("Page", 20), "hen"), Ok(Some(vec![2])));
+    assert_eq!(found_in(&mut after, ("Page", 20), "fox"), Ok(Some(vec![3])));
+}
+
+/// A rebuild whose scan fails leaves the index answering and taking writes as
+/// before; one that panics leaves it answering from its last commit and
+/// refusing writes. Bug prevented: an index taken out for its rebuild and
+/// never put back.
+#[test]
+fn a_rebuild_that_fails_leaves_the_index_answering() {
+    let dir = TempDir::new().unwrap();
+    let (engine, reg) = posts_and_pages(&dir);
+    let pages = |word: &str| found_in(&mut view_of_both(&engine, &reg, 0), ("Page", 0), word);
+
+    let failed = reg.rebuild_index("Page", "body", || Err("no scan".to_owned()));
+    let reason = failed.expect_err("the scan failed");
+    assert!(reason.contains("no scan"), "{reason}");
+    assert_eq!(pages("fox"), Ok(Some(vec![2])));
+    let write = |id| reg.apply_changes("Page", "body", &[page_text(id, "fox", Validity::ALWAYS)]);
+    write(3).unwrap();
+    assert_eq!(pages("fox"), Ok(Some(vec![2, 3])));
+
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        reg.rebuild_index("Page", "body", || panic!("the scan panics"))
+    }));
+    assert!(panicked.is_err());
+    let refused = write(5).expect_err("no index to write to");
+    assert!(refused.contains("lock poisoned"), "{refused}");
+    assert_eq!(pages("fox"), Ok(Some(vec![2, 3])));
+}
+
+/// An index being built for the first time holds nothing yet: every node is
+/// read from the store in its place, without waiting for the build, and that
+/// read ends with its query. Bug prevented: a wait on the index's lock, which
+/// nothing but the end of the build ended.
+#[test]
+fn an_index_being_built_first_is_read_from_the_store() {
+    use crate::index::membership::LabelCarriers;
+    use coordinode_core::budget::{BatchedWork, CHECK_EVERY, QueryBudget};
+    use coordinode_core::graph::types::Value;
+    use coordinode_core::schema::label_id::LabelId;
+    use coordinode_core::txn::proposal::{Mutation, PartitionId};
+    use coordinode_core::txn::timestamp::TimestampOracle;
+    use coordinode_core::txn::write_concern::Journal;
+    use coordinode_storage::engine::config::{
+        Durability, EndpointConfig, Media, StorageConfig, Tier,
+    };
+    use coordinode_storage::engine::core::StorageEngine;
+
+    const SHARD: u16 = 1;
+    // More than are read between two looks at the query's state.
+    const NODES: u64 = 2 * CHECK_EVERY;
+    let dir = TempDir::new().unwrap();
+    let config = StorageConfig::with_endpoints(vec![EndpointConfig::new(
+        "default",
+        dir.path().join("data"),
+        Media::Hdd,
+        Durability::Durable,
+        Tier::Warm,
+    )]);
+    let oracle = Arc::new(TimestampOracle::new());
+    let engine = StorageEngine::open_embedded(&config, Arc::clone(&oracle)).unwrap();
+    let reg = TextIndexRegistry::new(dir.path().join("text"));
+    let of = vec!["body".into()];
+    reg.register(text(1, "post_body", "Post", of, test_config()))
+        .unwrap();
+    let post = LabelId::new(7).unwrap();
+    let carriers = LabelCarriers::stored_only(post);
+    let mut names = FieldInterner::new();
+    let body = names.intern("body");
+    let writes = (1..=NODES).map(|id| {
+        let mut record = NodeRecord::new(post);
+        let word = if id == 5 { "fox" } else { "hen" };
+        record.set(body, Value::String(word.into()));
+        Mutation::Put {
+            partition: PartitionId::Node,
+            key: coordinode_core::graph::node::encode_node_key(SHARD, NodeId::from_raw(id)),
+            value: record.to_msgpack().unwrap(),
+        }
+    });
+    let unit = coordinode_storage::engine::scope::store_unit(writes);
+    engine
+        .commit_logged(&unit, oracle.next().as_raw(), Journal::Cache)
+        .unwrap();
+
+    let at = oracle.next();
+    let txn = Transaction::new(&engine, Some(oracle.as_ref()), at, Some(at.as_raw()));
+    let target = TextTarget {
+        label: "Post",
+        property: "body",
+        carriers: Some(&carriers),
+    };
+    let take = |cancelled: bool| {
+        let budget = Arc::new(QueryBudget::new(1 << 30));
+        reg.view_of(
+            &[target],
+            (&txn, SHARD, &[0]),
+            // Asked for as the read of every node begins.
+            || {
+                if cancelled {
+                    budget.cancel();
+                }
+                Ok(&names)
+            },
+            || Ok(IndexDelta::Nodes(Default::default())),
+            &budget,
+            &mut BatchedWork::new(&budget),
+        )
+    };
+    let built = reg.rebuild_index("Post", "body", || {
+        let mut view = take(false).unwrap();
+        assert_eq!(found_in(&mut view, ("Post", 0), "fox"), Ok(Some(vec![5])));
+        assert_eq!(
+            take(true).map(drop),
+            Err(FindError::Budget(BudgetStop::Cancelled))
+        );
+        Ok((Vec::new(), Held::built(Some(carriers.clone()))))
+    });
+    assert_eq!(built, Ok(0));
 }
 
 /// Reading the transaction's own writes again refuses the view when one of
@@ -210,7 +402,7 @@ fn own_writes_over_a_commit_that_was_in_flight_refuse_the_view() {
     .unwrap();
     let post = LabelId::new(7).unwrap();
     let carriers = LabelCarriers::stored_only(post);
-    reg.get("Post", "body").unwrap().write().unwrap().held = Held::built(Some(carriers.clone()));
+    body_holds(&reg, "Post", Held::built(Some(carriers.clone())));
 
     let mut names = FieldInterner::new();
     let body = names.intern("body");
@@ -243,7 +435,6 @@ fn own_writes_over_a_commit_that_was_in_flight_refuse_the_view() {
         label: "Post",
         property: "body",
         carriers: Some(&carriers),
-        required: true,
     };
     let mut taken = reg
         .view_of(
@@ -323,8 +514,7 @@ fn nodes_read_for_a_search_are_charged_one_at_a_time() {
         let of = vec!["body".into()];
         reg.register(text(1, "post_body", "Post", of, test_config()))
             .unwrap();
-        reg.get("Post", "body").unwrap().write().unwrap().held =
-            Held::built(Some(carriers.clone()));
+        body_holds(&reg, "Post", Held::built(Some(carriers.clone())));
 
         let mut record = NodeRecord::new(post);
         record.set(body, Value::String("fox".into()));
@@ -357,7 +547,6 @@ fn nodes_read_for_a_search_are_charged_one_at_a_time() {
             label: "Post",
             property: "body",
             carriers: Some(&carriers),
-            required: true,
         };
         let take = |delta: &IndexDelta, budget: &Arc<QueryBudget>| {
             let mut meter = BatchedWork::new(budget);
@@ -457,7 +646,7 @@ fn room_of_texts_a_later_commit_took_away_stays_charged() {
     // once the nodes named were read for the first.
     let post = LabelId::new(7).unwrap();
     let carriers = LabelCarriers::stored_only(post);
-    reg.get("Post", "body").unwrap().write().unwrap().held = Held::built(Some(carriers.clone()));
+    body_holds(&reg, "Post", Held::built(Some(carriers.clone())));
 
     let mut names = FieldInterner::new();
     let body = names.intern("body");
@@ -491,7 +680,6 @@ fn room_of_texts_a_later_commit_took_away_stays_charged() {
         label: "Post",
         property,
         carriers: Some(&carriers),
-        required: true,
     };
     let budget = Arc::new(QueryBudget::new(1 << 30));
     let mut asked = 0;

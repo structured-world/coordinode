@@ -5689,7 +5689,6 @@ impl Database {
                 label,
                 property: property.as_ref(),
                 carriers: carriers.as_ref(),
-                required: true,
             })
             .collect();
         // A search request is a query: it runs under this database's

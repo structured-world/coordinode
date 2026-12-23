@@ -3861,6 +3861,17 @@ type Words<'a> = &'a [(&'a str, &'a str)];
 /// now and applied when the step returned is taken: below the view of a
 /// search begun in between.
 fn late_commit(db: &Database, posts: &[(u64, Words<'_>)]) -> Box<dyn FnOnce() + Send> {
+    let commit = commit_of_words(db, posts);
+    let low = db.oracle.next().as_raw();
+    Box::new(move || commit(low))
+}
+
+/// One commit writing `words` into the properties of each node named, applied
+/// at the stamp the step returned is given.
+fn commit_of_words(
+    db: &Database,
+    posts: &[(u64, Words<'_>)],
+) -> impl FnOnce(u64) + Send + 'static + use<> {
     use coordinode_core::graph::node::{NodeId, encode_node_key};
     use coordinode_core::txn::proposal::PartitionId;
 
@@ -3871,15 +3882,26 @@ fn late_commit(db: &Database, posts: &[(u64, Words<'_>)]) -> Box<dyn FnOnce() + 
             (key, *words)
         })
         .collect();
-    late_commit_of_rows(db, (Partition::Node, PartitionId::Node), rows)
+    commit_of_rows(db, (Partition::Node, PartitionId::Node), rows)
 }
 
 /// [`late_commit`] of the node rows stored under the keys given.
 fn late_commit_of_rows(
     db: &Database,
-    (tree, partition): (Partition, coordinode_core::txn::proposal::PartitionId),
+    trees: (Partition, coordinode_core::txn::proposal::PartitionId),
     rows: Vec<(Vec<u8>, Words<'_>)>,
 ) -> Box<dyn FnOnce() + Send> {
+    let commit = commit_of_rows(db, trees, rows);
+    let low = db.oracle.next().as_raw();
+    Box::new(move || commit(low))
+}
+
+/// [`commit_of_words`] of the node rows stored under the keys given.
+fn commit_of_rows(
+    db: &Database,
+    (tree, partition): (Partition, coordinode_core::txn::proposal::PartitionId),
+    rows: Vec<(Vec<u8>, Words<'_>)>,
+) -> impl FnOnce(u64) + Send + 'static + use<> {
     use coordinode_core::graph::node::NodeRecord;
     use coordinode_core::graph::types::Value;
     use coordinode_core::txn::proposal::Mutation;
@@ -3904,12 +3926,11 @@ fn late_commit_of_rows(
         })
         .collect();
     let unit = coordinode_storage::engine::scope::store_unit(writes);
-    let low = db.oracle.next().as_raw();
-    Box::new(move || {
+    move |stamp| {
         engine
-            .commit_logged(&unit, low, Journal::Cache)
+            .commit_logged(&unit, stamp, Journal::Cache)
             .expect("the commit lands during the search");
-    })
+    }
 }
 
 /// A statement matching one word in two properties never keeps a post that
@@ -4166,6 +4187,134 @@ fn rows_of_two_labels_are_each_searched_in_their_own_index() {
         let missing = ids_of(&db, both).expect_err("no index of it").to_string();
         assert!(missing.contains("(:Note, title)"), "{missing}");
     }
+}
+
+/// Run `statement`, with `meanwhile` before the first of its indexes over the
+/// property `hooked` is taken, while the index of the pages' bodies is being
+/// rebuilt: the rebuild has read the store before the statement begins and
+/// ends only after it answered, so a statement waiting for it never answers.
+fn search_during_a_rebuild(
+    db: &Database,
+    statement: &str,
+    (hooked, meanwhile): (&str, Box<dyn FnOnce() + Send>),
+) -> Result<Vec<u64>, DatabaseError> {
+    use coordinode_query::index::text_registry::{BEFORE_SEARCH, stored_texts};
+
+    let registry = Arc::clone(&db.text_index_registry);
+    let engine = db.engine_shared();
+    let names = db.fields.current().expect("fields");
+    let shard = db.shard_id;
+    let (begun, begins) = std::sync::mpsc::channel();
+    let (answered, answer) = std::sync::mpsc::channel::<()>();
+    let build = std::thread::spawn(move || {
+        registry.rebuild_index("Page", "body", || {
+            let now = coordinode_query::executor::runner::wall_clock_us();
+            let scanned = stored_texts(&engine, shard, &names, "Page", "body", now)?;
+            begun.send(()).map_err(|e| e.to_string())?;
+            answer.recv().map_err(|e| e.to_string())?;
+            Ok(scanned)
+        })
+    });
+    begins.recv().expect("the rebuild read the store");
+    *BEFORE_SEARCH.lock() = Some((hooked.to_owned(), meanwhile));
+    let found = ids_of(db, statement);
+    assert!(BEFORE_SEARCH.lock().is_none(), "ran before {hooked}");
+    answered.send(()).expect("the rebuild waits for it");
+    assert_eq!(build.join().expect("the rebuild"), Ok(2));
+    found
+}
+
+/// A statement searching an index while it is being rebuilt answers without
+/// waiting for the rebuild, from the one state its other searches run on: the
+/// rows of both labels, whatever is committed past its view meanwhile; no page
+/// a commit stamped below its view moved the word across, before either index
+/// is taken; and its own writes. What was committed during the rebuild is in
+/// the index after it. Bugs prevented: the statement failed, the index not
+/// being ready; it waited for the whole rebuild; the rebuild's older reading of
+/// the store replaced a commit folded later.
+#[test]
+fn a_statement_during_a_rebuild_answers_from_one_state() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut db = Database::open(dir.path()).expect("open");
+    for label in ["Post", "Page"] {
+        for (title, body) in [("fox", "hen"), ("owl", "fox")] {
+            db.execute_cypher(&format!(
+                "CREATE (:{label} {{title: '{title}', body: '{body}'}})"
+            ))
+            .expect("a node");
+        }
+        for property in ["title", "body"] {
+            let index = format!("{label}_{property}").to_lowercase();
+            db.execute_cypher(&format!(
+                "CREATE TEXT INDEX {index} ON :{label}({property})"
+            ))
+            .expect("index");
+        }
+    }
+    wait_folded(&db);
+    let both = "MATCH (p) WHERE text_match(p.title, 'fox') AND text_match(p.body, 'hen') \
+                RETURN id(p) AS id";
+    let mut expected = Vec::new();
+    for label in ["Post", "Page"] {
+        let of = format!("MATCH (p:{label}) WHERE p.title = 'fox' RETURN id(p) AS id");
+        expected.extend(ids_of(&db, &of).expect("read"));
+    }
+    let (post, page) = (expected[0], expected[1]);
+    expected.sort_unstable();
+    let sorted = |found: Result<Vec<u64>, DatabaseError>| {
+        let mut found = found.expect("an answer");
+        found.sort_unstable();
+        found
+    };
+    // Applied past the view of a statement already begun.
+    let past = |words: &[(u64, Words<'_>)]| -> Box<dyn FnOnce() + Send> {
+        let oracle = Arc::clone(&db.oracle);
+        let commit = commit_of_words(&db, words);
+        Box::new(move || commit(oracle.next().as_raw()))
+    };
+
+    // Written to another property, the post still matches.
+    let unrelated = past(&[(post, &[("title", "fox fox")])]);
+    let found = search_during_a_rebuild(&db, both, ("title", unrelated));
+    assert_eq!(sorted(found), expected);
+
+    // The page keeps the word for the statement begun before the commit.
+    let gone = past(&[(page, &[("body", "elk")])]);
+    let found = search_during_a_rebuild(&db, both, ("title", gone));
+    assert_eq!(sorted(found), expected);
+    wait_folded(&db);
+    let after = ids_of(&db, both).expect("search");
+    assert_eq!(after, [post], "a later statement has the commit");
+    late_commit(&db, &[(page, &[("body", "hen")])])();
+
+    // At every moment one property alone holds the word.
+    let across = "MATCH (p:Page) WHERE text_match(p.title, 'fox') AND text_match(p.body, 'fox') \
+                  RETURN id(p) AS id";
+    let bodies = "MATCH (p:Page) WHERE text_match(p.body, 'fox') RETURN id(p) AS id";
+    let to_body: Words<'_> = &[("title", "hen"), ("body", "fox")];
+    let to_title: Words<'_> = &[("title", "fox"), ("body", "hen")];
+    for (hooked, words) in [
+        ("body", to_body),
+        ("title", to_title),
+        ("title", to_body),
+        ("body", to_title),
+    ] {
+        let moved = late_commit(&db, &[(page, words)]);
+        let found = search_during_a_rebuild(&db, across, (hooked, moved));
+        assert_eq!(sorted(found), NO_IDS, "{words:?} before {hooked}");
+        // Folded after the rebuild, which read the store before the commit.
+        wait_folded(&db);
+        let there = ids_of(&db, bodies).expect("search").contains(&page);
+        assert_eq!(there, words == to_body, "{words:?} before {hooked}");
+    }
+
+    // What the statement wrote before it came to the index is searched too.
+    let own = "MATCH (a:Post) WHERE text_match(a.title, 'fox') \
+               MATCH (b:Page {title: 'owl'}) SET b.body = 'hen' WITH b \
+               MATCH (q:Page) WHERE text_match(q.body, 'hen') RETURN id(q) AS id";
+    let found = search_during_a_rebuild(&db, own, ("title", Box::new(|| {})));
+    let pages = ids_of(&db, "MATCH (p:Page) RETURN id(p) AS id");
+    assert_eq!(sorted(found), sorted(pages));
 }
 
 /// A fused score ranks the text matches of every label among the rows, each

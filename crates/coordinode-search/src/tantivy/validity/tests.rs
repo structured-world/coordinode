@@ -52,6 +52,5 @@ fn the_first_end_is_the_earliest() {
     held.set(2, span(Some(0), Some(30)));
     held.set(3, span(Some(5), None));
     assert_eq!(held.first_end(), Some(30));
-    held.clear();
-    assert_eq!(held.first_end(), None);
+    assert_eq!(Validities::default().first_end(), None);
 }
