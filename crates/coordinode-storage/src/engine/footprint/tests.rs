@@ -242,6 +242,39 @@ fn a_failed_flush_waits_for_room_others_give_back() {
     assert!(!footprints.flush_stalled(), "room given back woke it");
 }
 
+/// Whoever listens for a squeeze is told of every write a limit refused, by
+/// either way of asking, and of none it admitted.
+#[test]
+fn a_refused_write_tells_the_squeeze_listener() {
+    use std::sync::atomic::AtomicUsize;
+
+    let dir = tempfile::tempdir().unwrap();
+    let footprints = Footprints::open(&[endpoint(dir.path(), client_limit(100))]).unwrap();
+    let told = Arc::new(AtomicUsize::new(0));
+    footprints.on_squeeze({
+        let told = Arc::clone(&told);
+        move || {
+            told.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+
+    let held = footprints.admit(100 * UNIT, Admit::Client).unwrap();
+    assert_eq!(told.load(Ordering::SeqCst), 0, "an admitted write");
+    assert!(matches!(
+        footprints.admit(UNIT, Admit::Client),
+        Err(StorageError::CapacityExhausted { .. })
+    ));
+    assert_eq!(told.load(Ordering::SeqCst), 1, "a write that does not fit");
+    assert!(matches!(
+        footprints.has_room(Admit::Client),
+        Err(StorageError::CapacityExhausted { .. })
+    ));
+    assert_eq!(told.load(Ordering::SeqCst), 2, "a client without any room");
+    drop(held);
+    footprints.has_room(Admit::Client).unwrap();
+    assert_eq!(told.load(Ordering::SeqCst), 2, "room again");
+}
+
 /// Racing admissions never admit more than fits.
 #[test]
 fn concurrent_admissions_never_overcommit() {

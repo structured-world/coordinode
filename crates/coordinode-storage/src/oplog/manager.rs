@@ -1157,7 +1157,7 @@ impl OplogManager {
     ///
     /// Returns the number of segments removed.
     pub fn purge_before(&mut self, below: u64) -> StorageResult<usize> {
-        let purgeable = self.purgeable_before(below)?;
+        let (purgeable, _) = self.purgeable_before(below)?;
 
         if purgeable > 0 {
             self.floor.purging();
@@ -1177,15 +1177,27 @@ impl OplogManager {
         Ok(purgeable)
     }
 
-    /// How many sealed segments [`Self::purge_before`] removes at `below`:
-    /// those holding only entries under it.
+    /// The index just past the last entry [`Self::purge_before`] would remove
+    /// at `below`; `None` when it would remove no segment.
     ///
     /// # Errors
     ///
     /// The newest sealed segment's footer cannot be read.
-    fn purgeable_before(&self, below: u64) -> StorageResult<usize> {
+    pub fn purge_end(&self, below: u64) -> StorageResult<Option<u64>> {
+        let (purgeable, end) = self.purgeable_before(below)?;
+        Ok((purgeable > 0).then_some(end))
+    }
+
+    /// How many sealed segments [`Self::purge_before`] removes at `below`,
+    /// those holding only entries under it, and the index just past them.
+    ///
+    /// # Errors
+    ///
+    /// The newest sealed segment's footer cannot be read.
+    fn purgeable_before(&self, below: u64) -> StorageResult<(usize, u64)> {
         // Segments hold ascending indexes, so the purgeable ones are a prefix.
         let mut purgeable = 0usize;
+        let mut end = 0u64;
         for (i, (first_idx, path)) in self.sealed.iter().enumerate() {
             // Exclusive upper bound of this segment's entries: the next
             // segment starts above every one of them, so its first index
@@ -1206,8 +1218,9 @@ impl OplogManager {
                 break;
             }
             purgeable += 1;
+            end = next_index;
         }
-        Ok(purgeable)
+        Ok((purgeable, end))
     }
 
     /// Delete all sealed segments.

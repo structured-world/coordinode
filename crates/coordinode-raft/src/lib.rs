@@ -2,6 +2,9 @@ mod authority;
 pub mod closure;
 pub mod cluster;
 pub mod engine_hold;
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod limited_store;
 mod log_sync;
 pub mod member;
 pub mod proposal;

@@ -1051,10 +1051,7 @@ impl Deployment {
     ///
     /// A tree read or flush failure.
     pub fn raft_durable_floor(&self) -> StorageResult<u64> {
-        let floor = self
-            .raft_coverage()?
-            .resume_point()
-            .map_or(0, |(next, _)| next);
+        let floor = self.lowest_raft_base()?;
         // The log holds these records until this returns: they can wait for
         // room beside what the next open needs.
         for (_, tree) in self.coordinator.trees() {
@@ -1063,10 +1060,34 @@ impl Deployment {
         self.sync_endpoint_devices()?;
         // A rebuild from the latest checkpoint replays the log from what its
         // trees lack, so the log keeps that too.
-        Ok(floor.min(
-            self.raft_log_keep_from
-                .load(std::sync::atomic::Ordering::Acquire),
-        ))
+        Ok(floor.min(self.raft_log_keep_from()))
+    }
+
+    /// The lowest Raft entry a tree or a rebuild from the latest checkpoint
+    /// still takes from the log. Unlike [`Self::raft_durable_floor`] it
+    /// flushes nothing, so a tree's record may not be on disk yet.
+    ///
+    /// # Errors
+    ///
+    /// A tree read failure.
+    pub fn raft_log_needed_from(&self) -> StorageResult<u64> {
+        Ok(self.lowest_raft_base()?.min(self.raft_log_keep_from()))
+    }
+
+    /// The entry every tree records holding all before; `0` when none
+    /// carries a record.
+    fn lowest_raft_base(&self) -> StorageResult<u64> {
+        Ok(self
+            .raft_coverage()?
+            .resume_point()
+            .map_or(0, |(next, _)| next))
+    }
+
+    /// Where the Raft log starts for a rebuild from the latest local
+    /// checkpoint ([`Self::set_raft_log_keep_from`]).
+    pub fn raft_log_keep_from(&self) -> u64 {
+        self.raft_log_keep_from
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Keep the Raft log from `index` on for a rebuild from the latest local

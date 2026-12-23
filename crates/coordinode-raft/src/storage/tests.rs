@@ -1,6 +1,7 @@
 use std::io::Read;
 
 use super::*;
+use crate::limited_store::{give_room_back, limited_config, limited_engine, take_all_room};
 use coordinode_core::txn::proposal::PartitionId;
 use coordinode_core::txn::timestamp::Timestamp;
 use coordinode_storage::engine::config::{Durability, EndpointConfig, Media, StorageConfig, Tier};
@@ -543,8 +544,13 @@ async fn log_store_purge_stops_at_what_every_tree_holds() {
         vec![2, 3],
         "entries at or above the durable floor stay"
     );
+    assert_eq!(store.purge.purged().unwrap(), Some(log_id(1, 1)));
     let state = store.get_log_state().await.unwrap();
-    assert_eq!(state.last_purged_log_id, Some(log_id(1, 1)));
+    assert_eq!(
+        state.last_purged_log_id,
+        Some(log_id(1, 3)),
+        "openraft gave up what it asked for"
+    );
 }
 
 #[tokio::test]
@@ -612,8 +618,236 @@ async fn a_purge_below_what_is_already_purged_is_a_no_op() {
         vec![4, 5],
         "nothing past the floor goes, nothing purged comes back"
     );
+    assert_eq!(store.purge.purged().unwrap(), Some(log_id(1, 3)));
+}
+
+/// Segments a recorded purge left behind, as a crash right after the record
+/// does, go when the purge is finished, though it records nothing new. What
+/// a checkpoint needs of them by then stays.
+#[tokio::test]
+async fn segments_left_behind_a_recorded_purge_go_when_it_is_finished() {
+    let (_dir, engine) = limited_engine(1);
+    let mut store = LogStore::open(Arc::clone(&engine)).unwrap();
+    let entries = (1..=5).map(|i| make_entry(i, 1, "a")).collect();
+    append_durable(&mut store, entries).await;
+    engine.reset_raft_coverage(6, &[]).unwrap();
+    let reopened = LogPurge::new(
+        Arc::clone(&store.oplog),
+        Some(log_id(1, 3)),
+        store.incarnation,
+    );
+    let held = |store: &LogStore| -> Vec<u64> {
+        let entries = store.read_segments(0, 10).unwrap();
+        entries.iter().map(|e| e.log_id.index).collect()
+    };
+
+    engine.set_raft_log_keep_from(2);
+    reopened.finish(&engine).unwrap();
+    assert_eq!(held(&store), [2, 3, 4, 5], "the checkpoint needs entry 2");
+    assert_eq!(reopened.purged().unwrap(), Some(log_id(1, 3)));
+
+    engine.set_raft_log_keep_from(u64::MAX);
+    reopened.finish(&engine).unwrap();
+    assert_eq!(held(&store), [4, 5]);
+    assert_eq!(reopened.purged().unwrap(), Some(log_id(1, 3)));
+}
+
+/// A purge a full store has no room for removes nothing and succeeds: an
+/// error would stop consensus on a member that has lost nothing. openraft
+/// does not ask for it again, so the store finishes it once room comes back,
+/// and no further than what was given up.
+#[tokio::test]
+async fn a_purge_without_room_is_put_off() {
+    let (dir, engine) = limited_engine(10_000);
+    let mut store = LogStore::open(Arc::clone(&engine)).unwrap();
+    let entries = (1..=3).map(|i| make_entry(i, 1, "a")).collect();
+    append_durable(&mut store, entries).await;
+    engine.reset_raft_coverage(4, &[]).unwrap();
+    // The floor is durable only once this is flushed too.
+    engine.put(Partition::Node, b"node:1:9", b"v").unwrap();
+    let scratch = dir.path().join("scratch");
+    let taken = take_all_room(&engine, &scratch);
+
+    store.purge(log_id(1, 2)).await.expect("put off, not fatal");
+    assert_eq!(store.purge.purged().unwrap(), None, "nothing is recorded");
+    assert_eq!(
+        store.try_get_log_entries(0..=10).await.unwrap().len(),
+        3,
+        "every entry stays"
+    );
+
+    give_room_back(&engine, &scratch, taken);
+    let handle = store.oplog_handle();
+    handle.purge().finish(&engine).expect("finish");
+    assert_eq!(store.purge.purged().unwrap(), Some(log_id(1, 2)));
+}
+
+/// A purge past the end of the log, as after an installed snapshot, is the
+/// only record of where the log goes on: without room for it the purge fails.
+/// Put off, it would leave a gap the next open could not tell from a loss.
+/// The failure stops the member; opened again with room, openraft closes the
+/// gap itself, and the log goes on past it, through one more open.
+#[tokio::test]
+async fn a_purge_past_the_log_end_is_not_put_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let open = || {
+        let engine = StorageEngine::open(&limited_config(dir.path())).expect("open");
+        Arc::new(engine)
+    };
+    let ends = async |store: &mut LogStore| {
+        let state = store.get_log_state().await.unwrap();
+        (state.last_purged_log_id, state.last_log_id)
+    };
+    let held = async |store: &mut LogStore| -> Vec<u64> {
+        let entries = store.try_get_log_entries(0..=20).await.unwrap();
+        entries.iter().map(|e| e.log_id.index).collect()
+    };
+    {
+        let engine = open();
+        let mut store = LogStore::open(Arc::clone(&engine)).unwrap();
+        let entries = (1..=3).map(|i| make_entry(i, 1, "a")).collect();
+        append_durable(&mut store, entries).await;
+        // What an installed snapshot through entry 9 records.
+        let position = rmp_serde::to_vec(&log_id(1, 9)).unwrap();
+        engine.reset_raft_coverage(10, &position).unwrap();
+        engine.put(Partition::Node, b"node:1:9", b"v").unwrap();
+        let scratch = dir.path().join("scratch");
+        let taken = take_all_room(&engine, &scratch);
+
+        let refused = store.purge(log_id(1, 9)).await.unwrap_err();
+        assert!(refused.to_string().contains("starts past entry 9"));
+        assert_eq!(ends(&mut store).await, (None, Some(log_id(1, 3))));
+        give_room_back(&engine, &scratch, taken);
+    }
+    {
+        let engine = open();
+        let mut store = LogStore::open(Arc::clone(&engine)).unwrap();
+        let mut sm = CoordinodeStateMachine::new(engine).expect("state machine");
+        assert_eq!(ends(&mut store).await, (None, Some(log_id(1, 3))));
+
+        openraft::StorageHelper::new(&mut store, &mut sm)
+            .with_id(1)
+            .get_initial_state()
+            .await
+            .expect("openraft starts");
+        let gap_closed = (Some(log_id(1, 9)), Some(log_id(1, 9)));
+        assert_eq!(ends(&mut store).await, gap_closed);
+        append_durable(&mut store, vec![make_entry(10, 2, "b")]).await;
+        assert_eq!(held(&mut store).await, [10]);
+    }
+    let mut store = LogStore::open(open()).unwrap();
+    assert_eq!(
+        ends(&mut store).await,
+        (Some(log_id(1, 9)), Some(log_id(2, 10)))
+    );
+    assert_eq!(held(&mut store).await, [10]);
+}
+
+/// What a checkpoint needs of a log that ends below the purge holds nothing
+/// back: the entries between are nowhere, so the log would keep a start no
+/// rebuild can use, and openraft would look for the missing entries at the
+/// next open. The log ends where it was purged at once, and the entry after
+/// the gap does not go with the ones before it.
+#[tokio::test]
+async fn a_checkpoint_keeps_nothing_of_a_log_that_ends_below_the_purge() {
+    let (_dir, engine) = limited_engine(10_000);
+    let mut store = LogStore::open(Arc::clone(&engine)).unwrap();
+    let entries = (1..=3).map(|i| make_entry(i, 1, "a")).collect();
+    append_durable(&mut store, entries).await;
+    engine.reset_raft_coverage(10, &[]).unwrap();
+    engine.set_raft_log_keep_from(2);
+
+    store.purge(log_id(1, 9)).await.expect("purge");
+    assert_eq!(store.purge.purged().unwrap(), Some(log_id(1, 9)));
     let state = store.get_log_state().await.unwrap();
-    assert_eq!(state.last_purged_log_id, Some(log_id(1, 3)));
+    assert_eq!(state.last_purged_log_id, Some(log_id(1, 9)));
+    assert_eq!(state.last_log_id, Some(log_id(1, 9)));
+    assert!(!store.oplog.lock().unwrap().has_segments(), "nothing stays");
+
+    append_durable(&mut store, vec![make_entry(10, 2, "b")]).await;
+    engine.set_raft_log_keep_from(u64::MAX);
+    store.oplog.lock().unwrap().rotate().unwrap();
+    store.purge.finish(&engine).expect("finish");
+    let held = store.read_segments(0, 20).unwrap();
+    assert_eq!(
+        held.iter().map(|e| e.log_id.index).collect::<Vec<_>>(),
+        [10],
+        "its segment holds an entry not given up"
+    );
+}
+
+/// A purge past the end of the log that the tables do not reach fails and
+/// changes nothing: purged as far as they reach, the log would go on past
+/// entries neither it nor they hold.
+#[tokio::test]
+async fn a_purge_past_the_log_end_the_tables_lack_is_refused() {
+    let (_dir, engine) = limited_engine(1);
+    let mut store = LogStore::open(Arc::clone(&engine)).unwrap();
+    let entries = (1..=3).map(|i| make_entry(i, 1, "a")).collect();
+    append_durable(&mut store, entries).await;
+    engine.reset_raft_coverage(9, &[]).unwrap();
+
+    let refused = store.purge(log_id(1, 9)).await.unwrap_err();
+    assert!(refused.to_string().contains("only the entries below 9"));
+    let state = store.get_log_state().await.unwrap();
+    assert_eq!(state.last_purged_log_id, None);
+    assert_eq!(state.last_log_id, Some(log_id(1, 3)));
+    assert_eq!(store.read_segments(0, 20).unwrap().len(), 3);
+}
+
+/// openraft starts with the first entry given up only on a store that applied
+/// it, holds state of its own and records no purge. A namespace without a row
+/// is such state: a new member would lack it. The entry itself stays, and
+/// nothing is written.
+#[tokio::test]
+async fn a_store_with_state_starts_its_log_past_the_first_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = coordinode_test_fixtures::member_engine_at(dir.path());
+    let mut store = LogStore::open(Arc::clone(&engine)).unwrap();
+    let entries = (0..=2).map(|i| make_entry(i, 1, "a")).collect();
+    append_durable(&mut store, entries).await;
+
+    assert!(!store.send_store_to_new_members(3).unwrap(), "no namespace");
+    engine.deployment().create_namespace("empty").unwrap();
+    assert!(!store.send_store_to_new_members(0).unwrap(), "not applied");
+    let state = store.get_log_state().await.unwrap();
+    assert_eq!(state.last_purged_log_id, None);
+
+    assert!(store.send_store_to_new_members(3).unwrap());
+    let state = store.get_log_state().await.unwrap();
+    assert_eq!(state.last_purged_log_id, Some(log_id(1, 0)));
+    assert_eq!(store.purge.purged().unwrap(), None);
+    assert_eq!(store.read_segments(0, 10).unwrap().len(), 3);
+}
+
+/// A snapshot build a full store has no room for names no entry, so openraft
+/// purges nothing on its word, and is reported to whoever waits for it: an
+/// error would stop the member. Once room comes back the next build stands
+/// at what is applied.
+#[tokio::test]
+async fn a_snapshot_build_without_room_covers_nothing() {
+    let (dir, engine) = limited_engine(10_000);
+    let mut sm = CoordinodeStateMachine::new(Arc::clone(&engine)).expect("open");
+    let builds = sm.snapshot_builds_handle();
+    let count = || builds.load(core::sync::atomic::Ordering::Relaxed);
+    let mut put_off = sm.subscribe_snapshots_put_off();
+    apply_entries(&mut sm, vec![node_key_entry(1, 1000, b"node:1:1", b"v")]).await;
+    let scratch = dir.path().join("scratch");
+    let taken = take_all_room(&engine, &scratch);
+
+    let mut builder = sm.get_snapshot_builder().await;
+    let built = builder.build_snapshot().await.expect("not fatal");
+    assert_eq!(built.meta.last_log_id, None);
+    assert_eq!(count(), 0, "it is not counted as a snapshot");
+    assert!(put_off.has_changed().unwrap(), "those waiting are told");
+    put_off.mark_unchanged();
+
+    give_room_back(&engine, &scratch, taken);
+    let mut builder = sm.get_snapshot_builder().await;
+    let built = builder.build_snapshot().await.expect("build");
+    assert_eq!(built.meta.last_log_id, Some(log_id(1, 1)));
+    assert_eq!(count(), 1);
+    assert!(!put_off.has_changed().unwrap());
 }
 
 /// Checkpoint `engine` into `path` off the async runtime: the checkpoint
@@ -652,8 +886,7 @@ async fn log_store_purge_with_nothing_durable_keeps_everything() {
     store.purge(log_id(1, 2)).await.unwrap();
 
     assert_eq!(store.try_get_log_entries(0..=10).await.unwrap().len(), 2);
-    let state = store.get_log_state().await.unwrap();
-    assert_eq!(state.last_purged_log_id, None);
+    assert_eq!(store.purge.purged().unwrap(), None);
 }
 
 #[tokio::test]

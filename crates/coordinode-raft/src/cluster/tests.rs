@@ -192,6 +192,50 @@ async fn a_checkpoint_returns_once_the_snapshot_covers_the_applied_log() {
     node.shutdown().await.expect("shutdown");
 }
 
+/// A checkpoint the store has no room for tells its caller so, well before
+/// the time a checkpoint may take is up. The member goes on, and the same
+/// call succeeds once there is room.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_checkpoint_without_room_answers_its_caller() {
+    use crate::limited_store::{give_room_back, limited_engine, take_all_room};
+
+    let (dir, engine) = limited_engine(10_000);
+    let node = RaftNode::single_node(Arc::clone(&engine))
+        .await
+        .expect("bootstrap");
+    let put = |n: u64| RaftProposal {
+        id: ProposalIdGenerator::with_base(n << 32).next(),
+        mutations: unit![Mutation::Put {
+            partition: PartitionId::Node,
+            key: format!("node:1:{n}").into_bytes(),
+            value: b"v".to_vec(),
+        }],
+        commit_ts: Timestamp::from_raw(100 * n),
+        start_ts: Timestamp::from_raw(100 * n - 1),
+        bypass_rate_limiter: false,
+    };
+    node.pipeline()
+        .propose_and_wait(&put(1))
+        .expect("a write to persist");
+    let scratch = dir.path().join("scratch");
+    let taken = take_all_room(&engine, &scratch);
+
+    let answer = tokio::time::timeout(std::time::Duration::from_secs(10), node.checkpoint())
+        .await
+        .expect("the caller is answered");
+    assert!(
+        matches!(&answer, Err(RaftNodeError::Shutdown(why)) if why.contains("no room")),
+        "{answer:?}"
+    );
+
+    give_room_back(&engine, &scratch, taken);
+    node.pipeline()
+        .propose_and_wait(&put(2))
+        .expect("the member still takes writes");
+    node.checkpoint().await.expect("there is room now");
+    node.shutdown().await.expect("shutdown");
+}
+
 /// A group formed around a store that already holds data publishes it as the
 /// group's base through a snapshot, however long that snapshot takes to
 /// build: a slow disk or a loaded host makes forming the group slower, never
@@ -246,6 +290,7 @@ async fn the_snapshot_trigger_is_work_until_its_task_ends() {
     let task = spawn_snapshot_trigger(
         Arc::clone(node.raft()),
         Arc::clone(&engine),
+        node.oplog.clone(),
         &work,
         SnapshotTriggerConfig::default(),
         applied_rx,

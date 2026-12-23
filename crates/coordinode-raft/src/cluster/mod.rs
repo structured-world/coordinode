@@ -30,6 +30,7 @@ pub mod admission;
 mod append_reply;
 mod catch_up;
 pub mod grpc_server;
+mod log_release;
 pub mod nemesis;
 pub(crate) mod network;
 pub mod timing;
@@ -71,10 +72,11 @@ type RaftInstance = openraft::Raft<TypeConfig, CoordinodeStateMachine>;
 
 /// When a node snapshots its state so the Raft log before it can go.
 ///
-/// A snapshot is taken when any of the three is reached: entries applied
-/// since the last one, bytes the log grew by since the last one (a few
-/// large entries compact the log as a count of small ones would), or the
-/// periodic timer while anything new was applied.
+/// A snapshot is taken when either is reached: entries applied since the
+/// last one, or bytes the log grew by since the last one (a few large
+/// entries compact the log as a count of small ones would). A hard limit
+/// that refuses a write takes one too, whatever these say, when it gives
+/// back a part of the log.
 pub struct SnapshotTriggerConfig {
     /// Entries applied since the last snapshot (default 10 000).
     pub logs_since_last: u64,
@@ -632,6 +634,9 @@ pub struct RaftNode {
     /// Snapshot-build counter (from state machine); see
     /// [`RaftNode::snapshot_builds`].
     snapshot_builds: Arc<core::sync::atomic::AtomicU64>,
+    /// Moves when a snapshot build finds no room, so [`Self::checkpoint`]
+    /// does not wait for a snapshot that is not coming.
+    snapshots_put_off: tokio::sync::watch::Receiver<u64>,
     /// Snapshot work holding the engine, which `shutdown()` waits out.
     engine_work: crate::storage::EngineWork,
     /// The reads of stored commit ceilings this member's read fences run.
@@ -890,6 +895,7 @@ impl RaftNode {
                 .map_err(|e| RaftNodeError::Init(e.to_string()))?
                 .with_engine_work(log_store.engine_work())
                 .with_log(&oplog);
+        let base_published = send_store_to_new_members(&log_store, &state_machine)?;
         let version = version_gate(node_id, group, &state_machine, host_epoch);
         // With the deployment, the history this member's log positions are of.
         engine.set_log_group(group);
@@ -897,6 +903,7 @@ impl RaftNode {
 
         let applied_rx = state_machine.subscribe_applied();
         let snapshot_builds = state_machine.snapshot_builds_handle();
+        let snapshots_put_off = state_machine.subscribe_snapshots_put_off();
         let engine_work = state_machine.engine_work_handle();
         let applied = state_machine.applied();
         #[cfg(feature = "test-faults")]
@@ -924,7 +931,8 @@ impl RaftNode {
         match raft.initialize(members).await {
             Ok(_) => {
                 tracing::info!(node_id, "fresh raft node initialized");
-                publish_existing_state_as_group_base(&raft, &engine).await?;
+                publish_existing_state_as_group_base(&raft, &engine, snapshots_put_off.clone())
+                    .await?;
             }
             Err(openraft::error::RaftError::APIError(
                 openraft::error::InitializeError::NotAllowed(_),
@@ -943,6 +951,9 @@ impl RaftNode {
                     node_id,
                     "raft already initialized, resuming from existing state"
                 );
+                if !base_published {
+                    finish_forming(&raft, node_id, &engine, snapshots_put_off.clone()).await?;
+                }
             }
             Err(e) => {
                 // Real error: NotInMembers, Fatal, etc.
@@ -986,6 +997,7 @@ impl RaftNode {
         let snap_handle = spawn_snapshot_trigger(
             Arc::clone(&raft),
             Arc::clone(&engine),
+            oplog.clone(),
             &engine_work,
             snap_config,
             applied_rx.clone(),
@@ -1002,6 +1014,7 @@ impl RaftNode {
             raft,
             applied_rx,
             snapshot_builds,
+            snapshots_put_off,
             stored_ceilings: crate::read_fence::StoredCeilingReads::new(engine_work.clone()),
             engine_work,
             node_id,
@@ -1196,6 +1209,7 @@ impl RaftNode {
         if let Founding::Join = founding {
             refuse_join_with_local_data(node_id, &engine, &log_store, &state_machine)?;
         }
+        let base_published = send_store_to_new_members(&log_store, &state_machine)?;
         if let Some(enrollment) = &enrollment {
             bind_enrollment(&engine, &state_machine, enrollment)?;
         }
@@ -1225,6 +1239,7 @@ impl RaftNode {
         );
         let applied_rx = state_machine.subscribe_applied();
         let snapshot_builds = state_machine.snapshot_builds_handle();
+        let snapshots_put_off = state_machine.subscribe_snapshots_put_off();
         let engine_work = state_machine.engine_work_handle();
 
         let (closing, closing_rx) = tokio::sync::watch::channel(false);
@@ -1296,7 +1311,12 @@ impl RaftNode {
                 match raft.initialize(members).await {
                     Ok(_) => {
                         tracing::info!(node_id, "fresh cluster node initialized as leader");
-                        publish_existing_state_as_group_base(&raft, &engine).await?;
+                        publish_existing_state_as_group_base(
+                            &raft,
+                            &engine,
+                            snapshots_put_off.clone(),
+                        )
+                        .await?;
                     }
                     Err(openraft::error::RaftError::APIError(
                         openraft::error::InitializeError::NotAllowed(_),
@@ -1305,6 +1325,10 @@ impl RaftNode {
                             node_id,
                             "raft already initialized, resuming from existing state"
                         );
+                        if !base_published {
+                            finish_forming(&raft, node_id, &engine, snapshots_put_off.clone())
+                                .await?;
+                        }
                     }
                     Err(e) => {
                         return Err(RaftNodeError::Init(format!("initialize failed: {e}")));
@@ -1384,10 +1408,11 @@ impl RaftNode {
             None => (None, None),
         };
 
-        // Start background snapshot trigger (WAL size + periodic timer)
+        // Start the background compaction of the log.
         let snap_handle = spawn_snapshot_trigger(
             Arc::clone(&raft),
             Arc::clone(&engine),
+            oplog.clone(),
             &engine_work,
             snap_config,
             applied_rx.clone(),
@@ -1421,6 +1446,7 @@ impl RaftNode {
             raft,
             applied_rx,
             snapshot_builds,
+            snapshots_put_off,
             stored_ceilings: crate::read_fence::StoredCeilingReads::new(engine_work.clone()),
             engine_work,
             node_id,
@@ -2783,6 +2809,8 @@ impl RaftNode {
             .borrow_watched()
             .last_applied
             .map(|id| id.index);
+        let mut put_off = self.snapshots_put_off.clone();
+        put_off.mark_unchanged();
         self.raft
             .trigger()
             .snapshot()
@@ -2791,14 +2819,24 @@ impl RaftNode {
 
         // Nothing applied means nothing to snapshot.
         if want.is_some() {
-            self.raft
-                .wait(Some(SNAPSHOT_WORK_DRAIN))
-                .metrics(
+            let waiting = self.raft.wait(Some(SNAPSHOT_WORK_DRAIN));
+            tokio::select! {
+                built = waiting.metrics(
                     |m| m.snapshot.map(|id| id.index) >= want,
                     "checkpoint snapshot",
-                )
-                .await
-                .map_err(|e| RaftNodeError::Shutdown(format!("checkpoint snapshot: {e}")))?;
+                ) => {
+                    built.map_err(|e| {
+                        RaftNodeError::Shutdown(format!("checkpoint snapshot: {e}"))
+                    })?;
+                }
+                Ok(()) = put_off.changed() => {
+                    return Err(RaftNodeError::Shutdown(
+                        "checkpoint snapshot: the store has no room under its hard limit to \
+                         persist what it holds; the log keeps it"
+                            .to_string(),
+                    ));
+                }
+            }
         }
 
         tracing::info!(
@@ -3991,23 +4029,24 @@ impl RaftNode {
     }
 }
 
-/// Spawn the background task that asks for snapshots.
-///
-/// It owns both thresholds of [`SnapshotTriggerConfig`]: the entries
-/// applied and the bytes the log grew by since the last snapshot, probed
-/// after an apply at most once a second, and asks for a snapshot no sooner
-/// than the minimum interval after the last. Nothing fires while nothing
-/// was applied since the last snapshot, and the task sleeps until
-/// `applied_rx` moves.
+/// Spawn the background task that compacts the log: it asks for a snapshot
+/// when one is due ([`ask_for_due_snapshots`]), and gives back what the
+/// tables hold of the log when a hard limit refuses a write
+/// ([`log_release::release_when_refused`]).
 ///
 /// The task runs until the Raft instance is shut down (detected via `trigger()` error).
 fn spawn_snapshot_trigger(
     raft: Arc<RaftInstance>,
     engine: Arc<StorageEngine>,
+    log: crate::storage::RaftLogHandle,
     work: &crate::storage::EngineWork,
     config: SnapshotTriggerConfig,
-    mut applied_rx: tokio::sync::watch::Receiver<u64>,
+    applied_rx: tokio::sync::watch::Receiver<u64>,
 ) -> tokio::task::JoinHandle<()> {
+    let work = work.clone();
+    // Before the task first runs: a full store refuses its first write as
+    // soon as the node is handed out, and may refuse no other.
+    let refusals = log_release::Refusals::listen(&engine);
     // The task holds the engine until it is dropped, which an abort does
     // later, on the runtime; the shutdown waits for the work guard to go, and
     // the engine goes first.
@@ -4016,97 +4055,121 @@ fn spawn_snapshot_trigger(
         _work: work.start(),
     };
     tokio::spawn(async move {
-        use openraft::rt::watch::WatchReceiver;
-
         // Taken whole: a block that named only `held.engine` would capture
         // that field alone and drop the work guard at the spawn, so the
         // shutdown would not wait for this task.
         let held = held;
-        let engine = &held.engine;
-
-        let probe = config.min_interval.min(SNAPSHOT_SIZE_PROBE);
-        let metrics_rx = raft.metrics();
-        let mut last = tokio::time::Instant::now();
-        // Don't probe immediately on startup.
-        let mut last_probe = last;
-        // The log's size when the last snapshot was asked for; growth is
-        // measured from it. A purge that shrinks the log lowers it.
-        let mut base = crate::storage::raft_log_bytes(engine).unwrap_or(0);
-
-        loop {
-            // The log grows only as entries arrive, so it is looked at after
-            // an apply, at most once per probe period: a build in progress is
-            // not asked for again before the period ends.
-            tokio::time::sleep_until(last_probe + probe).await;
-            // Marked seen before the state is read: an entry applied after
-            // it wakes the waits below. Read after the pause, so a build that
-            // finished during it counts.
-            let applied = *applied_rx.borrow_and_update();
-            let snapped = metrics_rx
-                .borrow_watched()
-                .snapshot
-                .map(|id| id.index)
-                .unwrap_or(0);
-            // A snapshot captures every partition, so asking for one when
-            // nothing was applied since the last is pure waste: sleep until
-            // an entry applies.
-            if applied <= snapped {
-                if applied_rx.changed().await.is_err() {
-                    break;
-                }
-                continue;
-            }
-            last_probe = tokio::time::Instant::now();
-            let size = match crate::storage::raft_log_bytes(engine) {
-                Ok(size) => size,
-                Err(e) => {
-                    tracing::warn!(%e, "snapshot trigger: cannot size the raft log");
-                    base
-                }
-            };
-            base = base.min(size);
-            let growth = LogGrowth {
-                entries: applied - snapped,
-                bytes: size - base,
-            };
-            let Some(reason) = snapshot_due(growth, last.elapsed(), &config) else {
-                // Not due yet. A log grown enough waits out the minimum
-                // interval; otherwise only the next apply can make it due.
-                if growth.reaches(&config) {
-                    tokio::time::sleep_until(last + config.min_interval).await;
-                } else if applied_rx.changed().await.is_err() {
-                    break;
-                }
-                continue;
-            };
-            // A snapshot is a full copy of the store written to disk; with the
-            // disk below its reserve it waits, and the next probe asks again.
-            // A hard limit does not stop it: the snapshot is what lets the
-            // log be compacted, the room a full member gets back.
-            if engine.space().is_paused_by_free_space() {
-                tracing::debug!(reason, "snapshot trigger: waiting for disk space");
-                continue;
-            }
-
-            match raft.trigger().snapshot().await {
-                Ok(()) => {
-                    tracing::debug!(
-                        applied,
-                        snapshot = snapped,
-                        reason,
-                        "snapshot trigger: requested snapshot build"
-                    );
-                    last = tokio::time::Instant::now();
-                    base = size;
-                }
-                Err(_fatal) => {
-                    // Raft instance shut down — exit the trigger loop
-                    tracing::debug!("snapshot trigger: raft shut down, stopping");
-                    break;
-                }
-            }
+        // Either ends only when the Raft instance has shut down.
+        tokio::select! {
+            () = ask_for_due_snapshots(&raft, &held.engine, config, applied_rx) => {}
+            () = log_release::release_when_refused(
+                refusals,
+                &raft,
+                &held.engine,
+                log.purge(),
+                &work,
+            ) => {}
         }
     })
+}
+
+/// Ask for a snapshot whenever one is due.
+///
+/// Owns both thresholds of [`SnapshotTriggerConfig`]: the entries applied
+/// and the bytes the log grew by since the last snapshot, probed after an
+/// apply at most once a second, and asks for a snapshot no sooner than the
+/// minimum interval after the last. Nothing fires while nothing was applied
+/// since the last snapshot: it sleeps until `applied_rx` moves.
+async fn ask_for_due_snapshots(
+    raft: &RaftInstance,
+    engine: &StorageEngine,
+    config: SnapshotTriggerConfig,
+    mut applied_rx: tokio::sync::watch::Receiver<u64>,
+) {
+    use openraft::rt::watch::WatchReceiver;
+
+    let probe = config.min_interval.min(SNAPSHOT_SIZE_PROBE);
+    let metrics_rx = raft.metrics();
+    let mut last = tokio::time::Instant::now();
+    // Don't probe immediately on startup.
+    let mut last_probe = last;
+    // The log's size when the last snapshot was asked for; growth is
+    // measured from it. A purge that shrinks the log lowers it.
+    let mut base = crate::storage::raft_log_bytes(engine).unwrap_or(0);
+
+    loop {
+        // The log grows only as entries arrive, so it is looked at after
+        // an apply, at most once per probe period: a build in progress is
+        // not asked for again before the period ends.
+        tokio::time::sleep_until(last_probe + probe).await;
+        // Marked seen before the state is read: an entry applied after
+        // it wakes the waits below. Read after the pause, so a build that
+        // finished during it counts.
+        let applied = *applied_rx.borrow_and_update();
+        let snapped = metrics_rx
+            .borrow_watched()
+            .snapshot
+            .map(|id| id.index)
+            .unwrap_or(0);
+        // A snapshot captures every partition, so asking for one when
+        // nothing was applied since the last is pure waste: sleep until
+        // an entry applies.
+        if applied <= snapped {
+            if applied_rx.changed().await.is_err() {
+                break;
+            }
+            continue;
+        }
+        last_probe = tokio::time::Instant::now();
+        let size = match crate::storage::raft_log_bytes(engine) {
+            Ok(size) => size,
+            Err(e) => {
+                tracing::warn!(%e, "snapshot trigger: cannot size the raft log");
+                base
+            }
+        };
+        base = base.min(size);
+        let growth = LogGrowth {
+            entries: applied - snapped,
+            bytes: size - base,
+        };
+        let Some(reason) = snapshot_due(growth, last.elapsed(), &config) else {
+            // Not due yet. A log grown enough waits out the minimum
+            // interval; otherwise only the next apply can make it due.
+            if growth.reaches(&config) {
+                tokio::time::sleep_until(last + config.min_interval).await;
+            } else if applied_rx.changed().await.is_err() {
+                break;
+            }
+            continue;
+        };
+        // A snapshot is a full copy of the store written to disk; with the
+        // disk below its reserve it waits, and the next probe asks again.
+        // A hard limit does not stop it: the snapshot is what lets the
+        // log be compacted, the room a full member gets back.
+        if engine.space().is_paused_by_free_space() {
+            tracing::debug!(reason, "snapshot trigger: waiting for disk space");
+            continue;
+        }
+
+        match raft.trigger().snapshot().await {
+            Ok(()) => {
+                tracing::debug!(
+                    applied,
+                    snapshot = snapped,
+                    reason,
+                    "snapshot trigger: requested snapshot build"
+                );
+                last = tokio::time::Instant::now();
+                base = size;
+            }
+            Err(_fatal) => {
+                // The Raft instance has shut down.
+                tracing::debug!("snapshot trigger: raft shut down, stopping");
+                break;
+            }
+        }
+    }
 }
 
 /// What the snapshot trigger task holds. Fields drop in order: the engine
@@ -4299,6 +4362,36 @@ fn refuse_join_with_local_data(
     Ok(())
 }
 
+/// [`LogStore::send_store_to_new_members`] at what `state_machine` applied.
+fn send_store_to_new_members(
+    log_store: &LogStore,
+    state_machine: &CoordinodeStateMachine,
+) -> Result<bool, RaftNodeError> {
+    state_machine
+        .next_to_apply()
+        .and_then(|below| log_store.send_store_to_new_members(below))
+        .map_err(|e| RaftNodeError::Init(format!("where the raft log starts: {e}")))
+}
+
+/// Publish the base state of a group whose forming stopped before its first
+/// entry was durably applied. Its founder is still the only voter then: the
+/// open that forms the group returns no node to add others through until the
+/// base is published. A group of several has nothing to finish, and one of
+/// its members must not wait here for the others.
+async fn finish_forming(
+    raft: &RaftInstance,
+    node_id: u64,
+    engine: &StorageEngine,
+    put_off: tokio::sync::watch::Receiver<u64>,
+) -> Result<(), RaftNodeError> {
+    // openraft shows the restored membership before it answers any call, and
+    // it has just refused to initialize.
+    if only_voter(raft, node_id) {
+        publish_existing_state_as_group_base(raft, engine, put_off).await?;
+    }
+    Ok(())
+}
+
 /// Publish what this store already holds as the base state of the group it
 /// has just formed, so a member added later receives it.
 ///
@@ -4313,12 +4406,14 @@ fn refuse_join_with_local_data(
 /// Taking a snapshot and purging the log up to it leaves the leader with
 /// nothing a new member could be caught up from except the snapshot, which
 /// is built from the state machine and therefore carries everything. This
-/// runs only when the group is formed (the open that initialized it) and
-/// only when the store holds a namespace or data: the catalog its first
-/// member started was never in the log either.
+/// runs only when the group is formed (the open that initialized it, or the
+/// one that finishes a forming cut short) and only when the store holds a
+/// namespace or data: the catalog its first member started was never in the
+/// log either.
 async fn publish_existing_state_as_group_base(
     raft: &RaftInstance,
     engine: &StorageEngine,
+    mut put_off: tokio::sync::watch::Receiver<u64>,
 ) -> Result<(), RaftNodeError> {
     // A namespace counts even empty: the catalog naming it is what a member
     // added later must receive to serve it.
@@ -4357,15 +4452,20 @@ async fn publish_existing_state_as_group_base(
         .await
         .map_err(|e| RaftNodeError::Init(format!("snapshot of the existing state: {e}")))?;
 
-    let snapshot = raft
-        .wait(None)
-        .metrics(
+    let waiting = raft.wait(None);
+    let snapshot = tokio::select! {
+        built = waiting.metrics(
             |m| m.snapshot.is_some_and(|s| s.index >= applied.index) || m.running_state.is_err(),
             "the snapshot of the existing state completes",
-        )
-        .await
-        .ok()
-        .and_then(|m| m.snapshot);
+        ) => built.ok().and_then(|m| m.snapshot),
+        Ok(()) = put_off.changed() => {
+            return Err(RaftNodeError::Init(
+                "the store has no room under its hard limit to persist its existing data, so \
+                 the data could not be published as the group's base state"
+                    .to_string(),
+            ));
+        }
+    };
     let Some(snapshot) = snapshot.filter(|s| s.index >= applied.index) else {
         return Err(RaftNodeError::Init(
             "the node stopped before the snapshot carrying this store's existing data \
@@ -4386,6 +4486,9 @@ async fn publish_existing_state_as_group_base(
     Ok(())
 }
 
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod group_base_tests;
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests;

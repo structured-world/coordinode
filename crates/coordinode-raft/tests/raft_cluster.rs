@@ -1,4 +1,4 @@
-#![allow(clippy::unwrap_used, clippy::expect_used)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 //! Integration tests for 3-node Raft cluster.
 //!
 //! Tests the full cluster lifecycle: bootstrap, join, leader election,
@@ -37,6 +37,7 @@ fn raft_tree(dir: &std::path::Path) -> std::path::PathBuf {
     dir.join(coordinode_storage::engine::scope::store_tree(Partition::Raft).dir())
 }
 use coordinode_wire::peer::PeerIdentity;
+use openraft::async_runtime::instant::Instant as _;
 use openraft::async_runtime::watch::WatchReceiver as _;
 
 /// Hard timeout for cluster tests.
@@ -555,6 +556,294 @@ async fn a_client_write_waits_for_follower_room_and_then_commits() {
                 "a member's files passed its limit"
             );
         }
+
+        n1.node.shutdown().await.expect("shutdown 1");
+        n2.node.shutdown().await.expect("shutdown 2");
+        n3.node.shutdown().await.expect("shutdown 3");
+    })
+    .await;
+    assert!(result.is_ok(), "test timed out");
+}
+
+/// What the members of a group went through, for a failure to tell which of
+/// them fell silent and what it was doing: every change of role, snapshot and
+/// purge point, and every pause of a member, of the async runtime and of the
+/// host's threads.
+struct Witness {
+    started: std::time::Instant,
+    events: Arc<std::sync::Mutex<Vec<String>>>,
+    /// Stopped with the witness.
+    _tasks: tokio::task::JoinSet<()>,
+}
+
+/// A pause worth telling: longer than the interval between two heartbeats.
+const PAUSE: Duration = Duration::from_millis(200);
+
+impl Witness {
+    fn of(nodes: [&TestNode; 3]) -> Self {
+        const TICK: Duration = Duration::from_millis(20);
+
+        let started = std::time::Instant::now();
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut tasks = tokio::task::JoinSet::new();
+        for node in nodes {
+            let id = node.node.node_id();
+            let mut metrics = node.node.raft().metrics();
+            let events = Arc::clone(&events);
+            tasks.spawn(async move {
+                let (mut heard, mut known) = (std::time::Instant::now(), String::new());
+                loop {
+                    let (stands, quorum) = {
+                        let m = metrics.borrow_and_update();
+                        let stands = format!(
+                            "{:?} of term {}, leader {:?}, snapshot {:?}, purged {:?}",
+                            m.state,
+                            m.current_term,
+                            m.current_leader,
+                            m.snapshot.map(|id| id.index),
+                            m.purged.map(|id| id.index),
+                        );
+                        (stands, m.last_quorum_acked.map(|at| at.elapsed()))
+                    };
+                    let pause = heard.elapsed();
+                    heard = std::time::Instant::now();
+                    if stands != known || pause >= PAUSE || quorum.is_some_and(|ago| ago >= PAUSE) {
+                        note(
+                            &events,
+                            started,
+                            format!(
+                                "member {id}: {stands}; silent for {pause:?} before, \
+                                 a quorum answered {quorum:?} ago"
+                            ),
+                        );
+                        known = stands;
+                    }
+                    if metrics.changed().await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+        tasks.spawn({
+            let events = Arc::clone(&events);
+            async move {
+                loop {
+                    let slept = std::time::Instant::now();
+                    tokio::time::sleep(TICK).await;
+                    if slept.elapsed() >= PAUSE {
+                        let late = format!("the runtime woke a timer after {:?}", slept.elapsed());
+                        note(&events, started, late);
+                    }
+                }
+            }
+        });
+        // Ends once the witness is gone.
+        let watched = Arc::downgrade(&events);
+        std::thread::spawn(move || {
+            while watched.strong_count() > 0 {
+                let slept = std::time::Instant::now();
+                std::thread::sleep(TICK);
+                if slept.elapsed() >= PAUSE
+                    && let Some(events) = watched.upgrade()
+                {
+                    let late = format!("the host woke a thread after {:?}", slept.elapsed());
+                    note(&events, started, late);
+                }
+            }
+        });
+        Self {
+            started,
+            events,
+            _tasks: tasks,
+        }
+    }
+
+    fn note(&self, event: String) {
+        note(&self.events, self.started, event);
+    }
+
+    fn told(&self) -> String {
+        self.events.lock().expect("events").join("\n")
+    }
+}
+
+/// Keep `event` with the time since `started`.
+fn note(events: &std::sync::Mutex<Vec<String>>, started: std::time::Instant, event: String) {
+    let at = started.elapsed().as_millis();
+    events
+        .lock()
+        .expect("events")
+        .push(format!("{at} ms: {event}"));
+}
+
+/// Where the raft of `node` stands now, by its own metrics.
+fn raft_standing(node: &TestNode) -> String {
+    let metrics = node.node.raft().metrics();
+    let m = metrics.borrow_watched();
+    let heard: Vec<_> = m
+        .heartbeat
+        .iter()
+        .flatten()
+        .map(|(id, at)| (*id, at.as_ref().map(|at| at.elapsed())))
+        .collect();
+    format!(
+        "member {}: {:?}, vote {}, leader {:?}, log through {:?}, applied {:?}, heard its leader \
+         {:?} ago, a quorum answered {:?} ago, each answered {heard:?} ago",
+        m.id,
+        m.state,
+        m.vote,
+        m.current_leader,
+        m.last_log_index,
+        m.last_applied.map(|id| id.index),
+        m.last_leader_contact.map(|at| at.elapsed()),
+        m.last_quorum_acked.map(|at| at.elapsed()),
+    )
+}
+
+/// What became of the writes of one key once write `failed` was answered
+/// with an error, each write the byte of its number: the last acknowledged
+/// one must stay on every member, and the failed one may have committed too.
+async fn fate_of_writes(nodes: [&TestNode; 3], failed: u64) -> String {
+    let expected = [failed.checked_sub(1), Some(failed)].map(|n| n.map(|n| n as u8));
+    let held = |node: &TestNode| -> Option<u8> {
+        let value = node.engine.get(Partition::Node, b"node:1:again");
+        value.expect("get").and_then(|value| value.first().copied())
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while std::time::Instant::now() < deadline
+        && !nodes.iter().all(|node| held(node) == Some(failed as u8))
+    {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    nodes
+        .map(|node| {
+            let held = held(node);
+            let fate = match held {
+                held if held == expected[1] => "holds the failed write",
+                held if held == expected[0] => "holds the last acknowledged write",
+                _ => "LACKS the last acknowledged write",
+            };
+            format!("member {} {fate} ({held:?})", node.node.node_id())
+        })
+        .join("\n")
+}
+
+/// A follower held to a limit smaller than the log the group writes, though
+/// not than the data, keeps up with it: what its tables hold leaves its log,
+/// and the room takes the next entries. Bug prevented: a full follower
+/// flushed its tables and kept every log entry, so it refused what the group
+/// had committed until its limit was raised.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_full_follower_gives_back_the_log_its_tables_hold() {
+    const LIMIT: u64 = 64 << 20;
+    const ENTRY: usize = 256 << 10;
+    // One key written over and over: the log grows by every entry, the
+    // tables by the little each repeated byte compresses to.
+    const WRITES: u64 = 2 * LIMIT / ENTRY as u64;
+    let result = tokio::time::timeout(Duration::from_secs(180), async {
+        let (n1, n2, n3, _, _, _) = bootstrap_3_node_limited(LIMIT).await;
+        for node in [&n1, &n3] {
+            let footprint = node.engine.footprints().get("default").expect("a limit");
+            footprint.set_limit(16 * LIMIT, LIMIT);
+        }
+        let pipeline = Arc::new(n1.node.pipeline());
+        let ids = ProposalIdGenerator::with_base(13u64 << 48);
+        let witness = Witness::of([&n1, &n2, &n3]);
+        let mut last = Vec::new();
+        let mut last_index = None;
+        let mut committed_bytes = 0u64;
+        for i in 0..WRITES {
+            last = vec![i as u8; ENTRY];
+            let p = RaftProposal {
+                id: ids.next(),
+                mutations: unit![Mutation::Put {
+                    partition: PartitionId::Node,
+                    key: b"node:1:again".to_vec(),
+                    value: last.clone(),
+                }],
+                commit_ts: Timestamp::from_raw(0),
+                start_ts: Timestamp::from_raw(0),
+                bypass_rate_limiter: false,
+            };
+            let pipeline = Arc::clone(&pipeline);
+            let asked = std::time::Instant::now();
+            let outcome = tokio::task::spawn_blocking(move || pipeline.propose_and_wait(&p))
+                .await
+                .expect("join");
+            if asked.elapsed() >= PAUSE {
+                witness.note(format!("write {i} answered after {:?}", asked.elapsed()));
+            }
+            let outcome = match outcome {
+                Ok(outcome) => outcome,
+                Err(e) => {
+                    let nodes = [&n1, &n2, &n3];
+                    let stood = nodes.map(raft_standing).join("\n");
+                    let fate = fate_of_writes(nodes, i).await;
+                    panic!(
+                        "the other two members commit write {i}, and it failed with {e:?}\n\
+                         {stood}\nlater:\n{}\n{fate}\nbefore and after:\n{}",
+                        nodes.map(raft_standing).join("\n"),
+                        witness.told(),
+                    );
+                }
+            };
+            last_index = outcome.applied_index;
+            committed_bytes += ENTRY as u64;
+        }
+        assert!(
+            committed_bytes > LIMIT,
+            "the group committed more than the follower's limit: {committed_bytes}"
+        );
+        let last_index = last_index.expect("a replicated write has an index");
+
+        let full = n2.engine.footprints().get("default").expect("a limit");
+        // Read only: nothing here flushes or frees, so it tells the state the
+        // follower stopped in.
+        let stopped = || {
+            let log: u64 = coordinode_raft::storage::raft_oplog_dirs(&n2.engine, 0)
+                .expect("oplog dirs")
+                .all
+                .iter()
+                .filter_map(|dir| std::fs::read_dir(dir).ok())
+                .flatten()
+                .filter_map(|file| file.ok()?.metadata().ok())
+                .map(|file| file.len())
+                .sum();
+            let known = n2.node.raft().metrics().borrow_watched().local_committed;
+            let covered = n2
+                .engine
+                .raft_coverage()
+                .map(|coverage| coverage.resume_point().map(|(next, _)| next));
+            format!(
+                "the full follower stopped at {} of {last_index} (it knows committed: {known:?}): \
+                 charged {} admitted {} of {LIMIT}, {log} bytes of log segments, the coverage its \
+                 trees record ends below {covered:?}, {} snapshots built",
+                n2.node.applied_index(),
+                full.charged(),
+                full.admitted(),
+                n2.node.snapshot_builds(),
+            )
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        loop {
+            // Before the position: a follower that is there at once is held
+            // to its limit too.
+            let charged = full.charged();
+            assert!(
+                charged <= LIMIT,
+                "the follower passed its limit: {charged} of {LIMIT}"
+            );
+            if n2.node.applied_index() >= last_index {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "{}", stopped());
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let held = n2
+            .engine
+            .get(Partition::Node, b"node:1:again")
+            .expect("get");
+        assert!(held.as_deref() == Some(last.as_slice()), "the last write");
 
         n1.node.shutdown().await.expect("shutdown 1");
         n2.node.shutdown().await.expect("shutdown 2");

@@ -188,6 +188,89 @@ fn incompressible_text(seed: u64, len: usize) -> String {
     out
 }
 
+/// Bytes of the files under `path`.
+fn file_bytes(path: &Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(path) else {
+        return std::fs::metadata(path).map_or(0, |m| m.len());
+    };
+    entries.flatten().map(|e| file_bytes(&e.path())).sum()
+}
+
+/// Where a member of a full group stands: what it holds of `Full`, its place
+/// in the log, its room and what takes it.
+async fn standing(member: &ReplicatedDatabase, dir: &Path) -> String {
+    let node = member.member().node();
+    // What the member has now: any state satisfies the wait.
+    let committed = node
+        .raft()
+        .wait(Some(Duration::from_secs(1)))
+        .metrics(|_| true, "the member's metrics")
+        .await
+        .map(|metrics| metrics.local_committed);
+    let engine = member.member().engine();
+    let footprint = engine.footprints().get("default").expect("a limit");
+    let mut files: Vec<(String, u64)> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            (name, file_bytes(&e.path()))
+        })
+        .collect();
+    files.sort_by_key(|(_, bytes)| std::cmp::Reverse(*bytes));
+    format!(
+        "count={} committed={committed:?} applied={} snapshots={} room: charged={} admitted={} \
+         client ceiling={} limit={} enforced={}; files: {files:?}",
+        label_count(member, "Full"),
+        node.applied_index(),
+        node.snapshot_builds(),
+        footprint.charged(),
+        footprint.admitted(),
+        footprint.client_ceiling(),
+        footprint.limit(),
+        footprint.enforced_limit(),
+    )
+}
+
+/// Wait until the member at `follower` applied the `accepted` writes. One
+/// that does not is described with the leader, and with what the leader
+/// knows it to hold.
+async fn holds_accepted(
+    members: &[ReplicatedDatabase],
+    dirs: &[tempfile::TempDir],
+    follower: usize,
+    accepted: u64,
+    phase: &str,
+) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while label_count(&members[follower], "Full") != accepted {
+        if Instant::now() >= deadline {
+            let known: Vec<String> = members[0]
+                .member()
+                .node()
+                .replication_status()
+                .into_iter()
+                .flatten()
+                .map(|s| {
+                    format!(
+                        "{}: matched={:?} lag={} heard {:?} ms ago",
+                        s.node_id, s.matched_index, s.lag_entries, s.last_heartbeat_ago_ms
+                    )
+                })
+                .collect();
+            panic!(
+                "{phase}, member {} does not hold the {accepted} accepted writes\n\
+                 member: {}\nleader: {}\nas the leader knows them: {known:?}",
+                follower + 1,
+                standing(&members[follower], dirs[follower].path()).await,
+                standing(&members[0], dirs[0].path()).await,
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 /// A group whose members' files are held to a hard limit refuses writes
 /// once the limit is reached, typed, with its consensus running; under a
 /// limit lowered below what the members hold, every write is refused
@@ -230,11 +313,9 @@ async fn a_full_group_refuses_writes_and_keeps_serving_reads() {
         // Every member holds what was accepted before the limit drops: a
         // follower's log is held to the limit too, so one still behind when
         // it falls below what it holds stays behind, as a full member should.
-        for member in &members[1..] {
-            wait_until("the follower applied every accepted write", || {
-                label_count(member, "Full") == accepted as u64
-            })
-            .await;
+        for follower in 1..members.len() {
+            let phase = "before the limit is lowered";
+            holds_accepted(&members, &dirs, follower, accepted as u64, phase).await;
         }
 
         // Room comes back as the group reclaims its log, so a limit lowered
@@ -275,15 +356,10 @@ async fn a_full_group_refuses_writes_and_keeps_serving_reads() {
             .await
             .expect("the leader answers a read when full");
         assert_eq!(rows(from_leader), accepted);
-        for (member, concern) in [
-            (&members[1], None),
-            (&members[2], Some(ReadConcernLevel::Majority)),
-        ] {
-            wait_until("the follower applied every accepted write", || {
-                label_count(member, "Full") == accepted as u64
-            })
-            .await;
-            let answer = member
+        for (follower, concern) in [(1, None), (2, Some(ReadConcernLevel::Majority))] {
+            let phase = "under the lowered limit";
+            holds_accepted(&members, &dirs, follower, accepted as u64, phase).await;
+            let answer = members[follower]
                 .execute(Statement {
                     requested: Requested {
                         read_concern: concern,

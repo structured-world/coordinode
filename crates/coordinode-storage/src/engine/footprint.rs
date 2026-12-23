@@ -1353,6 +1353,8 @@ struct Squeeze {
     /// The journal reclaimer's wake: a failed reclamation waits for room
     /// as a failed flush does, and may have no flush left to land for it.
     reclaim_wake: parking_lot::RwLock<Option<Arc<coordinode_core::txn::wake::Wake>>>,
+    /// Told of every squeeze: see [`Footprints::on_squeeze`].
+    heard: parking_lot::RwLock<Option<Box<dyn Fn() + Send + Sync>>>,
     /// A flush failed; the monitor is woken to try it again once room comes
     /// back on an endpoint or a limit changes, not before.
     stalled: AtomicBool,
@@ -1536,6 +1538,18 @@ impl Footprints {
         if let Some(wake) = self.squeeze.wake.read().as_ref() {
             wake.notify();
         }
+        if let Some(heard) = self.squeeze.heard.read().as_ref() {
+            heard();
+        }
+    }
+
+    /// Call `heard` on every squeeze, in place of whoever was called before:
+    /// the owner of a consensus log, which gives back the part its tables
+    /// hold. Called on the thread of the refused write, so it only passes
+    /// the word on. Without a hard limit nothing is refused and it is never
+    /// called.
+    pub fn on_squeeze(&self, heard: impl Fn() + Send + Sync + 'static) {
+        *self.squeeze.heard.write() = Some(Box::new(heard));
     }
 
     /// Whether a squeeze was asked for since the last call, clearing it.

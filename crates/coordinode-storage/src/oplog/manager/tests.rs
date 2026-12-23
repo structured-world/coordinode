@@ -685,6 +685,32 @@ fn purge_before_keeps_a_segment_that_straddles_the_bound() {
     assert!(mgr.sealed.is_empty());
 }
 
+/// `purge_end` names the end of what a purge at the same bound removes, and
+/// nothing when it would remove no segment: the owner of the log gives up
+/// only entries that really go. The active segment is never part of it.
+#[test]
+fn purge_end_is_where_a_purge_at_the_bound_stops() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut mgr = OplogManager::open(dir.path(), 0, 64 * 1024 * 1024, 5, 86400).expect("open");
+    assert_eq!(mgr.purge_end(u64::MAX).expect("an empty log"), None);
+    // Sealed 0..5 and 5..10.
+    for i in 0..10u64 {
+        mgr.append(&make_entry(i, 1000 + i)).expect("append");
+    }
+    mgr.rotate().expect("rotate");
+
+    let end = |mgr: &OplogManager, below| mgr.purge_end(below).expect("purge_end");
+    assert_eq!(end(&mgr, 4), None, "entry 4 is still needed");
+    assert_eq!(end(&mgr, 5), Some(5));
+    assert_eq!(end(&mgr, 9), Some(5), "a straddling segment stays");
+    assert_eq!(end(&mgr, u64::MAX), Some(10), "the newest sealed one ends");
+
+    mgr.append(&make_entry(10, 1010)).expect("append");
+    assert_eq!(end(&mgr, u64::MAX), Some(10), "the active segment stays");
+    assert_eq!(mgr.purge_before(9).expect("purge"), 1);
+    assert_eq!(end(&mgr, 9), None, "what went is not named again");
+}
+
 #[test]
 fn truncate_all_clears_all_segments_including_active() {
     let dir = tempfile::tempdir().expect("tempdir");

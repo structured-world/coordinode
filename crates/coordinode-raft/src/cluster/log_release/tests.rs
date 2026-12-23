@@ -1,0 +1,533 @@
+use std::time::Duration;
+
+use super::*;
+use crate::cluster::RaftNode;
+use crate::limited_store::{LIMIT, give_room_back, limited_engine, take_all_room};
+use crate::storage::{CommittedLeaderId, Entry, LogId, LogStore, TypeConfig};
+use coordinode_core::txn::proposal::{
+    Mutation, PartitionId, ProposalIdGenerator, ProposalPipeline, RaftProposal,
+};
+use coordinode_core::txn::timestamp::Timestamp;
+use coordinode_storage::engine::footprint::Admit;
+use coordinode_storage::engine::partition::Partition;
+use openraft::entry::EntryPayload;
+use openraft::storage::{IOFlushed, RaftLogStorage};
+use openraft::type_config::TypeConfigExt;
+
+/// A write no store under [`LIMIT`] has room for.
+fn refuse_a_write(engine: &StorageEngine) {
+    assert!(matches!(
+        engine.footprints().admit(2 * LIMIT, Admit::Client),
+        Err(StorageError::CapacityExhausted { .. })
+    ));
+}
+
+/// What is released follows what the snapshot covers, what openraft already
+/// gave up, what the trees and the latest checkpoint still need, and where
+/// the segments end. Entries named to openraft past any of these would be
+/// forgotten by it and stay on disk, and a snapshot that frees no segment
+/// would flush the whole store for nothing.
+#[tokio::test]
+async fn only_whole_segments_nothing_needs_are_released() {
+    let (_dir, engine) = limited_engine(5);
+    let mut store = LogStore::open(Arc::clone(&engine)).expect("open the log");
+    let log = store.oplog_handle();
+    let id = |index| {
+        LogId::new(
+            CommittedLeaderId {
+                term: 1,
+                node_id: 0,
+            },
+            index,
+        )
+    };
+    // Sealed 1..=5 and 6..=10, active 11..=12.
+    let entries = (1..=12).map(|index| Entry {
+        log_id: id(index),
+        payload: EntryPayload::Blank,
+    });
+    let (tx, rx) = TypeConfig::oneshot();
+    store
+        .append(entries, IOFlushed::signal(tx))
+        .await
+        .expect("append");
+    rx.await.expect("answered").expect("durable");
+    let sealed = log.manager().lock().expect("log").sealed_segment_count();
+    assert_eq!(sealed, 2, "five entries a segment");
+    let at = |snapshot, applied| {
+        release(&engine, log.purge(), Standing { snapshot, applied }).expect("release")
+    };
+
+    // No tree records holding anything yet.
+    assert_eq!(at(None, None), Release::Nothing, "nothing applied");
+    assert_eq!(at(None, Some(4)), Release::Nothing, "a part of a segment");
+    assert_eq!(at(None, Some(5)), Release::Compact);
+    assert_eq!(
+        at(Some(12), Some(12)),
+        Release::Nothing,
+        "a new snapshot would cover no more"
+    );
+    engine.set_raft_log_keep_from(5);
+    assert_eq!(
+        at(None, Some(12)),
+        Release::Nothing,
+        "the checkpoint needs entry 5"
+    );
+    engine.set_raft_log_keep_from(u64::MAX);
+
+    engine.reset_raft_coverage(8, &[]).expect("coverage");
+    assert_eq!(at(Some(12), Some(12)), Release::Purge(5));
+    assert_eq!(
+        at(Some(4), Some(4)),
+        Release::Nothing,
+        "the snapshot ends inside the segment"
+    );
+    assert_eq!(
+        at(Some(4), Some(12)),
+        Release::Compact,
+        "a newer snapshot reaches the segment's end"
+    );
+
+    // openraft gives entries up while a checkpoint still needs the first.
+    engine.set_raft_log_keep_from(0);
+    store.purge(id(3)).await.expect("kept, not fatal");
+    engine.set_raft_log_keep_from(u64::MAX);
+    assert_eq!(
+        at(Some(12), Some(12)),
+        Release::Purge(5),
+        "openraft still counts on the rest of the segment"
+    );
+    engine.set_raft_log_keep_from(0);
+    store.purge(id(7)).await.expect("kept, not fatal");
+    assert_eq!(
+        at(Some(12), Some(12)),
+        Release::Nothing,
+        "the checkpoint needs it all"
+    );
+    engine.set_raft_log_keep_from(u64::MAX);
+    assert_eq!(at(Some(12), Some(12)), Release::Finish);
+
+    log.purge().finish(&engine).expect("finish");
+    let sealed = log.manager().lock().expect("log").sealed_segment_count();
+    assert_eq!(sealed, 1, "6..=10 holds entries still needed");
+    assert_eq!(at(Some(12), Some(12)), Release::Nothing, "it is finished");
+}
+
+/// A write refused before anybody waits for refusals starts the work once
+/// somebody does, and only once. A member opened on a full store refuses its
+/// first write before its task first runs, and may refuse no other.
+#[tokio::test]
+async fn a_refusal_before_the_first_wait_is_kept() {
+    let (_dir, engine) = limited_engine(1);
+    let refusals = Refusals::listen(&engine).expect("a limit");
+    refuse_a_write(&engine);
+    refuse_a_write(&engine);
+
+    tokio::time::timeout(Duration::from_secs(10), refusals.next())
+        .await
+        .expect("the refusal is kept");
+    let again = tokio::time::timeout(Duration::from_millis(10), refusals.next()).await;
+    assert!(again.is_err(), "both refusals are one look");
+}
+
+/// A member under [`LIMIT`] that leads and seals a segment an entry.
+async fn leader(engine: &Arc<StorageEngine>) -> RaftNode {
+    let node = RaftNode::single_node(Arc::clone(engine))
+        .await
+        .expect("bootstrap");
+    node.raft()
+        .wait(Some(Duration::from_secs(10)))
+        .metrics(|m| m.current_leader == Some(1), "it leads")
+        .await
+        .expect("leader");
+    node
+}
+
+fn write(node: &RaftNode, ids: &ProposalIdGenerator, n: u64) {
+    node.pipeline()
+        .propose_and_wait(&RaftProposal {
+            id: ids.next(),
+            mutations: coordinode_storage::engine::scope::store_unit([Mutation::Put {
+                partition: PartitionId::Node,
+                key: format!("node:1:{n}").into_bytes(),
+                value: b"v".to_vec(),
+            }]),
+            commit_ts: Timestamp::from_raw(100 * n),
+            start_ts: Timestamp::from_raw(100 * n - 1),
+            bypass_rate_limiter: false,
+        })
+        .expect("propose");
+}
+
+fn sealed(node: &RaftNode) -> usize {
+    node.oplog
+        .manager()
+        .lock()
+        .expect("log")
+        .sealed_segment_count()
+}
+
+fn assert_written(engine: &StorageEngine, writes: std::ops::RangeInclusive<u64>) {
+    for n in writes {
+        let key = format!("node:1:{n}");
+        assert!(
+            engine
+                .get(Partition::Node, key.as_bytes())
+                .expect("read")
+                .is_some(),
+            "write {n} is in the tables"
+        );
+    }
+}
+
+/// A write a hard limit refuses makes the member compact its log and drop
+/// the segments the tables then hold, though neither the count nor the bytes
+/// of the log reached a threshold. Before, a member under a small limit kept
+/// its whole log and refused every write from then on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_write_gives_back_the_log_the_tables_hold() {
+    let (_dir, engine) = limited_engine(1);
+    let node = leader(&engine).await;
+    let ids = ProposalIdGenerator::new();
+    for n in 1..=5 {
+        write(&node, &ids, n);
+    }
+    assert!(sealed(&node) >= 4, "one entry a segment");
+    let applied = node.applied_index();
+
+    refuse_a_write(&engine);
+
+    node.raft()
+        .wait(Some(Duration::from_secs(10)))
+        .metrics(
+            |m| m.purged.is_some_and(|id| id.index + 1 >= applied),
+            "all but the active segment is purged",
+        )
+        .await
+        .expect("the log is given back");
+    assert_eq!(sealed(&node), 0, "every sealed segment is gone");
+    assert_written(&engine, 1..=5);
+    node.shutdown().await.expect("shutdown");
+}
+
+/// Segments openraft gave up while the store had no room to record it go at
+/// the next refused write once the store has room for its own work, with no
+/// further commit. openraft names no entry twice, so the member would keep
+/// them until its log grew, which a full store does not let it do.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_write_finishes_a_purge_put_off_for_lack_of_room() {
+    let (dir, engine) = limited_engine(1);
+    let node = leader(&engine).await;
+    let ids = ProposalIdGenerator::new();
+    for n in 1..=5 {
+        write(&node, &ids, n);
+    }
+    let covered = node.applied_index();
+    node.raft().trigger().snapshot().await.expect("snapshot");
+    node.raft()
+        .wait(Some(Duration::from_secs(10)))
+        .metrics(
+            |m| m.snapshot.is_some_and(|id| id.index >= covered),
+            "the snapshot covers the writes",
+        )
+        .await
+        .expect("snapshot");
+    // Not flushed yet: the purge has to make room for its flush. The segment
+    // of the first is sealed and not given up: it takes a snapshot more.
+    write(&node, &ids, 6);
+    write(&node, &ids, 7);
+    let kept = sealed(&node);
+    assert!(kept >= 6, "one entry a segment");
+
+    let scratch = dir.path().join("scratch");
+    let taken = take_all_room(&engine, &scratch);
+    node.raft()
+        .trigger()
+        .purge_log(covered)
+        .await
+        .expect("purge");
+    node.raft()
+        .wait(Some(Duration::from_secs(10)))
+        .metrics(
+            |m| m.purged.is_some_and(|id| id.index == covered),
+            "openraft gave the entries up",
+        )
+        .await
+        .expect("the member goes on");
+    assert_eq!(sealed(&node), kept, "the store had no room to purge");
+
+    give_room_back(&engine, &scratch, taken);
+    let applied = node.applied_index();
+    refuse_a_write(&engine);
+    let gone = async {
+        while sealed(&node) > 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), gone)
+        .await
+        .expect("the segments given up are gone, and the one behind them");
+    assert_eq!(node.applied_index(), applied, "nothing was committed");
+    assert_written(&engine, 1..=7);
+    node.shutdown().await.expect("shutdown");
+}
+
+/// Have openraft hold a snapshot at what `node` applied; its index.
+async fn snapshot(node: &RaftNode) -> u64 {
+    let covered = node.applied_index();
+    node.raft().trigger().snapshot().await.expect("snapshot");
+    node.raft()
+        .wait(Some(Duration::from_secs(10)))
+        .metrics(
+            |m| m.snapshot.is_some_and(|id| id.index >= covered),
+            "the snapshot covers the writes",
+        )
+        .await
+        .expect("snapshot");
+    covered
+}
+
+/// Wait until openraft reports the entries through `through` purged, which it
+/// does once the storage is done; the last one purged.
+async fn purged(node: &RaftNode, through: u64) -> u64 {
+    let metrics = node
+        .raft()
+        .wait(Some(Duration::from_secs(10)))
+        .metrics(
+            |m| m.purged.is_some_and(|id| id.index >= through),
+            "the entries are purged",
+        )
+        .await
+        .expect("the log is given back");
+    metrics.purged.expect("purged").index
+}
+
+/// Wait until `reached` holds; `what` names it.
+async fn until(what: &str, reached: impl Fn() -> bool) {
+    let waiting = async {
+        while !reached() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), waiting)
+        .await
+        .expect(what);
+}
+
+/// The entry through which openraft holds a snapshot.
+fn snapshot_through(node: &RaftNode) -> Option<u64> {
+    use openraft::rt::watch::WatchReceiver as _;
+
+    let metrics = node.raft().metrics();
+    let snapshot = metrics.borrow_watched().snapshot;
+    snapshot.map(|id| id.index)
+}
+
+/// While no write is refused the work sleeps through everything the member
+/// commits, and the next refusal wakes it. Bug prevented: at rest it listened
+/// to openraft's metrics and woke on every one of their updates, though no
+/// update could give it anything to do.
+#[tokio::test(flavor = "multi_thread")]
+async fn commits_do_not_wake_the_work_until_a_write_is_refused() {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{Context, Wake, Waker};
+
+    struct Count(AtomicUsize);
+    impl Wake for Count {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    let (_dir, engine) = limited_engine(1);
+    let node = leader(&engine).await;
+    let ids = ProposalIdGenerator::new();
+
+    let hold = EngineHold::new(Arc::clone(&engine), "log release test");
+    let busy = EngineWork::default();
+    // Takes the refusals over from the node's own work.
+    let mut work = Box::pin(release_when_refused(
+        Refusals::listen(&engine),
+        node.raft(),
+        &hold,
+        node.oplog.purge(),
+        &busy,
+    ));
+    let woken = Arc::new(Count(AtomicUsize::new(0)));
+    let waker = Waker::from(Arc::clone(&woken));
+    assert!(
+        work.as_mut()
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending(),
+        "nothing is refused"
+    );
+
+    for n in 1..=5 {
+        write(&node, &ids, n);
+    }
+    let applied = node.applied_index();
+    node.raft()
+        .wait(Some(Duration::from_secs(10)))
+        .metrics(
+            |m| m.last_applied.is_some_and(|id| id.index >= applied),
+            "the writes are reported",
+        )
+        .await
+        .expect("applied");
+    assert_eq!(woken.0.load(Ordering::SeqCst), 0, "the commits woke it");
+
+    refuse_a_write(&engine);
+    assert_eq!(woken.0.load(Ordering::SeqCst), 1, "the refusal wakes it");
+
+    drop(work);
+    drop(hold);
+    node.shutdown().await.expect("shutdown");
+}
+
+/// One refused write gives back both what the last snapshot covers and the
+/// applied segments behind it, up to what the latest checkpoint needs, and
+/// not past it. Bug prevented: the work ended with the first part, and a
+/// member refused no second write kept the rest.
+#[tokio::test(flavor = "multi_thread")]
+async fn one_refused_write_gives_back_the_log_up_to_the_checkpoint() {
+    let (_dir, engine) = limited_engine(1);
+    let node = leader(&engine).await;
+    let ids = ProposalIdGenerator::new();
+    for n in 1..=3 {
+        write(&node, &ids, n);
+    }
+    let covered = snapshot(&node).await;
+    for n in 4..=8 {
+        write(&node, &ids, n);
+    }
+    let applied = node.applied_index();
+    let needed = covered + 2;
+    engine.set_raft_log_keep_from(needed);
+
+    refuse_a_write(&engine);
+
+    assert_eq!(purged(&node, needed - 1).await, needed - 1);
+    let kept = usize::try_from(applied - needed).expect("a few");
+    assert_eq!(sealed(&node), kept, "one for each entry before the last");
+    assert_eq!(node.applied_index(), applied, "nothing was committed");
+
+    engine.set_raft_log_keep_from(u64::MAX);
+    refuse_a_write(&engine);
+    purged(&node, applied - 1).await;
+    assert_eq!(sealed(&node), 0, "the checkpoint needs them no more");
+    assert_written(&engine, 1..=8);
+    node.shutdown().await.expect("shutdown");
+}
+
+/// A write refused while a snapshot of less is being built gives back all
+/// that was applied by then: openraft ignores the request for another
+/// snapshot meanwhile. Bug prevented: only what the build under way covered
+/// went, and nothing looked at the log again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_refused_during_a_snapshot_build_gives_back_what_it_misses() {
+    use crate::storage::BUILD_GATE;
+    use core::sync::atomic::Ordering;
+
+    let (_dir, engine) = limited_engine(1);
+    let node = leader(&engine).await;
+    let ids = ProposalIdGenerator::new();
+    write(&node, &ids, 1);
+    let before = snapshot(&node).await;
+    write(&node, &ids, 2);
+    let covered = node.applied_index();
+
+    let builds = BUILD_GATE.reached();
+    let held = BUILD_GATE.hold();
+    node.raft().trigger().snapshot().await.expect("snapshot");
+    until("a build is held", || BUILD_GATE.reached() == builds + 1).await;
+    for n in 3..=6 {
+        write(&node, &ids, n);
+    }
+    let applied = node.applied_index();
+
+    let asked = SNAPSHOTS_ASKED.load(Ordering::SeqCst);
+    refuse_a_write(&engine);
+    until("another snapshot is asked for", || {
+        SNAPSHOTS_ASKED.load(Ordering::SeqCst) == asked + 1
+    })
+    .await;
+    // openraft takes requests in turn: once it answers this one it has taken
+    // the one for a snapshot, and the build under way is still held.
+    node.raft()
+        .with_raft_state(|_| ())
+        .await
+        .expect("the member runs");
+    assert_eq!(snapshot_through(&node), Some(before), "none is done");
+    assert_eq!(BUILD_GATE.reached(), builds + 1, "no other build started");
+
+    drop(held);
+
+    // What the held build covers goes, and then the rest, by one more build.
+    purged(&node, covered).await;
+    purged(&node, applied - 1).await;
+    assert_eq!(BUILD_GATE.reached(), builds + 2, "one more build");
+    assert_eq!(sealed(&node), 0, "every sealed segment is gone");
+    assert_eq!(node.applied_index(), applied, "nothing was committed");
+    assert_written(&engine, 1..=6);
+    node.shutdown().await.expect("shutdown");
+}
+
+/// Without room for a snapshot a refused write asks for one and no more
+/// until the next is refused: asking again at once would flush a full store
+/// over and over. Once there is room, one refused write gives the log back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_write_without_room_asks_for_one_snapshot() {
+    /// How long none may be asked for to tell that the work rests.
+    const REST: Duration = Duration::from_millis(500);
+
+    let (dir, engine) = limited_engine(1);
+    let node = leader(&engine).await;
+    let ids = ProposalIdGenerator::new();
+    for n in 1..=3 {
+        write(&node, &ids, n);
+    }
+    // Nothing the snapshot covers is left, so only a new one gives any back.
+    let covered = snapshot(&node).await;
+    write(&node, &ids, 4);
+    refuse_a_write(&engine);
+    purged(&node, covered).await;
+    for n in 5..=7 {
+        write(&node, &ids, n);
+    }
+    let kept = sealed(&node);
+    assert!(kept >= 3, "one entry a segment");
+
+    let mut put_off = node.snapshots_put_off.clone();
+    put_off.mark_unchanged();
+    let scratch = dir.path().join("scratch");
+    // Taking the last of the room is itself refused, a few times.
+    let taken = take_all_room(&engine, &scratch);
+    refuse_a_write(&engine);
+    tokio::time::timeout(Duration::from_secs(10), put_off.changed())
+        .await
+        .expect("a snapshot is asked for")
+        .expect("the member runs");
+    let resting = async { while tokio::time::timeout(REST, put_off.changed()).await.is_ok() {} };
+    tokio::time::timeout(Duration::from_secs(10), resting)
+        .await
+        .expect("the refusals are over");
+
+    let before = *put_off.borrow_and_update();
+    refuse_a_write(&engine);
+    tokio::time::timeout(Duration::from_secs(10), put_off.changed())
+        .await
+        .expect("a snapshot is asked for")
+        .expect("the member runs");
+    tokio::time::sleep(REST).await;
+    assert_eq!(*put_off.borrow_and_update(), before + 1);
+    assert_eq!(sealed(&node), kept, "nothing went");
+
+    give_room_back(&engine, &scratch, taken);
+    let applied = node.applied_index();
+    refuse_a_write(&engine);
+    purged(&node, applied - 1).await;
+    assert_eq!(sealed(&node), 0, "every sealed segment is gone");
+    assert_eq!(node.applied_index(), applied, "nothing was committed");
+    assert_written(&engine, 1..=7);
+    node.shutdown().await.expect("shutdown");
+}

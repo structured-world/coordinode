@@ -957,9 +957,9 @@ pub struct LogStore {
     /// In-memory cache of the last appended log id. Updated on every
     /// `append()` and persisted to `Partition::Raft` so it survives restarts.
     last_log_id: Arc<Mutex<Option<LogId>>>,
-    /// In-memory cache of the last purged log id. Updated on every `purge()`
-    /// and persisted to `Partition::Raft`.
-    last_purged: Arc<Mutex<Option<LogId>>>,
+    /// Purges the log and knows the last purged log id, persisted to
+    /// `Partition::Raft`.
+    purge: LogPurge,
     /// This store's (or reader's) share of [`EngineWork`], since it holds
     /// the engine for as long as it lives.
     hold: EngineWorkGuard,
@@ -978,6 +978,7 @@ pub struct LogStore {
 #[derive(Clone)]
 pub struct RaftLogHandle {
     oplog: Arc<Mutex<OplogManager>>,
+    purge: LogPurge,
     /// Weak: the writer lives as long as the log store openraft owns, and
     /// writes what is queued when it goes; a handle kept past a shutdown
     /// does not keep the writer, or the engine it records through, alive.
@@ -985,6 +986,11 @@ pub struct RaftLogHandle {
 }
 
 impl RaftLogHandle {
+    /// The purge of this log, for the work that gives room back.
+    pub(crate) fn purge(&self) -> &LogPurge {
+        &self.purge
+    }
+
     /// The log's entries in `[from, to)` that it holds, once written. The
     /// log's manager is held only to name what to read, so its writer goes
     /// on appending while the segments are read. Waits on the disk.
@@ -1177,6 +1183,7 @@ impl LogStore {
     pub fn oplog_handle(&self) -> RaftLogHandle {
         RaftLogHandle {
             oplog: Arc::clone(&self.oplog),
+            purge: self.purge.clone(),
             sync: Arc::downgrade(&self.sync),
         }
     }
@@ -1417,12 +1424,12 @@ impl LogStore {
         )?);
         let store = Self {
             engine: crate::engine_hold::EngineHold::new(engine, "raft log store"),
+            purge: LogPurge::new(Arc::clone(&oplog), last_purged, incarnation),
             oplog,
             append_notifier,
             sync,
             tail,
             last_log_id: Arc::new(Mutex::new(last_log_id)),
-            last_purged: Arc::new(Mutex::new(last_purged)),
             hold: EngineWork::default().start(),
             incarnation,
             saved_vote: Arc::new(Mutex::new(saved_vote)),
@@ -1467,7 +1474,7 @@ impl LogStore {
             engine: self.engine.share(name),
             oplog: Arc::clone(&self.oplog),
             last_log_id: Arc::clone(&self.last_log_id),
-            last_purged: Arc::clone(&self.last_purged),
+            purge: self.purge.clone(),
             append_notifier: Arc::clone(&self.append_notifier),
             sync: Arc::clone(&self.sync),
             tail: Arc::clone(&self.tail),
@@ -1480,34 +1487,48 @@ impl LogStore {
 
     /// The first index not purged: everything below it may be gone.
     fn min_valid_index(&self) -> Result<u64, io::Error> {
-        Ok(self
-            .last_purged
-            .lock()
-            .map_err(|_| io::Error::other("last_purged mutex poisoned"))?
-            .map_or(0, |id| id.index + 1))
+        Ok(self.purge.purged()?.map_or(0, |id| id.index + 1))
     }
 
-    /// The entries of `[start, end)` the segments hold, decoded. The log's
-    /// manager is held only to name what to read: its writer goes on
-    /// appending while the segments are read, through the engine's file
-    /// system, and decoded. A read the log was cut back under is planned
-    /// again. Waits on the disk.
-    fn read_segments(&self, start: u64, end: u64) -> Result<Vec<Entry>, io::Error> {
-        loop {
-            let plan = self
-                .oplog
-                .lock()
-                .map_err(|_| io::Error::other("oplog mutex poisoned"))?
-                .plan_read(start, end)
-                .map_err(|e| io::Error::other(e.to_string()))?;
-            if let Some(read) = self
-                .engine
-                .read_journal(plan)
-                .map_err(|e| io::Error::other(e.to_string()))?
-            {
-                return read.into_iter().map(Self::oplog_to_entry).collect();
-            }
+    /// Have a member added later receive the whole store, not only the log.
+    ///
+    /// A group formed around a store that already held data has a log that
+    /// never carried it, and openraft sends a new member the log for as long
+    /// as the log starts at its first entry. The purge that ends this when
+    /// the group forms may not be on record: a full store puts it off, and a
+    /// checkpoint can need the entries. So a store that applied the first
+    /// entry, holds state of its own and records no purge starts openraft with
+    /// that entry given up. A log that did carry everything loses nothing by
+    /// it: a member that has the first entry still gets the rest of the log.
+    ///
+    /// Before openraft starts: a restored leader replicates at once. Returns
+    /// whether the first entry is given up, by this or by an earlier purge.
+    ///
+    /// # Errors
+    ///
+    /// The store or the log cannot be read.
+    pub(crate) fn send_store_to_new_members(&self, applied_below: u64) -> Result<bool, io::Error> {
+        if self.purge.given_up_through().is_some() {
+            return Ok(true);
         }
+        if applied_below == 0
+            || !self
+                .engine
+                .holds_local_state()
+                .map_err(|e| io::Error::other(e.to_string()))?
+        {
+            return Ok(false);
+        }
+        let Some(first) = self.read_segments(0, 1)?.pop() else {
+            return Ok(false);
+        };
+        self.purge.start_given_up(first.log_id);
+        Ok(true)
+    }
+
+    /// [`read_log_segments`] of this log.
+    fn read_segments(&self, start: u64, end: u64) -> Result<Vec<Entry>, io::Error> {
+        read_log_segments(&self.engine, &self.oplog, start, end)
     }
 
     /// Encode a Raft Entry as an OplogEntry.
@@ -1862,18 +1883,15 @@ impl RaftLogStorage<TypeConfig> for LogStore {
     type LogReader = LogStore;
 
     async fn get_log_state(&mut self) -> Result<LogState<TypeConfig>, io::Error> {
-        // Both caches were loaded from Partition::Raft on open() — O(1).
-        let last_purged_log_id = *self
-            .last_purged
-            .lock()
-            .map_err(|_| io::Error::other("last_purged mutex poisoned"))?;
+        // What openraft itself gave up, which can be past what is purged.
+        let last_purged_log_id = self.purge.given_up_through();
         let last_log_id = *self
             .last_log_id
             .lock()
             .map_err(|_| io::Error::other("last_log_id mutex poisoned"))?;
 
         // NOTE: openraft stores the Bootstrap (initial membership) entry at index 0.
-        // Returning last_purged_log_id = None when no purge has happened is correct:
+        // Returning last_purged_log_id = None when nothing was given up is correct:
         // openraft will scan from index 0 to recover membership via try_get_log_entries.
         // The purge filter in try_get_log_entries uses `oe.index < min_valid_index`
         // (with min_valid_index = 0 when no purge) so entry 0 is never incorrectly skipped.
@@ -1957,7 +1975,28 @@ impl RaftLogStorage<TypeConfig> for LogStore {
         log_id: openraft::type_config::alias::LogIdOf<TypeConfig>,
     ) -> Result<(), io::Error> {
         let store = self.another("raft log purge");
-        blocking(move || store.purge_now(log_id)).await
+        let held = *self
+            .last_log_id
+            .lock()
+            .map_err(|_| io::Error::other("last_log_id mutex poisoned"))?
+            >= Some(log_id);
+        blocking(move || {
+            if held {
+                return store.purge.give_up(&store.engine, log_id, true);
+            }
+            // An append still queued would land after the purge, below where
+            // the log then starts.
+            store.sync.wait_idle();
+            store.purge.give_up(&store.engine, log_id, false)?;
+            // Every entry is given up: the log ends where it was purged, as
+            // the next open finds it.
+            *store
+                .last_log_id
+                .lock()
+                .map_err(|_| io::Error::other("last_log_id mutex poisoned"))? = Some(log_id);
+            Ok(())
+        })
+        .await
     }
 }
 
@@ -2108,85 +2147,31 @@ impl LogStore {
 
         Ok(())
     }
+}
 
-    fn purge_now(
-        &self,
-        log_id: openraft::type_config::alias::LogIdOf<TypeConfig>,
-    ) -> Result<(), io::Error> {
-        // openraft may forget an entry once applied, but the entry is the
-        // only copy of whatever a tree has not flushed yet. Purge only below
-        // the entries every tree durably records as applied, whatever openraft
-        // asked for; the rest stays and a later purge takes it.
-        let floor = self
-            .engine
-            .raft_durable_floor()
-            .map_err(|e| io::Error::other(format!("raft coverage floor: {e}")))?;
-        let below = floor.min(log_id.index + 1);
-        // A floor at or below what an earlier purge already removed (a later
-        // checkpoint can lower it) leaves nothing to remove: the purge point
-        // never moves back, and the entry below it is gone already.
-        let purged_below = self
-            .last_purged
-            .lock()
-            .map_err(|_| io::Error::other("last_purged mutex poisoned"))?
-            .map_or(0, |id| id.index + 1);
-        if below <= purged_below {
-            return Ok(());
-        }
-        let purged_to = if below == log_id.index + 1 {
-            log_id
-        } else {
-            // The id of the last entry actually dropped, read before it goes,
-            // with the log's writer let go meanwhile.
-            self.read_segments(below - 1, below)?
-                .pop()
-                .ok_or_else(|| io::Error::other(format!("raft log entry {} missing", below - 1)))?
-                .log_id
-        };
-
-        // Recorded durably before any segment goes: a crash between the two
-        // then leaves segments the record says are purged (skipped on read),
-        // never a record that promises entries already deleted. A synced
-        // append to the member-local journal makes it durable, in place of a
-        // flush of the whole Raft tree.
-        //
-        // Synced even when no segment goes: the point is also the only record
-        // of where the log starts, as after a snapshot installed into an
-        // empty log, and a member that loses its Raft tree takes it back from
-        // the second copy.
-        let bytes = rmp_serde::to_vec(&purged_to).map_err(|e| io::Error::other(e.to_string()))?;
-        self.engine
-            .commit_local(
-                vec![LocalWrite::Put {
-                    partition: Partition::Raft,
-                    key: KEY_PURGED.to_vec(),
-                    value: bytes,
-                }],
-                LocalSync::BeforeUse,
-            )
-            .map_err(|e| io::Error::other(format!("persist the purge point: {e}")))?;
-        // The second copy holds it before any segment goes, as the tree does.
-        refresh_promises(&self.engine, &self.incarnation)?;
-        *self
-            .last_purged
-            .lock()
-            .map_err(|_| io::Error::other("last_purged mutex poisoned"))? = Some(purged_to);
-
-        let purged_segments = self
-            .oplog
+/// The entries of `[start, end)` the segments of `oplog` hold, decoded. The
+/// log's manager is held only to name what to read: its writer goes on
+/// appending while the segments are read, through the engine's file system,
+/// and decoded. A read the log was cut back under is planned again. Waits on
+/// the disk.
+fn read_log_segments(
+    engine: &StorageEngine,
+    oplog: &Mutex<OplogManager>,
+    start: u64,
+    end: u64,
+) -> Result<Vec<Entry>, io::Error> {
+    loop {
+        let plan = oplog
             .lock()
             .map_err(|_| io::Error::other("oplog mutex poisoned"))?
-            .purge_before(below)
+            .plan_read(start, end)
             .map_err(|e| io::Error::other(e.to_string()))?;
-
-        tracing::debug!(
-            requested = log_id.index,
-            purged_up_to = purged_to.index,
-            segments_removed = purged_segments,
-            "raft log purged"
-        );
-
-        Ok(())
+        if let Some(read) = engine
+            .read_journal(plan)
+            .map_err(|e| io::Error::other(e.to_string()))?
+        {
+            return read.into_iter().map(LogStore::oplog_to_entry).collect();
+        }
     }
 }
 
@@ -2268,6 +2253,9 @@ pub struct CoordinodeStateMachine {
     /// Observability for the snapshot trigger: every build flushes every
     /// tree's memtables, so redundant rebuilds are worth monitoring.
     snapshot_builds: Arc<core::sync::atomic::AtomicU64>,
+    /// How many builds ended without a snapshot for lack of room, which
+    /// moves nothing openraft reports.
+    snapshots_put_off: tokio::sync::watch::Sender<u64>,
     /// What each partition tree held when the state machine opened. Entries
     /// below [`Self::skip_until`] are re-delivered from the lowest covered
     /// prefix, and a tree that already holds a proposal is left alone; past
@@ -2485,6 +2473,58 @@ impl RaftApplyFence for RaftApplyGate {
 pub(crate) static BUILD_DELAY_MS: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(0);
 
+/// Holds snapshot builds where the entry they cover is fixed and nothing is
+/// persisted yet, so a test can act while one is under way.
+#[cfg(test)]
+pub(crate) struct BuildGate {
+    /// Whether builds are held, and how many reached the gate.
+    state: std::sync::Mutex<(bool, u64)>,
+    moved: std::sync::Condvar,
+}
+
+#[cfg(test)]
+pub(crate) static BUILD_GATE: BuildGate = BuildGate {
+    state: std::sync::Mutex::new((false, 0)),
+    moved: std::sync::Condvar::new(),
+};
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+impl BuildGate {
+    /// Hold the builds that reach the gate until the result is dropped. A
+    /// test that ends early drops it too, and its runtime waits for no build.
+    pub(crate) fn hold(&'static self) -> HeldBuilds {
+        self.state.lock().expect("gate").0 = true;
+        HeldBuilds(self)
+    }
+
+    /// Builds that reached the gate, held there or not.
+    pub(crate) fn reached(&self) -> u64 {
+        self.state.lock().expect("gate").1
+    }
+
+    /// A build reaches the gate, and waits while builds are held.
+    fn pass(&self) {
+        let mut state = self.state.lock().expect("gate");
+        state.1 += 1;
+        drop(self.moved.wait_while(state, |(held, _)| *held));
+    }
+}
+
+/// Snapshot builds held at a [`BuildGate`]; dropped, it lets them go.
+#[cfg(test)]
+pub(crate) struct HeldBuilds(&'static BuildGate);
+
+#[cfg(test)]
+impl Drop for HeldBuilds {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.0.state.lock() {
+            state.0 = false;
+        }
+        self.0.moved.notify_all();
+    }
+}
+
 /// The consensus state stored at `key` in `partition`, `None` when nothing
 /// is. A read or decode failure is an error, never an absent value: the
 /// state it holds (a purge point, the applied membership) cannot be guessed.
@@ -2646,6 +2686,7 @@ impl CoordinodeStateMachine {
             deployment_tx,
             applied_commit_ts: Arc::new(core::sync::atomic::AtomicU64::new(reopened_at)),
             snapshot_builds: Arc::new(core::sync::atomic::AtomicU64::new(0)),
+            snapshots_put_off: tokio::sync::watch::Sender::new(0),
             replay_skip,
             skip_until,
             folded,
@@ -2722,6 +2763,13 @@ impl CoordinodeStateMachine {
     /// metrics and tests.
     pub fn snapshot_builds_handle(&self) -> Arc<core::sync::atomic::AtomicU64> {
         Arc::clone(&self.snapshot_builds)
+    }
+
+    /// Follow how many snapshot builds ended without a snapshot because the
+    /// store has no room to persist what it holds: whoever waits for a
+    /// snapshot stops waiting when it moves.
+    pub(crate) fn subscribe_snapshots_put_off(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.snapshots_put_off.subscribe()
     }
 
     /// Handle to the snapshot work holding the engine, which a node's
@@ -3365,6 +3413,7 @@ impl RaftStateMachine<TypeConfig> for CoordinodeStateMachine {
             last_applied,
             last_membership,
             snapshot_builds: Arc::clone(&self.snapshot_builds),
+            snapshots_put_off: self.snapshots_put_off.clone(),
             folded,
             engine: self.engine.share("snapshot build"),
             engine_work: self.engine_work.clone(),
@@ -3534,6 +3583,8 @@ pub struct CoordinodeSnapshotBuilder {
     last_membership: StoredMembership,
     /// Shared build counter from the owning state machine.
     snapshot_builds: Arc<core::sync::atomic::AtomicU64>,
+    /// Counts a build that finds no room.
+    snapshots_put_off: tokio::sync::watch::Sender<u64>,
     /// Whether the coverage fold at `last_applied` was written.
     folded: Result<(), String>,
     /// The store the build flushes.
@@ -3559,18 +3610,19 @@ impl RaftSnapshotBuilder<TypeConfig> for CoordinodeSnapshotBuilder {
 
         let work = self.engine_work.start();
         let engine = self.engine.share("snapshot build");
-        tokio::task::spawn_blocking(move || {
+        let persisted = tokio::task::spawn_blocking(move || {
             // Locals drop in reverse: the engine before the guard.
             let _work = work;
             let engine = engine;
             #[cfg(test)]
-            std::thread::sleep(std::time::Duration::from_millis(
-                BUILD_DELAY_MS.load(core::sync::atomic::Ordering::Relaxed),
-            ));
+            {
+                BUILD_GATE.pass();
+                std::thread::sleep(std::time::Duration::from_millis(
+                    BUILD_DELAY_MS.load(core::sync::atomic::Ordering::Relaxed),
+                ));
+            }
             let started = std::time::Instant::now();
-            let persisted = engine
-                .persist()
-                .map_err(|e| io::Error::other(format!("persist the store for a snapshot: {e}")));
+            let persisted = engine.persist();
             tracing::debug!(
                 persist_ms = started.elapsed().as_secs_f64() * 1e3,
                 "persisted the store for a log compaction"
@@ -3578,7 +3630,30 @@ impl RaftSnapshotBuilder<TypeConfig> for CoordinodeSnapshotBuilder {
             persisted
         })
         .await
-        .map_err(|e| io::Error::other(format!("snapshot build task: {e}")))??;
+        .map_err(|e| io::Error::other(format!("snapshot build task: {e}")))?;
+
+        match persisted {
+            Ok(()) => {}
+            // A full store compacts nothing yet, and an error here would stop
+            // the member. A snapshot that names no entry covers nothing new:
+            // openraft keeps the one it has and the log it still needs.
+            Err(refused) if refused.is_out_of_room() => {
+                tracing::warn!(%refused, "log compaction put off for lack of room");
+                self.snapshots_put_off.send_modify(|builds| *builds += 1);
+                return Ok(Snapshot {
+                    meta: SnapshotMeta {
+                        last_log_id: None,
+                        last_membership: StoredMembership::default(),
+                    },
+                    snapshot: SnapshotData::Empty,
+                });
+            }
+            Err(e) => {
+                return Err(io::Error::other(format!(
+                    "persist the store for a snapshot: {e}"
+                )));
+            }
+        }
 
         self.snapshot_builds
             .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
@@ -3638,6 +3713,9 @@ pub fn default_raft_config() -> openraft::Config {
 }
 
 pub mod offline_reset;
+
+mod log_purge;
+pub(crate) use log_purge::LogPurge;
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
