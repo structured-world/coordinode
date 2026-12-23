@@ -1,5 +1,7 @@
+use std::cell::Cell;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use super::*;
 
@@ -8,6 +10,84 @@ static ALLOCATOR: tracking_allocator::Allocator<std::alloc::System> =
     tracking_allocator::Allocator::system();
 
 const MIB: usize = 1 << 20;
+
+thread_local! {
+    /// Whether this thread's next event stops at [`position_taken`].
+    static STOPS: Cell<bool> = const { Cell::new(false) };
+}
+/// A stopped event has its position and has not read the reservation.
+static STOPPED: AtomicBool = AtomicBool::new(false);
+/// The work has moved on past the stopped event.
+static MOVED_ON: AtomicBool = AtomicBool::new(false);
+/// The stopped event has read the reservation and is recorded.
+static RECORDED: AtomicBool = AtomicBool::new(false);
+
+/// Between an event's position and its reading of the reservation: a thread
+/// told to stop here gives the work time to move on. Allocates nothing.
+pub(super) fn position_taken() {
+    if !STOPS.replace(false) {
+        return;
+    }
+    STOPPED.store(true, Ordering::SeqCst);
+    // Work kept from recording events meanwhile cannot move on, so the wait
+    // has an end.
+    let since = Instant::now();
+    while !MOVED_ON.load(Ordering::SeqCst) && since.elapsed() < Duration::from_millis(500) {
+        std::hint::spin_loop();
+    }
+}
+
+/// A thread outside the work takes a position while the work holds a reserved
+/// transient, and yields before reading the reservation; the work frees the
+/// transient and releases its room. The late reading must not stand against
+/// what was held at the early position. A transient past its reservation is
+/// still found in the same interleaving, against the reservation it had.
+#[test]
+fn a_reading_belongs_to_the_instant_of_its_position() {
+    for (room, over) in [(2 * MIB, None), (MIB / 2, Some((MIB, MIB as u64 / 2)))] {
+        STOPPED.store(false, Ordering::SeqCst);
+        MOVED_ON.store(false, Ordering::SeqCst);
+        RECORDED.store(false, Ordering::SeqCst);
+        let go = Arc::new(AtomicBool::new(false));
+        let outside = std::thread::spawn({
+            let go = Arc::clone(&go);
+            move || {
+                while !go.load(Ordering::SeqCst) {
+                    std::hint::spin_loop();
+                }
+                STOPS.set(true);
+                std::hint::black_box(Box::new(1u64));
+                RECORDED.store(true, Ordering::SeqCst);
+            }
+        });
+        let reserved = Arc::new(AtomicU64::new(0));
+        let read = Arc::clone(&reserved);
+        let ((), held) = held_against(Arc::new(move || read.load(Ordering::Relaxed)), || {
+            reserved.store(room as u64, Ordering::Relaxed);
+            let batch = vec![9u8; MIB];
+            std::hint::black_box(&batch);
+            go.store(true, Ordering::SeqCst);
+            while !STOPPED.load(Ordering::SeqCst) {
+                std::hint::spin_loop();
+            }
+            drop(batch);
+            reserved.store(0, Ordering::Relaxed);
+            MOVED_ON.store(true, Ordering::SeqCst);
+            // The stopped event reads this run's reservation, not that no
+            // run reads one.
+            while !RECORDED.load(Ordering::SeqCst) {
+                std::hint::spin_loop();
+            }
+        });
+        outside.join().unwrap();
+        assert_eq!(held.transient, MIB, "{held:?}");
+        assert_eq!(
+            held.over.map(|(_, held, reserved)| (held, reserved)),
+            over,
+            "room {room}: {held:?}"
+        );
+    }
+}
 
 /// An unreserved transient held early, then a much larger allocation kept
 /// past the end: comparing the whole run's peak with the reservation plus

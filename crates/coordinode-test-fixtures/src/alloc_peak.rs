@@ -16,7 +16,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, Once, OnceLock};
+use std::sync::{Arc, Mutex, Once, OnceLock, PoisonError};
 
 use tracking_allocator::{
     AllocationGroupId, AllocationGroupToken, AllocationRegistry, AllocationTracker,
@@ -101,17 +101,20 @@ impl Peaks {
         }
     }
 
-    /// Take the next position of the trace and read the reservation.
+    /// Take the next position of the trace and read the reservation, both
+    /// under one lock: no event falls between them. Taken apart, a thread
+    /// outside the work could read, for its early position, the reservation
+    /// of a later instant, when the work had freed what it held at that
+    /// position and released its room.
     fn claim() -> Option<Claim> {
         LOG.get()?;
-        let at = LOGGED.fetch_add(1, Ordering::AcqRel);
         // Reading the reservation allocates nothing; the lock is never held
         // across an allocation (see `held_against`).
-        let reserved = RESERVED
-            .lock()
-            .ok()
-            .and_then(|slot| slot.as_ref().map(|read| read()))
-            .unwrap_or(NO_READING);
+        let slot = RESERVED.lock().unwrap_or_else(PoisonError::into_inner);
+        let at = LOGGED.fetch_add(1, Ordering::AcqRel);
+        #[cfg(test)]
+        tests::position_taken();
+        let reserved = slot.as_ref().map_or(NO_READING, |read| read());
         Some(Claim { at, reserved })
     }
 
