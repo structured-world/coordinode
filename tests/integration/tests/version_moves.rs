@@ -236,6 +236,8 @@ fn peers_of(ports: [u16; 3], i: usize) -> Vec<u16> {
 struct Observed {
     /// Every acknowledged attempt, with when it was acknowledged.
     acked: Vec<(Attempt, Instant)>,
+    /// When the latest begun of the acknowledged attempts began.
+    last_acked_began: Option<Instant>,
     /// Every local read a member refused: the member, when the request
     /// began and when it was refused, and why.
     refused_reads: Vec<(u16, Instant, Instant, String)>,
@@ -252,6 +254,21 @@ struct Observed {
     group_io: Vec<(Instant, u64)>,
     /// The host's and the test's own CPU time, sampled together.
     cpu: Vec<CpuTime>,
+}
+
+impl Observed {
+    /// `attempt`, begun at `began`, was acknowledged at `at`.
+    fn acknowledged(&mut self, attempt: Attempt, began: Instant, at: Instant) {
+        self.acked.push((attempt, at));
+        self.last_acked_began = self.last_acked_began.max(Some(began));
+    }
+
+    /// Whether the group took a write begun after `since`. One begun before
+    /// it and acknowledged after says only that the members of then
+    /// committed it: its answer may arrive once they no longer write.
+    fn wrote_since(&self, since: Instant) -> bool {
+        self.last_acked_began.is_some_and(|began| began > since)
+    }
 }
 
 /// CPU time so far, in microseconds summed over the host's CPUs: the time
@@ -772,19 +789,12 @@ async fn with_loaded_host<T>(per_core: usize, during: impl std::future::Future<O
     out
 }
 
-/// Wait until the workload has a write acknowledged after `since`: the group
-/// writes again, and any pause it was in has ended.
+/// Wait until the workload has a write begun after `since` acknowledged: the
+/// group writes again, and any pause it was in has ended.
 async fn writes_resume(observed: &Mutex<Observed>, since: Instant) {
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
-        if observed
-            .lock()
-            .unwrap()
-            .acked
-            .iter()
-            .rev()
-            .any(|(_, at)| *at > since)
-        {
+        if observed.lock().unwrap().wrote_since(since) {
             return;
         }
         if Instant::now() >= deadline {
@@ -844,7 +854,7 @@ async fn attempt_write(
             observed.slow_writes.push((port, at, took, written));
         }
         if ok {
-            observed.acked.push(((seq, port), Instant::now()));
+            observed.acknowledged((seq, port), at, Instant::now());
         }
     }
     // The round may have moved on; nobody to tell then.
@@ -1210,19 +1220,35 @@ fn waits_during(
 /// (Members are sampled, so this does not prove there never were two leaders;
 /// under openraft's advanced leader ids two leaders of one term with different
 /// node ids are allowed anyway, and safety of the acknowledged writes is what
-/// [`check_every_member_caught_up`] verifies.) `seen` describes the attempt.
-fn check_one_leader_left(observed: &Observed, seen: &str) {
-    let mut settled = HashMap::new();
-    for view in &observed.leadership {
-        settled.insert(view.port, (view.leader.as_str(), view.term));
+/// [`check_every_member_caught_up`] verifies.) The members are asked now,
+/// every one in each round, not taken from what they reported under the
+/// load. `seen` describes the attempt.
+async fn check_one_leader_left(ports: [u16; 3], seen: &str) {
+    let deadline = Instant::now() + Duration::from_secs(40);
+    loop {
+        let (a, b, c) = tokio::join!(
+            leadership_of(ports[0]),
+            leadership_of(ports[1]),
+            leadership_of(ports[2])
+        );
+        let views = [a, b, c];
+        if one_leader(&views) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "every member ends seeing the same leader: {views:?} of {ports:?}; {seen}"
+        );
+        tokio::time::sleep(Duration::from_millis(300)).await;
     }
-    let views: BTreeSet<&(&str, u64)> = settled.values().collect();
-    assert!(
-        settled.len() == 3
-            && views.len() == 1
-            && views.iter().all(|(leader, _)| !leader.is_empty()),
-        "every member ends seeing the same leader: {settled:?}; {seen}"
-    );
+}
+
+/// Whether every member answered and all name one leader in one term.
+fn one_leader(views: &[Option<Identity>; 3]) -> bool {
+    let [Some(first), rest @ ..] = views else {
+        return false;
+    };
+    !first.0.is_empty() && rest.iter().all(|view| view.as_ref() == Some(first))
 }
 
 /// Move a group of three from format bump 0 to 1, member 3 first, member 2
@@ -1283,7 +1309,11 @@ async fn move_under_workload(kill_completing: bool, stall: Stall) -> Attempted {
     let update_time = completing.elapsed();
     down.push((ports[1], completing, Instant::now()));
     workload.runs_as(ports[1], m2.pid());
-    tokio::time::sleep(Duration::from_secs(5)).await;
+    // The old leader is updated once the new majority writes, as a move is
+    // carried out: until its election is over the group has no leader to
+    // leave behind. How long that took is checked as the move's pause.
+    writes_resume(&workload.observed, Instant::now()).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
 
     let last = Instant::now();
     let m1 = m1
@@ -1292,6 +1322,9 @@ async fn move_under_workload(kill_completing: bool, stall: Stall) -> Attempted {
     down.push((ports[0], last, Instant::now()));
     workload.runs_as(ports[0], m1.pid());
     tokio::time::sleep(Duration::from_secs(3)).await;
+    // A pause is seen between two acknowledgements, so the load goes on
+    // until one ends whatever pause it is in: none is cut off unseen.
+    writes_resume(&workload.observed, Instant::now()).await;
 
     let stopped = Instant::now();
     let observed = workload.finish().await;
@@ -1372,7 +1405,7 @@ async fn move_under_workload(kill_completing: bool, stall: Stall) -> Attempted {
     );
     eprintln!("{seen}");
 
-    check_one_leader_left(&observed, &seen);
+    check_one_leader_left(ports, &seen).await;
 
     // The move's own pause is the one the leadership changes hands in: the
     // old-format leader gives way once a majority runs the new format, on
@@ -1625,6 +1658,49 @@ fn an_acknowledged_attempt_is_not_covered_by_another_at_its_number() {
     let acked = BTreeSet::from([(7, 1001), (7, 1002), (8, 1001)]);
     let held = BTreeSet::from([(7, 1002), (8, 1001), (8, 1003)]);
     assert_eq!(lost_attempts(&acked, &held), [(7, 1001)]);
+}
+
+/// The resumption check's negative control: an attempt begun before the
+/// boundary does not tell that the group writes after it, however late its
+/// answer comes; one begun after it does, and the late answer of an earlier
+/// one takes nothing back.
+#[test]
+fn a_late_answer_to_an_earlier_write_is_not_a_resumption() {
+    let mut observed = Observed::default();
+    let before = Instant::now();
+    let since = before + Duration::from_secs(1);
+    let answered = since + Duration::from_secs(1);
+    assert!(!observed.wrote_since(since), "nothing was written");
+
+    observed.acknowledged((1, 1001), before, answered);
+    assert!(!observed.wrote_since(since), "begun before the boundary");
+
+    let after = since + Duration::from_millis(1);
+    observed.acknowledged((2, 1002), after, answered);
+    assert!(observed.wrote_since(since), "begun after it");
+
+    observed.acknowledged((1, 1003), before, answered);
+    assert!(observed.wrote_since(since));
+    let attempts: Vec<Attempt> = observed.acked.iter().map(|(attempt, _)| *attempt).collect();
+    assert_eq!(attempts, [(1, 1001), (2, 1002), (1, 1003)], "all are kept");
+}
+
+/// The leader check's negative control: members that name no leader, name it
+/// in another term, name another, or do not answer have not settled on one.
+#[test]
+fn members_that_differ_on_the_leader_have_not_settled() {
+    let view = |leader: &str, term: u64| Some((leader.to_string(), term));
+    assert!(one_leader(&[view("2", 2), view("2", 2), view("2", 2)]));
+    for unsettled in [
+        [view("", 2), view("", 2), view("1", 2)],
+        [view("", 2), view("", 2), view("", 2)],
+        [view("2", 2), view("2", 2), view("2", 1)],
+        [view("2", 2), view("3", 2), view("2", 2)],
+        [view("2", 2), view("2", 2), None],
+        [None, view("2", 2), view("2", 2)],
+    ] {
+        assert!(!one_leader(&unsettled), "{unsettled:?}");
+    }
 }
 
 /// The read check's negative control: a request begun once the member
