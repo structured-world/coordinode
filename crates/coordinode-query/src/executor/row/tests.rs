@@ -113,6 +113,22 @@ fn colliding_hashes_are_compared() {
     assert_eq!(index.find(7, |k| kept[k] == "c"), (None, 2));
 }
 
+/// Every position kept under a hash is given, the latest first, and none kept
+/// under another.
+#[test]
+fn positions_sharing_a_hash_are_all_given() {
+    let budget = QueryBudget::new(u64::MAX);
+    let mut charge = budget.empty_charge();
+    let mut index = DistinctIndex::default();
+    index.reserve(5, &mut charge).unwrap();
+    for hash in [7, 8, 7, 7, 9] {
+        index.keep(hash);
+    }
+    assert_eq!(index.sharing(7).collect::<Vec<_>>(), [3, 2, 0]);
+    assert_eq!(index.sharing(9).collect::<Vec<_>>(), [4]);
+    assert_eq!(index.sharing(1).count(), 0);
+}
+
 /// A charged push charges the slots a full list allocates before it grows.
 #[test]
 fn a_charged_push_covers_the_list_capacity() {

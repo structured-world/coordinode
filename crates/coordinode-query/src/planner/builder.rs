@@ -418,10 +418,21 @@ pub(crate) fn op_children(op: &LogicalOp) -> Vec<&LogicalOp> {
 /// (v)-[:R]->(x)`. Such a MATCH continues the traversal out of the bound `v`
 /// rather than opening a fresh scan, so the prior clause's filter on `v` is
 /// preserved. Restricted to a single relationship-bearing pattern with no
-/// re-stated labels / properties on the anchor and no named/shortest path, so
-/// every other shape keeps the prior scan-and-join behaviour.
+/// re-stated labels / properties on the anchor, no named/shortest path and no
+/// relationship already bound (a traversal binds the ones it crosses anew);
+/// every other shape is scanned by itself and joined to the prior rows by the
+/// variables both bind.
 fn pattern_is_bound_continuation(pattern: &Pattern, prior_vars: &[String]) -> bool {
     if pattern.shortest_path || pattern.path_variable.is_some() || pattern.elements.len() < 3 {
+        return false;
+    }
+    let rebinds = |element: &PatternElement| match element {
+        PatternElement::Relationship(rp) => {
+            rp.variable.as_ref().is_some_and(|v| prior_vars.contains(v))
+        }
+        PatternElement::Node(_) => false,
+    };
+    if pattern.elements.iter().any(rebinds) {
         return false;
     }
     match pattern.elements.first() {
@@ -4655,8 +4666,8 @@ fn collect_pattern_variables(patterns: &[Pattern]) -> Vec<String> {
 
 /// Collect variables introduced by a logical operator subtree.
 ///
-/// Mirrors `collect_introduced_variables` in runner.rs but at the
-/// planner level (operates on LogicalOp, not during execution).
+/// The scope a later clause sees, at the planner level (operates on
+/// LogicalOp, not during execution).
 fn collect_op_variables(op: &LogicalOp) -> Vec<String> {
     match op {
         LogicalOp::NodeScan { variable, .. } => vec![variable.clone()],

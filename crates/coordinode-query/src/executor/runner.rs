@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 
 use rayon::prelude::*;
 
+use coordinode_core::budget::BatchedWork;
 use coordinode_core::graph::edge::{AdjDirection, AdjKeyParts, PostingList, decode_edge_props};
 use coordinode_core::graph::intern::{DictionaryError, FieldInterner};
 use coordinode_core::graph::node::NodeIdAllocator;
@@ -6921,7 +6922,7 @@ fn execute_op(op: &LogicalOp, ctx: &mut ExecutionContext<'_>) -> Result<Vec<Row>
 
         LogicalOp::LeftOuterJoin { left, right } => {
             let left_rows = execute_op(left, ctx)?;
-            execute_left_outer_join(&left_rows, right, ctx)
+            execute_left_outer_join(left_rows, right, ctx)
         }
 
         LogicalOp::ShortestPath {
@@ -7619,17 +7620,24 @@ fn execute_union(
 /// cannot resolve `e.x`; it must run per-left-row with `e` in scope. The
 /// detector keys on a filter variable not bound within the right subtree, so
 /// a genuinely uncorrelated cross product keeps the fast global path.
+///
+/// Rows whose sides bind a variable in common join only where it is the same
+/// in both ([`SharedNames`]); the full product is of sides that share none.
 fn join_product(
     left_rows: Vec<Row>,
     right: &LogicalOp,
     ctx: &mut ExecutionContext<'_>,
 ) -> Result<Vec<Row>, ExecutionError> {
     if is_relationship_merge(right) {
-        return join_per_left_row(left_rows, right, ctx);
+        return join_per_left_row(left_rows, right, None, ctx);
     }
     if !right_has_correlated_filter(right) {
+        let mut shared = SharedNames::of(&left_rows, right);
         let right_rows = execute_op(right, ctx)?;
-        return cross_product(&left_rows, &right_rows, ctx);
+        if shared.names.is_empty() {
+            return cross_product(&left_rows, &right_rows, ctx);
+        }
+        return join_by_shared_names(left_rows, &right_rows, &mut shared, None, ctx);
     }
     if let LogicalOp::IndexScan {
         variable,
@@ -7649,7 +7657,110 @@ fn join_product(
         };
         return join_by_index_key(left_rows, right, scan, ctx);
     }
-    join_per_left_row(left_rows, right, ctx)
+    join_per_left_row(left_rows, right, None, ctx)
+}
+
+/// The variables both sides of a join bind. A variable is bound once per row,
+/// so two rows join only where each of these is the same in both: the same
+/// node, the same relationship, not one of the same type or between the same
+/// nodes.
+struct SharedNames<'p> {
+    names: Vec<&'p str>,
+    edges: EdgeIdentities,
+}
+
+impl<'p> SharedNames<'p> {
+    /// The variables the patterns of `right` bind that `left_rows` already
+    /// do.
+    fn of(left_rows: &[Row], right: &'p LogicalOp) -> Self {
+        let mut names = Vec::new();
+        pattern_variables(right, &mut names);
+        names.retain(|name| left_rows.iter().any(|row| row.contains_key(*name)));
+        Self {
+            names,
+            edges: EdgeIdentities::default(),
+        }
+    }
+
+    /// A hash alike for rows [`Self::agree`] accepts.
+    fn hash(&self, row: &Row) -> u64 {
+        use crate::executor::row::{property, values_hash};
+        values_hash(self.names.iter().flat_map(|name| {
+            let value = row.get(*name).unwrap_or(&ABSENT);
+            // The column of a relationship holds the name of its type only.
+            let end = |end| match value {
+                Value::String(_) => property(row, name, end).unwrap_or(&ABSENT),
+                _ => &ABSENT,
+            };
+            [value, end("__src__"), end("__tgt__")]
+        }))
+    }
+
+    /// Whether `left` and `right` bind each shared variable to the same
+    /// thing. One that is NULL, not found by an OPTIONAL MATCH, is nothing a
+    /// pattern could match.
+    fn agree(
+        &mut self,
+        left: &Row,
+        right: &Row,
+        ctx: &mut ExecutionContext<'_>,
+    ) -> Result<bool, ExecutionError> {
+        for name in &self.names {
+            let (Some(bound), Some(found)) = (left.get(*name), right.get(*name)) else {
+                return Ok(false);
+            };
+            if bound.is_null() || bound != found {
+                return Ok(false);
+            }
+            if matches!(bound, Value::String(_))
+                && self.edges.identify(name, left, ctx)? != self.edges.identify(name, right, ctx)?
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
+
+/// Join each of `left_rows` to the `right_rows` that bind the `shared`
+/// variables alike, in the order of `right_rows`. With `sought`, a left row
+/// nothing joins is kept, as [`join_to_row`] says.
+fn join_by_shared_names(
+    left_rows: Vec<Row>,
+    right_rows: &[Row],
+    shared: &mut SharedNames<'_>,
+    sought: Option<&[&str]>,
+    ctx: &mut ExecutionContext<'_>,
+) -> Result<Vec<Row>, ExecutionError> {
+    let budget = Arc::clone(&ctx.budget);
+    let mut held = budget.empty_charge();
+    let mut places = crate::executor::row::DistinctIndex::default();
+    places.reserve(right_rows.len(), &mut held)?;
+    let mut work = BatchedWork::new(&budget);
+    // From the last row to the first: the index gives the rows of one hash
+    // from the latest placed, so in their own order.
+    for right in right_rows.iter().rev() {
+        work.add(1)?;
+        places.keep(shared.hash(right));
+    }
+    let mut result = Vec::new();
+    for left in left_rows {
+        work.add(1)?;
+        let candidates = places
+            .sharing(shared.hash(&left))
+            .map(|place| std::borrow::Cow::Borrowed(&right_rows[right_rows.len() - 1 - place]));
+        join_to_row(
+            left,
+            candidates,
+            shared,
+            sought,
+            &mut work,
+            &mut result,
+            ctx,
+        )?;
+    }
+    work.finish()?;
+    Ok(result)
 }
 
 /// The edge types a relationship pattern walks, each with the shape of its
@@ -7696,12 +7807,17 @@ fn unbind(row: &mut Row, variable: &str) {
 }
 
 /// Run `right` once per left row, with that row in scope, and join what it
-/// yields to the row.
+/// yields to the row. With `sought`, a left row nothing joins is kept, as
+/// [`join_to_row`] says.
 fn join_per_left_row(
     left_rows: Vec<Row>,
     right: &LogicalOp,
+    sought: Option<&[&str]>,
     ctx: &mut ExecutionContext<'_>,
 ) -> Result<Vec<Row>, ExecutionError> {
+    let mut shared = SharedNames::of(&left_rows, right);
+    let budget = Arc::clone(&ctx.budget);
+    let mut work = BatchedWork::new(&budget);
     let enclosing = ctx.correlated_row.take();
     let mut result = Vec::new();
     // Each left row's right side holds its rows only until they are joined;
@@ -7729,7 +7845,16 @@ fn join_per_left_row(
                 let restored = ctx.correlated_row.take();
                 debug_assert!(restored.is_some(), "the correlated row was not restored");
                 let left = base.take().or(restored).unwrap_or_default();
-                join_to_row(left, right_rows, &mut result, ctx)
+                let right_rows = right_rows.into_iter().map(std::borrow::Cow::Owned);
+                join_to_row(
+                    left,
+                    right_rows,
+                    &mut shared,
+                    sought,
+                    &mut work,
+                    &mut result,
+                    ctx,
+                )
             },
         );
         if joined.is_err() {
@@ -7737,28 +7862,55 @@ fn join_per_left_row(
         }
     }
     ctx.correlated_row = enclosing;
-    joined.map(|()| result)
+    joined?;
+    work.finish()?;
+    Ok(result)
 }
 
-/// Join each of `right_rows` to `left`, which the last of them takes without
-/// a copy.
-fn join_to_row(
+/// Join to `left` each of `right_rows` that binds the `shared` variables as it
+/// does; the last of them takes it without a copy. When none does, `left` is
+/// dropped, or with `sought`, the variables of an OPTIONAL MATCH, kept with
+/// NULL for each of them it does not bind.
+fn join_to_row<'r>(
     left: Row,
-    mut right_rows: Vec<Row>,
+    right_rows: impl IntoIterator<Item = std::borrow::Cow<'r, Row>>,
+    shared: &mut SharedNames<'_>,
+    sought: Option<&[&str]>,
+    work: &mut BatchedWork<'_>,
     result: &mut Vec<Row>,
-    ctx: &ExecutionContext<'_>,
+    ctx: &mut ExecutionContext<'_>,
 ) -> Result<(), ExecutionError> {
-    let Some(last) = right_rows.pop() else {
-        return Ok(());
+    use std::borrow::Cow;
+    let merge = |mut left: Row, right: Cow<'r, Row>| {
+        match right {
+            Cow::Borrowed(right) => left.extend(right.iter().map(|(k, v)| (k.clone(), v.clone()))),
+            Cow::Owned(right) => left.extend(right),
+        }
+        left
     };
+    let mut last: Option<Cow<'r, Row>> = None;
     for right in right_rows {
-        let mut merged = left.clone();
-        merged.extend(right);
-        keep_joined(ctx, merged, result)?;
+        // A row that joins is counted as it is kept.
+        if !shared.agree(&left, &right, ctx)? {
+            work.add(1)?;
+            continue;
+        }
+        if let Some(right) = last.replace(right) {
+            keep_joined(ctx, merge(left.clone(), right), result)?;
+        }
     }
-    let mut merged = left;
-    merged.extend(last);
-    keep_joined(ctx, merged, result)
+    let joined = match (last, sought) {
+        (Some(right), _) => merge(left, right),
+        (None, Some(sought)) => {
+            let mut kept = left;
+            for name in sought {
+                kept.entry((*name).to_string()).or_insert(Value::Null);
+            }
+            kept
+        }
+        (None, None) => return Ok(()),
+    };
+    keep_joined(ctx, joined, result)
 }
 
 /// Every left row joined to every right row.
@@ -15313,7 +15465,6 @@ fn text_index_matches(
     context: &str,
     ctx: &mut ExecutionContext<'_>,
 ) -> Result<Vec<Option<HashMap<u64, f32>>>, ExecutionError> {
-    use coordinode_core::budget::BatchedWork;
     use coordinode_search::tantivy::multi_lang::TextRequest;
     use coordinode_search::tantivy::pending::Matches;
 
@@ -15874,7 +16025,8 @@ fn execute_unwind(
     Ok(results)
 }
 
-/// Left outer join for OPTIONAL MATCH.
+/// Left outer join for OPTIONAL MATCH: a left row nothing joins is kept, with
+/// NULL for the variables it does not bind.
 ///
 /// Two execution modes:
 /// - **Non-correlated** (common): right side executes once, join by shared
@@ -15884,18 +16036,18 @@ fn execute_unwind(
 ///   variables. Required for `WHERE c.age > a.age` where `a` is from the
 ///   outer MATCH scope. O(left × right).
 fn execute_left_outer_join(
-    left_rows: &[Row],
+    left_rows: Vec<Row>,
     right_op: &LogicalOp,
     ctx: &mut ExecutionContext<'_>,
 ) -> Result<Vec<Row>, ExecutionError> {
-    let right_vars = collect_introduced_variables(right_op);
-    let correlated = needs_correlated_execution(right_op);
-
-    if correlated {
-        execute_left_outer_join_correlated(left_rows, right_op, &right_vars, ctx)
-    } else {
-        execute_left_outer_join_global(left_rows, right_op, &right_vars, ctx)
+    let mut sought = Vec::new();
+    pattern_variables(right_op, &mut sought);
+    if needs_correlated_execution(right_op) {
+        return join_per_left_row(left_rows, right_op, Some(&sought), ctx);
     }
+    let mut shared = SharedNames::of(&left_rows, right_op);
+    let right_rows = execute_op(right_op, ctx)?;
+    join_by_shared_names(left_rows, &right_rows, &mut shared, Some(&sought), ctx)
 }
 
 /// Keep one joined row: a unit of work, and its memory reserved for the
@@ -15923,6 +16075,8 @@ fn join_by_index_key(
     ctx: &mut ExecutionContext<'_>,
 ) -> Result<Vec<Row>, ExecutionError> {
     use crate::executor::row::{DistinctIndex, values_hash};
+    use std::borrow::Cow;
+    let mut shared = SharedNames::of(&left_rows, right);
     let prev_corr = ctx.correlated_row.take();
     let joined = (|| {
         // The keys and their rows, held until the join ends: the rows were
@@ -15971,6 +16125,7 @@ fn join_by_index_key(
         answer_shared_keys(&mut keys, &left_rows, right, &scan, prev_corr.as_ref(), ctx)?;
 
         let mut result = Vec::new();
+        let mut work = BatchedWork::new(&budget);
         for (lr, slot) in left_rows.into_iter().zip(slots) {
             let fresh;
             let rows: &[Row] = match slot {
@@ -15984,19 +16139,10 @@ fn join_by_index_key(
                     &fresh
                 }
             };
-            let last = rows.len().checked_sub(1);
-            let mut lr = Some(lr);
-            for (i, r) in rows.iter().enumerate() {
-                // The left row moves into its last match.
-                let mut merged = if Some(i) == last {
-                    lr.take().unwrap_or_default()
-                } else {
-                    lr.clone().unwrap_or_default()
-                };
-                merged.extend(r.iter().map(|(k, v)| (k.clone(), v.clone())));
-                keep_joined(ctx, merged, &mut result)?;
-            }
+            let rows = rows.iter().map(Cow::Borrowed);
+            join_to_row(lr, rows, &mut shared, None, &mut work, &mut result, ctx)?;
         }
+        work.finish()?;
         Ok(result)
     })();
     ctx.correlated_row = prev_corr;
@@ -16189,127 +16335,17 @@ fn keep_joined_in(
     Ok(())
 }
 
-/// Non-correlated path: execute right side once, join by shared variables.
-fn execute_left_outer_join_global(
-    left_rows: &[Row],
-    right_op: &LogicalOp,
-    right_vars: &[String],
-    ctx: &mut ExecutionContext<'_>,
-) -> Result<Vec<Row>, ExecutionError> {
-    let right_rows = execute_op(right_op, ctx)?;
-    let mut results = Vec::new();
-
-    for left_row in left_rows {
-        let mut matched = false;
-        // Every right row is compared with this left row.
-        ctx.budget.work(right_rows.len() as u64)?;
-        for rr in &right_rows {
-            let shared_match = rr.iter().all(|(key, rval)| match left_row.get(key) {
-                Some(lval) => lval == rval,
-                None => true,
-            });
-
-            if shared_match {
-                let mut merged = left_row.clone();
-                merged.extend(rr.clone());
-                keep_joined(ctx, merged, &mut results)?;
-                matched = true;
-            }
-        }
-
-        if !matched {
-            let mut out = left_row.clone();
-            for var in right_vars {
-                out.entry(var.clone()).or_insert(Value::Null);
-            }
-            keep_joined(ctx, out, &mut results)?;
-        }
-    }
-
-    Ok(results)
-}
-
-/// Correlated path: execute right side per left row with outer-scope variables.
-fn execute_left_outer_join_correlated(
-    left_rows: &[Row],
-    right_op: &LogicalOp,
-    right_vars: &[String],
-    ctx: &mut ExecutionContext<'_>,
-) -> Result<Vec<Row>, ExecutionError> {
-    let prev_correlated = ctx.correlated_row.take();
-    let joined = join_correlated(
-        left_rows,
-        right_op,
-        right_vars,
-        prev_correlated.as_ref(),
-        ctx,
-    );
-    // The outer scope comes back whether the join finished or was refused.
-    ctx.correlated_row = prev_correlated;
-    joined
-}
-
-/// The rows of [`execute_left_outer_join_correlated`], each left row's right
-/// side run with it, under the enclosing correlation `outer`, as the
-/// correlated row.
-fn join_correlated(
-    left_rows: &[Row],
-    right_op: &LogicalOp,
-    right_vars: &[String],
-    outer: Option<&Row>,
-    ctx: &mut ExecutionContext<'_>,
-) -> Result<Vec<Row>, ExecutionError> {
-    let mut results = Vec::new();
-
-    for left_row in left_rows {
-        ctx.correlated_row = Some(match outer {
-            None => left_row.clone(),
-            Some(outer) => correlation_scope(outer, left_row),
-        });
-
-        // The right side's rows are held only until they are joined.
-        ctx.in_budget_part(
-            |ctx| execute_op(right_op, ctx),
-            |ctx, right_rows| {
-                let mut matched = false;
-                ctx.budget.work(right_rows.len() as u64)?;
-                for rr in right_rows {
-                    let shared_match = rr.iter().all(|(key, rval)| match left_row.get(key) {
-                        Some(lval) => lval == rval,
-                        None => true,
-                    });
-
-                    if shared_match {
-                        let mut merged = left_row.clone();
-                        merged.extend(rr);
-                        keep_joined(ctx, merged, &mut results)?;
-                        matched = true;
-                    }
-                }
-
-                if !matched {
-                    let mut out = left_row.clone();
-                    for var in right_vars {
-                        out.entry(var.clone()).or_insert(Value::Null);
-                    }
-                    keep_joined(ctx, out, &mut results)?;
-                }
-                Ok(())
-            },
-        )?;
-    }
-
-    Ok(results)
-}
-
 /// Check if the right side of a LeftOuterJoin needs correlated (per-row)
 /// execution. Returns true when filter predicates reference variables
 /// not introduced by the right side itself.
 fn needs_correlated_execution(right_op: &LogicalOp) -> bool {
-    let introduced: Vec<String> = collect_introduced_variables(right_op);
+    let mut introduced = Vec::new();
+    pattern_variables(right_op, &mut introduced);
     let mut predicate_vars = Vec::new();
     collect_filter_variables(right_op, &mut predicate_vars);
-    predicate_vars.iter().any(|v| !introduced.contains(v))
+    predicate_vars
+        .iter()
+        .any(|v| !introduced.contains(&v.as_str()))
 }
 
 /// Collect variable names referenced in Filter predicates within an operator tree.
@@ -16347,6 +16383,11 @@ fn collect_filter_variables(op: &LogicalOp, vars: &mut Vec<String>) {
             collect_filter_variables(left, vars);
             collect_filter_variables(right, vars);
         }
+        LogicalOp::VectorFilter { input, .. }
+        | LogicalOp::EdgeVectorSearch { input, .. }
+        | LogicalOp::TextFilter { input, .. }
+        | LogicalOp::EncryptedFilter { input, .. }
+        | LogicalOp::ShortestPath { input, .. } => collect_filter_variables(input, vars),
         _ => {}
     }
 }
@@ -16556,31 +16597,55 @@ fn read_node_variables<'p>(op: &'p LogicalOp, out: &mut Vec<&'p str>) {
     }
 }
 
-/// Collect variable names introduced by a logical operator.
-/// Used by OPTIONAL MATCH to know which variables to set to NULL.
-fn collect_introduced_variables(op: &LogicalOp) -> Vec<String> {
-    match op {
-        LogicalOp::NodeScan { variable, .. } => vec![variable.clone()],
+/// The variables the patterns of `op` bind, each once, whatever finds them: a
+/// scan, a lookup in an index, a walk. A node without a name binds none. A
+/// clause that writes (MERGE, UPSERT) honours the bindings of the row it runs
+/// for itself, and has none here.
+fn pattern_variables<'p>(op: &'p LogicalOp, out: &mut Vec<&'p str>) {
+    let (input, bound): (Option<&LogicalOp>, [Option<&'p String>; 3]) = match op {
+        LogicalOp::NodeScan { variable, .. } | LogicalOp::IndexScan { variable, .. } => {
+            (None, [Some(variable), None, None])
+        }
+        LogicalOp::HnswScan { binding, .. } | LogicalOp::TextIndexScan { binding, .. } => {
+            (None, [Some(binding), None, None])
+        }
         LogicalOp::Traverse {
             input,
             target_variable,
             edge_variable,
+            path_variable,
             ..
-        } => {
-            let mut vars = collect_introduced_variables(input);
-            vars.push(target_variable.clone());
-            if let Some(ev) = edge_variable {
-                vars.push(ev.clone());
-            }
-            vars
+        } => (
+            Some(input),
+            [
+                Some(target_variable),
+                edge_variable.as_ref(),
+                path_variable.as_ref(),
+            ],
+        ),
+        LogicalOp::ShortestPath {
+            input,
+            path_variable,
+            ..
+        } => (Some(input), [Some(path_variable), None, None]),
+        LogicalOp::Filter { input, .. }
+        | LogicalOp::VectorFilter { input, .. }
+        | LogicalOp::EdgeVectorSearch { input, .. }
+        | LogicalOp::TextFilter { input, .. }
+        | LogicalOp::EncryptedFilter { input, .. } => (Some(input), [None; 3]),
+        LogicalOp::CartesianProduct { left, right } | LogicalOp::LeftOuterJoin { left, right } => {
+            pattern_variables(left, out);
+            (Some(right), [None; 3])
         }
-        LogicalOp::Filter { input, .. } => collect_introduced_variables(input),
-        LogicalOp::CartesianProduct { left, right } => {
-            let mut vars = collect_introduced_variables(left);
-            vars.extend(collect_introduced_variables(right));
-            vars
+        _ => (None, [None; 3]),
+    };
+    if let Some(input) = input {
+        pattern_variables(input, out);
+    }
+    for name in bound.into_iter().flatten() {
+        if !name.is_empty() && !out.contains(&name.as_str()) {
+            out.push(name);
         }
-        _ => Vec::new(),
     }
 }
 

@@ -24,9 +24,17 @@ MATCH p = (a)-[:KNOWS]->(b)              -- path variable: nodes(p), relationshi
 
 A variable-length pattern gives one row per path, so a node several paths lead to is returned once for each of them; `DISTINCT` keeps one. A path crosses no relationship twice, though it may pass a node again, and one that returns to its start is a path like any other. See [Relationship Pattern](#relationship-pattern).
 
+A variable is bound once per row. A pattern that names a node or a relationship already bound, by an earlier clause or by another pattern of the same MATCH, matches only that one, whether it repeats the label, gives the path a name or not:
+
+```cypher
+MATCH (a:User), (b:Post) WHERE id(a) = $a AND id(b) = $b
+MATCH (a:User)-[r:LIKES]->(b)             -- only relationships from this a to this b
+DELETE r
+```
+
 #### OPTIONAL MATCH ✅
 
-Like MATCH but produces `null` for unmatched parts instead of dropping the row.
+Like MATCH but produces `null` for unmatched parts instead of dropping the row. A variable it left `null` stays bound: a later MATCH that names it matches nothing.
 
 ```cypher
 MATCH (u:User {id: $id})

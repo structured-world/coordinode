@@ -133,6 +133,14 @@ impl DistinctIndex {
         (None, asked)
     }
 
+    /// Every kept position with `hash`, the latest first, where items sharing
+    /// a hash are all kept.
+    pub fn sharing(&self, hash: u64) -> impl Iterator<Item = usize> + '_ {
+        core::iter::successors(self.heads.get(&hash).copied(), |&at| {
+            Some(self.previous[at]).filter(|&before| before != Self::NONE)
+        })
+    }
+
     /// Records the next kept position (the count of positions kept before
     /// it) under `hash`, within the room [`Self::reserve`] made.
     pub fn keep(&mut self, hash: u64) -> usize {
