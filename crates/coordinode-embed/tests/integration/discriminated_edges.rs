@@ -618,6 +618,66 @@ fn distinct_ends_are_the_ends_of_all_paths() {
     assert_eq!(ends(&mut db, "c", "1..2", ""), [text("a"), text("b")]);
 }
 
+/// DISTINCT over whole rows keeps two relationships of one pair apart though
+/// their properties besides the identifier are equal, also when nothing after
+/// the MATCH names the relationship, and over the end alone gives each node
+/// once. The MATCH answers the same as the first clause and after an UNWIND.
+#[test]
+fn distinct_rows_keep_every_relationship_of_a_pair() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut db = open(dir.path());
+    cite(&mut db, "a", "b", &FIRST, 1);
+    cite(&mut db, "a", "b", &SECOND, 1);
+    cite(&mut db, "a", "c", &FIRST, 1);
+    for before in ["", "UNWIND [1] AS i "] {
+        let matched = format!("{before}MATCH (n:P {{n: 'a'}})-[r:CITES]->(z:P)");
+        let counted =
+            |distinct: &str| format!("{matched} WITH DISTINCT {distinct} RETURN count(*) AS c");
+
+        // Asked first: no other statement has read the relationships yet.
+        assert_eq!(count(&mut db, &counted("*")), 3, "{matched}: every row");
+        for (distinct, rows) in [("r", 3), ("z", 2)] {
+            assert_eq!(
+                count(&mut db, &counted(distinct)),
+                rows,
+                "{matched}: {distinct}"
+            );
+            let returned = run(
+                &mut db,
+                &format!("{matched} RETURN DISTINCT {distinct}"),
+                &[],
+            );
+            assert_eq!(returned.len() as i64, rows, "{matched}: {returned:?}");
+        }
+
+        // Which they are, by projections of their own.
+        let each = run(
+            &mut db,
+            &format!("{matched} RETURN z.n AS to, r.fact_id AS id"),
+            &[],
+        );
+        assert_eq!(
+            table(&each, &["to", "id"]),
+            [
+                [text("b"), id(&FIRST)],
+                [text("b"), id(&SECOND)],
+                [text("c"), id(&FIRST)]
+            ],
+            "{matched}"
+        );
+        let ends = run(
+            &mut db,
+            &format!("{matched} RETURN DISTINCT z.n AS to"),
+            &[],
+        );
+        assert_eq!(
+            table(&ends, &["to"]),
+            [[text("b")], [text("c")]],
+            "{matched}"
+        );
+    }
+}
+
 /// A relationship to group by, or to count once, is that relationship: not
 /// its type, not its pair and not its identifier alone. One matched several
 /// times is still one, and what is carried past the grouping is its own, for
