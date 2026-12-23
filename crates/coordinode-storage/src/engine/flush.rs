@@ -767,6 +767,10 @@ enum Portion {
 /// it holds that much and the tree has tables to compact, the portion leaves
 /// the room to compaction. A tree with no table has nothing a compaction
 /// could free, and its flush goes as with a journal.
+///
+/// With one, the flush leaves the room the store's next open needs: refused
+/// for it, the portion stays in memory and in the journal, and goes once the
+/// endpoint gives room back or its limit is raised, as any refused flush.
 fn flush_portion<T: AbstractTree + ?Sized>(
     tree: &T,
     gc_watermark: lsm_tree::SeqNo,
@@ -784,6 +788,8 @@ fn flush_portion<T: AbstractTree + ?Sized>(
     let Some(through) = tree.seal_active_memtable(u64::MAX) else {
         return Ok(Portion::Nothing);
     };
+    // The journal keeps what does not fit beside the next open's room.
+    let _leaving = releases_journal.then(crate::engine::footprint::LeavingRoomToOpen::enter);
     let mut max_bytes = flush_room(footprints, tree);
     if !releases_journal {
         let (folder, _) = tree.tree_config().tables_folder_for_level(0);

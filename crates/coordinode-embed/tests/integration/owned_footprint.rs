@@ -198,6 +198,30 @@ fn overallocated(root: &Path) -> Vec<(std::path::PathBuf, u64, u64)> {
     out
 }
 
+/// Every file under `root` with its length and what the file system
+/// allocated to it, the largest first: what holds the room of a full store.
+fn files_by_allocation(root: &Path) -> Vec<(std::path::PathBuf, u64, u64)> {
+    let mut out = Vec::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        // A directory or file the background work removed meanwhile holds
+        // nothing.
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(meta) = entry.metadata() else { continue };
+            if meta.is_dir() {
+                pending.push(entry.path());
+            } else if meta.is_file() {
+                out.push((entry.path(), meta.len(), allocated_of(&meta)));
+            }
+        }
+    }
+    out.sort_unstable_by_key(|(_, _, allocated)| std::cmp::Reverse(*allocated));
+    out
+}
+
 /// Writes one at a time up to the first the cap refuses: every acknowledged
 /// write already fits with what it grows, the refusal is the typed capacity
 /// error and leaves nothing of the refused write, reads go on, and the
@@ -335,9 +359,19 @@ fn concurrent_writers_cannot_overcommit_the_cap() {
     assert_within(dir.path(), "after the race");
     let accepted = accepted.into_inner();
     assert!(accepted > 0, "no writer got in");
+    let running = files_by_allocation(dir.path());
     drop(db);
     assert_within(dir.path(), "close");
-    let mut db = Database::open_with_config(capped(dir.path())).unwrap();
+    let closed = files_by_allocation(dir.path());
+    let mut db = Database::open_with_config(capped(dir.path())).unwrap_or_else(|e| {
+        panic!(
+            "the closed store does not open: {e:?}\n\
+             files (path, length, allocated) before the close: {running:#?}\n\
+             after the close: {closed:#?}\n\
+             after the failed open: {:#?}",
+            files_by_allocation(dir.path())
+        )
+    });
     let rows = db
         .execute_cypher("MATCH (n:Footprint) RETURN count(n) AS n")
         .unwrap();

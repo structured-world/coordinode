@@ -26,7 +26,7 @@
 //! account; the free-space reserve ([`crate::engine::space`]) guards the
 //! volume as a whole.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -92,6 +92,9 @@ std::thread_local! {
     static MAINTENANCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Whether this thread runs work that gives room back ([`ReclaimScope`]).
     static RECLAIMING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether this thread leaves the next open its room
+    /// ([`LeavingRoomToOpen`]).
+    static LEAVING_ROOM_TO_OPEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Whether this thread runs work that gives room back ([`ReclaimScope`]):
@@ -153,6 +156,170 @@ impl Drop for MaintenanceScope {
     }
 }
 
+/// Held while the thread writes to tables what a journal holds as well: the
+/// files it grows leave the room the store's next open needs
+/// ([`Footprint::publish_room_to_open`]). Such a write can wait, its journal
+/// stands in for it, while a store without room to open serves nothing. What
+/// the thread is refused this way depends on the bytes charged alone, never
+/// on what is admitted, so a change of the charged bytes or of the limit is
+/// what lets it go on ([`FlushAttempt::failed`]). The scope is the thread's
+/// own: work handed to other threads enters it on each of them.
+#[must_use = "the scope lasts until it drops"]
+pub(crate) struct LeavingRoomToOpen {
+    was: bool,
+}
+
+impl LeavingRoomToOpen {
+    /// Leave the next open its room on this thread until the scope drops.
+    pub(crate) fn enter() -> Self {
+        Self {
+            was: LEAVING_ROOM_TO_OPEN.replace(true),
+        }
+    }
+}
+
+impl Drop for LeavingRoomToOpen {
+    fn drop(&mut self) {
+        LEAVING_ROOM_TO_OPEN.set(self.was);
+    }
+}
+
+/// A file of a tree's manifest: the snapshot `v{N}` of generation `N`, or its
+/// edit log `edits-{N}`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ManifestFile {
+    Snapshot,
+    Edits,
+}
+
+/// The tree directory, the generation and the part `path` is of a tree's
+/// manifest, or `None` for any other file.
+fn manifest_file(path: &Path) -> Option<(&Path, u64, ManifestFile)> {
+    let name = path.file_name()?.to_str()?;
+    let (id, file) = match name.strip_prefix("edits-") {
+        Some(id) => (id, ManifestFile::Edits),
+        None => (name.strip_prefix('v')?, ManifestFile::Snapshot),
+    };
+    if !id.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some((path.parent()?, id.parse().ok()?, file))
+}
+
+/// Whether `path` names a file of a tree's manifest.
+pub(crate) fn is_manifest(path: &Path) -> bool {
+    manifest_file(path).is_some()
+}
+
+/// What one generation of a tree's manifest takes.
+#[derive(Clone, Copy)]
+struct Generation {
+    id: u64,
+    snapshot: u64,
+    edits: u64,
+}
+
+impl Generation {
+    fn bytes(self) -> u64 {
+        // Bounded by what the endpoint can hold.
+        self.snapshot + self.edits
+    }
+}
+
+/// The sizes of the trees' manifests, with the largest at hand: a change of
+/// one costs the same however many trees and files the endpoint holds. A tree
+/// has one generation, and a second while it installs the next; an open folds
+/// one of them, so they are not added up.
+#[derive(Default)]
+struct Manifests {
+    trees: HashMap<PathBuf, smallvec::SmallVec<[Generation; 2]>>,
+    /// How many generations take each size.
+    sizes: BTreeMap<u64, usize>,
+}
+
+impl Manifests {
+    /// The file at `path` takes `bytes`; `0` when it is gone. Nothing unless
+    /// it is a manifest's.
+    fn set(&mut self, path: &Path, bytes: u64) {
+        let Some((tree, id, file)) = manifest_file(path) else {
+            return;
+        };
+        if !self.trees.contains_key(tree) {
+            if bytes == 0 {
+                return;
+            }
+            self.trees.insert(tree.to_path_buf(), <_>::default());
+        }
+        let Some(generations) = self.trees.get_mut(tree) else {
+            return;
+        };
+        let at = generations.iter().position(|g| g.id == id);
+        let mut generation = at.map_or(
+            Generation {
+                id,
+                snapshot: 0,
+                edits: 0,
+            },
+            |at| generations.swap_remove(at),
+        );
+        let before = generation.bytes();
+        match file {
+            ManifestFile::Snapshot => generation.snapshot = bytes,
+            ManifestFile::Edits => generation.edits = bytes,
+        }
+        let after = generation.bytes();
+        if after > 0 {
+            generations.push(generation);
+        } else if generations.is_empty() {
+            self.trees.remove(tree);
+        }
+        if before == after {
+            return;
+        }
+        if before > 0
+            && let std::collections::btree_map::Entry::Occupied(mut count) =
+                self.sizes.entry(before)
+        {
+            if *count.get() == 1 {
+                count.remove();
+            } else {
+                *count.get_mut() -= 1;
+            }
+        }
+        if after > 0 {
+            *self.sizes.entry(after).or_default() += 1;
+        }
+    }
+
+    /// What the largest generation takes, or `None` without a manifest.
+    fn largest(&self) -> Option<u64> {
+        self.sizes.last_key_value().map(|(&bytes, _)| bytes)
+    }
+}
+
+/// The files under an endpoint's root.
+#[derive(Default)]
+struct Files {
+    /// The charge of every file, by every name it has.
+    charges: HashMap<PathBuf, Arc<FileCharge>>,
+    /// The manifests among them, sized as they were last settled.
+    manifests: Manifests,
+}
+
+impl Files {
+    /// `charge` is the file `path` names now; returns the one it named.
+    fn insert(&mut self, path: &Path, charge: Arc<FileCharge>) -> Option<Arc<FileCharge>> {
+        self.manifests.set(path, charge.bytes());
+        self.charges.insert(path.to_path_buf(), charge)
+    }
+
+    /// The name `path` is gone; returns the charge of the file it named.
+    fn remove(&mut self, path: &Path) -> Option<Arc<FileCharge>> {
+        self.manifests.set(path, 0);
+        self.charges.remove(path)
+    }
+}
+
 /// The owned footprint of one endpoint with a hard limit.
 pub struct Footprint {
     id: String,
@@ -174,8 +341,11 @@ pub struct Footprint {
     charged: AtomicU64,
     /// What admitted client writes hold until they land.
     admitted: AtomicU64,
-    /// The charge of every file under `root`, by every name it has.
-    files: parking_lot::Mutex<HashMap<PathBuf, Arc<FileCharge>>>,
+    /// The room an open needs, kept to the manifests as they change
+    /// ([`Self::publish_room_to_open`]).
+    room_to_open: AtomicU64,
+    /// The files under `root`.
+    files: parking_lot::Mutex<Files>,
     /// Handed to file charges, which give their bytes back when they go.
     this: Weak<Footprint>,
     /// The flush requests of the footprints this one belongs to, told when
@@ -184,6 +354,9 @@ pub struct Footprint {
     /// Test hook: see [`Footprint::on_removed_partly_checking`].
     #[cfg(test)]
     on_checking: parking_lot::Mutex<Option<Box<dyn FnMut() + Send>>>,
+    /// Test hook: see [`Footprint::on_next_taking`].
+    #[cfg(test)]
+    on_taking: parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl std::fmt::Debug for Footprint {
@@ -218,11 +391,14 @@ impl Footprint {
             unit,
             charged: AtomicU64::new(0),
             admitted: AtomicU64::new(0),
-            files: parking_lot::Mutex::new(HashMap::new()),
+            room_to_open: AtomicU64::new(0),
+            files: parking_lot::Mutex::new(Files::default()),
             this: this.clone(),
             squeeze: std::sync::OnceLock::new(),
             #[cfg(test)]
             on_checking: parking_lot::Mutex::new(None),
+            #[cfg(test)]
+            on_taking: parking_lot::Mutex::new(None),
         });
         footprint.charge_existing()?;
         footprint.pend_if_over();
@@ -386,7 +562,35 @@ impl Footprint {
         match self.enforced_limit() {
             0 => u64::MAX,
             // A footprint past its limit has no room: none, not an error.
-            limit => limit.saturating_sub(self.committed()),
+            limit => limit.saturating_sub(self.committed() + self.left_to_open()),
+        }
+    }
+
+    /// Publish the room the store's next open needs here, from the manifests
+    /// `files` names now; every change of those is published before the lock
+    /// is released. An open writes the manifest of every tree anew, one tree
+    /// after another, and removes a tree's old one once the new one is
+    /// installed. So the most it holds beside what is stored is one manifest,
+    /// with what a file is charged ahead of its writer: the largest
+    /// generation's snapshot and edit log folded into one, and an edit of a
+    /// unit appended to it meanwhile.
+    fn publish_room_to_open(&self, files: &Files) {
+        let room = files.manifests.largest().map_or(0, |held| {
+            // Bounded by what the endpoint can hold.
+            let manifest = held + self.unit;
+            self.allocation(manifest) + allocation_ahead(manifest)
+        });
+        self.room_to_open.store(room, Ordering::Release);
+    }
+
+    /// What growth on this thread leaves for the next open
+    /// ([`LeavingRoomToOpen`]). Nothing while the endpoint holds more than
+    /// its limit: the next open gets its room past what is held then.
+    fn left_to_open(&self) -> u64 {
+        if LEAVING_ROOM_TO_OPEN.get() && self.pending_limit().is_none() {
+            self.room_to_open.load(Ordering::Acquire)
+        } else {
+            0
         }
     }
 
@@ -483,7 +687,8 @@ impl Footprint {
     /// pass the limit. Checked and charged in one step, so concurrent growth
     /// cannot pass the limit together. Growth inside a [`MaintenanceScope`]
     /// is held to [`Self::room`] instead: what admitted writes were let in
-    /// for stays theirs.
+    /// for stays theirs. Growth on a thread [`LeavingRoomToOpen`] stops that
+    /// much short of the limit.
     fn take(&self, bytes: u64) -> io::Result<()> {
         if self.pending.load(Ordering::Acquire) != 0 {
             // Admissions landing lower what is promised without giving
@@ -502,28 +707,63 @@ impl Footprint {
         };
         let mut charged = self.charged.load(Ordering::Acquire);
         loop {
+            // Read after the charged bytes: a manifest that grew publishes
+            // the larger room before it gives back what it was charged ahead,
+            // so bytes seen given back come with the room they leave.
+            let left_to_open = self.left_to_open();
             // Bounded by the bytes the endpoint can hold.
             let next = charged + bytes;
-            if next + promised > limit {
+            if next + promised + left_to_open > limit {
+                let now = self.charged.load(Ordering::Acquire);
+                if now != charged {
+                    // Bytes read before the room are not refused against it.
+                    charged = now;
+                    continue;
+                }
                 metrics::counter!("coordinode_footprint_growth_refusals_total").increment(1);
                 return Err(io::Error::new(
                     io::ErrorKind::StorageFull,
                     format!(
                         "endpoint {:?} footprint limit reached: {charged} charged, \
-                         {promised} promised, {bytes} more asked, limit {limit}",
+                         {promised} promised, {left_to_open} left for the next open, \
+                         {bytes} more asked, limit {limit}",
                         self.id
                     ),
                 ));
             }
+            #[cfg(test)]
+            self.run_taking_hook();
             match self.charged.compare_exchange_weak(
                 charged,
                 next,
                 Ordering::AcqRel,
                 Ordering::Acquire,
             ) {
+                // The total may have come back to the bytes it was judged at
+                // with a larger manifest among them: judged again then.
+                Ok(_) if self.left_to_open() > left_to_open => {
+                    self.give(bytes);
+                    charged = self.charged.load(Ordering::Acquire);
+                }
                 Ok(_) => return Ok(()),
                 Err(now) => charged = now,
             }
+        }
+    }
+
+    /// Run `hook` once, in the next growth that fits, between its check and
+    /// its charge.
+    #[cfg(test)]
+    pub(crate) fn on_next_taking(&self, hook: impl FnOnce() + Send + 'static) {
+        *self.on_taking.lock() = Some(Box::new(hook));
+    }
+
+    /// The hook is taken out first: it may charge files itself.
+    #[cfg(test)]
+    fn run_taking_hook(&self) {
+        let hook = self.on_taking.lock().take();
+        if let Some(hook) = hook {
+            hook();
         }
     }
 
@@ -548,12 +788,30 @@ impl Footprint {
 
     /// The charge of the file at `path`, made at none when the file is new.
     pub fn file(&self, path: &Path) -> Arc<FileCharge> {
-        let mut files = self.files.lock();
+        self.charge_of(&mut self.files.lock(), path)
+    }
+
+    /// [`Self::file`], the file table locked. A charge made here holds
+    /// nothing yet, so it changes no manifest's size.
+    fn charge_of(&self, files: &mut Files, path: &Path) -> Arc<FileCharge> {
         Arc::clone(
             files
+                .charges
                 .entry(path.to_path_buf())
                 .or_insert_with(|| self.new_charge(0)),
         )
+    }
+
+    /// Record that the manifest file at `path` takes `bytes` now. Called
+    /// before its charge settles to them, so growth checked meanwhile sees
+    /// the room it is to leave no later than the bytes that settling gives
+    /// back. A file no longer under that name changes nothing.
+    pub(crate) fn manifest_takes(&self, path: &Path, bytes: u64) {
+        let mut files = self.files.lock();
+        if files.charges.contains_key(path) {
+            files.manifests.set(path, bytes);
+            self.publish_room_to_open(&files);
+        }
     }
 
     /// Every name with its charge. What [`Self::charged`] holds beyond their
@@ -563,6 +821,7 @@ impl Footprint {
         let mut charges: Vec<(PathBuf, u64)> = self
             .files
             .lock()
+            .charges
             .iter()
             .map(|(path, charge)| (path.clone(), charge.bytes()))
             .collect();
@@ -580,7 +839,12 @@ impl Footprint {
     /// The name `path` is gone. Its bytes are given back once no other name
     /// and no open handle reaches the file.
     pub fn removed(&self, path: &Path) {
-        let gone = self.files.lock().remove(path);
+        let gone = {
+            let mut files = self.files.lock();
+            let gone = files.remove(path);
+            self.publish_room_to_open(&files);
+            gone
+        };
         drop(gone);
     }
 
@@ -589,14 +853,17 @@ impl Footprint {
         let gone: Vec<Arc<FileCharge>> = {
             let mut files = self.files.lock();
             let names: Vec<PathBuf> = files
+                .charges
                 .keys()
                 .filter(|name| name.starts_with(dir))
                 .cloned()
                 .collect();
-            names
+            let gone = names
                 .into_iter()
                 .filter_map(|name| files.remove(&name))
-                .collect()
+                .collect();
+            self.publish_room_to_open(&files);
+            gone
         };
         drop(gone);
     }
@@ -609,6 +876,7 @@ impl Footprint {
         let under: Vec<(PathBuf, Arc<FileCharge>)> = self
             .files
             .lock()
+            .charges
             .iter()
             .filter(|(name, _)| name.starts_with(dir))
             .map(|(name, charge)| (name.clone(), Arc::clone(charge)))
@@ -625,15 +893,19 @@ impl Footprint {
             .collect();
         let released: Vec<Arc<FileCharge>> = {
             let mut files = self.files.lock();
-            gone.into_iter()
+            let released = gone
+                .into_iter()
                 .filter_map(|(name, charge)| {
                     files
+                        .charges
                         .get(&name)
                         .is_some_and(|now| Arc::ptr_eq(now, &charge))
                         .then(|| files.remove(&name))
                         .flatten()
                 })
-                .collect()
+                .collect();
+            self.publish_room_to_open(&files);
+            released
         };
         drop(released);
     }
@@ -649,10 +921,12 @@ impl Footprint {
     pub fn renamed(&self, from: &Path, to: &Path) {
         let replaced = {
             let mut files = self.files.lock();
-            match files.remove(from) {
-                Some(charge) => files.insert(to.to_path_buf(), charge),
+            let replaced = match files.remove(from) {
+                Some(charge) => files.insert(to, charge),
                 None => files.remove(to),
-            }
+            };
+            self.publish_room_to_open(&files);
+            replaced
         };
         drop(replaced);
     }
@@ -661,11 +935,10 @@ impl Footprint {
     pub fn linked(&self, src: &Path, dst: &Path) {
         let replaced = {
             let mut files = self.files.lock();
-            let charge = files
-                .entry(src.to_path_buf())
-                .or_insert_with(|| self.new_charge(0))
-                .clone();
-            files.insert(dst.to_path_buf(), charge)
+            let charge = self.charge_of(&mut files, src);
+            let replaced = files.insert(dst, charge);
+            self.publish_room_to_open(&files);
+            replaced
         };
         drop(replaced);
     }
@@ -674,6 +947,7 @@ impl Footprint {
     /// system allocated to it, each file once however many names it has.
     fn charge_existing(&self) -> io::Result<()> {
         let mut files = self.files.lock();
+        let files = &mut *files;
         #[cfg(unix)]
         let mut inodes: HashMap<(u64, u64), Arc<FileCharge>> = HashMap::new();
         let mut pending = vec![self.root.clone()];
@@ -716,9 +990,10 @@ impl Footprint {
                     self.record(bytes);
                     self.new_charge(bytes)
                 };
-                files.insert(entry.path(), charge);
+                files.insert(&entry.path(), charge);
             }
         }
+        self.publish_room_to_open(files);
         Ok(())
     }
 }

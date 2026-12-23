@@ -459,6 +459,10 @@ pub struct Deployment {
     /// uses of one namespace open its trees once and no use opens them while
     /// they close, without one namespace's turn holding back another's.
     namespace_gates: namespace_gates::NamespaceGates,
+    /// Set as the deployment drops, after every tree above in the order the
+    /// fields go: a tree persists its deferred flushes as it closes, and what
+    /// that writes leaves the next open its room as well.
+    closing: Option<crate::engine::footprint::LeavingRoomToOpen>,
     /// The holds on the data directories. Last, so they are released only
     /// once every tree above is closed.
     _directory_locks: crate::format::DirectoryLocks,
@@ -480,10 +484,12 @@ pub struct Deployment {
 /// own partitions are reached without a binding.
 #[derive(Clone)]
 pub struct StorageEngine {
-    deployment: Arc<Deployment>,
     /// Set at construction for an engine of a named namespace, on first use
-    /// for a member's. no-std: once_cell::race::OnceBox
+    /// for a member's. Before the deployment, so the last engine to go lets
+    /// its trees close while the deployment still holds their directories.
+    /// no-std: once_cell::race::OnceBox
     bound: std::sync::OnceLock<Bound>,
+    deployment: Arc<Deployment>,
 }
 
 /// The namespace an engine is bound to, with its set of trees.
@@ -1854,6 +1860,7 @@ impl Deployment {
             me: std::sync::OnceLock::new(),
             opener,
             namespace_gates: namespace_gates::NamespaceGates::default(),
+            closing: None,
             _directory_locks: directory_locks,
         };
         engine.drain_local_journal()?;
@@ -7572,7 +7579,7 @@ impl Deployment {
             // to tables before they close, or the next open would lose it.
             let flushed = set
                 .iter()
-                .try_for_each(|(_, tree)| self.flush_memtables_in_order(tree))
+                .try_for_each(|(_, tree)| self.persist_memtables_in_order(tree, true))
                 .and_then(|()| self.flush_tables_of(&set))
                 .and_then(|()| self.sync_endpoint_devices());
             if let Err(e) = flushed {
@@ -7592,7 +7599,9 @@ impl Deployment {
         if let Some(registry) = set.columnar() {
             for table_id in registry.table_ids() {
                 registry
-                    .with_live(&table_id, |tree| self.flush_memtables_in_order(tree))
+                    .with_live(&table_id, |tree| {
+                        self.persist_memtables_in_order(tree, true)
+                    })
                     .unwrap_or(Ok(()))?;
             }
         }
@@ -9376,11 +9385,39 @@ impl Deployment {
     /// When a standalone WAL is active, a WAL checkpoint (rotation) is
     /// performed after the SST flush.  This keeps the WAL small: all data
     /// that was in the WAL is now in SST, so the journal can be truncated.
+    ///
+    /// # Errors
+    ///
+    /// A flush, barrier or device flush failure. On an endpoint with a hard
+    /// limit, [`StorageError::CapacityExhausted`] also when what is left
+    /// under the limit is the room the store needs to open again and the
+    /// journal holds what was not flushed.
     pub fn persist(&self) -> StorageResult<()> {
         for (_, tree) in self.coordinator.trees() {
-            self.flush_memtables_in_order(&tree)?;
+            self.persist_memtables_in_order(&tree, true)?;
         }
         self.persist_columnar_and_devices()
+    }
+
+    /// The scope of a write to tables that can wait where a journal holds the
+    /// same records: it leaves the store's next open its room. None for a
+    /// store without such a journal, which has them nowhere else and may use
+    /// the whole limit. The scope is this thread's alone.
+    fn leaving_room_to_open(&self) -> Option<crate::engine::footprint::LeavingRoomToOpen> {
+        self.flushes_release_journal
+            .load(std::sync::atomic::Ordering::Acquire)
+            .then(crate::engine::footprint::LeavingRoomToOpen::enter)
+    }
+
+    /// [`Self::write_memtables_in_order`], leaving the next open its room
+    /// ([`Self::leaving_room_to_open`]).
+    fn persist_memtables_in_order<T: AbstractTree + ?Sized>(
+        &self,
+        tree: &T,
+        barrier: bool,
+    ) -> StorageResult<()> {
+        let _leaving = self.leaving_room_to_open();
+        self.write_memtables_in_order(tree, barrier)
     }
 
     /// [`Self::persist`] for a member that stops: the same writes and the
@@ -9397,7 +9434,7 @@ impl Deployment {
     ///
     /// # Errors
     ///
-    /// A flush, barrier or device flush failure.
+    /// As [`Self::persist`]: what is refused for room stays in the journal.
     pub fn persist_at_stop(&self) -> StorageResult<()> {
         let trees: Vec<lsm_tree::AnyTree> = self
             .coordinator
@@ -9406,9 +9443,12 @@ impl Deployment {
             .map(|(_, tree)| tree)
             .collect();
         for tree in &trees {
-            self.write_memtables_in_order(tree, false)?;
+            self.persist_memtables_in_order(tree, false)?;
         }
         barriers_side_by_side(&trees, STOP_BARRIER_THREADS, |tree| {
+            // On the thread that runs the barrier: its manifest write is
+            // growth the journal stands in for, as the tables' was.
+            let _leaving = self.leaving_room_to_open();
             tree.persist_flushes().map_err(StorageError::from)
         })?;
         self.persist_columnar_and_devices()
@@ -9435,7 +9475,9 @@ impl Deployment {
             };
             for table_id in registry.table_ids() {
                 registry
-                    .with_live(&table_id, |tree| self.flush_memtables_in_order(tree))
+                    .with_live(&table_id, |tree| {
+                        self.persist_memtables_in_order(tree, true)
+                    })
                     .unwrap_or(Ok(()))?;
             }
         }
@@ -9490,6 +9532,12 @@ impl Deployment {
     /// lies on: what releases a journal or promises a write relies on it.
     pub(crate) fn flush_memtables<T: AbstractTree + ?Sized>(&self, tree: &T) -> StorageResult<()> {
         self.flush_memtables_in_order(tree)?;
+        self.sync_tree_devices(tree)
+    }
+
+    /// Make durable what `tree` synced only in order: flush the device
+    /// caches under it. Nothing to do under a full sync.
+    fn sync_tree_devices<T: AbstractTree + ?Sized>(&self, tree: &T) -> StorageResult<()> {
         if self.tree_sync == lsm_tree::fs::SyncMode::Barrier {
             tree.sync_devices()?;
         }
@@ -12678,9 +12726,17 @@ impl Drop for Deployment {
 
         // Step 4: best-effort final flush of any remaining active memtable
         // data. A tree whose flush fails (the journal could not be synced
-        // among others) keeps its data in the journal for the next open.
+        // among others, or its table would take the room that open needs)
+        // keeps its data in the journal for the next open.
+        // A tree persists its deferred flushes once more as it goes: the
+        // scope lasts until the last field drops, so a barrier refused here
+        // is not written there.
+        self.closing = self.leaving_room_to_open();
         for (_, tree) in self.coordinator.trees() {
-            if let Err(e) = self.flush_memtables(&tree) {
+            let flushed = self
+                .write_memtables_in_order(&tree, true)
+                .and_then(|()| self.sync_tree_devices(&tree));
+            if let Err(e) = flushed {
                 tracing::debug!(error = %e, "final memtable flush skipped");
             }
         }

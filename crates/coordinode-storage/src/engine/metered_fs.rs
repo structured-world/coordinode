@@ -22,7 +22,7 @@ use lsm_tree::fs::{
 };
 use lsm_tree::io;
 
-use crate::engine::footprint::{FileCharge, Footprints};
+use crate::engine::footprint::{FileCharge, Footprint, Footprints, is_manifest};
 
 /// A file system whose writes under capped endpoints are charged first.
 pub struct MeteredFs {
@@ -89,6 +89,7 @@ impl Fs for MeteredFs {
             pos: if opts.append { len } else { 0 },
             fs: Arc::clone(&self.inner),
             path: path.to_path_buf(),
+            manifest_on: is_manifest(path).then(|| Arc::clone(footprint)),
             len: if opts.truncate { 0 } else { len },
             append: opts.append,
         }))
@@ -282,6 +283,9 @@ struct MeteredFile {
     /// The file system the file is on, which reports what it allocated.
     fs: Arc<dyn Fs>,
     path: PathBuf,
+    /// The footprint told of the file's size, for a tree's manifest only: it
+    /// keeps the room the next open needs to it.
+    manifest_on: Option<Arc<Footprint>>,
     /// The position the next write starts at.
     pos: u64,
     /// The file's length as this handle has seen it.
@@ -305,7 +309,11 @@ impl MeteredFile {
     /// Bring the charge to what the file system allocated: the allowance
     /// charged ahead of the writer is given back, an allocation past it kept.
     fn settle(&self) {
-        if let Some(allocated) = self.allocated() {
+        let allocated = self.allocated();
+        if let Some(footprint) = &self.manifest_on {
+            footprint.manifest_takes(&self.path, allocated.unwrap_or_else(|| self.charge.bytes()));
+        }
+        if let Some(allocated) = allocated {
             self.charge.settle(allocated);
         }
     }
@@ -314,9 +322,7 @@ impl MeteredFile {
 impl Drop for MeteredFile {
     fn drop(&mut self) {
         // Done writing: the charge comes down to what the file holds.
-        if let Some(allocated) = self.allocated() {
-            self.charge.settle(allocated);
-        }
+        self.settle();
     }
 }
 

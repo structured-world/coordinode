@@ -1196,6 +1196,16 @@ Room is reserved before anything grows, under one account per endpoint:
   memory and their journal on disk, and nothing is lost. A single memtable is
   never split, and its table may need more than the room left: the reserve
   is a margin for it, not a promise.
+- **Flushes leave the next open its room.** Opening writes each tree's manifest
+  anew beside the old one, so it needs room for the largest of them and what the
+  file system may allocate ahead of it (usually under 100 KiB). While a journal
+  or the consensus log holds the same records, no flush takes that room, the one
+  at a clean stop included: what does not fit stays in the log and is replayed at
+  the next start. A background flush refused this way runs again once a file is
+  removed or the limit is raised; a persist refused this way ends with
+  `CapacityExhausted`, though the bytes in use are still below the limit. A store
+  neither log holds the writes of flushes them within the whole limit, since its
+  tables are their only copy.
 - **Replicated groups.** The consensus log is counted like the journal. A leader
   admits a write before it proposes it; a follower reserves the room of the
   entries it receives until it has answered them, and refuses entries that do

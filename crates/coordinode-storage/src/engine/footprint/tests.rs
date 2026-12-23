@@ -367,6 +367,116 @@ fn lowering_the_limit_below_the_footprint_refuses_growth_and_deletes_nothing() {
     assert!(file.grow_to(5 * UNIT).is_err(), "the limit holds again");
 }
 
+/// The room left to the next open follows the largest manifest: it grows when
+/// a manifest settles larger, counts a snapshot with its own edit log and not
+/// with another generation's, falls back to the next largest when the largest
+/// goes, and ignores every other file.
+#[test]
+fn the_room_left_to_open_follows_the_largest_manifest() {
+    let dir = tempfile::tempdir().unwrap();
+    let footprint = opened(dir.path(), 0);
+    let unit = footprint.allocation(1);
+    let room = || footprint.room_to_open.load(Ordering::Acquire);
+    let for_one = |units: u64| {
+        let manifest = (units + 1) * unit;
+        manifest + allocation_ahead(manifest)
+    };
+    let takes = |name: &str, units: u64| {
+        let path = dir.path().join(name);
+        let charge = footprint.file(&path);
+        footprint.manifest_takes(&path, units * unit);
+        charge.settle(units * unit);
+    };
+    assert_eq!(room(), 0, "nothing to open");
+
+    takes("a/v1", 20);
+    takes("a/edits-1", 5);
+    takes("b/v7", 20);
+    assert_eq!(room(), for_one(25), "a snapshot with its edits");
+    takes("b/table", 900);
+    takes("b/v7.tmp", 900);
+    assert_eq!(room(), for_one(25), "no other file counts");
+
+    // The next generation of `a`, written under a temporary name first.
+    takes("a/v2.tmp", 24);
+    assert_eq!(room(), for_one(25));
+    footprint.renamed(&dir.path().join("a/v2.tmp"), &dir.path().join("a/v2"));
+    assert_eq!(room(), for_one(25), "generations are not added up");
+    footprint.removed(&dir.path().join("a/v1"));
+    footprint.removed(&dir.path().join("a/edits-1"));
+    assert_eq!(room(), for_one(24));
+
+    footprint.removed_tree(&dir.path().join("a"));
+    assert_eq!(room(), for_one(20), "the next largest is left");
+    // A handle that settles after its name went brings nothing back.
+    footprint.manifest_takes(&dir.path().join("a/v2"), 24 * unit);
+    assert_eq!(room(), for_one(20));
+    footprint.removed(&dir.path().join("b/v7"));
+    assert_eq!(room(), 0);
+}
+
+/// Only the thread inside the scope leaves the next open its room, and the
+/// scope ends with its guard.
+#[test]
+fn leaving_room_to_open_holds_for_its_own_thread() {
+    let dir = tempfile::tempdir().unwrap();
+    let footprint = opened(dir.path(), 64 * UNIT);
+    let manifest = dir.path().join("v1");
+    let charge = footprint.file(&manifest);
+    charge.grow_to(UNIT).unwrap();
+    footprint.manifest_takes(&manifest, UNIT);
+    let table = footprint.file(&dir.path().join("table"));
+    let leaving = LeavingRoomToOpen::enter();
+    let refused = table.grow_to(60 * UNIT).unwrap_err();
+    assert_eq!(refused.kind(), io::ErrorKind::StorageFull);
+    std::thread::scope(|scope| {
+        scope.spawn(|| table.grow_to(50 * UNIT).unwrap());
+    });
+    drop(leaving);
+    table.grow_to(60 * UNIT).unwrap();
+}
+
+/// A manifest that grows while a table is being charged: the table is judged
+/// by the room the manifest leaves now, whether the charged total moved
+/// meanwhile or came back to what it was. Judged by the room read before, it
+/// would take what the next open needs.
+#[test]
+fn growth_beside_a_growing_manifest_leaves_the_room_it_needs_now() {
+    // What another file takes of the 30 units the manifest gives back.
+    for retaken in [29, 30] {
+        let dir = tempfile::tempdir().unwrap();
+        let footprint = opened(dir.path(), 128 * UNIT);
+        assert_eq!(footprint.allocation(1), UNIT, "the sums below are in units");
+        let path = dir.path().join("v1");
+        let manifest = footprint.file(&path);
+        manifest.grow_to(UNIT).unwrap();
+        footprint.manifest_takes(&path, UNIT);
+        // Charged ahead of its writer, settled while the table is charged.
+        manifest.grow_to(40 * UNIT).unwrap();
+        let other = footprint.file(&dir.path().join("other"));
+        let (grown, taker) = (Arc::clone(&footprint), Arc::clone(&other));
+        footprint.on_next_taking(move || {
+            grown.manifest_takes(&path, 10 * UNIT);
+            manifest.settle(10 * UNIT);
+            taker.grow_to(retaken * UNIT).unwrap();
+        });
+
+        let table = footprint.file(&dir.path().join("table"));
+        let leaving = LeavingRoomToOpen::enter();
+        // 40 charged and 18 left to open let 65 in; the 27 left now do not.
+        let refused = table.grow_to(65 * UNIT).unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::StorageFull, "{retaken}");
+        assert_eq!(table.bytes(), 0);
+        assert_eq!(
+            footprint.charged(),
+            (10 + retaken) * UNIT,
+            "a refusal keeps nothing charged"
+        );
+        table.grow_to(60 * UNIT).expect("what still fits goes in");
+        drop(leaving);
+    }
+}
+
 /// A store opened holding more than its limit opens: the limit is pending.
 /// Client writes are refused, the store's own work grows only by the
 /// over-limit room past what it holds, and the pending ceiling follows the

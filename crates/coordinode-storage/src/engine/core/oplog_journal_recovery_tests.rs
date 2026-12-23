@@ -1625,6 +1625,195 @@ fn an_open_without_room_to_drain_a_member_journal_keeps_it_within_the_limit() {
     assert_whole(&engine);
 }
 
+/// Every file under `root` with its length.
+fn file_sizes(root: &std::path::Path) -> std::collections::BTreeMap<std::path::PathBuf, u64> {
+    let mut sizes = std::collections::BTreeMap::new();
+    let mut dirs = vec![root.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(&dir).expect("list").flatten() {
+            let meta = entry.metadata().expect("measure");
+            if meta.is_dir() {
+                dirs.push(entry.path());
+            } else {
+                sizes.insert(entry.path(), meta.len());
+            }
+        }
+    }
+    sizes
+}
+
+/// A clean close leaves its store the room to open again. The store opens with
+/// `ROOM` free, and opens again after a kill, which writes nothing; so what a
+/// close then takes is the only thing between that and the last open. The
+/// flush of a close charges each table and manifest edit 64 KiB past its end
+/// while it is written, so small tables land until barely more than that is
+/// free, while the manifest an open writes for every tree, charged the same
+/// way, needs its own blocks beside it. Its journal holds every record the
+/// close would flush, so the flush is not worth the open.
+#[test]
+fn a_clean_close_leaves_the_room_its_store_opens_in() {
+    const ROOM: u64 = 96 << 10;
+    const PARTITIONS: [PartitionId; 8] = [
+        PartitionId::Node,
+        PartitionId::Adj,
+        PartitionId::EdgeProp,
+        PartitionId::Blob,
+        PartitionId::BlobRef,
+        PartitionId::Idx,
+        PartitionId::Counter,
+        PartitionId::VectorF32,
+    ];
+    let rig = PowerRig::new();
+    let dir = &rig.dir;
+    let config = full_cfg(&rig);
+    let limit = config.endpoints[0].hard_limit_bytes;
+    let records: Vec<Mutation> = PARTITIONS
+        .iter()
+        .map(|&partition| Mutation::Put {
+            partition,
+            key: b"room:1:kept".to_vec(),
+            value: vec![7; 100],
+        })
+        .collect();
+    {
+        let (engine, oracle) = rig.open_with(&config);
+        write_batch(&engine, &oracle, &records);
+        rig.kill(engine);
+    }
+    super::tests::leave_free(dir.path(), limit, ROOM);
+    let free = || limit - super::tests::allocated_under(dir.path());
+
+    let open = |after: &str| {
+        let (before, room) = (file_sizes(dir.path()), free());
+        let engine = StorageEngine::open_embedded(&config, Arc::new(TimestampOracle::new()))
+            .unwrap_or_else(|e| {
+                // A file the open was refused room for stays as far as it got.
+                let made: Vec<_> = file_sizes(dir.path())
+                    .into_iter()
+                    .filter(|(path, len)| before.get(path) != Some(len))
+                    .collect();
+                panic!(
+                    "the store does not open after {after} with {room} bytes free: {e}; \
+                     files the open made or grew: {made:#?}"
+                )
+            });
+        let charged = engine
+            .footprints()
+            .get("default")
+            .expect("a limit")
+            .charged();
+        assert!(charged <= limit, "past the limit after {after}: {charged}");
+        for partition in PARTITIONS {
+            let held = engine
+                .get(Partition::from(partition), b"room:1:kept")
+                .expect("get");
+            assert_eq!(
+                held.as_deref(),
+                Some([7u8; 100].as_slice()),
+                "the record of {partition:?} after {after}"
+            );
+        }
+        engine
+    };
+    rig.kill(open("the fill"));
+    drop(open("a kill"));
+    assert!(
+        super::tests::allocated_under(dir.path()) <= limit,
+        "the close passed the limit"
+    );
+    drop(open("a clean close"));
+}
+
+/// The barrier of a stop leaves the store the room to open again, as its
+/// flushes do. The tables are written already, before the stop, and only
+/// their manifest edit is left: some 40 bytes for each of `TABLES`, five
+/// blocks in all, which fit `ROOM` with the 64 KiB a file is charged ahead of
+/// its writer. The next open writes that manifest anew beside the old one,
+/// charged the same way, and what the edit took is then missing. The barrier
+/// runs on threads of its own, and a tree persists once more as it closes;
+/// neither may take that room, since the journal holds every record.
+#[test]
+fn a_barrier_at_stop_leaves_the_room_its_store_opens_in() {
+    const ROOM: u64 = 96 << 10;
+    const TABLES: usize = 420;
+    let rig = PowerRig::new();
+    let dir = &rig.dir;
+    let config = full_cfg(&rig);
+    let limit = config.endpoints[0].hard_limit_bytes;
+    let key = |table: usize| format!("room:1:{table:04}").into_bytes();
+    let (engine, oracle) = rig.open_with(&config);
+    engine.stop_starting_compactions();
+    engine.persist().expect("persist what the open wrote");
+    let edits = || -> Vec<_> {
+        file_sizes(dir.path())
+            .into_iter()
+            .filter(|(path, _)| {
+                path.file_name()
+                    .and_then(std::ffi::OsStr::to_str)
+                    .is_some_and(|name| name.starts_with("edits-"))
+            })
+            .collect()
+    };
+    let before = edits();
+    let node = engine.tree(Partition::Node).expect("node tree");
+    for table in 0..TABLES {
+        write_batch(
+            &engine,
+            &oracle,
+            &[Mutation::Put {
+                partition: PartitionId::Node,
+                key: key(table),
+                value: vec![7; 100],
+            }],
+        );
+        node.flush_active_memtable(0).expect("flush");
+    }
+    assert_eq!(before, edits(), "the flushes are not in the manifest yet");
+
+    // Everything but `ROOM` taken, on disk and in the store's account.
+    let scratch = super::tests::leave_free(dir.path(), limit, ROOM);
+    let footprint = Arc::clone(engine.footprints().get("default").expect("a limit"));
+    for path in file_sizes(&scratch).into_keys() {
+        let meta = std::fs::metadata(&path).expect("measure");
+        footprint
+            .file(&path)
+            .observe(crate::engine::footprint::allocated_bytes(&meta));
+    }
+    assert_eq!(footprint.charged(), limit - ROOM, "the account is the disk");
+
+    let stopped = engine.persist_at_stop();
+    drop(engine);
+    let allocated = super::tests::allocated_under(dir.path());
+    let grown: Vec<_> = edits()
+        .into_iter()
+        .filter(|edit| !before.contains(edit))
+        .collect();
+    let reopened = StorageEngine::open_embedded(&config, Arc::new(TimestampOracle::new()))
+        .unwrap_or_else(|e| {
+            panic!(
+                "the store does not open with {} bytes free after a stop that \
+                 returned {stopped:?}: {e}; manifest edits the stop wrote: {grown:?}",
+                limit - allocated
+            )
+        });
+    let charged = reopened
+        .footprints()
+        .get("default")
+        .expect("a limit")
+        .charged();
+    assert!(charged <= limit, "the open passed the limit: {charged}");
+    for table in 0..TABLES {
+        let held = reopened.get(Partition::Node, &key(table)).expect("get");
+        assert_eq!(
+            held.as_deref(),
+            Some([7u8; 100].as_slice()),
+            "record {table} after the stop"
+        );
+    }
+    let refused = stopped.expect_err("the barrier had no room beside the next open's");
+    assert!(refused.is_out_of_room(), "{refused}");
+}
+
 /// Replayed columnar rows whose table has no room stay in memory with their
 /// journal kept: the store opens within its limit and serves them, a crash
 /// before room comes back replays them again, and once room comes back the

@@ -1055,7 +1055,12 @@ impl Deployment {
             .raft_coverage()?
             .resume_point()
             .map_or(0, |(next, _)| next);
-        self.flush_partition_trees()?;
+        // The log holds these records until this returns: they can wait for
+        // room beside what the next open needs.
+        for (_, tree) in self.coordinator.trees() {
+            self.persist_memtables_in_order(&tree, true)?;
+        }
+        self.sync_endpoint_devices()?;
         // A rebuild from the latest checkpoint replays the log from what its
         // trees lack, so the log keeps that too.
         Ok(floor.min(
