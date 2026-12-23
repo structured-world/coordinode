@@ -832,3 +832,280 @@ fn a_worker_behind_its_queue_rebuilds_and_loses_nothing() {
         "every node is indexed despite the dropped events"
     );
 }
+
+/// `Item`'s carriers in force, and with the change that makes `Task` imply
+/// it, which [`propose_task_as_item`] publishes.
+type Carriers = (Option<LabelCarriers>, Option<LabelCarriers>);
+
+/// Declare `Task`, which does not imply `Item`.
+fn declare_task(fx: &Fixture) -> (LabelId, Carriers) {
+    use coordinode_core::schema::definition::{LabelSchema, PlacementPolicy};
+    use coordinode_modality::{LocalSchemaStore, SchemaStore as _};
+    let schemas = LocalSchemaStore::new(&fx.engine);
+    schemas
+        .save_label(&LabelSchema::new("Task", PlacementPolicy::NodeId))
+        .unwrap();
+    let task = schemas.bind_label("Task").unwrap();
+    let before = coordinode_query::index::membership::label_carriers(&fx.engine, "Item").unwrap();
+    let after = before.clone().map(|c| LabelCarriers {
+        implying: vec![task],
+        ..c
+    });
+    (task, (before, after))
+}
+
+/// Publish the candidate that makes `Task` imply `Item`.
+fn propose_task_as_item(fx: &Fixture) {
+    use coordinode_core::schema::definition::{LabelCandidate, LabelSchema, PlacementPolicy};
+    use coordinode_modality::{LocalSchemaStore, SchemaStore as _};
+    let mut task = LabelSchema::new("Task", PlacementPolicy::NodeId);
+    task.set_candidate(LabelCandidate {
+        properties: Default::default(),
+        mode: task.mode,
+        implies: Some(vec!["Item".into()]),
+        operation: GenerationId::from_raw(40),
+    });
+    task.schema_revision = 2;
+    LocalSchemaStore::new(&fx.engine).save_label(&task).unwrap();
+}
+
+/// The write of node `id` of the type `task`, holding a vector.
+fn put_task(fx: &Fixture, task: LabelId, id: u64) -> Mutation {
+    let mut record = NodeRecord::new(task);
+    record
+        .props
+        .insert(fx.field, Value::Vector(vec![id as f32, 0.0, 0.0, 0.0]));
+    Mutation::Put {
+        partition: PartitionId::Node,
+        key: encode_node_key(SHARD, NodeId::from_raw(id)),
+        value: record.to_msgpack().unwrap(),
+    }
+}
+
+/// A worker over `fx` whose subscription queues `capacity` events, with what
+/// nudges it and what it released.
+fn spawn_watched(
+    fx: &Fixture,
+    capacity: usize,
+) -> (
+    VectorIndexWorker,
+    coordinode_storage::engine::applied::AppliedNudge,
+    Arc<IndexCoverage>,
+) {
+    let applied = fx
+        .engine
+        .subscribe_applied_retained(Partition::Node, capacity);
+    let nudge = applied.nudger();
+    let coverage = Arc::new(IndexCoverage::new(applied.position()));
+    fx.registry.set_coverage(Arc::clone(&coverage));
+    let worker = VectorIndexWorker::spawn(
+        Arc::clone(&fx.engine),
+        applied,
+        Arc::clone(&fx.registry),
+        Arc::clone(&fx.fields) as Arc<dyn FieldRegistrar>,
+        Arc::clone(&coverage),
+        SHARD,
+    );
+    (worker, nudge, coverage)
+}
+
+/// The next round, held between its events being taken and folded until this
+/// is dropped.
+struct HeldRound {
+    taken: std::sync::mpsc::Receiver<()>,
+    _release: std::sync::mpsc::Sender<()>,
+}
+
+impl HeldRound {
+    fn next() -> Self {
+        let (says, taken) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        *BEFORE_FOLD.lock() = Some(Box::new(move || {
+            says.send(()).expect("the test waits for it");
+            assert!(released.recv().is_err());
+        }));
+        Self {
+            taken,
+            _release: release,
+        }
+    }
+
+    /// The worker took the round and is held.
+    fn reached(&self, what: &str) {
+        let taken = self.taken.recv_timeout(Duration::from_secs(60));
+        assert_eq!(taken, Ok(()), "never: {what}");
+    }
+}
+
+/// Wait until `done` holds, failing the test after a minute.
+fn eventually(what: &str, done: impl Fn() -> bool) {
+    for _ in 0..12_000 {
+        if done() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(done(), "never: {what}");
+}
+
+/// Writes that keep coming never leave the worker's queue empty, and a wait
+/// looks at a nudge only then. A change of the catalog told of while more
+/// writes are queued is followed before the next round of them is folded, and
+/// that round is folded after it. Before, the change waited for a pause in
+/// the writes, and its certification with it.
+#[test]
+fn a_change_of_the_catalog_is_followed_between_rounds_of_writes() {
+    let (fx, oracle) = fixture_with_commits_in_flight();
+    let (task, (before, after)) = declare_task(&fx);
+    fx.registry
+        .record_built("Item", "embedding", before.clone());
+    let first = HeldRound::next();
+    let (worker, nudge, coverage) = spawn_watched(&fx, 1024);
+
+    fx.apply_at(oracle.next().as_raw(), vec![fx.put_item(1, 1.0)]);
+    first.reached("the first round");
+    // Drawn once the first round took its cut, which is then below it.
+    let late = oracle.next().as_raw();
+    fx.apply_at(late, vec![fx.put_item(2, 2.0), put_task(&fx, task, 3)]);
+    propose_task_as_item(&fx);
+    nudge.nudge();
+    let second = HeldRound::next();
+    drop(first);
+
+    second.reached("the second round");
+    assert_eq!(
+        fx.registry.held("Item", "embedding"),
+        Some(Held {
+            base: Some(before),
+            candidate: Some((after, true)),
+        }),
+        "the change is followed while a write is still queued"
+    );
+    assert!(
+        coverage.delta(SHARD).contains(NodeId::from_raw(2)),
+        "following the change releases no write the index does not hold"
+    );
+    assert!(
+        fx.watermark() < late,
+        "nor does it claim the commit at {late}: the watermark is {}",
+        fx.watermark()
+    );
+
+    drop(second);
+    let indexed = fx.await_indexed(3);
+    let reached = fx.await_watermark(late);
+    worker.shutdown();
+    assert_eq!(
+        indexed, 3,
+        "the write queued behind the change and the task it gains are indexed"
+    );
+    assert!(
+        reached >= late,
+        "the watermark {reached} stays below the commit at {late}, which is folded"
+    );
+}
+
+/// The index follows a change, and the look that found it is spent. The queue
+/// then overflows and the index is rebuilt, for the facts in force alone: the
+/// change is followed again though the catalog did not move and nothing
+/// nudges the worker. Before, the index never held the change again, and its
+/// certification waited for good.
+#[test]
+fn a_change_followed_before_a_replacement_is_followed_after_the_rebuild() {
+    let (fx, oracle) = fixture_with_commits_in_flight();
+    let (task, (before, after)) = declare_task(&fx);
+    fx.registry
+        .record_built("Item", "embedding", before.clone());
+    propose_task_as_item(&fx);
+    let followed = Some(Held {
+        base: Some(before),
+        candidate: Some((after, true)),
+    });
+    let first = HeldRound::next();
+    let (worker, _nudge, coverage) = spawn_watched(&fx, 1);
+
+    fx.apply_at(oracle.next().as_raw(), vec![fx.put_item(1, 1.0)]);
+    first.reached("the first round");
+    assert_eq!(
+        fx.registry.held("Item", "embedding"),
+        followed,
+        "the change is followed"
+    );
+    // The first of these fills the queue, the second is dropped from it.
+    fx.apply_at(oracle.next().as_raw(), vec![put_task(&fx, task, 3)]);
+    let dropped = oracle.next().as_raw();
+    fx.apply_at(dropped, vec![fx.put_item(2, 2.0)]);
+    let second = HeldRound::next();
+    drop(first);
+
+    second.reached("the round the overflow replaces");
+    assert!(
+        coverage.delta(SHARD).contains(NodeId::from_raw(2)),
+        "nothing is released before the rebuild"
+    );
+    assert!(
+        fx.watermark() < dropped,
+        "the watermark {} claims the commit at {dropped} before the rebuild",
+        fx.watermark()
+    );
+    drop(second);
+    eventually("the rebuild covers every write", || {
+        !coverage.delta(SHARD).contains(NodeId::from_raw(2))
+    });
+    eventually("the change is followed again", || {
+        fx.registry.held("Item", "embedding") == followed
+    });
+    let indexed = fx.await_indexed(3);
+    let reached = fx.await_watermark(dropped);
+    worker.shutdown();
+    assert_eq!(indexed, 3, "both items and the task the change gains");
+    assert!(
+        reached >= dropped,
+        "the watermark {reached} stays below the commit at {dropped}, which the rebuild covers"
+    );
+}
+
+/// The look at the catalog a nudge asked for finds an index only a rebuild
+/// brings to the facts in force, and that rebuild fails. The round that
+/// rebuilds it later follows the change as well: the nudge is spent, and
+/// nothing else would tell the worker of the change again.
+#[test]
+fn a_change_found_before_a_failed_rebuild_is_followed_after_the_next_one() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let fx = fixture();
+    let (_, (before, after)) = declare_task(&fx);
+    propose_task_as_item(&fx);
+    // Filled while the label had no identity: a rebuild alone brings it back.
+    fx.registry.record_built("Item", "embedding", None);
+    let fields = Arc::new(FlakyFields {
+        inner: FixedFields(fx.fields.0.clone()),
+        failing: std::sync::atomic::AtomicBool::new(true),
+        refused: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let applied = fx.engine.subscribe_applied_retained(Partition::Node, 1024);
+    let coverage = Arc::new(IndexCoverage::new(applied.position()));
+    fx.registry.set_coverage(Arc::clone(&coverage));
+    let worker = VectorIndexWorker::spawn(
+        Arc::clone(&fx.engine),
+        applied,
+        Arc::clone(&fx.registry),
+        Arc::clone(&fields) as Arc<dyn FieldRegistrar>,
+        coverage,
+        SHARD,
+    );
+    eventually("the rebuild is refused", || {
+        fields.refused.load(SeqCst) >= 1
+    });
+    fields.failing.store(false, SeqCst);
+    fx.apply(1, &[fx.put_item(1, 1.0)]);
+
+    let followed = Some(Held {
+        base: Some(before),
+        candidate: Some((after, true)),
+    });
+    eventually("the change is followed after the rebuild", || {
+        fx.registry.held("Item", "embedding") == followed
+    });
+    assert_eq!(fx.await_indexed(1), 1, "the write is indexed");
+    worker.shutdown();
+}

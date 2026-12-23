@@ -774,3 +774,282 @@ fn a_recreated_index_refuses_a_step_decided_on_the_dropped_one() {
         .expect("settle");
     assert_eq!(rig.held(), (fresh, revision), "the new index is untouched");
 }
+
+/// A field dictionary every read of which waits for the test: the worker
+/// reads it once per fold and once per look at the catalog, so the test holds
+/// it before each. Reads go on by themselves once the test let go of `go`.
+struct HeldFields {
+    fields: coordinode_core::graph::intern::FieldInterner,
+    asked: std::sync::Mutex<std::sync::mpsc::Sender<()>>,
+    go: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl coordinode_core::graph::intern::FieldRegistrar for HeldFields {
+    fn register(
+        &self,
+        _: &[&str],
+        _: Option<&coordinode_core::budget::QueryBudget>,
+    ) -> Result<Vec<u32>, coordinode_core::graph::intern::DictionaryError> {
+        Err(coordinode_core::graph::intern::DictionaryError::Malformed(
+            "read-only in this test".into(),
+        ))
+    }
+
+    fn adopt(
+        &self,
+        _: &coordinode_core::graph::intern::FieldInterner,
+    ) -> Result<(), coordinode_core::graph::intern::DictionaryError> {
+        Err(coordinode_core::graph::intern::DictionaryError::Malformed(
+            "read-only in this test".into(),
+        ))
+    }
+
+    fn view(
+        &self,
+    ) -> Result<
+        coordinode_core::graph::intern::FieldInterner,
+        coordinode_core::graph::intern::DictionaryError,
+    > {
+        // Either end is gone once the test no longer steps the worker.
+        if self.asked.lock().expect("asked").send(()).is_ok() {
+            let _released = self.go.lock().expect("go").recv().is_err();
+        }
+        Ok(self.fields.clone())
+    }
+}
+
+/// Publish the candidate that makes `Task` imply `Thing`.
+fn propose_task_as_thing(engine: &StorageEngine) {
+    use coordinode_core::schema::definition::{LabelCandidate, LabelSchema, PlacementPolicy};
+    use coordinode_modality::{LocalSchemaStore, SchemaStore as _};
+    let mut task = LabelSchema::new("Task", PlacementPolicy::NodeId);
+    task.set_candidate(LabelCandidate {
+        properties: Default::default(),
+        mode: task.mode,
+        implies: Some(vec!["Thing".into()]),
+        operation: coordinode_query::index::GenerationId::from_raw(40),
+    });
+    task.schema_revision = 2;
+    LocalSchemaStore::new(engine)
+        .save_label(&task)
+        .expect("propose");
+}
+
+/// The worker of a [`Rig`] running on its own thread.
+struct Running {
+    _dir: tempfile::TempDir,
+    engine: std::sync::Arc<StorageEngine>,
+    registry: std::sync::Arc<coordinode_query::index::TextIndexRegistry>,
+    coverage: std::sync::Arc<IndexCoverage>,
+    nudge: coordinode_storage::engine::applied::AppliedNudge,
+    stopper: coordinode_storage::engine::applied::AppliedStop,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    thread: std::thread::JoinHandle<()>,
+    /// What the index holds before `Task` comes to imply `Thing`.
+    before: coordinode_query::index::selection::Held,
+    /// What it holds once it follows that change.
+    followed: coordinode_query::index::selection::Held,
+}
+
+impl Running {
+    /// Run the worker of `rig` over `fields`.
+    fn start(
+        rig: Rig,
+        fields: std::sync::Arc<dyn coordinode_core::graph::intern::FieldRegistrar>,
+    ) -> Self {
+        use coordinode_query::index::selection::Held;
+        let Rig {
+            _dir,
+            engine,
+            registry,
+            mut worker,
+            carriers: (before, after),
+        } = rig;
+        worker.fields = fields;
+        Self {
+            _dir,
+            engine,
+            registry,
+            coverage: std::sync::Arc::clone(&worker.coverage),
+            nudge: worker.applied.nudger(),
+            stopper: worker.applied.stopper(),
+            stop: std::sync::Arc::clone(&worker.stop),
+            thread: std::thread::spawn(move || worker.run()),
+            before: Held::built(before.clone()),
+            followed: Held {
+                base: Some(before),
+                candidate: Some((after, true)),
+            },
+        }
+    }
+
+    fn held(&self) -> coordinode_query::index::selection::Held {
+        self.registry.held("Thing", "title").expect("registered")
+    }
+
+    /// Whether the index holds a document of node `id`.
+    fn indexed(&self, id: u64) -> bool {
+        self.registry
+            .with_index("Thing", "title", |index, _| index.contains(id))
+            .expect("read")
+            .expect("registered")
+    }
+
+    /// Whether node `id` is still the store's to answer.
+    fn unreleased(&self, id: u64) -> bool {
+        self.coverage.delta(1).contains(NodeId::from_raw(id))
+    }
+
+    fn finish(self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+        self.stopper.stop();
+        self.thread.join().expect("the worker ends");
+    }
+}
+
+/// Steps a worker from one read of the field dictionary to the next.
+struct Steps {
+    asked: std::sync::mpsc::Receiver<()>,
+    go: std::sync::mpsc::Sender<()>,
+}
+
+impl Steps {
+    /// [`HeldFields`] over the dictionary of `rig`, and its steps.
+    fn of(rig: &Rig) -> (std::sync::Arc<HeldFields>, Self) {
+        let (asked_tx, asked) = std::sync::mpsc::channel();
+        let (go, go_rx) = std::sync::mpsc::channel();
+        let fields = std::sync::Arc::new(HeldFields {
+            fields: rig.worker.fields.view().expect("fields"),
+            asked: std::sync::Mutex::new(asked_tx),
+            go: std::sync::Mutex::new(go_rx),
+        });
+        (fields, Self { asked, go })
+    }
+
+    /// The worker reached the read `what` makes, and is held there.
+    fn reached(&self, what: &str) {
+        let reached = self.asked.recv_timeout(std::time::Duration::from_secs(60));
+        assert_eq!(reached, Ok(()), "never: {what}");
+    }
+
+    /// Let the worker go on from where it is held.
+    fn go(&self) {
+        self.go.send(()).expect("the worker waits");
+    }
+}
+
+/// Writes that keep coming never leave the worker's queue empty, and a wait
+/// looks at a nudge only then. A change of the catalog told of while more
+/// writes are queued is followed before the next batch of them is folded, and
+/// that batch is folded after it. Before, the change waited for a pause in
+/// the writes, and its certification with it.
+#[test]
+fn a_change_of_the_catalog_is_followed_between_batches_of_writes() {
+    let rig = Rig::new();
+    let (fields, steps) = Steps::of(&rig);
+    let title = fields.fields.lookup("title").expect("bound");
+    let run = Running::start(rig, fields);
+
+    steps.reached("the look at the catalog the worker starts with");
+    steps.go();
+    // The writes the rig made are the first batch; while it is folded one
+    // more is applied, and the change is told of.
+    steps.reached("the fold of the first batch");
+    apply_titled(&run.engine, 3, 9, ("Thing", title, "rust late"));
+    propose_task_as_thing(&run.engine);
+    run.nudge.nudge();
+    steps.go();
+    steps.reached("the look at the catalog between the batches");
+    steps.go();
+
+    steps.reached("the fold of the second batch");
+    assert_eq!(
+        run.held(),
+        run.followed,
+        "the change is followed while a write is still queued"
+    );
+    assert!(
+        run.unreleased(9),
+        "following the change releases no write the index does not hold"
+    );
+
+    drop(steps);
+    eventually("the second batch is folded", || !run.unreleased(9));
+    assert!(run.indexed(9), "the write queued behind the change");
+    assert!(run.indexed(7), "the task the change gains is kept");
+    run.finish();
+}
+
+/// The index follows a change, and the one nudge that told of it is spent.
+/// The queue then overflows and the index is rebuilt, for the facts in force
+/// alone: the change is followed again though the catalog did not move and
+/// nothing nudges the worker. Before, the index never held the change again,
+/// and its certification waited for good.
+#[test]
+fn a_change_followed_before_a_replacement_is_followed_after_the_rebuild() {
+    let rig = Rig::new();
+    let (fields, steps) = Steps::of(&rig);
+    let title = fields.fields.lookup("title").expect("bound");
+    propose_task_as_thing(&rig.engine);
+    let run = Running::start(rig, fields);
+
+    steps.reached("the look at the catalog the worker starts with");
+    steps.go();
+    steps.reached("the fold of the first batch");
+    assert_eq!(run.held(), run.followed, "the change is followed");
+    // More writes than the subscription of the rig queues.
+    const LATE: u64 = 100;
+    const LAST: u64 = LATE + 64;
+    for (index, id) in (3..).zip(LATE..=LAST) {
+        apply_titled(&run.engine, index, id, ("Thing", title, "rust late"));
+    }
+    steps.go();
+
+    steps.reached("the rebuild the overflow asks for");
+    assert!(
+        run.unreleased(LAST),
+        "nothing is released before the rebuild"
+    );
+    steps.go();
+    steps.reached("the look at the catalog after the rebuild");
+    assert_eq!(run.held(), run.before, "the rebuild dropped the change");
+    assert!(!run.unreleased(LAST), "the rebuild covers every write");
+    drop(steps);
+    eventually("the change is followed again", || {
+        run.held() == run.followed
+    });
+    assert!(run.indexed(LAST), "the write the queue dropped");
+    assert!(run.indexed(7), "the task the change gains is kept");
+    run.finish();
+}
+
+/// A look at the catalog that failed is taken again with the next writes: the
+/// nudge that asked for it is spent. Before, the change waited for another
+/// one, which nothing had to give.
+#[test]
+fn a_look_at_the_catalog_that_failed_is_taken_again() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let rig = Rig::new();
+    let fields = std::sync::Arc::new(FlakyFields {
+        fields: rig.worker.fields.view().expect("fields"),
+        failing: std::sync::atomic::AtomicBool::new(true),
+        refused: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let title = fields.fields.lookup("title").expect("bound");
+    // The index holds the writes of the rig: no batch is queued, and none
+    // fails with the look.
+    while rig.worker.applied.try_next().is_some() {}
+    propose_task_as_thing(&rig.engine);
+    let run = Running::start(
+        rig,
+        std::sync::Arc::clone(&fields)
+            as std::sync::Arc<dyn coordinode_core::graph::intern::FieldRegistrar>,
+    );
+    eventually("the look is refused", || fields.refused.load(SeqCst) >= 1);
+    fields.failing.store(false, SeqCst);
+
+    apply_titled(&run.engine, 3, 9, ("Thing", title, "rust late"));
+    eventually("the change is followed", || run.held() == run.followed);
+    assert!(run.indexed(7), "the task the change gains is kept");
+    run.finish();
+}
