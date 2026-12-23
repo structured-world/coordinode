@@ -666,11 +666,11 @@ fn a_lookup_by_key_keeps_the_bound_node() {
         if indexed {
             run(&mut db, "CREATE INDEX keyed_k ON :Keyed(k)", &[]);
         }
-        let by = node(&mut db, "(n:By {k: 7})");
+        let by = node(&mut db, "(n:Seeker {k: 7})");
         let [same, twin, other] =
             [7, 7, 8].map(|k| node(&mut db, &format!("(n:Keyed {{k: {k}}})")));
         for lookup in ["(b:Keyed) WHERE b.k = e.k", "(b:Keyed {k: e.k})"] {
-            let bound = "MATCH (e:By), (b:Keyed) WHERE id(e) = $e AND id(b) = $b MATCH";
+            let bound = "MATCH (e:Seeker), (b:Keyed) WHERE id(e) = $e AND id(b) = $b MATCH";
             let statement = format!("{bound} {lookup} RETURN id(b) AS id");
             let plan = db.explain_cypher(&statement).expect("explain");
             assert_eq!(plan.contains("IndexScan"), indexed, "{plan}");
@@ -682,7 +682,7 @@ fn a_lookup_by_key_keeps_the_bound_node() {
             }
         }
 
-        let delete = "MATCH (e:By), (b:Keyed) WHERE id(e) = $e AND id(b) = $b \
+        let delete = "MATCH (e:Seeker), (b:Keyed) WHERE id(e) = $e AND id(b) = $b \
                       MATCH (b:Keyed) WHERE b.k = e.k DETACH DELETE b";
         for (to, left) in [
             (&other, vec![&same, &twin, &other]),
