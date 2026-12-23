@@ -314,27 +314,40 @@ fn a_rename_moves_the_charge_and_releases_the_replaced_file() {
 }
 
 /// Opening an existing store charges each file with what the file system
-/// allocated to it, a hard-linked file once.
-#[cfg(unix)]
+/// allocated to it, a hard-linked file once: it stays charged while it has a
+/// name left. A file equal to it is another file.
 #[test]
 fn open_charges_existing_files_by_allocation_and_links_once() {
     let dir = tempfile::tempdir().unwrap();
+    let [a, b, c] = ["sub/a", "b", "c"].map(|name| dir.path().join(name));
     std::fs::create_dir(dir.path().join("sub")).unwrap();
-    std::fs::write(dir.path().join("sub/a"), vec![7u8; 10_000]).unwrap();
-    std::fs::hard_link(dir.path().join("sub/a"), dir.path().join("b")).unwrap();
-    std::fs::write(dir.path().join("c"), b"x").unwrap();
-    let expected: u64 = ["sub/a", "c"]
-        .iter()
-        .map(|name| {
-            use std::os::unix::fs::MetadataExt;
-            std::fs::metadata(dir.path().join(name)).unwrap().blocks() * 512
-        })
-        .sum();
+    std::fs::write(&a, vec![7u8; 10_000]).unwrap();
+    std::fs::hard_link(&a, &b).unwrap();
+    std::fs::write(&c, vec![7u8; 10_000]).unwrap();
+    #[cfg(unix)]
+    let takes = |path: &Path| {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(path).unwrap().blocks() * 512
+    };
+    // No block count there: the length in whole allocation units.
+    #[cfg(windows)]
+    let takes = |path: &Path| {
+        let unit = fs4::allocation_granularity(path).unwrap();
+        std::fs::metadata(path).unwrap().len().div_ceil(unit) * unit
+    };
+    let (linked, other) = (takes(&a), takes(&c));
+
     let footprint = opened(dir.path(), 1 << 30);
-    assert_eq!(footprint.charged(), expected);
-    footprint.removed(&dir.path().join("sub/a"));
-    footprint.removed(&dir.path().join("b"));
-    footprint.removed(&dir.path().join("c"));
+    assert_eq!(footprint.charged(), linked + other);
+    let remove = |path: &Path| {
+        std::fs::remove_file(path).unwrap();
+        footprint.removed(path);
+    };
+    remove(&a);
+    assert_eq!(footprint.charged(), linked + other, "it lives on under b");
+    remove(&b);
+    assert_eq!(footprint.charged(), other, "its last name is gone");
+    remove(&c);
     assert_eq!(footprint.charged(), 0);
 }
 

@@ -573,6 +573,7 @@ shlex = { version = "2" }
 alloca = { version = "0.4", default-features = false }
 anstyle-wincon = { version = "3", default-features = false }
 cpufeatures = { version = "0.3", default-features = false }
+file-id = { version = "0.2", default-features = false }
 once_cell_polyfill = { version = "1" }
 raw-cpuid = { version = "11", default-features = false }
 winapi = { version = "0.3", default-features = false, features = ["profileapi", "sysinfoapi"] }
@@ -580,16 +581,20 @@ winapi-util = { version = "0.1", default-features = false }
 windows-link-26f2e2773eea2a46 = { package = "windows-link", version = "0.101", default-features = false }
 windows-link-6f8ce4dd05d13bba = { package = "windows-link", version = "0.2", default-features = false }
 windows-sys-26f2e2773eea2a46 = { package = "windows-sys", version = "0.101", features = ["Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_IO"] }
+windows-sys-4db8c43aad08e7ae = { package = "windows-sys", version = "0.60", features = ["Win32_Storage_FileSystem"] }
 windows-sys-73dcd821b1037cfd = { package = "windows-sys", version = "0.59", features = ["Win32_Storage_FileSystem", "Win32_System_IO"] }
 windows-sys-d4189bed749088b6 = { package = "windows-sys", version = "0.61", features = ["Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_SystemInformation"] }
-windows-targets = { version = "0.52", default-features = false }
-windows_x86_64_msvc = { version = "0.52", default-features = false }
+windows-targets-b21d60becc0929df = { package = "windows-targets", version = "0.52", default-features = false }
+windows-targets-c1a53b25704bd5ca = { package = "windows-targets", version = "0.53", default-features = false }
+windows_x86_64_msvc-b21d60becc0929df = { package = "windows_x86_64_msvc", version = "0.52", default-features = false }
+windows_x86_64_msvc-c1a53b25704bd5ca = { package = "windows_x86_64_msvc", version = "0.53", default-features = false }
 
 [target.x86_64-pc-windows-msvc.build-dependencies]
 alloca = { version = "0.4", default-features = false }
 anstyle-wincon = { version = "3", default-features = false }
 cc = { version = "1", default-features = false }
 cpufeatures = { version = "0.3", default-features = false }
+file-id = { version = "0.2", default-features = false }
 find-msvc-tools = { version = "0.1", default-features = false }
 once_cell_polyfill = { version = "1" }
 raw-cpuid = { version = "11", default-features = false }
@@ -599,9 +604,12 @@ winapi-util = { version = "0.1", default-features = false }
 windows-link-26f2e2773eea2a46 = { package = "windows-link", version = "0.101", default-features = false }
 windows-link-6f8ce4dd05d13bba = { package = "windows-link", version = "0.2", default-features = false }
 windows-sys-26f2e2773eea2a46 = { package = "windows-sys", version = "0.101", features = ["Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_IO"] }
+windows-sys-4db8c43aad08e7ae = { package = "windows-sys", version = "0.60", features = ["Win32_Storage_FileSystem"] }
 windows-sys-73dcd821b1037cfd = { package = "windows-sys", version = "0.59", features = ["Win32_Storage_FileSystem", "Win32_System_IO"] }
 windows-sys-d4189bed749088b6 = { package = "windows-sys", version = "0.61", features = ["Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_SystemInformation"] }
-windows-targets = { version = "0.52", default-features = false }
-windows_x86_64_msvc = { version = "0.52", default-features = false }
+windows-targets-b21d60becc0929df = { package = "windows-targets", version = "0.52", default-features = false }
+windows-targets-c1a53b25704bd5ca = { package = "windows-targets", version = "0.53", default-features = false }
+windows_x86_64_msvc-b21d60becc0929df = { package = "windows_x86_64_msvc", version = "0.52", default-features = false }
+windows_x86_64_msvc-c1a53b25704bd5ca = { package = "windows_x86_64_msvc", version = "0.53", default-features = false }
 
 ### END HAKARI SECTION

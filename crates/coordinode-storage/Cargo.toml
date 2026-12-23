@@ -103,6 +103,11 @@ coordinode-workspace-hack = { version = "0.1", path = "../coordinode-workspace-h
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["fs"] }
 
+# Tells the names of one file apart from other files when a store with a hard
+# limit opens: std reports no file id on Windows.
+[target.'cfg(windows)'.dependencies]
+file-id = "0.2"
+
 [dev-dependencies]
 tempfile = { workspace = true }
 proptest = { workspace = true }

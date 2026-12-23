@@ -948,8 +948,7 @@ impl Footprint {
     fn charge_existing(&self) -> io::Result<()> {
         let mut files = self.files.lock();
         let files = &mut *files;
-        #[cfg(unix)]
-        let mut inodes: HashMap<(u64, u64), Arc<FileCharge>> = HashMap::new();
+        let mut seen = HashMap::new();
         let mut pending = vec![self.root.clone()];
         while let Some(dir) = pending.pop() {
             let entries = match std::fs::read_dir(&dir) {
@@ -959,43 +958,56 @@ impl Footprint {
                 Err(e) => return Err(e),
             };
             for entry in entries {
-                let entry = entry?;
-                let meta = match std::fs::symlink_metadata(entry.path()) {
+                let path = entry?.path();
+                let meta = match std::fs::symlink_metadata(&path) {
                     Ok(meta) => meta,
                     // Removed between the listing and the look.
                     Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                     Err(e) => return Err(e),
                 };
                 if meta.is_dir() {
-                    pending.push(entry.path());
+                    pending.push(path);
                     continue;
                 }
                 if !meta.is_file() {
                     continue;
                 }
-                let bytes = allocated(&meta, self.unit);
-                #[cfg(unix)]
-                let charge = {
-                    use std::os::unix::fs::MetadataExt;
-                    match inodes.entry((meta.dev(), meta.ino())) {
-                        std::collections::hash_map::Entry::Occupied(seen) => Arc::clone(seen.get()),
-                        std::collections::hash_map::Entry::Vacant(slot) => {
-                            self.record(bytes);
-                            Arc::clone(slot.insert(self.new_charge(bytes)))
-                        }
-                    }
-                };
-                #[cfg(not(unix))]
-                let charge = {
+                let charged = || {
+                    let bytes = allocated(&meta, self.unit);
                     self.record(bytes);
                     self.new_charge(bytes)
                 };
-                files.insert(&entry.path(), charge);
+                let charge = match file_id(&path, &meta) {
+                    Ok(id) => Arc::clone(seen.entry(id).or_insert_with(charged)),
+                    // Removed since the look.
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                    // A file system that tells no files apart: each name is
+                    // charged as a file, never less than the files take.
+                    Err(_) => charged(),
+                };
+                files.insert(&path, charge);
             }
         }
         self.publish_room_to_open(files);
         Ok(())
     }
+}
+
+/// The device and inode of the file `meta` describes: the same for each of
+/// its names.
+#[cfg(unix)]
+fn file_id(_: &Path, meta: &std::fs::Metadata) -> io::Result<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    Ok((meta.dev(), meta.ino()))
+}
+
+/// The volume and 128-bit id of the file at `path`: the same for each of its
+/// names. The 64-bit index is not unique on ReFS (`GetFileInformationByHandle`),
+/// so a file system without the wide one tells no files apart. The file is
+/// open only while it is asked.
+#[cfg(windows)]
+fn file_id(path: &Path, _: &std::fs::Metadata) -> io::Result<file_id::FileId> {
+    file_id::get_high_res_file_id(path)
 }
 
 /// Bytes the file system allocated to the file `meta` describes, for a file
