@@ -3,11 +3,13 @@
 //! and the namespaces the log never carried.
 
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
-use super::*;
+use super::{Enrollment, RaftNode, RaftNodeError};
 use crate::limited_store::{give_room_back, limited_config, take_all_room};
 use crate::storage::BUILD_GATE;
+use coordinode_storage::engine::core::StorageEngine;
 use coordinode_storage::engine::metadata;
 use coordinode_storage::engine::partition::Partition;
 use coordinode_test_fixtures::{TestPki, alloc_port, member_engine_at};

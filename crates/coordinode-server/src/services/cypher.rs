@@ -1524,13 +1524,16 @@ enum Work {
     Spent,
 }
 
-/// What a pool task answers: the statement it ran, its result beside it in
-/// the box it came in, with its parameters back there when it must be
-/// admitted again; `None` when it found its place empty.
-type Ran = Option<(
+/// A statement that ran: its result, and the box it came in, with its
+/// parameters back there when it must be admitted again.
+type Finished = (
     Result<AdmittedRun<coordinode_embed::db::CypherResult>, DatabaseError>,
     Box<Carried>,
-)>;
+);
+
+/// What a pool task answers: the statement it ran, or `None` when it found
+/// its place empty.
+type Ran = Option<Finished>;
 
 /// A place in the blocking pool's queue: what its task finds when a thread
 /// reaches it.
@@ -1591,6 +1594,57 @@ impl VacantPlaces {
         let claim = Arc::clone(&start);
         let task = tokio::task::spawn_blocking(move || run_pool_place(&claim));
         PoolPlace { start, task }
+    }
+
+    /// Run `carried` on the blocking pool and take it back with its result.
+    /// Once started it keeps its slot until it has run there, even when the
+    /// client leaves first. Whichever comes first decides: the pool starting
+    /// the statement, or, while it still waits for a thread, its `deadline`
+    /// passing or its client leaving, which drops this wait. What the
+    /// statement carries waits in its place, not in the queued task, so a
+    /// statement given up lets go of it and its slot at once, and its place,
+    /// still queued, serves the next statement.
+    async fn run(
+        &self,
+        carried: Box<Carried>,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<Finished, Status> {
+        #[cfg(test)]
+        let queued = carried.1.pool_queued();
+        let place = self.hand(carried);
+        #[cfg(test)]
+        if let Some(queued) = &queued
+            && queued.send(()).is_err()
+        {
+            tracing::trace!("nobody listens for queued statements");
+        }
+        let mut waiting = GiveUpOnDrop {
+            vacant: self,
+            place: Some(place),
+        };
+        let in_time = match deadline {
+            Some(at) => {
+                tokio::time::timeout_at(tokio::time::Instant::from_std(at), waiting.join()).await
+            }
+            None => Ok(waiting.join().await),
+        };
+        let joined = match in_time {
+            Ok(joined) => joined,
+            // Not started: it never runs, and what it carried and its slot are
+            // free now.
+            Err(_elapsed) if waiting.give_up() => {
+                return Err(db_error_to_status(DatabaseError::Budget(
+                    coordinode_core::budget::BudgetStop::Deadline,
+                )));
+            }
+            // Started: it ends at its own deadline, and how it ended is the
+            // answer.
+            Err(_elapsed) => waiting.join().await,
+        };
+        waiting.disarm();
+        joined
+            .map_err(|e| Status::internal(format!("the statement's call was lost: {e}")))?
+            .ok_or_else(|| Status::internal("a statement given up before it started ran"))
     }
 
     /// The count changes under the same lock as the places, so a place kept
@@ -1920,65 +1974,9 @@ impl query::cypher_service_server::CypherService for CypherServiceImpl {
             };
             let (result, carried) = match to_pool {
                 Ok(done) => done,
-                Err(carried) => {
-                    // The admitted statement, or the rest of a read that stopped in
-                    // place, runs on the blocking pool, as a Session's does; once
-                    // started it keeps its slot until it has run there, even when the
-                    // client leaves first, and the call takes back what the rest of
-                    // it uses. Whichever comes first decides: the pool starting the
-                    // statement, or, while it still waits for a thread, its deadline
-                    // passing or its client leaving. What the statement carries waits
-                    // in its place, not in the queued task, so a statement given up
-                    // lets go of it and its slot at once, and its place, still
-                    // queued, serves the next statement.
-                    #[cfg(test)]
-                    let queued = carried.1.pool_queued();
-                    let place = self.vacant.hand(carried);
-                    #[cfg(test)]
-                    if let Some(queued) = &queued
-                        && queued.send(()).is_err()
-                    {
-                        tracing::trace!("nobody listens for queued statements");
-                    }
-                    // Gives the statement up while it still waits, at its deadline or
-                    // when the client leaving drops it with the call's future.
-                    let mut waiting = GiveUpOnDrop {
-                        vacant: &self.vacant,
-                        place: Some(place),
-                    };
-                    let joined = match deadline {
-                        Some(at) => {
-                            match tokio::time::timeout_at(
-                                tokio::time::Instant::from_std(at),
-                                waiting.join(),
-                            )
-                            .await
-                            {
-                                Ok(joined) => joined,
-                                // Not started: it never runs, and what it carried and
-                                // its slot are free now. Started: it ends at its own
-                                // deadline, and how it ended is the answer.
-                                Err(_elapsed) => {
-                                    if waiting.give_up() {
-                                        return Err(db_error_to_status(DatabaseError::Budget(
-                                            coordinode_core::budget::BudgetStop::Deadline,
-                                        )));
-                                    }
-                                    waiting.join().await
-                                }
-                            }
-                        }
-                        None => waiting.join().await,
-                    };
-                    waiting.disarm();
-                    joined
-                        .map_err(|e| {
-                            Status::internal(format!("the statement's call was lost: {e}"))
-                        })?
-                        .ok_or_else(|| {
-                            Status::internal("a statement given up before it started ran")
-                        })?
-                }
+                // The admitted statement, or the rest of a read that stopped in
+                // place, runs on the blocking pool, as a Session's does.
+                Err(carried) => self.vacant.run(carried, deadline).await?,
             };
             // The slot is back with the rest and held to the end of the call,
             // through a run at the leader too.
