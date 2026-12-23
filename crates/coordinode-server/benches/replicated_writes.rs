@@ -71,6 +71,7 @@ use coordinode_storage::engine::pending::ViewScope;
 use coordinode_storage::engine::transaction::{
     CommitContext, CommitError, CommitOutcome, Transaction,
 };
+use coordinode_test_fixtures::client::named;
 use coordinode_test_fixtures::{TestPki, alloc_port, serve_member_listener, serve_peers_until};
 use parking_lot::RwLock;
 
@@ -270,11 +271,11 @@ async fn client(port: u16, txn: bool, worker: u64, deadline: Instant) -> (Vec<Du
         }
         let t = Instant::now();
         let result = client
-            .execute_cypher(query::ExecuteCypherRequest {
+            .execute_cypher(named(query::ExecuteCypherRequest {
                 query: query.to_string(),
                 parameters,
                 ..Default::default()
-            })
+            }))
             .await;
         match result {
             Ok(_) => samples.push(t.elapsed()),
@@ -328,11 +329,11 @@ async fn mix_client(port: u16, worker: u64, seconds: u64) -> ([Vec<Duration>; 4]
         parameters.insert("e".to_string(), text(email));
         parameters.insert("r".to_string(), float(r));
         client
-            .execute_cypher(query::ExecuteCypherRequest {
+            .execute_cypher(named(query::ExecuteCypherRequest {
                 query: query.to_string(),
                 parameters,
                 ..Default::default()
-            })
+            }))
             .await
     };
     const CREATE: &str = "CREATE (:User {email: $e, r: $r})";
@@ -568,12 +569,12 @@ async fn event_client(
     start.wait().await;
     let mut answers = Answers::beginning();
     for _ in 0..operations {
-        let request = query::ExecuteCypherRequest {
+        let request = named(query::ExecuteCypherRequest {
             query: query.clone(),
             parameters: HashMap::from([("kind".to_string(), text("click".to_string()))]),
             write_concern: Some(on_the_wire(concern)),
             ..Default::default()
-        };
+        });
         let t = Instant::now();
         match client.execute_cypher(request).await {
             Ok(_) => answers.latencies.push(t.elapsed()),
