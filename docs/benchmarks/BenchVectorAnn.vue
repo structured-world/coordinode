@@ -899,9 +899,10 @@ h3 {
   background: var(--vp-c-indigo-soft);
   color: var(--vp-c-indigo-1);
 }
+/* Body text: orange on its own tint is below 4.5:1 in both themes. */
 .transport-pill.transport-server {
   background: rgba(219, 109, 40, 0.16);
-  color: rgb(219, 109, 40);
+  color: var(--vp-c-text-1);
 }
 .note-cell {
   color: var(--vp-c-text-2);

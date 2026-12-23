@@ -2382,28 +2382,29 @@ fn build_merge_nodes_clause(pair: Pair<'_, Rule>) -> Result<MergeNodesClause, Pa
     })
 }
 
-/// The strategy of `ON CONFLICT <strategy>`; the keywords before it are
-/// passed over.
+/// The strategy of `ON CONFLICT <strategy>`: what follows the two keywords.
 fn build_merge_nodes_conflict(
     pair: Pair<'_, Rule>,
 ) -> Result<MergeNodesConflictStrategy, ParseError> {
-    for part in pair.into_inner() {
-        return Ok(match part.as_rule() {
-            Rule::mn_strategy_keep_first => MergeNodesConflictStrategy::KeepFirst,
-            Rule::mn_strategy_keep_last => MergeNodesConflictStrategy::KeepLast,
-            Rule::mn_strategy_coalesce => MergeNodesConflictStrategy::Coalesce,
-            Rule::mn_strategy_set => {
-                let items = part.into_inner().find(|c| c.as_rule() == Rule::set_items);
-                MergeNodesConflictStrategy::SetExpressions(
-                    items.map(build_set_items).transpose()?.unwrap_or_default(),
-                )
-            }
-            _ => continue,
-        });
+    let missing = || ParseError::Invalid("MERGE NODES ON CONFLICT: missing strategy".into());
+    let strategy = pair
+        .into_inner()
+        .find(|part| !matches!(part.as_rule(), Rule::kw_on | Rule::kw_conflict))
+        .ok_or_else(missing)?;
+    match strategy.as_rule() {
+        Rule::mn_strategy_keep_first => Ok(MergeNodesConflictStrategy::KeepFirst),
+        Rule::mn_strategy_keep_last => Ok(MergeNodesConflictStrategy::KeepLast),
+        Rule::mn_strategy_coalesce => Ok(MergeNodesConflictStrategy::Coalesce),
+        Rule::mn_strategy_set => {
+            let items = strategy
+                .into_inner()
+                .find(|c| c.as_rule() == Rule::set_items);
+            Ok(MergeNodesConflictStrategy::SetExpressions(
+                items.map(build_set_items).transpose()?.unwrap_or_default(),
+            ))
+        }
+        _ => Err(missing()),
     }
-    Err(ParseError::Invalid(
-        "MERGE NODES ON CONFLICT: missing strategy".into(),
-    ))
 }
 
 /// The endpoints of `TRANSFER EDGES FROM <src> TO <dst>`: edges move from

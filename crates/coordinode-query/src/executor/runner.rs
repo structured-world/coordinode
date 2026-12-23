@@ -18483,18 +18483,7 @@ fn execute_create_node(
     // The per-version node key carries the i64 BE valid_from suffix, so a
     // CREATE on a TEMPORAL label without `valid_from` is rejected at write
     // time rather than writing a record the key encoder cannot place.
-    //
-    // Multi-label case: scan EVERY label, not just `labels.first()`. A node
-    // declared `CREATE (n:Foo:Bar)` where any of Foo / Bar carries the
-    // TEMPORAL flag must satisfy the bitemporal contract. Reports the first
-    // temporal label name to the user.
-    let mut temporal_label: Option<&str> = None;
-    for (&id, lbl) in stored.iter().zip(labels) {
-        if ctx.label_schema_of(id)?.is_some_and(|s| s.temporal) {
-            temporal_label = Some(lbl);
-            break;
-        }
-    }
+    let temporal_label = first_temporal_label(&stored, labels, ctx)?;
     if let Some(tlabel) = temporal_label
         && !properties.iter().any(|(name, _)| name == "valid_from")
     {
@@ -18576,15 +18565,7 @@ fn execute_create_node(
     for input_row in input_rows {
         // A lease this draw takes is the statement's own work.
         let node_id = ctx.id_allocator.next(Some(&ctx.budget))?;
-        let mut row_key = Vec::with_capacity(key_columns.len());
-        for column in &key_columns {
-            let Some((_, expr)) = properties.iter().find(|(n, _)| n == column) else {
-                return Err(ExecutionError::SchemaViolation(format!(
-                    "key column '{column}' is required to insert into table '{table_label}'"
-                )));
-            };
-            row_key.push(eval_neutral(expr, input_row)?);
-        }
+        let row_key = table_row_key(&table_label, &key_columns, properties, input_row)?;
 
         let mut record = NodeRecord::with_labels(stored.clone());
         for ((prop_name, expr), &field_id) in properties.iter().zip(&field_ids) {
@@ -18633,32 +18614,7 @@ fn execute_create_node(
         ctx.stat_node_created(&record)?;
         ctx.write_stats.properties_set += properties.len() as u64;
 
-        // Fire BEFORE COMMIT triggers registered on any of the new node's
-        // labels for the CREATE event. Triggers fire after the node write
-        // is staged in the MVCC buffer so a trigger body can MATCH the new
-        // node via read-your-own-writes. On a trigger error (ON ERROR
-        // PROPAGATE — the BEFORE-COMMIT default) the surrounding error
-        // path drops the buffer and the node is never persisted. AFTER
-        // COMMIT triggers are skipped here; they fire through the async
-        // oplog-consumer path once that lands.
-        if !labels.is_empty() {
-            let mut props_map: std::collections::HashMap<String, Value> =
-                std::collections::HashMap::with_capacity(properties.len());
-            for (name, expr) in properties.iter() {
-                let val = eval_neutral(expr, input_row)?.map_to_document();
-                props_map.insert(name.clone(), val);
-            }
-            let trigger_params = trigger_params_for_node_create(node_id, &props_map);
-
-            for label in labels {
-                fire_triggers_on(
-                    &TriggerTargetSchema::label(label),
-                    "c",
-                    &trigger_params,
-                    ctx,
-                )?;
-            }
-        }
+        fire_node_created(node_id, labels, properties, input_row, ctx)?;
 
         // Build output row
         let mut row = input_row.clone();
@@ -18680,6 +18636,68 @@ fn execute_create_node(
     }
 
     Ok(results)
+}
+
+/// The first of `labels`, bound to the ids `stored`, that is TEMPORAL. Every
+/// label is looked at, not the primary alone: a node of `:Foo:Bar` is
+/// versioned when either of them is.
+fn first_temporal_label<'l>(
+    stored: &[LabelId],
+    labels: &'l [String],
+    ctx: &mut ExecutionContext<'_>,
+) -> Result<Option<&'l str>, ExecutionError> {
+    for (&id, label) in stored.iter().zip(labels) {
+        if ctx.label_schema_of(id)?.is_some_and(|s| s.temporal) {
+            return Ok(Some(label));
+        }
+    }
+    Ok(None)
+}
+
+/// The key of the row a CREATE writes into the table `label`: the value of
+/// each of its `key_columns`, every one of which `properties` must give.
+fn table_row_key(
+    label: &str,
+    key_columns: &[String],
+    properties: &[(String, crate::plan::expr::Expr)],
+    row: &Row,
+) -> Result<Vec<Value>, ExecutionError> {
+    let mut key = Vec::with_capacity(key_columns.len());
+    for column in key_columns {
+        let Some((_, expr)) = properties.iter().find(|(n, _)| n == column) else {
+            return Err(ExecutionError::SchemaViolation(format!(
+                "key column '{column}' is required to insert into table '{label}'"
+            )));
+        };
+        key.push(eval_neutral(expr, row)?);
+    }
+    Ok(key)
+}
+
+/// Fire the BEFORE COMMIT triggers registered on any of the new node's
+/// `labels` for the CREATE event, once its write is staged: a trigger body
+/// reads the node as the statement's own write. The error of a trigger that
+/// propagates it fails the statement, and the node is never persisted.
+fn fire_node_created(
+    node_id: NodeId,
+    labels: &[String],
+    properties: &[(String, crate::plan::expr::Expr)],
+    row: &Row,
+    ctx: &mut ExecutionContext<'_>,
+) -> Result<(), ExecutionError> {
+    if labels.is_empty() {
+        return Ok(());
+    }
+    let mut after: std::collections::HashMap<String, Value> =
+        std::collections::HashMap::with_capacity(properties.len());
+    for (name, expr) in properties {
+        after.insert(name.clone(), eval_neutral(expr, row)?.map_to_document());
+    }
+    let params = trigger_params_for_node_create(node_id, &after);
+    for label in labels {
+        fire_triggers_on(&TriggerTargetSchema::label(label), "c", &params, ctx)?;
+    }
+    Ok(())
 }
 
 /// How the properties a CREATE writes are checked and stored: by the `schema`
@@ -18843,6 +18861,39 @@ impl EdgeInterval {
     }
 }
 
+/// Write the record of a new edge, holding the properties `stored`:
+///
+/// - sole:          `edgeprop:<TYPE>:<src BE>:<tgt BE>`
+/// - temporal:      `edgeprop:<TYPE>:<src BE>:<tgt BE>:<valid_from BE>`
+/// - discriminated: `edgeprop:<TYPE>:<src BE>:<tgt BE>:<discriminator>`
+///
+/// An edge of a temporal type is the instance its `valid_from` starts,
+/// whatever `instance` says. A discriminated edge is its record, so it has one
+/// with nothing in it too.
+fn put_edge_record(
+    edge_type: &str,
+    (source, target): (NodeId, NodeId),
+    (shape, instance): (&EdgeShape, EdgeInstance),
+    stored: &[(&str, &Value)],
+    ctx: &mut ExecutionContext<'_>,
+) -> Result<(), ExecutionError> {
+    let names: Vec<&str> = stored.iter().map(|(name, _)| *name).collect();
+    let field_ids = ctx.field_ids(&names)?;
+    let mut record: Vec<(u32, Value)> = Vec::with_capacity(stored.len());
+    let mut interval = EdgeInterval::default();
+    for (&(name, value), field_id) in stored.iter().zip(field_ids) {
+        if *shape == EdgeShape::StartIdentified {
+            interval.take(edge_type, name, value)?;
+        }
+        record.push((field_id, value.clone().map_to_document()));
+    }
+    let instance = match interval.start(edge_type)? {
+        Some(start) => EdgeInstance::StartingAt(start),
+        None => instance,
+    };
+    ctx.mvcc_put_edge_instance(edge_type, source, target, &instance, &record)
+}
+
 /// CREATE edge: add to both forward and reverse posting lists.
 fn execute_create_edge(
     input_rows: &[Row],
@@ -18917,7 +18968,7 @@ fn execute_create_edge(
         for (_, expr) in properties {
             values.push(eval_neutral(expr, row)?);
         }
-        let mut instance = match &identified_by {
+        let instance = match &identified_by {
             Some(def) => {
                 let given = properties
                     .iter()
@@ -18943,34 +18994,21 @@ fn execute_create_edge(
         // of O(all_edges) full scan.
         ctx.mvcc_register_edge_type(edge_type)?;
 
-        // Store edge properties (facets) in EdgeProp partition.
-        // Non-temporal: key = edgeprop:<TYPE>:<src BE>:<tgt BE>
-        // Temporal:     key = edgeprop:<TYPE>:<src BE>:<tgt BE>:<valid_from BE>
-        // Discriminated: key = edgeprop:<TYPE>:<src BE>:<tgt BE>:<discriminator>
-        // Value: MessagePack map of field_id → Value (same as node properties).
-        // A discriminated edge is its record, so it has one without
-        // properties too; the discriminator is in the key alone.
         if !properties.is_empty() {
+            // The discriminator is in the record's key alone.
             let stored: Vec<(&str, &Value)> = properties
                 .iter()
                 .zip(&values)
                 .map(|((name, _), value)| (name.as_str(), value))
                 .filter(|(name, _)| identified_by.as_ref().is_none_or(|def| def.name != *name))
                 .collect();
-            let names: Vec<&str> = stored.iter().map(|(name, _)| *name).collect();
-            let field_ids = ctx.field_ids(&names)?;
-            let mut prop_map: Vec<(u32, Value)> = Vec::with_capacity(stored.len());
-            let mut interval = EdgeInterval::default();
-            for ((prop_name, value), field_id) in stored.into_iter().zip(field_ids) {
-                if shape == EdgeShape::StartIdentified {
-                    interval.take(edge_type, prop_name, value)?;
-                }
-                prop_map.push((field_id, value.clone().map_to_document()));
-            }
-            if let Some(start) = interval.start(edge_type)? {
-                instance = EdgeInstance::StartingAt(start);
-            }
-            ctx.mvcc_put_edge_instance(edge_type, source_id, target_id, &instance, &prop_map)?;
+            put_edge_record(
+                edge_type,
+                (source_id, target_id),
+                (&shape, instance),
+                &stored,
+                ctx,
+            )?;
             ctx.write_stats.properties_set += properties.len() as u64;
         }
 

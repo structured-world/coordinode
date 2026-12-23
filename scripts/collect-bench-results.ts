@@ -115,6 +115,18 @@ function keepResult(file: string, result: ResultFile, cell: string, sha: string,
   return found;
 }
 
+/** The measurements of `cell`'s artifact at `root`, written under `out`. */
+function collectArtifact(root: string, artifact: string, cell: string, sha: string, out: string): Measurement[] {
+  const kept: Measurement[] = [];
+  for (const file of files(root)) {
+    const parts = relative(root, file).split(sep);
+    const result = resultPath(artifact, parts);
+    if (result === undefined) console.warn(`left out ${artifact}/${parts.join("/")}: not a result path`);
+    else kept.push(keepResult(file, result, cell, sha, out));
+  }
+  return kept;
+}
+
 /** The measurements kept, written under `out`. */
 export function collect(downloaded: string, out: string, sha: string): Measurement[] {
   if (existsSync(out) && readdirSync(out).length > 0) {
@@ -131,12 +143,7 @@ export function collect(downloaded: string, out: string, sha: string): Measureme
       console.warn(`left out ${artifact}: not a result artifact of ${sha}`);
       continue;
     }
-    for (const file of files(root)) {
-      const parts = relative(root, file).split(sep);
-      const result = resultPath(artifact, parts);
-      if (result === undefined) console.warn(`left out ${artifact}/${parts.join("/")}: not a result path`);
-      else kept.push(keepResult(file, result, cell, sha, out));
-    }
+    kept.push(...collectArtifact(root, artifact, cell, sha, out));
   }
   return kept;
 }

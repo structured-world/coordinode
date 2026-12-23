@@ -84,9 +84,25 @@ function checkEmbeddedFiles(name: string, files: Map<string, Buffer>): void {
   }
 }
 
-/** A manifest scope's dependencies: none source-only, none on a workspace
- * path, Git or the feature-unification helper, and every released package
- * bound to exactly `version`. */
+/** One dependency of `name`: not on a workspace path, Git or the
+ * feature-unification helper, and a released package bound to exactly
+ * `version`. */
+function checkDependency(name: string, alias: string, dependency: unknown, version: string, names: Set<string>): void {
+  const dep = (typeof dependency === "object" && dependency !== null ? dependency : { version: dependency }) as Table;
+  if (["path", "git", "workspace"].some((k) => k in dep)) {
+    throw new Error(`${name}: unresolved source dependency ${alias}`);
+  }
+  const actual = (dep.package as string | undefined) ?? alias;
+  if (actual === "coordinode-workspace-hack") {
+    throw new Error("workspace feature-unification helper leaked into archive");
+  }
+  if (names.has(actual) && dep.version !== `=${version}`) {
+    throw new Error(`${name}: ${actual} is not bound to the coordinated version`);
+  }
+}
+
+/** A manifest scope's dependencies: none source-only, and each one an
+ * archive may name. */
 function checkDependencies(name: string, scope: Table, version: string, names: Set<string>): void {
   const dev = scope["dev-dependencies"] as Table | undefined;
   if (dev !== undefined && Object.keys(dev).length > 0) {
@@ -94,17 +110,7 @@ function checkDependencies(name: string, scope: Table, version: string, names: S
   }
   for (const kind of ["dependencies", "build-dependencies"]) {
     for (const [alias, dependency] of Object.entries((scope[kind] as Table | undefined) ?? {})) {
-      const dep = (typeof dependency === "object" && dependency !== null ? dependency : { version: dependency }) as Table;
-      if (["path", "git", "workspace"].some((k) => k in dep)) {
-        throw new Error(`${name}: unresolved source dependency ${alias}`);
-      }
-      const actual = (dep.package as string | undefined) ?? alias;
-      if (actual === "coordinode-workspace-hack") {
-        throw new Error("workspace feature-unification helper leaked into archive");
-      }
-      if (names.has(actual) && dep.version !== `=${version}`) {
-        throw new Error(`${name}: ${actual} is not bound to the coordinated version`);
-      }
+      checkDependency(name, alias, dependency, version, names);
     }
   }
 }

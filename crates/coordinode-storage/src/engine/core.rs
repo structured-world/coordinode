@@ -12343,7 +12343,7 @@ struct SeveralNamespaces;
 
 impl SeveralNamespaces {
     /// What an entry holding such a unit is refused for carrying.
-    const WHAT: &'static str = "a unit of several namespaces";
+    const WHAT: &str = "a unit of several namespaces";
 }
 
 /// The namespace the markers of a unit's `mutations` name; `None` without

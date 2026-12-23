@@ -176,22 +176,7 @@ pub fn eval_neutral_in(expr: &Expr, row: &Row, env: &Declared<'_>) -> Result<Val
             operand,
             branches,
             otherwise,
-        } => {
-            // Without an operand a branch is taken when it is true.
-            let sought = match operand {
-                Some(op) => eval_neutral_in(op, row, env)?,
-                None => Value::Bool(true),
-            };
-            for (when, then) in branches {
-                if sought == eval_neutral_in(when, row, env)? {
-                    return eval_neutral_in(then, row, env);
-                }
-            }
-            match otherwise {
-                Some(el) => eval_neutral_in(el, row, env)?,
-                None => Value::Null,
-            }
-        }
+        } => eval_case(operand.as_deref(), branches, otherwise.as_deref(), row, env)?,
         Expr::Subscript { base, index } => {
             let b = eval_neutral_in(base, row, env)?;
             let idx = eval_neutral_in(index, row, env)?;
@@ -237,19 +222,11 @@ pub fn eval_neutral_in(expr: &Expr, row: &Row, env: &Declared<'_>) -> Result<Val
             list,
             step,
         } => {
-            let mut acc_val = eval_neutral_in(init, row, env)?;
+            let start = eval_neutral_in(init, row, env)?;
             match eval_neutral_in(list, row, env)? {
-                Value::Array(items) => {
-                    let mut scratch = row.clone();
-                    for item in items {
-                        scratch.insert(acc.clone(), acc_val);
-                        scratch.insert(var.clone(), item);
-                        acc_val = eval_neutral_in(step, &scratch, env)?;
-                    }
-                    acc_val
-                }
+                Value::Array(items) => eval_reduce((acc, start), (var, items), step, row, env)?,
                 Value::Null => Value::Null,
-                _ => acc_val,
+                _ => start,
             }
         }
         // Graph subqueries need the storage engine (the storage-aware evaluator
@@ -260,6 +237,49 @@ pub fn eval_neutral_in(expr: &Expr, row: &Row, env: &Declared<'_>) -> Result<Val
         Expr::PatternComprehension { .. } => Value::Null,
         Expr::Star => Value::Null,
     })
+}
+
+/// `CASE [operand] WHEN .. THEN .. [ELSE otherwise] END`: the first branch
+/// taken, the later ones never evaluated.
+fn eval_case(
+    operand: Option<&Expr>,
+    branches: &[(Expr, Expr)],
+    otherwise: Option<&Expr>,
+    row: &Row,
+    env: &Declared<'_>,
+) -> Result<Value, EvalError> {
+    // Without an operand a branch is taken when it is true.
+    let sought = match operand {
+        Some(op) => eval_neutral_in(op, row, env)?,
+        None => Value::Bool(true),
+    };
+    for (when, then) in branches {
+        if sought == eval_neutral_in(when, row, env)? {
+            return eval_neutral_in(then, row, env);
+        }
+    }
+    match otherwise {
+        Some(el) => eval_neutral_in(el, row, env),
+        None => Ok(Value::Null),
+    }
+}
+
+/// `reduce(acc = start, var IN items | step)`.
+fn eval_reduce(
+    (acc, start): (&str, Value),
+    (var, items): (&str, Vec<Value>),
+    step: &Expr,
+    row: &Row,
+    env: &Declared<'_>,
+) -> Result<Value, EvalError> {
+    let mut reduced = start;
+    let mut scratch = row.clone();
+    for item in items {
+        scratch.insert(acc.to_owned(), reduced);
+        scratch.insert(var.to_owned(), item);
+        reduced = eval_neutral_in(step, &scratch, env)?;
+    }
+    Ok(reduced)
 }
 
 /// The map `base { .prop, alias: expr }` projects.
