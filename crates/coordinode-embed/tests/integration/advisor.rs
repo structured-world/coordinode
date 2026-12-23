@@ -307,6 +307,21 @@ fn explain_suggest_detects_cartesian_product() {
         "should detect Cartesian product: {:?}",
         result.suggestions
     );
+
+    // Patterns that name a node in common are joined on it.
+    let joined = db
+        .explain_suggest(
+            "MATCH (a:User {k: 0})-[:R]->(h:Hub), (b:Post {k: 1})-[:R]->(h) RETURN a, b",
+        )
+        .expect("explain_suggest");
+    assert!(joined.explain.contains("Join(on: h)"), "{joined}");
+    assert!(
+        !joined
+            .suggestions
+            .iter()
+            .any(|s| s.kind == coordinode_query::advisor::SuggestionKind::AddJoinPredicate),
+        "{joined}"
+    );
 }
 
 /// EXPLAIN SUGGEST detects VectorFilter without graph pre-filter.

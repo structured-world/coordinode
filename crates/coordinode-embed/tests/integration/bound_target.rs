@@ -808,3 +808,196 @@ fn a_join_by_name_does_not_reserve_the_product() {
     let rows = run(&mut db, joined, &[]);
     assert_eq!(table(&rows, &["n"]), ints(&[NODES]));
 }
+
+/// Two patterns of one MATCH that end at a node they both name give the pairs
+/// that meet there and no others, whichever is written first and whichever of
+/// them says what the node is.
+#[test]
+fn patterns_meet_in_either_order() {
+    let mut db = Database::open_in_memory().expect("open");
+    let a = node(&mut db, "(n:A {k: 0})");
+    let [near, far] = [1, 2].map(|k| node(&mut db, &format!("(n:B {{k: {k}}})")));
+    let [hub, other] = [5, 6].map(|k| node(&mut db, &format!("(n:H {{k: {k}}})")));
+    for (from, to) in [(&a, &hub), (&near, &hub), (&far, &other)] {
+        relate(&mut db, from, "R", to);
+    }
+    // Of the three nodes `b` may be, one meets `a`, one ends elsewhere, and
+    // one does not exist.
+    for (k, met) in [(1, 1), (2, 0), (3, 0)] {
+        for (here, there) in [
+            ("h:H", "h"),
+            ("h", "h:H"),
+            ("h", "h"),
+            ("h:H {k: 5}", "h"),
+            ("h", "h {k: 5}"),
+        ] {
+            let first = format!("(a:A {{k: 0}})-[:R]->({here})");
+            let second = format!("(b:B {{k: {k}}})-[:R]->({there})");
+            for statement in [
+                format!("MATCH {first}, {second} RETURN count(b) AS n"),
+                format!("MATCH {second}, {first} RETURN count(b) AS n"),
+                format!("MATCH {first} MATCH {second} RETURN count(b) AS n"),
+                format!("MATCH {second} MATCH {first} RETURN count(b) AS n"),
+            ] {
+                let rows = run(&mut db, &statement, &[]);
+                assert_eq!(table(&rows, &["n"]), ints(&[met]), "{statement}");
+            }
+        }
+    }
+    // What the second pattern says of the node holds for the first as well.
+    let refused = "MATCH (a:A)-[:R]->(h), (b:B)-[:R]->(h:H {k: 6}) RETURN count(b) AS n";
+    let rows = run(&mut db, refused, &[]);
+    assert_eq!(table(&rows, &["n"]), ints(&[0]));
+}
+
+/// A node with relationships both ways: `x1` and `x2` are related to it by `S`
+/// (1 and 3), it is related to `y` by `R` (2), and `x2` to another node (4).
+fn crossing() -> (Database, Value) {
+    let mut db = Database::open_in_memory().expect("open");
+    let middle = node(&mut db, "(n:H {k: 1})");
+    let other = node(&mut db, "(n:Other)");
+    let y = node(&mut db, "(n:Y)");
+    let [x1, x2] = [1, 2].map(|k| node(&mut db, &format!("(n:X {{k: {k}}})")));
+    for (from, edge, to) in [
+        (&x1, "S {n: 1}", &middle),
+        (&middle, "R {n: 2}", &y),
+        (&x2, "S {n: 3}", &middle),
+        (&x2, "S {n: 4}", &other),
+    ] {
+        relate(&mut db, from, edge, to);
+    }
+    (db, middle)
+}
+
+/// Wherever in a later pattern the bound node stands, the pattern matches
+/// what it says and in the direction it says it.
+#[test]
+fn a_pattern_matches_alike_wherever_the_bound_node_stands() {
+    let (mut db, middle) = crossing();
+    let given = [("h", middle)];
+    for (again, expected) in [
+        ("(x)-[r:S]->(h)", &[1, 3][..]),
+        ("(x:X)-[r:S]->(h:H {k: 1})", &[1, 3]),
+        ("(x {k: 2})-[r:S]->(h:H)", &[3]),
+        ("(x:X)-[r:S]->(h) WHERE x.k = 2", &[3]),
+        ("(x)<-[r:S]-(h)", &[]),
+        ("(x)-[r]-(h)", &[1, 2, 3]),
+        ("(x)-[r:S]->(h:Other)", &[]),
+        ("(x)-[r:S]->(h:H {k: 2})", &[]),
+        ("(x:X)-[r:S]->(h)-[:R]->(y:Y)", &[1, 3]),
+        ("(y:Y)<-[:R]-(h:H)<-[r:S]-(x)", &[1, 3]),
+        ("(x:X)-[r:S]->(h)-[:R]->(y:X)", &[]),
+        ("p = (x)-[r:S]->(h)", &[1, 3]),
+        ("(x)-[:S]->(h), (x)-[r:S]->(o)", &[1, 3, 4]),
+        ("(x)-[:S]->(h), (x)-[r:S]->(o:Other)", &[4]),
+    ] {
+        let statement = format!("MATCH (h:H) WHERE id(h) = $h MATCH {again} RETURN r.n AS n");
+        let rows = run(&mut db, &statement, &given);
+        assert_eq!(table(&rows, &["n"]), ints(expected), "{again}");
+
+        let optional =
+            format!("MATCH (h:H) WHERE id(h) = $h OPTIONAL MATCH {again} RETURN r.n AS n");
+        let rows = run(&mut db, &optional, &given);
+        let kept = match expected {
+            [] => vec![vec![Value::Null]],
+            found => ints(found),
+        };
+        assert_eq!(table(&rows, &["n"]), kept, "optional {again}");
+    }
+}
+
+/// A path is given from the end it is written from, not from the bound one.
+#[test]
+fn a_named_path_runs_as_written() {
+    let (mut db, middle) = crossing();
+    let statement = "MATCH (h:H) WHERE id(h) = $h MATCH p = (x {k: 1})-[:S]->(h) \
+                     RETURN nodes(p) AS walked, id(x) AS x";
+    let rows = run(&mut db, statement, &[("h", middle.clone())]);
+    let [row] = rows.as_slice() else {
+        panic!("one path: {rows:?}");
+    };
+    let start = row.get("x").expect("x").clone();
+    assert_eq!(row.get("walked"), Some(&Value::Array(vec![start, middle])));
+}
+
+/// What a later pattern says of a bound node is asked of the node as it is
+/// then, after the writes of the clauses before.
+#[test]
+fn a_bound_node_is_checked_as_the_clause_finds_it() {
+    let (mut db, middle) = crossing();
+    let given = [("h", middle)];
+    for (k, expected) in [(9, &[2][..]), (1, &[])] {
+        let statement = format!(
+            "MATCH (h:H) WHERE id(h) = $h SET h.k = 9 \
+             WITH h MATCH (h:H {{k: {k}}})-[r:R]->(y) RETURN r.n AS n"
+        );
+        let rows = run(&mut db, &statement, &given);
+        assert_eq!(table(&rows, &["n"]), ints(expected), "{k}");
+    }
+}
+
+/// A later pattern that names a bound node starts from that node: it does not
+/// read the others of its label, which would not fit the statement's limit.
+#[test]
+fn a_later_pattern_reads_only_the_bound_node() {
+    let mut db = Database::open_in_memory().expect("open");
+    let filler = ("fill", Value::String("x".repeat(8 << 10)));
+    // 2 MB of nodes of each label under a limit of 1 MB.
+    for label in ["Hub", "Spoke"] {
+        let fill = format!("UNWIND range(1, 256) AS i CREATE (:{label} {{fill: $fill}})");
+        run(&mut db, &fill, std::slice::from_ref(&filler));
+    }
+    let a = node(&mut db, "(n:Hub {k: 1})");
+    let b = node(&mut db, "(n:Spoke {k: 2})");
+    relate(&mut db, &a, "R {n: 7}", &b);
+    db.set_query_memory_limit(1 << 20).expect("limit");
+
+    let given = [("a", a), ("b", b)];
+    for bound in [
+        "MATCH (a:Hub) WHERE id(a) = $a",
+        "MATCH (a:Hub) WHERE id(a) = $a MATCH (b:Spoke) WHERE id(b) = $b",
+    ] {
+        for join in ["MATCH", "OPTIONAL MATCH"] {
+            for again in [
+                "(a:Hub)-[r:R]->(b:Spoke)",
+                "p = (a)-[r:R]->(b)",
+                "(b:Spoke)<-[r:R]-(a)",
+                "(a:Hub), (a)-[r:R]->(b)",
+            ] {
+                let statement = format!("{bound} {join} {again} RETURN r.n AS n");
+                let rows = run(&mut db, &statement, &given);
+                assert_eq!(table(&rows, &["n"]), ints(&[7]), "{statement}");
+            }
+        }
+    }
+    let shortest = "MATCH (a:Hub) WHERE id(a) = $a MATCH (b:Spoke) WHERE id(b) = $b \
+                    MATCH p = shortestPath((a)-[:R*]->(b)) RETURN length(p) AS n";
+    let rows = run(&mut db, shortest, &given);
+    assert_eq!(table(&rows, &["n"]), ints(&[1]));
+}
+
+/// One pattern crosses a relationship once, so a name given to two of its
+/// relationships is an error, found before anything is written: taken for the
+/// last of them it would delete a relationship the statement does not single
+/// out.
+#[test]
+fn a_name_given_twice_in_one_pattern_is_refused() {
+    let (mut db, middle) = crossing();
+    let stored = "MATCH ()-[r]->() RETURN r.n AS n";
+    for statement in [
+        "MATCH (x)-[r]->(h)-[r]->(y) DELETE r",
+        "MATCH (h:H) WHERE id(h) = $h MATCH (x)-[r]->(h)-[r]->(y) DELETE r",
+        "MATCH (h:H) WHERE id(h) = $h OPTIONAL MATCH (x)-[r]->(h)-[r]->(y) DELETE r",
+        "MATCH (x)-[r:S]->(h)-[q:R]->(y)<-[r]-(z) DELETE r",
+        "CREATE (:X)-[r:S {n: 8}]->(:H)-[r:R {n: 9}]->(:Y)",
+    ] {
+        let given = params(&[("h", middle.clone())]);
+        let refused = db
+            .execute_cypher_with_params(statement, given)
+            .expect_err(statement)
+            .to_string();
+        assert!(refused.contains("relationship variable `r`"), "{refused}");
+        let left = run(&mut db, stored, &[]);
+        assert_eq!(table(&left, &["n"]), ints(&[1, 2, 3, 4]), "{statement}");
+    }
+}

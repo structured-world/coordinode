@@ -4144,6 +4144,43 @@ fn detach_delete_multi_edge_type_targeted_lookup() {
     }
 }
 
+/// Relationships of one pair are told apart as they are looked up: joining a
+/// set of them to itself by the name costs a comparison or so each, not one
+/// with every other.
+#[test]
+fn versions_of_one_pair_join_without_comparing_all() {
+    const VERSIONS: i64 = 512;
+    let (_dir, engine, mut interner) = setup_test_graph();
+    let allocator = NodeIdAllocator::resume_from(NodeId::from_raw(100));
+    let mut ctx = make_ctx(&engine, &mut interner, &allocator);
+    let versions: Vec<Row> = (0..VERSIONS)
+        .map(|n| {
+            Row::from([
+                ("r".to_string(), Value::String("CITES".into())),
+                ("r.__type__".to_string(), Value::String("CITES".into())),
+                ("r.__src__".to_string(), Value::Int(1)),
+                ("r.__tgt__".to_string(), Value::Int(2)),
+                ("r.n".to_string(), Value::Int(n)),
+            ])
+        })
+        .collect();
+    let mut shared = SharedNames {
+        names: vec!["r"],
+        edges: EdgeIdentities::default(),
+    };
+    shared
+        .edges
+        .discriminators
+        .insert("CITES".to_string(), Some("n".to_string()));
+
+    let before = ctx.budget.work_done();
+    let joined = join_by_shared_names(versions.clone(), &versions, &mut shared, None, &mut ctx)
+        .expect("join");
+    assert_eq!(joined, versions);
+    let work = ctx.budget.work_done() - before;
+    assert!(work <= 8 * VERSIONS as u64, "{work} for {VERSIONS} rows");
+}
+
 // ── Correlated OPTIONAL MATCH detection ────────────────────────────
 
 #[test]

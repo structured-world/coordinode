@@ -647,6 +647,53 @@ fn cross_match_where_lifted_above_cartesian_product() {
     );
 }
 
+/// Patterns that name a node in common are joined on it, and EXPLAIN says on
+/// what; it calls a product only what has no name in common.
+#[test]
+fn explain_names_what_patterns_are_joined_on() {
+    for (query, join) in [
+        (
+            "MATCH (a:A {k: 0})-[:R]->(h:H), (b:B {k: 1})-[:R]->(h) RETURN count(b)",
+            "Join(on: h)",
+        ),
+        (
+            "MATCH (a:A)-[r:R]->(b) MATCH (x)-[r]->(y) RETURN count(r)",
+            "Join(on: r)",
+        ),
+        (
+            "MATCH (a:A)-[r:R]->(b) MATCH (a:Hub)-[s:S]->(c) RETURN count(s)",
+            "Join(on: a)",
+        ),
+        (
+            "MATCH (a:A) OPTIONAL MATCH (a)-[r:R]->(b) RETURN r",
+            "LeftOuterJoin(on: a)",
+        ),
+    ] {
+        let explain = plan(query).explain();
+        assert!(explain.contains(join), "{query}: {explain}");
+        assert!(!explain.contains("CartesianProduct"), "{query}: {explain}");
+    }
+    let apart = plan("MATCH (a:A)-[:R]->(h:H), (b:B)-[:R]->(g) RETURN count(b)").explain();
+    assert!(apart.contains("CartesianProduct"), "{apart}");
+    assert!(!apart.contains("Join"), "{apart}");
+}
+
+/// A pattern with a node already bound is walked from it, from whichever end:
+/// no other node is scanned for.
+#[test]
+fn a_pattern_is_walked_from_its_bound_node() {
+    for query in [
+        "MATCH (a:A) MATCH (a)-[:R]->(b) RETURN b",
+        "MATCH (a:A) MATCH (b:B)-[:R]->(a) RETURN b",
+        "MATCH (a:A) MATCH (b)-[:R]->(a)-[:S]->(c) RETURN b",
+        "MATCH (a:A)-[:R]->(b), (b)-[:S]->(c) RETURN c",
+        "MATCH (a:A) MATCH p = (a)-[:R]->(b) RETURN p",
+    ] {
+        let explain = plan(query).explain();
+        assert_eq!(explain.matches("NodeScan").count(), 1, "{query}: {explain}");
+    }
+}
+
 /// MATCH (a) MATCH (b) WHERE b.x = 5 (local only — no lifting needed).
 #[test]
 fn multi_match_local_where_stays_in_branch() {

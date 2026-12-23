@@ -261,6 +261,30 @@ fn cartesian_product_detected() {
     assert!(suggestions[0].explanation.contains("b"));
 }
 
+/// Sides that bind a variable in common are joined on it, not multiplied: only
+/// a product of sides that share none is warned of, wherever it stands.
+#[test]
+fn only_an_unconnected_product_is_warned_of() {
+    let product = |left, right| LogicalOp::CartesianProduct {
+        left: Box::new(left),
+        right: Box::new(right),
+    };
+    let joined = product(node_scan("a", "User"), node_scan("a", "Admin"));
+    let warned = |op| {
+        detect_suggestions(&plan(op), None)
+            .iter()
+            .filter(|s| s.kind == SuggestionKind::AddJoinPredicate)
+            .count()
+    };
+    assert_eq!(warned(joined.clone()), 0);
+
+    let apart = product(node_scan("a", "User"), node_scan("b", "Post"));
+    let below = product(apart, node_scan("a", "Admin"));
+    let above = product(joined, node_scan("b", "Post"));
+    assert_eq!(warned(below), 1);
+    assert_eq!(warned(above), 1);
+}
+
 // --- KnnWithoutIndex tests ---
 
 /// Sort by distance + Limit → suggests vector index.
