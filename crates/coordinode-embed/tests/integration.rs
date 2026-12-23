@@ -30,6 +30,7 @@ mod integration {
     mod field_dictionary;
     mod from_engine;
     mod fsync_budget;
+    mod held_moment;
     mod helpers;
     mod historical_index;
     mod history_after_gc;

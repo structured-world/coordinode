@@ -4892,103 +4892,204 @@ async fn a_leader_cut_off_from_its_group_takes_nothing_more() {
     assert!(result.is_ok(), "TIMED OUT");
 }
 
-/// A read served by a replica that is then lost continues at the same T on
-/// another: the replacement answers exactly what the lost replica answered
-/// at T, a write committed after T included nowhere in it, and the later
-/// write is there for a read that does not name T.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_read_continues_at_its_timestamp_on_a_replacement_replica() {
+/// Every `Cont` node.
+const EVERY_CONT: &str = "MATCH (n:Cont) RETURN n.k AS k ORDER BY k";
+
+/// The rows `member` answers `query` with itself, at timestamp `at` or, for
+/// `0`, in the latest state, each with its values in the order of `columns`,
+/// which are all an answer with rows has: a header names its columns in an
+/// order of its own.
+async fn answered(
+    member: &ReplicatedDatabase,
+    (query, columns): (&str, &[&str]),
+    at: u64,
+) -> Vec<Vec<Value>> {
     use coordinode_core::txn::read_concern::ReadConcernLevel;
 
+    let mut statement = Statement::new(query);
+    statement.requested = Requested {
+        read_concern: (at > 0).then_some(ReadConcernLevel::Snapshot),
+        at_timestamp: at,
+        read_preference: Some(ReadPreference::Nearest),
+        ..Requested::default()
+    };
+    let answer = member
+        .execute(statement)
+        .await
+        .unwrap_or_else(|e| panic!("{query} at {at}: {e:?}"));
+    assert_eq!(answer.forwarded_to, None, "{query}: served here");
+    if at > 0 {
+        assert_eq!(answer.value.stats.read_ts, at, "{query}: read at T");
+    }
+    let header = &answer.value.columns;
+    // The header is made of the first row: an answer of none names no column.
+    if answer.value.rows.is_empty() {
+        assert!(header.is_empty(), "{query}: {header:?}");
+        return Vec::new();
+    }
+    assert_eq!(header.len(), columns.len(), "{query}: {header:?}");
+    let places: Vec<usize> = columns
+        .iter()
+        .map(|column| {
+            let place = header.iter().position(|named| named == column);
+            place.unwrap_or_else(|| panic!("{query}: no column {column} in {header:?}"))
+        })
+        .collect();
+    let rows = answer.value.rows.iter().map(|row| {
+        assert_eq!(row.len(), header.len(), "{query}: {row:?}");
+        places.iter().map(|place| row[*place].clone()).collect()
+    });
+    rows.collect()
+}
+
+/// The `Cont` nodes `member` finds by the word `alpha`, by `beta`, and by
+/// distance with that distance, as [`answered`].
+async fn searched(member: &ReplicatedDatabase, at: u64) -> [Vec<Vec<Value>>; 3] {
+    [
+        answered(
+            member,
+            (
+                "MATCH (n:Cont) WHERE text_match(n.body, 'alpha') RETURN n.k AS k ORDER BY k",
+                &["k"],
+            ),
+            at,
+        )
+        .await,
+        answered(
+            member,
+            (
+                "MATCH (n:Cont) WHERE text_match(n.body, 'beta') RETURN n.k AS k ORDER BY k",
+                &["k"],
+            ),
+            at,
+        )
+        .await,
+        answered(
+            member,
+            (
+                "MATCH (n:Cont) WITH n, vector_distance(n.vec, [1.0, 0.0, 0.0]) AS d \
+                 ORDER BY d LIMIT 3 RETURN n.k AS k, d",
+                &["k", "d"],
+            ),
+            at,
+        )
+        .await,
+    ]
+}
+
+/// Wait until `member` serves a read past the commit `after_ts` itself (one
+/// still behind it passes the read on) and its indexes hold every commit.
+/// The rows of that read of [`EVERY_CONT`] and the timestamp it read at.
+async fn caught_up(member: &ReplicatedDatabase, after_ts: u64) -> (Vec<Vec<Value>>, u64) {
+    use coordinode_core::txn::read_concern::ReadConcernLevel;
+
+    assert!(after_ts > 0, "the write names its commit");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let served = loop {
+        let mut statement = Statement::new(EVERY_CONT);
+        statement.requested = Requested {
+            read_concern: Some(ReadConcernLevel::Majority),
+            after_ts,
+            read_preference: Some(ReadPreference::Nearest),
+            ..Requested::default()
+        };
+        let served = member.execute(statement).await.expect("a replica's read");
+        if served.forwarded_to.is_none() {
+            break served.value;
+        }
+        assert!(Instant::now() < deadline, "the replica meets the write");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    wait_until("the replica's indexes hold every commit", || {
+        let db = member.database();
+        let db = db.read();
+        let (texts, vectors) = (db.text_index_registry(), db.vector_index_registry());
+        texts.has_index("Cont", "body")
+            && texts.coverage().is_some_and(|c| c.delta(1).is_empty())
+            && vectors.has_index("Cont", "vec")
+            && vectors.running_builds().is_empty()
+            && vectors.delta(1).is_empty()
+    })
+    .await;
+    (served.rows, served.stats.read_ts)
+}
+
+/// A read served by a replica that is then lost continues at the same T on
+/// another: the replacement answers exactly what the lost replica answered
+/// at T, by property, text and vector, a write committed after T included
+/// nowhere in it, and the later writes are there for a read that does not
+/// name T.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_continues_at_its_timestamp_on_a_replacement_replica() {
     let result = tokio::time::timeout(TEST_TIMEOUT, async {
         let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
         let (mut members, _ports) = group(&dirs, None).await;
         followers_reach_the_leader(&members).await;
         let ks =
-            |rows: &[Vec<Value>]| -> Vec<Value> { rows.iter().map(|r| r[0].clone()).collect() };
-        let query = "MATCH (n:Cont) RETURN n.k AS k ORDER BY k";
+            |ks: &[i64]| -> Vec<Vec<Value>> { ks.iter().map(|k| vec![Value::Int(*k)]).collect() };
+        let near = |hits: &[(i64, f64)]| -> Vec<Vec<Value>> {
+            hits.iter()
+                .map(|(k, d)| vec![Value::Int(*k), Value::Float(*d)])
+                .collect()
+        };
+        for index in [
+            "CREATE TEXT INDEX cont_body ON :Cont(body)",
+            r#"CREATE VECTOR INDEX cont_vec ON :Cont(vec) OPTIONS {metric: "l2"}"#,
+        ] {
+            members[0]
+                .execute(Statement::new(index))
+                .await
+                .expect("an index");
+        }
+        let at_t = [ks(&[1, 2]), ks(&[]), near(&[(1, 1.0), (2, 3.0)])];
 
         let written = members[0]
-            .execute(Statement::new("CREATE (:Cont {k: 1}), (:Cont {k: 2})"))
+            .execute(Statement::new(
+                "CREATE (:Cont {k: 1, body: 'alpha note', vec: [1.0, 1.0, 0.0]}), \
+                 (:Cont {k: 2, body: 'alpha note', vec: [1.0, 3.0, 0.0]})",
+            ))
             .await
             .expect("the first write");
-        // Read on the replica once its view meets the write: a replica still
-        // behind passes the read to the leader rather than wait.
-        let deadline = Instant::now() + Duration::from_secs(60);
-        let served = loop {
-            let mut first = Statement::new(query);
-            first.requested = Requested {
-                read_concern: Some(ReadConcernLevel::Majority),
-                after_ts: written.value.stats.commit_ts,
-                read_preference: Some(ReadPreference::Nearest),
-                ..Requested::default()
-            };
-            let served = members[1].execute(first).await.expect("a replica's read");
-            if served.forwarded_to.is_none() {
-                break served;
-            }
-            assert!(Instant::now() < deadline, "the replica meets the write");
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        };
-        assert_eq!(ks(&served.value.rows), vec![Value::Int(1), Value::Int(2)]);
-        let at = served.value.stats.read_ts;
+        let (rows, at) = caught_up(&members[1], written.value.stats.commit_ts).await;
+        assert_eq!(rows, ks(&[1, 2]));
         assert!(at > 0, "the read names the timestamp it read at");
+        assert_eq!(searched(&members[1], at).await, at_t);
 
-        members[0]
-            .execute(Statement::new("CREATE (:Cont {k: 3})"))
-            .await
-            .expect("a write after the read");
-        wait_until("the later write reaches the replacement", || {
-            count(&members[2], "Cont") == 3
-        })
-        .await;
+        let mut last = 0;
+        for later in [
+            "MATCH (n:Cont {k: 1}) SET n.body = 'beta note', n.vec = [1.0, 9.0, 0.0]",
+            "CREATE (:Cont {k: 3, body: 'alpha note', vec: [1.0, 2.0, 0.0]})",
+        ] {
+            let written = members[0]
+                .execute(Statement::new(later))
+                .await
+                .expect("a write after the read");
+            last = written.value.stats.commit_ts;
+        }
+        let (rows, _) = caught_up(&members[2], last).await;
+        assert_eq!(rows, ks(&[1, 2, 3]), "the replacement holds the writes");
         members
             .remove(1)
             .shutdown()
             .await
             .expect("the serving replica is lost");
 
-        let deadline = Instant::now() + Duration::from_secs(60);
-        let continued = loop {
-            let mut again = Statement::new(query);
-            again.requested = Requested {
-                read_concern: Some(ReadConcernLevel::Snapshot),
-                at_timestamp: at,
-                read_preference: Some(ReadPreference::Nearest),
-                ..Requested::default()
-            };
-            match members[1].execute(again).await {
-                Ok(answer) => break answer,
-                Err(e) => {
-                    assert!(Instant::now() < deadline, "never ready at T: {e:?}");
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                }
-            }
-        };
         assert_eq!(
-            continued.forwarded_to, None,
-            "the replacement served it itself"
-        );
-        assert_eq!(
-            ks(&continued.value.rows),
-            vec![Value::Int(1), Value::Int(2)],
+            answered(&members[1], (EVERY_CONT, &["k"]), at).await,
+            ks(&[1, 2]),
             "the same answer at T, without the write after it"
         );
-        assert_eq!(continued.value.stats.read_ts, at, "read at the same T");
+        assert_eq!(searched(&members[1], at).await, at_t, "found at the same T");
 
-        let latest = members[1]
-            .execute(Statement {
-                requested: Requested {
-                    read_preference: Some(ReadPreference::Nearest),
-                    ..Requested::default()
-                },
-                ..Statement::new(query)
-            })
-            .await
-            .expect("a read of the latest state");
         assert_eq!(
-            ks(&latest.value.rows),
-            vec![Value::Int(1), Value::Int(2), Value::Int(3)]
+            answered(&members[1], (EVERY_CONT, &["k"]), 0).await,
+            ks(&[1, 2, 3]),
+            "the latest state"
+        );
+        assert_eq!(
+            searched(&members[1], 0).await,
+            [ks(&[2, 3]), ks(&[1]), near(&[(3, 2.0), (2, 3.0), (1, 9.0)]),],
+            "the later writes found in the latest state"
         );
 
         for m in members.into_iter().rev() {
