@@ -132,8 +132,19 @@ impl Worker {
         // Most applied entries folded together, bounding how long one fold
         // holds the indexes' write locks and how much one commit carries.
         let batch = self.engine.text_index_batch();
-        self.sync_selections_logged();
+        // Whether the indexes may hold other interpretations than the catalog
+        // does: at the start, after a nudge, and after every rebuild, which
+        // fills them for the facts in force and drops a change they followed.
+        // Kept until a look at the catalog succeeds: the nudge that told of
+        // the change is spent, and no other need come.
+        let mut unfollowed = true;
         while !self.stop.load(Ordering::Acquire) {
+            // Writes that keep coming never leave the queue empty, which is
+            // when a wait looks at the nudge: one is taken here, between two
+            // batches, before the look it asks for.
+            if self.applied.take_nudge() || unfollowed {
+                unfollowed = !self.sync_selections_logged();
+            }
             // Asleep until an entry applies, a temporal node's indexed state
             // stops holding, or the worker is stopped.
             // After a failed refold the ended states stay due: wait a while
@@ -154,7 +165,7 @@ impl Worker {
                     self.registry.catch_up_lagging();
                     // Woken for a change of what a type implies, or for
                     // ended temporal states.
-                    self.sync_selections_logged();
+                    unfollowed = !self.sync_selections_logged();
                     refold_failed = self.refold_ended().is_err();
                 }
                 continue;
@@ -182,8 +193,8 @@ impl Worker {
                 };
             }
 
-            let covered = if replaced || behind {
-                self.rebuild()
+            let folded = if replaced || behind {
+                None
             } else {
                 match self.fold(&keys) {
                     Ok(()) => Some(last_seq),
@@ -192,10 +203,13 @@ impl Worker {
                         // reading them all again is the one way not to drop
                         // these.
                         tracing::warn!(error = %e, "text index worker could not fold applied nodes; rebuilding");
-                        self.rebuild()
+                        None
                     }
                 }
             };
+            // A rebuild that fails may have refilled some of the indexes.
+            unfollowed |= folded.is_none();
+            let covered = folded.or_else(|| self.rebuild());
             // A failed rebuild releases nothing: searches keep answering those
             // nodes from the store until a later round's rebuild covers them.
             match covered {
@@ -328,13 +342,15 @@ impl Worker {
         Ok((in_force, candidate))
     }
 
-    /// [`Self::sync_selections`], a failure logged: searches stay exact
-    /// meanwhile, reading from the store what the indexes do not hold, and
-    /// the next wake-up tries again.
-    fn sync_selections_logged(&self) {
-        if let Err(e) = self.sync_selections() {
-            tracing::warn!(error = %e, "text index worker could not follow a change of what a type implies");
-        }
+    /// [`Self::sync_selections`], a failure logged: whether it succeeded.
+    /// Searches stay exact after a failure, reading from the store what the
+    /// indexes do not hold, and the next batch or wake-up tries again.
+    fn sync_selections_logged(&self) -> bool {
+        self.sync_selections()
+            .inspect_err(|e| {
+                tracing::warn!(error = %e, "text index worker could not follow a change of what a type implies");
+            })
+            .is_ok()
     }
 
     /// Bring every index in line with the interpretations the catalog holds

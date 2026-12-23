@@ -168,36 +168,44 @@ impl Worker {
         // releasing a later batch would release them too, so every round
         // rebuilds until one rebuild covers them.
         let mut behind = false;
-        let mut stale = self.sync_selections_logged();
+        // Whether the indexes may hold other interpretations than the catalog
+        // does: at the start, after a nudge, and after every rebuild, which
+        // fills them for the facts in force and drops a change they followed.
+        // Kept until a look at the catalog succeeds: the nudge that told of
+        // the change is spent, and no other need come.
+        let mut unfollowed = true;
         // What the watermark still owes: the highest commit the rounds since
         // it last caught up folded, kept across newer rounds and events.
         let mut owed: Option<Owed> = None;
         while !self.stop.is_cancelled() {
-            // An index holding neither interpretation of its label is
-            // rebuilt under the one in force, then follows a change still
-            // certified like any other.
-            if stale {
-                match self.rebuild() {
-                    Some(seq) => {
-                        behind = false;
-                        self.coverage.release(seq);
-                        stale = self.sync_selections_logged();
+            // Writes that keep coming never leave the queue empty, which is
+            // when a wait looks at the nudge: one is taken here, between two
+            // rounds, before the look it asks for.
+            if self.applied.take_nudge() || unfollowed {
+                let (followed, stale) = self.sync_selections_logged();
+                unfollowed = !followed;
+                // An index holding neither interpretation of its label is
+                // rebuilt under the one in force, then follows a change still
+                // certified like any other.
+                if stale {
+                    match self.rebuild() {
+                        Some(seq) => {
+                            behind = false;
+                            self.coverage.release(seq);
+                            unfollowed = true;
+                        }
+                        // The next round rebuilds, and the look follows it.
+                        None => behind = true,
                     }
-                    None => {
-                        behind = true;
-                        stale = false;
-                    }
+                    continue;
                 }
-                continue;
             }
             let first = match self.wait_first(&mut owed) {
                 Woken::Event(event) => event,
                 Woken::Again => continue,
                 Woken::Interrupted => {
                     // Woken for a change of what a type implies.
-                    if !self.stop.is_cancelled() {
-                        stale = self.sync_selections_logged();
-                    }
+                    unfollowed = true;
                     continue;
                 }
             };
@@ -214,7 +222,10 @@ impl Worker {
             let last_commit = round.last_commit;
             #[cfg(any(test, feature = "test-hooks"))]
             before_fold();
-            let covered = self.cover(round, behind);
+            let folded = self.fold_round(round, behind);
+            // A rebuild that fails may have refilled some of the indexes.
+            unfollowed |= folded.is_none();
+            let covered = folded.or_else(|| self.rebuild());
             // A failed rebuild releases nothing and claims nothing: searches
             // keep answering those nodes from the store until a later round's
             // rebuild covers them.
@@ -326,13 +337,12 @@ impl Worker {
         round
     }
 
-    /// Bring a round into the indexes: folded, or rebuilt when it replaced
-    /// the store, when an earlier round fell `behind`, or when the fold
-    /// failed. The last event the indexes now cover, `None` when the rebuild
-    /// failed.
-    fn cover(&self, round: Round, behind: bool) -> Option<u64> {
+    /// Fold a round into the indexes: the last event they now cover, or
+    /// `None` when only a rebuild covers it, because it replaced the store,
+    /// an earlier round fell `behind`, or the fold failed.
+    fn fold_round(&self, round: Round, behind: bool) -> Option<u64> {
         if round.replaced || behind {
-            return self.rebuild();
+            return None;
         }
         match self.fold(round.keys) {
             Ok(()) => Some(round.last_seq),
@@ -340,7 +350,7 @@ impl Worker {
                 // The entries are applied and stay in the store; reading them
                 // all again is the one way not to drop these.
                 tracing::warn!(error = %e, "vector index worker could not fold applied nodes; rebuilding");
-                self.rebuild()
+                None
             }
         }
     }
@@ -636,14 +646,18 @@ impl Interpretations {
 }
 
 impl Worker {
-    /// [`Self::sync_selections`], a failure logged: searches stay exact
-    /// meanwhile, reading from the store what the indexes do not hold, and
-    /// the next wake-up tries again.
-    fn sync_selections_logged(&self) -> bool {
-        self.sync_selections().unwrap_or_else(|e| {
-            tracing::warn!(error = %e, "vector index worker could not follow a change of what a type implies");
-            false
-        })
+    /// [`Self::sync_selections`], a failure logged: whether it succeeded, and
+    /// whether an index needs a rebuild. Searches stay exact after a failure,
+    /// reading from the store what the indexes do not hold, and the next
+    /// round or wake-up tries again.
+    fn sync_selections_logged(&self) -> (bool, bool) {
+        match self.sync_selections() {
+            Ok(stale) => (true, stale),
+            Err(e) => {
+                tracing::warn!(error = %e, "vector index worker could not follow a change of what a type implies");
+                (false, false)
+            }
+        }
     }
 
     /// Bring every index in line with the interpretations the catalog holds

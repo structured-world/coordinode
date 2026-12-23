@@ -264,6 +264,28 @@ fn a_nudge_ends_one_wait_and_events_keep_coming() {
     );
 }
 
+/// While an event is queued a wait hands it out and leaves the nudge where
+/// it is; the consumer takes it itself, once, and the next wait does not
+/// answer for it again.
+#[test]
+fn a_nudge_is_taken_while_events_are_queued() {
+    let dir = TempDir::new().expect("tempdir");
+    let engine = engine(&dir);
+    let sub = engine.subscribe_applied(Partition::Node, 16);
+    assert!(!sub.take_nudge(), "none was given");
+
+    for key in [b"first".as_slice(), b"second"] {
+        engine
+            .apply_proposal_at(&unit([put(PartitionId::Node, key)]), 0)
+            .expect("apply");
+    }
+    sub.nudger().nudge();
+    assert!(sub.next(None).is_some(), "the event comes before the nudge");
+    assert!(sub.take_nudge(), "the nudge is still there");
+    assert!(!sub.take_nudge(), "and is taken once");
+    assert!(sub.next(None).is_some(), "the events stay");
+}
+
 /// An applied entry reaches the subscriber with its index, its commit
 /// timestamp and the keys it wrote in the subscribed partition, and nothing
 /// of the partitions the subscriber does not follow.

@@ -410,6 +410,15 @@ impl AppliedSubscription {
         }
     }
 
+    /// Whether the consumer was [nudged](AppliedNudge::nudge) since a wait or
+    /// this call last said so. A wait looks at it only once no event is
+    /// queued, so a consumer whose events keep coming takes it between its
+    /// batches, before the work it is for: a nudge given during that work is
+    /// then answered by the next one.
+    pub fn take_nudge(&self) -> bool {
+        self.subscriber.nudged.swap(false, Ordering::AcqRel)
+    }
+
     /// A handle that stops this subscription's waits.
     pub fn stopper(&self) -> AppliedStop {
         AppliedStop(Arc::clone(&self.subscriber))
